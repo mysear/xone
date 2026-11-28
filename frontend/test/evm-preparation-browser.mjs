@@ -105,6 +105,46 @@ try{
   await page.fill('#evmPriorityFee','4000000000');assert(await page.locator('#downloadButton').isDisabled());await page.click('#prepareButton');await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('优先费不能大于'));
   assert(await page.locator('#downloadButton').isDisabled());await page.fill('#evmPriorityFee','1000000000');report.checks.push(`${kind}_changed_fee_parameters_invalidate_old_wire_and_reject_bad_budget`);
  }
+ await page.click('#flipButton');
+ assert.equal(await page.inputValue('#amount'),'');
+ assert.equal(await page.inputValue('#maxSell'),'');
+ await page.locator('#result').filter({hasText:'请输入目标买入数量和最大卖出数量'}).waitFor();
+ report.checks.push('exact_out_flip_clears_both_amounts');
+
+ await page.selectOption('#quoteKind','EXACT_IN');
+ await page.fill('#amount',info.request.sellAmount);
+ await page.click('#flipButton');
+ assert.equal(await page.inputValue('#amount'),'');
+ await page.locator('#result').filter({hasText:'请输入新卖出币种的数量'}).waitFor();
+ report.checks.push('unquoted_exact_in_flip_clears_old_amount');
+
+ await page.fill('#caller','');
+ await page.fill('#recipient','');
+ await page.fill('#amount',info.request.sellAmount);
+ const isExactIn=r=>r.url()===info.api+'/v1/quote'&&r.request().method()==='POST';
+ const forwardResponse=page.waitForResponse(isExactIn);
+ await page.click('#calculateButton');
+ const forward=await forwardResponse, forwardEstimate=await forward.json();
+ assert.equal(forward.status(),200,JSON.stringify(forwardEstimate));
+ await page.waitForFunction(amount=>document.querySelector('[data-testid="buy-amount"]')?.textContent===amount,forwardEstimate.grossBuyAmount);
+
+ await page.click('#flipButton');
+ assert.equal(await page.inputValue('#sellToken'),info.request.buyToken);
+ assert.equal(await page.inputValue('#buyToken'),info.request.sellToken);
+ assert.equal(await page.inputValue('#amount'),forwardEstimate.grossBuyAmount);
+ const reverseResponse=page.waitForResponse(isExactIn);
+ await page.check('#autoQuote');
+ const reverse=await reverseResponse, reverseEstimate=await reverse.json();
+ assert.equal(reverse.status(),200,JSON.stringify(reverseEstimate));
+ const reverseBody=reverse.request().postDataJSON();
+ assert.equal(reverseBody.sellToken,info.request.buyToken);
+ assert.equal(reverseBody.buyToken,info.request.sellToken);
+ assert.equal(reverseBody.sellAmount,forwardEstimate.grossBuyAmount);
+ assert.equal(reverseBody.constraints.maxHops,2);
+ assert.equal(reverseBody.caller,undefined);
+ assert.equal(reverseBody.recipient,undefined);
+ await page.waitForFunction(amount=>document.querySelector('[data-testid="buy-amount"]')?.textContent===amount,reverseEstimate.grossBuyAmount);
+ report.checks.push('exact_in_flip_requotes_previous_output_as_reverse_input');
  report.passed=true;
 }catch(error){report.error=String(error.stack||error);if(page)await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(()=>{});throw error;}
 finally{await writeFile(path.join(output,'report.json'),JSON.stringify(report,null,2)+'\n');await browser?.close();child.kill('SIGTERM');server.close();log.end();}

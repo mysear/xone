@@ -101,6 +101,7 @@ function modes() {
   const exact=$('quoteKind').value==='EXACT_OUT';
   $('amountText').textContent=exact?'目标买入数量（最小单位整数）':'卖出数量（最小单位整数）';
   $('maxSellLabel').classList.toggle('hidden',!exact);
+  $('maxSell').required=exact;
 }
 function tokens() {
   const c=chain(); fill('sellToken',c?.tokens||[]); fill('buyToken',c?.tokens||[]);
@@ -297,7 +298,23 @@ for (const id of ['sourceAccount','destinationAccount','createDestinationAta','s
   resetPreparation('执行准备参数已变化，请重新检查');
   updateExecutionButton();
 });
-$('flipButton').addEventListener('click',()=>{const sell=$('sellToken').value;$('sellToken').value=$('buyToken').value;$('buyToken').value=sell;invalidate();schedule();});
+$('flipButton').addEventListener('click',()=>{
+  const sell=$('sellToken').value;
+  const buy=$('buyToken').value;
+  if (!sell || !buy || sell===buy) return;
+  const exactOut=$('quoteKind').value==='EXACT_OUT';
+  const reverseAmount=exactOut?'':state.estimate?.grossBuyAmount??'';
+  $('sellToken').value=buy;
+  $('buyToken').value=sell;
+  $('amount').value=reverseAmount;
+  $('maxSell').value='';
+  error('');
+  invalidate(reverseAmount?'方向已切换，请计算反向兑换量':exactOut?'方向已切换，请输入目标买入数量和最大卖出数量':'方向已切换，请输入新卖出币种的数量（最小单位整数）');
+  if (chain()?.ready) badge('stateBadge','可报价','ok');
+  modes();
+  if (!reverseAmount) $('amount').focus();
+  schedule();
+});
 $('refreshButton').addEventListener('click',()=>loadOptions());
 $('autoQuote').addEventListener('change',()=>{$('autoQuote').checked?schedule():clearTimeout(state.debounce);});
 let connectionRevision=apiBase.value+'\n'+$('apiToken').value;
