@@ -597,6 +597,8 @@
 - 同日在 OP Mainnet 高度 160,079,821 完成 Tenderly 与 dRPC 的双源准入。完整区块及 30 条回执包含交易索引 24、日志索引 38 的创建事件。两源对池 `0x19ad42fc33e7975bdde67005a6edfbe3a7e85595` 得到一致候选 ID、状态摘要 `0xb92fec1410d51e9e43df98248b9d4dd60cd1dbaf05aa22ef6aa4f1fd81465141` 及代码摘要。两源均通过重启复验，dRPC 在上一次立即重开遇到 HTTP 429，本次关闭目录后等待一分钟并刷新来源能力。OP Mainnet 和 Polygon 两个固定块样本通过 Go 原生读取与归档回放的竞态测试。[在线测试](chain-parser-go/internal/service/catalog_runtime_public_test.go) · [OP Mainnet 固定块样本](chain-parser-go/test/fixtures/native-catalog-replay/optimism-160079821.json.gz)
 - OP Mainnet 常规 Go owner 从 160,079,820 的 Uniswap V2 单池范围启动，创建前请求新池返回 404。创建块内发现游标和 owner 游标均为 2，认证扩容在游标 3、代次 2 发布两个池。Router 以 1,000,000,000,000 单位 WETH 得到 6,026,307,450,442,237 单位目标币，反向得到 966,083,527,242 单位 WETH。两次均命中新池并绑定同一创建块，与 Tenderly 和 dRPC 的 QuoterV2 响应一致。该用例的池状态发布当前 tick bitmap 字。以 1,000,000,000,000,000 单位 WETH 请求时，链上对照的目标价格落入未发布的 bitmap 字，Router 返回 `NO_ROUTE`。[进程验收](integration/tools/acceptance/r02_public_factory_process.py)
 - 将 PancakeSwap V2 接入 Go 动态工厂目录。创建事件走 V2 ABI，准入按配置的工厂和池代码摘要、固定区块的成员关系及储备校验，发布费率为 25/10,000。BSC 高度 136,279,663 的 68 条公开回执通过原生读取和归档竞态回归。回放在交易索引 46、日志索引 188 核对新池 `0xb0c97eb8edc603d8d2c2a767b163f7610d10847b`。PublicNode 与 QuickNode 返回相同的区块和状态、回执根及创建日志。受控目录测试通过发现、准入及费率检查。在线端点的创世读取或能力探测遇到限流，正常进程的双源准入和双向报价待验收。[BSC 回放样本](chain-parser-go/test/fixtures/native-catalog-replay/bsc-136279663.json.gz)
+- BSC 常规进程通过 QuickNode 单源在高度 136,279,827 发现并准入两个 PancakeSwap V2 新池。目标池 `0xf1b8690a3d1104ffe76180d9e8f5f46cf583067e` 创建前扩容请求返回 404。创建块的发现游标与 owner 游标均为 2，扩容后游标 3、代次 2。Router 以 1,000,000,000,000,000 单位 WBNB 得到 5,941,960,578,562,351,320,696 单位目标币，反向得到 994,950,010,450,659 单位 WBNB。两个方向都使用同一创建块内的新池，结果与 QuickNode、PublicNode 和 BlastAPI 的固定块 `getAmountsOut` 对照一致。复验选项为 `--case bsc-single-source`。双源常规进程验收仍待通过，BNB Chain 公共端点对该块的历史状态返回 `missing trie node`，Tatum 公共端点的身份探测受到每分钟五次请求的限流。[进程验收](integration/tools/acceptance/r02_public_factory_process.py)
+- Go 历史读取支持 PancakeSwap V2 工厂创建事实。在 BSC 高度 136,279,663，从原生回执读取与归档独立重放得到相同候选，核对池地址、区块哈希、交易索引 46 和日志索引 188。历史读取和目录准入的定向竞态测试通过。[原生回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
 
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
@@ -635,7 +637,7 @@
 - 2026-11-29 的 VERIFIED 实际停机 1 小时演练通过。owner 和 Router 同时停止 3,600,028 毫秒，Geth 从块 2 恢复至块 4，Kafka 低水位由 0 推进至 8，游标由 3 推进至 11，历史缺口保留为 1–1 和 3–3。owner 上线前两种报价均返回 503。启动后 1,746 毫秒发现首个合格范围，1,752 毫秒核对目标池，1,756 毫秒返回首个 INDICATIVE，2,470 毫秒返回首个 VERIFIED，到账 982,979 最小单位。[实际停机报告](integration/artifacts/local/r04-verified-recovery-retention-3600s-wallclock.json)
 - 2026-11-29 使用重新构建的 `8b255df` Linux 镜像复验 VERIFIED 检查点分区。可信 peer 在 1,130 毫秒恢复合格范围，1,484 毫秒返回首个 VERIFIED。两条链路断开时返回 503，重连 owner 后分别耗时 266 和 615 毫秒，到账 982,981 最小单位。[分区复验报告](integration/artifacts/local/r04-verified-network-partition.json)
 - 重新执行 Uniswap Router02 的 39 项 ExactOut 网格，其中 38 项可行。两份报价回归夹具逐字节相同。投影工具在网格证据缺失时拒绝覆盖夹具，缺失证据和正常投影均已验证。Router API 68 项单测及 5 项 ExactOut HTTP 回归通过，另有 5 项按原配置跳过。
-- 按实际停机时长继续运行 1 天和 30 天演练。1 天演练最早于 2026-11-29 02:57:32（UTC+8）恢复，30 天演练最早于 2026-12-28 03:15:22（UTC+8）恢复。分别核对 Kafka 低水位、恢复游标、历史缺口和报价输出。
+- 受控空块的 1 天演练在 2026-11-29 02:57:32（UTC+8）恢复时，Go owner 启动报 `KAFKA_METADATA`，未取得恢复报价。重试改用本机隔离 Kafka 并已进入停机计时，最早于 2026-11-30 03:01:35（UTC+8）恢复。受控空块的 30 天演练最早于 2026-12-28 03:15:22（UTC+8）恢复。分别核对 Kafka 低水位、恢复游标、历史缺口和报价输出。
 - Go 历史队列已通过 2,592,000 块缺口的本地容量测试。8 轮持久写入共覆盖 256 块，达到字节上限后拒绝第 257 块并保留重试原因。再次打开 Pebble 后历史进度、容量和重试原因一致，在线基线继续推进。历史队列与分支复核定向 race 测试通过。
 - Rust 历史队列改用受控 bank 构造当前快照，完整 11 项集成测试可直接运行。已覆盖单作业长缺口、字节配额、任务重新领取、RocksDB 重启、历史覆盖保留和来源身份撤销。真实同源 Yellowstone 流和历史 bank 状态完整性继续验收。
 

@@ -122,8 +122,9 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			if topic != ingest.V2PairCreatedTopic && topic != ingest.V3PoolCreatedTopic {
 				continue
 			}
-			v3 := s.Version == "uniswap-v3"
-			if s.Version != "uniswap-v2" && !v3 || !v3 && topic != ingest.V2PairCreatedTopic || v3 && topic != ingest.V3PoolCreatedTopic {
+			v2 := s.Version == ingest.UniswapV2Factory || s.Version == ingest.PancakeV2Factory
+			v3 := s.Version == ingest.UniswapV3Factory
+			if !(v2 && topic == ingest.V2PairCreatedTopic || v3 && topic == ingest.V3PoolCreatedTopic) {
 				return nil, errors.New("HISTORY_FACTORY_VERSION")
 			}
 			count := 3

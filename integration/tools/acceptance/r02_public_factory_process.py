@@ -24,7 +24,7 @@ from r01_public_catalog_evm_process import free_port, read_http
 class FactoryCase:
     chain: str
     genesis: str
-    sources: tuple[str, str]
+    sources: tuple[str, ...]
     creation_height: int
     creation_hash: str
     probe_height: int
@@ -39,6 +39,7 @@ class FactoryCase:
     forward_amount: str
     reverse_amount: str
     sell_amount: str = '1000000000000000'
+    admitted_pool_count: int = 1
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -49,6 +50,10 @@ BASE_FACTORY = '0x33128a8fc17869897dce68ed026d694621f6fdfd'
 OP_STACK_WETH = '0x4200000000000000000000000000000000000006'
 UNISWAP_V3_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
 UNISWAP_V3_FACTORY_CODE = 'fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572'
+PANCAKE_V2_FACTORY = '0xca143ce32fe78f1f7019d7d551a6402fc5350c73'
+PANCAKE_V2_PAIR_CODE = 'ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7'
+BSC_WBNB = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c'
+BSC_CREATION = '0xf1a276829333bd8026130ccde99989114180e7783513082b9a6f2d00574b3017'
 POLYGON_WPOL = '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270'
 POLYGON_CREATION = '0x8214cae35010833aeae4334ee8c7f6de2e94e04f8fee9f8e6d72f9294b80772b'
 OPTIMISM_CREATION = '0x70165ec646831da19ba1d978e623614a87513f8eb4fb9fc218db8bc9c7e1adf3'
@@ -133,6 +138,25 @@ CASES = {
         new_token='0x4b2772e1cf0a4a8c50a8de3dbc1abf8e1e6de5f3',
         # This input stays within the published tick word in both directions.
         forward_amount='6026307450442237', reverse_amount='966083527242', sell_amount='1000000000000',
+    ),
+    'bsc-single-source': FactoryCase(
+        chain='evm:56', genesis='0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b',
+        sources=('https://docs-demo.bsc.quiknode.pro',),
+        creation_height=136279827, creation_hash=BSC_CREATION,
+        probe_height=136279826, probe_hash='0x3e266a9a9a86e8e55288ce5c9f1256d4f4d10223ac17b99e6e094bf0df23c681',
+        quote_height=136279827, quote_hash=BSC_CREATION,
+        factory=dict(address=PANCAKE_V2_FACTORY, version='pancake-v2', provenance_id='pancake-v2-bsc-original',
+                     factory_code_sha256='74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f',
+                     pool_code_sha256=PANCAKE_V2_PAIR_CODE, since=0),
+        static_pool=dict(id='0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae', protocol='pancake-v2',
+                         token0='0x55d398326f99059ff775485246999027b3197955', token1=BSC_WBNB,
+                         fee_numerator=25, fee_denominator=10000,
+                         v2=dict(expected_factory=PANCAKE_V2_FACTORY, expected_code_sha256=PANCAKE_V2_PAIR_CODE)),
+        new_pool='0xf1b8690a3d1104ffe76180d9e8f5f46cf583067e', base_token=BSC_WBNB,
+        new_token='0xfac54cf8f9da72016981f0421936911aa055b2be',
+        # Pancake Router's getAmountsOut returns these amounts at the creation block.
+        forward_amount='5941960578562351320696', reverse_amount='994950010450659',
+        admitted_pool_count=2,
     ),
 }
 
@@ -286,7 +310,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         height = case.creation_height
         admitted = wait(owner, source_status, token, lambda state:
                         state.get('catalog', {}).get('ready')
-                        and state['catalog']['pool_count'] == 1
+                        and state['catalog']['pool_count'] == case.admitted_pool_count
                         and state.get('discovery', {}).get('covered_height') == case.creation_height)
         cursor = admitted['discovery']
         require(admitted['catalog']['anchor']['Hash'] == case.creation_hash
@@ -315,7 +339,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         require(forward['snapshotRef'] == reverse['snapshotRef']
                 and forward['snapshotRef']['block']['hash'] == case.quote_hash, 'FACTORY_QUOTE_SNAPSHOT_CHANGED')
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
-                      forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal')
+                      forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal',
+                      rpc_source_count=len(case.sources))
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 

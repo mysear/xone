@@ -82,6 +82,37 @@ func nativeServiceChain(key, genesis string) config.Chain {
 	return config.Chain{Key: key, Genesis: genesis, BlockIntegrity: evm.ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto", NativeProof: &config.NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}}
 }
 
+func TestNativeBSCHistoryReplaysPancakeFactoryCreation(t *testing.T) {
+	f := nativeServicePublicFixture(t, "bsc-factory")
+	f.chain.DynamicCatalog = &config.DynamicCatalogConfig{
+		MaxCandidates: 8,
+		Sources: []config.FactoryDeployment{{
+			Address:      "0xca143ce32fe78f1f7019d7d551a6402fc5350c73",
+			Version:      ingest.PancakeV2Factory,
+			ProvenanceID: "pancake-v2-bsc-original",
+		}},
+	}
+	var replayed []ingest.FactoryCandidate
+	a := evm.Adapter{Client: f.client, Chain: f.chain}
+	a.OnHistoryEvidence = func(ctx context.Context, record evm.NativeHistoryEvidence) error {
+		var err error
+		_, replayed, err = evm.VerifyNativeHistoryEvidence(ctx, f.chain, record)
+		return err
+	}
+	_, candidates, err := a.ReadFactsAndCatalog(context.Background(), f.block.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || len(replayed) != 1 || candidates[0] != replayed[0] {
+		t.Fatalf("history candidate and native replay differ: %+v, %+v", candidates, replayed)
+	}
+	c := candidates[0]
+	if c.Version != ingest.PancakeV2Factory || c.Pool != "0xb0c97eb8edc603d8d2c2a767b163f7610d10847b" ||
+		c.Height != f.height(t) || c.BlockHash != f.block.Hash || c.TransactionIndex != 46 || c.LogIndex != 188 {
+		t.Fatalf("unexpected PancakeSwap creation candidate: %+v", c)
+	}
+}
+
 func serveNativeServiceFixture(t *testing.T, f *nativeServiceFixture) *nativeServiceFixture {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -150,10 +150,14 @@ func TestHistoryFactsFactoryCandidatesAndSwapArePublicOnly(t *testing.T) {
 	server := fixture.serve(t)
 	adapter := witnessAdapter(server.URL)
 	adapter.Chain.Pools = []config.PoolConfig{{ID: address, Protocol: "uniswap-v2", Token0: "token0", Token1: "token1"}}
-	adapter.Chain.DynamicCatalog = &config.DynamicCatalogConfig{MaxCandidates: 8, Sources: []config.FactoryDeployment{{Address: factory, Version: "uniswap-v2", ProvenanceID: "test"}}}
-	facts, candidates, e := adapter.ReadFactsAndCatalog(context.Background(), fixture.block.Number)
-	if e != nil || len(facts.Blocks[0].Swaps) != 1 || len(candidates) != 1 || candidates[0].Pool != "0x"+fmt.Sprintf("%040x", 3) {
-		t.Fatal(facts, candidates, e)
+	for _, version := range []string{ingest.UniswapV2Factory, ingest.PancakeV2Factory} {
+		t.Run(version, func(t *testing.T) {
+			adapter.Chain.DynamicCatalog = &config.DynamicCatalogConfig{MaxCandidates: 8, Sources: []config.FactoryDeployment{{Address: factory, Version: version, ProvenanceID: "test"}}}
+			facts, candidates, e := adapter.ReadFactsAndCatalog(context.Background(), fixture.block.Number)
+			if e != nil || len(facts.Blocks[0].Swaps) != 1 || len(candidates) != 1 || candidates[0].Pool != "0x"+fmt.Sprintf("%040x", 3) || candidates[0].Version != version || candidates[0].Ordinal != "1" {
+				t.Fatal(facts, candidates, e)
+			}
+		})
 	}
 	if fixture.stateReads.Load() != 0 {
 		t.Fatal("read historical account state")
