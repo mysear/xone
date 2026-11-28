@@ -165,11 +165,7 @@ func (r *CatalogRuntime) observesFactoryCreation(height uint64, address string, 
 		if !strings.EqualFold(source.Address, address) || height < source.Since || source.Until != 0 && height > source.Until {
 			continue
 		}
-		topic := ingest.V2PairCreatedTopic
-		if source.Version == ingest.UniswapV3Factory {
-			topic = ingest.V3PoolCreatedTopic
-		}
-		return strings.EqualFold(topics[0], topic)
+		return strings.EqualFold(topics[0], ingest.FactoryCreationTopic(source.Version))
 	}
 	return false
 }

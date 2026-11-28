@@ -38,7 +38,7 @@ func factoryFixture(t *testing.T) (*FactoryDiscovery, FactoryBlock, *atomic.Int3
 	return d, batch, &published
 }
 func TestFactoryOriginalSignaturesFixedLocationsDedupAndAdmission(t *testing.T) {
-	for signature, topic := range map[string]string{V2PairCreatedSignature: V2PairCreatedTopic, V3PoolCreatedSignature: V3PoolCreatedTopic} {
+	for signature, topic := range map[string]string{V2PairCreatedSignature: V2PairCreatedTopic, V3PoolCreatedSignature: V3PoolCreatedTopic, SolidlyPoolCreatedSignature: SolidlyPoolCreatedTopic} {
 		h := sha3.NewLegacyKeccak256()
 		h.Write([]byte(signature))
 		if got := "0x" + hex.EncodeToString(h.Sum(nil)); got != topic {

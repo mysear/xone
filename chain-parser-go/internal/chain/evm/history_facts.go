@@ -119,16 +119,14 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 				continue
 			}
 			topic := strings.ToLower(log.Topics[0])
-			if topic != ingest.V2PairCreatedTopic && topic != ingest.V3PoolCreatedTopic {
+			if !ingest.IsFactoryCreationTopic(topic) {
 				continue
 			}
-			v2 := s.Version == ingest.UniswapV2Factory || s.Version == ingest.PancakeV2Factory
-			v3 := s.Version == ingest.UniswapV3Factory
-			if !(v2 && topic == ingest.V2PairCreatedTopic || v3 && topic == ingest.V3PoolCreatedTopic) {
+			if topic != ingest.FactoryCreationTopic(s.Version) {
 				return nil, errors.New("HISTORY_FACTORY_VERSION")
 			}
 			count := 3
-			if v3 {
+			if topic != ingest.V2PairCreatedTopic {
 				count = 4
 			}
 			if len(log.Topics) != count {
@@ -150,7 +148,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			index, _ := canonicalIndex(log.Index)
 			c := ingest.FactoryCandidate{ID: domain.SwapEventID(ref, tx, index), Chain: ref.ChainKey, Factory: strings.ToLower(s.Address), Version: s.Version, ProvenanceID: s.ProvenanceID, Height: ref.Number, BlockHash: ref.Hash, TransactionHash: log.TxHash, TransactionIndex: tx, LogIndex: index, Token0: token0, Token1: token1}
 			poolWord := data[:32]
-			if v3 {
+			if topic == ingest.V3PoolCreatedTopic {
 				fee, e := hex.DecodeString(strings.TrimPrefix(log.Topics[3], "0x"))
 				if e != nil || len(fee) != 32 || new(big.Int).SetBytes(fee[:29]).Sign() != 0 || new(big.Int).SetBytes(data[:29]).Sign() != 0 {
 					return nil, errors.New("HISTORY_FACTORY_V3_WORD")
@@ -162,6 +160,12 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 				}
 				poolWord = data[32:]
 			} else {
+				if topic == ingest.SolidlyPoolCreatedTopic {
+					c.Stable, e = ingest.FactoryPoolStable(log.Topics[3])
+					if e != nil {
+						return nil, e
+					}
+				}
 				ordinal := new(big.Int).SetBytes(data[32:])
 				if ordinal.Sign() == 0 {
 					return nil, errors.New("HISTORY_FACTORY_ORDINAL")

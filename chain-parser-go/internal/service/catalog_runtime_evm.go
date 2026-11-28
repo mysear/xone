@@ -21,9 +21,12 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 		return err
 	}
 	data := "0x574f2ba3" // original V2 allPairsLength()
-	if s.Version == ingest.UniswapV3Factory {
+	switch s.Version {
+	case ingest.UniswapV3Factory:
 		data = "0x22afcccb" + fmt.Sprintf("%064x", 3000)
-	} // feeAmountTickSpacing(uint24)
+	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory:
+		data = "0xefde4e64" // allPoolsLength()
+	}
 	params := map[string]string{"to": s.Address, "data": data}
 	var value string
 	if err := c.Call(ctx, "eth_call", []any{params, map[string]any{"blockHash": a.Hash, "requireCanonical": true}}, &value); err != nil {
@@ -98,6 +101,21 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 			poolConfig.FeeNumerator, poolConfig.FeeDenominator = profile.FeeNumerator, profile.FeeDenominator
 		}
 		poolConfig.V2 = &config.V2PoolConfig{ExpectedFactory: c.Factory, ExpectedCodeSHA256: s.PoolCodeSHA256}
+	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory:
+		stable := 0
+		poolConfig.Protocol = c.Version + "-volatile"
+		if c.Stable {
+			stable = 1
+			poolConfig.Protocol = c.Version + "-stable"
+		}
+		data = "0x79bc57d5" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:] + fmt.Sprintf("%064x", stable)
+		poolConfig.Stable = &config.StablePoolConfig{
+			ExpectedCodeSHA256:               s.PoolCodeSHA256,
+			ExpectedImplementation:           s.PoolImplementation,
+			ExpectedImplementationCodeSHA256: s.PoolImplementationCodeSHA256,
+			ExpectedFactory:                  s.Address,
+			ExpectedFactoryCodeSHA256:        s.FactoryCodeSHA256,
+		}
 	case ingest.UniswapV3Factory:
 		data = "0x1698ee82" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:] + fmt.Sprintf("%064x", c.Fee)
 		poolConfig.FeeNumerator = uint64(c.Fee)
@@ -137,7 +155,7 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 		return fail(ingest.ErrFactoryStale)
 	}
 	pool := pools[0]
-	if pool.PoolID != c.Pool || pool.Token0 != c.Token0 || pool.Token1 != c.Token1 || pool.Protocol != c.Version {
+	if pool.PoolID != c.Pool || pool.Token0 != c.Token0 || pool.Token1 != c.Token1 || pool.Protocol != poolConfig.Protocol {
 		return fail(ingest.ErrFactoryAdmission)
 	}
 	if c.Version == ingest.UniswapV3Factory && (pool.V3 == nil || pool.FeeNumerator != uint64(c.Fee) || pool.V3.TickSpacing != c.TickSpacing) {
@@ -145,6 +163,9 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	}
 	if err = pool.Validate(); err != nil {
 		return fail(err)
+	}
+	if poolConfig.Stable != nil {
+		poolConfig.FeeNumerator, poolConfig.FeeDenominator = pool.FeeNumerator, pool.FeeDenominator
 	}
 	// Existing adapter validation is the authority for reserve/tick/fee state.
 	// The digest commits all of that actual state rather than a config or event.

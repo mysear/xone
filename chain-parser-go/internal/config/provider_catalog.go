@@ -34,17 +34,19 @@ func (p *ProviderProbeConfig) Validate(chain string) error {
 // FactoryDeployment pins the original factory ABI version to deployed code.
 // SHA256 fields use the same byte digest convention as the existing adapters.
 type FactoryDeployment struct {
-	PoolTemplate        *V3PoolTemplateConfig `json:"pool_template,omitempty"`
-	Address             string                `json:"address"`
-	Version             string                `json:"version"`
-	ProvenanceID        string                `json:"provenance_id"`
-	FactoryCodeSHA256   string                `json:"factory_code_sha256"`
-	PoolCodeSHA256      string                `json:"pool_code_sha256"`
-	Since               uint64                `json:"since"`
-	Until               uint64                `json:"until,omitempty"`
-	TickWordRadius      uint32                `json:"tick_word_radius,omitempty"`
-	MaxInitializedTicks uint32                `json:"max_initialized_ticks,omitempty"`
-	MaxSteps            uint32                `json:"max_steps,omitempty"`
+	PoolTemplate                 *V3PoolTemplateConfig `json:"pool_template,omitempty"`
+	Address                      string                `json:"address"`
+	Version                      string                `json:"version"`
+	ProvenanceID                 string                `json:"provenance_id"`
+	FactoryCodeSHA256            string                `json:"factory_code_sha256"`
+	PoolCodeSHA256               string                `json:"pool_code_sha256"`
+	PoolImplementation           string                `json:"pool_implementation,omitempty"`
+	PoolImplementationCodeSHA256 string                `json:"pool_implementation_code_sha256,omitempty"`
+	Since                        uint64                `json:"since"`
+	Until                        uint64                `json:"until,omitempty"`
+	TickWordRadius               uint32                `json:"tick_word_radius,omitempty"`
+	MaxInitializedTicks          uint32                `json:"max_initialized_ticks,omitempty"`
+	MaxSteps                     uint32                `json:"max_steps,omitempty"`
 }
 
 // Suggested Chain field: DynamicCatalog *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`.
@@ -72,8 +74,16 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 			return errors.New("DYNAMIC_CATALOG_SOURCE_INVALID")
 		}
 		seen[s.Address] = true
+		isClone := s.Version == "aerodrome-v2" || s.Version == "velodrome-v2"
+		if isClone {
+			if !catalogHex(s.PoolImplementation, 20, true) || !catalogHex(s.PoolImplementationCodeSHA256, 32, false) {
+				return errors.New("DYNAMIC_CATALOG_POOL_IMPLEMENTATION_REQUIRED")
+			}
+		} else if s.PoolImplementation != "" || s.PoolImplementationCodeSHA256 != "" {
+			return errors.New("DYNAMIC_CATALOG_POOL_IMPLEMENTATION_UNSUPPORTED")
+		}
 		switch s.Version {
-		case "uniswap-v2", "pancake-v2":
+		case "uniswap-v2", "pancake-v2", "aerodrome-v2", "velodrome-v2":
 			if s.TickWordRadius != 0 || s.MaxInitializedTicks != 0 || s.MaxSteps != 0 {
 				return errors.New("DYNAMIC_CATALOG_VERSION_INVALID")
 			}

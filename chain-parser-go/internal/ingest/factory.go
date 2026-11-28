@@ -20,14 +20,42 @@ import (
 // 17c72e89a7d0eecca7929ca08d97f46e80930ef7024e4ccbc7b294c588477107
 // ABI identity is not deployed-code provenance; VerifySource must prove that.
 const (
-	UniswapV2Factory       = "uniswap-v2"
-	UniswapV3Factory       = "uniswap-v3"
-	PancakeV2Factory       = "pancake-v2"
-	V2PairCreatedSignature = "PairCreated(address,address,address,uint256)"
-	V3PoolCreatedSignature = "PoolCreated(address,address,uint24,int24,address)"
-	V2PairCreatedTopic     = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
-	V3PoolCreatedTopic     = "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
+	UniswapV2Factory            = "uniswap-v2"
+	UniswapV3Factory            = "uniswap-v3"
+	PancakeV2Factory            = "pancake-v2"
+	AerodromeV2Factory          = "aerodrome-v2"
+	VelodromeV2Factory          = "velodrome-v2"
+	V2PairCreatedSignature      = "PairCreated(address,address,address,uint256)"
+	V3PoolCreatedSignature      = "PoolCreated(address,address,uint24,int24,address)"
+	SolidlyPoolCreatedSignature = "PoolCreated(address,address,bool,address,uint256)"
+	V2PairCreatedTopic          = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
+	V3PoolCreatedTopic          = "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
+	SolidlyPoolCreatedTopic     = "0x2128d88d14c80cb081c1252a5acff7a264671bf199ce226b53788fb26065005e"
 )
+
+func FactoryCreationTopic(version string) string {
+	switch version {
+	case UniswapV2Factory, PancakeV2Factory:
+		return V2PairCreatedTopic
+	case UniswapV3Factory:
+		return V3PoolCreatedTopic
+	case AerodromeV2Factory, VelodromeV2Factory:
+		return SolidlyPoolCreatedTopic
+	default:
+		return ""
+	}
+}
+
+func IsFactoryCreationTopic(topic string) bool {
+	return topic == V2PairCreatedTopic || topic == V3PoolCreatedTopic || topic == SolidlyPoolCreatedTopic
+}
+
+func FactoryPoolStable(topic string) (bool, error) {
+	if len(topic) != 66 || !strings.HasPrefix(topic, "0x") || strings.Trim(topic[2:65], "0") != "" || topic[65] != '0' && topic[65] != '1' {
+		return false, ErrFactoryEvent
+	}
+	return topic[65] == '1', nil
+}
 
 var (
 	ErrFactorySource    = errors.New("INGEST_FACTORY_SOURCE")
@@ -90,6 +118,7 @@ type FactoryCandidate struct {
 	Ordinal          string
 	Fee              uint32
 	TickSpacing      int32
+	Stable           bool `json:",omitempty"`
 	Raw              RawRef
 }
 type CatalogNamespace string
@@ -162,7 +191,7 @@ func NewFactoryDiscovery(options FactoryOptions) (*FactoryDiscovery, error) {
 	}
 	d := &FactoryDiscovery{options: options, sources: map[string]FactorySource{}, verified: map[string]FactoryCandidate{}, online: map[string]PoolAdmission{}, history: map[string]PoolAdmission{}, floors: map[string]CatalogAnchor{}, revoked: map[string]bool{}}
 	for _, s := range options.Sources {
-		if s.Chain == "" || !factoryAddress(s.Address) || s.ProvenanceID == "" || (s.Version != UniswapV2Factory && s.Version != UniswapV3Factory && s.Version != PancakeV2Factory) || s.Until != 0 && s.Until < s.Since {
+		if s.Chain == "" || !factoryAddress(s.Address) || s.ProvenanceID == "" || FactoryCreationTopic(s.Version) == "" || s.Until != 0 && s.Until < s.Since {
 			return nil, ErrFactorySource
 		}
 		s.Address = strings.ToLower(s.Address)
@@ -314,7 +343,7 @@ func (d *FactoryDiscovery) Discover(ctx context.Context, b FactoryBlock) ([]Fact
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if len(log.Topics) == 0 || log.Topics[0] != V2PairCreatedTopic && log.Topics[0] != V3PoolCreatedTopic {
+		if len(log.Topics) == 0 || !IsFactoryCreationTopic(log.Topics[0]) {
 			continue
 		}
 		if log.Removed {
@@ -368,10 +397,9 @@ func (d *FactoryDiscovery) Discover(ctx context.Context, b FactoryBlock) ([]Fact
 }
 func decodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (FactoryCandidate, error) {
 	c := FactoryCandidate{Chain: b.Chain, Factory: s.Address, Version: s.Version, ProvenanceID: s.ProvenanceID, Height: b.Anchor.Height, BlockHash: strings.ToLower(b.Anchor.Hash), TransactionHash: log.TransactionHash, TransactionIndex: log.TransactionIndex, LogIndex: log.LogIndex, Raw: b.Raw}
-	expected := V2PairCreatedTopic
+	expected := FactoryCreationTopic(s.Version)
 	topics := 3
-	if s.Version == UniswapV3Factory {
-		expected = V3PoolCreatedTopic
+	if expected != V2PairCreatedTopic {
 		topics = 4
 	}
 	if log.Topics[0] != expected || len(log.Topics) != topics {
@@ -392,7 +420,13 @@ func decodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (Factor
 	if err != nil || len(data) != 64 {
 		return c, ErrFactoryEvent
 	}
-	if s.Version != UniswapV3Factory {
+	if expected == SolidlyPoolCreatedTopic {
+		c.Stable, err = FactoryPoolStable(log.Topics[3])
+		if err != nil {
+			return c, err
+		}
+	}
+	if expected != V3PoolCreatedTopic {
 		c.Pool, err = wordAddress(data[:32])
 		ordinal := new(big.Int).SetBytes(data[32:])
 		if err != nil || ordinal.Sign() <= 0 {

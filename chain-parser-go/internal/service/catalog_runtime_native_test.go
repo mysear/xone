@@ -56,6 +56,14 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 		fixture := readNativeServiceFixture(t, "base-63467852")
 		f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 		return serveNativeServiceFixture(t, f)
+	case "aerodrome-factory":
+		fixture := readNativeServiceFixture(t, "base-3647441")
+		f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
+	case "velodrome-factory":
+		fixture := readNativeServiceFixture(t, "optimism-109523217")
+		f := nativeServiceFromResults(t, "evm:10", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
 	case "optimism-factory":
 		fixture := readNativeServiceFixture(t, "optimism-160079821")
 		f := nativeServiceFromResults(t, "evm:10", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
@@ -182,6 +190,10 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 	}{
 		"base-factory": {36, 27, 209, "0xce23732520bfac67812d4298a866787e4637490258f266a4c18b4077b68c9c52",
 			"0x33128a8fc17869897dce68ed026d694621f6fdfd", "93777dc499bba92da3df070b3c7bc77a8f428421", ingest.V3PoolCreatedTopic},
+		"aerodrome-factory": {8, 7, 113, "0x913e467aaf17e9bbe2ddfc35b2d35021e48e22df9ad6910d697e6f6a372cc0f2",
+			"0x420dd381b31aef6683db6b902084cb0ffece40da", "cdac0d6c6c59727a65f871236188350531885c43", ingest.SolidlyPoolCreatedTopic},
+		"velodrome-factory": {14, 12, 102, "0xb59b0210adfc75272a0731dd501dd64be37b87e75bad86fed0df7a6ad6e84de8",
+			"0xf1046053aa5682b4f9a81b5481394da16be5ff5a", "f4f2657ae744354baca871e56775e5083f7276ab", ingest.SolidlyPoolCreatedTopic},
 		"optimism-factory": {30, 24, 38, "0xe8b4ff2090c98267e801160783348605b85e7a89a26f8aaab4a0ed25f213039c",
 			"0x1f98431c8ad98523631ae4a59f267346ea31f984", "19ad42fc33e7975bdde67005a6edfbe3a7e85595", ingest.V3PoolCreatedTopic},
 		"polygon-factory": {60, 52, 573, "0x9171e7c14c15da8839cea5a49692f293deff1432391e59588132cd9120205798",
@@ -189,7 +201,7 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 		"bsc-factory": {68, 46, 188, "0x1ba9a7caa2600bf4db6ad4bf33793a655cba5731b257ca1567f079082c5a44d7",
 			"0xca143ce32fe78f1f7019d7d551a6402fc5350c73", "b0c97eb8edc603d8d2c2a767b163f7610d10847b", ingest.V2PairCreatedTopic},
 	}
-	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "base-factory", "optimism-factory", "polygon-factory", "bsc-factory", "polygon-synthetic"} {
+	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "base-factory", "aerodrome-factory", "velodrome-factory", "optimism-factory", "polygon-factory", "bsc-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)
@@ -238,9 +250,12 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 					t.Fatalf("unexpected pool creation transaction: %s", receipt.TransactionHash)
 				}
 				found := false
-				topics, poolOffset := 4, 90
+				topics, poolOffset := 4, 26
 				if event.topic == ingest.V2PairCreatedTopic {
-					topics, poolOffset = 3, 26
+					topics = 3
+				}
+				if event.topic == ingest.V3PoolCreatedTopic {
+					poolOffset = 90
 				}
 				for _, log := range receipt.Logs {
 					if log.LogIndex == event.logIndex && log.Address == event.factory &&

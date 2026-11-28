@@ -19,6 +19,7 @@ type publicFactorySample struct {
 	fee                       uint32
 	tickSpacing               int32
 	poolCodeSHA256            string
+	poolProtocol              string
 }
 
 func TestPublicEthereumFactoryAdmission(t *testing.T) {
@@ -80,6 +81,48 @@ func TestPublicBaseFactoryAdmission(t *testing.T) {
 		pool:           "0x93777dc499bba92da3df070b3c7bc77a8f428421",
 		poolCodeSHA256: "ad73123b8346d41a34b6cbc762395869017857caa3bbbe35cf00e15a05c2b3e8",
 	}})
+}
+
+func TestPublicAerodromeV2FactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live Base mainnet RPC")
+	}
+	testPublicFactoryAdmission(t, "evm:8453", "0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd",
+		[]string{"mainnet.base.org", "base.gateway.tenderly.co"}, []publicFactorySample{{
+			deployment: config.FactoryDeployment{
+				Address: "0x420dd381b31aef6683db6b902084cb0ffece40da", Version: ingest.AerodromeV2Factory,
+				ProvenanceID:                 "aerodrome-v2-base-original",
+				FactoryCodeSHA256:            "103dcf0119df9222aef2686cc14b8377beb9593cd36d0c1f21bc823293044935",
+				PoolCodeSHA256:               "286e41d55e4b2dfea60a0917e82134b7c2922c11a17bd93fa43943c26ef0f7a5",
+				PoolImplementation:           "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+				PoolImplementationCodeSHA256: "20f608a4646c1646912f6051cf6622a6f4cad87bad987324d755f105799788df",
+			},
+			height: 3647441, txIndex: 7, logIndex: 113, ordinal: "121",
+			block: "0xa8a7a8ee9753a39caee8ee229d56d03a32c8ce8ea3f97c84789546523420ec58",
+			tx:    "0x913e467aaf17e9bbe2ddfc35b2d35021e48e22df9ad6910d697e6f6a372cc0f2",
+			pool:  "0xcdac0d6c6c59727a65f871236188350531885c43", poolProtocol: "aerodrome-v2-volatile",
+		}})
+}
+
+func TestPublicVelodromeV2FactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live OP Mainnet RPC")
+	}
+	testPublicFactoryAdmission(t, "evm:10", "0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b",
+		[]string{"optimism.gateway.tenderly.co", "optimism.drpc.org"}, []publicFactorySample{{
+			deployment: config.FactoryDeployment{
+				Address: "0xf1046053aa5682b4f9a81b5481394da16be5ff5a", Version: ingest.VelodromeV2Factory,
+				ProvenanceID:                 "velodrome-v2-optimism-original",
+				FactoryCodeSHA256:            "c8271e0cebe020b6892186a40b8a948058aff8232f2f077a3e6528efaec2d292",
+				PoolCodeSHA256:               "0d8ec699b570e458378e593547d814ae86037f5f895b09963c778325b8b607cc",
+				PoolImplementation:           "0x95885af5492195f0754be71ad1545fe81364e531",
+				PoolImplementationCodeSHA256: "da15bb43edf6258b3b5e6a1a2ff807736b79e213901e9b76bb4851d5fa6835b3",
+			},
+			height: 109523217, txIndex: 12, logIndex: 102, ordinal: "456",
+			block: "0x725f61b92d15c0464b3accc8454b78cead0c0c940e46d70d83d7e3cab3e3f985",
+			tx:    "0xb59b0210adfc75272a0731dd501dd64be37b87e75bad86fed0df7a6ad6e84de8",
+			pool:  "0xf4f2657ae744354baca871e56775e5083f7276ab", poolProtocol: "velodrome-v2-volatile",
+		}})
 }
 
 func TestPublicOptimismFactoryAdmission(t *testing.T) {
@@ -199,6 +242,13 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					if entry.Pool.V2 != nil {
 						code = entry.Pool.V2.CodeSHA256
 					}
+					if entry.Pool.Stable != nil {
+						code = entry.Pool.Stable.CodeSHA256
+						if entry.Pool.Stable.Implementation != sample.deployment.PoolImplementation ||
+							entry.Pool.Stable.ImplementationCodeSHA256 != sample.deployment.PoolImplementationCodeSHA256 {
+							t.Fatal("pool implementation changed")
+						}
+					}
 					if entry.TemplateBinding != nil {
 						code = entry.TemplateBinding.ActualRuntimeSHA256
 					}
@@ -207,6 +257,9 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					}
 					if sample.poolCodeSHA256 != "" && code != sample.poolCodeSHA256 {
 						t.Fatalf("runtime code digest = %s, want %s", code, sample.poolCodeSHA256)
+					}
+					if sample.poolProtocol != "" && (entry.Pool.Protocol != sample.poolProtocol || code != sample.deployment.PoolCodeSHA256) {
+						t.Fatalf("pool model or clone digest differs: %s %s", entry.Pool.Protocol, code)
 					}
 					binding := [3]string{candidate.ID, entry.Admission.StateDigest, code}
 					if firstAdmission == ([3]string{}) {
