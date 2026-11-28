@@ -93,6 +93,24 @@ class HistoricalWindow(unittest.TestCase):
             observation.return_value = (BATCH_METHOD, calls, success)
             self.assertEqual(source.dispatch(calls), success)
 
+    def test_sealed_empty_reply_preserves_failover_and_prefers_success(self):
+        source = ArchiveRPC('source')
+        params = ['0x1', False]
+        method = 'eth_getBlockByNumber'
+        empty = Path('empty.raw')
+        source.add(empty, method, params, b'')
+        self.assertEqual((source.index, source.errors), ({}, 1))
+        with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})) as seal, \
+                patch('replay_beacon_window.rpc_observation', return_value=(method, params, b'')) as observation:
+            self.assertEqual(source.response(method, params), b'')
+            seal.assert_called_once_with(empty, unittest.mock.ANY, 'evm:1')
+            success = b'{"jsonrpc":"2.0","id":1,"result":{"hash":"a","number":"0x1"}}'
+            source.add(Path('success.raw'), method, params, success)
+            observation.return_value = (method, params, success)
+            self.assertEqual(source.response(method, params), success)
+        with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+            source.response(method, ['0x2', False])
+
     def test_checks_stage_digest_and_original_journal_lineage(self):
         start = dict(block=dict(number_or_slot=7, hash='a'), online_generation=1, journal_seq=1)
         end = dict(start, journal_seq=2, block=dict(number_or_slot=8, hash='b', parent_hash='a'))

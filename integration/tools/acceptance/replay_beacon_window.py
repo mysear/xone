@@ -28,13 +28,14 @@ def valid_call_batch(request):
 
 
 class ArchiveRPC(RecordedRPC):
-    """Index reads and rate-limited batches by provider, method and params."""
+    """Index reads and replayable failed replies by provider, method and params."""
     def __init__(self, source, expected_chain='evm:1'):
         super().__init__([])
         self.source = source
         self.expected_chain = expected_chain
         self.index = {}
         self.rate_limited_batches = {}
+        self.empty_replies = {}
         self.errors = 0
         self.served = 0
         self.served_batches = 0
@@ -69,6 +70,11 @@ class ArchiveRPC(RecordedRPC):
         elif (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0' or type(reply.get('id')) is not int
                 or reply['id'] != 1 or 'error' in reply or reply.get('result') is None):
             self.errors += 1
+            if not body:
+                # Retain the missing result so the replay client can fail over.
+                # The archive contains the body, without the HTTP status.
+                key = (method, canonical(params))
+                self.empty_replies[key] = path, None, sha(body)
             return
         key = (method, canonical(params))
         digest = sha(canonical(reply).encode())
@@ -86,7 +92,7 @@ class ArchiveRPC(RecordedRPC):
 
     def response(self, method, params):
         key = (method, canonical(params))
-        record = self.index.get(key) or self.rate_limited_batches.get(key)
+        record = self.index.get(key) or self.rate_limited_batches.get(key) or self.empty_replies.get(key)
         require(record is not None, 'UNRECORDED_RPC_REQUEST')
         path, _, raw_digest = record
         owner, data, identity = sealed_payload(path, FILE_LIMIT, self.expected_chain)
