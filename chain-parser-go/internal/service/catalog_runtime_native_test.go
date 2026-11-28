@@ -82,6 +82,10 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 		fixture := readNativeServiceFixture(t, "bsc-136279663")
 		f := nativeServiceFromResults(t, "evm:56", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 		return serveNativeServiceFixture(t, f)
+	case "bsc-v3-factory":
+		fixture := readNativeServiceFixture(t, "bsc-v3-136279227")
+		f := nativeServiceFromResults(t, "evm:56", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
 	case "polygon-synthetic":
 		fixture := readNativeServiceFixture(t, "polygon-50000144")
 		f := nativeServiceFromResults(t, "evm:137", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
@@ -210,8 +214,10 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 			"0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad", "bfb8a72d418fa1fb10f8bfe984435f9cb50c749c", ingest.V3PoolCreatedTopic},
 		"bsc-factory": {68, 46, 188, "0x1ba9a7caa2600bf4db6ad4bf33793a655cba5731b257ca1567f079082c5a44d7",
 			"0xca143ce32fe78f1f7019d7d551a6402fc5350c73", "b0c97eb8edc603d8d2c2a767b163f7610d10847b", ingest.V2PairCreatedTopic},
+		"bsc-v3-factory": {59, 37, 120, "0xc06ac7f376f2c05d174decdbf0ad01fcc2b7a8262389a0a7650925750bfe2b17",
+			"0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865", "1a75c76c3eafdfa62fc7dc4e58121134e50e25d9", ingest.V3PoolCreatedTopic},
 	}
-	for _, name := range []string{"avalanche-current", "avalanche-factory", "arbitrum-current", "arbitrum-factory", "ethereum-factory", "ethereum-v2-factory", "base-factory", "aerodrome-factory", "velodrome-factory", "optimism-factory", "polygon-factory", "bsc-factory", "polygon-synthetic"} {
+	for _, name := range []string{"avalanche-current", "avalanche-factory", "arbitrum-current", "arbitrum-factory", "ethereum-factory", "ethereum-v2-factory", "base-factory", "aerodrome-factory", "velodrome-factory", "optimism-factory", "polygon-factory", "bsc-factory", "bsc-v3-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)

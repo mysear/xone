@@ -33,6 +33,7 @@ func TestOfficialV3TemplateFactoryAndGenesisAreFrozen(t *testing.T) {
 func TestOfficialV3TemplateIsTheOnlyPoolHashException(t *testing.T) {
 	known := officialV3Deployments["evm:1"]
 	profile := &V3PoolTemplateConfig{Profile: OfficialUniswapV3Pool076}
+	pancake := &V3PoolTemplateConfig{Profile: OfficialPancakeV3BSCPool076}
 	for _, test := range []struct {
 		name, chain, version, factory, factoryCode, poolCode string
 		profile                                              *V3PoolTemplateConfig
@@ -47,6 +48,10 @@ func TestOfficialV3TemplateIsTheOnlyPoolHashException(t *testing.T) {
 		{"unknown-factory", "evm:1", "uniswap-v3", "0x0000000000000000000000000000000000000001", known.FactoryCodeSHA256, "", profile, false},
 		{"unknown-code", "evm:1", "uniswap-v3", known.Factory, OfficialV3RuntimeTemplateSHA256, "", profile, false},
 		{"invalid-extra-pin", "evm:1", "uniswap-v3", known.Factory, known.FactoryCodeSHA256, "invalid", profile, false},
+		{"bsc-pancake", "evm:56", "pancake-v3", pancakeV3BSCDeployment.Factory, pancakeV3BSCDeployment.FactoryCodeSHA256, "", pancake, true},
+		{"pancake-wrong-chain", "evm:1", "pancake-v3", pancakeV3BSCDeployment.Factory, pancakeV3BSCDeployment.FactoryCodeSHA256, "", pancake, false},
+		{"pancake-wrong-version", "evm:56", "uniswap-v3", pancakeV3BSCDeployment.Factory, pancakeV3BSCDeployment.FactoryCodeSHA256, "", pancake, false},
+		{"pancake-no-profile", "evm:56", "pancake-v3", pancakeV3BSCDeployment.Factory, pancakeV3BSCDeployment.FactoryCodeSHA256, OfficialPancakeV3BSCRuntimeTemplateSHA256, nil, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			err := ValidateFactoryPoolCode(test.chain, test.version, test.factory, test.factoryCode, test.poolCode, test.profile)

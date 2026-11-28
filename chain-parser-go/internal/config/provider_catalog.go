@@ -87,7 +87,7 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 			if s.TickWordRadius != 0 || s.MaxInitializedTicks != 0 || s.MaxSteps != 0 {
 				return errors.New("DYNAMIC_CATALOG_VERSION_INVALID")
 			}
-		case "uniswap-v3":
+		case "uniswap-v3", "pancake-v3":
 			if s.TickWordRadius > 32 || s.MaxInitializedTicks == 0 || s.MaxInitializedTicks > 65536 || s.MaxSteps == 0 || s.MaxSteps > 100000 {
 				return errors.New("DYNAMIC_CATALOG_V3_BUDGET_INVALID")
 			}

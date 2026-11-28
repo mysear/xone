@@ -33,6 +33,43 @@ type v3RuntimeFixture struct {
 	Pools          []v3RealPool `json:"pools"`
 }
 
+func TestPancakeV3BSCRuntimeBindsEveryImmutableAndMetadata(t *testing.T) {
+	fixture := readNativeServiceFixture(t, "bsc-v3-136279227")
+	var runtime string
+	if err := json.Unmarshal(fixture["pool_runtime"], &runtime); err != nil {
+		t.Fatal(err)
+	}
+	maximum, err := v3MaxLiquidity(50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, err := v3BindingsFromStrings("0x1a75c76c3eafdfa62fc7dc4e58121134e50e25d9",
+		"0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865", "0xaecd070d8d280d73f38e7bd3a0ec69f9b7afa67a",
+		"0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c", "2500", "50", maximum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := config.V3PoolTemplateConfig{Profile: config.OfficialPancakeV3BSCPool076}
+	actual, err := verifyOfficialV3Runtime(profile, runtime, bindings)
+	if err != nil || actual != "15e96c3579d4add05f8f1ba2577f67bc44d16f110c595c2d1b6f98cf8f510487" {
+		t.Fatal(actual, err)
+	}
+	for _, offset := range []int{0, 8694 + 31, 8735 + 31, pancakeV3BSCRuntimeBytes - 3} {
+		code, err := hex.DecodeString(runtime[2:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		code[offset] ^= 1
+		if _, err := verifyOfficialV3Runtime(profile, "0x"+hex.EncodeToString(code), bindings); !errors.Is(err, errV3Template) {
+			t.Fatalf("accepted altered runtime at offset %d: %v", offset, err)
+		}
+	}
+	bindings.Fee++
+	if _, err := verifyOfficialV3Runtime(profile, runtime, bindings); !errors.Is(err, errV3Template) {
+		t.Fatalf("accepted a different creation fee: %v", err)
+	}
+}
+
 func officialV3Fixture(t *testing.T) v3RuntimeFixture {
 	t.Helper()
 	var fixture v3RuntimeFixture

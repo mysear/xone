@@ -177,6 +177,9 @@ func verifyOfficialV3Runtime(profile config.V3PoolTemplateConfig, observed strin
 	if err := b.validate(); err != nil {
 		return "", err
 	}
+	if profile.Profile == config.OfficialPancakeV3BSCPool076 {
+		return verifyPancakeV3BSCRuntime(observed, b)
+	}
 	if !strings.HasPrefix(observed, "0x") || len(observed) != 2+2*officialV3RuntimeBytes {
 		return "", errV3Template
 	}
@@ -304,6 +307,14 @@ type V3TemplateBinding struct {
 }
 
 func officialV3Binding(profile config.V3PoolTemplateConfig, deployment config.V3TemplateDeployment, actual string) *V3TemplateBinding {
+	if profile.Profile == config.OfficialPancakeV3BSCPool076 {
+		return &V3TemplateBinding{
+			Profile: profile.Profile, RuntimeTemplateSHA256: deployment.TemplateSHA256,
+			ActualRuntimeSHA256: actual, CompilerSHA256: config.OfficialV3CompilerSHA256,
+			CompilerInputSHA256: pancakeV3BSCCompilerInputSHA256, PoolSourceSHA256: pancakeV3BSCPoolSourceSHA256,
+			FactorySourceSHA256: deployment.SourceSHA256,
+		}
+	}
 	return &V3TemplateBinding{Profile: profile.Profile, RuntimeTemplateSHA256: config.OfficialV3RuntimeTemplateSHA256, ActualRuntimeSHA256: actual, CompilerSHA256: config.OfficialV3CompilerSHA256, CompilerInputSHA256: officialV3CompilerInputSHA256, PoolSourceSHA256: officialV3PoolSourceSHA256, NoDelegateSourceSHA256: officialV3NoDelegateSourceSHA256, FactorySourceSHA256: deployment.SourceSHA256}
 }
 
@@ -313,7 +324,7 @@ func (r *CatalogRuntime) officialTemplatePoolCounts() (verified, total int) {
 	for _, entry := range r.online.Entries {
 		total++
 		binding := entry.TemplateBinding
-		if binding == nil || entry.Config.V3 == nil || entry.Pool.V3 == nil || entry.Admission.Candidate.Version != ingest.UniswapV3Factory {
+		if binding == nil || entry.Config.V3 == nil || entry.Pool.V3 == nil {
 			continue
 		}
 		source, err := r.deployment(entry.Admission.Candidate.Factory)

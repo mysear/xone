@@ -23,6 +23,7 @@ const (
 	UniswapV2Factory            = "uniswap-v2"
 	UniswapV3Factory            = "uniswap-v3"
 	PancakeV2Factory            = "pancake-v2"
+	PancakeV3Factory            = "pancake-v3"
 	AerodromeV2Factory          = "aerodrome-v2"
 	VelodromeV2Factory          = "velodrome-v2"
 	V2PairCreatedSignature      = "PairCreated(address,address,address,uint256)"
@@ -37,7 +38,7 @@ func FactoryCreationTopic(version string) string {
 	switch version {
 	case UniswapV2Factory, PancakeV2Factory:
 		return V2PairCreatedTopic
-	case UniswapV3Factory:
+	case UniswapV3Factory, PancakeV3Factory:
 		return V3PoolCreatedTopic
 	case AerodromeV2Factory, VelodromeV2Factory:
 		return SolidlyPoolCreatedTopic

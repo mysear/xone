@@ -24,6 +24,8 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 	switch s.Version {
 	case ingest.UniswapV3Factory:
 		data = "0x22afcccb" + fmt.Sprintf("%064x", 3000)
+	case ingest.PancakeV3Factory:
+		data = "0x22afcccb" + fmt.Sprintf("%064x", 2500)
 	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory:
 		data = "0xefde4e64" // allPoolsLength()
 	}
@@ -116,7 +118,7 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 			ExpectedFactory:                  s.Address,
 			ExpectedFactoryCodeSHA256:        s.FactoryCodeSHA256,
 		}
-	case ingest.UniswapV3Factory:
+	case ingest.UniswapV3Factory, ingest.PancakeV3Factory:
 		data = "0x1698ee82" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:] + fmt.Sprintf("%064x", c.Fee)
 		poolConfig.FeeNumerator = uint64(c.Fee)
 		poolConfig.FeeDenominator = 1000000
@@ -158,7 +160,7 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	if pool.PoolID != c.Pool || pool.Token0 != c.Token0 || pool.Token1 != c.Token1 || pool.Protocol != poolConfig.Protocol {
 		return fail(ingest.ErrFactoryAdmission)
 	}
-	if c.Version == ingest.UniswapV3Factory && (pool.V3 == nil || pool.FeeNumerator != uint64(c.Fee) || pool.V3.TickSpacing != c.TickSpacing) {
+	if poolConfig.V3 != nil && (pool.V3 == nil || pool.FeeNumerator != uint64(c.Fee) || pool.V3.TickSpacing != c.TickSpacing) {
 		return fail(ingest.ErrFactoryAdmission)
 	}
 	if err = pool.Validate(); err != nil {

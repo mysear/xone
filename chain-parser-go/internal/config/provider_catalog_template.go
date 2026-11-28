@@ -8,7 +8,9 @@ import (
 )
 
 const OfficialUniswapV3Pool076 = "uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul"
+const OfficialPancakeV3BSCPool076 = "pancake-v3-bsc-solc-0.7.6-400-istanbul"
 const OfficialV3RuntimeTemplateSHA256 = "3ef71385c2a22b945bead7904f24b25db877de9db51d1401f2f9daea07ea5c0c"
+const OfficialPancakeV3BSCRuntimeTemplateSHA256 = "c0cf8a5b576a703a6425c06dd87dabb99629129bf7bb83e33bd3520172f4a605"
 const OfficialV3CompilerSHA256 = "b94e69dfb056b3e26080f805ab43b668afbc0ac70bf124bfb7391ecfc0172ad2"
 
 // V3PoolTemplateConfig selects a built-in reviewed source/compiler profile. It
@@ -22,7 +24,7 @@ func (c *V3PoolTemplateConfig) Validate() error {
 	if c == nil {
 		return nil
 	}
-	if c.Profile != OfficialUniswapV3Pool076 {
+	if c.Profile != OfficialUniswapV3Pool076 && c.Profile != OfficialPancakeV3BSCPool076 {
 		return errors.New("V3_TEMPLATE_PROFILE_UNREVIEWED")
 	}
 	return nil
@@ -64,13 +66,30 @@ func (c V3PoolTemplateConfig) Deployment(chain, genesis, factory, code string) (
 	if err := c.Validate(); err != nil {
 		return V3TemplateDeployment{}, err
 	}
-	d, ok := officialV3Deployments[chain]
+	d, ok := c.deploymentForChain(chain)
 	if !ok || genesis != d.Genesis || factory != d.Factory || code != d.FactoryCodeSHA256 {
 		return V3TemplateDeployment{}, errors.New("V3_TEMPLATE_DEPLOYMENT_UNREVIEWED")
 	}
 	d.Chain = chain
-	d.TemplateSHA256 = OfficialV3RuntimeTemplateSHA256
 	return d, nil
+}
+
+func (c V3PoolTemplateConfig) deploymentForChain(chain string) (V3TemplateDeployment, bool) {
+	if c.Profile == OfficialPancakeV3BSCPool076 {
+		return pancakeV3BSCDeployment, chain == "evm:56"
+	}
+	d, ok := officialV3Deployments[chain]
+	d.TemplateSHA256 = OfficialV3RuntimeTemplateSHA256
+	return d, ok
+}
+
+var pancakeV3BSCDeployment = V3TemplateDeployment{
+	Genesis:           "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b",
+	Factory:           "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
+	FactoryCodeSHA256: "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00",
+	SourceSHA256:      "2873b2dbdb7627bca13ad8183f632753f12421f6dea16b89bba91dfffd3017a2",
+	TemplateSHA256:    OfficialPancakeV3BSCRuntimeTemplateSHA256,
+	DeploymentHeight:  26956207,
 }
 
 var officialV3Deployments = map[string]V3TemplateDeployment{
@@ -87,15 +106,22 @@ var officialV3Deployments = map[string]V3TemplateDeployment{
 // a supplied hash remains an additional strict constraint on that one instance.
 func ValidateFactoryPoolCode(chain, version, factory, factoryCode, poolCode string, template *V3PoolTemplateConfig) error {
 	if template == nil {
+		if version == "pancake-v3" {
+			return errors.New("V3_TEMPLATE_PROFILE_UNREVIEWED")
+		}
 		if !catalogHex(poolCode, 32, false) {
 			return errors.New("DYNAMIC_CATALOG_POOL_CODE_REQUIRED")
 		}
 		return nil
 	}
-	if version != "uniswap-v3" {
+	if err := template.Validate(); err != nil {
+		return err
+	}
+	if (version != "uniswap-v3" || template.Profile != OfficialUniswapV3Pool076) &&
+		(version != "pancake-v3" || template.Profile != OfficialPancakeV3BSCPool076) {
 		return errors.New("V3_TEMPLATE_PROTOCOL_REQUIRED")
 	}
-	d, ok := officialV3Deployments[chain]
+	d, ok := template.deploymentForChain(chain)
 	if !ok {
 		return errors.New("V3_TEMPLATE_DEPLOYMENT_UNREVIEWED")
 	}

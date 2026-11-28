@@ -269,6 +269,22 @@ CASES = {
     ),
 }
 
+CASES['bsc-v3'] = replace(
+    CASES['bsc-single-source'],
+    creation_height=136279227, creation_hash='0x187e3e1cc649fed33246d4a9100cb26b0d5b179b369fec6d9fc2bbd38bebd1d0',
+    probe_height=136279226, probe_hash='0xba1726ed1f1e94929973df87f618f31a9df25de49e93a75437d72fb84057ee15',
+    quote_height=136279227, quote_hash='0x187e3e1cc649fed33246d4a9100cb26b0d5b179b369fec6d9fc2bbd38bebd1d0',
+    factory=dict(address='0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865', version='pancake-v3',
+                 provenance_id='pancake-v3-bsc-original', since=26956207,
+                 factory_code_sha256='d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00',
+                 tick_word_radius=1, max_initialized_ticks=128, max_steps=256,
+                 pool_template=dict(profile='pancake-v3-bsc-solc-0.7.6-400-istanbul')),
+    new_pool='0x1a75c76c3eafdfa62fc7dc4e58121134e50e25d9',
+    new_token='0xaecd070d8d280d73f38e7bd3a0ec69f9b7afa67a',
+    forward_amount='10109165993732991900', reverse_amount='357556270319612',
+    admitted_pool_count=1,
+)
+
 
 def proxy(stack, source, current_height):
     class Handler(BaseHTTPRequestHandler):
@@ -460,11 +476,11 @@ if __name__ == '__main__':
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     opts = args.parse_args()
-    if opts.case == 'bsc':
-        primary = CASES['bsc-single-source']
+    if opts.case in ('bsc', 'bsc-v3'):
+        primary = CASES['bsc-single-source' if opts.case == 'bsc' else opts.case]
         witness = os.environ.get('XONE_BSC_WITNESS_RPC', '').strip()
         if not witness or witness in primary.sources:
-            args.error('--case bsc requires a distinct archival XONE_BSC_WITNESS_RPC')
+            args.error(f'--case {opts.case} requires a distinct archival XONE_BSC_WITNESS_RPC')
         case = replace(primary, sources=(*primary.sources, witness))
     else:
         case = CASES[opts.case]
