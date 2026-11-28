@@ -440,7 +440,13 @@ func TestSlowChainCloseCancelsRPCWithoutLatePublish(t *testing.T) {
 					}
 					start := run.begin(func() error { return run.s.Start(run.ctx) })
 					isolatedRPCArrival(t, gate)
-					isolatedRPCWait(t, start.done, "healthy chain could not complete startup while another source was blocked")
+					// Allow durable raw capture and baseline writes under the race detector.
+					// The blocked source still has a separate 60-second RPC deadline.
+					select {
+					case <-start.done:
+					case <-time.After(8 * time.Second):
+						t.Fatal("healthy chain could not complete startup while another source was blocked")
+					}
 					if start.err != nil {
 						t.Fatal(start.err)
 					}

@@ -64,7 +64,14 @@ func TestEnsurePoolScopeUsesCurrentCompleteGenerationAndRejectsInvalidScopes(t *
 	for _, v := range []struct {
 		body string
 		code int
-	}{{body([]string{"0x0000000000000000000000000000000000000001"}, current.Reference.OnlineGeneration), 404}, {body([]string{id, id}, current.Reference.OnlineGeneration), 400}, {body([]string{}, current.Reference.OnlineGeneration), 400}, {body([]string{id}, current.Reference.OnlineGeneration+1), 409}, {`{"pool_ids":[],"unknown":true}`, 400}, {good + `{}`, 400}} {
+	}{
+		{body([]string{"0x000000000000000000000000000000000000dead"}, current.Reference.OnlineGeneration), 404},
+		{body([]string{id, id}, current.Reference.OnlineGeneration), 400},
+		{body([]string{}, current.Reference.OnlineGeneration), 400},
+		{body([]string{id}, current.Reference.OnlineGeneration+1), 409},
+		{`{"pool_ids":[],"unknown":true}`, 400},
+		{good + `{}`, 400},
+	} {
 		if c := request(v.body, true); c != v.code {
 			t.Fatalf("body %s expected %d got%d", v.body, v.code, c)
 		}
