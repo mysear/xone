@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict six-case declaration and offline normal-process replay entry point.
+"""Validate the declared EVM cases and replay them through normal processes offline.
 
 Saved flags never make the declared scope qualified. --replay executes MPT
 getters and normal binaries again, with no public network or typed baselines.
@@ -16,7 +16,7 @@ from r01_public_catalog_evm_normal import BASE,IDS,execute,validate_probe,valida
 
 def scope_errors(required,entries):
     want=[r['id'] for r in required];got=[r['id'] for r in entries];errors=[]
-    if len(want)!=6 or set(want)!=IDS:errors.append('NORMAL_EXPECTED_SIX_SCOPE')
+    if len(want)!=len(IDS) or set(want)!=IDS:errors.append('NORMAL_EXPECTED_DECLARED_SCOPE')
     if len(got)!=len(set(got)):errors.append('NORMAL_DUPLICATE_CASE')
     errors.extend('NORMAL_MISSING_CASE:'+x for x in sorted(set(want)-set(got)))
     errors.extend('NORMAL_UNDECLARED_CASE:'+x for x in sorted(set(got)-set(want)))
@@ -61,7 +61,20 @@ def evaluate(required,entries,replay_directory=None,parser_bin=None,router_bin=N
             results.append({'id':id_,'chain':row['chain'],'anchor':row['anchor'],'status':'QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' if positive else 'NOT_QUALIFIED','reason':reason,'amount_in':amount,'router_pool_gross':q.get('grossBuyAmount'),'original_VM_recipient_token_delta':str(delta),'additional_getter_MPT_bound':not reject,'getter_calls':len(probe['calls']),'after_chain_fees':bound['quantities']['after_chain_fees'],'normal_report':bound['normal_process_report'],'bound_report':entry['bound_report'],'runtime_reexecuted_in_this_acceptance':bool(replay_directory),'production_Router_build_execution_verified':False})
         except (ValueError,KeyError,TypeError,OSError,StopIteration) as e:errors.append(id_+':'+str(e))
     require(len(binary_pairs)<=1,'NORMAL_STAGE_BINARY_SET_CHANGED')
-    return {'schema_version':4,'structurally_valid':not errors,'errors':errors,'declared_cases':6,'observed_positive':sum(r['status']=='QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' for r in results),'observed_rejected':sum(r['status']=='NOT_QUALIFIED' for r in results),'qualified_declared_scope':bool(replay_directory) and not errors and len(results)==6 and all(r['status']=='QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' for r in results),'runtime_reexecuted_in_this_acceptance':bool(replay_directory),'qualification_boundary':'six exact-input original-runtime getter MPT -> normal Go -> normal Rust quote comparisons; HTTP development journal; no current production freshness, native SPEC3, production Router build, after-chain-fees or full R01 claim','full_R01_qualified':False,'entries':results}
+    positive_count = sum(row['status'] == 'QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' for row in results)
+    return {
+        'schema_version': 4,
+        'structurally_valid': not errors,
+        'errors': errors,
+        'declared_cases': len(expected),
+        'observed_positive': positive_count,
+        'observed_rejected': sum(row['status'] == 'NOT_QUALIFIED' for row in results),
+        'qualified_declared_scope': bool(replay_directory) and not errors and positive_count == len(expected),
+        'runtime_reexecuted_in_this_acceptance': bool(replay_directory),
+        'qualification_boundary': 'Fixed-block exact-input comparisons with original-runtime MPT getters, normal Go Parser and normal Rust Router using the HTTP development journal',
+        'full_R01_qualified': False,
+        'entries': results,
+    }
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--index',type=Path,default=BASE/'normal-results-index.json');p.add_argument('--replay-directory',type=Path);p.add_argument('--parser-bin',type=Path);p.add_argument('--router-bin',type=Path);p.add_argument('--out',type=Path,required=True);p.add_argument('--require-qualified',action='store_true');a=p.parse_args()

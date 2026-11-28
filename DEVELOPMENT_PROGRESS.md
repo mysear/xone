@@ -484,6 +484,7 @@
 - Raydium CPMM、CLMM 和 Orca 执行银行生成器可显式读取上述新快照和正常进程结果。SBF 清单可单独生成银行，也可从指定目录读取当前执行准备结果。七组本地夹具的 Integration 与 Router 副本逐字节一致。Orca 和 Orca Adaptive 各 7 项执行回归通过。CLMM 基础和高级池的账户篡改回归通过，挂单数量变化按当前执行准备契约拒绝为 `QUOTE_STATE_CHANGED`。
 - 对齐 Rust Parser 与 Router 的共享状态模型、配置及 Kafka 传输。Rust Parser 的三个 crate 共 250 项测试通过，12 项依赖外部夹具的测试按原配置跳过。
 - 用回采结果和留存原件重建 EVM 回执语料的本地清单，共 150 个条目。EthereumJS 复核九个正例回执根、两个公开反例、四组原生交易体和三组 Avalanche 结算窗口。Go 回执及原生承诺 race 回归通过。统一契约检查新增清单字节数和摘要校验，双副本同时改写的负例已确认拒绝。隔离复验从 Git 读取工作区已删除的跟踪夹具后，已越过回执语料检查。Current V2 的两套固定输入仍待恢复。
+- EVM 正常进程验收按声明的用例 ID 核对成员并计算通过数，移除扩入 Ethereum V2/V3 前遗留的六项限制。当前八项声明及缺项、重复和越界反例已通过定向测试。完整重放仍需要原 `stage-scope.json`、索引及 `sealed-inputs.json`。
 - 从另 33 个公开 finalized 区块重放 863 条 Loader Write，恢复 Pump Fee ProgramData（升级 slot 456,132,171）。完整账户和 SBF 均匹配固定摘要。
 - 从公开 finalized RPC 的 137 个区块按区块内交易顺序重放 Loader Write，恢复 Pump Bonding（升级 slot 458,921,440）与 Pump AMM（升级 slot 458,921,517）的 ProgramData。两份完整账户和其中的 SBF 均匹配既有 SHA-256。另保留已核对的 5 份 Program 与 FeeConfig 账户。
 - 恢复 Meteora DLMM 预言机环形缓冲区、未缓存价格与费率边界的原程序证据及两份报价夹具。固定 SBF 执行 25 例，23 例验证实际付款及收款，2 例验证拒绝后账户状态回滚。独立证据检查和 Router 两项差分均通过。
