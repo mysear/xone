@@ -1,13 +1,16 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -372,4 +375,186 @@ func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chai
 	if live.ValidateFrozen(ctx, selection.Frozen) == nil {
 		t.Fatal("retired LM scope is still valid")
 	}
+	if binary := os.Getenv("XONE_BSC_LM_ROUTER"); staged && binary != "" {
+		testCatalogPancakeLmRouter(t, binary, svc, candidate, updated.Reference)
+	}
+}
+
+func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candidate ingest.FactoryCandidate, snapshot domain.SnapshotRef) {
+	t.Helper()
+	const token = "pancake-bsc-fixed-block-router-test-token"
+	svc.cfg.Token = token
+	parser := httptest.NewServer(svc.Handler())
+	defer parser.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	request := func(url string, body any, authenticated bool) (int, []byte, error) {
+		method := http.MethodGet
+		var raw []byte
+		if body != nil {
+			method = http.MethodPost
+			var err error
+			raw, err = json.Marshal(body)
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(raw))
+		if err != nil {
+			return 0, nil, err
+		}
+		if authenticated {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer res.Body.Close()
+		raw, err = io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return res.StatusCode, raw, err
+	}
+	chain := snapshot.Block.ChainKey
+	scopeURL := parser.URL + "/internal/chains/" + chain + "/ensure-pool-scope"
+	for _, check := range []struct {
+		generation uint64
+		auth       bool
+		status     int
+	}{
+		{snapshot.OnlineGeneration, false, http.StatusUnauthorized},
+		{snapshot.OnlineGeneration - 1, true, http.StatusConflict},
+		{snapshot.OnlineGeneration, true, http.StatusOK},
+	} {
+		code, raw, err := request(scopeURL, map[string]any{
+			"pool_ids": []string{candidate.Pool}, "expected_online_generation": check.generation,
+		}, check.auth)
+		if err != nil || code != check.status {
+			t.Fatalf("ensure scope got %d, want %d: %s (%v)", code, check.status, raw, err)
+		}
+		if code == http.StatusOK {
+			var scope struct {
+				Ready bool               `json:"ready"`
+				Ref   domain.SnapshotRef `json:"snapshot_ref"`
+			}
+			if err := json.Unmarshal(raw, &scope); err != nil || !scope.Ready || scope.Ref != snapshot {
+				t.Fatalf("unexpected scope: %s (%v)", raw, err)
+			}
+		}
+	}
+	routerDir, err := filepath.Abs("../../../dex-router")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(routerDir, "config", "config-test.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	api := cfg["api"].(map[string]any)
+	api["listen"], api["auth_token"] = listen, token
+	journal := cfg["journal"].(map[string]any)
+	journal["source_urls"] = []string{parser.URL}
+	journal["source_auth_tokens"] = map[string]string{parser.URL: token}
+	cfg["chains"] = []map[string]any{{
+		"key": chain, "owner_service": snapshot.OwnerService, "assignment_version": snapshot.OwnerAssignmentVersion,
+		"genesis_hash": svc.cfg.Config.Chains[0].Genesis, "rpc_urls": []string{}, "pools": []any{},
+		"confirmation_tag": "latest", "auto_reorg_window": 8,
+	}}
+	dir := t.TempDir()
+	cfg["state"].(map[string]any)["path"] = filepath.Join(dir, "state")
+	cfg["history"].(map[string]any)["enabled"] = false
+	configPath := filepath.Join(dir, "router.json")
+	raw, err = json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, binary, "--config", configPath)
+	cmd.Dir = routerDir
+	var log bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &log, &log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	defer func() {
+		cancel()
+		<-done
+		if t.Failed() {
+			t.Log(log.String())
+		}
+	}()
+	router := "http://" + listen
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var options struct {
+			Chains []struct {
+				Ready bool               `json:"ready"`
+				Ref   domain.SnapshotRef `json:"snapshotRef"`
+			} `json:"chains"`
+		}
+		code, raw, err := request(router+"/v1/quote-options", nil, true)
+		if err == nil && code == http.StatusOK && json.Unmarshal(raw, &options) == nil &&
+			len(options.Chains) == 1 && options.Chains[0].Ready && options.Chains[0].Ref == snapshot {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("router exited before reaching the new generation: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("router did not reach the new generation: %d %s (%v)", code, raw, err)
+		case <-ticker.C:
+		}
+	}
+	quote := func(sell, buy, amount string) string {
+		code, raw, err := request(router+"/v1/quote", map[string]any{
+			"chainKey": chain, "kind": "EXACT_IN", "sellToken": sell, "buyToken": buy, "sellAmount": amount,
+			"slippageBps": 50, "verification": "FAST", "constraints": map[string]int{"maxHops": 1},
+		}, true)
+		var result struct {
+			Amount   string             `json:"grossBuyAmount"`
+			Estimate bool               `json:"estimateOnly"`
+			Ref      domain.SnapshotRef `json:"snapshotRef"`
+			Routes   []struct {
+				Path struct {
+					Tokens []string `json:"tokens"`
+					Edges  []struct {
+						Pool string `json:"pool_id"`
+					} `json:"edges"`
+				} `json:"path"`
+			} `json:"routes"`
+		}
+		if err != nil || code != http.StatusOK || json.Unmarshal(raw, &result) != nil ||
+			result.Ref != snapshot || !result.Estimate || result.Amount == "" || result.Amount == "0" ||
+			len(result.Routes) != 1 || !reflect.DeepEqual(result.Routes[0].Path.Tokens, []string{sell, buy}) ||
+			len(result.Routes[0].Path.Edges) != 1 || result.Routes[0].Path.Edges[0].Pool != candidate.Pool {
+			t.Fatalf("invalid router quote %s to %s: %d %.4000s (%v)", sell, buy, code, raw, err)
+		}
+		return result.Amount
+	}
+	forward := quote(candidate.Token1, candidate.Token0, "100000000000000")
+	if forward != "55536458068512518" {
+		t.Fatalf("pool output %s differs from the original runtime recipient delta", forward)
+	}
+	reverse := quote(candidate.Token0, candidate.Token1, forward)
+	if reverse != "99900024681635" {
+		t.Fatalf("unexpected reverse quote: %s", reverse)
+	}
+	t.Logf("fixed block forward output %s, reverse output %s", forward, reverse)
 }
