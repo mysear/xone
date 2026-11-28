@@ -303,6 +303,78 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestNativePancakeBscLmHistory(t *testing.T) {
+	const pool = "0x36696169c63e42cd08ce11f5deebbcebae652050"
+	type historyBlock struct {
+		height        uint64
+		hash, pointer string
+		receipts      int
+	}
+	rows := []historyBlock{
+		{26970848, "0xc4264785a6b7e87fd2eae9b579a9668e53d5306510a2b59926147fbe3a4d15d1", "0000000000000000000000000000000000000000", 140},
+		{29238255, "0x316e991529944e52844cae54875aec3394195f72627b24f827f28a280955d623", "841382c950a9d3b369520ddba38faa84a2aba24f", 177},
+		{29238256, "0x0d672da7b0ce2e296d9c4ad9e61104eb13a75a18bf7be25c8903b5f063b62f1a", "4d67dc640f5327d0e1c7c6537ed8542aaf46cf99", 122},
+	}
+	for i, row := range rows {
+		t.Run(fmt.Sprint(row.height), func(t *testing.T) {
+			fixture := readNativeServiceFixture(t, fmt.Sprintf("bsc-pancake-lm-%d", row.height))
+			var pointer string
+			if err := json.Unmarshal(fixture["lm_pool"], &pointer); err != nil || pointer != "0x"+strings.Repeat("0", 24)+row.pointer {
+				t.Fatalf("LM pointer observation: %s %v", pointer, err)
+			}
+			f := serveNativeServiceFixture(t, nativeServiceFromResults(t, "evm:56", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"]))
+			ctx := context.Background()
+			a := evm.Adapter{Client: f.client, Chain: f.chain}
+			block, err := a.Block(ctx, fmt.Sprintf("0x%x", row.height))
+			if err != nil || block.Hash != row.hash || i == 2 && block.ParentHash != rows[1].hash {
+				t.Fatalf("historical block identity: %s %v", block.Hash, err)
+			}
+			block, receipts, err := a.ReadQualifiedReceipts(ctx, block, false)
+			if err != nil || len(receipts) != row.receipts {
+				t.Fatalf("native receipts: %d %v", len(receipts), err)
+			}
+			runtime := nativeServiceCatalog(t, f)
+			proof := factoryHTTPProof{Header: block, Receipts: receipts}
+			raw, err := json.Marshal(proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &proof); err != nil {
+				t.Fatal(err)
+			}
+			verified, err := runtime.projectHTTPProofContext(ctx, proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch i {
+			case 0:
+				const factory = "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865"
+				r := verified.Receipts[84]
+				if r.TransactionHash != "0xbed617f015bfb62692bee94b023a77ccfce4d7f8dc7e1ec0fdd38609cc08de91" {
+					t.Fatal("creation transaction missing")
+				}
+				for _, log := range r.Logs {
+					if log.Address == factory && log.LogIndex == 165 && len(log.Topics) == 4 && log.Topics[0] == ingest.V3PoolCreatedTopic && strings.HasSuffix(log.Data, pool[2:]) {
+						return
+					}
+				}
+				t.Fatal("V3 pool creation log missing")
+			case 2:
+				r := verified.Receipts[60]
+				if r.TransactionHash != "0xd802e45197ff28c19ae20dfa696e2a8d800af3a38576250d8077d384ce4dcfe9" {
+					t.Fatal("LM migration transaction missing")
+				}
+				for _, log := range r.Logs {
+					if log.Address == pool && log.LogIndex == 186 && len(log.Topics) == 1 && log.Topics[0] == "0x29983690a85a11696ce8a357993744f8d5a74fde14653e517cc2f8608a7235e9" && log.Data == pointer {
+						return
+					}
+				}
+				t.Fatal("LM migration log missing")
+			}
+		})
+	}
+}
 func TestNativeFactoryActualPublicRejectsWrongSuccessorAndAffectedSystem(t *testing.T) {
 	for _, name := range []string{"avalanche-current", "avalanche-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
