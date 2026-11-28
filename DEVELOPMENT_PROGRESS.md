@@ -589,6 +589,8 @@
 
 - 2026-11-29 在 Base 高度 63,467,852 完成 Uniswap V3 新池双源准入。Base 官方 RPC 与 Tenderly 分别验证原生区块及 36 条回执，从交易索引 27、日志索引 209 发现池 `0x93777dc499bba92da3df070b3c7bc77a8f428421`。两个目录分别验证工厂代码、官方 V3 池模板及池状态，得到一致候选 ID、代码摘要和状态摘要 `0xca480bcdef899641bc18c19246c1c1ad4eca0f820e290ef61f93e454efa8b884`，关停并重开后均重新验收通过。dRPC 首次重验时返回 HTTP 429，本次通过记录采用 Tenderly 作为第二来源。独立故障域和生产持续吞吐待验收。在 `chain-parser-go` 运行 `XONE_PUBLIC_EVM_FACTORY=1 go test -timeout=5m -count=1 -v ./internal/service -run '^TestPublicBaseFactoryAdmission$'` 可复验。 [双源验收](chain-parser-go/internal/service/catalog_runtime_public_test.go)
 
+- Base 固定区块及 36 条回执已保存为 [离线样本](chain-parser-go/test/fixtures/native-catalog-replay/base-63467852.json.gz)，来自 Tenderly。解压后 SHA-256 为 `9fc3fe6f76fc94fba7a3745f2fddae6923928ec88726b1879e7c16efe6700d06`。Go 原生读取和归档回放复核第 27 笔交易的工厂事件，离线竞态回归通过。样本池在创建块的活跃流动性为 0，实际双向报价验收需要另取有流动性的 Base 新池。
+
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
 - 持久在线 scope 的保留作业聚合在预算已经超限或状态损坏时必须立即返回 `ErrBudget`，不能依赖无符号减法得到可用余量。

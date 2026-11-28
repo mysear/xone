@@ -52,6 +52,10 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 		fixture := readNativeServiceFixture(t, "ethereum-26514620")
 		f := nativeServiceFromResults(t, "evm:1", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 		return serveNativeServiceFixture(t, f)
+	case "base-factory":
+		fixture := readNativeServiceFixture(t, "base-63467852")
+		f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
 	case "polygon-synthetic":
 		fixture := readNativeServiceFixture(t, "polygon-50000144")
 		f := nativeServiceFromResults(t, "evm:137", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
@@ -127,7 +131,7 @@ func nativeServiceCatalog(t *testing.T, f *nativeServiceFixture) *CatalogRuntime
 	}
 }
 func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
-	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "polygon-synthetic"} {
+	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "base-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)
@@ -166,6 +170,27 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 			}
 			if e = r.verifyHTTPBlock(ctx, f.client, projected); e != nil {
 				t.Fatal("archive replay", e)
+			}
+			if name == "base-factory" {
+				if len(projected.Receipts) != 36 {
+					t.Fatalf("Base receipt count = %d, want 36", len(projected.Receipts))
+				}
+				receipt := projected.Receipts[27]
+				if receipt.TransactionHash != "0xce23732520bfac67812d4298a866787e4637490258f266a4c18b4077b68c9c52" {
+					t.Fatalf("unexpected Base pool creation transaction: %s", receipt.TransactionHash)
+				}
+				found := false
+				for _, log := range receipt.Logs {
+					if log.LogIndex == 209 && log.Address == "0x33128a8fc17869897dce68ed026d694621f6fdfd" &&
+						len(log.Topics) == 4 && log.Topics[0] == ingest.V3PoolCreatedTopic &&
+						strings.HasSuffix(log.Data, "93777dc499bba92da3df070b3c7bc77a8f428421") {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatal("Base PoolCreated event missing from the verified receipt")
+				}
 			}
 			if name == "arbitrum-current" {
 				if len(proof.Receipts) == 0 || proof.Receipts[0].Type != "0x6a" {
