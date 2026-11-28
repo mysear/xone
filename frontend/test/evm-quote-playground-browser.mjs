@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const frontend = process.env.XONE_FRONTEND_URL || 'http://127.0.0.1:5173';
+const api = new URL(process.env.XONE_ROUTER_URL || 'http://127.0.0.1:18080').origin;
+const url = new URL(frontend);
+url.searchParams.set('api', api);
+
+const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
+const dai = '0x6b175474e89094c44da98b954eedeac495271d0f';
+const weth = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
+const browser = await chromium.launch({headless: true, channel: process.env.XONE_CHROME_CHANNEL || 'chrome'});
+try {
+  const page = await browser.newPage({locale: 'zh-CN'});
+  await page.goto(url.href);
+  await page.uncheck('#autoQuote');
+  await page.uncheck('#autoRefresh');
+  await page.selectOption('#chainKey', 'evm:1');
+  await page.selectOption('#sellToken', usdc);
+  await page.selectOption('#buyToken', dai);
+  await page.fill('#maxHops', '2');
+  await page.fill('#amount', '100000000');
+
+  async function calculate({sell, buy, amount, hops, status}) {
+    const responsePromise = page.waitForResponse(response =>
+      response.url() === api + '/v1/quote' && response.request().method() === 'POST');
+    await page.click('#calculateButton');
+    const response = await responsePromise;
+    const quote = await response.json();
+    assert.equal(response.status(), status, JSON.stringify(quote));
+    const request = response.request().postDataJSON();
+    assert.equal(request.kind, 'EXACT_IN');
+    assert.equal(request.sellToken, sell);
+    assert.equal(request.buyToken, buy);
+    assert.equal(request.sellAmount, amount);
+    assert.equal(request.constraints.maxHops, hops);
+    assert.equal(Object.hasOwn(request, 'caller'), false);
+    assert.equal(Object.hasOwn(request, 'recipient'), false);
+    return quote;
+  }
+
+  const shownAmount = page.locator('[data-testid="buy-amount"]');
+  const forward = await calculate({sell: usdc, buy: dai, amount: '100000000', hops: 2, status: 200});
+  assert.equal(forward.estimateOnly, true);
+  assert(forward.routes.length > 0);
+  for (const route of forward.routes) assert.deepEqual(route.path.tokens, [usdc, weth, dai]);
+  await shownAmount.filter({hasText: forward.grossBuyAmount}).waitFor();
+
+  await page.click('#flipButton');
+  assert.equal(await page.inputValue('#amount'), forward.grossBuyAmount);
+  await page.fill('#maxHops', '1');
+  const reverse = {sell: dai, buy: usdc, amount: forward.grossBuyAmount};
+  const blocked = await calculate({...reverse, hops: 1, status: 404});
+  assert.equal(blocked.error, 'NO_ROUTE');
+  await page.locator('#error').filter({hasText: '可提高最大跳数后重试'}).waitFor();
+
+  await page.fill('#maxHops', '2');
+  const restored = await calculate({...reverse, hops: 2, status: 200});
+  assert.equal(restored.estimateOnly, true);
+  assert(restored.routes.length > 0);
+  for (const route of restored.routes) assert.deepEqual(route.path.tokens, [dai, weth, usdc]);
+  await shownAmount.filter({hasText: restored.grossBuyAmount}).waitFor();
+  console.log('Verified forward and reverse two-hop estimates and the one-hop NO_ROUTE hint.');
+} finally {
+  await browser.close();
+}

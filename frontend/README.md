@@ -37,6 +37,8 @@ python3 integration/tools/acceptance/evm_quote_playground.py --port 18080
 
 点击 ⇄ 会把预计买入量填为反向卖出量，并使用 ExactIn。DAI → WETH → USDC 同样需要至少 2 跳。当前样本中的 DAI/WETH 池只开放 ExactIn。
 
+启动前端与联调 Router 后，在 `frontend` 运行 `node test/evm-quote-playground-browser.mjs` 可复验正反向二跳估算及一跳错误提示。浏览器依赖与其他 Playwright 回归相同。
+
 池表按所选链展示 Router 在该固定区块发布的池。联调实例共加载 12 个历史样本池。
 
 | 链 | 池数 | 协议 |
