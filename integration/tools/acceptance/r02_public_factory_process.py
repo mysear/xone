@@ -34,18 +34,21 @@ class FactoryCase:
     factory: dict
     static_pool: dict
     new_pool: str
-    weth: str
+    base_token: str
     new_token: str
     forward_amount: str
     reverse_amount: str
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
-ETH_PAIR_CODE = '8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4'
+UNISWAP_V2_PAIR_CODE = '8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4'
 ETH_WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
 ETH_CREATION = '0x04862a175c97cf287915662452bacdc65635853bceaeb9099ba07038db712ea3'
 BASE_FACTORY = '0x33128a8fc17869897dce68ed026d694621f6fdfd'
 BASE_WETH = '0x4200000000000000000000000000000000000006'
+POLYGON_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
+POLYGON_WPOL = '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270'
+POLYGON_CREATION = '0x8214cae35010833aeae4334ee8c7f6de2e94e04f8fee9f8e6d72f9294b80772b'
 
 CASES = {
     'ethereum': FactoryCase(
@@ -56,11 +59,12 @@ CASES = {
         quote_height=26514620, quote_hash=ETH_CREATION,
         factory=dict(address=ETH_FACTORY, version='uniswap-v2', provenance_id='uniswap-v2-ethereum-original',
                      factory_code_sha256='3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321',
-                     pool_code_sha256=ETH_PAIR_CODE, since=0),
+                     pool_code_sha256=UNISWAP_V2_PAIR_CODE, since=0),
         static_pool=dict(id='0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc', protocol='uniswap-v2',
                          token0='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', token1=ETH_WETH, fee_numerator=3,
-                         fee_denominator=1000, v2=dict(expected_factory=ETH_FACTORY, expected_code_sha256=ETH_PAIR_CODE)),
-        new_pool='0x92f84ee111ea999a88655f77843ba36534dfecca', weth=ETH_WETH,
+                         fee_denominator=1000,
+                         v2=dict(expected_factory=ETH_FACTORY, expected_code_sha256=UNISWAP_V2_PAIR_CODE)),
+        new_pool='0x92f84ee111ea999a88655f77843ba36534dfecca', base_token=ETH_WETH,
         new_token='0x2773102456a7ba64da984646ed3b0e871b84dcb8',
         forward_amount='446424573501097031298974611', reverse_amount='984211133872795',
     ),
@@ -82,10 +86,30 @@ CASES = {
                                      expected_factory_code_sha256='103dcf0119df9222aef2686cc14b8377beb9593cd36d0c1f21bc823293044935',
                                      expected_implementation='0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7',
                                      expected_implementation_code_sha256='20f608a4646c1646912f6051cf6622a6f4cad87bad987324d755f105799788df')),
-        new_pool='0x93777dc499bba92da3df070b3c7bc77a8f428421', weth=BASE_WETH,
+        new_pool='0x93777dc499bba92da3df070b3c7bc77a8f428421', base_token=BASE_WETH,
         new_token='0x439a9c5de951155a62aa908c4263ea61bc96e430',
         # Direct QuoterV2 calls at the first Mint block, from both sources.
         forward_amount='19415571680721710139241', reverse_amount='942946040126919',
+    ),
+    'polygon': FactoryCase(
+        chain='evm:137', genesis='0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b',
+        sources=('https://polygon.drpc.org', 'https://rpc-mainnet.matic.quiknode.pro'),
+        creation_height=98088499, creation_hash=POLYGON_CREATION,
+        probe_height=98088498, probe_hash='0x9a36624fc45e6d6716f5c7206c03ccd9262794e4ccf80d85b646e3c9c9232360',
+        quote_height=98088499, quote_hash=POLYGON_CREATION,
+        factory=dict(address=POLYGON_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-polygon-original',
+                     factory_code_sha256='fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572',
+                     since=22757547, max_initialized_ticks=128, max_steps=256,
+                     pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
+        static_pool=dict(id='0x1f0c5400a3c7e357cc7c9a3d2f7fe6ddf629d868', protocol='uniswap-v2',
+                         token0=POLYGON_WPOL, token1='0x3c499c542cef5e3811e1192ce70d8cc03d5c3359',
+                         fee_numerator=3, fee_denominator=1000,
+                         v2=dict(expected_factory='0x9e5a52f57b3038f1b8eee45f28b3c1967e22799c',
+                                 expected_code_sha256=UNISWAP_V2_PAIR_CODE)),
+        new_pool='0x348aee207a4cab7600dc6a26f246ac079eb37eae', base_token=POLYGON_WPOL,
+        new_token='0x8ab091321ab84855236cd3f0b13879ea8203a4a3',
+        # Both RPC sources returned the same QuoterV2 amounts at the creation block.
+        forward_amount='247377548113', reverse_amount='979135502567008',
     ),
 }
 
@@ -263,8 +287,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
             and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
             for chain in state.get('chains', []) if chain['chainKey'] == case.chain
         ), timeout=150)
-        forward = quote(router, token, case, case.weth, case.new_token, '1000000000000000', case.forward_amount)
-        reverse = quote(router, token, case, case.new_token, case.weth, forward['grossBuyAmount'], case.reverse_amount)
+        forward = quote(router, token, case, case.base_token, case.new_token, '1000000000000000', case.forward_amount)
+        reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], case.reverse_amount)
         require(forward['snapshotRef'] == reverse['snapshotRef']
                 and forward['snapshotRef']['block']['hash'] == case.quote_hash, 'FACTORY_QUOTE_SNAPSHOT_CHANGED')
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
