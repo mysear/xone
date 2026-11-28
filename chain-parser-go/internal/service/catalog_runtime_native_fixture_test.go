@@ -48,6 +48,31 @@ func avalancheNativeServiceFixture(t *testing.T) *nativeServiceFixture {
 	return f
 }
 
+func avalancheFactoryNativeServiceFixture(t *testing.T) *nativeServiceFixture {
+	t.Helper()
+	fixture := readNativeServiceFixture(t, "avalanche-100869613")
+	f := nativeServiceFromResults(t, "evm:43114", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+	var successors []json.RawMessage
+	if err := json.Unmarshal(fixture["successors"], &successors); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range successors {
+		var block evm.RawBlock
+		if err := json.Unmarshal(raw, &block); err != nil {
+			t.Fatal(err)
+		}
+		f.headers[block.Number] = raw
+	}
+	var windowBlock struct{ Number, Hash string }
+	if err := json.Unmarshal(fixture["window_block"], &windowBlock); err != nil {
+		t.Fatal(err)
+	}
+	f.full[windowBlock.Number] = fixture["window_block"]
+	f.receipts[windowBlock.Number] = fixture["window_receipts"]
+	f.receipts[windowBlock.Hash] = fixture["window_receipts"]
+	return f
+}
+
 type nativeServiceResults map[string]json.RawMessage
 
 func (r nativeServiceResults) service(t *testing.T, key, receiptFile string) *nativeServiceFixture {

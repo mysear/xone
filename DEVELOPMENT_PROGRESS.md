@@ -605,6 +605,8 @@
 - Arbitrum One 高度 527,279,494 的 Uniswap V3 创建事件已通过 Go 原生读取和离线归档回放。8 条回执中，交易索引 4、日志索引 9 对应新池 `0x98eb23a08a168b977cea3e089795d3957f336163`。 [原生回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
 - Arbitrum 常规进程用 BlastAPI 和 QuickNode 逐交易读取回执并核对原生承诺。创建前请求扩容返回 404，创建块的发现与 owner 游标均为 2，扩容后按代次 2、游标 3 发布两个池。常规 Router 的两个方向均锁定创建块且仅命中新池，1,000,000,000,000 单位 WETH 正向得 75,621,359,558,992,901 单位目标币，反向得 910,186,316,031 单位 WETH。两个金额均与 BlastAPI、QuickNode 和 Tenderly 的同块 QuoterV2 一致。用 `--case arbitrum` 复验。 [常规进程验收](integration/tools/acceptance/r02_public_factory_process.py)
 
+- Avalanche C-Chain 高度 100,869,613 的 Uniswap V3 创建事件通过 Go 原生读取与离线归档回放。交易索引 2、日志索引 6 对应新池 `0xbfb8a72d418fa1fb10f8bfe984435f9cb50c749c`。后继高度 100,869,622 的 SAE 承诺覆盖 100,869,613–100,869,614 及两块完整的 11 条回执。定向竞态测试通过，并拒绝缺失后继头的样本。 [原生回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
+
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
 - 持久在线 scope 的保留作业聚合在预算已经超限或状态损坏时必须立即返回 `ErrBudget`，不能依赖无符号减法得到可用余量。

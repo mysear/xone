@@ -41,6 +41,8 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 	switch name {
 	case "avalanche-current":
 		return serveNativeServiceFixture(t, avalancheNativeServiceFixture(t))
+	case "avalanche-factory":
+		return serveNativeServiceFixture(t, avalancheFactoryNativeServiceFixture(t))
 	case "arbitrum-current":
 		fixture := readNativeServiceFixture(t, "arbitrum-528150486")
 		return serveNativeServiceFixture(t, fixture.service(t, "evm:42161", "017-block-receipts.json"))
@@ -204,10 +206,12 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 			"0x1f98431c8ad98523631ae4a59f267346ea31f984", "348aee207a4cab7600dc6a26f246ac079eb37eae", ingest.V3PoolCreatedTopic},
 		"arbitrum-factory": {8, 4, 9, "0x2c6ca3e60d89df89174a6e57c47373ccaae8d92a500f0c0451a0fbd36618c63c",
 			"0x1f98431c8ad98523631ae4a59f267346ea31f984", "98eb23a08a168b977cea3e089795d3957f336163", ingest.V3PoolCreatedTopic},
+		"avalanche-factory": {7, 2, 6, "0xbe957aca9417aa9700dfb82784e211758719ad54416f8007b0f05045b94d6883",
+			"0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad", "bfb8a72d418fa1fb10f8bfe984435f9cb50c749c", ingest.V3PoolCreatedTopic},
 		"bsc-factory": {68, 46, 188, "0x1ba9a7caa2600bf4db6ad4bf33793a655cba5731b257ca1567f079082c5a44d7",
 			"0xca143ce32fe78f1f7019d7d551a6402fc5350c73", "b0c97eb8edc603d8d2c2a767b163f7610d10847b", ingest.V2PairCreatedTopic},
 	}
-	for _, name := range []string{"avalanche-current", "arbitrum-current", "arbitrum-factory", "ethereum-factory", "ethereum-v2-factory", "base-factory", "aerodrome-factory", "velodrome-factory", "optimism-factory", "polygon-factory", "bsc-factory", "polygon-synthetic"} {
+	for _, name := range []string{"avalanche-current", "avalanche-factory", "arbitrum-current", "arbitrum-factory", "ethereum-factory", "ethereum-v2-factory", "base-factory", "aerodrome-factory", "velodrome-factory", "optimism-factory", "polygon-factory", "bsc-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)
@@ -294,7 +298,7 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 	}
 }
 func TestNativeFactoryActualPublicRejectsWrongSuccessorAndAffectedSystem(t *testing.T) {
-	for _, name := range []string{"avalanche-current", "polygon-synthetic"} {
+	for _, name := range []string{"avalanche-current", "avalanche-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)
@@ -311,7 +315,7 @@ func TestNativeFactoryActualPublicRejectsWrongSuccessorAndAffectedSystem(t *test
 			raw, _ := json.Marshal(factoryHTTPProof{Header: b, Receipts: receipts})
 			var proof factoryHTTPProof
 			json.Unmarshal(raw, &proof)
-			if name == "avalanche-current" {
+			if f.chain.Key == "evm:43114" {
 				proof.NativeEvidence.SAE.Headers = proof.NativeEvidence.SAE.Headers[:1]
 			} else {
 				r.options.Config.Sources = []config.FactoryDeployment{{Address: "0x1fdeaf938267ca43388ed1fdb879eaf91e920c7a", Since: 1, Version: ingest.UniswapV2Factory}}
