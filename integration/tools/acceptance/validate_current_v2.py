@@ -5,7 +5,6 @@ The live gate is explicit; offline replay authenticates captured bytes but does
 not upgrade their provider authority or substitute for live-source availability.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,30 @@ import current_v2_evidence as evidence
 import validate_cache_reclamation as shared
 ROOT=Path(__file__).resolve().parents[3]
 BASE=ROOT/'integration/artifacts/local/current-v2-check'
+
+def capture_live_round(output, owner_binary, router_binary):
+    for attempt in range(1, 4):
+        run = output / f'live-attempt-{attempt}'
+        run.mkdir()
+        source = run / 'initial'
+        initial = evidence.run_processes(source, owner_binary, router_binary, evidence.ENDPOINTS, live=True)
+        # Reuse the live owner state so its normal restart archives both providers'
+        # numbered header replies along with the initial finalized-tag capture.
+        restart = evidence.run_processes(
+            run / 'restart', owner_binary, router_binary, evidence.ENDPOINTS,
+            live=True, owner_state=source / 'owner/state',
+        )
+        first = initial['baseline']['body']['reference']
+        resumed = restart['baseline']['body']['reference']
+        if first['block'] != resumed['block']:
+            continue
+        evidence.require(
+            all(resumed[key] > first[key] for key in ['writer_epoch', 'online_generation', 'journal_seq'])
+            and resumed['canonical_epoch'] == first['canonical_epoch'],
+            'LIVE_OWNER_RESTART_REUSED_STALE_GENERATION',
+        )
+        return source, run / 'restart/report.json'
+    raise ValueError('LIVE_FINALIZED_BLOCK_MOVED_DURING_CAPTURE')
 
 def replay_round(out,source,owner_binary,router_binary):
     records,inventory=evidence.capture_index(source/'owner/state/raw-evidence/evm-1')
@@ -38,10 +61,11 @@ def replay_round(out,source,owner_binary,router_binary):
                 expected={'pair-getter':'V2_COMPLETE_STATE_PROOF_VALUE','token-getter':'V2_COMPLETE_TOKEN_PROOF_BALANCE','pair-proof':'STATE_ACCOUNT_PROOF_INVALID','proof-unavailable':'RPC_ERROR_-32601','header':'BLOCK_INTEGRITY_HEADER_HASH'}[fault]
                 evidence.require(expected in result['startup_failure_code'] and 'NATIVE_RUNTIME_PROOF_BUDGET' not in result['startup_failure_code'],'FALSE_OR_MISLABELED_SOURCE_REJECTION')
             evidence.require(not any(row.get('error') for server in servers for row in server.trace),'UNRECORDED_REPLAY_REQUEST')
-            (out/name/'rpc-trace.json').write_text(json.dumps({'source_mode':'RETAINED_PUBLIC_BYTES_LOOPBACK_ONLY','providers':[{'original_endpoint':url,'json_byte_variants':server.variants,'requests':server.trace} for url,server in zip(evidence.ENDPOINTS,servers)]},indent=2)+'\n')
             return result
         finally:
             for server in servers:server.close()
+            if (out / name).is_dir():
+                (out/name/'rpc-trace.json').write_text(json.dumps({'source_mode':'RETAINED_PUBLIC_BYTES_LOOPBACK_ONLY','providers':[{'original_endpoint':url,'json_byte_variants':server.variants,'requests':server.trace} for url,server in zip(evidence.ENDPOINTS,servers)]},indent=2)+'\n')
     normal=scenario('offline-normal',replica=True)
     original=json.loads((source/'report.json').read_text())
     evidence.require(normal['baseline']['body']['reference']['block']==original['baseline']['body']['reference']['block'] and normal['baseline']['body']['pools']==original['baseline']['body']['pools'],'REPLAY_CHANGED_PUBLIC_STATE')
@@ -98,8 +122,11 @@ def main():
         router_binary=out/'router-binary';shutil.copy2(ROOT/'integration/.runtime/design-review-target/debug/dex-router',router_binary);router_binary.chmod(0o700)
         if args.live:
             print('Running actual-public-current-state',flush=True)
-            live=evidence.run_processes(out/'live',out/'owner-binary',router_binary,evidence.ENDPOINTS,live=True)
-            report['live_public_source_observed']=True;report['live_report_sha256']=shared.sha_file(out/'live/report.json');source=out/'live'
+            source,restart_report=capture_live_round(out,out/'owner-binary',router_binary)
+            report['live_public_source_observed']=True
+            report['live_report_sha256']=shared.sha_file(source/'report.json')
+            report['live_restart_report_sha256']=shared.sha_file(restart_report)
+            report['live_capture_directory']=str(source.relative_to(ROOT))
         elif args.fixture:
             source=out/'fixture-input'
             manifest=evidence.unpack_fixture(args.fixture.resolve(),source/'owner/state/raw-evidence/evm-1')
