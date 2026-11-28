@@ -602,7 +602,8 @@
 - Go 动态目录接入 Aerodrome V2 和 Velodrome V2。创建事件的稳定池标志决定报价模型，准入在同一固定块校验工厂成员、池克隆代码、实现地址及代码，并读取 `metadata()` 和工厂费率。定向竞态测试覆盖稳定池与波动池准入。Base 高度 3,647,441 的 Aerodrome 创建事件和 OP Mainnet 高度 109,523,217 的 Velodrome 创建事件均通过两源准入、重启复验和离线回执回放。Aerodrome 两源的状态摘要为 `0x6905d5034b237c71d572f8b395a69fdd81ababa9374b1d7ea4ae4a8b3ebcb4d7`，Velodrome 为 `0xdccdd856268dcb304c26cb8c81aac27e758afa5b73fc0bae0debf54b6f04feeb`。常规 owner 扩容到新池后的双向报价继续验收。[在线验收测试](chain-parser-go/internal/service/catalog_runtime_public_test.go) · [离线回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
 - Aerodrome V2 和 Velodrome V2 均通过常规 Go owner 与 Router 的双源固定块联验。创建前请求扩容返回 404，发现和 owner 游标均推进到 2，认证扩容后按游标 3、代次 2 发布既有池及新池。两组各以 1,000,000,000,000,000 单位 WETH 请求，Aerodrome 正向得 322,030 单位 USDC，反向得 4,967,539,500,312 单位 WETH。Velodrome 正向得 1,570,924 单位 USDC，反向得 955,943,302,144,421 单位 WETH。各组的两个方向只命中新池并锁定同一创建块，金额与两个 RPC 的固定块 `getAmountOut` 一致。[进程验收](integration/tools/acceptance/r02_public_factory_process.py)
 
-- Arbitrum One 高度 527,279,494 的 Uniswap V3 创建事件已通过 Go 原生读取和离线归档回放。8 条回执中，交易索引 4、日志索引 9 对应新池 `0x98eb23a08a168b977cea3e089795d3957f336163`。Tenderly 与 QuickNode 的固定块 QuoterV2 输出一致，以 1,000,000,000,000 单位 WETH 买入 75,621,359,558,992,901 单位目标币，再反向得到 910,186,316,031 单位 WETH。常规进程的双源准入和报价另行验收。 [原生回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
+- Arbitrum One 高度 527,279,494 的 Uniswap V3 创建事件已通过 Go 原生读取和离线归档回放。8 条回执中，交易索引 4、日志索引 9 对应新池 `0x98eb23a08a168b977cea3e089795d3957f336163`。 [原生回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
+- Arbitrum 常规进程用 BlastAPI 和 QuickNode 逐交易读取回执并核对原生承诺。创建前请求扩容返回 404，创建块的发现与 owner 游标均为 2，扩容后按代次 2、游标 3 发布两个池。常规 Router 的两个方向均锁定创建块且仅命中新池，1,000,000,000,000 单位 WETH 正向得 75,621,359,558,992,901 单位目标币，反向得 910,186,316,031 单位 WETH。两个金额均与 BlastAPI、QuickNode 和 Tenderly 的同块 QuoterV2 一致。用 `--case arbitrum` 复验。 [常规进程验收](integration/tools/acceptance/r02_public_factory_process.py)
 
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 

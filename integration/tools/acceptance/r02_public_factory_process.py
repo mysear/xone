@@ -40,6 +40,7 @@ class FactoryCase:
     reverse_amount: str
     sell_amount: str = '1000000000000000'
     admitted_pool_count: int = 1
+    receipts_mode: str = 'bulk-auto'
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -50,6 +51,8 @@ BASE_FACTORY = '0x33128a8fc17869897dce68ed026d694621f6fdfd'
 OP_STACK_WETH = '0x4200000000000000000000000000000000000006'
 UNISWAP_V3_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
 UNISWAP_V3_FACTORY_CODE = 'fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572'
+ARBITRUM_WETH = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1'
+ARBITRUM_CREATION = '0x823605fdcc937f96263c7608943f2f7baf52c2546ff0585447d1bdcdb50f4e04'
 PANCAKE_V2_FACTORY = '0xca143ce32fe78f1f7019d7d551a6402fc5350c73'
 PANCAKE_V2_PAIR_CODE = 'ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7'
 BSC_WBNB = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c'
@@ -162,6 +165,28 @@ CASES = {
         new_token='0x4b2772e1cf0a4a8c50a8de3dbc1abf8e1e6de5f3',
         # This input stays within the published tick word in both directions.
         forward_amount='6026307450442237', reverse_amount='966083527242', sell_amount='1000000000000',
+    ),
+    'arbitrum': FactoryCase(
+        chain='evm:42161', genesis='0x7ee576b35482195fc49205cec9af72ce14f003b9ae69f6ba0faef4514be8b442',
+        sources=('https://arbitrum-one.public.blastapi.io', 'https://docs-demo.arbitrum-mainnet.quiknode.pro'),
+        creation_height=527279494, creation_hash=ARBITRUM_CREATION,
+        probe_height=527279493, probe_hash='0x3fba68bf0bf2dd252f152ef62cf7708521e009b6f4e18646337c9caccf59ba17',
+        quote_height=527279494, quote_hash=ARBITRUM_CREATION,
+        factory=dict(address=UNISWAP_V3_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-arbitrum-original',
+                     factory_code_sha256=UNISWAP_V3_FACTORY_CODE, since=0, max_initialized_ticks=128, max_steps=256,
+                     pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
+        static_pool=dict(id='0x9a3e119c77ac79d64362e1c1cbbfbd435c69a7e1', protocol='uniswap-v3',
+                         token0=ARBITRUM_WETH, token1='0xabc974fce4d3108abd00288834f6b1aebf0b9562',
+                         fee_numerator=3000, fee_denominator=1000000,
+                         v3=dict(expected_factory=UNISWAP_V3_FACTORY, tick_word_radius=0,
+                                 max_initialized_ticks=256, max_steps=8192,
+                                 expected_code_sha256='874f7edea0961cf202dd39b4718f176b2e5ea0bcfe501856c25c3bf1ca4b02df')),
+        new_pool='0x98eb23a08a168b977cea3e089795d3957f336163', base_token=ARBITRUM_WETH,
+        new_token='0x29c18d20efbf6fc5db29cd382f82b3b34d9a7226',
+        # BlastAPI and QuickNode agree on both QuoterV2 amounts at this block.
+        sell_amount='1000000000000', forward_amount='75621359558992901', reverse_amount='910186316031',
+        # BlastAPI exposes individual receipts and rejects eth_getBlockReceipts.
+        receipts_mode='per-tx',
     ),
     'bsc-single-source': FactoryCase(
         chain='evm:56', genesis='0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b',
@@ -338,7 +363,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
             raw_evidence=dict(max_bytes=256 << 20, max_records=5000, max_record_bytes=80 << 20),
         )
         parser_cfg['chains'] = [dict(
-            base, rpc_urls=readers, block_integrity='known-evm-native-commitments-v2', receipts_mode='bulk-auto',
+            base, rpc_urls=readers, block_integrity='known-evm-native-commitments-v2', receipts_mode=case.receipts_mode,
             native_proof=dict(max_bytes=64 << 20, max_headers=64, max_window_blocks=16,
                               max_transactions=4096, max_lookahead=32),
             provider_probe=dict(
