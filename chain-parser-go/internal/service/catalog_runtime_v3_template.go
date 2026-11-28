@@ -324,7 +324,18 @@ func (r *CatalogRuntime) officialTemplatePoolCounts() (verified, total int) {
 	for _, entry := range r.online.Entries {
 		total++
 		binding := entry.TemplateBinding
-		if binding == nil || entry.Config.V3 == nil || entry.Pool.V3 == nil {
+		if binding == nil {
+			continue
+		}
+		var pin string
+		core := entry.Pool.V3
+		if entry.Config.V3 != nil {
+			pin = entry.Config.V3.ExpectedCodeSHA256
+		} else if entry.Config.PancakeBscLm != nil && entry.Pool.PancakeBscLm != nil {
+			pin = entry.Config.PancakeBscLm.Ledger.ExpectedCodeSHA256
+			core = entry.Pool.PancakeBscLm.Ledger.Core
+		}
+		if pin == "" || core == nil {
 			continue
 		}
 		source, err := r.deployment(entry.Admission.Candidate.Factory)
@@ -335,8 +346,8 @@ func (r *CatalogRuntime) officialTemplatePoolCounts() (verified, total int) {
 		if err != nil {
 			continue
 		}
-		expected := officialV3Binding(*source.PoolTemplate, deployment, entry.Config.V3.ExpectedCodeSHA256)
-		if *binding == *expected && binding.ActualRuntimeSHA256 == entry.Pool.V3.CodeSHA256 && entry.Config.ID == entry.Admission.Candidate.Pool {
+		expected := officialV3Binding(*source.PoolTemplate, deployment, pin)
+		if *binding == *expected && binding.ActualRuntimeSHA256 == core.CodeSHA256 && entry.Config.ID == entry.Admission.Candidate.Pool {
 			verified++
 		}
 	}

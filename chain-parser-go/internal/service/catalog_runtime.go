@@ -742,18 +742,23 @@ func (r *CatalogRuntime) verifyFactoryCode(ctx context.Context, c *rpc.Client, a
 	return catalogCheckCode(code, s.FactoryCodeSHA256)
 }
 func catalogCheckCode(code, digest string) error {
-	if !strings.HasPrefix(code, "0x") || len(code) > 2+2*24576 {
-		return ingest.ErrFactorySource
-	}
-	raw, err := hex.DecodeString(code[2:])
-	if err != nil || len(raw) == 0 {
-		return ingest.ErrFactorySource
-	}
-	sum := sha256.Sum256(raw)
-	if hex.EncodeToString(sum[:]) != digest {
+	actual, err := catalogCodeDigest(code)
+	if err != nil || actual != digest {
 		return ingest.ErrFactorySource
 	}
 	return nil
+}
+
+func catalogCodeDigest(code string) (string, error) {
+	if !strings.HasPrefix(code, "0x") || len(code) > 2+2*24576 {
+		return "", ingest.ErrFactorySource
+	}
+	raw, err := hex.DecodeString(code[2:])
+	if err != nil || len(raw) == 0 {
+		return "", ingest.ErrFactorySource
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // verifyAnchor checks exact HTTP header identity and method-specific selector

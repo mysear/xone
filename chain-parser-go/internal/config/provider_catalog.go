@@ -47,6 +47,8 @@ type FactoryDeployment struct {
 	TickWordRadius               uint32                `json:"tick_word_radius,omitempty"`
 	MaxInitializedTicks          uint32                `json:"max_initialized_ticks,omitempty"`
 	MaxSteps                     uint32                `json:"max_steps,omitempty"`
+
+	PancakeBscLm *PancakeBscLmDiscoveryConfig `json:"pancake_bsc_lm,omitempty"`
 }
 
 // Suggested Chain field: DynamicCatalog *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`.
@@ -74,6 +76,9 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 			return errors.New("DYNAMIC_CATALOG_SOURCE_INVALID")
 		}
 		seen[s.Address] = true
+		if s.PancakeBscLm != nil && !s.validatePancakeBscLmDiscovery(chain) {
+			return errors.New("DYNAMIC_CATALOG_PANCAKE_BSC_LM_INVALID")
+		}
 		isClone := s.Version == "aerodrome-v2" || s.Version == "velodrome-v2"
 		if isClone {
 			if !catalogHex(s.PoolImplementation, 20, true) || !catalogHex(s.PoolImplementationCodeSHA256, 32, false) {

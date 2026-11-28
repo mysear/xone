@@ -30,6 +30,11 @@ func (f FrozenCatalogScope) Configs() []config.PoolConfig {
 			v := *p.V3
 			p.V3 = &v
 		}
+		if p.PancakeBscLm != nil {
+			v := *p.PancakeBscLm
+			v.Predecessors = append([]config.BscPredecessorConfig(nil), v.Predecessors...)
+			p.PancakeBscLm = &v
+		}
 		out = append(out, p)
 	}
 	return out

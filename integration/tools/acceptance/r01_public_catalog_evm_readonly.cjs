@@ -217,7 +217,7 @@ async function readBscLiquidityMining(row, call, tickIds, observations, core) {
  }
 }
 
-async function probe(inputFile,out){
+async function probe(inputFile,out,{catalogV3=false}={}){
  const input=load(inputFile),row=input.row;
  const cases=['ethereum-uniswap-v2','ethereum-uniswap-v3','base-uniswap-v3','base-aerodrome-v2','base-aerodrome-slipstream','optimism-uniswap-v3',
               'optimism-velodrome-v2','polygon-uniswap-v3','arbitrum-uniswap-v3','bsc-pancake-v2','bsc-pancake-v3','avalanche-uniswap-v3'];
@@ -263,6 +263,7 @@ async function probe(inputFile,out){
      await call(pool,'0xf30dba93'+arg(id));
     }
     if (row.id==='bsc-pancake-v3') {
+     if (catalogV3) await call(pool,ethers.utils.id('maxLiquidityPerTick()').slice(0,10));
      const [, , , , observationCount] = ethers.utils.defaultAbiCoder.decode(
       ['uint160','int24','uint16','uint16','uint16','uint32','bool'],slot0);
      await readBscLiquidityMining(row,call,initialized,observationCount,
@@ -277,4 +278,4 @@ async function probe(inputFile,out){
  fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({id:row.id,passed:result.passed,calls:calls.length,error:result.error,missing:result.missing},null,2));return result;
 }
 module.exports={loadBank,resolvePath,runtime,probe};
-if(require.main===module){probe(path.resolve(process.argv[2]),path.resolve(process.argv[3])).catch(e=>{console.error(e.stack);process.exit(1)});}
+if(require.main===module){probe(path.resolve(process.argv[2]),path.resolve(process.argv[3]),{catalogV3:process.argv[4]==='--catalog-v3'}).catch(e=>{console.error(e.stack);process.exit(1)});}

@@ -146,6 +146,11 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	if err != nil || address != c.Pool {
 		return fail(ingest.ErrFactoryAdmission)
 	}
+	if s.PancakeBscLm != nil {
+		if err = bindCatalogPancakeBscLm(ctx, client, s.PancakeBscLm, &poolConfig, a.Hash); err != nil {
+			return fail(err)
+		}
+	}
 	chain := r.options.Chain
 	chain.Pools = []config.PoolConfig{poolConfig}
 	adapter := evm.Adapter{Client: client, Chain: chain, OPOriginProofFile: r.options.OPOriginProofFile, OPOriginMaxAgeMS: r.options.OPOriginMaxAgeMS}
@@ -160,8 +165,14 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	if pool.PoolID != c.Pool || pool.Token0 != c.Token0 || pool.Token1 != c.Token1 || pool.Protocol != poolConfig.Protocol {
 		return fail(ingest.ErrFactoryAdmission)
 	}
-	if poolConfig.V3 != nil && (pool.V3 == nil || pool.FeeNumerator != uint64(c.Fee) || pool.V3.TickSpacing != c.TickSpacing) {
-		return fail(ingest.ErrFactoryAdmission)
+	if c.Version == ingest.UniswapV3Factory || c.Version == ingest.PancakeV3Factory {
+		core := pool.V3
+		if pool.PancakeBscLm != nil {
+			core = pool.PancakeBscLm.Ledger.Core
+		}
+		if core == nil || pool.FeeNumerator != uint64(c.Fee) || core.TickSpacing != c.TickSpacing {
+			return fail(ingest.ErrFactoryAdmission)
+		}
 	}
 	if err = pool.Validate(); err != nil {
 		return fail(err)

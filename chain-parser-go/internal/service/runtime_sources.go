@@ -644,6 +644,9 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 					return ingest.ErrFactoryAdmission
 				}
 			}
+			if v := entry.Config.PancakeBscLm; v != nil && !matchesCatalogPancakeBscLm(p.PancakeBscLm, entry.Pool.PancakeBscLm, v) {
+				return ingest.ErrFactoryAdmission
+			}
 		}
 		return nil
 	}

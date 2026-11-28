@@ -251,6 +251,8 @@ Base Slipstream 按上一节的命令重建。`slipstream_base` 使用 `evm-cont
 
 压缩包也保留七份源码响应及链上代码记录。准备固定 Solidity 0.7.6 和 0.8.10 编译器后，运行 `node integration/tools/ci/pancake-v3-bsc-artifacts.cjs` 和 `node integration/tools/ci/pancake-bsc-predecessor-artifacts.cjs`。六个部署在核对 immutable 绑定后完整 runtime 一致，第一代 LM 的执行体一致且 CBOR 来源摘要有差异。
 
+为动态目录准入单独生成 getter 报告，在 getter 命令的输入与输出路径后加 `--catalog-v3`，读取池的 `maxLiquidityPerTick()`。将该报告的绝对路径设为 `XONE_BSC_LM_GETTERS`，在 `chain-parser-go` 执行 `go test ./internal/service -run '^TestCatalogPancakeBscLmFixedState$' -count=1`。测试用同一块的原始运行时代码和 4,169 次 getter 结果验证工厂成员关系、池模板、第四代 LM 与三代前序绑定。错误的代币代码摘要或偏离准入记录的 LM 指针会被拒绝。
+
 本目录是有限的真实观测集：8 链、16 个 chain/protocol、14 个经 factory 查询并读取代码的样例池，以及 3 个完整 Solana ProgramData。所有外部输入均来自无需账号、API key 的公共 HTTPS。目录中的 `version` 使用实际 runtime SHA-256；Solana 另包含解码得到的 upgrade slot。`profiles` 表示本项目代码识别的 profile，不能证明该 profile 对应当前部署源码。
 
 `manifest.json` 固定全部数据文件和本任务工具／测试的逐字节清单；默认 CLI 也检查缺失、额外文件和改动。`catalog.json` 包含逐项原始证据引用和 SHA-256，`scope.json` 固定声明范围的 chain、protocol、runtime version、地址、H/hash。缺行、重复、范围外行、错误地址或 H/hash 不能通过范围校验。`catalog-ethereum.json` / `scope-ethereum.json` 是明确较窄的 Ethereum V2 单部署验收范围，不代表整个 R01 已完成。
