@@ -522,20 +522,20 @@ func TestWitnessRecheckReadsFreshBytesBeforeReusingVerifiedBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := reader.budget.remaining
-	block, err := reader.recheckWitnessBody(previous)
+	block, err := reader.recheckWitnessBody(previous.CanonicalBlock, previous.verifiedRPCBodyDigest)
 	used := start - reader.budget.remaining
 	if err != nil || used <= 0 || !sameReceiptAnchor(previous.CanonicalBlock, block) {
 		t.Fatal(err, used)
 	}
 	mode.Store(1)
 	start = reader.budget.remaining
-	block, err = reader.recheckWitnessBody(previous)
+	block, err = reader.recheckWitnessBody(previous.CanonicalBlock, previous.verifiedRPCBodyDigest)
 	changedCost := start - reader.budget.remaining
 	if err != nil || changedCost <= used || !sameReceiptAnchor(previous.CanonicalBlock, block) {
 		t.Fatal(err, used, changedCost)
 	}
 	mode.Store(2)
-	if _, err = reader.recheckWitnessBody(previous); err == nil || bodyReads.Load() != 4 {
+	if _, err = reader.recheckWitnessBody(previous.CanonicalBlock, previous.verifiedRPCBodyDigest); err == nil || bodyReads.Load() != 4 {
 		t.Fatal("recheck accepted inconsistent header or skipped a read", err, bodyReads.Load())
 	}
 }

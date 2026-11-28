@@ -344,9 +344,13 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 			if !sameReceiptAnchor(canonical, cached.CanonicalBlock) {
 				return empty, errors.New("NATIVE_CACHED_BODY_IDENTITY")
 			}
-			canonicalHeader := header
-			canonicalHeader.Block = canonical
-			err = verifyRawBodyCommitment(r.ctx, r.chainKey, canonicalHeader, cached.RawTransactions, &r.budget)
+			// VerifyBorReceiptCoverage validates the same cached signed body
+			// alongside the receipt root before any coverage can be returned.
+			if r.chainKey != "evm:137" {
+				canonicalHeader := header
+				canonicalHeader.Block = canonical
+				err = verifyRawBodyCommitment(r.ctx, r.chainKey, canonicalHeader, cached.RawTransactions, &r.budget)
+			}
 			body = ExecutionReceiptBlock{Header: cached.Header, RawTransactions: cached.RawTransactions}
 		}
 	}
@@ -357,14 +361,7 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 		return empty, errors.New("NATIVE_PROOF_TARGET_IDENTITY")
 	}
 	if r.chainKey == "evm:137" {
-		receipts, err := r.receipts(header.Block, mode)
-		if err != nil {
-			return empty, err
-		}
-		limits := r.limits
-		limits.MaxBytes = r.budget.remaining
-		coverage, err := VerifyBorReceiptCoverage(r.ctx, header.Block, receipts, BorReceiptProof{ChainKey: r.chainKey, GenesisHash: r.genesis, Header: body.Header, TransactionsJSON: body.TransactionsJSON, RawTransactions: body.RawTransactions}, limits)
-		return r.accountVerifiedCoverage(coverage, err)
+		return r.readBorReceiptCoverage(header.Block, body, mode)
 	}
 	if err = r.prepareBody(header, &body, false); err != nil {
 		return empty, err
@@ -402,6 +399,17 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: 1, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy}
 	coverage.ProofBytesUsed += r.limits.MaxBytes - r.budget.remaining
 	return coverage, nil
+}
+
+func (r *nativeProofReader) readBorReceiptCoverage(block RawBlock, body ExecutionReceiptBlock, mode string) (VerifiedReceiptCoverage, error) {
+	receipts, err := r.receipts(block, mode)
+	if err != nil {
+		return VerifiedReceiptCoverage{}, err
+	}
+	limits := r.limits
+	limits.MaxBytes = r.budget.remaining
+	proof := BorReceiptProof{ChainKey: r.chainKey, GenesisHash: r.genesis, Header: body.Header, TransactionsJSON: body.TransactionsJSON, RawTransactions: body.RawTransactions}
+	return r.accountVerifiedCoverage(VerifyBorReceiptCoverage(r.ctx, block, receipts, proof, limits))
 }
 
 func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeaderCommitment, targetBody ExecutionReceiptBlock, mode string) (VerifiedReceiptCoverage, error) {
@@ -523,32 +531,12 @@ func (r *nativeProofReader) readBlockProof(tag string) (ChainBlockBodyProof, err
 }
 func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body ExecutionReceiptBlock) (ChainBlockBodyProof, error) {
 	var empty ChainBlockBodyProof
-	var err error
-	height, _ := canonicalIndex(header.Block.Number)
-	canonical := header.Block
-	canonical.Transactions = append([]string{}, header.Block.Transactions...)
-	system := []string{}
-	if r.chainKey == "evm:137" && height < 80084800 {
-		derived, err := derivedBorReceiptHash(header.Block)
-		if err != nil {
-			return empty, err
-		}
-		for i, hash := range header.Block.Transactions {
-			if strings.EqualFold(hash, derived) {
-				if i != len(header.Block.Transactions)-1 {
-					return empty, errors.New("BOR_SYSTEM_POSITION_INVALID")
-				}
-				system = append(system, hash)
-				canonical.Transactions = canonical.Transactions[:i]
-				body.TransactionsJSON = body.TransactionsJSON[:i]
-			}
-		}
+	canonical, system, err := r.prepareCanonicalBody(header, &body)
+	if err != nil {
+		return empty, err
 	}
 	canonicalHeader := header
 	canonicalHeader.Block = canonical
-	if err = r.prepareBody(canonicalHeader, &body, true); err != nil {
-		return empty, err
-	}
 	// Check the exact signed encodings that will be returned as evidence.
 	if err = verifyRawBodyCommitment(r.ctx, r.chainKey, canonicalHeader, body.RawTransactions, &r.budget); err != nil {
 		return empty, err
@@ -561,10 +549,39 @@ func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body Executi
 		return empty, errors.New("NATIVE_SOURCE_ACTIVATION_NOT_ADMITTED")
 	}
 	scope := "all-header-body-transactions"
+	height, _ := canonicalIndex(header.Block.Number)
 	if r.chainKey == "evm:137" && height < 80084800 {
 		scope = "canonical-header-transactions/system-observations-isolated"
 	}
 	return ChainBlockBodyProof{verifiedRPCBodyDigest: r.fullBodyDigest, Block: header.Block, CanonicalBlock: canonical, Header: body.Header, HeaderCommitment: header, RawTransactions: body.RawTransactions, UncommittedSystemTransactionIDs: system, BodyCoverageScope: scope, NativeSemantics: &sem, ProofBytesUsed: r.limits.MaxBytes - r.budget.remaining, TransactionEncodingAuthority: "standard-signed-json+enumerated-native-rlp/native-raw-if-required"}, nil
+}
+
+// prepareCanonicalBody prepares signed encodings for the body verifier. Bor's
+// legacy system observation remains outside the canonical transaction trie.
+func (r *nativeProofReader) prepareCanonicalBody(header ChainHeaderCommitment, body *ExecutionReceiptBlock) (RawBlock, []string, error) {
+	height, _ := canonicalIndex(header.Block.Number)
+	canonical := header.Block
+	canonical.Transactions = append([]string{}, header.Block.Transactions...)
+	system := []string{}
+	if r.chainKey == "evm:137" && height < 80084800 {
+		derived, err := derivedBorReceiptHash(header.Block)
+		if err != nil {
+			return RawBlock{}, nil, err
+		}
+		for i, hash := range header.Block.Transactions {
+			if strings.EqualFold(hash, derived) {
+				if i != len(header.Block.Transactions)-1 {
+					return RawBlock{}, nil, errors.New("BOR_SYSTEM_POSITION_INVALID")
+				}
+				system = append(system, hash)
+				canonical.Transactions = canonical.Transactions[:i]
+				body.TransactionsJSON = body.TransactionsJSON[:i]
+			}
+		}
+	}
+	canonicalHeader := header
+	canonicalHeader.Block = canonical
+	return canonical, system, r.prepareBody(canonicalHeader, body, true)
 }
 
 // ReadNativeAccountProof reads explicit physical EIP-1186 storage keys.

@@ -151,14 +151,13 @@ func TestBorWitnessRecheckUsesLessBudgetForIdenticalBody(t *testing.T) {
 		t.Fatal("missing proof for the signed canonical body")
 	}
 	before := reader.budget.remaining
-	rechecked, err := reader.recheckWitnessBody(previous)
+	rechecked, err := reader.recheckWitnessBody(previous.CanonicalBlock, previous.verifiedRPCBodyDigest)
 	if err != nil || !sameReceiptAnchor(previous.CanonicalBlock, rechecked) {
 		t.Fatalf("identical header/body did not recheck: %v", err)
 	}
 	identicalCost := before - reader.budget.remaining
 	before = reader.budget.remaining
-	previous.verifiedRPCBodyDigest = [32]byte{}
-	rechecked, err = reader.recheckWitnessBody(previous)
+	rechecked, err = reader.recheckWitnessBody(previous.CanonicalBlock, [32]byte{})
 	if err != nil || !sameReceiptAnchor(previous.CanonicalBlock, rechecked) {
 		t.Fatalf("full recheck failed: %v", err)
 	}
