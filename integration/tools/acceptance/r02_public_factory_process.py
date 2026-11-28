@@ -57,6 +57,30 @@ BSC_CREATION = '0xf1a276829333bd8026130ccde99989114180e7783513082b9a6f2d00574b30
 POLYGON_WPOL = '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270'
 POLYGON_CREATION = '0x8214cae35010833aeae4334ee8c7f6de2e94e04f8fee9f8e6d72f9294b80772b'
 OPTIMISM_CREATION = '0x70165ec646831da19ba1d978e623614a87513f8eb4fb9fc218db8bc9c7e1adf3'
+AERODROME_CREATION = '0xa8a7a8ee9753a39caee8ee229d56d03a32c8ce8ea3f97c84789546523420ec58'
+VELODROME_CREATION = '0x725f61b92d15c0464b3accc8454b78cead0c0c940e46d70d83d7e3cab3e3f985'
+AERODROME_IDENTITY = dict(
+    expected_factory='0x420dd381b31aef6683db6b902084cb0ffece40da',
+    expected_factory_code_sha256='103dcf0119df9222aef2686cc14b8377beb9593cd36d0c1f21bc823293044935',
+    expected_code_sha256='286e41d55e4b2dfea60a0917e82134b7c2922c11a17bd93fa43943c26ef0f7a5',
+    expected_implementation='0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7',
+    expected_implementation_code_sha256='20f608a4646c1646912f6051cf6622a6f4cad87bad987324d755f105799788df',
+)
+VELODROME_IDENTITY = dict(
+    expected_factory='0xf1046053aa5682b4f9a81b5481394da16be5ff5a',
+    expected_factory_code_sha256='c8271e0cebe020b6892186a40b8a948058aff8232f2f077a3e6528efaec2d292',
+    expected_code_sha256='0d8ec699b570e458378e593547d814ae86037f5f895b09963c778325b8b607cc',
+    expected_implementation='0x95885af5492195f0754be71ad1545fe81364e531',
+    expected_implementation_code_sha256='da15bb43edf6258b3b5e6a1a2ff807736b79e213901e9b76bb4851d5fa6835b3',
+)
+
+
+def clone_factory(version, identity, provenance_id):
+    return dict(address=identity['expected_factory'], version=version, provenance_id=provenance_id, since=0,
+                factory_code_sha256=identity['expected_factory_code_sha256'],
+                pool_code_sha256=identity['expected_code_sha256'],
+                pool_implementation=identity['expected_implementation'],
+                pool_implementation_code_sha256=identity['expected_implementation_code_sha256'])
 
 CASES = {
     'ethereum': FactoryCase(
@@ -157,6 +181,36 @@ CASES = {
         # Pancake Router's getAmountsOut returns these amounts at the creation block.
         forward_amount='5941960578562351320696', reverse_amount='994950010450659',
         admitted_pool_count=2,
+    ),
+    'aerodrome-v2': FactoryCase(
+        chain='evm:8453', genesis='0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd',
+        sources=('https://mainnet.base.org', 'https://base.gateway.tenderly.co'),
+        creation_height=3647441, creation_hash=AERODROME_CREATION,
+        probe_height=3647440, probe_hash='0x83154062f700c8bace0c710a3cbc63da021cb5db8ac3d3ab194cfaf8a1cc11ea',
+        quote_height=3647441, quote_hash=AERODROME_CREATION,
+        factory=clone_factory('aerodrome-v2', AERODROME_IDENTITY, 'aerodrome-v2-base-original'),
+        static_pool=dict(id='0x723aef6543aece026a15662be4d3fb3424d502a9', protocol='aerodrome-v2-volatile',
+                         token0='0x236aa50979d5f3de3bd1eeb40e81137f22ab794b',
+                         token1='0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca',
+                         fee_numerator=30, fee_denominator=10000, stable=AERODROME_IDENTITY),
+        new_pool='0xcdac0d6c6c59727a65f871236188350531885c43', base_token=OP_STACK_WETH,
+        new_token='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+        forward_amount='322030', reverse_amount='4967539500312',
+    ),
+    'velodrome-v2': FactoryCase(
+        chain='evm:10', genesis='0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b',
+        sources=('https://optimism.gateway.tenderly.co', 'https://optimism.drpc.org'),
+        creation_height=109523217, creation_hash=VELODROME_CREATION,
+        probe_height=109523216, probe_hash='0xbfce20590b415697d9cc017571ddb094fbfaadb9b070c2b8788df72149b61406',
+        quote_height=109523217, quote_hash=VELODROME_CREATION,
+        factory=clone_factory('velodrome-v2', VELODROME_IDENTITY, 'velodrome-v2-optimism-original'),
+        static_pool=dict(id='0x904f14f9ed81d0b0a40d8169b28592aac5687158', protocol='velodrome-v2-stable',
+                         token0='0x46f21fda29f1339e0ab543763ff683d399e393ec',
+                         token1='0x9560e827af36c94d2ac33a39bce1fe78631088db',
+                         fee_numerator=100, fee_denominator=10000, stable=VELODROME_IDENTITY),
+        new_pool='0xf4f2657ae744354baca871e56775e5083f7276ab', base_token=OP_STACK_WETH,
+        new_token='0x0b2c639c533813f4aa9d7837caf62653d097ff85',
+        forward_amount='1570924', reverse_amount='955943302144421',
     ),
 }
 
