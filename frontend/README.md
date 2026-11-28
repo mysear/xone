@@ -13,6 +13,8 @@ npm run dev
 
 浏览器访问 `http://127.0.0.1:5173`。Router 默认地址为 `http://127.0.0.1:8080`，也可以通过 `?api=` 指定。计算兑换量时，前端省略 caller 和 recipient。准备交易时，在执行区填写实际调用方和收款方，再获取交易报价。页面以最小单位展示整数金额。
 
+已有报价时，点击 ⇄ 会用正向预计到账量作为反向卖出量，并选择 ExactIn。勾选自动计算时，页面随即请求反向估算。
+
 `/v1/quote` 和 `/v1/quote-exact-out` 接受同时省略两项地址的 `FAST` 请求，返回 `estimateOnly: true` 和 `INDICATIVE`。估算采用快照中的协议状态。Slipstream 采用快照记录的参考费率，Managed Balancer 的 BPT 路线需要实际账户权限和余额。交易准备、构建和 `VERIFIED` 报价使用包含两项实际地址的请求。
 
 API Token 按 Router 地址保存在当前浏览器会话的 `sessionStorage` 中，关掉会话即失效；切换 Router 不会自动携带另一地址的凭据。前端不从源码中读取部署凭据。

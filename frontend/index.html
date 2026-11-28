@@ -28,7 +28,7 @@
       <form id="quoteForm" class="card form-card">
         <div class="form-header"><h2>报价请求</h2><span id="stateBadge" class="badge muted">等待状态</span></div>
         <label>链<select id="chainKey" required></select></label>
-        <div class="row"><label>卖出币种<select id="sellToken" required></select></label><button id="flipButton" type="button" class="icon">⇄</button><label>买入币种<select id="buyToken" required></select></label></div>
+        <div class="row"><label>卖出币种<select id="sellToken" required></select></label><button id="flipButton" type="button" class="icon" aria-label="交换买卖方向" title="交换方向后，以正向预计到账量作为固定卖出数量">⇄</button><label>买入币种<select id="buyToken" required></select></label></div>
         <label>报价类型<select id="quoteKind"><option value="EXACT_IN">ExactIn：输入固定</option><option value="EXACT_OUT">ExactOut：输出固定</option></select></label>
         <label id="amountLabel"><span id="amountText">卖出数量（最小单位整数）</span><input id="amount" inputmode="decimal" required /></label>
         <label id="maxSellLabel" class="hidden">最大卖出数量<input id="maxSell" inputmode="decimal" value="1000000000000000" /></label>
@@ -47,6 +47,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=pool-snapshot" type="module"></script>
+  <script src="src/app.js?v=reverse-quote" type="module"></script>
 </body>
 </html>

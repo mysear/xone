@@ -303,13 +303,19 @@ $('flipButton').addEventListener('click',()=>{
   const buy=$('buyToken').value;
   if (!sell || !buy || sell===buy) return;
   const exactOut=$('quoteKind').value==='EXACT_OUT';
-  const reverseAmount=exactOut?'':state.estimate?.grossBuyAmount??'';
+  const reverseAmount=(state.quote||state.estimate)?.grossBuyAmount??'';
   $('sellToken').value=buy;
   $('buyToken').value=sell;
+  if (reverseAmount) $('quoteKind').value='EXACT_IN';
   $('amount').value=reverseAmount;
   $('maxSell').value='';
   error('');
-  invalidate(reverseAmount?'方向已切换，请计算反向兑换量':exactOut?'方向已切换，请输入目标买入数量和最大卖出数量':'方向已切换，请输入新卖出币种的数量（最小单位整数）');
+  let message='方向已切换，请输入新卖出币种的数量（最小单位整数）';
+  if (reverseAmount) message=exactOut
+    ? '方向已切换，按正向预计到账量固定卖出数量'
+    : '方向已切换，请计算反向兑换量';
+  else if (exactOut) message='方向已切换，请输入目标买入数量和最大卖出数量';
+  invalidate(message);
   if (chain()?.ready) badge('stateBadge','可报价','ok');
   modes();
   if (!reverseAmount) $('amount').focus();

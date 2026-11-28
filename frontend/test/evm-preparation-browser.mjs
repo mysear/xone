@@ -105,11 +105,37 @@ try{
   await page.fill('#evmPriorityFee','4000000000');assert(await page.locator('#downloadButton').isDisabled());await page.click('#prepareButton');await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('优先费不能大于'));
   assert(await page.locator('#downloadButton').isDisabled());await page.fill('#evmPriorityFee','1000000000');report.checks.push(`${kind}_changed_fee_parameters_invalidate_old_wire_and_reject_bad_budget`);
  }
+ const isExactIn=r=>r.url()===info.api+'/v1/quote'&&r.request().method()==='POST';
+ const exactOutAmount=await page.locator('[data-testid="buy-amount"]').textContent();
+ await page.fill('#caller','');
+ await page.fill('#recipient','');
+ await page.check('#autoQuote');
+ const exactOutReverseResponse=page.waitForResponse(isExactIn);
  await page.click('#flipButton');
+ assert.equal(await page.inputValue('#quoteKind'),'EXACT_IN');
+ assert.equal(await page.inputValue('#amount'),exactOutAmount);
+ assert.equal(await page.inputValue('#maxSell'),'');
+ const exactOutReverse=await exactOutReverseResponse, exactOutReverseEstimate=await exactOutReverse.json();
+ assert.equal(exactOutReverse.status(),200,JSON.stringify(exactOutReverseEstimate));
+ const exactOutReverseBody=exactOutReverse.request().postDataJSON();
+ assert.equal(exactOutReverseBody.sellToken,info.request.buyToken);
+ assert.equal(exactOutReverseBody.buyToken,info.request.sellToken);
+ assert.equal(exactOutReverseBody.sellAmount,exactOutAmount);
+ for(const field of ['caller','recipient','buyAmount','maxSellAmount']) assert.equal(exactOutReverseBody[field],undefined);
+ await page.waitForFunction(amount=>document.querySelector('[data-testid="buy-amount"]')?.textContent===amount,exactOutReverseEstimate.grossBuyAmount);
+ report.checks.push('exact_out_flip_requotes_previous_output_as_fixed_reverse_input');
+ await page.uncheck('#autoQuote');
+
+ await page.selectOption('#quoteKind','EXACT_OUT');
+ await page.fill('#amount',exactIn.grossBuyAmount);
+ await page.fill('#maxSell',info.request.sellAmount);
+ await page.click('#flipButton');
+ assert.equal(await page.inputValue('#quoteKind'),'EXACT_OUT');
  assert.equal(await page.inputValue('#amount'),'');
  assert.equal(await page.inputValue('#maxSell'),'');
  await page.locator('#result').filter({hasText:'请输入目标买入数量和最大卖出数量'}).waitFor();
- report.checks.push('exact_out_flip_clears_both_amounts');
+ report.checks.push('unquoted_exact_out_flip_clears_both_amounts');
+ await page.click('#flipButton');
 
  await page.selectOption('#quoteKind','EXACT_IN');
  await page.fill('#amount',info.request.sellAmount);
@@ -121,7 +147,6 @@ try{
  await page.fill('#caller','');
  await page.fill('#recipient','');
  await page.fill('#amount',info.request.sellAmount);
- const isExactIn=r=>r.url()===info.api+'/v1/quote'&&r.request().method()==='POST';
  const forwardResponse=page.waitForResponse(isExactIn);
  await page.click('#calculateButton');
  const forward=await forwardResponse, forwardEstimate=await forward.json();
