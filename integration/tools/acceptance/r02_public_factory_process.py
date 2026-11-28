@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Follow a fixed public Ethereum factory event through the Go owner and Router."""
+"""Follow a fixed public factory event through the Go owner and Router."""
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -19,22 +20,77 @@ from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port, read_http
 
 
-CHAIN = 'evm:1'
-GENESIS = '0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3'
-HEIGHT = 26514620
-BLOCK = '0x04862a175c97cf287915662452bacdc65635853bceaeb9099ba07038db712ea3'
-FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
-FACTORY_CODE = '3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321'
-PAIR_CODE = '8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4'
-STATIC_PAIR = '0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc'
-NEW_PAIR = '0x92f84ee111ea999a88655f77843ba36534dfecca'
-WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
-USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
-NEW_TOKEN = '0x2773102456a7ba64da984646ed3b0e871b84dcb8'
-SOURCES = ('https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org')
+@dataclass(frozen=True)
+class FactoryCase:
+    chain: str
+    genesis: str
+    sources: tuple[str, str]
+    creation_height: int
+    creation_hash: str
+    probe_height: int
+    probe_hash: str
+    quote_height: int
+    quote_hash: str
+    factory: dict
+    static_pool: dict
+    new_pool: str
+    weth: str
+    new_token: str
+    forward_amount: str
+    reverse_amount: str
 
 
-def proxy(stack, source, advanced):
+ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
+ETH_PAIR_CODE = '8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4'
+ETH_WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+ETH_CREATION = '0x04862a175c97cf287915662452bacdc65635853bceaeb9099ba07038db712ea3'
+BASE_FACTORY = '0x33128a8fc17869897dce68ed026d694621f6fdfd'
+BASE_WETH = '0x4200000000000000000000000000000000000006'
+
+CASES = {
+    'ethereum': FactoryCase(
+        chain='evm:1', genesis='0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3',
+        sources=('https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org'),
+        creation_height=26514620, creation_hash=ETH_CREATION,
+        probe_height=26514149, probe_hash='0xa87c1ec701ce3caf851477f98f1a1192aea5fc18ef6e56ad34a1e8902be94b80',
+        quote_height=26514620, quote_hash=ETH_CREATION,
+        factory=dict(address=ETH_FACTORY, version='uniswap-v2', provenance_id='uniswap-v2-ethereum-original',
+                     factory_code_sha256='3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321',
+                     pool_code_sha256=ETH_PAIR_CODE, since=0),
+        static_pool=dict(id='0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc', protocol='uniswap-v2',
+                         token0='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', token1=ETH_WETH, fee_numerator=3,
+                         fee_denominator=1000, v2=dict(expected_factory=ETH_FACTORY, expected_code_sha256=ETH_PAIR_CODE)),
+        new_pool='0x92f84ee111ea999a88655f77843ba36534dfecca', weth=ETH_WETH,
+        new_token='0x2773102456a7ba64da984646ed3b0e871b84dcb8',
+        forward_amount='446424573501097031298974611', reverse_amount='984211133872795',
+    ),
+    'base': FactoryCase(
+        chain='evm:8453', genesis='0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd',
+        sources=('https://mainnet.base.org', 'https://base.gateway.tenderly.co'),
+        creation_height=63467852, creation_hash='0xd6111bc3dbf54851e3e65bc9e7b963d537ebc13f98d22897ed09eb4c501c13e6',
+        probe_height=63467851, probe_hash='0x12d1e9ad49bbdb0a07774f662666d5ce31312d4650dfb7c86b86beb376a1f809',
+        quote_height=63467857, quote_hash='0xef874a5282de35e76e74fb401654bf6cada9cd9e251d5187e56af47eafe189ec',
+        factory=dict(address=BASE_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-base-original',
+                     factory_code_sha256='8545609892cc8d7d608dd4420ee110ab98448730570824fb029228e33846d28c',
+                     since=1371680, max_initialized_ticks=128, max_steps=256,
+                     pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
+        static_pool=dict(id='0xcdac0d6c6c59727a65f871236188350531885c43', protocol='aerodrome-v2-volatile',
+                         token0=BASE_WETH, token1='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+                         fee_numerator=30, fee_denominator=10000,
+                         stable=dict(expected_factory='0x420dd381b31aef6683db6b902084cb0ffece40da',
+                                     expected_code_sha256='286e41d55e4b2dfea60a0917e82134b7c2922c11a17bd93fa43943c26ef0f7a5',
+                                     expected_factory_code_sha256='103dcf0119df9222aef2686cc14b8377beb9593cd36d0c1f21bc823293044935',
+                                     expected_implementation='0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7',
+                                     expected_implementation_code_sha256='20f608a4646c1646912f6051cf6622a6f4cad87bad987324d755f105799788df')),
+        new_pool='0x93777dc499bba92da3df070b3c7bc77a8f428421', weth=BASE_WETH,
+        new_token='0x439a9c5de951155a62aa908c4263ea61bc96e430',
+        # Direct QuoterV2 calls at the first Mint block, from both sources.
+        forward_amount='19415571680721710139241', reverse_amount='942946040126919',
+    ),
+}
+
+
+def proxy(stack, source, current_height):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -46,7 +102,7 @@ def proxy(stack, source, advanced):
                 return
             query = json.loads(self.rfile.read(size))
             requests = query if isinstance(query, list) else [query]
-            height = HEIGHT if advanced.is_set() else HEIGHT - 1
+            height = current_height()
             for request in requests:
                 if (request['method'] == 'eth_getBlockByNumber'
                         and request['params'][0] in ('latest', 'safe', 'finalized')):
@@ -108,9 +164,9 @@ def wait(child, url, token, predicate, timeout=150):
         time.sleep(.6)
 
 
-def ensure_scope(url, token, generation):
+def ensure_scope(url, token, generation, pool_ids):
     request = urllib.request.Request(
-        url, data=json.dumps(dict(pool_ids=[STATIC_PAIR, NEW_PAIR], expected_online_generation=generation)).encode(),
+        url, data=json.dumps(dict(pool_ids=sorted(pool_ids), expected_online_generation=generation)).encode(),
         headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
     )
     deadline = time.monotonic() + 90
@@ -124,30 +180,31 @@ def ensure_scope(url, token, generation):
         time.sleep(.4)
 
 
-def quote(router, token, sell, buy, amount, expected):
-    body = dict(chainKey=CHAIN, kind='EXACT_IN', sellToken=sell, buyToken=buy, sellAmount=amount,
+def quote(router, token, case, sell, buy, amount, expected):
+    body = dict(chainKey=case.chain, kind='EXACT_IN', sellToken=sell, buyToken=buy, sellAmount=amount,
                 slippageBps=50, verification='FAST', constraints=dict(maxHops=1))
     response = read_http(router + '/v1/quote', token, body)
     require(response['status'] == 200, f'FACTORY_QUOTE_FAILED: {str(response)[:500]}')
     result = response['body']
     routes = result['routes']
     require(result['estimateOnly'] and len(routes) == 1
-            and [edge['pool_id'] for edge in routes[0]['path']['edges']] == [NEW_PAIR]
+            and [edge['pool_id'] for edge in routes[0]['path']['edges']] == [case.new_pool]
             and result['grossBuyAmount'] == expected, 'FACTORY_QUOTE_NOT_BOUND_TO_NEW_PAIR')
     return result
 
 
-def run(out, parser_binary, router_binary):
+def run(out, parser_binary, router_binary, case=CASES['ethereum']):
     token = secrets.token_urlsafe(32)
-    advanced = threading.Event()
+    height = case.creation_height - 1
     parser_port, router_port = free_port(), free_port()
     parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
-    prefix = f'{parser}/internal/chains/{CHAIN}'
+    prefix = f'{parser}/internal/chains/{case.chain}'
     source_status = prefix + '/source-status'
-    base = dict(key=CHAIN, owner_service='chain-parser-go', assignment_version=1,
-                genesis_hash=GENESIS, confirmation_tag='finalized', auto_reorg_window=8)
+    base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
+                genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
+    pool_ids = {case.static_pool['id'], case.new_pool}
     with ExitStack() as stack:
-        readers = [proxy(stack, endpoint, advanced) for endpoint in SOURCES]
+        readers = [proxy(stack, endpoint, lambda: height) for endpoint in case.sources]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
         parser_cfg['startup']['max_tail_blocks'] = 8
@@ -160,56 +217,56 @@ def run(out, parser_binary, router_binary):
             native_proof=dict(max_bytes=64 << 20, max_headers=64, max_window_blocks=16,
                               max_transactions=4096, max_lookahead=32),
             provider_probe=dict(
-                historical_height=26514149,
-                historical_hash='0xa87c1ec701ce3caf851477f98f1a1192aea5fc18ef6e56ad34a1e8902be94b80',
+                historical_height=case.probe_height, historical_hash=case.probe_hash,
                 account='0x1111111111111111111111111111111111111111', timeout_ms=30000, interval_ms=20000,
                 max_backoff_ms=30000, max_age_ms=120000, max_providers=2,
             ),
             dynamic_catalog=dict(
                 timeout_ms=45000, max_candidates=16, max_pools=16, max_bytes=16 << 20,
                 max_receipts=4096, max_logs=10000,
-                sources=[dict(address=FACTORY, version='uniswap-v2', provenance_id='uniswap-v2-ethereum-original',
-                              factory_code_sha256=FACTORY_CODE, pool_code_sha256=PAIR_CODE, since=0)],
+                sources=[case.factory],
             ),
-            pools=[dict(id=STATIC_PAIR, protocol='uniswap-v2', token0=USDC, token1=WETH, fee_numerator=3,
-                        fee_denominator=1000, v2=dict(expected_factory=FACTORY, expected_code_sha256=PAIR_CODE))],
+            pools=[case.static_pool],
         )]
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         initial = wait(owner, source_status, token, lambda state:
-                       state.get('discovery', {}).get('baseline_boundary_height') == HEIGHT - 1)
+                       state.get('discovery', {}).get('baseline_boundary_height') == case.creation_height - 1)
         require(initial['catalog']['pool_count'] == 0, 'FACTORY_POOL_ALREADY_ADMITTED')
         scope_url = prefix + '/ensure-pool-scope'
-        absent = read_http(scope_url, token, dict(pool_ids=[NEW_PAIR], expected_online_generation=1))
+        absent = read_http(scope_url, token, dict(pool_ids=[case.new_pool], expected_online_generation=1))
         require(absent['status'] == 404 and absent['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG',
                 'FACTORY_POOL_ACCEPTED_BEFORE_CREATION')
-        advanced.set()
+        height = case.creation_height
         admitted = wait(owner, source_status, token, lambda state:
                         state.get('catalog', {}).get('ready')
                         and state['catalog']['pool_count'] == 1
-                        and state.get('discovery', {}).get('covered_height') == HEIGHT)
+                        and state.get('discovery', {}).get('covered_height') == case.creation_height)
         cursor = admitted['discovery']
-        require(admitted['catalog']['anchor']['Hash'] == BLOCK
+        require(admitted['catalog']['anchor']['Hash'] == case.creation_hash
                 and cursor['discovery_journal_seq'] == cursor['online_journal_seq']
                 and cursor['pending_owner_records'] == cursor['queued_complete_blocks'] == 0,
                 'FACTORY_ADMISSION_NOT_BOUND_TO_OWNER_COMMIT')
         generation = admitted['catalog']['fence']['Generation']
-        scope = ensure_scope(scope_url, token, generation)
+        scope = ensure_scope(scope_url, token, generation, pool_ids)
         ref = scope['snapshot_ref']
-        require(scope['ready'] and set(scope['pool_ids']) == {STATIC_PAIR, NEW_PAIR}
-                and ref['block']['hash'] == BLOCK and ref['online_generation'] == generation + 1,
+        require(scope['ready'] and set(scope['pool_ids']) == pool_ids
+                and ref['block']['hash'] == case.creation_hash and ref['online_generation'] == generation + 1,
                 'FACTORY_SCOPE_MISSING_COMMITTED_POOL')
 
         router_cfg = config_for('dex-router', out / 'router', token, router_port)
         router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
         router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
         quote_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
+        height = case.quote_height
         options = wait(quote_process, router + '/v1/quote-options', token, lambda state: any(
-            chain['ready'] and {pool['poolId'] for pool in chain['pools'] if pool['available']} == {STATIC_PAIR, NEW_PAIR}
-            for chain in state.get('chains', []) if chain['chainKey'] == CHAIN
-        ), timeout=40)
-        forward = quote(router, token, WETH, NEW_TOKEN, '1000000000000000', '446424573501097031298974611')
-        reverse = quote(router, token, NEW_TOKEN, WETH, forward['grossBuyAmount'], '984211133872795')
-        require(forward['snapshotRef'] == reverse['snapshotRef'], 'FACTORY_QUOTE_SNAPSHOT_CHANGED')
+            chain['ready'] and chain['snapshotRef']['block']['hash'] == case.quote_hash
+            and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
+            for chain in state.get('chains', []) if chain['chainKey'] == case.chain
+        ), timeout=150)
+        forward = quote(router, token, case, case.weth, case.new_token, '1000000000000000', case.forward_amount)
+        reverse = quote(router, token, case, case.new_token, case.weth, forward['grossBuyAmount'], case.reverse_amount)
+        require(forward['snapshotRef'] == reverse['snapshotRef']
+                and forward['snapshotRef']['block']['hash'] == case.quote_hash, 'FACTORY_QUOTE_SNAPSHOT_CHANGED')
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
                       forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal')
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -217,10 +274,11 @@ def run(out, parser_binary, router_binary):
 
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument('--case', choices=CASES, default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     opts = args.parse_args()
     output = Path(tempfile.mkdtemp(prefix='xone-r02-public-factory-'))
     print(f'Acceptance evidence: {output}', flush=True)
-    run(output, opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve())
+    run(output, opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(), CASES[opts.case])
     print(f'Passed: {output / "report.json"}')
