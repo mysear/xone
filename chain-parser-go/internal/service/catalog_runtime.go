@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -122,6 +123,11 @@ func OpenCatalogRuntime(o CatalogRuntimeOptions) (*CatalogRuntime, error) {
 		if profile := o.Config.Sources[i].PoolTemplate; profile != nil {
 			copy := *profile
 			o.Config.Sources[i].PoolTemplate = &copy
+		}
+		if policy := o.Config.Sources[i].PancakeBscLm; policy != nil {
+			copy := *policy
+			copy.TokenCodeSHA256 = maps.Clone(policy.TokenCodeSHA256)
+			o.Config.Sources[i].PancakeBscLm = &copy
 		}
 	}
 

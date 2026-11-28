@@ -317,7 +317,11 @@ func (s *Service) Start(ctx context.Context) (result error) {
 func (s *Service) reanchor(ctx context.Context, chain config.Chain, fork bool) error {
 	return s.reanchorScope(ctx, chain, fork, nil)
 }
-func (s *Service) reanchorScope(ctx context.Context, chain config.Chain, fork bool, requested []string) (result error) {
+func (s *Service) reanchorScope(ctx context.Context, chain config.Chain, fork bool, requested []string) error {
+	return s.reanchorScopeAt(ctx, chain, fork, requested, nil)
+}
+
+func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef) (result error) {
 	// A different chain may already have opened the HTTP service while this
 	// chain is still acquiring its writer. Control requests cannot use the
 	// local-development publication path in the absence of that Kafka lease.
@@ -337,6 +341,9 @@ func (s *Service) reanchorScope(ctx context.Context, chain config.Chain, fork bo
 	anchorTag := chain.Confirmation
 	if beaconView != nil {
 		anchorTag = beaconView.proof.BlockTag()
+	}
+	if fixed != nil {
+		anchorTag = fmt.Sprintf("0x%x", fixed.Number)
 	}
 	if len(chain.Pools) == 0 && s.source == nil {
 		// D0 is a chain observation. It cannot publish qualified pool state,
@@ -397,6 +404,9 @@ func (s *Service) reanchorScope(ctx context.Context, chain config.Chain, fork bo
 		block, pools, e := a.ReadState(ctx, anchorTag, false)
 		if e != nil {
 			return e
+		}
+		if fixed != nil && block != *fixed {
+			return ingest.ErrFactoryStale
 		}
 		if beaconView != nil {
 			if err := beaconView.check(block); err != nil {
@@ -615,10 +625,14 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			if strings.Contains(err.Error(), "INGEST_PARENT_HASH_MISMATCH") {
 				return s.recoverFork(ctx, ch, current, a)
 			}
-			if anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number)); check == nil && anchor.Hash != current.Reference.Block.Hash {
+			anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
+			if check != nil {
+				return err
+			}
+			if anchor.Hash != current.Reference.Block.Hash {
 				return s.recoverFork(ctx, ch, current, a)
 			}
-			return err
+			return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, err)
 		}
 		return nil
 	}
@@ -628,10 +642,14 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			// A fork can occur while an EIP-1898 read is in flight. Confirm
 			// against the currently applied block before treating it as a
 			// transient source failure and reanchoring.
-			if anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number)); check == nil && anchor.Hash != current.Reference.Block.Hash {
+			anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
+			if check != nil {
+				return e
+			}
+			if anchor.Hash != current.Reference.Block.Hash {
 				return s.recoverFork(ctx, ch, current, a)
 			}
-			return e
+			return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, e)
 		}
 		if block.ParentHash != current.Reference.Block.Hash {
 			return s.recoverFork(ctx, ch, current, a)

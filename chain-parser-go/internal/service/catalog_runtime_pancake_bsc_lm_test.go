@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,9 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/observability"
+	"xone/chain-parser-go/internal/reducer"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -65,6 +69,10 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 		Response struct{ Result map[string]json.RawMessage }
 	}
 	read(filepath.Join(fixture, "frozen-header.json"), &header)
+	var receiptResponse struct {
+		Response struct{ Result json.RawMessage }
+	}
+	read(filepath.Join(fixture, "001-block-receipts.json"), &receiptResponse)
 	var txs []struct{ Hash string }
 	if err := json.Unmarshal(header.Response.Result["transactions"], &txs); err != nil {
 		t.Fatal(err)
@@ -79,32 +87,78 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	}
 	header.Response.Result["transactions"] = encodedHashes
 	const hash = "0x8bc2bc2bf9d7ed2fc0f53c02d8ffc3f03e2dd5e613119a13d2920b4afe3c1728"
+	const poolID = "0x36696169c63e42cd08ce11f5deebbcebae652050"
+	const factory = "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865"
+	const genesis = "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b"
 	anchor := ingest.CatalogAnchor{Chain: "evm:56", Height: 136166651, Hash: hash, Generation: 1}
+	anchorTag := fmt.Sprintf("0x%x", anchor.Height)
+	before := ingest.CatalogAnchor{Chain: anchor.Chain, Height: anchor.Height - 1, Generation: 1}
+	if err := json.Unmarshal(header.Response.Result["parentHash"], &before.Hash); err != nil {
+		t.Fatal(err)
+	}
+	// The preceding bank is controlled to exercise an already admitted zero-LM
+	// pool. At the real fixed bank, every pool and dependency getter is replayed.
+	beforeTag := fmt.Sprintf("0x%x", before.Height)
+	priorHeader := map[string]any{"number": beforeTag, "hash": before.Hash, "parentHash": runtimeHash("9"), "timestamp": header.Response.Result["timestamp"], "transactions": []string{}}
+	created := readNativeServiceFixture(t, "bsc-pancake-lm-26970848")
+	const createdTag = "0x19b8ae0"
+	const createdHash = "0xc4264785a6b7e87fd2eae9b579a9668e53d5306510a2b59926147fbe3a4d15d1"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ID     any
 			Method string
 			Params []json.RawMessage
 		}
-		if json.NewDecoder(r.Body).Decode(&request) != nil || len(request.Params) != 2 {
+		if json.NewDecoder(r.Body).Decode(&request) != nil {
 			t.Error("invalid replay request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		var result any
-		if request.Method == "eth_getBlockByNumber" && string(request.Params[0]) == fmt.Sprintf("\"0x%x\"", anchor.Height) {
-			result = header.Response.Result
-		} else {
+		var rpcErr any
+		switch request.Method {
+		case "eth_chainId":
+			result = "0x38"
+		case "eth_getBlockByNumber":
+			var tag string
+			if json.Unmarshal(request.Params[0], &tag) != nil {
+				t.Error("invalid block tag")
+			}
+			switch tag {
+			case anchorTag, "latest":
+				result = header.Response.Result
+			case beforeTag:
+				result = priorHeader
+			case createdTag:
+				result = created["block"]
+			case "0x0":
+				result = created["genesis"]
+			}
+		case "eth_getBlockReceipts":
+			if string(request.Params[0]) == fmt.Sprintf("%q", hash) {
+				result = receiptResponse.Response.Result
+			}
+		case "eth_call", "eth_getCode":
 			var selector struct {
 				BlockHash        string `json:"blockHash"`
 				RequireCanonical bool   `json:"requireCanonical"`
 			}
-			if json.Unmarshal(request.Params[1], &selector) == nil && selector.BlockHash == hash && selector.RequireCanonical {
+			if json.Unmarshal(request.Params[1], &selector) == nil && selector.RequireCanonical {
+				if selector.BlockHash != hash && selector.BlockHash != before.Hash && selector.BlockHash != createdHash {
+					rpcErr = map[string]any{"code": -32001, "message": "missing replay block"}
+					break
+				}
 				switch request.Method {
 				case "eth_call":
 					var call struct{ To, Data string }
 					if json.Unmarshal(request.Params[0], &call) == nil {
 						result = calls[[2]string{call.To, call.Data}]
+						if call.To == poolID && call.Data == "0x540d4918" && selector.BlockHash == before.Hash {
+							result = "0x" + strings.Repeat("0", 64)
+						}
+						if call.To == factory && call.Data == "0x22afcccb"+fmt.Sprintf("%064x", 2500) {
+							result = fmt.Sprintf("0x%064x", 50)
+						}
 					}
 				case "eth_getCode":
 					var address string
@@ -113,6 +167,10 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 					}
 				}
 			}
+		}
+		if rpcErr != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": rpcErr})
+			return
 		}
 		if result == nil || result == "" {
 			t.Errorf("unrecorded replay request %s %s", request.Method, request.Params[0])
@@ -123,7 +181,7 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	}))
 	defer server.Close()
 	source := config.FactoryDeployment{
-		Address: "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865", Version: ingest.PancakeV3Factory,
+		Address: factory, Version: ingest.PancakeV3Factory,
 		ProvenanceID: "pancake-v3-bsc-original", Since: 26956207,
 		FactoryCodeSHA256:   "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00",
 		PoolTemplate:        &config.V3PoolTemplateConfig{Profile: config.OfficialPancakeV3BSCPool076},
@@ -138,14 +196,15 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 			MaxObservations: 4096,
 		},
 	}
-	catalogConfig := config.DynamicCatalogConfig{TimeoutMS: 120000, MaxCandidates: 32, MaxPools: 32, MaxReceipts: 1024, MaxLogs: 4096, MaxBytes: 1 << 20, Sources: []config.FactoryDeployment{source}}
+	catalogConfig := config.DynamicCatalogConfig{TimeoutMS: 120000, MaxCandidates: 32, MaxPools: 32, MaxReceipts: 1024, MaxLogs: 4096, MaxBytes: 8 << 20, Sources: []config.FactoryDeployment{source}}
 	if err := catalogConfig.Validate(anchor.Chain); err != nil {
 		t.Fatal(err)
 	}
-	catalog := CatalogRuntime{options: CatalogRuntimeOptions{Config: catalogConfig, Chain: config.Chain{Key: anchor.Chain, Genesis: "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b"}}}
+	chain := config.Chain{Key: anchor.Chain, Genesis: genesis, Owner: "chain-parser-go", Assignment: 1, Confirmation: "latest", ReceiptsMode: evm.ReceiptsModeBulkAuto, DynamicCatalog: &catalogConfig}
+	catalog := CatalogRuntime{options: CatalogRuntimeOptions{Config: catalogConfig, Chain: chain}}
 	candidate := ingest.FactoryCandidate{
 		Factory: source.Address, Version: source.Version, ProvenanceID: source.ProvenanceID, Height: anchor.Height,
-		Pool: "0x36696169c63e42cd08ce11f5deebbcebae652050", Token0: "0x55d398326f99059ff775485246999027b3197955",
+		Pool: poolID, Token0: "0x55d398326f99059ff775485246999027b3197955",
 		Token1: source.PancakeBscLm.Weth, Fee: 500, TickSpacing: 10,
 	}
 	client := rpc.New([]string{server.URL}, 30*time.Second, 1<<20)
@@ -171,8 +230,146 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	if matchesCatalogPancakeBscLm(&changed, lm, entry.Config.PancakeBscLm) {
 		t.Fatal("scope accepted an LM pointer that differs from admission")
 	}
+	for _, mode := range []string{"inline", "staged"} {
+		t.Run("generation-switch/"+mode, func(t *testing.T) {
+			testCatalogPancakeLmGenerationSwitch(t, client, chain, catalogConfig, before, anchor, candidate, created, mode == "staged")
+		})
+	}
 	source.PancakeBscLm.TokenCodeSHA256[candidate.Token0] = strings.Repeat("1", 64)
 	if _, err := catalog.readCurrent(context.Background(), client, candidate, anchor); err == nil {
 		t.Fatal("admitted a token with an incorrect code pin")
+	}
+}
+
+func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chain config.Chain, catalogConfig config.DynamicCatalogConfig, before, after ingest.CatalogAnchor, candidate ingest.FactoryCandidate, created nativeServiceResults, staged bool) {
+	t.Helper()
+	ctx := context.Background()
+	probe := probeConfig()
+	probe.MaxAgeMS = catalogConfig.TimeoutMS
+	provider, err := NewProviderRuntime(client, chain.Key, chain.Genesis, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := rpc.Capability{Status: rpc.Supported}
+	provider.snapshot.Providers = []ProviderRuntimeStatus{{ProviderID: client.Providers()[0].ID, Identity: caps, Head: caps, HTTPHead: after, CurrentHashPinned: caps, CurrentCallPinned: caps, CurrentCodePinned: caps, CheckedAt: time.Now()}}
+	provider.normal = &runtimeSourceState{}
+	archive, err := ingest.OpenArchive(filepath.Join(t.TempDir(), "raw"), ingest.ArchiveLimits{MaxBytes: 32 << 20, MaxRecords: 32, MaxRecordBytes: 8 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = archive.Close() })
+	f := serveNativeServiceFixture(t, nativeServiceFromResults(t, chain.Key, created["genesis"], created["block"], created["full_block"], created["receipts"]))
+	native := &CatalogRuntime{options: CatalogRuntimeOptions{Chain: f.chain, Archive: archive, Config: catalogConfig}}
+	store, err := reducer.Open(filepath.Join(t.TempDir(), "state"), chain.Owner, chain.Assignment, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	live, err := OpenCatalogRuntime(CatalogRuntimeOptions{
+		Path: filepath.Join(t.TempDir(), "catalog"), Chain: chain, Config: catalogConfig, Client: client, Providers: provider, Archive: archive, CheckFence: provider.normal.check,
+		VerifyBlock: func(ctx context.Context, block ingest.FactoryBlock) error {
+			return native.verifyHTTPBlock(ctx, f.client, block)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = live.Close() })
+	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Config.Chains = []config.Chain{chain}
+	cfg.Config.History.Enabled = false
+	a := &evm.Adapter{Client: client, Chain: chain}
+	svc := &Service{
+		cfg: cfg, stores: map[string]*reducer.Store{chain.Key: store}, adapters: map[string]*evm.Adapter{chain.Key: a},
+		providerRuntime: map[string]*ProviderRuntime{chain.Key: provider}, catalogRuntime: map[string]*CatalogRuntime{chain.Key: live},
+		log: observability.New(io.Discard, chain.Owner, "online", cfg.Release, cfg.PublicHash, cfg.Config.Logging),
+	}
+	if staged {
+		svc.rawSources = map[string]*rawRecorder{chain.Key: newRawRecorder(chain.Key, archive)}
+	}
+	defer func() {
+		if recovery := svc.takeRecovery(chain.Key); recovery != nil {
+			_ = recovery.Close()
+		}
+	}()
+	oldEntry, err := live.readCurrent(ctx, client, candidate, before)
+	if err != nil || oldEntry.Config.V3 == nil || oldEntry.Config.PancakeBscLm != nil {
+		t.Fatalf("controlled zero LM pool: %v", err)
+	}
+	prior, err := a.Header(ctx, fmt.Sprintf("0x%x", before.Height))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := domain.NewCurrentStateBaseline(prior, []domain.Pool{oldEntry.Pool}, chain.Owner, chain.Assignment, prior.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Reference.WriterEpoch = before.Generation
+	current.Reference.OnlineGeneration = before.Generation
+	current.Reference.JournalSeq = 1
+	if err = store.InstallBaseline(current); err != nil {
+		t.Fatal(err)
+	}
+	owner := svc.captureRuntimeOwner(chain)
+	if err = live.Begin(ctx, before, runtimeFence(owner.Ref)); err != nil {
+		t.Fatal(err)
+	}
+	creationReader := evm.Adapter{Client: f.client, Chain: f.chain}
+	b, err := creationReader.Block(ctx, f.block.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, receipts, err := creationReader.ReadQualifiedReceipts(ctx, b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := json.Marshal(factoryHTTPProof{Header: b, Receipts: receipts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire factoryHTTPProof
+	if err = json.Unmarshal(proof, &wire); err != nil {
+		t.Fatal(err)
+	}
+	block, err := native.projectHTTPProofContext(ctx, wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block.Raw, err = archive.Put(ingest.Owner{Chain: chain.Key, Height: f.height(t), Hash: b.Hash, ProviderID: "fixture"}, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := live.Discover(ctx, ingest.CatalogOnline, block)
+	if err != nil {
+		t.Fatal("discover historical creation:", err)
+	}
+	var selected []ingest.FactoryCandidate
+	for _, item := range found {
+		if item.Pool == candidate.Pool {
+			selected = append(selected, item)
+		}
+	}
+	if len(selected) != 1 || len(found) != 1 {
+		t.Fatalf("expected one archived creation candidate, got %v", found)
+	}
+	if err = live.Admit(ctx, ingest.CatalogOnline, selected); err != nil {
+		t.Fatal("admit prior pool:", err)
+	}
+	selection, err := svc.freezeRuntimeScope(ctx, svc.runtimeCatalogChain(chain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.syncChain(ctx, chain); err != nil {
+		t.Fatal("sync across LM generation switch:", err)
+	}
+	updated, ok := store.Current()
+	if !ok || updated.Reference.Block.Hash != after.Hash || updated.Reference.Block.Number != after.Height || updated.Reference.OnlineGeneration != current.Reference.OnlineGeneration+1 || len(updated.Pools) != 1 || updated.Pools[0].PoolID != candidate.Pool || updated.Pools[0].PancakeBscLm == nil {
+		t.Fatalf("scope did not switch generation: %+v, %t", updated.Reference, ok)
+	}
+	if live.ValidateFrozen(ctx, selection.Frozen) == nil {
+		t.Fatal("retired LM scope is still valid")
 	}
 }

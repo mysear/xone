@@ -195,7 +195,7 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 			return domain.Pool{}, e
 		}
 		if !options.allowKnownPancakeLm && new(big.Int).SetBytes(lm).Sign() != 0 {
-			return domain.Pool{}, errors.New("PANCAKE_LM_POOL_UNSUPPORTED")
+			return domain.Pool{}, &PancakeLmPointerError{PoolID: p.ID, code: "PANCAKE_LM_POOL_UNSUPPORTED"}
 		}
 	}
 	state := &domain.V3State{Implementation: v.ExpectedImplementation, ImplementationCodeSHA256: v.ExpectedImplementationCodeSHA256, FactoryCodeSHA256: v.ExpectedFactoryCodeSHA256, FeeProtocol: feeProtocol, SqrtPriceX96: domain.Amount(price.String()), Tick: int32(tick.Int64()), Liquidity: domain.Amount(liquidity.String()), TickSpacing: space, Factory: v.ExpectedFactory, CodeSHA256: v.ExpectedCodeSHA256, MaxSteps: v.MaxSteps, TickWords: []domain.V3BitmapWord{}}

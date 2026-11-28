@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 
 	"github.com/ethereum/go-ethereum/crypto"
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
@@ -73,6 +75,61 @@ func bindCatalogPancakeBscLm(ctx context.Context, client *rpc.Client, policy *co
 	pool.V3 = nil
 	pool.Protocol = domain.PancakeBscLmProtocol
 	return nil
+}
+
+// The adapter set is part of the reducer generation. Recover a changed LM
+// binding through a new baseline with the same pool scope and a qualified head.
+func (s *Service) recoverCatalogPancakeLm(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, selection *RuntimeScopeSelection, cause error) error {
+	var change *evm.PancakeLmPointerError
+	catalog := s.catalogRuntime[chain.Key]
+	if selection == nil || catalog == nil || !errors.As(cause, &change) {
+		return cause
+	}
+	var previous *RuntimeCatalogEntry
+	for _, entry := range selection.Frozen.Entries {
+		if entry.Config.ID == change.PoolID {
+			previous = &entry
+			break
+		}
+	}
+	if previous == nil {
+		return cause
+	}
+	source, err := catalog.deployment(previous.Admission.Candidate.Factory)
+	if err != nil || source.PancakeBscLm == nil {
+		return cause
+	}
+	owner := s.captureRuntimeOwner(chain)
+	if !owner.Valid || owner.Ref != current.Reference || head.Number <= owner.Ref.Block.Number {
+		return ingest.ErrFactoryStale
+	}
+	ref := owner.Ref
+	ref.Block = head
+	if err := s.ensureRuntimeCatalogAnchor(ctx, chain, ref); err != nil {
+		return err
+	}
+	replacement := catalog.CatalogSnapshot(ingest.CatalogOnline)
+	for _, entry := range replacement.Entries {
+		if entry.Admission.Candidate == previous.Admission.Candidate {
+			old, err := domain.Hash(previous.Config)
+			if err != nil {
+				return err
+			}
+			updated, err := domain.Hash(entry.Config)
+			if err != nil {
+				return err
+			}
+			if updated == old {
+				return cause
+			}
+			ids := make([]string, 0, len(current.Pools))
+			for _, pool := range current.Pools {
+				ids = append(ids, pool.PoolID)
+			}
+			return s.reanchorScopeAt(ctx, chain, false, ids, &head)
+		}
+	}
+	return ingest.ErrFactoryAdmission
 }
 
 func matchesCatalogPancakeBscLm(state, admitted *domain.PancakeBscLmState, c *config.PancakeBscLmConfig) bool {
