@@ -203,6 +203,44 @@ func TestVerifyIdentityUsesOneTotalDeadlineAndQuarantine(t *testing.T) {
 	}
 }
 
+func TestVerifyIdentityRetriesRateLimitedEndpointWithinPolicy(t *testing.T) {
+	var chainCalls, genesisCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ Method string }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var attempt int32
+		var result string
+		switch request.Method {
+		case "eth_chainId":
+			attempt, result = chainCalls.Add(1), `"0x1"`
+		case "eth_getBlockByNumber":
+			attempt, result = genesisCalls.Add(1), `{"hash":"genesis"}`
+		default:
+			t.Errorf("unexpected method %s", request.Method)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if attempt == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, result)
+	}))
+	defer server.Close()
+	client := New([]string{server.URL}, time.Second, 4096)
+	client.SetPolicy(Policy{MaxAttempts: 2, BaseBackoff: time.Millisecond, MaxBackoff: time.Millisecond})
+	if err := client.VerifyEVM(context.Background(), "evm:1", "genesis"); err != nil {
+		t.Fatal(err)
+	}
+	if chainCalls.Load() != 2 || genesisCalls.Load() != 2 || client.Providers()[0].Quarantined {
+		t.Fatalf("chain calls %d, genesis calls %d, providers %+v", chainCalls.Load(), genesisCalls.Load(), client.Providers())
+	}
+}
+
 func TestExistingProviderChildCannotEscapeLaterWrongChainQuarantine(t *testing.T) {
 	var calls atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

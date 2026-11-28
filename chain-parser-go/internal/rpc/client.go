@@ -247,6 +247,23 @@ func (c *Client) VerifyEVM(ctx context.Context, chain, genesis string) error {
 	return err
 }
 
+// Identity refresh must contact its own endpoint, including one that was
+// previously quarantined. Only transport and provider throttling errors retry.
+func (c *Client) readIdentity(ctx context.Context, url, method string, params []any, out any) error {
+	policy := c.getPolicy()
+	maxAttempts := max(1, policy.MaxAttempts)
+	for attempt := 0; ; attempt++ {
+		err := c.attempt(ctx, url, method, params, out)
+		class := Classify(err)
+		if attempt+1 >= maxAttempts || (class != Transient && class != RateLimited) {
+			return err
+		}
+		if err := backoff(ctx, policy, attempt); err != nil {
+			return err
+		}
+	}
+}
+
 func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[string]bool, error) {
 	ctx, cancel := callContext(ctx, c.HTTP.Timeout)
 	defer cancel()
@@ -276,7 +293,7 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 		endpointCtx, endpointCancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(pending)))
 		delete(pending, url)
 		var got string
-		e := c.attempt(endpointCtx, url, "eth_chainId", []any{}, &got)
+		e := c.readIdentity(endpointCtx, url, "eth_chainId", []any{}, &got)
 		if errors.Is(e, ErrRecordingFailed) {
 			endpointCancel()
 			return nil, e
@@ -291,7 +308,7 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 			var block struct {
 				Hash string `json:"hash"`
 			}
-			e = c.attempt(endpointCtx, url, "eth_getBlockByNumber", []any{"0x0", false}, &block)
+			e = c.readIdentity(endpointCtx, url, "eth_getBlockByNumber", []any{"0x0", false}, &block)
 			if e == nil && !strings.EqualFold(block.Hash, genesis) {
 				e = errors.New("RPC_WRONG_GENESIS")
 			}
