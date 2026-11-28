@@ -314,7 +314,17 @@ $('downloadButton').addEventListener('click',()=>{
 });
 $('chainKey').addEventListener('change',()=>{invalidate(); tokens();schedule();});
 maxHopsInput.addEventListener('input',()=>{preferredMaxHops=maxHopsInput.value;});
-for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippageBps','maxHops']) $(id).addEventListener('input',()=>{invalidate();modes();schedule();});
+for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippageBps','maxHops']) $(id).addEventListener('input',()=>{
+  const amountToken=$('quoteKind').value==='EXACT_OUT'?'buyToken':'sellToken';
+  if (id===amountToken && $('amount').value) {
+    $('amount').value='';
+    error('币种已变更，请按新币种的最小单位填写数量。交换买卖方向可使用 ⇄。');
+  }
+  if (id==='amount') error('');
+  invalidate();
+  modes();
+  schedule();
+});
 for (const id of ['caller','recipient']) $(id).addEventListener('input',()=>invalidateExecution('交易地址已变化，请重新检查'));
 for (const id of ['sourceAccount','destinationAccount','createDestinationAta','simulatePreparation','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','evmGasLimit','evmMaxFee','evmPriorityFee','evmFeeBudget']) $(id).addEventListener('input',()=>{
   modes();

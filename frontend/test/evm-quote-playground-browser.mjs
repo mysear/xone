@@ -48,6 +48,17 @@ try {
   for (const route of forward.routes) assert.deepEqual(route.path.tokens, [usdc, weth, dai]);
   await shownAmount.filter({hasText: forward.grossBuyAmount}).waitFor();
 
+  await page.selectOption('#sellToken', dai);
+  await page.selectOption('#buyToken', usdc);
+  assert.equal(await page.inputValue('#amount'), '');
+  await page.locator('#error').filter({hasText: '请按新币种的最小单位填写数量'}).waitFor();
+  await page.selectOption('#sellToken', usdc);
+  await page.fill('#amount', '100000000');
+  await page.selectOption('#buyToken', dai);
+  assert.equal(await page.inputValue('#amount'), '100000000');
+  await calculate({sell: usdc, buy: dai, amount: '100000000', hops: 2, status: 200});
+  await shownAmount.filter({hasText: forward.grossBuyAmount}).waitFor();
+
   await page.click('#flipButton');
   assert.equal(await page.inputValue('#amount'), forward.grossBuyAmount);
   await page.fill('#maxHops', '1');
@@ -82,7 +93,10 @@ try {
   const hint = page.locator('#error');
   await hint.filter({hasText: '当前池图没有支持这对币种和方向的固定输出路线'}).waitFor();
   assert.doesNotMatch(await hint.textContent(), /最大跳数/);
-  console.log('Verified two-hop estimates in both directions and distinct hop-limit, input amount, and fixed-output hints.');
+  await page.selectOption('#buyToken', weth);
+  assert.equal(await page.inputValue('#amount'), '');
+  await hint.filter({hasText: '请按新币种的最小单位填写数量'}).waitFor();
+  console.log('Verified token-specific input clearing, two-hop estimates in both directions, and distinct quote failure hints.');
 } finally {
   await browser.close();
 }
