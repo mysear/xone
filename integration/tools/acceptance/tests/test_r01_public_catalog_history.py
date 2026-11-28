@@ -193,22 +193,81 @@ class ForkArchiveAccountingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import r01_public_catalog_history as h
-        cls.h=h
-        source=catalog.ROOT/'integration/test/source/deployment-catalog/evm-fresh-v5/arbitrum-refresh-05'
-        cls.anchor=catalog.load_json(source/'anchor.json')['anchor']
-        rows=[json.loads(catalog.read_blob(catalog.ROOT,ref))
-              for ref in catalog.load_json(source/'rpc-index.json')['records']]
-        # Real retained original-state cache values and proof/chunk references;
-        # tests exercise accounting only, without claiming VM qualification.
-        cls.derived=[r for r in rows if r.get('source_kind')==h.DERIVED_PRESTATE and
-                     r['params'][0]=='0xc6962004f452be9203591991d15f6b388e09e8d0']
-        if len(cls.derived)<=450:raise RuntimeError('retained large Arbitrum seed required')
+        from r01_fixed_evm_replay import ETHEREUM_ARCHIVE, ETHEREUM_BLOCK, ETHEREUM_NORMAL, HISTORY, NORMAL
+        from r01_native_catalog_fixtures import read_member
+
+        cls.h = h
+        block = (HISTORY / ETHEREUM_BLOCK).relative_to(catalog.ROOT)
+        pool = (NORMAL / ETHEREUM_NORMAL / 'ethereum-uniswap-v3').relative_to(catalog.ROOT)
+        code_path = block / 'deployment-capture-l3pkfvwu/1/samples/ethereum-uniswap-v3/03-eth_getCode.json'
+        with fixed_archive(ETHEREUM_ARCHIVE) as archive:
+            cls.anchor = read_member(archive, (block / 'anchor.json').as_posix())['anchor']
+            with archive.extractfile(code_path.as_posix()) as record:
+                code_bytes = record.read()
+        code = json.loads(code_bytes)
+        cls.sources = {code_path.as_posix(): code_bytes}
+        code_ref = {'path': code_path.as_posix(), 'sha256': catalog.sha256(code_bytes)}
+        address, height = code['params']
+        if height != hex(cls.anchor['height']) or code['method'] != 'eth_getCode':
+            raise AssertionError('fixed code response is outside the accounting fixture')
+        proof = None
+        storage = {}
+        with fixed_archive('ethereum-uniswap-normal-26511767.tar.gz') as archive:
+            supplements = read_member(archive, (pool / 'input-01.json').as_posix())['supplements']
+            for ref in supplements[:8]:
+                with archive.extractfile(ref['path']) as record:
+                    raw = record.read()
+                if catalog.sha256(raw) != ref['sha256']:
+                    raise AssertionError('fixed proof response digest changed')
+                cls.sources[ref['path']] = raw
+                wire = json.loads(raw)
+                account, slots = h._proof_shape(wire['response']['result'])
+                if wire['params'][0] != address or wire['params'][2] != height:
+                    raise AssertionError('fixed proof response is outside the accounting fixture')
+                if proof is None:
+                    proof = account
+                if proof != account or set(storage) & set(slots):
+                    raise AssertionError('fixed proof chunks disagree or overlap')
+                storage.update(slots)
+        if len(storage) != 512:
+            raise AssertionError('fixed proof chunks must contain 512 distinct keys')
+        combined = {**proof, 'storageProof': list(storage.values())}
+        proof_params = [address, list(storage), height]
+        union_path = 'sources/fixed-pool-proof-union.json'
+        union = json.dumps({
+            'method': 'eth_getProof', 'params': proof_params, 'response': {'result': combined},
+            'source_kind': 'derived-union-of-same-H-public-proof-chunks', 'sources': supplements[:8],
+        }).encode()
+        cls.sources[union_path] = union
+        union_ref = {'path': union_path, 'sha256': catalog.sha256(union)}
+
+        def derived(method, params, result, **references):
+            return {
+                'method': method, 'params': params,
+                'response': {'jsonrpc': '2.0', 'id': 1, 'result': result},
+                'source_kind': h.DERIVED_PRESTATE, 'proof_source': union_ref, **references,
+            }
+
+        cls.derived = [
+            derived('eth_getProof', proof_params, combined),
+            derived('eth_getBalance', [address, height], proof['balance']),
+            derived('eth_getTransactionCount', [address, height], proof['nonce']),
+            derived('eth_getCode', [address, height], code['response']['result'], code_bytes_source=code_ref),
+        ]
+        cls.derived.extend(
+            derived('eth_getStorageAt', [address, key, height], slot['value'])
+            for key, slot in storage.items()
+        )
 
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
         self.root=Path(temp.name).resolve();self.directory=self.root/'archive'
         (self.directory/'rpc').mkdir(parents=True)
-        self.refs=[];self.sources={};self.sequence=0
+        self.refs=[];self.sequence=0
+        for relative, data in self.sources.items():
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
         self.addCleanup(patch.stopall)
         patch.object(self.h,'ROOT',self.root).start()
         patch.object(self.h,'reference',side_effect=self.reference).start()
@@ -218,23 +277,8 @@ class ForkArchiveAccountingTests(unittest.TestCase):
         return {'path':str(Path(path).resolve().relative_to(self.root)),
                 'sha256':catalog.sha256(Path(path).read_bytes())}
 
-    def source(self,ref):
-        key=(ref['path'],ref['sha256'])
-        if key not in self.sources:
-            row=json.loads(catalog.read_blob(catalog.ROOT,ref))
-            if 'sources' in row:row['sources']=[self.source(r) for r in row['sources']]
-            path=self.root/'sources'/f'{len(self.sources):03}.json'
-            path.parent.mkdir(exist_ok=True)
-            path.write_text(json.dumps(row))
-            self.sources[key]=self.reference(path)
-        return self.sources[key]
-
     def derived_row(self,index=0):
-        row=copy.deepcopy(self.derived[index])
-        row['proof_source']=self.source(row['proof_source'])
-        if row.get('code_bytes_source') is not None:
-            row['code_bytes_source']=self.source(row['code_bytes_source'])
-        return row
+        return copy.deepcopy(self.derived[index])
 
     def add(self,row,sequence=None,indexed=True):
         self.sequence=self.sequence+1 if sequence is None else sequence
@@ -250,10 +294,10 @@ class ForkArchiveAccountingTests(unittest.TestCase):
 
     def archive(self,replay=False):
         return self.h.ForkArchive(self.anchor,self.directory,
-                                 ['https://arb1.arbitrum.io/rpc'],replay=replay)
+                                 ['https://eth.drpc.org'],replay=replay)
 
     def actual(self,failed=False,**fields):
-        row={'endpoint':'https://arb1.arbitrum.io/rpc','method':'eth_getBalance',
+        row={'endpoint':'https://eth.drpc.org','method':'eth_getBalance',
              'params':['0x'+'12'*20,hex(self.anchor['height'])],
              'response':{'jsonrpc':'2.0','id':1,'result':'0x1'}}
         if failed:
@@ -263,7 +307,7 @@ class ForkArchiveAccountingTests(unittest.TestCase):
     def fetch_success(self,endpoint,method,params,path,budget):
         row={'endpoint':endpoint,'method':method,'params':params,
              'response':{'jsonrpc':'2.0','id':1,'result':{
-                 'eth_chainId':'0xa4b1','net_version':'42161',
+                 'eth_chainId':'0x1','net_version':'1',
                  'web3_clientVersion':'bounded-test'}[method]}}
         self.h.write_new(path,(json.dumps(row)+'\n').encode())
         return self.reference(path),row['response']['result']
@@ -275,7 +319,7 @@ class ForkArchiveAccountingTests(unittest.TestCase):
         self.seed();self.index();before={r['path']:r['sha256'] for r in self.refs}
         archive=self.archive()
         self.assertEqual((archive.count,archive.public_attempts),(455,0))
-        self.assertEqual(archive.request('eth_chainId',[])['result'],'0xa4b1')
+        self.assertEqual(archive.request('eth_chainId',[])['result'],'0x1')
         self.assertEqual((archive.count,archive.public_attempts),(456,1))
         self.fetch.assert_called_once()
         self.assertEqual(Path(self.fetch.call_args.args[3]).name,'0456-eth_chainId.json')
@@ -397,7 +441,7 @@ class ForkArchiveAccountingTests(unittest.TestCase):
 
     def test_relabeling_an_actual_envelope_cannot_bypass_cap(self):
         for _ in range(449):self.add(self.actual(failed=True))
-        row=self.derived_row(1);row['endpoint']='https://arb1.arbitrum.io/rpc'
+        row=self.derived_row(1);row['endpoint']='https://eth.drpc.org'
         self.add(row);self.index();archive=self.archive()
         self.assertEqual(archive.public_attempts,450)
         with self.assertRaisesRegex(catalog.CatalogError,'FORK_PUBLIC_REQUEST_BUDGET'):
