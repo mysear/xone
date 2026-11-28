@@ -210,6 +210,8 @@ $('quoteForm').addEventListener('submit',async event=>{
       message=$('quoteKind').value==='EXACT_OUT'
         ? `当前池图在 ${hops} 跳内找不到满足目标买入量的固定输出路线。可试用 ExactIn（固定输入）。`
         : `当前池图在 ${hops} 跳内找不到满足卖出数量的路线。`;
+      const limit=state.metadata.limits.maxHops;
+      if (Number(hops)<limit) message+=`可提高最大跳数后重试，Router 上限为 ${limit} 跳。`;
     }
     error(message);
     $('result').textContent='没有可用估算';

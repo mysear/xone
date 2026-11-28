@@ -35,6 +35,8 @@ python3 integration/tools/acceptance/evm_quote_playground.py --port 18080
 
 用 `?api=http%3A%2F%2F127.0.0.1%3A18080` 打开前端。选择 `evm:1`，以 USDC 最小单位 `100000000` 卖出给 DAI，最大跳数设为 2，计算兑换量可以查看经过 WETH 的两跳路线。池表显示各链快照的区块及时间。
 
+点击 ⇄ 会把预计买入量填为反向卖出量，并使用 ExactIn。DAI → WETH → USDC 同样需要至少 2 跳。当前样本中的 DAI/WETH 池只开放 ExactIn。
+
 池表按所选链展示 Router 在该固定区块发布的池。联调实例共加载 12 个历史样本池。
 
 | 链 | 池数 | 协议 |
