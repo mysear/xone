@@ -1,5 +1,5 @@
 use super::{exact_out::ExactOutRequest, *};
-use xone_optimizer::{OptimizationExecution, OptimizationLimits};
+use xone_optimizer::{constant_product_bound, OptimizationExecution, OptimizationLimits};
 use xone_routing::{Budget, SearchControl, SearchExecution};
 
 pub(super) fn validate_addresses(
@@ -129,7 +129,7 @@ fn calculate(
         budget: Some((cancelled, deadline)),
         funds: None,
     };
-    let mut response = match request.amounts {
+    let (mut response, objective_bound) = match request.amounts {
         Amounts::ExactIn { sell } => {
             let candidates = xone_routing::search_bounded_with_funds(
                 &view.graph,
@@ -149,18 +149,30 @@ fn calculate(
                 optimize,
             )?;
             let allocation = result.allocation;
+            let bound = constant_product_bound::evaluate(
+                &view.pools,
+                candidates
+                    .candidates
+                    .iter()
+                    .map(|path| path.edges.as_slice()),
+                constant_product_bound::Objective::ExactIn {
+                    input: &sell,
+                    selected_output: &allocation.gross_buy_amount,
+                },
+            )?;
             let bindings = view.protocol_bindings(
                 allocation
                     .routes
                     .iter()
                     .flat_map(|route| route.path.edges.iter().map(|edge| edge.pool_id.as_str())),
             )?;
-            json!({
+            let response = json!({
                 "kind": "EXACT_IN", "protocolViewIds": bindings, "sellAmount": sell,
                 "consumedIn": allocation.sell_amount, "grossBuyAmount": allocation.gross_buy_amount,
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": { "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted }
-            })
+            });
+            (response, bound)
         }
         Amounts::ExactOut { buy, max_sell } => {
             let candidates = xone_routing::exact_out::search(
@@ -181,22 +193,37 @@ fn calculate(
                 optimize,
             )?;
             let allocation = result.allocation;
+            let bound = constant_product_bound::evaluate(
+                &view.pools,
+                candidates
+                    .candidates
+                    .iter()
+                    .map(|path| path.edges.as_slice()),
+                constant_product_bound::Objective::ExactOut {
+                    output: &buy,
+                    selected_input: &allocation.required_input,
+                },
+            )?;
             let bindings = view.protocol_bindings(
                 allocation
                     .routes
                     .iter()
                     .flat_map(|route| route.edges.iter().map(|edge| edge.pool_id.as_str())),
             )?;
-            json!({
+            let response = json!({
                 "kind": "EXACT_OUT", "protocolViewIds": bindings, "buyAmount": buy,
                 "requiredSellAmount": allocation.required_input, "grossBuyAmount": allocation.gross_output(),
                 "minBuyAmount": allocation.target_output,
                 "outputSurplus": Amount(&allocation.gross_output().0 - &allocation.target_output.0),
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": { "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted }
-            })
+            });
+            (response, bound)
         }
     };
+    if let Some(bound) = objective_bound {
+        response["quality"]["objectiveBound"] = json!(bound);
+    }
     response["chainKey"] = json!(request.chain);
     response["snapshotRef"] = json!(view.reference);
     response["quoteViewId"] = json!(view.view_id);

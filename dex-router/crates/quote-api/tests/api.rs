@@ -166,6 +166,72 @@ async fn actual_quote_uses_three_physical_routes_and_reports_grid_search() {
 }
 
 #[tokio::test]
+async fn pancake_v2_estimates_publish_a_gross_amount_bound_in_both_directions() {
+    let api = Api::new(config()).unwrap();
+    let mut snapshot = baseline();
+    let mut pool = snapshot.pools.remove(0);
+    pool.protocol = "pancake-v2".into();
+    pool.adapter_version = "pancake-v2/core-1".into();
+    pool.fee_numerator = 25;
+    pool.fee_denominator = 10_000;
+    pool.reserve1 = "2000000".parse().unwrap();
+    pool.v2 = Some(xone_domain::protocols::V2State {
+        swap: None,
+        factory: format!("0x{:040x}", 4),
+        code_sha256: "ab".repeat(32),
+    });
+    snapshot.reference.adapter_set_hash = xone_domain::hash(&[&pool.adapter_version]).unwrap();
+    snapshot.pools = vec![pool];
+    snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+
+    for (sell, buy, reserve_in, reserve_out) in [
+        ("A", "B", 1_000_000u64, 2_000_000u64),
+        ("B", "A", 2_000_000, 1_000_000),
+    ] {
+        let mut body = request();
+        body["sellToken"] = json!(sell);
+        body["buyToken"] = json!(buy);
+        body.as_object_mut().unwrap().remove("caller");
+        body.as_object_mut().unwrap().remove("recipient");
+        let response = api
+            .handler()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/quote")
+                    .header("authorization", format!("Bearer {}", api.config.token))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let quote: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let after_fee = 10_003 * 9_975;
+        let output = after_fee * reserve_out / (reserve_in * 10_000 + after_fee);
+        let limit = after_fee * reserve_out / (reserve_in * 10_000);
+        assert_eq!(quote["estimateOnly"], true);
+        assert_eq!(quote["grossBuyAmount"], output.to_string());
+        assert_eq!(
+            quote["quality"]["objectiveBound"],
+            json!({
+                "scope": "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+                "objective": "GROSS_OUTPUT_UPPER_BOUND",
+                "candidatePaths": 1,
+                "limitAtoms": limit.to_string(),
+                "gapAtoms": (limit - output).to_string(),
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn allocation_work_limit_is_visible_even_when_candidate_search_finishes() {
     let mut cfg = config();
     cfg.config.routing.max_splits = 4;

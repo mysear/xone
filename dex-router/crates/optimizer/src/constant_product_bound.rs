@@ -26,21 +26,23 @@ pub struct Bound {
     gap_atoms: String,
 }
 
-/// Bound allocations across the retained standard Uniswap V2 paths, including
-/// off-grid amounts. Each pool's fee-adjusted spot rate bounds execution from
-/// above. A same-direction swap can only reduce that rate as reserves change.
-/// Combining per-hop rates and taking the maximum path rate bounds any split.
+/// Bound allocations across retained standard Uniswap V2 and Pancake V2 paths,
+/// including off-grid splits. Each pool's fee-adjusted spot rate bounds execution
+/// from above and can only decrease after a same-direction swap.
 pub fn evaluate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
-    let Some((output_rate, input_rate)) =
+    let Some((output_rate, input_rate, includes_pancake)) =
         max_path_rate(pools, paths.into_iter().inspect(|_| candidate_paths += 1))
     else {
         return Ok(None);
     };
+    if includes_pancake && matches!(&objective, Objective::ExactOut { .. }) {
+        return Ok(None);
+    }
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
@@ -66,7 +68,11 @@ pub fn evaluate<'a>(
         }
     };
     Ok(Some(Bound {
-        scope: "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
+        scope: if includes_pancake {
+            "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT"
+        } else {
+            "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT"
+        },
         objective: kind,
         candidate_paths,
         limit_atoms: limit.to_string(),
@@ -77,13 +83,14 @@ pub fn evaluate<'a>(
 fn max_path_rate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
-) -> Option<(BigUint, BigUint)> {
+) -> Option<(BigUint, BigUint, bool)> {
     let by_id: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.as_str(), p)).collect();
     if by_id.len() != pools.len() {
         return None;
     }
     let mut directions = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
+    let mut includes_pancake = false;
     for path in paths {
         if path.is_empty() {
             return None;
@@ -92,18 +99,32 @@ fn max_path_rate<'a>(
         let (mut output_rate, mut input_rate) = (BigUint::one(), BigUint::one());
         for edge in path {
             let pool = by_id.get(edge.pool_id.as_str())?;
-            let state = pool.v2.as_ref()?.swap.as_ref()?;
-            if edge.protocol != v2_swap::PROFILE
-                || pool.protocol != edge.protocol
+            if pool.protocol != edge.protocol
                 || pool.token_behavior != "standard"
                 || pool.reserve0.0.is_zero()
                 || pool.reserve1.0.is_zero()
-                || state.raw_balance0 != pool.reserve0
-                || state.raw_balance1 != pool.reserve1
                 || !used.insert(edge.pool_id.as_str())
             {
                 return None;
             }
+            let (fee_factor, fee_denominator) = match pool.protocol.as_str() {
+                v2_swap::PROFILE => {
+                    let state = pool.v2.as_ref()?.swap.as_ref()?;
+                    if state.raw_balance0 != pool.reserve0 || state.raw_balance1 != pool.reserve1 {
+                        return None;
+                    }
+                    (997, 1000)
+                }
+                "pancake-v2" => {
+                    pool.validate().ok()?;
+                    includes_pancake = true;
+                    (
+                        pool.fee_denominator - pool.fee_numerator,
+                        pool.fee_denominator,
+                    )
+                }
+                _ => return None,
+            };
             if directions
                 .insert(edge.pool_id.as_str(), edge.zero_for_one)
                 .is_some_and(|prior| prior != edge.zero_for_one)
@@ -115,8 +136,8 @@ fn max_path_rate<'a>(
             } else {
                 (&pool.reserve1, &pool.reserve0)
             };
-            output_rate *= &reserve_out.0 * 997u16;
-            input_rate *= &reserve_in.0 * 1000u16;
+            output_rate *= &reserve_out.0 * fee_factor;
+            input_rate *= &reserve_in.0 * fee_denominator;
         }
         if best
             .as_ref()
@@ -125,7 +146,7 @@ fn max_path_rate<'a>(
             best = Some((output_rate, input_rate));
         }
     }
-    best
+    best.map(|(out, input)| (out, input, includes_pancake))
 }
 
 #[cfg(test)]
@@ -235,5 +256,67 @@ mod tests {
             .unwrap()
             .raw_balance0 = "2001".parse().unwrap();
         assert!(max_path_rate(&pools, [forward.as_slice()]).is_none());
+    }
+
+    #[test]
+    fn pancake_v2_bound_covers_every_integer_split_in_both_directions() {
+        let pools = [(29, 100), (73, 31)].map(|(reserve0, reserve1)| {
+            serde_json::from_value::<Pool>(json!({
+                "chain_key": "evm:56",
+                "pool_id": format!("0x{reserve0:040x}"),
+                "protocol": "pancake-v2",
+                "adapter_version": "pancake-v2/core-1",
+                "token0": format!("0x{:040x}", 1),
+                "token1": format!("0x{:040x}", 2),
+                "reserve0": reserve0.to_string(),
+                "reserve1": reserve1.to_string(),
+                "fee_numerator": 25,
+                "fee_denominator": 10000,
+                "token_behavior": "standard",
+                "v2": {"factory": format!("0x{:040x}", 3), "code_sha256": "ab".repeat(32)}
+            }))
+            .unwrap()
+        });
+        let quote = |pool: &Pool, input, direction| {
+            if input == 0 {
+                return Some(BigUint::zero());
+            }
+            let amount = Amount(BigUint::from(input));
+            xone_protocol_math::quote_exact_in(pool, &amount, direction)
+                .ok()
+                .map(|swap| swap.amount_out.0)
+        };
+        for direction in [true, false] {
+            let edges = [[edge(&pools[0], direction)], [edge(&pools[1], direction)]];
+            let paths = edges.each_ref().map(|path| path.as_slice());
+            for input in 1u32..=100 {
+                let Some(best) = (0..=input)
+                    .filter_map(|left| {
+                        Some(
+                            quote(&pools[0], left, direction)?
+                                + quote(&pools[1], input - left, direction)?,
+                        )
+                    })
+                    .max()
+                else {
+                    continue;
+                };
+                let bound = evaluate(
+                    &pools,
+                    paths,
+                    Objective::ExactIn {
+                        input: &Amount(input.into()),
+                        selected_output: &Amount(best.clone()),
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let (reserve_in, reserve_out) = if direction { (29u32, 100u32) } else { (31, 73) };
+                let expected = BigUint::from(input * reserve_out * 9975 / (reserve_in * 10000));
+                assert_eq!(bound.limit_atoms, expected.to_string());
+                assert_eq!(bound.gap_atoms, (&expected - best).to_string());
+                assert_eq!(bound.candidate_paths, 2);
+            }
+        }
     }
 }
