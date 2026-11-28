@@ -26,21 +26,28 @@ pub struct Bound {
     gap_atoms: String,
 }
 
-/// Bound allocations across retained standard Uniswap V2 and Pancake V2 paths,
-/// including off-grid splits. Each pool's fee-adjusted spot rate bounds execution
-/// from above and can only decrease after a same-direction swap.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    StandardUniswapV2,
+    WithPancakeV2,
+    WithVolatilePools,
+}
+
+/// Bound allocations across retained standard constant-product paths, including
+/// off-grid splits. Each admitted spot rate bounds execution from above and can
+/// only decrease after a same-direction swap.
 pub fn evaluate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
-    let Some((output_rate, input_rate, includes_pancake)) =
+    let Some((output_rate, input_rate, scope)) =
         max_path_rate(pools, paths.into_iter().inspect(|_| candidate_paths += 1))
     else {
         return Ok(None);
     };
-    if includes_pancake && matches!(&objective, Objective::ExactOut { .. }) {
+    if scope != Scope::StandardUniswapV2 && matches!(&objective, Objective::ExactOut { .. }) {
         return Ok(None);
     }
     let (kind, limit, gap) = match objective {
@@ -68,10 +75,10 @@ pub fn evaluate<'a>(
         }
     };
     Ok(Some(Bound {
-        scope: if includes_pancake {
-            "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT"
-        } else {
-            "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT"
+        scope: match scope {
+            Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
+            Scope::WithPancakeV2 => "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+            Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -83,14 +90,14 @@ pub fn evaluate<'a>(
 fn max_path_rate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
-) -> Option<(BigUint, BigUint, bool)> {
+) -> Option<(BigUint, BigUint, Scope)> {
     let by_id: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.as_str(), p)).collect();
     if by_id.len() != pools.len() {
         return None;
     }
     let mut directions = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
-    let mut includes_pancake = false;
+    let mut scope = Scope::StandardUniswapV2;
     for path in paths {
         if path.is_empty() {
             return None;
@@ -117,11 +124,18 @@ fn max_path_rate<'a>(
                 }
                 "pancake-v2" => {
                     pool.validate().ok()?;
-                    includes_pancake = true;
+                    scope = scope.max(Scope::WithPancakeV2);
                     (
                         pool.fee_denominator - pool.fee_numerator,
                         pool.fee_denominator,
                     )
+                }
+                "aerodrome-v2-volatile" | "velodrome-v2-volatile" => {
+                    pool.validate().ok()?;
+                    scope = Scope::WithVolatilePools;
+                    // The fee is floored in input units, so small swaps can
+                    // keep all their input. Use the undiscounted spot rate.
+                    (1, 1)
                 }
                 _ => return None,
             };
@@ -146,7 +160,7 @@ fn max_path_rate<'a>(
             best = Some((output_rate, input_rate));
         }
     }
-    best.map(|(out, input)| (out, input, includes_pancake))
+    best.map(|(out, input)| (out, input, scope))
 }
 
 #[cfg(test)]
@@ -316,6 +330,75 @@ mod tests {
                 assert_eq!(bound.limit_atoms, expected.to_string());
                 assert_eq!(bound.gap_atoms, (&expected - best).to_string());
                 assert_eq!(bound.candidate_paths, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_bound_remains_conservative_when_fee_rounds_to_zero() {
+        for protocol in ["aerodrome-v2-volatile", "velodrome-v2-volatile"] {
+            let pool: Pool = serde_json::from_value(json!({
+                "chain_key": "evm:31337",
+                "pool_id": format!("0x{:040x}", 5),
+                "protocol": protocol,
+                "adapter_version": xone_domain::protocols::protocol(protocol).unwrap().adapter,
+                "token0": format!("0x{:040x}", 1),
+                "token1": format!("0x{:040x}", 2),
+                "reserve0": "1000000",
+                "reserve1": "2000000",
+                "fee_numerator": 30,
+                "fee_denominator": 10000,
+                "token_behavior": "standard",
+                "stable": {
+                    "factory": format!("0x{:040x}", 3),
+                    "factory_code_sha256": "12".repeat(32),
+                    "code_sha256": "ab".repeat(32),
+                    "rate0": "1000000000000000000",
+                    "rate1": "1000000",
+                    "amplification": "0",
+                    "admin_fee": 0,
+                    "max_iterations": 255
+                }
+            }))
+            .unwrap();
+            let pools = [pool];
+            for direction in [true, false] {
+                let edges = [edge(&pools[0], direction)];
+                let input = Amount(200u32.into());
+                let swap =
+                    xone_protocol_math::quote_exact_in(&pools[0], &input, direction).unwrap();
+                let (expected_limit, expected_output) = if direction {
+                    ("400", "399")
+                } else {
+                    ("100", "99")
+                };
+                assert_eq!(swap.amount_out.to_string(), expected_output);
+                let bound = evaluate(
+                    &pools,
+                    [edges.as_slice()],
+                    Objective::ExactIn {
+                        input: &input,
+                        selected_output: &swap.amount_out,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(bound.limit_atoms, expected_limit);
+                assert_eq!(bound.gap_atoms, "1");
+                assert_eq!(
+                    bound.scope,
+                    "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT"
+                );
+                assert!(evaluate(
+                    &pools,
+                    [edges.as_slice()],
+                    Objective::ExactOut {
+                        output: &swap.amount_out,
+                        selected_input: &input,
+                    }
+                )
+                .unwrap()
+                .is_none());
             }
         }
     }
