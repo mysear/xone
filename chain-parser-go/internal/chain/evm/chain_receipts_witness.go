@@ -132,12 +132,12 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 	return r.ctx.Err()
 }
 
-// Reacquire the numbered body after receipts. A byte-identical Ethereum
-// response was already proved on this endpoint. Native formats that may need
-// additional raw transaction observations go through the full verifier again.
+// Reacquire the numbered body after receipts. Reuse a byte-identical response
+// already proved on this endpoint when it contained all signed transaction
+// inputs. Proofs that required additional raw reads go through verification again.
 func (r *nativeProofReader) recheckWitnessBody(previous ChainBlockBodyProof) (RawBlock, error) {
 	tag := previous.Block.Number
-	if r.chainKey != "evm:1" || previous.verifiedRPCBodyDigest == ([32]byte{}) {
+	if previous.verifiedRPCBodyDigest == ([32]byte{}) {
 		next, err := r.readBlockProof(tag)
 		return next.CanonicalBlock, err
 	}

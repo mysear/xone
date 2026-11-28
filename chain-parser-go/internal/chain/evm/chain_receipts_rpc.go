@@ -210,9 +210,7 @@ func (r *nativeProofReader) decodeFullBlock(tag string, raw json.RawMessage) (Ch
 	if len(txs) > r.limits.MaxTransactions {
 		return empty, block, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
 	}
-	if r.chainKey == "evm:1" {
-		r.fullBodyDigest = sha256.Sum256(raw)
-	}
+	r.fullBodyDigest = sha256.Sum256(raw)
 	return proof, ExecutionReceiptBlock{Header: header, TransactionsJSON: txs}, nil
 }
 func (r *nativeProofReader) prepareBody(header ChainHeaderCommitment, block *ExecutionReceiptBlock, retainEncoded bool) error {
@@ -229,6 +227,8 @@ func (r *nativeProofReader) prepareBody(header ChainHeaderCommitment, block *Exe
 			if err.Error() != "NATIVE_TRANSACTION_RAW_REQUIRED" {
 				return err
 			}
+			// The original response alone cannot reproduce this proof.
+			r.fullBodyDigest = [32]byte{}
 			reply, e := r.call("eth_getRawTransactionByHash", []any{header.Block.Transactions[i]})
 			if e != nil {
 				return e
