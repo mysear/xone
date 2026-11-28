@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build explicit local-only pinned runtime manifests from retained account banks."""
 from pathlib import Path
-import hashlib,json,sys
+import argparse,hashlib,json,sys
 ROOT=Path(__file__).resolve().parents[3]
 def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def runtime_manifest(chain,genesis):
@@ -21,17 +21,22 @@ def write_bank_manifest(directory, name, bank, manifest):
  return target
 
 def main():
- if len(sys.argv)==5 and sys.argv[1]=='--rpc-capture':
-  manifest=runtime_manifest(sys.argv[2],sys.argv[3])
-  manifest['rpc_capture']=True
-  Path(sys.argv[4]).write_text(json.dumps(manifest,indent=2)+'\n')
+ parser = argparse.ArgumentParser(description=__doc__)
+ mode = parser.add_mutually_exclusive_group()
+ mode.add_argument('--rpc-capture', nargs=3, metavar=('CHAIN', 'GENESIS', 'OUTPUT'))
+ mode.add_argument('--token2022', action='store_true')
+ mode.add_argument('--banks-only', action='store_true')
+ mode.add_argument('--preparation-directory', type=Path)
+ args = parser.parse_args()
+ if args.rpc_capture:
+  chain, genesis, output = args.rpc_capture
+  manifest = runtime_manifest(chain, genesis)
+  manifest['rpc_capture'] = True
+  Path(output).write_text(json.dumps(manifest, indent=2) + '\n')
   return
- token_only = sys.argv[1:] == ['--token2022']
- if len(sys.argv)!=1 and not token_only:
-  raise SystemExit('usage: solana-sbf-runtime-manifests.py [--token2022 | --rpc-capture CHAIN GENESIS OUTPUT]')
  service_directory=ROOT/'dex-router/test/contracts/sbf-runtime'
  token=json.loads((ROOT/'integration/test/contracts/meteora-token2022-execution-bank.json').read_bytes())['cases']
- if token_only:
+ if args.token2022:
   bank = token[1]
   manifest = runtime_manifest(bank['pool']['chain_key'], bank['genesis'])
   target = write_bank_manifest(service_directory, 'token2022', bank, manifest)
@@ -48,9 +53,23 @@ def main():
  captured=dict(manifest,rpc_capture=True,banks=[])
  (directory/'rpc-capture.json').write_text(json.dumps(captured,indent=2)+'\n')
  (service_directory/'rpc-capture.json').write_text(json.dumps(captured,indent=2)+'\n')
+ (directory/'index.json').write_text(json.dumps(manifests,indent=2)+'\n')
+ if not args.banks_only:
+  write_preparation_fixtures(args.preparation_directory)
+ print(json.dumps(dict(passed=True,manifests=manifests,runtimeFiles=len(manifest['runtime_files']))))
+
+def write_preparation_fixtures(directory):
+ local = ROOT / 'integration/artifacts/local'
+ sources = {
+  'meteora': local / 'temporary-wsol-browser-a3959fab715d/unwrap-preparation.json',
+  'token2022': local / 'phase61-browser-preflight/token2022-refund-preparation.json',
+  'raydium': local / 'phase63-preflight/raydium-0-preparation.json',
+ }
+ if directory is not None:
+  sources = {name: directory / path.name for name, path in sources.items()}
  preparations={}
- for name,file in [('meteora','integration/artifacts/local/temporary-wsol-browser-a3959fab715d/unwrap-preparation.json'),('token2022','integration/artifacts/local/phase61-browser-preflight/token2022-refund-preparation.json'),('raydium','integration/artifacts/local/phase63-preflight/raydium-0-preparation.json')]:
-  value=json.loads((ROOT/file).read_bytes());prepared=value.get('preparation',value)
+ for name, file in sources.items():
+  value=json.loads(file.read_bytes());prepared=value.get('preparation',value)
   # Historical phase60 wire is unchanged; project only newly introduced DTO
   # fields for the service-local replay fixture, then recompute its commitment.
   prepared.setdefault('sourceTokenProgram','TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')
@@ -59,5 +78,4 @@ def main():
   prepared.pop('preparationHash',None);prepared['preparationHash']=hashlib.sha256(json.dumps(prepared,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
   preparations[name]=prepared
  for service in ['integration','dex-router']:(ROOT/service/'test/contracts/sbf-preparations.json').write_text(json.dumps(preparations,separators=(',',':'))+'\n')
- (directory/'index.json').write_text(json.dumps(manifests,indent=2)+'\n');print(json.dumps(dict(passed=True,manifests=manifests,runtimeFiles=len(manifest['runtime_files']))))
 if __name__=='__main__':main()

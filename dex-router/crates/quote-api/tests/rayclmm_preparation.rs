@@ -388,10 +388,7 @@ async fn rayclmm_complete_source_state_and_runtime_closure_reject_mutations() {
         for (mode, error) in [
             ("changed_pool", "QUOTE_STATE_CHANGED"),
             ("changed_rayclmm_array", "QUOTE_STATE_CHANGED"),
-            (
-                "changed_rayclmm_order",
-                "PREPARATION_RAYCLMM_ORDERS_UNSUPPORTED",
-            ),
+            ("changed_rayclmm_order", "QUOTE_STATE_CHANGED"),
             (
                 "changed_rayclmm_version",
                 "PREPARATION_RAYCLMM_VERSION_UNSUPPORTED",

@@ -1,10 +1,16 @@
 """Controlled standard classic-SPL CLMM execution banks; no production claim."""
 from pathlib import Path
-import base64,copy,hashlib,json,subprocess,sys
+import argparse,base64,copy,hashlib,json,subprocess,sys
 ROOT=Path(__file__).resolve().parents[3];sys.path.insert(0,str(ROOT/'integration/tools/acceptance'))
 from r01_public_catalog_solana_bank import native_imports,LOADER
 S,P,K,I,M,T,A,C=native_imports();PID='CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK';TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';TOKEN22='TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';MEMO='MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';CB='ComputeBudget111111111111111111111111111111';CLOCK='SysvarC1ock11111111111111111111111111111111';SYSTEM='11111111111111111111111111111111';WSOL='So11111111111111111111111111111111111111112';ATA='ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';RENT='SysvarRent111111111111111111111111111111111';vm=S().with_mainnet_features();rent=vm.minimum_balance_for_rent_exemption(165)
-source_pool=ROOT/'integration/artifacts/local/r01-solana-process-main-confirmed-20261107/clmm/result.json';source_accounts=ROOT/'integration/test/source/deployment-catalog/solana-rebuild/clmm-sourcebank/accounts.json';p=json.loads(source_pool.read_bytes())['parser_baseline']['body']['pools'][0];s=p['raydium_clmm'];r=json.loads(source_accounts.read_bytes());mapping=dict(zip(r['params'][0],r['response']['result']['value']));ids=[p['pool_id'],s['amm_config'],s['vault0'],s['vault1'],s['observation'],p['token0'],p['token1'],PID,s['programdata'],TOKEN,str(P.find_program_address([bytes(P.from_string(TOKEN))],P.from_string(LOADER))[0]),MEMO,CLOCK]+[a['address']for a in s['tick_arrays']];shared={key:mapping[key]for key in ids};runtime=[]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--process-result', type=Path, default=ROOT/'integration/artifacts/local/r01-solana-process-main-confirmed-20261107/clmm/result.json')
+parser.add_argument('--accounts', type=Path, default=ROOT/'integration/test/source/deployment-catalog/solana-rebuild/clmm-sourcebank/accounts.json')
+args = parser.parse_args()
+source_pool = args.process_result.resolve()
+source_accounts = args.accounts.resolve()
+p=json.loads(source_pool.read_bytes())['parser_baseline']['body']['pools'][0];s=p['raydium_clmm'];r=json.loads(source_accounts.read_bytes());mapping=dict(zip(r['params'][0],r['response']['result']['value']));ids=[p['pool_id'],s['amm_config'],s['vault0'],s['vault1'],s['observation'],p['token0'],p['token1'],PID,s['programdata'],TOKEN,str(P.find_program_address([bytes(P.from_string(TOKEN))],P.from_string(LOADER))[0]),MEMO,CLOCK]+[a['address']for a in s['tick_arrays']];shared={key:mapping[key]for key in ids};runtime=[]
 program22=vm.get_account(P.from_string(TOKEN22));pd=str(P.from_bytes(bytes(program22.data)[4:36]))
 for key in [TOKEN22,pd,CB,SYSTEM,ATA,RENT]:
  a=vm.get_account(P.from_string(key));shared[key]=dict(owner=str(a.owner),lamports=a.lamports,executable=a.executable,data=[base64.b64encode(a.data).decode(),'base64']);runtime.append(key)

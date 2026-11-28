@@ -6,7 +6,7 @@ fixed-to-dynamic storage conversion, user funds and runtime accounts are explici
 local controls; none of these declares historical consensus or production trust.
 """
 from pathlib import Path
-import base64,copy,hashlib,json,subprocess,sys
+import argparse,base64,copy,hashlib,json,subprocess,sys
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'integration/tools/acceptance'))
 from r01_public_catalog_solana_bank import native_imports
@@ -14,8 +14,12 @@ TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';WSOL='So11111111111111111111
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def raw(a):return base64.b64decode(a['data'][0],validate=True)
 def main():
-    original=ROOT/'integration/artifacts/local/r01-solana-process-main-confirmed-20261107/orca/result.json'
-    source=ROOT/'integration/test/source/deployment-catalog/solana-rebuild/orca-sourcebank/accounts.json'
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--process-result', type=Path, default=ROOT/'integration/artifacts/local/r01-solana-process-main-confirmed-20261107/orca/result.json')
+    parser.add_argument('--accounts', type=Path, default=ROOT/'integration/test/source/deployment-catalog/solana-rebuild/orca-sourcebank/accounts.json')
+    args = parser.parse_args()
+    original = args.process_result.resolve()
+    source = args.accounts.resolve()
     helper=ROOT/'integration/tools/reference/orca-whirlpools/target/release/solana-advanced-orca-reference'
     pool=json.loads(original.read_bytes())['parser_baseline']['body']['pools'][0]
     record=json.loads(source.read_bytes());mapping=dict(zip(record['params'][0],record['response']['result']['value']));s=pool['orca_whirlpool']
@@ -90,7 +94,8 @@ def main():
                     q=quote(b['pool'],zero,True,1000);b.update(requiredInput=q['amount_in'],sellAmount=q['amount_in'],actualOutput=q['amount_out'],after=q['next_pool'],executionScenario=b['executionScenario']+f'-window-{available}')
                     cases.append(b)
     finally:native.stdin.close();native.wait(timeout=20)
-    inputs={str(p.relative_to(ROOT)):sha(p)for p in [Path(__file__),original,source,helper]}
+    inputs={str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p):sha(p)
+            for p in [Path(__file__).resolve(),original,source,helper]}
     doc=dict(schema_version=1,authority='CONTROLLED_RETAINED_ORCA_CLASSIC_SBF_BANK',inputs=inputs,runtime_accounts={key:dict(owner=a['owner'],sha256=hashlib.sha256(raw(a)).hexdigest())for key,a in closure.items()},shared_accounts=common,cases=cases,limitations='Static reward removal, dynamic array conversion, wallets and native runtime accounts are explicit controls; no historical consensus, independent deployment qualification or production claim.')
     text=json.dumps(doc,separators=(',',':'))+'\n'
     for service in ['integration','dex-router']:(ROOT/service/'test/contracts/orca-execution-bank.json').write_text(text)

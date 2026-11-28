@@ -481,6 +481,7 @@
 - 恢复 Pump Bonding 在 slot 467,957,791 的 Global 和 PumpSwap 在 slot 468,000,909 的 GlobalConfig。两份完整账户均匹配原 SHA-256。固定程序复演重新生成曲线、AMM、迁移、买卖目标及执行银行夹具。Rust Parser 4 项和 Router 14 项专项通过，独立复验通过 AMM 22 步、买入目标 7 步、卖出目标 18 步以及毕业迁移和直接使用新建池的 3 笔交易。原多账户 RPC 响应仍待恢复。
 - Pump Bonding 的验收投影器按实际路由搜索策略重算报价哈希。正常 Parser、PostgreSQL、Kafka 和两个 Router 实测 5 笔报价与原 SBF 执行一致，覆盖 7 类坏账户撤销与后续恢复，以及 Router 重启续接检查点。
 - Raydium CPMM、CLMM 和 Orca 三个主网池已按新 finalized slot 回采、归档并运行正常 Parser、Router 和原 SBF。三组正常报价及保留计划的独立复验通过。CLMM 完整窗口包含挂单，rewards 配置拒绝该窗口，限定为当前 tick 附近三个连续数组后通过。 [复验说明](integration/test/source/deployment-catalog/solana-rebuild/README.md#2026-11-28-固定快照复验)
+- Raydium CPMM、CLMM 和 Orca 执行银行生成器可显式读取上述新快照和正常进程结果。SBF 清单可单独生成银行，也可从指定目录读取当前执行准备结果。七组本地夹具的 Integration 与 Router 副本逐字节一致。Orca 和 Orca Adaptive 各 7 项执行回归通过。CLMM 基础和高级池的账户篡改回归通过，挂单数量变化按当前执行准备契约拒绝为 `QUOTE_STATE_CHANGED`。
 - 对齐 Rust Parser 与 Router 的共享状态模型、配置及 Kafka 传输。Rust Parser 的三个 crate 共 250 项测试通过，12 项依赖外部夹具的测试按原配置跳过。统一契约检查已越过共享源码比对，当前缺少原始 EVM 回执语料清单 `integration/test/source/chain-receipt-vectors/manifest.json`。
 - 从另 33 个公开 finalized 区块重放 863 条 Loader Write，恢复 Pump Fee ProgramData（升级 slot 456,132,171）。完整账户和 SBF 均匹配固定摘要。
 - 从公开 finalized RPC 的 137 个区块按区块内交易顺序重放 Loader Write，恢复 Pump Bonding（升级 slot 458,921,440）与 Pump AMM（升级 slot 458,921,517）的 ProgramData。两份完整账户和其中的 SBF 均匹配既有 SHA-256。另保留已核对的 5 份 Program 与 FeeConfig 账户。

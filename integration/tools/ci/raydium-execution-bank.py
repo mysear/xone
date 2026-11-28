@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controlled user accounts around the retained original CP-Swap sourcebank."""
 from pathlib import Path
-import base64,copy,hashlib,json,subprocess,sys
+import argparse,base64,copy,hashlib,json,subprocess,sys
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'integration/tools/acceptance'))
 from r01_public_catalog_solana_bank import native_imports
@@ -9,9 +9,13 @@ TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 WSOL='So11111111111111111111111111111111111111112'
 def main():
  base=ROOT/'integration/test/source/deployment-catalog/solana-rebuild'
- normal=json.loads((base/'quantity-basis-v2/cpmm-normal-v2.json').read_bytes())
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument('--process-result', type=Path, default=base/'quantity-basis-v2/cpmm-normal-v2.json')
+ parser.add_argument('--accounts', type=Path, default=base/'cpmm-sourcebank-correct/accounts.json')
+ args = parser.parse_args()
+ normal=json.loads(args.process_result.read_bytes())
  pool=normal['parser_baseline']['body']['pools'][0]
- recorded=json.loads((base/'cpmm-sourcebank-correct/accounts.json').read_bytes())
+ recorded=json.loads(args.accounts.read_bytes())
  mapping=dict(zip(recorded['params'][0],recorded['response']['result']['value']))
  S,P,K,I,M,T,A,C=native_imports();vm=S().with_mainnet_features()
  caller=str(K.from_seed(hashlib.sha256(b'R01-public-native-bank-payer').digest()).pubkey())
