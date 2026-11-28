@@ -144,7 +144,7 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
                 let journal_path = directory.path().join("receipts.ndjson");
                 assert_eq!(std::fs::metadata(journal_path).unwrap().len(), 0, "{fault}");
             }
-            *bank.mode.lock().unwrap() = "simulation_mismatch".into();
+            *bank.mode.lock().unwrap() = "preflight_simulation_mismatch".into();
             let (status, e) = call(&api, &format!("{prefix}/submit"), request.clone()).await;
             assert_ne!(status, StatusCode::OK);
             assert_eq!(e["error"], "PREPARATION_SIMULATION_AMOUNT_MISMATCH");

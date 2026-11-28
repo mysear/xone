@@ -425,7 +425,7 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                     assert_eq!(q["params"][1]["minContextSlot"], slot + 1);
                     slot + 2
                 }
-                mode if mode.starts_with("preflight_") || mode == "simulation_mismatch" => slot + 1,
+                mode if mode.starts_with("preflight_") => slot + 1,
                 _ => slot,
             };
             json!({"context":{"slot":observed},"value":mode!="expire_after_send"||b.transactions.lock().unwrap().is_empty()})
@@ -538,7 +538,13 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
             tx
         }
         "simulateTransaction" => {
-            let input = serde_json::to_vec(&json!({"bank":&*b.data,"rpc":q,"mode":mode})).unwrap();
+            let worker_mode = if mode == "preflight_simulation_mismatch" {
+                "simulation_mismatch"
+            } else {
+                mode.as_str()
+            };
+            let input =
+                serde_json::to_vec(&json!({"bank":&*b.data,"rpc":q,"mode":worker_mode})).unwrap();
             let mut child = tokio::process::Command::new("python3");
             child
                 .arg(concat!(
@@ -569,7 +575,7 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                 assert_eq!(q["params"][1]["minContextSlot"], slot + 4);
                 response["context"]["slot"] = (slot + 5).into();
             }
-            if mode == "simulation_mismatch" {
+            if mode == "preflight_simulation_mismatch" {
                 response["context"]["slot"] = (slot + 1).into();
             }
             if mode == "preflight_simulation_stale" {
@@ -690,7 +696,10 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                 slot + 4
             } else if mode == "preflight_account_stale" {
                 slot - 1
-            } else if mode == "preflight_simulation_stale" || mode == "simulation_mismatch" {
+            } else if matches!(
+                mode.as_str(),
+                "preflight_simulation_stale" | "preflight_simulation_mismatch"
+            ) {
                 slot + 1
             } else {
                 slot
@@ -710,7 +719,7 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                 "preflight_account_stale"
                 | "preflight_simulation_stale"
                 | "preflight_fee_changed"
-                | "simulation_mismatch" => slot + 1,
+                | "preflight_simulation_mismatch" => slot + 1,
                 "preflight_fee_stale" => slot + 1,
                 _ => slot,
             };
