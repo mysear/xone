@@ -87,7 +87,7 @@ func TestPublicOptimismFactoryAdmission(t *testing.T) {
 		t.Skip("requires live OP Mainnet RPC")
 	}
 	testPublicFactoryAdmission(t, "evm:10", "0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b",
-		[]string{"optimism.gateway.tenderly.co"}, []publicFactorySample{{
+		[]string{"optimism.drpc.org", "optimism.gateway.tenderly.co"}, []publicFactorySample{{
 			deployment: config.FactoryDeployment{
 				Address: "0x1f98431c8ad98523631ae4a59f267346ea31f984", Version: ingest.UniswapV3Factory,
 				ProvenanceID:        "uniswap-v3-optimism-original",
@@ -134,7 +134,12 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 			var firstAdmission [3]string
 			for _, endpoint := range endpoints {
 				t.Run(endpoint, func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					var restartDelay time.Duration
+					if endpoint == "optimism.drpc.org" {
+						// Immediate restart validation returns HTTP 429 on this public endpoint.
+						restartDelay = time.Minute
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute+restartDelay)
 					defer cancel()
 					client := rpc.New([]string{"https://" + endpoint}, 10*time.Second, 16<<20)
 					probe := config.ProviderProbeConfig{
@@ -211,6 +216,16 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					}
 					if err := runtime.Close(); err != nil {
 						t.Fatal(err)
+					}
+					if restartDelay > 0 {
+						select {
+						case <-time.After(restartDelay):
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+						if err := providers.Refresh(ctx); err != nil {
+							t.Fatal(err)
+						}
 					}
 					restored, err := OpenCatalogRuntime(options)
 					if err != nil {
