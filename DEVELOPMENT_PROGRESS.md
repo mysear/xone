@@ -489,6 +489,7 @@
 - 用同一组 Go Parser 和 Rust Router 复验七条 EVM 链的 14 个固定池样本。14 项 HTTP 报价均与原合约收款一致，回放期间公网请求及未归档 RPC 请求均为零。Base Slipstream 复演 3,264 次原合约 getter。将 Ethereum DAI/WETH 并入统一复验入口。R01 的原聚合验收仍待恢复固定输入。 [批量复验入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验)
 - Uniswap V3 模板回归直接使用入库的 Ethereum 源码、Ethereum 与 OP Mainnet 两池的固定块 runtime 及 getter 证据。固定编译器重建的模板匹配两个池，各自的 runtime 摘要不同，篡改指令字节和池自身地址均被拒绝。普通及优化模式的模板回归和 Go 模板竞态回归通过。
 - RPC 归档计数回归改用 Ethereum 26,511,767 的 8 份留存存储证明和 512 个不同的存储键。离线测试验证 455 条派生记录、450 次真实请求上限、重启计数和证明引用篡改等 17 项行为，普通及优化模式均通过。旧 Avalanche Coreth 固定清单仍待恢复。
+- Coreth 归档绑定回归使用 Avalanche 101,597,996 的原始 64 槽 RPC 证明，在测试中构造逻辑键别名并固定清单摘要。验证历史证明查询、存储读取、重启和篡改拒绝。普通及优化模式各 43 项通过，生产验收仍使用原固定清单摘要。
 - 从另 33 个公开 finalized 区块重放 863 条 Loader Write，恢复 Pump Fee ProgramData（升级 slot 456,132,171）。完整账户和 SBF 均匹配固定摘要。
 - 从公开 finalized RPC 的 137 个区块按区块内交易顺序重放 Loader Write，恢复 Pump Bonding（升级 slot 458,921,440）与 Pump AMM（升级 slot 458,921,517）的 ProgramData。两份完整账户和其中的 SBF 均匹配既有 SHA-256。另保留已核对的 5 份 Program 与 FeeConfig 账户。
 - 恢复 Meteora DLMM 预言机环形缓冲区、未缓存价格与费率边界的原程序证据及两份报价夹具。固定 SBF 执行 25 例，23 例验证实际付款及收款，2 例验证拒绝后账户状态回滚。独立证据检查和 Router 两项差分均通过。

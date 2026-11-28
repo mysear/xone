@@ -516,27 +516,58 @@ class CorethArchiveBindingTests(unittest.TestCase):
     def setUpClass(cls):
         import r01_public_catalog_history as h
         cls.h=h
-        cls.relative=Path('integration/test/source/deployment-catalog/evm-continuation-v2/avalanche-07')
-        source=catalog.ROOT/cls.relative
+        cls.relative=Path('coreth-archive')
         cls.files={}
-        def keep(ref,recurse=False):
-            if ref['path'] not in cls.files:
-                cls.files[ref['path']]=catalog.read_blob(catalog.ROOT,ref)
-                if recurse:
-                    for child in json.loads(cls.files[ref['path']]).get('sources',[]):keep(child,True)
-        def direct(path):
-            ref={'path':str(path.relative_to(catalog.ROOT)),'sha256':catalog.sha256(path.read_bytes())}
-            keep(ref)
-        for name in ('anchor.json','rpc-index.json','prestate-evidence.json'):direct(source/name)
-        for path in (source/'storage-key-bindings').glob('*.json'):direct(path)
-        keep(h.CORETH_BINDING_INVENTORY)
-        cls.index_data=catalog.load_json(source/'rpc-index.json')
-        for ref in cls.index_data['records']:
-            keep(ref);row=json.loads(cls.files[ref['path']])
-            if row.get('proof_source'):keep(row['proof_source'],True)
-            if row.get('code_bytes_source'):keep(row['code_bytes_source'])
-        cls.anchor=catalog.load_json(source/'anchor.json')['anchor']
-        cls.address='0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7'
+
+        def store(path, data):
+            path = (cls.relative / path).as_posix()
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            cls.files[path] = raw
+            return {'path': path, 'sha256': catalog.sha256(raw)}
+
+        with fixed_archive('avalanche-uniswap-v3-101597996.tar.gz') as bundle:
+            history = 'integration/test/source/deployment-catalog/evm-continuation-v2/avalanche-getter-anchor.43nmhr50/'
+            normal = 'integration/test/source/deployment-catalog/evm-normal-v4/avalanche-getter-proof.7jbwf7xl/'
+            with bundle.extractfile(history + 'anchor.json') as member:
+                cls.anchor = json.load(member)['anchor']
+            with bundle.extractfile(normal + 'proof-0000-0.json') as member:
+                raw = member.read()
+            wire = json.loads(raw)
+            proof_ref = store('rpc/0001-eth_getProof.json', raw)
+            with bundle.extractfile(history + 'prestate-evidence.json') as member:
+                source = json.load(member)
+            headers = [source['block']]
+            for seq in range(7, 12):
+                with bundle.extractfile(history + f'{seq:03}-sae-successor.json') as member:
+                    headers.append(json.load(member)['response']['result'])
+
+        cls.address = wire['params'][0]
+        proof = wire['response']['result']
+        slots = proof['storageProof']
+        catalog.require(len(slots) == 64 and slots[0]['key'].startswith('0x00'), 'CORETH_FIXED_PROOF_KEYS')
+        cls.physical = slots[0]['key']
+        logical = '0x01' + cls.physical[4:]
+        code = next(entry['code'] for entry in source['deployments'] if entry['address'] == cls.address)
+        source.update(storage_key_encoding=h.CORETH_STORAGE_ENCODING, native_headers=headers,
+                      deployments=[dict(address=cls.address, code=code, proof=proof)], missing_proofs=[])
+        evidence_ref = store('prestate-evidence.json', source)
+        # The test pins a constructed logical alias while retaining the original physical RPC proof.
+        mapping = [dict(logical_slot=logical if slot['key'] == cls.physical else slot['key'],
+                        physical_slot=slot['key']) for slot in slots]
+        binding_ref = store('storage-key-bindings/' + cls.address + '.json',
+                            dict(schema_version=1, rule=h.CORETH_STORAGE_ENCODING, address=cls.address,
+                                 height=cls.anchor['height'], proof_source=proof_ref, mappings=mapping))
+        cls.inventory = store('test-inventory.json', dict(schema_version=1, files=[evidence_ref, binding_ref]))
+        cls.storage_row = dict(method='eth_getStorageAt', params=[cls.address, logical, hex(cls.anchor['height'])],
+                              response=dict(jsonrpc='2.0', id=1, result=h._word(slots[0]['value'])),
+                              source_kind=h.DERIVED_PRESTATE, proof_source=proof_ref)
+        cls.proof_row = dict(method='eth_getProof',
+                             params=[cls.address, [slot['logical_slot'] for slot in mapping], hex(cls.anchor['height'])],
+                             response=wire['response'], source_kind=h.DERIVED_PRESTATE, proof_source=proof_ref)
+        projection_ref = store('rpc/0002-eth_getProof.json', cls.proof_row)
+        cls.storage_ref = store('rpc/0003-eth_getStorageAt.json', cls.storage_row)
+        store('rpc-index.json', dict(schema_version=1, anchor=cls.anchor,
+                                    records=[proof_ref, projection_ref, cls.storage_ref]))
 
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
@@ -546,6 +577,7 @@ class CorethArchiveBindingTests(unittest.TestCase):
         self.directory=self.root/self.relative
         self.addCleanup(patch.stopall)
         patch.object(self.h,'ROOT',self.root).start()
+        patch.object(self.h,'CORETH_BINDING_INVENTORY',self.inventory).start()
         self.fetch=patch.object(self.h,'fetch_rpc',side_effect=AssertionError('network forbidden')).start()
         self.write=patch.object(self.h,'write_new',side_effect=AssertionError('archive writes forbidden')).start()
 
@@ -555,13 +587,8 @@ class CorethArchiveBindingTests(unittest.TestCase):
 
     def binding_path(self):return self.directory/'storage-key-bindings'/(self.address+'.json')
 
-    def record(self,method='eth_getStorageAt'):
-        for ref in self.index_data['records']:
-            row=json.loads(self.files[ref['path']])
-            if row['method']==method and row.get('source_kind')==self.h.DERIVED_PRESTATE and row['params'][0]==self.address:
-                if method!='eth_getStorageAt' or row['params'][1].startswith('0x11'):
-                    return copy.deepcopy(ref),row
-        raise AssertionError('retained Coreth cache row missing')
+    def record(self):
+        return self.storage_ref, copy.deepcopy(self.storage_row)
 
     def replace_row(self,ref,row):
         path=self.root/ref['path'];path.write_text(json.dumps(row))
@@ -572,14 +599,15 @@ class CorethArchiveBindingTests(unittest.TestCase):
 
     def test_typed_pinned_logical_mapping_preserves_physical_proof_keys(self):
         archive=self.archive();ref,row=self.record()
-        logical=row['params'][1];physical='0x10'+logical[4:]
+        logical=row['params'][1];physical=self.physical
         self.assertEqual(archive._storage_maps[self.address][logical],physical)
-        self.assertEqual(archive.public_attempts,6)
+        self.assertEqual(archive.public_attempts,1)
         source_path=self.root/row['proof_source']['path'];before=source_path.read_bytes()
         proof=json.loads(before)['response']['result']
         self.assertIn(physical,{slot['key'] for slot in proof['storageProof']})
         self.assertNotIn(logical,{slot['key'] for slot in proof['storageProof']})
         self.assertEqual(archive.request(row['method'],row['params']),row['response'])
+        self.assertEqual(archive.request('eth_getProof', self.proof_row['params']), self.proof_row['response'])
         self.assertEqual(source_path.read_bytes(),before)
         self.fetch.assert_not_called();self.write.assert_not_called()
 
@@ -607,7 +635,7 @@ class CorethArchiveBindingTests(unittest.TestCase):
         self.fetch.assert_not_called()
 
     def test_unlisted_logical_key_is_not_auto_transformed(self):
-        ref,row=self.record();logical=row['params'][1];physical='0x10'+logical[4:]
+        ref,row=self.record();physical=self.physical
         binding=json.loads(self.binding_path().read_bytes())
         self.assertNotIn(physical,{r['logical_slot'] for r in binding['mappings']})
         row['params'][1]=physical;self.replace_row(ref,row)
@@ -643,6 +671,35 @@ class CorethArchiveBindingTests(unittest.TestCase):
                 with self.assertRaisesRegex(catalog.CatalogError,error):
                     archive._storage_mapping(row,account,storage)
         self.fetch.assert_not_called();self.write.assert_not_called()
+
+    def test_saved_archive_reopens_without_fetch_save_or_rewrite(self):
+        from r01_public_catalog_evm_history import EvmArchive
+        with patch.object(self.h.ForkArchive, 'save', side_effect=AssertionError('save forbidden')) as save:
+            archive = EvmArchive(self.anchor, self.directory, ['https://api.avax.network/ext/bc/C/rpc'])
+            self.assertEqual(len(archive.records), 3)
+            self.assertEqual(len(archive._storage_maps), 1)
+            self.assertEqual(archive.public_attempts, 1)
+            save.assert_not_called()
+        self.fetch.assert_not_called()
+        self.write.assert_not_called()
+        for path, data in self.files.items():
+            self.assertEqual((self.root / path).read_bytes(), data)
+
+    def test_native_mpt_rejects_a_relabelled_physical_key(self):
+        script = """const fs = require('node:fs'), assert = require('node:assert/strict');
+        const {verifyEvidence} = require(process.argv[1]);
+        (async () => {
+          const evidence = JSON.parse(fs.readFileSync(process.argv[2]));
+          const verified = await verifyEvidence(evidence, []);
+          assert.equal(verified.storage_slots, 64);
+          const slot = evidence.deployments[0].proof.storageProof[0];
+          slot.key = '0x01' + slot.key.slice(4);
+          await assert.rejects(verifyEvidence(evidence, []), /Invalid proof provided/);
+        })().catch(error => { console.error(error.stack); process.exitCode = 1; });"""
+        result = subprocess.run(['node', '-e', script, str(TOOLS / 'r01_public_catalog_evm_commitments.cjs'),
+                                 str(self.directory / 'prestate-evidence.json')],
+                                cwd=catalog.ROOT, capture_output=True, text=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class BatchProjectionArchiveTests(unittest.TestCase):
@@ -815,40 +872,5 @@ class BatchProjectionArchiveTests(unittest.TestCase):
             archive._derived(changed)
         self.fetch.assert_not_called();self.write.assert_not_called()
 
-
-class ExistingEvmArchiveProducerTests(unittest.TestCase):
-    def test_actual_avalanche07_constructor_does_not_fetch_save_or_rewrite(self):
-        import r01_public_catalog_history as h
-        from r01_public_catalog_evm_history import EvmArchive
-        directory=catalog.ROOT/'integration/test/source/deployment-catalog/evm-continuation-v2/avalanche-07'
-        saved=catalog.load_json(directory/'anchor.json')
-        paths=[directory/name for name in ('anchor.json','rpc-index.json','prestate-evidence.json')]
-        paths+=list((directory/'storage-key-bindings').glob('*.json'))
-        before={str(p):catalog.sha256(p.read_bytes()) for p in paths}
-        with patch.object(h,'fetch_rpc',side_effect=AssertionError('network forbidden')) as fetch,patch.object(h,'write_new',side_effect=AssertionError('write forbidden')) as write,patch.object(h.ForkArchive,'save',side_effect=AssertionError('save forbidden')) as save:
-            archive=EvmArchive(saved['anchor'],directory,saved['endpoints'])
-            self.assertEqual(len(archive.records),91)
-            self.assertEqual(len(archive._storage_maps),13)
-            self.assertEqual(archive.public_attempts,6)
-            fetch.assert_not_called();write.assert_not_called();save.assert_not_called()
-        self.assertEqual(before,{str(p):catalog.sha256(p.read_bytes()) for p in paths})
-
-    def test_native_mpt_still_rejects_avalanche04_and_accepts_typed_avalanche07(self):
-        import subprocess
-        script="""const fs=require('node:fs'),assert=require('node:assert/strict');
-        const {verifyEvidence}=require(process.argv[1]);
-        const root='integration/test/source/deployment-catalog/evm-continuation-v2/';
-        (async()=>{const old=JSON.parse(fs.readFileSync(root+'avalanche-04/prestate-evidence.json'));
-          assert.equal(old.storage_key_encoding,undefined);
-          await assert.rejects(verifyEvidence(old,[]),/PRESTATE_STORAGE_VALUE/);
-          const typed=JSON.parse(fs.readFileSync(root+'avalanche-07/prestate-evidence.json'));
-          assert.equal(typed.storage_key_encoding,'coreth-partitioned-storage/v1');
-          assert.equal((await verifyEvidence(typed,[])).passed,true);
-          console.log('native MPT: Avalanche04 rejected; Avalanche07 passed');
-        })().catch(e=>{console.error(e.stack);process.exitCode=1;});"""
-        run=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs')],
-                           cwd=catalog.ROOT,capture_output=True,text=True,timeout=40)
-        self.assertEqual(run.returncode,0,run.stderr)
-        self.assertIn('Avalanche04 rejected; Avalanche07 passed',run.stdout)
 
 if __name__=='__main__':unittest.main()
