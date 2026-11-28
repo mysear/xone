@@ -29,8 +29,8 @@ def stop(process):
             process.wait()
 
 
-def wait_manifest(directory, process):
-    manifest = directory / 'manifest.json'
+def wait_manifest(directory, process, name='manifest.json'):
+    manifest = directory / name
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if manifest.is_file():
@@ -38,7 +38,7 @@ def wait_manifest(directory, process):
         if process.poll() is not None:
             raise RuntimeError(f'Geth fixture exited with {process.returncode}')
         time.sleep(0.05)
-    raise RuntimeError('Geth fixture did not publish a manifest')
+    raise RuntimeError(f'Geth fixture did not publish {name}')
 
 
 def pool_config(pool):
@@ -128,11 +128,15 @@ def previous_template(fixture, directory):
     return anchor, str(path), str(incomplete)
 
 
-def run(replay, geth, case, check_timeout, rpc_state, retention):
+def run(replay, geth, case, check_timeout, rpc_state, retention, offline_seconds=0):
     output = ROOT / 'integration/artifacts/local'
     output.mkdir(parents=True, exist_ok=True)
     scenario = ('retention' if retention else 'rpc-state' if rpc_state
                 else 'timeout' if check_timeout else 'normal-process')
+    log_prefix = 'r04-verified'
+    if offline_seconds:
+        scenario += f'-{offline_seconds}s-wallclock'
+        log_prefix += f'-{scenario}'
     report_path = output / f'r04-verified-recovery-{scenario}.json'
     sources, binaries = source_hash(), binary_fingerprint()
     input_files = {'fixture_sha256': case, 'runner_sha256': __file__,
@@ -145,10 +149,12 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
     with ExitStack() as stack:
         infra = stack.enter_context(Infrastructure(topics=(TOPIC,)))
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='xone-r04-verified-')))
-        fixture_log = stack.enter_context((output / 'r04-verified-geth.log').open('wb'))
+        fixture_log = stack.enter_context((output / f'{log_prefix}-geth.log').open('wb'))
         command = [str(replay), '--serve-recovery-fixture', str(geth), str(case), str(directory)]
         if check_timeout:
             command.append('--stall-first-simulation')
+        if offline_seconds:
+            command.append('--advance-on-stdin')
         server = subprocess.Popen(
             command,
             stdin=subprocess.PIPE, stdout=fixture_log, stderr=subprocess.STDOUT,
@@ -166,6 +172,8 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
         if retention:
             require(fixture['rpc'].startswith('http://127.0.0.1:'), 'expected a loopback fixture')
             fixture['ownerRpcUrls'] = [fixture['rpc'], fixture['rpc'].replace('127.0.0.1', 'localhost', 1)]
+        if offline_seconds:
+            fixture['rpcState'] = True
         if rpc_state:
             template_anchor, complete, incomplete = previous_template(fixture, directory)
             fixture['rpcState'] = True
@@ -177,7 +185,7 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
         chain = fixture['quote']['chainKey']
 
         def start(name, config, label):
-            log = stack.enter_context((output / f'r04-verified-{label}.log').open('wb'))
+            log = stack.enter_context((output / f'{log_prefix}-{label}.log').open('wb'))
             process = subprocess.Popen(service_command(name, config), cwd=ROOT / name,
                                        stdout=log, stderr=subprocess.STDOUT)
             stack.callback(stop, process)
@@ -207,9 +215,24 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
             require(status == 422 and refused['error'] == 'SIMULATION_FAILED', (status, refused))
         stop(first)
         retention_report = None
+        advanced = None
         if retention:
             stop(owner_process)
+            offline_started = time.monotonic()
+            if offline_seconds:
+                report.update(state='SERVICES_OFFLINE', planned_offline_seconds=offline_seconds,
+                              all_services_stopped_at_unix_ms=int(time.time() * 1000))
+                write_result(report_path, report)
             low_before, low_after = expire_owner_cursor(infra, directory, checkpoint)
+            if offline_seconds:
+                time.sleep(max(0, offline_seconds - (time.monotonic() - offline_started)))
+                offline_ms = int((time.monotonic() - offline_started) * 1000)
+                require(offline_ms >= offline_seconds * 1000, 'offline interval was too short')
+                server.stdin.write(b'a')
+                server.stdin.flush()
+                advanced = wait_manifest(directory, server, 'advanced.json')
+                report.update(state='RUNNING', observed_offline_ms=offline_ms)
+                write_result(report_path, report)
         started = time.monotonic()
         start('dex-router', router_config, 'cold-router')
         wait(router + '/health/live')
@@ -266,16 +289,36 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
                 and verified['verification']['success'], (status, verified))
         require(verified['snapshotRef'] == fast['snapshotRef']
                 and verified['quoteViewId'] == target['viewId'], 'recovered quote did not use the target scope')
-        require(verified['snapshotRef']['block'] == initial['snapshotRef']['block'] == fixture['reference']['block'],
-                'fixed block changed')
-        require(verified['grossBuyAmount'] == fast['grossBuyAmount'] == fixture['expectedOutput'],
-                'independent quote output mismatch')
+        initial_block = initial['snapshotRef']['block']
+        verified_block = verified['snapshotRef']['block']
+        require(initial_block == fixture['reference']['block'], 'initial fixed block changed')
+        if advanced is None:
+            require(verified_block == initial_block and verified['grossBuyAmount'] == fixture['expectedOutput'],
+                    'fixed block or output changed')
+        else:
+            source = advanced['source']
+            require(verified_block['hash'] == source['hash']
+                    and verified_block['parent_hash'] == source['parentHash']
+                    and verified_block['number_or_slot'] == int(source['number'], 16)
+                    and verified_block['timestamp_ms'] == int(source['timestamp'], 16) * 1000
+                    and verified_block['number_or_slot'] > initial_block['number_or_slot']
+                    and verified_block['timestamp_ms'] > initial_block['timestamp_ms'],
+                    'verified quote did not use the advanced Geth block')
+        require(verified['grossBuyAmount'] == fast['grossBuyAmount'], 'quote output mismatch')
         if retention:
             require(verified['onlineGeneration'] == fast['onlineGeneration'] > initial['onlineGeneration'],
                     'recovered quote did not bind a new owner generation')
-            gaps = initial['quality']['historyGaps']
-            require(gaps and verified['quality']['historyGaps'] == fast['quality']['historyGaps'] == gaps,
-                    'recovered quote dropped existing history gaps')
+            expected_gaps = initial['quality']['historyGaps'].copy()
+            first_missing = initial_block['number_or_slot'] + 1
+            last_missing = verified_block['number_or_slot'] - 1
+            if first_missing <= last_missing:
+                expected_gaps.append({'from': first_missing, 'to': last_missing,
+                                      'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'})
+            gaps = verified['quality']['historyGaps']
+            require(gaps and gaps == fast['quality']['historyGaps']
+                    and sorted(gaps, key=lambda gap: gap['from'])
+                    == sorted(expected_gaps, key=lambda gap: gap['from']),
+                    (gaps, expected_gaps))
             retention_report['history_gaps'] = gaps
         else:
             require(verified['snapshotRef'] == initial['snapshotRef'], 'snapshot changed')
@@ -288,9 +331,12 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
         require(status == 200, collected)
         evidence = collected['quote_verification_evidence']
         native = evidence['nodeSimulation']
-        require(native['sourceStateRoot'] == fixture['sourceStateRoot']
-                and native['executionContextBlockHash'] == fixture['executionContextBlockHash']
-                and native['settlement']['actualBuyAmount'] == fixture['expectedOutput'], native)
+        source_root = fixture['sourceStateRoot'] if advanced is None else advanced['source']['stateRoot']
+        execution_hash = (fixture['executionContextBlockHash'] if advanced is None
+                          else advanced['execution']['hash'])
+        require(native['sourceStateRoot'] == source_root
+                and native['executionContextBlockHash'] == execution_hash
+                and native['settlement']['actualBuyAmount'] == verified['grossBuyAmount'], native)
         require(source_hash() == sources and binary_fingerprint() == binaries, 'inputs changed during run')
         require({name: sha(path) for name, path in input_files.items()} == inputs,
                 'verification fixture inputs changed during run')
@@ -312,7 +358,10 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
             report['state'] = 'LOCAL_VERIFIED_RECOVERY_RPC_STATE_SCOPE_VERIFIED'
         if retention_report is not None:
             report['retention'] = retention_report
-            report['state'] = 'LOCAL_VERIFIED_RECOVERY_RETENTION_SCOPE_VERIFIED'
+            report['state'] = ('LOCAL_VERIFIED_RECOVERY_WALLCLOCK_SCOPE_VERIFIED' if advanced
+                               else 'LOCAL_VERIFIED_RECOVERY_RETENTION_SCOPE_VERIFIED')
+        if advanced:
+            report['initial_block'] = initial_block
         write_result(report_path, report)
         print(json.dumps(report))
 
@@ -328,5 +377,10 @@ if __name__ == '__main__':
                           help='verify a newer block with RPC state and an older bundle template')
     scenario.add_argument('--retention', action='store_true',
                           help='verify a cold quote after the owner Kafka cursor expires')
+    parser.add_argument('--offline-seconds', type=int, default=0,
+                        help='keep both services stopped for this duration and mine a fresh Geth anchor')
     args = parser.parse_args()
-    run(args.replay, args.geth, args.case, args.check_timeout, args.rpc_state, args.retention)
+    if args.offline_seconds < 0 or (args.offline_seconds and not args.retention):
+        parser.error('--offline-seconds requires --retention and a nonnegative duration')
+    run(args.replay, args.geth, args.case, args.check_timeout, args.rpc_state,
+        args.retention, args.offline_seconds)

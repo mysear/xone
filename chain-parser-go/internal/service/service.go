@@ -434,9 +434,9 @@ func (s *Service) reanchorScope(ctx context.Context, chain config.Chain, fork bo
 		if e != nil {
 			return e
 		}
-		if !fork && block.Number == old.Block.Number && block.Hash == old.Block.Hash {
-			// A replacement publication of this block inherits its history disclosure.
-			snapshot.HistoryGaps = append(snapshot.HistoryGaps, oldHistoryGaps...)
+		if !fork && (block.Number > old.Block.Number || block.Number == old.Block.Number && block.Hash == old.Block.Hash) {
+			// Reanchoring the online scope does not backfill earlier history.
+			snapshot.HistoryGaps = append(oldHistoryGaps, snapshot.HistoryGaps...)
 		}
 	}
 	snapshot.Reference.OnlineGeneration = old.OnlineGeneration + 1

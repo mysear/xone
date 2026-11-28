@@ -29,7 +29,12 @@ fn nodes(value: &Value) -> Result<Vec<Bytes>> {
         .collect()
 }
 
-fn verify_account(root: B256, owner: &str, exists: bool, proof: &Value) -> Result<TrieAccount> {
+fn verify_account(
+    root: B256,
+    owner: &str,
+    expected_exists: Option<bool>,
+    proof: &Value,
+) -> Result<Option<TrieAccount>> {
     if proof["address"] != owner {
         return Err(mismatch());
     }
@@ -40,21 +45,24 @@ fn verify_account(root: B256, owner: &str, exists: bool, proof: &Value) -> Resul
         storage_root: receipt_bytes::<32>(&proof["storageHash"])?.into(),
         code_hash: receipt_bytes::<32>(&proof["codeHash"])?.into(),
     };
-    if !exists && (account.nonce != 0 || !account.balance.is_zero()) {
+    let path = Nibbles::unpack(keccak256(&address));
+    let proof_nodes = nodes(&proof["accountProof"])?;
+    if expected_exists != Some(false)
+        && verify_proof(
+            root,
+            path.clone(),
+            Some(alloy_rlp::encode(account)),
+            &proof_nodes,
+        )
+        .is_ok()
+    {
+        return Ok(Some(account));
+    }
+    if expected_exists == Some(true) || account.nonce != 0 || !account.balance.is_zero() {
         return Err(mismatch());
     }
-    verify_proof(
-        root,
-        Nibbles::unpack(keccak256(&address)),
-        exists.then(|| alloy_rlp::encode(account)),
-        &nodes(&proof["accountProof"])?,
-    )
-    .map_err(|_| mismatch())?;
-    Ok(if exists {
-        account
-    } else {
-        TrieAccount::default()
-    })
+    verify_proof(root, path, None, &proof_nodes).map_err(|_| mismatch())?;
+    Ok(None)
 }
 
 fn verify_storage(storage_root: B256, entries: &[StorageEntry], proof: &Value) -> Result<()> {
@@ -101,7 +109,8 @@ async fn account_proof(
     block_hash: &str,
     root: B256,
     account: &FixtureAccount,
-) -> Result<(TrieAccount, Value)> {
+    expected_exists: Option<bool>,
+) -> Result<(Option<TrieAccount>, Value)> {
     let slots: Vec<_> = account.storage.iter().map(|entry| &entry.slot).collect();
     let proof = rpc(
         api,
@@ -110,9 +119,11 @@ async fn account_proof(
         json!([account.address, slots, {"blockHash":block_hash,"requireCanonical":true}]),
     )
     .await?;
-    let proved = verify_account(root, &account.address, account.exists, &proof)?;
-    if account.exists && proved.code_hash.0 != code_hash(&account.code)? {
-        return Err(mismatch());
+    let proved = verify_account(root, &account.address, expected_exists, &proof)?;
+    if let Some(proved) = proved {
+        if proved.code_hash.0 != code_hash(&account.code)? {
+            return Err(mismatch());
+        }
     }
     Ok((proved, proof))
 }
@@ -125,8 +136,20 @@ pub(super) async fn refresh_accounts(
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
     let anchor = &fixture.state_anchor;
     for account in &mut fixture.accounts {
-        let (proved, proof) =
-            account_proof(api, &anchor.chain_key, &anchor.block_hash, root, account).await?;
+        // Only code-less accounts without declared storage may change existence.
+        let expected_exists =
+            (account.code != "0x" || !account.storage.is_empty()).then_some(account.exists);
+        let (proved, proof) = account_proof(
+            api,
+            &anchor.chain_key,
+            &anchor.block_hash,
+            root,
+            account,
+            expected_exists,
+        )
+        .await?;
+        account.exists = proved.is_some();
+        let proved = proved.unwrap_or_default();
         let mut storage = Vec::with_capacity(account.storage.len());
         prove_storage(
             proved.storage_root,
@@ -192,7 +215,9 @@ pub(super) async fn verify_beacon_storage(
     .await?;
     let state_root = receipt_bytes::<32>(&block["stateRoot"])?.into();
     let bad = |_| mismatch();
-    let proved = verify_account(state_root, BEACON_ROOTS_ADDRESS, true, &proof).map_err(bad)?;
+    let proved = verify_account(state_root, BEACON_ROOTS_ADDRESS, Some(true), &proof)
+        .map_err(bad)?
+        .ok_or_else(mismatch)?;
     if proved.code_hash.0 != code_hash(&account.code)? {
         return Err(mismatch());
     }
@@ -231,7 +256,16 @@ pub(super) async fn verify(api: &Api, chain: &str, fixture: &FixtureState) -> Re
     super::ancestors::verify(api, chain, fixture, &source).await?;
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
     for account in &fixture.accounts {
-        let (proved, proof) = account_proof(api, chain, &anchor.block_hash, root, account).await?;
+        let (proved, proof) = account_proof(
+            api,
+            chain,
+            &anchor.block_hash,
+            root,
+            account,
+            Some(account.exists),
+        )
+        .await?;
+        let proved = proved.unwrap_or_default();
         if proved.nonce != account.nonce
             || proved.balance != U256::from_be_bytes(account.balance.to_be_bytes()?)
         {

@@ -1,6 +1,14 @@
 use super::{json, node, LocalSimulationBundle, Pool, SnapshotRef, Value};
 use alloy_primitives::{keccak256, U256};
-use std::{ffi::OsString, path::PathBuf, time::SystemTime};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::SystemTime,
+};
 use tokio::io::AsyncReadExt;
 use xone_domain::singleton::ZERO_ADDRESS;
 use xone_simulation::evm_fixture::StorageEntry;
@@ -9,7 +17,11 @@ pub(super) async fn serve(mut args: impl Iterator<Item = OsString>) {
     let geth = args.next().expect("Geth executable");
     let case = args.next().expect("replay case");
     let directory = PathBuf::from(args.next().expect("fixture directory"));
-    let stalled_simulation_marker = args.next().map(|flag| {
+    let flag = args.next();
+    let advance = flag
+        .as_deref()
+        .is_some_and(|flag| flag == "--advance-on-stdin");
+    let stalled_simulation_marker = flag.filter(|_| !advance).map(|flag| {
         assert_eq!(flag, "--stall-first-simulation");
         directory.join("stalled-simulation")
     });
@@ -58,10 +70,26 @@ pub(super) async fn serve(mut args: impl Iterator<Item = OsString>) {
     let manifest_path = directory.join("manifest.json");
     let staged = manifest_path.with_extension("tmp");
     std::fs::write(&staged, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    std::fs::rename(staged, manifest_path).unwrap();
-    axum::serve(listener, mined.recovery_router(stalled_simulation_marker))
-        .with_graceful_shutdown(async {
-            let _ = tokio::io::stdin().read_u8().await;
+    std::fs::rename(&staged, manifest_path).unwrap();
+    let safe_height = Arc::new(AtomicU64::new(reference.block.number_or_slot));
+    let router = mined.recovery_router(safe_height.clone(), stalled_simulation_marker);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let mut stdin = tokio::io::stdin();
+            let command = stdin.read_u8().await;
+            if advance && matches!(command, Ok(b'a')) {
+                let (source, execution) = mined.advance_recovery_anchor().await;
+                let height = u64::from_str_radix(
+                    source["number"].as_str().unwrap().trim_start_matches("0x"),
+                    16,
+                )
+                .unwrap();
+                safe_height.store(height, Ordering::Release);
+                let updated = json!({"source": source, "execution": execution});
+                std::fs::write(&staged, serde_json::to_vec(&updated).unwrap()).unwrap();
+                std::fs::rename(staged, directory.join("advanced.json")).unwrap();
+                let _ = stdin.read_u8().await;
+            }
         })
         .await
         .unwrap();

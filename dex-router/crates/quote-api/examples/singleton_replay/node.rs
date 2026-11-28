@@ -7,7 +7,7 @@ use std::{
     ffi::OsStr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,10 +32,12 @@ const BEACON_ROOTS_CODE: &str = "0x3373fffffffffffffffffffffffffffffffffffffffe1
 pub(super) struct Node {
     endpoint: String,
     client: reqwest::Client,
-    control: Option<(
-        tokio::process::ChildStdin,
-        Lines<BufReader<tokio::process::ChildStdout>>,
-    )>,
+    control: Option<
+        tokio::sync::Mutex<(
+            tokio::process::ChildStdin,
+            Lines<BufReader<tokio::process::ChildStdout>>,
+        )>,
+    >,
     _process: tokio::process::Child,
     final_target: bool,
 }
@@ -191,10 +193,10 @@ impl Node {
         };
         let mut process = command.stderr(log).kill_on_drop(true).spawn().unwrap();
         let control = process.stdin.take().map(|stdin| {
-            (
+            tokio::sync::Mutex::new((
                 stdin,
                 BufReader::new(process.stdout.take().unwrap()).lines(),
-            )
+            ))
         });
         let node = Self {
             endpoint: format!("http://127.0.0.1:{port}"),
@@ -240,8 +242,9 @@ impl Node {
         result["result"].clone()
     }
 
-    async fn seal(&mut self, timestamp: u64) {
-        if let Some((stdin, stdout)) = &mut self.control {
+    async fn seal(&self, timestamp: u64) {
+        if let Some(control) = &self.control {
+            let (stdin, stdout) = &mut *control.lock().await;
             stdin.write_all(b"mine\n").await.unwrap();
             let block = tokio::time::timeout(Duration::from_secs(10), stdout.next_line())
                 .await
@@ -257,7 +260,7 @@ impl Node {
     }
 
     pub(super) async fn mine(
-        mut self,
+        self,
         case: &Value,
         bundle: &mut LocalSimulationBundle,
         reference: &mut SnapshotRef,
@@ -504,17 +507,37 @@ impl Mined {
     }
 
     pub(super) fn router(&self) -> axum::Router {
-        self.proxy(false, None)
+        self.proxy(None, None)
     }
 
     pub(super) fn recovery_router(
         &self,
+        safe_height: Arc<AtomicU64>,
         stalled_simulation_marker: Option<PathBuf>,
     ) -> axum::Router {
-        self.proxy(true, stalled_simulation_marker)
+        self.proxy(Some(safe_height), stalled_simulation_marker)
     }
 
-    fn proxy(&self, pin_safe: bool, stalled_simulation_marker: Option<PathBuf>) -> axum::Router {
+    pub(super) async fn advance_recovery_anchor(&self) -> (Value, Value) {
+        self.node.seal(0).await;
+        let source = self
+            .node
+            .rpc("eth_getBlockByNumber", json!(["latest", false]))
+            .await;
+        self.node.seal(0).await;
+        let execution = self
+            .node
+            .rpc("eth_getBlockByNumber", json!(["latest", false]))
+            .await;
+        assert_eq!(execution["parentHash"], source["hash"]);
+        (source, execution)
+    }
+
+    fn proxy(
+        &self,
+        safe_height: Option<Arc<AtomicU64>>,
+        stalled_simulation_marker: Option<PathBuf>,
+    ) -> axum::Router {
         let node = self.node.clone();
         let fault = self.fault.clone();
         let execution_reads = self.execution_reads.clone();
@@ -531,6 +554,7 @@ impl Mined {
                 let alternate_prefix = alternate_prefix.clone();
                 let source_parent = source_parent.clone();
                 let execution_hash = execution_hash.clone();
+                let safe_height = safe_height.clone();
                 let stalled_simulation_marker = stalled_simulation_marker.clone();
                 let (node, fault, execution_reads) = (
                     node.clone(),
@@ -547,11 +571,12 @@ impl Mined {
                             Err(error) => panic!("could not record stalled native simulation: {error}"),
                         }
                     }
-                    if pin_safe
-                        && request["method"] == "eth_getBlockByNumber"
+                    if request["method"] == "eth_getBlockByNumber"
                         && request["params"][0] == "safe"
                     {
-                        request["params"][0] = SOURCE_HEIGHT.into();
+                        if let Some(height) = safe_height {
+                            request["params"][0] = format!("0x{:x}", height.load(Ordering::Acquire)).into();
+                        }
                     }
                     if fault == Some(Fault::IgnoreTraceIndex)
                         && request["method"] == "debug_traceCall"
