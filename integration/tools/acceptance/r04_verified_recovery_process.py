@@ -61,6 +61,19 @@ def pool_config(pool):
     }
 
 
+def configure_verified_simulation(config, fixture, state_file):
+    chain = fixture['quote']['chainKey']
+    config['api'].update(quote_timeout_ms=15000, v4_execution={chain: fixture['executor']})
+    config['simulation'].update(
+        backend='revm-fixture', evm_cancun_verified_chain=chain, rpc_url='',
+        state_file=state_file, max_state_bytes=16777216, max_instructions=50000000,
+        max_memory_bytes=67108864, max_gas=10000000, max_state_reads=200000,
+        timeout_ms=15000, concurrency=1, allowed_targets=[fixture['executor']['executor']],
+    )
+    if fixture.get('rpcState'):
+        config['simulation']['evm_cancun_verified_rpc_state'] = True
+
+
 def make_config(name, directory, token, listen, owner, infra, fixture):
     parser = name == 'chain-parser-go'
     config = config_for(name, directory, token, listen)
@@ -85,15 +98,7 @@ def make_config(name, directory, token, listen, owner, infra, fixture):
     config['startup'].update(max_baseline_age_ms=180000, max_tail_blocks=128)
     if not parser:
         config['routing'].update(max_state_age_ms=180000, quote_ttl_ms=60000)
-        config['api'].update(quote_timeout_ms=15000, v4_execution={chain: fixture['executor']})
-        config['simulation'].update(
-            backend='revm-fixture', evm_cancun_verified_chain=chain, rpc_url='',
-            state_file=fixture['bundle'], max_state_bytes=16777216, max_instructions=50000000,
-            max_memory_bytes=67108864, max_gas=10000000, max_state_reads=200000,
-            timeout_ms=15000, concurrency=1, allowed_targets=[fixture['executor']['executor']],
-        )
-        if fixture.get('rpcState'):
-            config['simulation']['evm_cancun_verified_rpc_state'] = True
+        configure_verified_simulation(config, fixture, fixture['bundle'])
     return save_config(directory / 'config', config)
 
 

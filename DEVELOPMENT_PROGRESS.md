@@ -622,6 +622,7 @@
 #### 网络分区与历史容量迭代目标（I7 R04.2–R04.3，2026-11-28）
 
 - 单宿主机 Docker 检查点分区验收已通过。构建 Linux release 镜像时补齐了 Kafka 客户端的 CMake 依赖。验收报告保留镜像 ID、恢复来源对应的首个合格范围和报价时间，以及两条链路均断开时的 503。
+- Docker 检查点分区验收增加 Cancun Geth 的 `VERIFIED` 场景。已留存的 Linux release 镜像通过可信 peer 与 Kafka 在 1,108 毫秒恢复合格范围，1,510 毫秒返回首个 VERIFIED。两条检查点链路均断开时返回 503。重连 owner 后分别耗时 208 和 677 毫秒。两次报价与原快照一致，Geth 仿真核对同一状态根、执行区块及到账 982,981 最小单位。原 INDICATIVE 分区和正常进程 VERIFIED 回归也通过。镜像和 Geth 输入摘要保留在报告。 [分区验收](integration/tools/acceptance/r04_network_partition.py)
 - 正常 Go owner、PostgreSQL、Kafka 与 Cancun Geth 联验增加目标池范围计时，两种报价都绑定该范围的同一视图。Kafka 游标失效场景下，owner 恢复前的固定输入和 VERIFIED 请求均返回 503。启动 owner 后 789 毫秒发现首个合格范围，795 毫秒核对目标池，799 毫秒取得首个 INDICATIVE，1,473 毫秒取得首个 VERIFIED，到账 982,981 最小单位。按请求读取链上状态和仿真超时后重试场景也通过，报告固定验收程序、夹具、夹具构建器和 Geth 摘要。
 - 新增 `r04_verified_recovery_process.py --retention --offline-seconds`。正式 owner 和 Router 均停止后，验收等待指定时长，再由同一个 Geth 节点出两个新区块。Router 核对新区块账户证明，允许无代码且无声明存储的账户按证明更新存在状态。Go owner 前移在线基线时保留旧历史缺口并登记本次缺口。实测两服务同时停止 11,028 毫秒，从块 2 恢复到块 4，保留缺口 1–1 和 3–3。首个 VERIFIED 在 owner 重启后 2,034 毫秒取得，Geth 和本地执行均确认到账 982,979 最小单位。Go 历史及恢复定向测试通过。
 - 上述 VERIFIED 场景的 1 小时、1 天和 30 天演练实测从 2026-11-29 01:04:11（UTC+8）开始停机。最早恢复时间分别为 2026-11-29 02:04:11、2026-11-30 01:04:11 和 2026-12-29 01:04:11（UTC+8）。与同段下方使用受控空块的演练分别记录。
