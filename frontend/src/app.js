@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, routeView, snapshotView, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pool-snapshot';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, snapshotView, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-route-hops';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -206,12 +206,18 @@ $('quoteForm').addEventListener('submit',async event=>{
     if (seq!==state.quoteSeq) return;
     let message=e.name==='AbortError'?'计算超时':e.message;
     if (e.message==='NO_ROUTE') {
-      const hops=maxHopsInput.value;
-      message=$('quoteKind').value==='EXACT_OUT'
-        ? `当前池图在 ${hops} 跳内找不到满足目标买入量的固定输出路线。可试用 ExactIn（固定输入）。`
-        : `当前池图在 ${hops} 跳内找不到满足卖出数量的路线。`;
+      const hops=Number(maxHopsInput.value);
+      const kind=$('quoteKind').value;
       const limit=state.metadata.limits.maxHops;
-      if (Number(hops)<limit) message+=`可提高最大跳数后重试，Router 上限为 ${limit} 跳。`;
+      const minimum=minimumQuoteHops(chain()?.pools||[], $('sellToken').value, $('buyToken').value, kind, limit);
+      if (kind==='EXACT_OUT' && minimum===null) {
+        message='当前池图没有支持这对币种和方向的固定输出路线。可试用 ExactIn（固定输入）。';
+      } else {
+        message=kind==='EXACT_OUT'
+          ? `当前池图在 ${hops} 跳内找不到满足目标买入量的固定输出路线。`
+          : `当前池图在 ${hops} 跳内找不到满足卖出数量的路线。`;
+        if (minimum!==null && minimum>hops) message+=`当前币对至少需要 ${minimum} 跳，可把最大跳数设为 ${minimum} 后重试。`;
+      }
     }
     error(message);
     $('result').textContent='没有可用估算';

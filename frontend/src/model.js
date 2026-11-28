@@ -10,6 +10,33 @@ export function boundedInteger(value, min, max, label) {
   }
   return Number(value);
 }
+export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit) {
+  const destinations = new Map();
+  for (const pool of pools) {
+    if (!pool.available) continue;
+    for (const direction of pool.directions || []) {
+      if (!direction.quoteModes?.includes(kind)) continue;
+      const targets = destinations.get(direction.sellToken) || [];
+      targets.push(direction.buyToken);
+      destinations.set(direction.sellToken, targets);
+    }
+  }
+  const visited = new Set([sellToken]);
+  let frontier = [sellToken];
+  for (let hops = 1; hops <= limit && frontier.length; hops++) {
+    const next = [];
+    for (const token of frontier) {
+      for (const destination of destinations.get(token) || []) {
+        if (destination === buyToken) return hops;
+        if (visited.has(destination)) continue;
+        visited.add(destination);
+        next.push(destination);
+      }
+    }
+    frontier = next;
+  }
+  return null;
+}
 export function routeView(route) {
   const path = route.path || route;
   return {

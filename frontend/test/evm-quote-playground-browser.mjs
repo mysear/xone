@@ -54,7 +54,7 @@ try {
   const reverse = {sell: dai, buy: usdc, amount: forward.grossBuyAmount};
   const blocked = await calculate({...reverse, hops: 1, status: 404});
   assert.equal(blocked.error, 'NO_ROUTE');
-  await page.locator('#error').filter({hasText: '可提高最大跳数后重试'}).waitFor();
+  await page.locator('#error').filter({hasText: '当前币对至少需要 2 跳'}).waitFor();
 
   await page.fill('#maxHops', '2');
   const restored = await calculate({...reverse, hops: 2, status: 200});
@@ -62,7 +62,20 @@ try {
   assert(restored.routes.length > 0);
   for (const route of restored.routes) assert.deepEqual(route.path.tokens, [dai, weth, usdc]);
   await shownAmount.filter({hasText: restored.grossBuyAmount}).waitFor();
-  console.log('Verified forward and reverse two-hop estimates and the one-hop NO_ROUTE hint.');
+
+  await page.selectOption('#quoteKind', 'EXACT_OUT');
+  await page.fill('#amount', restored.grossBuyAmount);
+  await page.fill('#maxSell', forward.grossBuyAmount);
+  const fixedOutput = page.waitForResponse(response =>
+    response.url() === api + '/v1/quote-exact-out' && response.request().method() === 'POST');
+  await page.click('#calculateButton');
+  const unsupported = await fixedOutput;
+  assert.equal(unsupported.status(), 404);
+  assert.equal((await unsupported.json()).error, 'NO_ROUTE');
+  const hint = page.locator('#error');
+  await hint.filter({hasText: '当前池图没有支持这对币种和方向的固定输出路线'}).waitFor();
+  assert.doesNotMatch(await hint.textContent(), /最大跳数/);
+  console.log('Verified two-hop estimates in both directions and distinct hop-limit and fixed-output hints.');
 } finally {
   await browser.close();
 }
