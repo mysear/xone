@@ -18,6 +18,10 @@ function tokenKey() { return `xone-api-token:${base()}`; }
 try {$('apiToken').value = sessionStorage.getItem(tokenKey()) || '';} catch {}
 function badge(id, text, kind='muted') { $(id).textContent=text; $(id).className=`badge ${kind}`; }
 function error(message='') { $('error').textContent=message; }
+function clearQuoteAmounts(amountChanged, maxSellChanged) {
+  if (amountChanged) $('amount').value='';
+  if (maxSellChanged) $('maxSell').value='';
+}
 function chain() {return state.metadata.chains.find(c => c.chainKey === $('chainKey').value);}
 function fill(id, values, wanted=$(id).value) {
   $(id).replaceChildren(...values.map(v => new Option(typeof v==='string'?v:v.label, typeof v==='string'?v:v.value)));
@@ -140,10 +144,20 @@ async function loadOptions(silent=false) {
       value:c.chainKey,
       label:`${c.chainKey} · ${c.pools?.length ?? 0} 个池${c.ready?'':'（未就绪）'}`,
     })),$('chainKey').value);
-    const next=chain(); const changed=oldId!==next?.viewId || selected!==next?.chainKey || old?.ready!==next?.ready || !protocolBindingsMatch(state.estimate,next) || !protocolBindingsMatch(state.quote,next);
+    const next=chain();
+    const chainChanged=selected!==next?.chainKey;
+    const changed=oldId!==next?.viewId || chainChanged || old?.ready!==next?.ready || !protocolBindingsMatch(state.estimate,next) || !protocolBindingsMatch(state.quote,next);
     const oldSell=$('sellToken').value, oldBuy=$('buyToken').value, oldHops=maxHopsInput.value;
+    const oldKind=$('quoteKind').value;
     tokens(); badge('healthBadge','已连接','ok');
-    if (changed || oldSell!==$('sellToken').value || oldBuy!==$('buyToken').value || oldHops!==maxHopsInput.value) {invalidate('报价条件已更新，请重新计算'); schedule();}
+    const sellChanged=oldSell!==$('sellToken').value;
+    const buyChanged=oldBuy!==$('buyToken').value;
+    const kindChanged=oldKind!==$('quoteKind').value;
+    clearQuoteAmounts(
+      chainChanged || kindChanged || (oldKind==='EXACT_OUT' ? buyChanged : sellChanged),
+      chainChanged || kindChanged || sellChanged,
+    );
+    if (changed || sellChanged || buyChanged || kindChanged || oldHops!==maxHopsInput.value) {invalidate('报价条件已更新，请重新计算'); schedule();}
     if (!next?.ready) invalidate('当前链未就绪，等待解析状态恢复');
     localStorage.setItem('xone-api-base',address); sessionStorage.setItem(`xone-api-token:${address}`,credential);resumeReceipt();refreshWalletActions();
   } catch (e) {
@@ -312,15 +326,25 @@ $('downloadButton').addEventListener('click',()=>{
   if (Date.now()>=state.quote.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
   const url=URL.createObjectURL(new Blob([JSON.stringify(state.preparation,null,2)],{type:'application/json'})); const a=document.createElement('a'); a.href=url;a.download=`xone-unsigned-${state.quote.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
-$('chainKey').addEventListener('change',()=>{invalidate(); tokens();schedule();});
+$('chainKey').addEventListener('change',()=>{
+  clearQuoteAmounts(true, true);
+  error('');
+  invalidate();
+  tokens();
+  schedule();
+});
 maxHopsInput.addEventListener('input',()=>{preferredMaxHops=maxHopsInput.value;});
 for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippageBps','maxHops']) $(id).addEventListener('input',()=>{
   const amountToken=$('quoteKind').value==='EXACT_OUT'?'buyToken':'sellToken';
-  if (id===amountToken && $('amount').value) {
-    $('amount').value='';
+  const amountChanged=id===amountToken || id==='quoteKind';
+  const maxSellChanged=id==='sellToken' || id==='quoteKind';
+  if (id==='quoteKind') {
+    error('');
+  } else if ((amountChanged && $('amount').value) || (maxSellChanged && $('maxSell').value)) {
     error('币种已变更，请按新币种的最小单位填写数量。交换买卖方向可使用 ⇄。');
   }
-  if (id==='amount') error('');
+  clearQuoteAmounts(amountChanged, maxSellChanged);
+  if (id==='amount' || id==='maxSell') error('');
   invalidate();
   modes();
   schedule();

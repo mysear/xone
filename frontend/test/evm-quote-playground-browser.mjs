@@ -82,6 +82,7 @@ try {
   await shownAmount.filter({hasText: restored.grossBuyAmount}).waitFor();
 
   await page.selectOption('#quoteKind', 'EXACT_OUT');
+  assert.equal(await page.inputValue('#amount'), '');
   await page.fill('#amount', restored.grossBuyAmount);
   await page.fill('#maxSell', forward.grossBuyAmount);
   const fixedOutput = page.waitForResponse(response =>
@@ -95,8 +96,25 @@ try {
   assert.doesNotMatch(await hint.textContent(), /最大跳数/);
   await page.selectOption('#buyToken', weth);
   assert.equal(await page.inputValue('#amount'), '');
+  assert.equal(await page.inputValue('#maxSell'), forward.grossBuyAmount);
   await hint.filter({hasText: '请按新币种的最小单位填写数量'}).waitFor();
-  console.log('Verified token-specific input clearing, two-hop estimates in both directions, and distinct quote failure hints.');
+  await page.fill('#amount', '1000000000000000');
+  await page.selectOption('#sellToken', usdc);
+  assert.equal(await page.inputValue('#amount'), '1000000000000000');
+  assert.equal(await page.inputValue('#maxSell'), '');
+
+  await page.fill('#maxSell', '100000000');
+  const refreshed = page.waitForResponse(response => response.url() === api + '/v1/quote-options');
+  await page.click('#refreshButton');
+  assert.equal((await refreshed).status(), 200);
+  await page.locator('#healthBadge').filter({hasText: '已连接'}).waitFor();
+  assert.equal(await page.inputValue('#amount'), '1000000000000000');
+  assert.equal(await page.inputValue('#maxSell'), '100000000');
+
+  await page.selectOption('#chainKey', 'evm:8453');
+  assert.equal(await page.inputValue('#amount'), '');
+  assert.equal(await page.inputValue('#maxSell'), '');
+  console.log('Verified token-specific amounts and limits, two-hop estimates in both directions, and distinct quote failure hints.');
 } finally {
   await browser.close();
 }
