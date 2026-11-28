@@ -8,6 +8,9 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'integration/tools/acceptance'))
 from exact_out_reference import validate, validate_grid
 source = ROOT / 'integration/artifacts/local/core-v2-exact-out-original-20261109.json'
+grid_path = ROOT / 'integration/artifacts/local/core-v2-exact-out-grid-original-20261109.json'
+if not grid_path.is_file():
+    raise ValueError('EXACT_OUT_GRID_SOURCE_MISSING')
 validate(source)
 original = json.loads(source.read_bytes())
 codes = {}
@@ -39,18 +42,18 @@ value = dict(schema_version=1, authority='lossless original getter and code-byte
              generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
              identities=original['identities'], context=original['context'], code_ledger=codes, cases=cases, invalid=original['invalid'],
              all_requested_features_complete=False, production_ready=False)
-grid_path = ROOT / 'integration/artifacts/local/core-v2-exact-out-grid-original-20261109.json'
-if grid_path.exists():
-    validate_grid(grid_path)
-    grid = json.loads(grid_path.read_bytes())
-    if grid.get('passed') is not True or grid['generator_sha256'] != original['generator_sha256']:
-        raise ValueError('EXACT_OUT_GRID_SOURCE_CHANGED')
-    value['grid'] = dict(reference=dict(path=str(grid_path.relative_to(ROOT)),sha256=hashlib.sha256(grid_path.read_bytes()).hexdigest()),
-                        pools=grid['bank']['pools'], context=grid['context'],paths=grid['paths'],
-                        target_output=grid['target_output'],max_input=grid['max_input'],parts=grid['grid_parts'],
-                        max_splits=grid['max_splits'],best_required_input=grid['best_required_input'],best_plan_id=grid['best_plan_id'],
-                        plans=[dict(id=p['id'],proposal=p['proposal'],feasible=p['feasible'],required_input=p['required_input'],
-                                    recipient_delta=p['recipient_delta'],expected_pools=p['after']['pools'])for p in grid['plans']])
+validate_grid(grid_path)
+grid = json.loads(grid_path.read_bytes())
+if grid.get('passed') is not True or grid['generator_sha256'] != original['generator_sha256']:
+    raise ValueError('EXACT_OUT_GRID_SOURCE_CHANGED')
+value['grid'] = dict(reference=dict(path=str(grid_path.relative_to(ROOT)), sha256=hashlib.sha256(grid_path.read_bytes()).hexdigest()),
+                     pools=grid['bank']['pools'], context=grid['context'], paths=grid['paths'],
+                     target_output=grid['target_output'], max_input=grid['max_input'], parts=grid['grid_parts'],
+                     max_splits=grid['max_splits'], best_required_input=grid['best_required_input'],
+                     best_plan_id=grid['best_plan_id'],
+                     plans=[dict(id=p['id'], proposal=p['proposal'], feasible=p['feasible'],
+                                 required_input=p['required_input'], recipient_delta=p['recipient_delta'],
+                                 expected_pools=p['after']['pools']) for p in grid['plans']])
 raw = json.dumps(value, indent=2) + '\n'
 for service in ['integration', 'dex-router']:
     (ROOT / service / 'test/contracts/v2-exact-out.json').write_text(raw)
