@@ -592,6 +592,9 @@
 - Base 固定区块及 36 条回执已保存为离线样本，来自 Tenderly。解压后 SHA-256 为 `9fc3fe6f76fc94fba7a3745f2fddae6923928ec88726b1879e7c16efe6700d06`。Go 原生读取和归档回放复核交易索引 27 的工厂事件，离线竞态回归通过。 [离线样本](chain-parser-go/test/fixtures/native-catalog-replay/base-63467852.json.gz)
 - Base 常规 Go owner 从 63,467,851 的单池范围启动，提前请求新池返回 404。创建块的发现与 owner 游标均为 2，认证扩容在游标 3、代次 2 发布两个池。新池在 63,467,857 首次加入流动性后，常规 Router 在相同快照以 1,000,000,000,000,000 单位 WETH 得到 19,415,571,680,721,710,139,241 单位目标币，反向得到 942,946,040,126,919 单位 WETH。两次估算仅命中新池，并分别与官方 Base RPC 和 Tenderly 在同一块调用 QuoterV2 的结果一致。与 Ethereum 原用例一并通过。在仓库根目录用 `python3 integration/tools/acceptance/r02_public_factory_process.py --case base --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router` 可复验。 [常规进程验收](integration/tools/acceptance/r02_public_factory_process.py)
 
+- 2026-11-29 在 Polygon PoS 高度 98,088,499 完成 Uniswap V3 新池双源准入。dRPC 和 QuickNode 分别核对完整区块及 60 条回执，从交易索引 52、日志索引 573 发现池 `0x348aee207a4cab7600dc6a26f246ac079eb37eae`。两源在固定区块核对池代码、工厂成员及状态，得到一致候选 ID、代码摘要和状态摘要 `0xa4ef6828ff99c5112280f30b8d14b6524f1c3c63d84aac2d9057dd57dcfbbcca`，重开 Pebble 后均重新验收通过。[固定块样本](chain-parser-go/test/fixtures/native-catalog-replay/polygon-98088499.json.gz)
+- 同日在 OP Mainnet 高度 160,079,821 验证 Tenderly 的正常目录流程。完整区块及 30 条回执包含交易索引 24、日志索引 38 的创建事件，池 `0x19ad42fc33e7975bdde67005a6edfbe3a7e85595` 准入后通过重启复验。dRPC 的重启复验遇到 HTTP 429，第二来源的完整验收仍待补齐。OP Mainnet 和 Polygon 两个固定块样本通过 Go 原生读取与归档回放的竞态测试。[在线测试](chain-parser-go/internal/service/catalog_runtime_public_test.go) · [OP Mainnet 固定块样本](chain-parser-go/test/fixtures/native-catalog-replay/optimism-160079821.json.gz)
+
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
 - 持久在线 scope 的保留作业聚合在预算已经超限或状态损坏时必须立即返回 `ErrBudget`，不能依赖无符号减法得到可用余量。

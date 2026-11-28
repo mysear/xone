@@ -56,6 +56,14 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 		fixture := readNativeServiceFixture(t, "base-63467852")
 		f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 		return serveNativeServiceFixture(t, f)
+	case "optimism-factory":
+		fixture := readNativeServiceFixture(t, "optimism-160079821")
+		f := nativeServiceFromResults(t, "evm:10", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
+	case "polygon-factory":
+		fixture := readNativeServiceFixture(t, "polygon-98088499")
+		f := nativeServiceFromResults(t, "evm:137", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
 	case "polygon-synthetic":
 		fixture := readNativeServiceFixture(t, "polygon-50000144")
 		f := nativeServiceFromResults(t, "evm:137", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
@@ -131,7 +139,19 @@ func nativeServiceCatalog(t *testing.T, f *nativeServiceFixture) *CatalogRuntime
 	}
 }
 func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
-	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "base-factory", "polygon-synthetic"} {
+	factoryEvents := map[string]struct {
+		receiptCount, txIndex int
+		logIndex              uint64
+		tx, factory, pool     string
+	}{
+		"base-factory": {36, 27, 209, "0xce23732520bfac67812d4298a866787e4637490258f266a4c18b4077b68c9c52",
+			"0x33128a8fc17869897dce68ed026d694621f6fdfd", "93777dc499bba92da3df070b3c7bc77a8f428421"},
+		"optimism-factory": {30, 24, 38, "0xe8b4ff2090c98267e801160783348605b85e7a89a26f8aaab4a0ed25f213039c",
+			"0x1f98431c8ad98523631ae4a59f267346ea31f984", "19ad42fc33e7975bdde67005a6edfbe3a7e85595"},
+		"polygon-factory": {60, 52, 573, "0x9171e7c14c15da8839cea5a49692f293deff1432391e59588132cd9120205798",
+			"0x1f98431c8ad98523631ae4a59f267346ea31f984", "348aee207a4cab7600dc6a26f246ac079eb37eae"},
+	}
+	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "base-factory", "optimism-factory", "polygon-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)
@@ -171,25 +191,25 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 			if e = r.verifyHTTPBlock(ctx, f.client, projected); e != nil {
 				t.Fatal("archive replay", e)
 			}
-			if name == "base-factory" {
-				if len(projected.Receipts) != 36 {
-					t.Fatalf("Base receipt count = %d, want 36", len(projected.Receipts))
+			if event, ok := factoryEvents[name]; ok {
+				if len(projected.Receipts) != event.receiptCount {
+					t.Fatalf("receipt count = %d, want %d", len(projected.Receipts), event.receiptCount)
 				}
-				receipt := projected.Receipts[27]
-				if receipt.TransactionHash != "0xce23732520bfac67812d4298a866787e4637490258f266a4c18b4077b68c9c52" {
-					t.Fatalf("unexpected Base pool creation transaction: %s", receipt.TransactionHash)
+				receipt := projected.Receipts[event.txIndex]
+				if receipt.TransactionHash != event.tx {
+					t.Fatalf("unexpected pool creation transaction: %s", receipt.TransactionHash)
 				}
 				found := false
 				for _, log := range receipt.Logs {
-					if log.LogIndex == 209 && log.Address == "0x33128a8fc17869897dce68ed026d694621f6fdfd" &&
+					if log.LogIndex == event.logIndex && log.Address == event.factory &&
 						len(log.Topics) == 4 && log.Topics[0] == ingest.V3PoolCreatedTopic &&
-						strings.HasSuffix(log.Data, "93777dc499bba92da3df070b3c7bc77a8f428421") {
+						strings.HasSuffix(log.Data, event.pool) {
 						found = true
 						break
 					}
 				}
 				if !found {
-					t.Fatal("Base PoolCreated event missing from the verified receipt")
+					t.Fatal("PoolCreated event missing from the verified receipt")
 				}
 			}
 			if name == "arbitrum-current" {

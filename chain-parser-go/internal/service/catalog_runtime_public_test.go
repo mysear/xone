@@ -82,6 +82,48 @@ func TestPublicBaseFactoryAdmission(t *testing.T) {
 	}})
 }
 
+func TestPublicOptimismFactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live OP Mainnet RPC")
+	}
+	testPublicFactoryAdmission(t, "evm:10", "0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b",
+		[]string{"optimism.gateway.tenderly.co"}, []publicFactorySample{{
+			deployment: config.FactoryDeployment{
+				Address: "0x1f98431c8ad98523631ae4a59f267346ea31f984", Version: ingest.UniswapV3Factory,
+				ProvenanceID:        "uniswap-v3-optimism-original",
+				FactoryCodeSHA256:   "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572",
+				PoolTemplate:        &config.V3PoolTemplateConfig{Profile: config.OfficialUniswapV3Pool076},
+				MaxInitializedTicks: 128, MaxSteps: 256,
+			},
+			height: 160079821, txIndex: 24, logIndex: 38, fee: 3000, tickSpacing: 60,
+			block:          "0x70165ec646831da19ba1d978e623614a87513f8eb4fb9fc218db8bc9c7e1adf3",
+			tx:             "0xe8b4ff2090c98267e801160783348605b85e7a89a26f8aaab4a0ed25f213039c",
+			pool:           "0x19ad42fc33e7975bdde67005a6edfbe3a7e85595",
+			poolCodeSHA256: "0094a74f13c38dc68d586560f971a8f2447befec85f0e6dc5b4904a03d82a64c",
+		}})
+}
+
+func TestPublicPolygonFactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live Polygon PoS mainnet RPC")
+	}
+	testPublicFactoryAdmission(t, "evm:137", "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b",
+		[]string{"polygon.drpc.org", "rpc-mainnet.matic.quiknode.pro"}, []publicFactorySample{{
+			deployment: config.FactoryDeployment{
+				Address: "0x1f98431c8ad98523631ae4a59f267346ea31f984", Version: ingest.UniswapV3Factory,
+				ProvenanceID: "uniswap-v3-polygon-original", Since: 22757547,
+				FactoryCodeSHA256:   "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572",
+				PoolTemplate:        &config.V3PoolTemplateConfig{Profile: config.OfficialUniswapV3Pool076},
+				MaxInitializedTicks: 128, MaxSteps: 256,
+			},
+			height: 98088499, txIndex: 52, logIndex: 573, fee: 10000, tickSpacing: 200,
+			block:          "0x8214cae35010833aeae4334ee8c7f6de2e94e04f8fee9f8e6d72f9294b80772b",
+			tx:             "0x9171e7c14c15da8839cea5a49692f293deff1432391e59588132cd9120205798",
+			pool:           "0x348aee207a4cab7600dc6a26f246ac079eb37eae",
+			poolCodeSHA256: "e528b1f254ef13e770d2df7ece97ceed298255d55fdc3a896a9eb640b206d394",
+		}})
+}
+
 func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints []string, samples []publicFactorySample) {
 	t.Helper()
 	for _, sample := range samples {
