@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Measure a cold quote process recovering a fixed Cancun scope from Go and Kafka."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -14,7 +13,7 @@ from configuration import config_for, save_config, service_command
 from infrastructure import Infrastructure, ROOT, port
 from r01_r04_recovery_process import binary_fingerprint, expire_owner_cursor, owner_cursor, require
 from smoke import http, wait, wait_scope
-from weighted_evidence import source_hash, write_result
+from weighted_evidence import sha, source_hash, write_result
 
 
 TOPIC = 'canonical.evm-31337.v1'
@@ -136,6 +135,13 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
                 else 'timeout' if check_timeout else 'normal-process')
     report_path = output / f'r04-verified-recovery-{scenario}.json'
     sources, binaries = source_hash(), binary_fingerprint()
+    input_files = {'fixture_sha256': case, 'runner_sha256': __file__,
+                   'fixture_builder_sha256': replay, 'geth_sha256': geth}
+    inputs = {name: sha(path) for name, path in input_files.items()}
+    report = {'passed': False, 'state': 'RUNNING',
+              'authority': 'controlled Cancun Geth with PostgreSQL, Kafka and normal service binaries',
+              'source_tree_sha256': sources, 'binary_sha256': binaries, **inputs}
+    write_result(report_path, report)
     with ExitStack() as stack:
         infra = stack.enter_context(Infrastructure(topics=(TOPIC,)))
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='xone-r04-verified-')))
@@ -186,6 +192,7 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
         checkpoint = owner_cursor(owner, token)
         fast_request = dict(fixture['quote'], verification='FAST')
         quote_url = router + '/v1/quote'
+        chain_status_url = router + '/internal/chains/' + chain + '/status'
         initial_config = router_config
         if rpc_state:
             initial_config = make_config('dex-router', directory / 'incomplete-router', token,
@@ -207,8 +214,12 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
         start('dex-router', router_config, 'cold-router')
         wait(router + '/health/live')
         if retention:
-            status, unavailable = http(quote_url, token, fast_request)
-            require(status == 503, (status, unavailable))
+            fast_status, unavailable = http(quote_url, token, fast_request)
+            require(fast_status == 503, (fast_status, unavailable))
+            verified_status, unavailable = http(quote_url, token, fixture['quote'])
+            require(verified_status == 503, (verified_status, unavailable))
+            status, state = http(chain_status_url, token)
+            require(status == 503 and state['error'] == 'CHAIN_NOT_READY', (status, state))
             started = time.monotonic()
             start('chain-parser-go', owner_config, 'recovered-owner')
             wait(owner + '/health/ready')
@@ -217,15 +228,25 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
             retention_report = {
                 'initial_cursor': checkpoint, 'low_watermark_before': low_before,
                 'low_watermark_after': low_after, 'restored_cursor': restored_cursor,
-                'cold_quote_without_owner_status': status,
+                'cold_quote_without_owner_status': fast_status,
+                'verified_quote_without_owner_status': verified_status,
                 'rpc_topology': 'two loopback URLs for one controlled Geth node',
             }
         wait_scope(router, token, chain)
         scope_ms = int((time.monotonic() - started) * 1000)
+        status, options = http(router + '/v1/quote-options', token)
+        require(status == 200, options)
+        chains = [entry for entry in options['chains'] if entry['chainKey'] == chain]
+        require(len(chains) == 1 and chains[0]['ready'], chains)
+        target = chains[0]
+        available = [pool['poolId'] for pool in target['pools'] if pool['available']]
+        require(available == [fixture['pool']['pool_id']], available)
+        target_scope_ms = int((time.monotonic() - started) * 1000)
         status, fast = http(quote_url, token, fast_request)
         fast_ms = int((time.monotonic() - started) * 1000)
         require(status == 200 and fast['verification']['level'] == 'INDICATIVE', (status, fast))
-        chain_status_url = router + '/internal/chains/' + chain + '/status'
+        require(fast['snapshotRef'] == target['snapshotRef']
+                and fast['quoteViewId'] == target['viewId'], 'quote did not use the measured target scope')
         timeout_probe = None
         if check_timeout:
             attempt = time.monotonic()
@@ -243,7 +264,8 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
         verified_ms = int((time.monotonic() - started) * 1000)
         require(status == 200 and verified['verification']['level'] == 'VERIFIED'
                 and verified['verification']['success'], (status, verified))
-        require(verified['snapshotRef'] == fast['snapshotRef'], 'recovered quote snapshots differ')
+        require(verified['snapshotRef'] == fast['snapshotRef']
+                and verified['quoteViewId'] == target['viewId'], 'recovered quote did not use the target scope')
         require(verified['snapshotRef']['block'] == initial['snapshotRef']['block'] == fixture['reference']['block'],
                 'fixed block changed')
         require(verified['grossBuyAmount'] == fast['grossBuyAmount'] == fixture['expectedOutput'],
@@ -270,18 +292,18 @@ def run(replay, geth, case, check_timeout, rpc_state, retention):
                 and native['executionContextBlockHash'] == fixture['executionContextBlockHash']
                 and native['settlement']['actualBuyAmount'] == fixture['expectedOutput'], native)
         require(source_hash() == sources and binary_fingerprint() == binaries, 'inputs changed during run')
-        report = {
+        require({name: sha(path) for name, path in input_files.items()} == inputs,
+                'verification fixture inputs changed during run')
+        report.update({
             'passed': True,
             'state': ('LOCAL_VERIFIED_RECOVERY_TIMEOUT_SCOPE_VERIFIED' if check_timeout
                       else 'LOCAL_VERIFIED_RECOVERY_PROCESS_SCOPE_VERIFIED'),
-            'authority': 'controlled Cancun Geth with PostgreSQL, Kafka and normal service binaries',
-            'source_tree_sha256': sources, 'binary_sha256': binaries,
-            'fixture_sha256': hashlib.sha256(case.read_bytes()).hexdigest(),
             'checkpoint_cursor': checkpoint, 'snapshot_ref': verified['snapshotRef'],
             'first_qualified_scope_ms': scope_ms, 'first_successful_quote_ms': fast_ms,
+            'target_scope_ms': target_scope_ms, 'target_pool_ids': available,
             'first_verified_quote_ms': verified_ms, 'router_startup_timing': timing,
             'verified_amount': verified['grossBuyAmount'], 'native_evidence': native,
-        }
+        })
         if timeout_probe is not None:
             report['timeout_probe'] = timeout_probe
         if rpc_state:
