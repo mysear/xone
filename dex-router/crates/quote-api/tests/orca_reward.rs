@@ -163,9 +163,26 @@ fn token_account(mint: &str, owner: &str, amount: u64, program: &str, rent: &Val
 fn sign(preparation: &Value) -> String {
     let python = std::env::var("XONE_SBF_PYTHON").unwrap_or_else(|_| "python3.11".into());
     let signer = std::process::Command::new(python)
-        .env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../../../integration/artifacts/local/r01-solana-rebuild/python"))
         .arg("-c")
-        .arg("import base64,hashlib,sys; from solders.keypair import Keypair; from solders.transaction import Transaction; tx=Transaction.from_bytes(base64.b64decode(sys.argv[1])); key=Keypair.from_seed(hashlib.sha256(b'XONE Orca SwapV2 execution test').digest()); tx.sign([key],tx.message.recent_blockhash); print(base64.b64encode(bytes(tx)).decode())")
+        .arg(
+            r#"
+import base64
+import hashlib
+import os
+import sys
+
+if dependency_path := os.environ.get("XONE_SOLANA_PYTHON_PATH"):
+    sys.path.insert(0, dependency_path)
+
+from solders.keypair import Keypair
+from solders.transaction import Transaction
+
+transaction = Transaction.from_bytes(base64.b64decode(sys.argv[1]))
+keypair = Keypair.from_seed(hashlib.sha256(b"XONE Orca SwapV2 execution test").digest())
+transaction.sign([keypair], transaction.message.recent_blockhash)
+print(base64.b64encode(bytes(transaction)).decode())
+"#,
+        )
         .arg(preparation["unsignedTransaction"].as_str().unwrap())
         .output()
         .unwrap();
