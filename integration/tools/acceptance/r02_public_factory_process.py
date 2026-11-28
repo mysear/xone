@@ -38,6 +38,7 @@ class FactoryCase:
     new_token: str
     forward_amount: str
     reverse_amount: str
+    sell_amount: str = '1000000000000000'
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -45,10 +46,12 @@ UNISWAP_V2_PAIR_CODE = '8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214
 ETH_WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
 ETH_CREATION = '0x04862a175c97cf287915662452bacdc65635853bceaeb9099ba07038db712ea3'
 BASE_FACTORY = '0x33128a8fc17869897dce68ed026d694621f6fdfd'
-BASE_WETH = '0x4200000000000000000000000000000000000006'
-POLYGON_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
+OP_STACK_WETH = '0x4200000000000000000000000000000000000006'
+UNISWAP_V3_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
+UNISWAP_V3_FACTORY_CODE = 'fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572'
 POLYGON_WPOL = '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270'
 POLYGON_CREATION = '0x8214cae35010833aeae4334ee8c7f6de2e94e04f8fee9f8e6d72f9294b80772b'
+OPTIMISM_CREATION = '0x70165ec646831da19ba1d978e623614a87513f8eb4fb9fc218db8bc9c7e1adf3'
 
 CASES = {
     'ethereum': FactoryCase(
@@ -79,14 +82,14 @@ CASES = {
                      since=1371680, max_initialized_ticks=128, max_steps=256,
                      pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
         static_pool=dict(id='0xcdac0d6c6c59727a65f871236188350531885c43', protocol='aerodrome-v2-volatile',
-                         token0=BASE_WETH, token1='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+                         token0=OP_STACK_WETH, token1='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
                          fee_numerator=30, fee_denominator=10000,
                          stable=dict(expected_factory='0x420dd381b31aef6683db6b902084cb0ffece40da',
                                      expected_code_sha256='286e41d55e4b2dfea60a0917e82134b7c2922c11a17bd93fa43943c26ef0f7a5',
                                      expected_factory_code_sha256='103dcf0119df9222aef2686cc14b8377beb9593cd36d0c1f21bc823293044935',
                                      expected_implementation='0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7',
                                      expected_implementation_code_sha256='20f608a4646c1646912f6051cf6622a6f4cad87bad987324d755f105799788df')),
-        new_pool='0x93777dc499bba92da3df070b3c7bc77a8f428421', base_token=BASE_WETH,
+        new_pool='0x93777dc499bba92da3df070b3c7bc77a8f428421', base_token=OP_STACK_WETH,
         new_token='0x439a9c5de951155a62aa908c4263ea61bc96e430',
         # Direct QuoterV2 calls at the first Mint block, from both sources.
         forward_amount='19415571680721710139241', reverse_amount='942946040126919',
@@ -97,8 +100,8 @@ CASES = {
         creation_height=98088499, creation_hash=POLYGON_CREATION,
         probe_height=98088498, probe_hash='0x9a36624fc45e6d6716f5c7206c03ccd9262794e4ccf80d85b646e3c9c9232360',
         quote_height=98088499, quote_hash=POLYGON_CREATION,
-        factory=dict(address=POLYGON_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-polygon-original',
-                     factory_code_sha256='fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572',
+        factory=dict(address=UNISWAP_V3_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-polygon-original',
+                     factory_code_sha256=UNISWAP_V3_FACTORY_CODE,
                      since=22757547, max_initialized_ticks=128, max_steps=256,
                      pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
         static_pool=dict(id='0x1f0c5400a3c7e357cc7c9a3d2f7fe6ddf629d868', protocol='uniswap-v2',
@@ -110,6 +113,26 @@ CASES = {
         new_token='0x8ab091321ab84855236cd3f0b13879ea8203a4a3',
         # Both RPC sources returned the same QuoterV2 amounts at the creation block.
         forward_amount='247377548113', reverse_amount='979135502567008',
+    ),
+    'optimism': FactoryCase(
+        chain='evm:10', genesis='0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b',
+        sources=('https://optimism.gateway.tenderly.co', 'https://optimism.drpc.org'),
+        creation_height=160079821, creation_hash=OPTIMISM_CREATION,
+        probe_height=160079820, probe_hash='0xa209e2761e24abe2cb4c711760b453ff6845a361e3e315ad1252271881485017',
+        quote_height=160079821, quote_hash=OPTIMISM_CREATION,
+        factory=dict(address=UNISWAP_V3_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-optimism-original',
+                     factory_code_sha256=UNISWAP_V3_FACTORY_CODE,
+                     since=0, max_initialized_ticks=128, max_steps=256,
+                     pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
+        static_pool=dict(id='0x4c43646304492a925e335f2b6d840c1489f17815', protocol='uniswap-v2',
+                         token0='0x0b2c639c533813f4aa9d7837caf62653d097ff85', token1=OP_STACK_WETH,
+                         fee_numerator=3, fee_denominator=1000,
+                         v2=dict(expected_factory='0x0c3c1c532f1e39edf36be9fe0be1410313e074bf',
+                                 expected_code_sha256=UNISWAP_V2_PAIR_CODE)),
+        new_pool='0x19ad42fc33e7975bdde67005a6edfbe3a7e85595', base_token=OP_STACK_WETH,
+        new_token='0x4b2772e1cf0a4a8c50a8de3dbc1abf8e1e6de5f3',
+        # This input stays within the published tick word in both directions.
+        forward_amount='6026307450442237', reverse_amount='966083527242', sell_amount='1000000000000',
     ),
 }
 
@@ -287,7 +310,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
             and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
             for chain in state.get('chains', []) if chain['chainKey'] == case.chain
         ), timeout=150)
-        forward = quote(router, token, case, case.base_token, case.new_token, '1000000000000000', case.forward_amount)
+        forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, case.forward_amount)
         reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], case.reverse_amount)
         require(forward['snapshotRef'] == reverse['snapshotRef']
                 and forward['snapshotRef']['block']['hash'] == case.quote_hash, 'FACTORY_QUOTE_SNAPSHOT_CHANGED')
