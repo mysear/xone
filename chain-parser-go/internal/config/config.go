@@ -317,6 +317,7 @@ type Chain struct {
 	ProviderProbe      *ProviderProbeConfig  `json:"provider_probe,omitempty"`
 	DynamicCatalog     *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`
 	BlockIntegrity     string                `json:"block_integrity,omitempty"`
+	BlockStageWorkers  uint8                 `json:"block_stage_workers,omitempty"`
 	Websocket          *WebsocketConfig      `json:"websocket,omitempty"`
 	Key                string                `json:"key"`
 	Owner              string                `json:"owner_service"`
@@ -651,6 +652,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.ReceiptsMode != "" && (expected != "chain-parser-go" || ch.ReceiptsMode != "per-tx" && ch.ReceiptsMode != "bulk-auto") {
 			return invalid()
+		}
+		if ch.BlockStageWorkers > 0 && (ch.BlockStageWorkers > 4 || expected != "chain-parser-go" || c.Service.Mode != "rpc" || c.Journal.RawEvidence == nil) {
+			return errors.New("CONFIG_BLOCK_STAGE_WORKERS")
 		}
 		if ch.ProofRPCURL != "" {
 			u, err := url.Parse(ch.ProofRPCURL)

@@ -34,3 +34,27 @@ func TestRawEvidenceBudgetIsIndependentExplicitAndBounded(t *testing.T) {
 		t.Fatal("nil policy changed legacy schema", e)
 	}
 }
+
+func TestBlockStageWorkersRequireBoundedRPCStaging(t *testing.T) {
+	cfg, err := Load("../../config/config-dev.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Config
+	c.Journal.RawEvidence = &RawEvidenceConfig{
+		MaxBytes: 256 << 20, MaxRecords: 1000, MaxRecordBytes: int64(c.Journal.MaxBytes)*4 + 16384,
+	}
+	c.Chains[0].BlockStageWorkers = 4
+	if err := c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	c.Chains[0].BlockStageWorkers = 5
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_BLOCK_STAGE_WORKERS" {
+		t.Fatalf("out of bounds: %v", err)
+	}
+	c.Chains[0].BlockStageWorkers = 4
+	c.Journal.RawEvidence = nil
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_BLOCK_STAGE_WORKERS" {
+		t.Fatalf("without raw evidence: %v", err)
+	}
+}

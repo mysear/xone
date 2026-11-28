@@ -46,14 +46,15 @@ class PublicWindow(unittest.TestCase):
         self.assertEqual(state_witness(dict(chain, rpc_urls=[BSC_STATE_WITNESS, secondary]))['rpc_urls'], [secondary])
         self.assertEqual(state_witness(dict(chain, key='evm:137'))['rpc_urls'], [secondary])
 
-    def write_header(self, directory, ref, url, *, tag=None, captured_at='2026-11-23T05:00:00.1Z', **fields):
+    def write_header(self, directory, ref, url, *, tag=None, captured_at='2026-11-23T05:00:00.1Z',
+                     empty=False, **fields):
         height = ref['number_or_slot']
         header = dict(number=hex(height), hash=ref['hash'], parentHash=ref['parent_hash'],
                       timestamp=hex(ref['timestamp_ms'] // 1000), **fields)
         params = [tag or hex(height), False]
         reply = encoded(dict(jsonrpc='2.0', id=1, result=header))
         raw = encoded(dict(source_kind='raw-json-rpc-response', method='eth_getBlockByNumber', params=params,
-                           response=base64.b64encode(reply).decode()))
+                           response=None if empty else base64.b64encode(reply).decode()))
         owner = dict(Chain=ref['chain_key'], Height=0, Hash=sha(raw), ProviderID=provider_id(url))
         identifier = sha(encoded(owner))
         sealed = dict(Ref=dict(ID=identifier, Digest=sha(raw), Owner=owner, Bytes=len(raw)),
@@ -70,11 +71,12 @@ class PublicWindow(unittest.TestCase):
             directory = Path(tmp)
             self.write_header(directory, first, urls[0], tag='finalized', captured_at='2026-11-23T05:00:00.2Z')
             self.write_header(directory, first, urls[1], tag='finalized')
+            self.write_header(directory, last, urls[1], tag='finalized', empty=True)
             path, params, reply = self.write_header(directory, last, urls[0], tag='finalized')
-            archive = FinalizedObservations(directory, chain, dict(max_records=3, max_bytes=10000))
+            archive = FinalizedObservations(directory, chain, dict(max_records=4, max_bytes=10000))
             archive.scan()
             archive.scan()
-            self.assertEqual(len(archive.files), 3)
+            self.assertEqual(len(archive.files), 4)
             self.assertEqual(archive.find(snapshot(first, 1))[0]['provider_id'], provider_id(urls[1]))
             self.assertEqual(archive.find(snapshot(last, 4))[0]['response_sha256'], sha(reply))
             self.assertIsNone(archive.find(snapshot(dict(last, parent_hash=last['hash']), 4)))

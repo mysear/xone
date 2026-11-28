@@ -16,11 +16,18 @@ import (
 	"xone/chain-parser-go/internal/ingest"
 )
 
-type stageReader struct{ initial domain.Snapshot }
+type stageReader struct {
+	initial    domain.Snapshot
+	beforeRead func(context.Context, uint64) error
+}
 
 func (r stageReader) ReadComplete(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
 	h, _ := strconv.ParseUint(strings.TrimPrefix(tag, "0x"), 16, 64)
-	if h == r.initial.Reference.Block.Number+1 {
+	if r.beforeRead != nil {
+		if err := r.beforeRead(ctx, h); err != nil {
+			return domain.BlockRef{}, nil, nil, err
+		}
+	} else if h == r.initial.Reference.Block.Number+1 {
 		select {
 		case <-time.After(25 * time.Millisecond):
 		case <-ctx.Done():
@@ -61,11 +68,31 @@ func TestNormalServiceStagingCommitsCompleteBlocksInOrder(t *testing.T) {
 		t.Fatal(e)
 	}
 	s.rawSources = map[string]*rawRecorder{ch.Key: newRawRecorder(ch.Key, archive)}
-	if e = s.syncStaged(context.Background(), ch, initial, initial.Reference.Block.Number+2, stageReader{initial}); e != nil {
+	ch.BlockStageWorkers = 4
+	start := initial.Reference.Block.Number
+	laterReads := make(chan struct{}, 3)
+	reader := stageReader{initial: initial, beforeRead: func(ctx context.Context, height uint64) error {
+		if height > start+1 && height <= start+4 {
+			laterReads <- struct{}{}
+		}
+		if height == start+1 {
+			for i := 0; i < 3; i++ {
+				select {
+				case <-laterReads:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		return nil
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if e = s.syncStaged(ctx, ch, initial, start+5, reader); e != nil {
 		t.Fatal(e)
 	}
 	got, ok := s.stores[ch.Key].Current()
-	if !ok || got.Reference.Block.Number != initial.Reference.Block.Number+2 || got.Reference.JournalSeq != initial.Reference.JournalSeq+2 {
+	if !ok || got.Reference.Block.Number != start+5 || got.Reference.JournalSeq != initial.Reference.JournalSeq+5 {
 		t.Fatal("not completely committed", got.Reference)
 	}
 }
@@ -119,7 +146,7 @@ func TestNativeBNBStagedFactsReachDurableHTTPJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.rawSources[chain.Key] = newRawRecorder(chain.Key, archive)
-	reader := pancakeStageReader{stageReader{initial}}
+	reader := pancakeStageReader{stageReader{initial: initial}}
 	if err = s.syncStaged(ctx, *chain, initial, initial.Reference.Block.Number+2, reader); err != nil {
 		t.Fatal(err)
 	}

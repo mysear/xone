@@ -57,6 +57,15 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 	if tracker == nil {
 		return errors.New("STAGING_RAW_ARCHIVE_REQUIRED")
 	}
+	workers := int(ch.BlockStageWorkers)
+	if workers == 0 {
+		workers = 2
+	}
+	blockBytes := int64(s.cfg.Config.Journal.MaxBytes) * 2
+	limits := ingest.Limits{
+		Workers: workers, MaxTasks: workers,
+		MaxBlockBytes: blockBytes, MaxBytes: blockBytes * int64(workers),
+	}
 	for current.Reference.Block.Number < target {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -69,14 +78,13 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 			}
 			source, cancel = context.WithDeadline(ctx, writer.renewed.Add(time.Duration(writer.cfg.Config.Control.LeaseTTLMS-writer.cfg.Config.Control.MinCommitMS)*time.Millisecond))
 		}
-		end := current.Reference.Block.Number + min(uint64(2), target-current.Reference.Block.Number)
-		payload := int64(s.cfg.Config.Journal.MaxBytes)
+		end := current.Reference.Block.Number + min(uint64(workers), target-current.Reference.Block.Number)
 		base := current
 		windowReader := reader
 		if s.rawMaintenance != nil {
 			windowReader = s.rawMaintenance.protectStagedReader(ch, base.Reference, reader)
 		}
-		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: ingest.Limits{Workers: 2, MaxTasks: 2, MaxBlockBytes: payload * 2, MaxBytes: payload * 4},
+		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits,
 			Fetch: func(source context.Context, height uint64, limit int64) (ingest.Fetched, error) {
 				block, pools, swaps, e := windowReader.ReadComplete(source, fmt.Sprintf("0x%x", height))
 				if e != nil {

@@ -570,6 +570,7 @@
 
 #### 当前迭代目标（R02 公开 EVM 双源，2026-11-28）
 
+- Go owner 可通过每链的 `block_stage_workers` 将归档 staging 配置为 1–4 个并行读取，默认 2。每块保留原有字节上限，待提交窗口随并行数受限，发布仍按父块顺序。四并发回归等待后三个读取与首块重叠，并核对五次连续提交。公网归档中的空 HTTP 响应可保留并计入预算，供 replay 跳过；它不能成为 finalized 锚点或成功回放值。Go 定向竞态检查和 46 项窗口回归通过。
 - PublicNode 与 dRPC 的 HTTP 端点均核对 Ethereum 主网 chain ID 和 genesis。断开两条 WebSocket 订阅，等待主网推进后重新订阅。断线前高度 26,510,135、重连后高度 26,510,138 的通知均与两源固定高度 HTTP 响应匹配。
 - 生产共用的 HeadTracker 和 staging Pipeline 从 HTTP 补齐高度 26,510,136–26,510,138。每个高度在两源分别重建区块头哈希、交易根及回执根，逐高度核对父块并读取已归档的主源原始数据。收紧补齐窗口到一个块后，请求返回历史缺口，提交观察器未增加记录。
 - 在 `chain-parser-go` 运行 `XONE_PUBLIC_EVM_HEADS=1 go test -timeout=5m -count=1 -v ./internal/ingest -run '^TestPublicEthereumHeadRecovery$'`。该次验收使用临时归档和本地提交观察器。生产 owner 日志、持续历史及限流采样、基础设施故障域仍待验收。 [复验测试](chain-parser-go/internal/ingest/heads_public_test.go)

@@ -70,7 +70,9 @@ def rpc_observation(owner, data, identity, methods):
             and re.fullmatch(r'rpc-[0-9a-f]{24}', owner['ProviderID']), 'CAPTURE_OWNER')
     observation=json.loads(data,object_pairs_hook=pairs)
     require(set(observation)=={'source_kind','method','params','response'} and observation['source_kind']=='raw-json-rpc-response' and observation['method'] in methods,'CAPTURE_METHOD')
-    body=base64.b64decode(observation['response'],validate=True)
+    # Go's recorder seals an empty HTTP body as a nil byte slice.
+    response=observation['response']
+    body=b'' if response is None else base64.b64decode(response,validate=True)
     return observation['method'], observation['params'], body
 
 
