@@ -1,0 +1,80 @@
+{
+  "passed": true,
+  "state": "LOCAL_VERIFIED_NETWORK_PARTITION_SCOPE_VERIFIED",
+  "source_tree_sha256": "85a5d4258c636e34644de3ff5ca6d47b2d11c538df777e764f5b3757a8ab3069",
+  "service_images": {
+    "xone-r04-go:8b255df": "sha256:094db646b1a3fd7b75b6ac07cb07fe6bbc1df8ada58deeeb958b2805653036c8",
+    "xone-r04-router:8b255df": "sha256:998e8eda378b67f7ac80f31f4873f79add2cd170feda7b061a246fb677a59c33",
+    "postgres:16-alpine": "sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+  },
+  "first_scope_from_peer_ms": 1130,
+  "first_quote_from_peer_ms": 1484,
+  "first_scope_after_owner_reconnect_ms": 266,
+  "first_quote_after_owner_reconnect_ms": 615,
+  "cold_quote_without_checkpoint_links_http_status": 503,
+  "snapshot_ref": {
+    "adapter_set_hash": "2cb5d33553141d09cfd6e1495d9b65a6b7deea4dee4a088a395334f4507b2495",
+    "block": {
+      "chain_key": "evm:31337",
+      "hash": "0x139e2e3fdcfb03e5dfc8d0ae3491a387aa7f7211f7d59db9f78b524853a0f6f3",
+      "number_or_slot": 2,
+      "parent_hash": "0xeff00ffca23ae58bfaa3db79ff65a3f6a45c2e783b13a7785121bc5b9d1f6c88",
+      "timestamp_ms": 1795888839000
+    },
+    "canonical_epoch": 1,
+    "journal_seq": 1,
+    "online_generation": 1,
+    "owner_assignment_version": 1,
+    "owner_service": "chain-parser-go",
+    "schema_version": 1,
+    "scope_hash": "a5af261a6ea828a86dddb5a6430568169156e99901a735402f0243fad7709132",
+    "writer_epoch": 1
+  },
+  "quote_verification": "VERIFIED",
+  "fixture_builder_sha256": "e84c2a88de79bf8dd731e2f27ecda12e98f0f36465fe5973f06cde76e4de5502",
+  "geth_sha256": "445fa678055bdd9780ab9f56c4323d4ab3f05eb3a2464fc8b50c65748e9ed409",
+  "fixture_sha256": "3888bf2b14dde2203bb9b131a6c310b431a8824c75efe3c7f9799b8d3f89d16f",
+  "output_amount": "982981",
+  "peer_native_evidence": {
+    "authority": "CANONICAL_RPC_SIMULATED",
+    "bindingHash": "dce7890f71940a42853bafb97f2946222300502615e965c9e2163cca759411a6",
+    "evidenceHash": "561a539ddc5ad410da481db61db9eea2a185d8d5a52cf367ffb59d36a50c7fd1",
+    "executionContextBlockHash": "0x8b1b4d1fd85554c791edd58ace5c5098059bdf9fa3e4a16f3aaf9a4db76e8489",
+    "gasUsed": 203834,
+    "localReceiptHash": "5b7a1fa44dcafece406f88413fa28e4321b0302a78b54d471239fd8aeb6c0f0b",
+    "logsHash": "6e5a5d4d8b4504d8b8ff90bd8ae5d69f609ba4b7714787f142e4f06ade14848b",
+    "requestHash": "70e3be3a74f5600c1d06279b31f306ab1658bb8cc8c9015cf44f3513b3ceb8ed",
+    "returnData": "0x00000000000000000000000000000000000000000000000000000000000f424000000000000000000000000000000000000000000000000000000000000effc5",
+    "settlement": {
+      "actualBuyAmount": "982981",
+      "actualInputConsumed": "1000000",
+      "callerSellAfter": "999999999000000",
+      "callerSellBefore": "1000000000000000",
+      "recipientBuyAfter": "982981",
+      "recipientBuyBefore": "0"
+    },
+    "sourceBlockHash": "0x139e2e3fdcfb03e5dfc8d0ae3491a387aa7f7211f7d59db9f78b524853a0f6f3",
+    "sourceStateRoot": "0x4fdcf2221ec52420f53d5cad9f32b1573ccdfbe86b77992825f9f96bd8d5a5be"
+  },
+  "owner_native_evidence": {
+    "authority": "CANONICAL_RPC_SIMULATED",
+    "bindingHash": "ded7f6ed6704224f3ba330c5a893541a715002255ad22f3dcb787b1e345e4f95",
+    "evidenceHash": "5eff175859d8a898ea3a1ee02eea45263f805ba404b8f6d10c734bf8b2076c04",
+    "executionContextBlockHash": "0x8b1b4d1fd85554c791edd58ace5c5098059bdf9fa3e4a16f3aaf9a4db76e8489",
+    "gasUsed": 203834,
+    "localReceiptHash": "b96166d538af93ddf5f446a6492ec746e74e266232e47ceff44188298349e727",
+    "logsHash": "6e5a5d4d8b4504d8b8ff90bd8ae5d69f609ba4b7714787f142e4f06ade14848b",
+    "requestHash": "c70e653a8d69aa8eae4b4adab39d9f82afa7ff5863e6bb6809c1a5a3ff0671ac",
+    "returnData": "0x00000000000000000000000000000000000000000000000000000000000f424000000000000000000000000000000000000000000000000000000000000effc5",
+    "settlement": {
+      "actualBuyAmount": "982981",
+      "actualInputConsumed": "1000000",
+      "callerSellAfter": "999999999000000",
+      "callerSellBefore": "1000000000000000",
+      "recipientBuyAfter": "982981",
+      "recipientBuyBefore": "0"
+    },
+    "sourceBlockHash": "0x139e2e3fdcfb03e5dfc8d0ae3491a387aa7f7211f7d59db9f78b524853a0f6f3",
+    "sourceStateRoot": "0x4fdcf2221ec52420f53d5cad9f32b1573ccdfbe86b77992825f9f96bd8d5a5be"
+  }
+}
