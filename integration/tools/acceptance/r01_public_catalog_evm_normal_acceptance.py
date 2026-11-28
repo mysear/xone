@@ -10,9 +10,9 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from r01_public_catalog import ROOT,load_json,read_blob,require,sha256
-from r01_public_catalog_capture import reference
+from r01_public_catalog import ROOT,json_blob,load_json,read_blob,require,sha256
 from r01_public_catalog_evm_normal import BASE,IDS,execute,validate_probe,validate_rejection
+from r01_public_catalog_history import CORETH_BINDING_INVENTORY
 
 def scope_errors(required,entries):
     want=[r['id'] for r in required];got=[r['id'] for r in entries];errors=[]
@@ -23,8 +23,13 @@ def scope_errors(required,entries):
     return errors
 
 def sealed_check():
-    seal=load_json(BASE/'sealed-inputs.json');directory=ROOT/seal['directory'];expected={r['path'] for r in seal['files']};actual={str(p.relative_to(ROOT)) for p in directory.rglob('*') if p.is_file()};require(actual==expected,'OLD_SEALED_INVENTORY_MEMBERSHIP')
-    for r in seal['files']+seal['manifests']:read_blob(ROOT,r)
+    seal = json_blob(ROOT, CORETH_BINDING_INVENTORY)
+    directory = ROOT / seal['directory']
+    expected = {entry['path'] for entry in seal['files']}
+    actual = {str(path.relative_to(ROOT)) for path in directory.rglob('*') if path.is_file()}
+    require(actual == expected, 'OLD_SEALED_INVENTORY_MEMBERSHIP')
+    for entry in seal['files'] + seal['manifests']:
+        read_blob(ROOT, entry)
     return len(seal['files'])
 
 def evaluate(required,entries,replay_directory=None,parser_bin=None,router_bin=None):
@@ -77,7 +82,30 @@ def evaluate(required,entries,replay_directory=None,parser_bin=None,router_bin=N
     }
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--index',type=Path,default=BASE/'normal-results-index.json');p.add_argument('--replay-directory',type=Path);p.add_argument('--parser-bin',type=Path);p.add_argument('--router-bin',type=Path);p.add_argument('--out',type=Path,required=True);p.add_argument('--require-qualified',action='store_true');a=p.parse_args()
-    if a.replay_directory:require(a.replay_directory.resolve().is_relative_to((ROOT/'integration/artifacts/local').resolve()) and a.replay_directory.name.startswith('r01-public-'),'OWNED_STAGE_REPLAY');a.replay_directory.mkdir(parents=True)
-    require(a.out.resolve().is_relative_to((ROOT/'integration/artifacts/local').resolve()) and a.out.name.startswith('r01-public-'),'OWNED_STAGE_ACCEPTANCE_OUTPUT');index=load_json(a.index);result=evaluate(load_json(BASE/'stage-scope.json')['required'],index['entries'],a.replay_directory,a.parser_bin,a.router_bin);result['old_sealed_files_unchanged']=sealed_check();a.out.write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result,indent=2));raise SystemExit(0 if result['structurally_valid'] and (not a.require_qualified or result['qualified_declared_scope']) else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--index', type=Path, default=BASE / 'normal-results-index.json')
+    parser.add_argument('--replay-directory', type=Path)
+    parser.add_argument('--parser-bin', type=Path)
+    parser.add_argument('--router-bin', type=Path)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--require-qualified', action='store_true')
+    args = parser.parse_args()
+
+    artifacts = (ROOT / 'integration/artifacts/local').resolve()
+    if args.replay_directory:
+        require(args.replay_directory.resolve().is_relative_to(artifacts)
+                and args.replay_directory.name.startswith('r01-public-'), 'OWNED_STAGE_REPLAY')
+    require(args.out.resolve().is_relative_to(artifacts)
+            and args.out.name.startswith('r01-public-'), 'OWNED_STAGE_ACCEPTANCE_OUTPUT')
+    sealed_count = sealed_check()
+    index = load_json(args.index)
+    required = load_json(BASE / 'stage-scope.json')['required']
+    if args.replay_directory:
+        args.replay_directory.mkdir(parents=True)
+    result = evaluate(required, index['entries'], args.replay_directory, args.parser_bin, args.router_bin)
+    result['old_sealed_files_unchanged'] = sealed_count
+    report = json.dumps(result, indent=2)
+    args.out.write_text(report + '\n')
+    print(report)
+    raise SystemExit(0 if result['structurally_valid'] and (not args.require_qualified or result['qualified_declared_scope']) else 1)
 if __name__=='__main__':main()

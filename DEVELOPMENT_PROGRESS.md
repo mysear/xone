@@ -485,6 +485,7 @@
 - 对齐 Rust Parser 与 Router 的共享状态模型、配置及 Kafka 传输。Rust Parser 的三个 crate 共 250 项测试通过，12 项依赖外部夹具的测试按原配置跳过。
 - 用回采结果和留存原件重建 EVM 回执语料的本地清单，共 150 个条目。EthereumJS 复核九个正例回执根、两个公开反例、四组原生交易体和三组 Avalanche 结算窗口。Go 回执及原生承诺 race 回归通过。统一契约检查新增清单字节数和摘要校验，双副本同时改写的负例已确认拒绝。隔离复验从 Git 读取工作区已删除的跟踪夹具后，已越过回执语料检查。Current V2 的两套固定输入仍待恢复。
 - EVM 正常进程验收按声明的用例 ID 核对成员并计算通过数，移除扩入 Ethereum V2/V3 前遗留的六项限制。当前八项声明及缺项、重复和越界反例已通过定向测试。完整重放仍需要原 `stage-scope.json`、索引及 `sealed-inputs.json`。
+- EVM 正常进程聚合验收在启动回放前核验旧数据清单自身的固定摘要，复用 Coreth 历史证明的同一份摘要。定向回归验证原清单可通过，同时重写数据和清单会被拒绝。普通和优化模式各两项通过。完整命令在当前工作区因缺少原 `sealed-inputs.json` 停在预检。[聚合验收](integration/tools/acceptance/r01_public_catalog_evm_normal_acceptance.py)
 - Current V2 公开来源采集增加同一 finalized 块的正常解析器重启，留存两个 RPC 对固定高度区块头的原始响应。Ethereum 26,514,453 的 33 份新归档通过正常进程离线报价、Router 冷恢复、解析器代际推进和五类坏数据拒绝。该次验收使用新采集块，两份历史固定输入仍待恢复。
 - 回到 Current V2 的两个原高度 26,438,995 和 26,439,090，使用 QuickNode 获取 MPT 证明、Tenderly 提供第二份区块回执。两个区块在 Go `ReadComplete` 的公网读取和双源离线重放中均与各自的原清单区块和完整池状态一致。每个高度的两个回放来源分别处理 43 和 9 次读取，未归档请求为零。旧执行高度补采收款方 DAI 和调用方 WETH 余额证明后，原合约字节码实测收到 17,974,138,206,626,645,829 个 DAI 最小单位，多取一个最小单位触发 `UniswapV2: K` 回退。Go 的证据缺失与执行预算回归、Rust 的到账和完整执行后状态差分均通过。回采归档摘要与旧归档摘要不同。原字节恢复及 R01 聚合验收仍缺旧归档、`stage-scope.json`、`normal-results-index.json`、固定摘要的 `sealed-inputs.json` 和 `avalanche-07`。
 - 用同一组 Go Parser 和 Rust Router 复验七条 EVM 链的 14 个固定池样本。14 项 HTTP 报价均与原合约收款一致，回放期间公网请求及未归档 RPC 请求均为零。Base Slipstream 复演 3,264 次原合约 getter。将 Ethereum DAI/WETH 并入统一复验入口。R01 的原聚合验收仍待恢复固定输入。 [批量复验入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验)
