@@ -19,107 +19,140 @@ func TestPublicEthereumFactoryAdmission(t *testing.T) {
 	const (
 		chain   = "evm:1"
 		genesis = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
-		block   = "0xa87c1ec701ce3caf851477f98f1a1192aea5fc18ef6e56ad34a1e8902be94b80"
-		tx      = "0xb66f15f60a52cb22cb632189767adb91a7233c1f1789a227c8fac064b4a8457d"
-		pool    = "0x8ea98d30f1af4d5f5fdf27db81dee9a2bcebf76b"
-		height  = 26514149
 	)
-	anchor := ingest.CatalogAnchor{Chain: chain, Height: height, Hash: block, Generation: 1}
-	fence := CatalogFence{1, 1, 1, 1}
-	namespace := ingest.CatalogOnline
-	var firstAdmission [3]string
-	for _, endpoint := range []string{"ethereum-rpc.publicnode.com", "eth.drpc.org"} {
-		t.Run(endpoint, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			client := rpc.New([]string{"https://" + endpoint}, 10*time.Second, 16<<20)
-			probe := config.ProviderProbeConfig{
-				HistoricalHeight: height, HistoricalHash: block, Account: catalogAddr(1 << 16),
-				TimeoutMS: 30000, IntervalMS: 1000, MaxBackoffMS: 4000, MaxAgeMS: 120000, MaxProviders: 1,
+	for _, sample := range []struct {
+		deployment                config.FactoryDeployment
+		height, txIndex, logIndex uint64
+		block, tx, pool, ordinal  string
+		fee                       uint32
+		tickSpacing               int32
+	}{
+		{
+			deployment: config.FactoryDeployment{
+				Address: "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f", Version: ingest.UniswapV2Factory,
+				ProvenanceID:      "uniswap-v2-ethereum-original",
+				FactoryCodeSHA256: "3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321",
+				PoolCodeSHA256:    "8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4",
+			},
+			height: 26514620, txIndex: 127, logIndex: 461, ordinal: "528934",
+			block: "0x04862a175c97cf287915662452bacdc65635853bceaeb9099ba07038db712ea3",
+			tx:    "0x2ec09e3c6924fcdbc6243c10550708a19fa8580958e51c77da4c399511539628",
+			pool:  "0x92f84ee111ea999a88655f77843ba36534dfecca",
+		},
+		{
+			deployment: config.FactoryDeployment{
+				Address: "0x1f98431c8ad98523631ae4a59f267346ea31f984", Version: ingest.UniswapV3Factory,
+				ProvenanceID: "uniswap-v3-ethereum-original", Since: 12369621,
+				FactoryCodeSHA256:   "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572",
+				PoolTemplate:        &config.V3PoolTemplateConfig{Profile: config.OfficialUniswapV3Pool076},
+				MaxInitializedTicks: 128, MaxSteps: 256,
+			},
+			height: 26514149, txIndex: 51, logIndex: 143, fee: 100, tickSpacing: 1,
+			block: "0xa87c1ec701ce3caf851477f98f1a1192aea5fc18ef6e56ad34a1e8902be94b80",
+			tx:    "0xb66f15f60a52cb22cb632189767adb91a7233c1f1789a227c8fac064b4a8457d",
+			pool:  "0x8ea98d30f1af4d5f5fdf27db81dee9a2bcebf76b",
+		},
+	} {
+		t.Run(sample.deployment.Version, func(t *testing.T) {
+			anchor := ingest.CatalogAnchor{Chain: chain, Height: sample.height, Hash: sample.block, Generation: 1}
+			fence := CatalogFence{1, 1, 1, 1}
+			namespace := ingest.CatalogOnline
+			var firstAdmission [3]string
+			for _, endpoint := range []string{"ethereum-rpc.publicnode.com", "eth.drpc.org"} {
+				t.Run(endpoint, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					defer cancel()
+					client := rpc.New([]string{"https://" + endpoint}, 10*time.Second, 16<<20)
+					probe := config.ProviderProbeConfig{
+						HistoricalHeight: anchor.Height, HistoricalHash: anchor.Hash, Account: catalogAddr(1 << 16),
+						TimeoutMS: 30000, IntervalMS: 1000, MaxBackoffMS: 4000, MaxAgeMS: 120000, MaxProviders: 1,
+					}
+					providers, err := NewProviderRuntime(client, chain, genesis, probe)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := providers.Refresh(ctx); err != nil {
+						t.Fatal(err)
+					}
+					root := t.TempDir()
+					archive, err := ingest.OpenArchive(filepath.Join(root, "raw"), ingest.ArchiveLimits{MaxBytes: 64 << 20, MaxRecords: 64, MaxRecordBytes: 16 << 20})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer archive.Close()
+					options := CatalogRuntimeOptions{
+						Path: filepath.Join(root, "catalog"), Chain: nativeServiceChain(chain, genesis),
+						Client: client, Providers: providers, Archive: archive,
+						CheckFence: func(ctx context.Context, _ CatalogFence) error { return ctx.Err() },
+						Config: config.DynamicCatalogConfig{
+							TimeoutMS: 30000, MaxCandidates: 16, MaxPools: 16, MaxBytes: 16 << 20, MaxReceipts: 4096, MaxLogs: 10000,
+							Sources: []config.FactoryDeployment{sample.deployment},
+						},
+					}
+					runtime, err := OpenCatalogRuntime(options)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer runtime.Close()
+					if err := runtime.Begin(ctx, anchor, fence); err != nil {
+						t.Fatal("begin:", err, providers.Snapshot())
+					}
+					candidates, err := runtime.DiscoverHeight(ctx, namespace, anchor.Height)
+					if err != nil || len(candidates) != 1 {
+						t.Fatalf("discover: %v, %v", candidates, err)
+					}
+					candidate := candidates[0]
+					if candidate.Pool != sample.pool || candidate.TransactionHash != sample.tx || candidate.TransactionIndex != sample.txIndex || candidate.LogIndex != sample.logIndex || candidate.Ordinal != sample.ordinal || candidate.Fee != sample.fee || candidate.TickSpacing != sample.tickSpacing {
+						t.Fatalf("unexpected candidate: %+v", candidate)
+					}
+					if runtime.CatalogSnapshot(namespace).Ready {
+						t.Fatal("a creation event alone published a ready catalog")
+					}
+					if err := runtime.Admit(ctx, namespace, candidates); err != nil {
+						t.Fatal("admit:", err)
+					}
+					admitted := runtime.CatalogSnapshot(namespace)
+					if !admitted.Ready || len(admitted.Entries) != 1 {
+						t.Fatal("missing admission:", admitted.LastError)
+					}
+					entry := admitted.Entries[0]
+					code := ""
+					if entry.Pool.V2 != nil {
+						code = entry.Pool.V2.CodeSHA256
+					}
+					if entry.TemplateBinding != nil {
+						code = entry.TemplateBinding.ActualRuntimeSHA256
+					}
+					if entry.Admission.Candidate != candidate || entry.Admission.StateDigest == "" || code == "" {
+						t.Fatal("missing candidate, state, or code binding")
+					}
+					binding := [3]string{candidate.ID, entry.Admission.StateDigest, code}
+					if firstAdmission == ([3]string{}) {
+						firstAdmission = binding
+					} else if binding != firstAdmission {
+						t.Fatalf("provider admission differs: %v, want %v", binding, firstAdmission)
+					}
+					if err := runtime.Close(); err != nil {
+						t.Fatal(err)
+					}
+					restored, err := OpenCatalogRuntime(options)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer restored.Close()
+					if restored.CatalogSnapshot(namespace).Ready {
+						t.Fatal("reopened directory was ready before validation")
+					}
+					if err := restored.Revalidate(ctx, anchor, fence); err != nil {
+						t.Fatal("revalidate:", err)
+					}
+					replayed := restored.CatalogSnapshot(namespace)
+					if !replayed.Ready || len(replayed.Entries) != 1 || replayed.Entries[0].Admission != entry.Admission {
+						t.Fatalf("replayed admission differs: %+v", replayed)
+					}
+					t.Logf("pool=%s state=%s runtime=%s raw=%s", sample.pool, binding[1], binding[2], candidate.Raw.Digest)
+				})
 			}
-			providers, err := NewProviderRuntime(client, chain, genesis, probe)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := providers.Refresh(ctx); err != nil {
-				t.Fatal(err)
-			}
-			root := t.TempDir()
-			archive, err := ingest.OpenArchive(filepath.Join(root, "raw"), ingest.ArchiveLimits{MaxBytes: 64 << 20, MaxRecords: 64, MaxRecordBytes: 16 << 20})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer archive.Close()
-			options := CatalogRuntimeOptions{
-				Path: filepath.Join(root, "catalog"), Chain: nativeServiceChain(chain, genesis),
-				Client: client, Providers: providers, Archive: archive,
-				CheckFence: func(ctx context.Context, _ CatalogFence) error { return ctx.Err() },
-				Config: config.DynamicCatalogConfig{
-					TimeoutMS: 30000, MaxCandidates: 16, MaxPools: 16, MaxBytes: 16 << 20, MaxReceipts: 4096, MaxLogs: 10000,
-					Sources: []config.FactoryDeployment{{
-						Address: "0x1f98431c8ad98523631ae4a59f267346ea31f984", Version: ingest.UniswapV3Factory,
-						ProvenanceID: "uniswap-v3-ethereum-original", Since: 12369621,
-						FactoryCodeSHA256:   "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572",
-						PoolTemplate:        &config.V3PoolTemplateConfig{Profile: config.OfficialUniswapV3Pool076},
-						MaxInitializedTicks: 128, MaxSteps: 256,
-					}},
-				},
-			}
-			runtime, err := OpenCatalogRuntime(options)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer runtime.Close()
-			if err := runtime.Begin(ctx, anchor, fence); err != nil {
-				t.Fatal("begin:", err, providers.Snapshot())
-			}
-			candidates, err := runtime.DiscoverHeight(ctx, namespace, height)
-			if err != nil || len(candidates) != 1 {
-				t.Fatalf("discover: %v, %v", candidates, err)
-			}
-			candidate := candidates[0]
-			if candidate.Pool != pool || candidate.TransactionHash != tx || candidate.TransactionIndex != 51 || candidate.LogIndex != 143 || candidate.Fee != 100 || candidate.TickSpacing != 1 {
-				t.Fatalf("unexpected candidate: %+v", candidate)
-			}
-			if runtime.CatalogSnapshot(namespace).Ready {
-				t.Fatal("a creation event alone published a ready catalog")
-			}
-			if err := runtime.Admit(ctx, namespace, candidates); err != nil {
-				t.Fatal("admit:", err)
-			}
-			admitted := runtime.CatalogSnapshot(namespace)
-			if !admitted.Ready || len(admitted.Entries) != 1 {
-				t.Fatal("missing admission:", admitted.LastError)
-			}
-			entry := admitted.Entries[0]
-			if entry.Admission.Candidate != candidate || entry.Admission.StateDigest == "" || entry.TemplateBinding == nil || entry.TemplateBinding.ActualRuntimeSHA256 == "" {
-				t.Fatal("missing candidate, state, or code binding")
-			}
-			binding := [3]string{candidate.ID, entry.Admission.StateDigest, entry.TemplateBinding.ActualRuntimeSHA256}
-			if firstAdmission == ([3]string{}) {
-				firstAdmission = binding
-			} else if binding != firstAdmission {
-				t.Fatalf("provider admission differs: %v, want %v", binding, firstAdmission)
-			}
-			if err := runtime.Close(); err != nil {
-				t.Fatal(err)
-			}
-			restored, err := OpenCatalogRuntime(options)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer restored.Close()
-			if restored.CatalogSnapshot(namespace).Ready {
-				t.Fatal("reopened directory was ready before validation")
-			}
-			if err := restored.Revalidate(ctx, anchor, fence); err != nil {
-				t.Fatal("revalidate:", err)
-			}
-			replayed := restored.CatalogSnapshot(namespace)
-			if !replayed.Ready || len(replayed.Entries) != 1 || replayed.Entries[0].Admission != entry.Admission {
-				t.Fatalf("replayed admission differs: %+v", replayed)
-			}
-			t.Logf("pool=%s state=%s runtime=%s raw=%s", pool, binding[1], binding[2], candidate.Raw.Digest)
 		})
 	}
 }

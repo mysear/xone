@@ -582,6 +582,7 @@
 - 本轮公开双源回归在 54.9 秒内完成，将重连前高度 26,511,591 补齐至 26,511,594。两源重建三个目标块的头、交易根和回执根。限制补齐窗口的负对照报告同一历史缺口。
 - 在 Ethereum 高度 26,514,149，PublicNode 与 dRPC 分别通过正常目录运行时核对完整区块和 352 条回执，发现同一条 Uniswap V3 `PoolCreated`（交易索引 51、日志索引 143）。池 `0x8ea98d30f1af4d5f5fdf27db81dee9a2bcebf76b` 的费率参数为 100，tick spacing 为 1。发现后目录保持未就绪。两源分别核对固定块上的工厂成员、池代码及状态后才发布，并在重开 Pebble 后从留存证明重新验收。两源得出相同的候选 ID、状态摘要和池运行时代码摘要。
 - 在 `chain-parser-go` 运行 `XONE_PUBLIC_EVM_FACTORY=1 go test -timeout=5m -count=1 -v ./internal/service -run '^TestPublicEthereumFactoryAdmission$'` 可复验。固定块的创世、头、完整交易和回执也纳入离线竞态回归。双源采集、单池准入及重启已验收。独立故障域、持续吞吐及全工厂矩阵仍待验收。 [双源验收](chain-parser-go/internal/service/catalog_runtime_public_test.go) · [固定块证据](chain-parser-go/test/fixtures/native-catalog-replay/ethereum-26514149.json.gz)
+- 在 Ethereum 高度 26,514,620 扩展同一双源验收至 Uniswap V2。两源分别核对完整区块和 378 条回执，从交易索引 127、日志索引 461 发现 `PairCreated`。池 `0x92f84ee111ea999a88655f77843ba36534dfecca` 通过已固定的工厂和池代码、成员关系和储备读取，重开目录后重新验收。两源的候选 ID、状态摘要和代码摘要一致。V2 和 V3 的四组实网用例全部通过，新增 V2 完整区块已通过离线竞态回归。 [固定块证据](chain-parser-go/test/fixtures/native-catalog-replay/ethereum-26514620.json.gz)
 
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 

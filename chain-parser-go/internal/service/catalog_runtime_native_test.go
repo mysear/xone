@@ -48,6 +48,10 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 		fixture := readNativeServiceFixture(t, "ethereum-26514149")
 		f := nativeServiceFromResults(t, "evm:1", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 		return serveNativeServiceFixture(t, f)
+	case "ethereum-v2-factory":
+		fixture := readNativeServiceFixture(t, "ethereum-26514620")
+		f := nativeServiceFromResults(t, "evm:1", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		return serveNativeServiceFixture(t, f)
 	case "polygon-synthetic":
 		fixture := readNativeServiceFixture(t, "polygon-50000144")
 		f := nativeServiceFromResults(t, "evm:137", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
@@ -123,7 +127,7 @@ func nativeServiceCatalog(t *testing.T, f *nativeServiceFixture) *CatalogRuntime
 	}
 }
 func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
-	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "polygon-synthetic"} {
+	for _, name := range []string{"avalanche-current", "arbitrum-current", "ethereum-factory", "ethereum-v2-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {
 			f := nativeServicePublicFixture(t, name)
 			r := nativeServiceCatalog(t, f)
