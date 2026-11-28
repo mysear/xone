@@ -478,10 +478,11 @@
 
 - 入库七链联调启动脚本和额外 23 份回放输入。从独立检出展开留存归档，正常 Go Parser 和 Rust Router 发布 12 个可报价池。HTTP 正反例验证 Ethereum 跳数上限设为 1、2、3 时分别返回无路由、两跳、两跳。 [启动方式](frontend/README.md#七链固定区块联调)
 - Ethereum 在固定高度 26,511,767 加入 DAI/WETH Uniswap V2。独立证明、同块 Go 回执根与常规 Parser/Router 复演通过，原池与 Router 报价均为 165,074,215,811,127,810 个 DAI 最小单位。七链联调发布 12 个池。浏览器与 HTTP 实测留空地址时，100 USDC 经 WETH 两跳兑换 DAI，最大跳数为 1 时返回 `NO_ROUTE`。 [复验证据](integration/test/source/deployment-catalog/README.md#ethereum-daiweth-uniswap-v2-固定块报价)
-- 从另 33 个公开 finalized 区块重放 863 条 Loader Write，恢复 Pump Fee ProgramData（升级 slot 456,132,171）。完整账户和 SBF 均匹配固定摘要。待补的固定账户剩 Pump Global 与 Pump AMM GlobalConfig。
-- 从公开 finalized RPC 的 137 个区块按区块内交易顺序重放 Loader Write，恢复 Pump Bonding（升级 slot 458,921,440）与 Pump AMM（升级 slot 458,921,517）的 ProgramData。两份完整账户和其中的 SBF 均匹配既有 SHA-256。另保留已核对的 5 份 Program 与 FeeConfig 账户。原多账户 RPC 捕获仍待恢复，Pump 的执行银行及解码夹具尚未重验。
+- 恢复 Pump Bonding 在 slot 467,957,791 的 Global 和 PumpSwap 在 slot 468,000,909 的 GlobalConfig。两份完整账户均匹配原 SHA-256。固定程序复演重新生成曲线、AMM、迁移、买卖目标及执行银行夹具。Rust Parser 4 项和 Router 14 项专项通过，独立复验通过 AMM 22 步、买入目标 7 步、卖出目标 18 步以及毕业迁移和直接使用新建池的 3 笔交易。原多账户 RPC 响应仍待恢复。
+- 从另 33 个公开 finalized 区块重放 863 条 Loader Write，恢复 Pump Fee ProgramData（升级 slot 456,132,171）。完整账户和 SBF 均匹配固定摘要。
+- 从公开 finalized RPC 的 137 个区块按区块内交易顺序重放 Loader Write，恢复 Pump Bonding（升级 slot 458,921,440）与 Pump AMM（升级 slot 458,921,517）的 ProgramData。两份完整账户和其中的 SBF 均匹配既有 SHA-256。另保留已核对的 5 份 Program 与 FeeConfig 账户。
 - 恢复 Meteora DLMM 预言机环形缓冲区、未缓存价格与费率边界的原程序证据及两份报价夹具。固定 SBF 执行 25 例，23 例验证实际付款及收款，2 例验证拒绝后账户状态回滚。独立证据检查和 Router 两项差分均通过。
-- 七链联调回放各链均发布两个代币。Base 三池、Ethereum 和 OP Mainnet 各两池，其余四链各一池。Base 在固定区块 63,180,533 卖出 1 WETH，留空调用方和收款方、最大跳数设为 3，得到 Slipstream 与 Uniswap V3 两条直接路线的拆单报价。生产实时发现和逐链市场范围待验收。
+- 七链联调回放中，Base 与 Ethereum 各三池，OP Mainnet 两池，Arbitrum、BSC、Polygon、Avalanche 各一池。Base 在固定区块 63,180,533 卖出 1 WETH，留空调用方和收款方、最大跳数设为 3，得到 Slipstream 与 Uniswap V3 两条直接路线的拆单报价。生产实时发现和逐链市场范围待验收。
 - 恢复 Composable、Managed Snapshot、Weighted、Stable、Uniswap V3、LFJ、Pancake BSC4/LM、Infinity Bin、Orca、Meteora 与 Raydium 的 ExactOut 夹具，以及 Curve Crypto、Managed Fees、Orca Adaptive、Meteora WSOL 和签名估值夹具。Router 132 项专项与 Rust Parser 的 Orca 专项通过。Meteora WSOL 使用固定 LiteSVM 验证 ATA 创建、补足输入和实际到账。Pump 已按原摘要恢复 5 份账户，仍缺 3 份 ProgramData 和 2 份 Global 历史字节，阻塞全局契约检查。
 - 恢复 Balancer 多资产、Managed 与 Composable 原合约语料、88 个固定摘要源码及 Curve 多币池的 720 个原合约案例和存储布局。恢复三组 Five-family Protobuf 向量、Singleton Advanced、Solana Rewards、Meteora Bitmap/OnlyY/Rewards、Orca Adaptive 和 Raydium CLMM ExactOut 回归夹具。Go race、两套 Rust 的 wire 兼容、Parser 账户解码及 Router 数学与拓扑专项通过。全局契约检查仍缺 Pump 的固定账户夹具。
 - 恢复 Managed V2 BPT 和 Circuit Breaker 的原合约运行语料、状态投影及独立 Protobuf 向量，分别覆盖 116 和 244 个案例。恢复 Infinity Bin Service、Detached 和 Multi，Service 与 Detached 共 41 个清单项匹配原摘要，Multi 核对 326 个原合约案例。恢复 Pancake BSC4 与 LM 的固定源码、64 和 100 个原合约报价案例及四份 wire 副本。Go race、两套 Rust 的 Managed wire 检查及 Router 的专项差分通过。

@@ -4,6 +4,8 @@
 
 `public-bank-pins.json` 记录一次公开 finalized RPC 的 Pump、费用程序、ProgramData、Global 和 FeeConfig。原程序哈希分别为 `7a19affaa2c6187e04a5fe0ea298cee81fa5eb8c24cfcc30d85f615e89f7b02d` 和 `4f2955d0f6b40cc9ff7daa18ccad7d19119ba1249759f4e7e3bb691beee6b35e`。这些观测不等同于独立认证历史银行。
 
+slot 467,957,791 的 Global 使用后来 finalized 账户采样、固定公开文档和配置变更记录重建。完整字节匹配锁定的 SHA-256。原始多账户 RPC 响应仍待补齐。
+
 ```sh
 python3 integration/tools/ci/pump-reference-fetch.py
 # 缓存缺失时恢复源码，并提供保持原摘要的本地公开RPC采集文件恢复账户：

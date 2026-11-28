@@ -20,16 +20,28 @@ def main():
    path=Path(sys.argv[sys.argv.index('--capture')+1]);raw=path.read_bytes()
    if sha(raw)!=pins['capture_sha256']:raise ValueError('RESTORE_CAPTURE_DIGEST')
    capture=json.loads(raw);saved=dict(zip(capture['request']['params'][0],capture['response']['result']['value']))
-  for ref in pins['files']:
-   path=BASE/ref['path']
-   if not path.exists()and capture is not None:
-    if 'address'in ref:raw=base64.b64decode(saved[ref['address']]['data'][0],validate=True)
-    else:
-     data=next(item for item in pins['files']if item.get('address')and item['bytes']>1000000);raw=base64.b64decode(saved[data['address']]['data'][0],validate=True)[45:]
-    if sha(raw)!=ref['sha256']or len(raw)!=ref['bytes']:raise ValueError('RESTORE_CONTENT_DIGEST')
-    path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
-   raw=path.read_bytes()
-   if sha(raw)!=ref['sha256']or len(raw)!=ref['bytes']:raise ValueError('PIN_CHANGED:'+ref['path'])
+  # Verify ProgramData before deriving the ELF cache from it.
+  references = sorted(pins['files'], key=lambda ref: 'address' not in ref)
+  for ref in references:
+   path = BASE / ref['path']
+   if path.exists():
+    raw = path.read_bytes()
+   elif 'address' not in ref:
+    programdata = next(item for item in references
+                       if 'address' in item
+                       and item['owner'] == 'BPFLoaderUpgradeab1e11111111111111111111111'
+                       and not item['executable'])
+    raw = (BASE / programdata['path']).read_bytes()[45:]
+   elif capture is not None:
+    raw = base64.b64decode(saved[ref['address']]['data'][0], validate=True)
+   else:
+    raise FileNotFoundError(path)
+   if sha(raw) != ref['sha256'] or len(raw) != ref['bytes']:
+    raise ValueError('PIN_CHANGED:' + ref['path'])
+   if not path.exists():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('xb') as stream:
+     stream.write(raw)
   print(json.dumps(dict(passed=True,verified=len(pins['files']))));return
  if '--acquire'not in sys.argv:raise ValueError('MISSING_PIN_USE_EXPLICIT_ACQUIRE')
  sys.path.insert(0,str(ROOT/'integration/tools/acceptance'));from r01_public_catalog_solana_bank import native_imports
