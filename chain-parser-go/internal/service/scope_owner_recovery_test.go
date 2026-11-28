@@ -525,10 +525,9 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	})
 	// This scenario captures dozens of durable RPC inputs across head/ancestor reads,
 	// three complete replacement reads and both endpoint confirmations. Give
-	// the aggregate reorg the fixture's existing 5s maintenance budget; each
-	// adapter read keeps the original 2s source deadline. The default 2s total
-	// intentionally exhausted during fsync under race (not an admission bug).
-	s.cfg.Config.Journal.TimeoutMS = maintenance.cfg.TimeoutMS
+	// the aggregate reorg twice the maintenance timeout for synchronous writes under
+	// race. Each adapter read keeps the original 2s source deadline.
+	s.cfg.Config.Journal.TimeoutMS = 2 * maintenance.cfg.TimeoutMS
 	s.adapters[key].Client.SetRecorder(func(ctx context.Context, provider, method string, params json.RawMessage, response []byte) error {
 		err := s.rawSources[key].capture(ctx, provider, method, params, response)
 		if err != nil {

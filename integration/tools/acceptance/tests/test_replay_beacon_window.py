@@ -72,6 +72,27 @@ class HistoricalWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
             rpc.response('eth_getProof', [])
 
+    def test_sealed_rate_limited_batch_can_trigger_the_original_fallback(self):
+        source = ArchiveRPC('source')
+        calls = [dict(id=1, jsonrpc='2.0', method='eth_call', params=[{'data': '0x01'}, '0x50'])]
+        limited = [dict(id=1, jsonrpc='2.0', error=dict(code=-32005, message='Rate limit exceeded'))]
+        raw = json.dumps(limited).encode()
+        with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
+                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw)) as observation:
+            bad = [dict(limited[0], error=dict(code=-32602))]
+            source.add(Path('invalid.raw'), BATCH_METHOD, calls, json.dumps(bad).encode())
+            with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+                source.dispatch(calls)
+            source.add(Path('limited.raw'), BATCH_METHOD, calls, raw)
+            self.assertEqual(source.dispatch(calls), raw)
+            observation.return_value = (BATCH_METHOD, calls, raw + b' ')
+            with self.assertRaisesRegex(ValueError, 'REPLAY_RESPONSE_CHANGED'):
+                source.dispatch(calls)
+            success = json.dumps([dict(id=1, jsonrpc='2.0', result='0x01')]).encode()
+            source.add(Path('success.raw'), BATCH_METHOD, calls, success)
+            observation.return_value = (BATCH_METHOD, calls, success)
+            self.assertEqual(source.dispatch(calls), success)
+
     def test_checks_stage_digest_and_original_journal_lineage(self):
         start = dict(block=dict(number_or_slot=7, hash='a'), online_generation=1, journal_seq=1)
         end = dict(start, journal_seq=2, block=dict(number_or_slot=8, hash='b', parent_hash='a'))

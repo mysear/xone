@@ -28,12 +28,13 @@ def valid_call_batch(request):
 
 
 class ArchiveRPC(RecordedRPC):
-    """Index successful reads by provider, method and params, retaining bodies on disk."""
+    """Index reads and rate-limited batches by provider, method and params."""
     def __init__(self, source, expected_chain='evm:1'):
         super().__init__([])
         self.source = source
         self.expected_chain = expected_chain
         self.index = {}
+        self.rate_limited_batches = {}
         self.errors = 0
         self.served = 0
         self.served_batches = 0
@@ -47,9 +48,21 @@ class ArchiveRPC(RecordedRPC):
             require(valid_call_batch(params), 'REPLAY_INVALID_CALL_BATCH')
             if (not isinstance(reply, list) or len(reply) != len(params)
                     or any(not isinstance(r, dict) or r.get('jsonrpc') != '2.0' or type(r.get('id')) is not int
-                           or 'error' in r or not isinstance(r.get('result'), str) for r in reply)
+                           for r in reply)
                     or sorted(r['id'] for r in reply) != list(range(1, len(params)+1))):
                 self.errors += 1
+                return
+            successes = [r for r in reply if 'error' not in r and isinstance(r.get('result'), str)]
+            if len(successes) != len(reply):
+                self.errors += 1
+                rate_limited = [r for r in reply if 'result' not in r and isinstance(r.get('error'), dict)
+                                and r['error'].get('code') == -32005]
+                if len(successes) + len(rate_limited) == len(reply):
+                    key = (method, canonical(params))
+                    digest = sha(body)
+                    previous = self.rate_limited_batches.get(key)
+                    if previous is None or digest < previous[2]:
+                        self.rate_limited_batches[key] = path, None, digest
                 return
             # IDs associate results even when a server returns them out of order.
             reply.sort(key=lambda r: r['id'])
@@ -73,8 +86,9 @@ class ArchiveRPC(RecordedRPC):
 
     def response(self, method, params):
         key = (method, canonical(params))
-        require(key in self.index, 'UNRECORDED_RPC_REQUEST')
-        path, _, raw_digest = self.index[key]
+        record = self.index.get(key) or self.rate_limited_batches.get(key)
+        require(record is not None, 'UNRECORDED_RPC_REQUEST')
+        path, _, raw_digest = record
         owner, data, identity = sealed_payload(path, FILE_LIMIT, self.expected_chain)
         require(owner['ProviderID'] == self.source, 'REPLAY_UNKNOWN_PROVIDER')
         recorded, arguments, body = rpc_observation(owner, data, identity, REPLAY_METHODS)
