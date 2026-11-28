@@ -12,6 +12,15 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+type publicFactorySample struct {
+	deployment                config.FactoryDeployment
+	height, txIndex, logIndex uint64
+	block, tx, pool, ordinal  string
+	fee                       uint32
+	tickSpacing               int32
+	poolCodeSHA256            string
+}
+
 func TestPublicEthereumFactoryAdmission(t *testing.T) {
 	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
 		t.Skip("requires live Ethereum mainnet RPC")
@@ -20,13 +29,7 @@ func TestPublicEthereumFactoryAdmission(t *testing.T) {
 		chain   = "evm:1"
 		genesis = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
 	)
-	for _, sample := range []struct {
-		deployment                config.FactoryDeployment
-		height, txIndex, logIndex uint64
-		block, tx, pool, ordinal  string
-		fee                       uint32
-		tickSpacing               int32
-	}{
+	testPublicFactoryAdmission(t, chain, genesis, []string{"ethereum-rpc.publicnode.com", "eth.drpc.org"}, []publicFactorySample{
 		{
 			deployment: config.FactoryDeployment{
 				Address: "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f", Version: ingest.UniswapV2Factory,
@@ -52,13 +55,42 @@ func TestPublicEthereumFactoryAdmission(t *testing.T) {
 			tx:    "0xb66f15f60a52cb22cb632189767adb91a7233c1f1789a227c8fac064b4a8457d",
 			pool:  "0x8ea98d30f1af4d5f5fdf27db81dee9a2bcebf76b",
 		},
-	} {
+	})
+}
+
+func TestPublicBaseFactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live Base mainnet RPC")
+	}
+	const (
+		chain   = "evm:8453"
+		genesis = "0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd"
+	)
+	testPublicFactoryAdmission(t, chain, genesis, []string{"mainnet.base.org", "base.gateway.tenderly.co"}, []publicFactorySample{{
+		deployment: config.FactoryDeployment{
+			Address: "0x33128a8fc17869897dce68ed026d694621f6fdfd", Version: ingest.UniswapV3Factory,
+			ProvenanceID: "uniswap-v3-base-original", Since: 1371680,
+			FactoryCodeSHA256:   "8545609892cc8d7d608dd4420ee110ab98448730570824fb029228e33846d28c",
+			PoolTemplate:        &config.V3PoolTemplateConfig{Profile: config.OfficialUniswapV3Pool076},
+			MaxInitializedTicks: 128, MaxSteps: 256,
+		},
+		height: 63467852, txIndex: 27, logIndex: 209, fee: 10000, tickSpacing: 200,
+		block:          "0xd6111bc3dbf54851e3e65bc9e7b963d537ebc13f98d22897ed09eb4c501c13e6",
+		tx:             "0xce23732520bfac67812d4298a866787e4637490258f266a4c18b4077b68c9c52",
+		pool:           "0x93777dc499bba92da3df070b3c7bc77a8f428421",
+		poolCodeSHA256: "ad73123b8346d41a34b6cbc762395869017857caa3bbbe35cf00e15a05c2b3e8",
+	}})
+}
+
+func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints []string, samples []publicFactorySample) {
+	t.Helper()
+	for _, sample := range samples {
 		t.Run(sample.deployment.Version, func(t *testing.T) {
 			anchor := ingest.CatalogAnchor{Chain: chain, Height: sample.height, Hash: sample.block, Generation: 1}
 			fence := CatalogFence{1, 1, 1, 1}
 			namespace := ingest.CatalogOnline
 			var firstAdmission [3]string
-			for _, endpoint := range []string{"ethereum-rpc.publicnode.com", "eth.drpc.org"} {
+			for _, endpoint := range endpoints {
 				t.Run(endpoint, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 					defer cancel()
@@ -125,6 +157,9 @@ func TestPublicEthereumFactoryAdmission(t *testing.T) {
 					}
 					if entry.Admission.Candidate != candidate || entry.Admission.StateDigest == "" || code == "" {
 						t.Fatal("missing candidate, state, or code binding")
+					}
+					if sample.poolCodeSHA256 != "" && code != sample.poolCodeSHA256 {
+						t.Fatalf("runtime code digest = %s, want %s", code, sample.poolCodeSHA256)
 					}
 					binding := [3]string{candidate.ID, entry.Admission.StateDigest, code}
 					if firstAdmission == ([3]string{}) {

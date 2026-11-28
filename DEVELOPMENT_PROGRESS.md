@@ -587,6 +587,8 @@
 - 在 Ethereum 高度 26,514,620 扩展同一双源验收至 Uniswap V2。两源分别核对完整区块和 378 条回执，从交易索引 127、日志索引 461 发现 `PairCreated`。池 `0x92f84ee111ea999a88655f77843ba36534dfecca` 通过已固定的工厂和池代码、成员关系和储备读取，重开目录后重新验收。两源的候选 ID、状态摘要和代码摘要一致。V2 和 V3 的四组实网用例全部通过，新增 V2 完整区块已通过离线竞态回归。 [固定块证据](chain-parser-go/test/fixtures/native-catalog-replay/ethereum-26514620.json.gz)
 - 正常 Go owner 先在 26,514,619 发布一个池的范围，提前请求新池时返回 404。测试推进公开 RPC 的固定块视图后，owner 从 26,514,620 的已提交区块发现新池。发现游标与 owner 游标均为 2，无待处理记录。认证扩容在同一块提交两个池、代次 2、游标 3。正常 Router 从本机 HTTP journal 加载范围，两次固定输入估算均命中新池并引用同一快照。正向以 1,000,000,000,000,000 单位 WETH 得到 446,424,573,501,097,031,298,974,611 单位目标币，反向得到 984,211,133,872,795 单位 WETH。2026-11-29 复验通过。 [正式进程验收](integration/tools/acceptance/r02_public_factory_process.py)
 
+- 2026-11-29 在 Base 高度 63,467,852 完成 Uniswap V3 新池双源准入。Base 官方 RPC 与 Tenderly 分别验证原生区块及 36 条回执，从交易索引 27、日志索引 209 发现池 `0x93777dc499bba92da3df070b3c7bc77a8f428421`。两个目录分别验证工厂代码、官方 V3 池模板及池状态，得到一致候选 ID、代码摘要和状态摘要 `0xca480bcdef899641bc18c19246c1c1ad4eca0f820e290ef61f93e454efa8b884`，关停并重开后均重新验收通过。dRPC 首次重验时返回 HTTP 429，本次通过记录采用 Tenderly 作为第二来源。独立故障域和生产持续吞吐待验收。在 `chain-parser-go` 运行 `XONE_PUBLIC_EVM_FACTORY=1 go test -timeout=5m -count=1 -v ./internal/service -run '^TestPublicBaseFactoryAdmission$'` 可复验。 [双源验收](chain-parser-go/internal/service/catalog_runtime_public_test.go)
+
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
 - 持久在线 scope 的保留作业聚合在预算已经超限或状态损坏时必须立即返回 `ErrBudget`，不能依赖无符号减法得到可用余量。
