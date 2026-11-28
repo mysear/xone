@@ -152,10 +152,42 @@ class SBFBoundaryTests(unittest.TestCase):
 
 class V3TemplateInstanceTests(unittest.TestCase):
     def test_real_pools_have_different_runtime_hashes_but_one_template(self):
-        root=TOOLS.parents[2]
-        script="const h=require(process.argv[1]),t=require(process.argv[2]),e=require(process.argv[3]);const a=e.deployments.filter(x=>['0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640','0xc2e9f25be6257c210d7adf0d4cd6e3e881ba25f8'].includes(x.address.toLowerCase()));const b=a.map(x=>h.bindV3(t,x.code,x.address));if(b.length!==2||b[0].actual_runtime_sha256===b[1].actual_runtime_sha256||b[0].runtime_template_sha256!==b[1].runtime_template_sha256)throw Error('MULTI_POOL_IDENTITY');for(const x of a){let bad='0x61'+x.code.slice(4);let failed=false;try{h.bindV3(t,bad,x.address)}catch(e){failed=true}if(!failed)throw Error('NONIMMUTABLE_TAMPER_ACCEPTED');try{h.bindV3(t,x.code,'0x'+'11'.repeat(20));throw Error('SELF_BINDING_ACCEPTED')}catch(e){if(e.message==='SELF_BINDING_ACCEPTED')throw e}}"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_history_bind.cjs'),str(root/'integration/test/source/deployment-catalog/v3-pool-template/template.json'),str(root/'integration/test/source/deployment-catalog/history/ethereum-fresh-04/prestate-evidence.json')],capture_output=True,text=True,timeout=30)
-        self.assertEqual(p.returncode,0,p.stderr)
+        from r01_native_catalog_fixtures import ETH_SOURCE, ETH_SOURCE_DIGEST, open_archive, project_v3, read_member
+
+        source_path = (
+            'integration/test/source/deployment-catalog/ethereum-source-26511767.QtMdQkte/'
+            'ethereum-uniswap-v3-pool-source.json'
+        )
+        with open_archive(ETH_SOURCE, ETH_SOURCE_DIGEST) as archive:
+            source = read_member(archive, source_path)['stdJsonInput']
+        script = """
+            const assert = require('node:assert/strict');
+            const {compilePoolTemplate} = require(process.argv[1]);
+            const {bindV3} = require(process.argv[2]);
+            const {source, pools} = JSON.parse(require('node:fs').readFileSync(0));
+            const {template} = compilePoolTemplate(source);
+            assert.equal(template.runtime_template_sha256, '3ef71385c2a22b945bead7904f24b25db877de9db51d1401f2f9daea07ea5c0c');
+            assert.deepEqual(pools.map(pool => pool.chain_key), ['evm:1', 'evm:10']);
+            const identities = pools.map(pool => {
+                const {observed_runtime: runtime, address, immutable_fields: fields} = pool;
+                const identity = bindV3(template, runtime, address, fields);
+                assert.equal(identity.actual_runtime_sha256, pool.actual_runtime_sha256);
+                assert.equal(identity.runtime_template_sha256, template.runtime_template_sha256);
+                const changed = Buffer.from(runtime.slice(2), 'hex');
+                changed[0] ^= 1;
+                assert.throws(() => bindV3(template, '0x' + changed.toString('hex'), address), /SOURCE_RUNTIME_MISMATCH/);
+                assert.throws(() => bindV3(template, runtime, '0x' + '11'.repeat(20)), /IMMUTABLE_SELF_ADDRESS/);
+                return identity;
+            });
+            assert.notEqual(identities[0].actual_runtime_sha256, identities[1].actual_runtime_sha256);
+        """
+        run = subprocess.run(
+            ['node', '-e', script, str(TOOLS/'r01_public_catalog_v3_template.cjs'),
+             str(TOOLS/'r01_public_catalog_history_bind.cjs')],
+            input=json.dumps({'source': source, 'pools': project_v3()['pools']}),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
 
 class ForkArchiveAccountingTests(unittest.TestCase):
     @classmethod
