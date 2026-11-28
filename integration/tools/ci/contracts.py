@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check protocol, golden data and vendored source copies across services."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -11,9 +12,13 @@ checked = []
 
 
 def check_copy(source, target):
-    if not target.is_file() or source.read_bytes() != target.read_bytes():
+    if not target.is_file():
+        raise SystemExit(f'Contract mismatch: {target.relative_to(root)}')
+    data = source.read_bytes()
+    if data != target.read_bytes():
         raise SystemExit(f'Contract mismatch: {target.relative_to(root)}')
     checked.append(str(target.relative_to(root)))
+    return data
 
 
 # ManagedPool original-run archives are evidence for the Router's projected vectors.
@@ -125,19 +130,24 @@ source_files.update(Path(name) for name in [
     'op-mainnet-withdrawals/passer-159769967.json.gz',
     'op-mainnet-withdrawals/usdc-159770518.json.gz',
 ])
-manifest_paths = [entry['path'] for entry in manifest['files']]
-if len(manifest_paths) != len(set(manifest_paths)):
-    raise SystemExit('Duplicate retained public source fixture')
-for name in manifest_paths:
-    relative = Path(name)
+receipt_entries = {}
+for entry in manifest['files']:
+    relative = Path(entry['path'])
     if relative.is_absolute() or '..' in relative.parts or not relative.parts:
         raise SystemExit('Nonlocal retained public source fixture')
-    source_files.add(Path('chain-receipt-vectors') / relative)
+    fixture = Path('chain-receipt-vectors') / relative
+    if fixture in source_files:
+        raise SystemExit(f'Duplicate retained public source fixture: {fixture}')
+    source_files.add(fixture)
+    receipt_entries[fixture] = entry
 actual_sources = {p.relative_to(local_source_root) for p in local_source_root.rglob('*') if p.is_file()}
 if actual_sources != source_files:
     raise SystemExit('Public source fixture membership mismatch')
 for relative in sorted(source_files):
-    check_copy(source_root / relative, local_source_root / relative)
+    data = check_copy(source_root / relative, local_source_root / relative)
+    entry = receipt_entries.get(relative)
+    if entry is not None and (len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']):
+        raise SystemExit(f'Public source fixture digest mismatch: {relative}')
 source_fixture_count = len(source_files)
 check_copy(root/'integration/tools/reference/current-v2-public/source-metadata.json',source_root/'current-v2-public/manifest.json')
 source_fixture_count += 1
