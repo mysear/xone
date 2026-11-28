@@ -106,6 +106,11 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	created := readNativeServiceFixture(t, "bsc-pancake-lm-26970848")
 	const createdTag = "0x19b8ae0"
 	const createdHash = "0xc4264785a6b7e87fd2eae9b579a9668e53d5306510a2b59926147fbe3a4d15d1"
+	staticPool := config.PoolConfig{
+		ID: "0x0000000000000000000000000000000000000010", Protocol: "uniswap-v2",
+		Token0: "0x0000000000000000000000000000000000000020", Token1: "0x0000000000000000000000000000000000000030",
+		FeeNumerator: 30, FeeDenominator: 10000,
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ID     any
@@ -156,6 +161,16 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 					var call struct{ To, Data string }
 					if json.Unmarshal(request.Params[0], &call) == nil {
 						result = calls[[2]string{call.To, call.Data}]
+						if call.To == staticPool.ID {
+							switch call.Data {
+							case "0x0dfe1681":
+								result = "0x" + strings.Repeat("0", 24) + staticPool.Token0[2:]
+							case "0xd21220a7":
+								result = "0x" + strings.Repeat("0", 24) + staticPool.Token1[2:]
+							case "0x0902f1ac":
+								result = fmt.Sprintf("0x%064x%064x%064x", uint64(1e18), uint64(1e18), 0)
+							}
+						}
 						if call.To == poolID && call.Data == "0x540d4918" && selector.BlockHash == before.Hash {
 							result = "0x" + strings.Repeat("0", 64)
 						}
@@ -235,7 +250,12 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	}
 	for _, mode := range []string{"inline", "staged"} {
 		t.Run("generation-switch/"+mode, func(t *testing.T) {
-			testCatalogPancakeLmGenerationSwitch(t, client, chain, catalogConfig, before, anchor, candidate, created, mode == "staged")
+			testCatalogPancakeLmScope(t, client, chain, catalogConfig, before, anchor, candidate, created, mode == "staged", nil)
+		})
+	}
+	if os.Getenv("XONE_BSC_LM_ROUTER") != "" {
+		t.Run("scope-expansion", func(t *testing.T) {
+			testCatalogPancakeLmScope(t, client, chain, catalogConfig, before, anchor, candidate, created, false, &staticPool)
 		})
 	}
 	source.PancakeBscLm.TokenCodeSHA256[candidate.Token0] = strings.Repeat("1", 64)
@@ -244,9 +264,14 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	}
 }
 
-func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chain config.Chain, catalogConfig config.DynamicCatalogConfig, before, after ingest.CatalogAnchor, candidate ingest.FactoryCandidate, created nativeServiceResults, staged bool) {
+func testCatalogPancakeLmScope(t *testing.T, client *rpc.Client, chain config.Chain, catalogConfig config.DynamicCatalogConfig, before, after ingest.CatalogAnchor, candidate ingest.FactoryCandidate, created nativeServiceResults, staged bool, staticPool *config.PoolConfig) {
 	t.Helper()
 	ctx := context.Background()
+	discoveryAnchor := before
+	if staticPool != nil {
+		chain.Pools = []config.PoolConfig{*staticPool}
+		discoveryAnchor = after
+	}
 	probe := probeConfig()
 	probe.MaxAgeMS = catalogConfig.TimeoutMS
 	provider, err := NewProviderRuntime(client, chain.Key, chain.Genesis, probe)
@@ -284,6 +309,8 @@ func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chai
 	}
 	cfg.Config.Chains = []config.Chain{chain}
 	cfg.Config.History.Enabled = false
+	cfg.Config.Journal.TimeoutMS = catalogConfig.TimeoutMS
+	cfg.Token = pancakeLmRouterToken
 	a := &evm.Adapter{Client: client, Chain: chain}
 	svc := &Service{
 		cfg: cfg, stores: map[string]*reducer.Store{chain.Key: store}, adapters: map[string]*evm.Adapter{chain.Key: a},
@@ -298,15 +325,18 @@ func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chai
 			_ = recovery.Close()
 		}
 	}()
-	oldEntry, err := live.readCurrent(ctx, client, candidate, before)
-	if err != nil || oldEntry.Config.V3 == nil || oldEntry.Config.PancakeBscLm != nil {
-		t.Fatalf("controlled zero LM pool: %v", err)
-	}
-	prior, err := a.Header(ctx, fmt.Sprintf("0x%x", before.Height))
+	prior, pools, err := a.ReadState(ctx, fmt.Sprintf("0x%x", before.Height), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := domain.NewCurrentStateBaseline(prior, []domain.Pool{oldEntry.Pool}, chain.Owner, chain.Assignment, prior.Number)
+	if staticPool == nil {
+		oldEntry, err := live.readCurrent(ctx, client, candidate, before)
+		if err != nil || oldEntry.Config.V3 == nil || oldEntry.Config.PancakeBscLm != nil {
+			t.Fatalf("controlled zero LM pool: %v", err)
+		}
+		pools = []domain.Pool{oldEntry.Pool}
+	}
+	current, err := domain.NewCurrentStateBaseline(prior, pools, chain.Owner, chain.Assignment, prior.Number)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,8 +347,23 @@ func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chai
 		t.Fatal(err)
 	}
 	owner := svc.captureRuntimeOwner(chain)
-	if err = live.Begin(ctx, before, runtimeFence(owner.Ref)); err != nil {
+	if err = live.Begin(ctx, discoveryAnchor, runtimeFence(owner.Ref)); err != nil {
 		t.Fatal(err)
+	}
+	checkScope := func(want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"pool_ids":[%q],"expected_online_generation":%d}`, candidate.Pool, current.Reference.OnlineGeneration)
+		req := httptest.NewRequest(http.MethodPost, "/internal/chains/"+chain.Key+"/ensure-pool-scope", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		res := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(res, req)
+		if res.Code != want || want == http.StatusNotFound && !bytes.Contains(res.Body.Bytes(), []byte("POOL_NOT_IN_ADMITTED_CATALOG")) {
+			t.Fatalf("ensure pool scope returned %d, want %d: %.1000s", res.Code, want, res.Body.Bytes())
+		}
+	}
+	if staticPool != nil {
+		checkScope(http.StatusNotFound)
 	}
 	creationReader := evm.Adapter{Client: f.client, Chain: f.chain}
 	b, err := creationReader.Block(ctx, f.block.Number)
@@ -361,6 +406,15 @@ func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chai
 	if err = live.Admit(ctx, ingest.CatalogOnline, selected); err != nil {
 		t.Fatal("admit prior pool:", err)
 	}
+	if staticPool != nil {
+		checkScope(http.StatusOK)
+		updated, ok := store.Current()
+		if !ok || updated.Reference.Block.Hash != after.Hash || updated.Reference.OnlineGeneration != current.Reference.OnlineGeneration+1 || len(updated.Pools) != 2 {
+			t.Fatalf("scope did not expand at the fixed block: %+v, %t", updated.Reference, ok)
+		}
+		testCatalogPancakeLmRouter(t, os.Getenv("XONE_BSC_LM_ROUTER"), svc, candidate, staticPool.ID, updated.Reference)
+		return
+	}
 	selection, err := svc.freezeRuntimeScope(ctx, svc.runtimeCatalogChain(chain))
 	if err != nil {
 		t.Fatal(err)
@@ -375,15 +429,13 @@ func testCatalogPancakeLmGenerationSwitch(t *testing.T, client *rpc.Client, chai
 	if live.ValidateFrozen(ctx, selection.Frozen) == nil {
 		t.Fatal("retired LM scope is still valid")
 	}
-	if binary := os.Getenv("XONE_BSC_LM_ROUTER"); staged && binary != "" {
-		testCatalogPancakeLmRouter(t, binary, svc, candidate, updated.Reference)
-	}
 }
 
-func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candidate ingest.FactoryCandidate, snapshot domain.SnapshotRef) {
+const pancakeLmRouterToken = "pancake-bsc-fixed-block-router-test-token"
+
+func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candidate ingest.FactoryCandidate, staticPoolID string, snapshot domain.SnapshotRef) {
 	t.Helper()
-	const token = "pancake-bsc-fixed-block-router-test-token"
-	svc.cfg.Token = token
+	token := svc.cfg.Token
 	parser := httptest.NewServer(svc.Handler())
 	defer parser.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -507,11 +559,25 @@ func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candi
 			Chains []struct {
 				Ready bool               `json:"ready"`
 				Ref   domain.SnapshotRef `json:"snapshotRef"`
+				Pools []struct {
+					ID        string `json:"poolId"`
+					Available bool   `json:"available"`
+				} `json:"pools"`
 			} `json:"chains"`
 		}
 		code, raw, err := request(router+"/v1/quote-options", nil, true)
 		if err == nil && code == http.StatusOK && json.Unmarshal(raw, &options) == nil &&
 			len(options.Chains) == 1 && options.Chains[0].Ready && options.Chains[0].Ref == snapshot {
+			expected := map[string]bool{candidate.Pool: true, staticPoolID: true}
+			for _, pool := range options.Chains[0].Pools {
+				if !pool.Available || !expected[pool.ID] {
+					t.Fatalf("unexpected pool in the router graph: %s", pool.ID)
+				}
+				delete(expected, pool.ID)
+			}
+			if len(expected) != 0 {
+				t.Fatalf("pools missing from the router graph: %v", expected)
+			}
 			break
 		}
 		select {

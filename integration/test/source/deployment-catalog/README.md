@@ -253,7 +253,7 @@ Base Slipstream 按上一节的命令重建。`slipstream_base` 使用 `evm-cont
 
 为动态目录准入单独生成 getter 报告，在 getter 命令的输入与输出路径后加 `--catalog-v3`，读取池的 `maxLiquidityPerTick()`。将该报告的绝对路径设为 `XONE_BSC_LM_GETTERS`，在 `chain-parser-go` 执行 `go test ./internal/service -run '^TestCatalogPancakeBscLmFixedState$' -count=1`。测试用同一块的原始运行时代码和 4,169 次 getter 结果验证工厂成员关系、池模板、第四代 LM 与三代前序绑定。错误的代币代码摘要或偏离准入记录的 LM 指针会被拒绝。
 
-将已编译的 `dex-router` 二进制绝对路径设为 `XONE_BSC_LM_ROUTER`，用同一条测试命令复验 Go Parser 的新代次通过 HTTP journal 进入 Rust Router。测试使用受控零 LM 前态和固定块的真实第四代 LM 状态。认证范围请求确认新代次可用，旧代次返回 409，未认证返回 401。两个报价方向使用同一池和同一快照，正向到账量与原合约执行一致，反向用该到账量作为输入。
+将已编译的 `dex-router` 二进制绝对路径设为 `XONE_BSC_LM_ROUTER`，用同一条测试命令复验范围扩容。初始在线范围有一个受控 V2 池，第四代 LM 池在目录准入前请求返回 404。重放实际工厂创建回执及固定块 LM 状态后，认证请求将范围扩大到两池，新代次经 HTTP journal 进入 Rust Router。旧代次返回 409，未认证返回 401。两个报价方向使用同一 LM 池和快照，正向到账量与原合约执行一致，反向用该到账量作为输入。
 
 本目录是有限的真实观测集：8 链、16 个 chain/protocol、14 个经 factory 查询并读取代码的样例池，以及 3 个完整 Solana ProgramData。所有外部输入均来自无需账号、API key 的公共 HTTPS。目录中的 `version` 使用实际 runtime SHA-256；Solana 另包含解码得到的 upgrade slot。`profiles` 表示本项目代码识别的 profile，不能证明该 profile 对应当前部署源码。
 
