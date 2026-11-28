@@ -122,6 +122,16 @@ async fn standard_v3_http_exact_targets_plans_views_and_input_limits_match_origi
         assert_eq!(q["requiredSellAmount"], c["requiredInput"]);
         assert_eq!(q["grossBuyAmount"], c["target"]);
         assert_eq!(q["outputSurplus"], "0");
+        let bound = &q["quality"]["objectiveBound"];
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        let limit: u128 = bound["limitAtoms"].as_str().unwrap().parse().unwrap();
+        let gap: u128 = bound["gapAtoms"].as_str().unwrap().parse().unwrap();
+        let required: u128 = c["requiredInput"].as_str().unwrap().parse().unwrap();
+        assert_eq!(limit + gap, required);
         let id = q["quoteId"].as_str().unwrap();
         let (_, e) = call(
             &api,

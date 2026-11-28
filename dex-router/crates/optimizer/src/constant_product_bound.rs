@@ -31,6 +31,7 @@ enum Scope {
     StandardUniswapV2,
     WithPancakeV2,
     WithVolatilePools,
+    WithConcentratedPools,
 }
 
 /// Bound allocations across retained standard constant-product paths, including
@@ -42,14 +43,14 @@ pub fn evaluate<'a>(
     objective: Objective<'_>,
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
-    let Some((output_rate, input_rate, scope)) =
-        max_path_rate(pools, paths.into_iter().inspect(|_| candidate_paths += 1))
-    else {
+    let exact_out = matches!(&objective, Objective::ExactOut { .. });
+    let Some((output_rate, input_rate, scope)) = max_path_rate(
+        pools,
+        paths.into_iter().inspect(|_| candidate_paths += 1),
+        exact_out,
+    ) else {
         return Ok(None);
     };
-    if scope != Scope::StandardUniswapV2 && matches!(&objective, Objective::ExactOut { .. }) {
-        return Ok(None);
-    }
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
@@ -79,6 +80,7 @@ pub fn evaluate<'a>(
             Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
             Scope::WithPancakeV2 => "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
             Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
+            Scope::WithConcentratedPools => "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -90,6 +92,7 @@ pub fn evaluate<'a>(
 fn max_path_rate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
+    exact_out: bool,
 ) -> Option<(BigUint, BigUint, Scope)> {
     let by_id: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.as_str(), p)).collect();
     if by_id.len() != pools.len() {
@@ -108,50 +111,21 @@ fn max_path_rate<'a>(
             let pool = by_id.get(edge.pool_id.as_str())?;
             if pool.protocol != edge.protocol
                 || pool.token_behavior != "standard"
-                || pool.reserve0.0.is_zero()
-                || pool.reserve1.0.is_zero()
                 || !used.insert(edge.pool_id.as_str())
             {
                 return None;
             }
-            let (fee_factor, fee_denominator) = match pool.protocol.as_str() {
-                v2_swap::PROFILE => {
-                    let state = pool.v2.as_ref()?.swap.as_ref()?;
-                    if state.raw_balance0 != pool.reserve0 || state.raw_balance1 != pool.reserve1 {
-                        return None;
-                    }
-                    (997, 1000)
-                }
-                "pancake-v2" => {
-                    pool.validate().ok()?;
-                    scope = scope.max(Scope::WithPancakeV2);
-                    (
-                        pool.fee_denominator - pool.fee_numerator,
-                        pool.fee_denominator,
-                    )
-                }
-                "aerodrome-v2-volatile" | "velodrome-v2-volatile" => {
-                    pool.validate().ok()?;
-                    scope = Scope::WithVolatilePools;
-                    // The fee is floored in input units, so small swaps can
-                    // keep all their input. Use the undiscounted spot rate.
-                    (1, 1)
-                }
-                _ => return None,
-            };
             if directions
                 .insert(edge.pool_id.as_str(), edge.zero_for_one)
                 .is_some_and(|prior| prior != edge.zero_for_one)
             {
                 return None;
             }
-            let (reserve_in, reserve_out) = if edge.zero_for_one {
-                (&pool.reserve0, &pool.reserve1)
-            } else {
-                (&pool.reserve1, &pool.reserve0)
-            };
-            output_rate *= &reserve_out.0 * fee_factor;
-            input_rate *= &reserve_in.0 * fee_denominator;
+            let (numerator, denominator, edge_scope) =
+                step_rate(pool, edge.zero_for_one, exact_out)?;
+            output_rate *= numerator;
+            input_rate *= denominator;
+            scope = scope.max(edge_scope);
         }
         if best
             .as_ref()
@@ -161,6 +135,73 @@ fn max_path_rate<'a>(
         }
     }
     best.map(|(out, input)| (out, input, scope))
+}
+
+fn step_rate(
+    pool: &Pool,
+    zero_for_one: bool,
+    exact_out: bool,
+) -> Option<(BigUint, BigUint, Scope)> {
+    if matches!(pool.protocol.as_str(), "uniswap-v3" | "pancake-v3") {
+        let price = &pool.v3.as_ref()?.sqrt_price_x96.0;
+        let fee_factor = 1_000_000u64.checked_sub(pool.fee_numerator)?;
+        if price.is_zero() || fee_factor == 0 || pool.fee_denominator != 1_000_000 {
+            return None;
+        }
+        // For each price interval, the unrounded output/input ratio is the
+        // product of its two sqrt prices (or its reciprocal). Each interval
+        // moves away from the starting rate, and fees/rounding lower output.
+        let price_squared = price * price;
+        let scale = BigUint::one() << 192usize;
+        let (output, input) = if zero_for_one {
+            (price_squared, scale)
+        } else {
+            (scale, price_squared)
+        };
+        return Some((
+            output * fee_factor,
+            input * 1_000_000u64,
+            Scope::WithConcentratedPools,
+        ));
+    }
+
+    if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
+        return None;
+    }
+    let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
+        v2_swap::PROFILE => {
+            let state = pool.v2.as_ref()?.swap.as_ref()?;
+            if state.raw_balance0 != pool.reserve0 || state.raw_balance1 != pool.reserve1 {
+                return None;
+            }
+            (997, 1000, Scope::StandardUniswapV2)
+        }
+        "pancake-v2" if !exact_out => {
+            pool.validate().ok()?;
+            (
+                pool.fee_denominator - pool.fee_numerator,
+                pool.fee_denominator,
+                Scope::WithPancakeV2,
+            )
+        }
+        "aerodrome-v2-volatile" | "velodrome-v2-volatile" if !exact_out => {
+            pool.validate().ok()?;
+            // The fee is floored in input units, so small swaps can
+            // keep all their input. Use the undiscounted spot rate.
+            (1, 1, Scope::WithVolatilePools)
+        }
+        _ => return None,
+    };
+    let (reserve_in, reserve_out) = if zero_for_one {
+        (&pool.reserve0, &pool.reserve1)
+    } else {
+        (&pool.reserve1, &pool.reserve0)
+    };
+    Some((
+        &reserve_out.0 * fee_factor,
+        &reserve_in.0 * fee_denominator,
+        scope,
+    ))
 }
 
 #[cfg(test)]
@@ -260,7 +301,7 @@ mod tests {
         let mut pools = [pool()];
         let forward = [edge(&pools[0], true)];
         let reverse = [edge(&pools[0], false)];
-        assert!(max_path_rate(&pools, [forward.as_slice(), reverse.as_slice()]).is_none());
+        assert!(max_path_rate(&pools, [forward.as_slice(), reverse.as_slice()], false).is_none());
         pools[0]
             .v2
             .as_mut()
@@ -269,7 +310,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .raw_balance0 = "2001".parse().unwrap();
-        assert!(max_path_rate(&pools, [forward.as_slice()]).is_none());
+        assert!(max_path_rate(&pools, [forward.as_slice()], false).is_none());
     }
 
     #[test]
@@ -399,6 +440,82 @@ mod tests {
                 )
                 .unwrap()
                 .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn concentrated_bounds_hold_across_tick_crossings_in_both_directions() {
+        let original: Pool =
+            serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+        let sqrt_price = xone_domain::v3::sqrt_ratio_at_tick(60).unwrap();
+        let price_squared = &sqrt_price * &sqrt_price;
+        let scale = BigUint::one() << 192usize;
+        for protocol in ["uniswap-v3", "pancake-v3"] {
+            let mut pool = original.clone();
+            pool.protocol = protocol.into();
+            pool.adapter_version = xone_domain::protocols::protocol(protocol)
+                .unwrap()
+                .adapter
+                .into();
+            let state = pool.v3.as_mut().unwrap();
+            state.tick = 60;
+            state.sqrt_price_x96 = Amount(sqrt_price.clone());
+            let pools = [pool];
+            for direction in [true, false] {
+                let edges = [edge(&pools[0], direction)];
+                let (numerator, denominator) = if direction {
+                    (&price_squared, &scale)
+                } else {
+                    (&scale, &price_squared)
+                };
+                for amount in [1_000u32, 32_000_000] {
+                    let amount = Amount(amount.into());
+                    let (exact_in, steps_in) = xone_protocol_math::v3::quote_exact_in_with_trace(
+                        &pools[0], &amount, direction,
+                    )
+                    .unwrap();
+                    let (exact_out, steps_out) =
+                        xone_protocol_math::v3::quote_exact_out_with_trace(
+                            &pools[0], &amount, direction,
+                        )
+                        .unwrap();
+                    if amount.0 == BigUint::from(32_000_000u32) {
+                        assert!(steps_in.iter().any(|step| step.crossed_tick.is_some()));
+                        assert!(steps_out.iter().any(|step| step.crossed_tick.is_some()));
+                    }
+                    let upper = evaluate(
+                        &pools,
+                        [edges.as_slice()],
+                        Objective::ExactIn {
+                            input: &amount,
+                            selected_output: &exact_in.amount_out,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        upper.limit_atoms,
+                        (&amount.0 * numerator * 997u16 / (denominator * 1000u16)).to_string()
+                    );
+                    let lower = evaluate(
+                        &pools,
+                        [edges.as_slice()],
+                        Objective::ExactOut {
+                            output: &amount,
+                            selected_input: &exact_out.consumed_in,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let rate_numerator = numerator * 997u16;
+                    let input_for_output = &amount.0 * denominator * 1000u16;
+                    assert_eq!(
+                        lower.limit_atoms,
+                        ((input_for_output + &rate_numerator - BigUint::one()) / rate_numerator)
+                            .to_string()
+                    );
+                }
             }
         }
     }
