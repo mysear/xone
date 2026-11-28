@@ -202,7 +202,19 @@ $('quoteForm').addEventListener('submit',async event=>{
     validateQuoteView(q);
     if(q.estimateOnly!==true)throw new Error('Router 未返回兑换量估算');
     state.estimate=q; modes();renderQuote(q); $('quoteTime').textContent=`${Math.round(performance.now()-started)} ms`; badge('stateBadge','报价成功','ok');
-  } catch(e) {if (seq===state.quoteSeq) {error(e.name==='AbortError'?'计算超时':e.message);$('result').textContent='没有可用估算';badge('stateBadge','报价失败','bad');}}
+  } catch(e) {
+    if (seq!==state.quoteSeq) return;
+    let message=e.name==='AbortError'?'计算超时':e.message;
+    if (e.message==='NO_ROUTE') {
+      const hops=maxHopsInput.value;
+      message=$('quoteKind').value==='EXACT_OUT'
+        ? `当前池图在 ${hops} 跳内找不到满足目标买入量的固定输出路线。可试用 ExactIn（固定输入）。`
+        : `当前池图在 ${hops} 跳内找不到满足卖出数量的路线。`;
+    }
+    error(message);
+    $('result').textContent='没有可用估算';
+    badge('stateBadge','报价失败','bad');
+  }
   finally {if(seq===state.quoteSeq){state.estimating=false;updateExecutionButton();}}
 });
 $('prepareButton').addEventListener('click',async()=>{
@@ -311,9 +323,7 @@ $('flipButton').addEventListener('click',()=>{
   $('maxSell').value='';
   error('');
   let message='方向已切换，请输入新卖出币种的数量（最小单位整数）';
-  if (reverseAmount) message=exactOut
-    ? '方向已切换，按正向预计到账量固定卖出数量'
-    : '方向已切换，请计算反向兑换量';
+  if (reverseAmount) message='方向已切换，按正向预计到账量固定卖出数量';
   else if (exactOut) message='方向已切换，请输入目标买入数量和最大卖出数量';
   invalidate(message);
   if (chain()?.ready) badge('stateBadge','可报价','ok');
