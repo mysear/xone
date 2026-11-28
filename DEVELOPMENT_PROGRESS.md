@@ -607,6 +607,8 @@
 
 - Avalanche C-Chain 高度 100,869,613 的 Uniswap V3 创建事件通过 Go 原生读取与离线归档回放。交易索引 2、日志索引 6 对应新池 `0xbfb8a72d418fa1fb10f8bfe984435f9cb50c749c`。后继高度 100,869,622 的 SAE 承诺覆盖 100,869,613–100,869,614 及两块完整的 11 条回执。定向竞态测试通过，并拒绝缺失后继头的样本。 [原生回放测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
 
+- Avalanche 常规进程选用单独结算的创建块 99,588,982。官方 RPC 与 QuickNode 在后继高度 99,588,990 的 SAE 承诺下验证创建块，创建前的扩容请求返回 404，发现与 owner 游标均为 2，扩容后以代次 2、游标 3 发布两个池。常规 Router 双向报价只命中新池 `0x7d506d88edcd094e955a444a2c6470ccb3638b04`，以 1,000,000 单位输入正向得 885,545，反向得 980,085，与两源同块 QuoterV2 一致。用 `--case avalanche` 复验。多区块结算窗口中的中间块仍缺可用于状态读取的承诺。 [常规进程验收](integration/tools/acceptance/r02_public_factory_process.py)
+
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
 - 持久在线 scope 的保留作业聚合在预算已经超限或状态损坏时必须立即返回 `ErrBudget`，不能依赖无符号减法得到可用余量。

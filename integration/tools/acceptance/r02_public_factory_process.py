@@ -41,6 +41,7 @@ class FactoryCase:
     sell_amount: str = '1000000000000000'
     admitted_pool_count: int = 1
     receipts_mode: str = 'bulk-auto'
+    settlement_heads: tuple[int, int] | None = None
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -53,6 +54,8 @@ UNISWAP_V3_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
 UNISWAP_V3_FACTORY_CODE = 'fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572'
 ARBITRUM_WETH = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1'
 ARBITRUM_CREATION = '0x823605fdcc937f96263c7608943f2f7baf52c2546ff0585447d1bdcdb50f4e04'
+AVALANCHE_FACTORY = '0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad'
+AVALANCHE_CREATION = '0xd4c8000698e4051df7b50773c5e5ea7012ea935fbe4a7ec6c44509bab2d5d60a'
 PANCAKE_V2_FACTORY = '0xca143ce32fe78f1f7019d7d551a6402fc5350c73'
 PANCAKE_V2_PAIR_CODE = 'ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7'
 BSC_WBNB = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c'
@@ -187,6 +190,32 @@ CASES = {
         sell_amount='1000000000000', forward_amount='75621359558992901', reverse_amount='910186316031',
         # BlastAPI exposes individual receipts and rejects eth_getBlockReceipts.
         receipts_mode='per-tx',
+    ),
+    'avalanche': FactoryCase(
+        chain='evm:43114', genesis='0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b',
+        sources=('https://api.avax.network/ext/bc/C/rpc',
+                 'https://docs-demo.avalanche-mainnet.quiknode.pro/ext/bc/C/rpc'),
+        creation_height=99588982, creation_hash=AVALANCHE_CREATION,
+        probe_height=99588981, probe_hash='0x88f0425f2c9332d15180c0c35afee843a402a6782006c49298c6520edec330a3',
+        quote_height=99588982, quote_hash=AVALANCHE_CREATION,
+        factory=dict(address=AVALANCHE_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-avalanche-original',
+                     factory_code_sha256='8e2e7189ed878d23159e2f650684b91220a4a69e433c59cf298653302b813b1b',
+                     since=0, max_initialized_ticks=128, max_steps=256,
+                     pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
+        static_pool=dict(id='0x02312d3db9135b0a3ee43f791f594a433bc8f358', protocol='uniswap-v3',
+                         token0='0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e',
+                         token1='0xc891eb4cbdeff6e073e859e987815ed1505c2acd',
+                         fee_numerator=3000, fee_denominator=1000000,
+                         v3=dict(expected_factory=AVALANCHE_FACTORY, tick_word_radius=0,
+                                 max_initialized_ticks=128, max_steps=256,
+                                 expected_code_sha256='8be9d48f4653f6db03e40e9f4207d78c51991ef4977389b142769b81a73ffafd')),
+        new_pool='0x7d506d88edcd094e955a444a2c6470ccb3638b04',
+        base_token='0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7',
+        new_token='0xc891eb4cbdeff6e073e859e987815ed1505c2acd',
+        # Both RPC sources agree on the QuoterV2 amounts at the creation block.
+        sell_amount='1000000', forward_amount='885545', reverse_amount='980085',
+        receipts_mode='per-tx',
+        settlement_heads=(99588989, 99588990),
     ),
     'bsc-single-source': FactoryCase(
         chain='evm:56', genesis='0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b',
@@ -345,7 +374,8 @@ def quote(router, token, case, sell, buy, amount, expected):
 
 def run(out, parser_binary, router_binary, case=CASES['ethereum']):
     token = secrets.token_urlsafe(32)
-    height = case.creation_height - 1
+    baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
+    height = baseline_tip
     parser_port, router_port = free_port(), free_port()
     parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
     prefix = f'{parser}/internal/chains/{case.chain}'
@@ -386,7 +416,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         absent = read_http(scope_url, token, dict(pool_ids=[case.new_pool], expected_online_generation=1))
         require(absent['status'] == 404 and absent['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG',
                 'FACTORY_POOL_ACCEPTED_BEFORE_CREATION')
-        height = case.creation_height
+        height = admission_tip
         admitted = wait(owner, source_status, token, lambda state:
                         state.get('catalog', {}).get('ready')
                         and state['catalog']['pool_count'] == case.admitted_pool_count
@@ -407,7 +437,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
         router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
         quote_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
-        height = case.quote_height
+        height = admission_tip if case.settlement_heads else case.quote_height
         options = wait(quote_process, router + '/v1/quote-options', token, lambda state: any(
             chain['ready'] and chain['snapshotRef']['block']['hash'] == case.quote_hash
             and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
