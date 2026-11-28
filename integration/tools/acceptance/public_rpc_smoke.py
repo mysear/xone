@@ -191,8 +191,9 @@ def probe_owner_chain(base, target):
     pool["id"] = probe["pool"]
     identity = dict(expected_factory=probe["factory"], expected_code_sha256=probe["runtime_sha256"])
     if pool["protocol"] == "uniswap-v3":
-        # Base's pinned RPC pair rate-limits requests and caps free batches at three calls.
-        batch_size = 1 if target["chain_key"] == "evm:8453" else 16
+        # Free endpoints impose different batch limits. Polygon's dRPC witness
+        # rejects batches above ten, including on failover from PublicNode.
+        batch_size = {"evm:8453": 1, "evm:137": 10}.get(target["chain_key"], 16)
         pool["v3"] = dict(identity, tick_word_radius=0, tick_read_concurrency=4, tick_read_batch_size=batch_size,
                           max_initialized_ticks=256, max_steps=8192)
     elif pool["protocol"] == "pancake-v2":

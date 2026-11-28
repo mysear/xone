@@ -131,7 +131,8 @@ class PublicPoolProbe(unittest.TestCase):
                 self.assertEqual(chain["confirmation_tag"], "finalized")
                 if pool["protocol"] == "uniswap-v3":
                     self.assertEqual(pool["v3"]["tick_read_concurrency"], 4)
-                    self.assertEqual(pool["v3"]["tick_read_batch_size"], 1 if chain["key"] == "evm:8453" else 16)
+                    expected_batch = {"evm:8453": 1, "evm:137": 10}.get(chain["key"], 16)
+                    self.assertEqual(pool["v3"]["tick_read_batch_size"], expected_batch)
 
     def test_pool_from_different_chain_cannot_match_by_address(self):
         chain = {"pools": [{"id": "pool", "token0": "a", "token1": "b", "protocol": "pancake-v2"}]}
