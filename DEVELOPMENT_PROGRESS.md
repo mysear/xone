@@ -580,6 +580,8 @@
 - 独立探测与锚点复核均在观察票据落盘后发布能力。上游历史子预算超时仍记入报告，在线验证及同次观察的归档回收可以继续。注入探测和锚点票据写入失败均撤下当前能力，竞态回归确认完成票据写入前不发布新能力，正常双端点四轮归档及基线责任继承通过复验。
 - 固定高度锚点复核为仍可用的端点分配剩余请求时间。首端点挂起时，同一总预算内仍可从备端点核对块号和哈希。回归确认超时端点退出锚点资格，备端点继续可用，归档失败仍中止本次复核。
 - 本轮公开双源回归在 54.9 秒内完成，将重连前高度 26,511,591 补齐至 26,511,594。两源重建三个目标块的头、交易根和回执根。限制补齐窗口的负对照报告同一历史缺口。
+- 在 Ethereum 高度 26,514,149，PublicNode 与 dRPC 分别通过正常目录运行时核对完整区块和 352 条回执，发现同一条 Uniswap V3 `PoolCreated`（交易索引 51、日志索引 143）。池 `0x8ea98d30f1af4d5f5fdf27db81dee9a2bcebf76b` 的费率参数为 100，tick spacing 为 1。发现后目录保持未就绪。两源分别核对固定块上的工厂成员、池代码及状态后才发布，并在重开 Pebble 后从留存证明重新验收。两源得出相同的候选 ID、状态摘要和池运行时代码摘要。
+- 在 `chain-parser-go` 运行 `XONE_PUBLIC_EVM_FACTORY=1 go test -timeout=5m -count=1 -v ./internal/service -run '^TestPublicEthereumFactoryAdmission$'` 可复验。固定块的创世、头、完整交易和回执也纳入离线竞态回归。双源采集、单池准入及重启已验收。独立故障域、持续吞吐及全工厂矩阵仍待验收。 [双源验收](chain-parser-go/internal/service/catalog_runtime_public_test.go) · [固定块证据](chain-parser-go/test/fixtures/native-catalog-replay/ethereum-26514149.json.gz)
 
 #### 当前迭代目标（R04 恢复预算边界，2026-11-28）
 
