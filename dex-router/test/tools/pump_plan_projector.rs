@@ -108,9 +108,13 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
             q["planHash"] == plan.plan_hash && q["economicPolicyHash"] == plan.economic_policy_hash,
             "PUMP_PROJECT_PLAN_BINDING",
         )?;
-        let request_hash = hash(
-            &json!({"request":request,"view_id":q["quoteViewId"],"policy":q["economicPolicyHash"],"engine":"xone-router/0.1"}),
-        )?;
+        let request_hash = hash(&json!({
+            "request": request,
+            "view_id": q["quoteViewId"],
+            "policy": q["economicPolicyHash"],
+            "engine": "xone-router/0.1",
+            "candidate_search": xone_routing::EXACT_IN_SEARCH_STRATEGY,
+        }))?;
         require(
             q["requestHash"] == request_hash,
             "PUMP_PROJECT_REQUEST_HASH",
