@@ -12,8 +12,8 @@ pub fn supports_classic_profile(protocol: &str) -> bool {
             | "raydium-clmm-bitmap"
             | "raydium-clmm-custom-seed"
             | "raydium-clmm-dynamic"
-            | LIMIT_ORDERS_PROFILE
             | ADVANCED_PROFILE
+            | LIMIT_ORDERS_PROFILE
     )
 }
 pub const PROGRAM_DATA: &str = "HzD2cCXXT3UQNjMMY6kDv9w6gZ9qquSdfoGXrLL3LXx";
@@ -868,14 +868,12 @@ impl RaydiumCLMMState {
 }
 
 impl RaydiumCLMMState {
-    /// Original 512-bit extension ordering, including negative whole-group boundaries.
-    pub fn array_initialized(&self, index: i32) -> Result<bool> {
+    fn array_bit(&self, index: i32) -> Result<(Option<bool>, usize)> {
         if self.bitmap.len() != 16 || self.tick_spacing == 0 || self.tick_spacing > 1000 {
             return Err(err("RAYCLMM_BITMAP_WIDTH"));
         }
         if (-512..=511).contains(&index) {
-            let bit = (index + 512) as usize;
-            return Ok(self.bitmap[bit / 64] & (1u64 << (bit % 64)) != 0);
+            return Ok((None, (index + 512) as usize));
         }
         let e = self
             .bitmap_extension
@@ -887,14 +885,35 @@ impl RaydiumCLMMState {
         if !(-7680..=7679).contains(&index) {
             return Err(err("RAYCLMM_ARRAY_INDEX"));
         }
-        let (words, offset) = if index >= 512 {
-            (&e.positive, index - 512)
+        // Negative ranges are stored from -1024..=-513 outward in blocks of 512.
+        let (positive, offset) = if index >= 512 {
+            (true, index - 512)
         } else {
             let group = (-index - 1) / 512 - 1;
             let bit = index + (group + 2) * 512;
-            (&e.negative, group * 512 + bit)
+            (false, group * 512 + bit)
         };
-        let offset = offset as usize;
+        Ok((Some(positive), offset as usize))
+    }
+
+    pub fn array_initialized(&self, index: i32) -> Result<bool> {
+        let (extension, offset) = self.array_bit(index)?;
+        let words = match (&self.bitmap_extension, extension) {
+            (Some(e), Some(true)) => &e.positive,
+            (Some(e), Some(false)) => &e.negative,
+            _ => &self.bitmap,
+        };
         Ok(words[offset / 64] & (1u64 << (offset % 64)) != 0)
+    }
+
+    pub fn clear_array_bit(&mut self, index: i32) -> Result<()> {
+        let (extension, offset) = self.array_bit(index)?;
+        let words = match (&mut self.bitmap_extension, extension) {
+            (Some(e), Some(true)) => &mut e.positive,
+            (Some(e), Some(false)) => &mut e.negative,
+            _ => &mut self.bitmap,
+        };
+        words[offset / 64] &= !(1u64 << (offset % 64));
+        Ok(())
     }
 }

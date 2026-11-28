@@ -1,7 +1,7 @@
 mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
-pub use evm_preparation::EvmPreparationConfig;
+pub use evm_preparation::{EvmPreparationConfig, InfinityExecutionConfig, V4ExecutionConfig};
 mod lfj;
 mod meteora;
 mod pancake_bsc_lm;
@@ -64,6 +64,8 @@ pub struct Journal {
     pub kafka: Kafka,
     pub transport: String,
     pub source_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoint_peer_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_auth_tokens: BTreeMap<String, String>,
     pub poll_interval_ms: u64,
@@ -80,6 +82,11 @@ pub struct Api {
     pub listen: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub v4_execution: BTreeMap<String, evm_preparation::V4ExecutionConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub infinity_execution:
+        BTreeMap<String, BTreeMap<String, evm_preparation::InfinityExecutionConfig>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -117,6 +124,10 @@ config_struct!(Routing {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evm_cancun_verified_chain: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evm_cancun_verified_rpc_state: bool,
     #[serde(default, skip_serializing_if = "simulation_zero_usize")]
     pub candidate_cost_max_plans: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -783,6 +794,39 @@ impl Config {
                 return Err(err("EVM_PREPARATION_CONFIG"));
             }
         }
+        for (chain, execution) in &self.api.v4_execution {
+            execution.validate()?;
+            if expected != "dex-router"
+                || !chain.starts_with("evm:")
+                || !self.chains.iter().any(|c| {
+                    &c.key == chain
+                        && c.rpc_urls.len() == 1
+                        && c.genesis_hash
+                            .strip_prefix("0x")
+                            .is_some_and(evm_preparation::valid_digest)
+                })
+            {
+                return Err(err("V4_EXECUTION_CONFIG"));
+            }
+        }
+        for (chain, managers) in &self.api.infinity_execution {
+            if expected != "dex-router"
+                || !chain.starts_with("evm:")
+                || !(1..=128).contains(&managers.len())
+                || !self.chains.iter().any(|c| {
+                    &c.key == chain
+                        && c.rpc_urls.len() == 1
+                        && c.genesis_hash
+                            .strip_prefix("0x")
+                            .is_some_and(evm_preparation::valid_digest)
+                })
+            {
+                return Err(err("INFINITY_EXECUTION_CONFIG"));
+            }
+            for (manager, execution) in managers {
+                execution.validate(manager)?;
+            }
+        }
         let s = &self.startup;
         let h = &self.history;
         if s.mode != "HEAD_FIRST"
@@ -805,6 +849,27 @@ impl Config {
             return Err(fail());
         }
         let j = &self.journal;
+        if !j.checkpoint_peer_urls.is_empty() {
+            if expected != "dex-router"
+                || j.transport != "kafka"
+                || j.checkpoint_peer_urls.len() > 8
+            {
+                return Err(err("CHECKPOINT_PEER_CONFIG_INVALID"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for url in &j.checkpoint_peer_urls {
+                if checkpoint_store::validate_base_url(url, j.kafka.allow_plaintext_development)
+                    .is_err()
+                    || !seen.insert(url)
+                    || !j.source_auth_tokens.get(url).is_some_and(|token| {
+                        (24..=8192).contains(&token.len())
+                            && token.bytes().all(|c| c.is_ascii_graphic())
+                    })
+                {
+                    return Err(err("CHECKPOINT_PEER_CONFIG_INVALID"));
+                }
+            }
+        }
         if let Some(store) = &j.checkpoint_store {
             store.validate()?;
             if store
@@ -933,6 +998,19 @@ impl Config {
                 || sim.native_valuation.is_none()
                 || sim.candidate_cost_max_plans > 16
                 || r.max_splits > 2)
+        {
+            return Err(fail());
+        }
+        if sim.evm_cancun_verified_rpc_state && sim.evm_cancun_verified_chain.is_empty() {
+            return Err(fail());
+        }
+        if !sim.evm_cancun_verified_chain.is_empty()
+            && (expected != "dex-router"
+                || sim.backend != "revm-fixture"
+                || !sim.evm_cancun_verified_chain.starts_with("evm:")
+                || !self.chains.iter().any(|chain| {
+                    chain.key == sim.evm_cancun_verified_chain && !chain.rpc_urls.is_empty()
+                }))
         {
             return Err(fail());
         }
