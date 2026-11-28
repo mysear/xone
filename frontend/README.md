@@ -33,6 +33,18 @@ python3 integration/tools/acceptance/evm_quote_playground.py --port 18080
 
 用 `?api=http%3A%2F%2F127.0.0.1%3A18080` 打开前端。选择 `evm:1`，以 USDC 最小单位 `100000000` 卖出给 DAI，最大跳数设为 2，计算兑换量可以查看经过 WETH 的两跳路线。池表显示各链快照的区块及时间。
 
+池表按所选链展示 Router 在该固定区块发布的池。联调实例共加载 12 个历史样本池。
+
+| 链 | 池数 | 协议 |
+| --- | ---: | --- |
+| Base (`evm:8453`) | 3 | Uniswap V3、Aerodrome V2、Aerodrome Slipstream |
+| Ethereum (`evm:1`) | 3 | Uniswap V2（2 池）、Uniswap V3 |
+| OP Mainnet (`evm:10`) | 2 | Uniswap V3、Velodrome V2 |
+| Arbitrum One (`evm:42161`) | 1 | Uniswap V3 |
+| BNB Smart Chain (`evm:56`) | 1 | PancakeSwap V2 |
+| Polygon PoS (`evm:137`) | 1 | Uniswap V3 |
+| Avalanche (`evm:43114`) | 1 | LFJ Liquidity Book V2.1 |
+
 ## CORS
 
 Router 的 `api.cors_allowed_origins` 可配置允许的前端 origin，例如：
