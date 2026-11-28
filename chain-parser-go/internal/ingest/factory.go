@@ -22,6 +22,7 @@ import (
 const (
 	UniswapV2Factory       = "uniswap-v2"
 	UniswapV3Factory       = "uniswap-v3"
+	PancakeV2Factory       = "pancake-v2"
 	V2PairCreatedSignature = "PairCreated(address,address,address,uint256)"
 	V3PoolCreatedSignature = "PoolCreated(address,address,uint24,int24,address)"
 	V2PairCreatedTopic     = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
@@ -161,7 +162,7 @@ func NewFactoryDiscovery(options FactoryOptions) (*FactoryDiscovery, error) {
 	}
 	d := &FactoryDiscovery{options: options, sources: map[string]FactorySource{}, verified: map[string]FactoryCandidate{}, online: map[string]PoolAdmission{}, history: map[string]PoolAdmission{}, floors: map[string]CatalogAnchor{}, revoked: map[string]bool{}}
 	for _, s := range options.Sources {
-		if s.Chain == "" || !factoryAddress(s.Address) || s.ProvenanceID == "" || (s.Version != UniswapV2Factory && s.Version != UniswapV3Factory) || s.Until != 0 && s.Until < s.Since {
+		if s.Chain == "" || !factoryAddress(s.Address) || s.ProvenanceID == "" || (s.Version != UniswapV2Factory && s.Version != UniswapV3Factory && s.Version != PancakeV2Factory) || s.Until != 0 && s.Until < s.Since {
 			return nil, ErrFactorySource
 		}
 		s.Address = strings.ToLower(s.Address)
@@ -391,7 +392,7 @@ func decodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (Factor
 	if err != nil || len(data) != 64 {
 		return c, ErrFactoryEvent
 	}
-	if s.Version == UniswapV2Factory {
+	if s.Version != UniswapV3Factory {
 		c.Pool, err = wordAddress(data[:32])
 		ordinal := new(big.Int).SetBytes(data[32:])
 		if err != nil || ordinal.Sign() <= 0 {

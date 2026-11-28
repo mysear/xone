@@ -213,6 +213,39 @@ func openCatalogFixture(t *testing.T) (*CatalogRuntime, *catalogFixtureState) {
 	}
 	return r, f
 }
+
+func TestCatalogRuntimePancakeV2AdmissionUsesPancakeFee(t *testing.T) {
+	ctx := context.Background()
+	f := catalogFixture(t)
+	f.options.Config.Sources[0].Version = ingest.PancakeV2Factory
+	r, err := OpenCatalogRuntime(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	anchor := ingest.CatalogAnchor{Chain: "evm:1", Height: 10, Hash: runtimeHash("c"), Generation: 1}
+	if err := r.Begin(ctx, anchor, CatalogFence{1, 1, 1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := r.Discover(ctx, ingest.CatalogOnline, f.block(t))
+	if err != nil || len(candidates) != 1 || candidates[0].Version != ingest.PancakeV2Factory || candidates[0].Ordinal != "1" {
+		t.Fatalf("unexpected candidates: %+v, %v", candidates, err)
+	}
+	if err := r.Admit(ctx, ingest.CatalogOnline, candidates); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := r.CatalogSnapshot(ingest.CatalogOnline)
+	if !snapshot.Ready || len(snapshot.Entries) != 1 {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+	entry := snapshot.Entries[0]
+	if entry.Pool.Protocol != "pancake-v2" || entry.Pool.AdapterVersion != "pancake-v2/core-1" ||
+		entry.Pool.FeeNumerator != 25 || entry.Pool.FeeDenominator != 10000 ||
+		entry.Config.FeeNumerator != 25 || entry.Config.FeeDenominator != 10000 {
+		t.Fatalf("incorrect Pancake V2 pool or scope configuration: %+v", entry)
+	}
+}
+
 func TestCatalogRuntimeActualStateImmutableHistoryAndRestart(t *testing.T) {
 	r, f := openCatalogFixture(t)
 	ctx := context.Background()

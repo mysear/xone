@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -86,11 +87,18 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	poolConfig := config.PoolConfig{ID: c.Pool, Protocol: c.Version, Token0: c.Token0, Token1: c.Token1}
 	var templateBinding *V3TemplateBinding
 	data := "0xe6a43905" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:]
-	if c.Version == ingest.UniswapV2Factory {
-		poolConfig.FeeNumerator = 3
-		poolConfig.FeeDenominator = 1000
+	switch c.Version {
+	case ingest.UniswapV2Factory, ingest.PancakeV2Factory:
+		poolConfig.FeeNumerator, poolConfig.FeeDenominator = 3, 1000
+		if c.Version == ingest.PancakeV2Factory {
+			profile, ok := domain.Protocol(c.Version)
+			if !ok || profile.Family != "v2" || profile.FeeDenominator == 0 {
+				return fail(ingest.ErrFactorySource)
+			}
+			poolConfig.FeeNumerator, poolConfig.FeeDenominator = profile.FeeNumerator, profile.FeeDenominator
+		}
 		poolConfig.V2 = &config.V2PoolConfig{ExpectedFactory: c.Factory, ExpectedCodeSHA256: s.PoolCodeSHA256}
-	} else if c.Version == ingest.UniswapV3Factory {
+	case ingest.UniswapV3Factory:
 		data = "0x1698ee82" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:] + fmt.Sprintf("%064x", c.Fee)
 		poolConfig.FeeNumerator = uint64(c.Fee)
 		poolConfig.FeeDenominator = 1000000
@@ -105,10 +113,9 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 				return fail(err)
 			}
 			templateBinding = officialV3Binding(*s.PoolTemplate, deployment, poolSHA)
-
 		}
 		poolConfig.V3 = &config.V3PoolConfig{ExpectedFactory: c.Factory, ExpectedFactoryCodeSHA256: s.FactoryCodeSHA256, ExpectedCodeSHA256: poolSHA, TickWordRadius: s.TickWordRadius, MaxInitializedTicks: s.MaxInitializedTicks, MaxSteps: s.MaxSteps}
-	} else {
+	default:
 		return fail(ingest.ErrFactorySource)
 	}
 	var member string

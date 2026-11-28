@@ -33,7 +33,6 @@ func (p *ProviderProbeConfig) Validate(chain string) error {
 
 // FactoryDeployment pins the original factory ABI version to deployed code.
 // SHA256 fields use the same byte digest convention as the existing adapters.
-// Only the two original Uniswap factory protocols are currently implemented.
 type FactoryDeployment struct {
 	PoolTemplate        *V3PoolTemplateConfig `json:"pool_template,omitempty"`
 	Address             string                `json:"address"`
@@ -74,7 +73,7 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 		}
 		seen[s.Address] = true
 		switch s.Version {
-		case "uniswap-v2":
+		case "uniswap-v2", "pancake-v2":
 			if s.TickWordRadius != 0 || s.MaxInitializedTicks != 0 || s.MaxSteps != 0 {
 				return errors.New("DYNAMIC_CATALOG_VERSION_INVALID")
 			}
