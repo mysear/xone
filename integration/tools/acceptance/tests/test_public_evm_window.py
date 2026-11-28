@@ -1,6 +1,7 @@
 import base64
 import copy
 from contextlib import contextmanager
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -160,7 +161,7 @@ class PublicWindow(unittest.TestCase):
         def owner(*_):
             process = Mock()
             process.poll.return_value = None
-            yield process, read, None
+            yield process, read, BytesIO(b'old-event\n' + b' ' * 2048 + b'latest-parser-error\n')
 
         def check(_target, _chain, snap, _age):
             self.assertEqual(_chain['rpc_urls'], [BSC_STATE_WITNESS, chain['rpc_urls'][1]])
@@ -172,7 +173,17 @@ class PublicWindow(unittest.TestCase):
                 patch('public_evm_window.time.sleep'):
             self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
                              (first, last, records, {'verified': True}))
-        self.assertEqual(events, [('sample', 1), ('check', 1), ('sample', 3)])
+            self.assertEqual(events, [('sample', 1), ('check', 1), ('sample', 3)])
+
+            replaced = copy.deepcopy(last)
+            replaced['reference']['online_generation'] = 2
+            samples = iter((first, replaced))
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY') as raised:
+                capture(Path('parser'), config, {}, Path('/private'), 2, 30)
+            message = str(raised.exception)
+            self.assertIn('start_height=10 start_generation=1 height=12 generation=2', message)
+            self.assertIn('latest-parser-error', message)
+            self.assertNotIn('old-event', message)
 
     def test_bsc_swap_witness_compares_all_event_amounts_and_rejects_foreign_logs(self):
         pool, token0, token1 = ('0x' + value * 40 for value in ('a', 'b', 'c'))

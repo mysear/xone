@@ -164,6 +164,12 @@ def read_journal(read, path, last):
     return records
 
 
+def parser_log_tail(log):
+    size = log.seek(0, 2)
+    log.seek(max(0, size - 2048))
+    return log.read(2048).decode(errors='replace')
+
+
 def capture(binary, config, target, directory, minimum, timeout, require_swaps=False):
     chain, = config['chains']
     witness = state_witness(chain)
@@ -189,9 +195,16 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                 first_check = check_snapshot(target, witness, first, config['startup']['max_baseline_age_ms'])
             distance = current['reference']['journal_seq'] - first['reference']['journal_seq']
             require(0 <= distance <= config['startup']['max_tail_blocks'], 'PUBLIC_WINDOW_TAIL_BOUND')
-            require(current['reference'] == dict(first['reference'], block=current['reference']['block'],
-                                                 journal_seq=current['reference']['journal_seq']),
-                    'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY')
+            if current['reference'] != dict(first['reference'], block=current['reference']['block'],
+                                            journal_seq=current['reference']['journal_seq']):
+                start = first['reference']
+                actual = current['reference']
+                raise ValueError(
+                    f"PUBLIC_WINDOW_JOURNAL_DISCONTINUITY "
+                    f"start_height={start['block']['number_or_slot']} start_generation={start['online_generation']} "
+                    f"height={actual['block']['number_or_slot']} generation={actual['online_generation']} "
+                    f"journal_seq={actual['journal_seq']} {parser_log_tail(log)}"
+                )
             if distance >= minimum and current['reference']['journal_seq'] > checked_sequence:
                 heads.scan()
                 if heads.find(current) is not None:
@@ -203,10 +216,8 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                             for block in (record.get('normalized_facts') or {}).get('blocks', [])):
                         return first, current, records, first_check
             time.sleep(0.6)
-        size = log.seek(0, 2)
-        log.seek(max(0, size - 2048))
         phase = 'startup' if first is None else 'continuous journal'
-        raise RuntimeError(f"public EVM {phase} incomplete (exit {process.poll()}) {log.read().decode(errors='replace')}")
+        raise RuntimeError(f"public EVM {phase} incomplete (exit {process.poll()}) {parser_log_tail(log)}")
 
 
 def verify_replay(decoded, first, last, records, staged):
