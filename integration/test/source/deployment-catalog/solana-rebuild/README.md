@@ -1,5 +1,36 @@
 # Solana 公开来源、构建与原生重放技术契约
 
+## 2026-11-28 固定快照复验
+
+从仓库根目录恢复部署目录和此次采集的文件。账户、Clock 和 ProgramData 来自同一次 finalized RPC 读取。报价和独立原 SBF 执行均使用卖出 1,000,000 个 WSOL 最小单位。
+
+| 池 | Slot | USDC 到账最小单位 |
+| --- | ---: | ---: |
+| Raydium CPMM | 474,982,169 | 70,086 |
+| Raydium CLMM | 474,981,912 | 70,255 |
+| Orca Whirlpools | 474,982,187 | 70,241 |
+
+Raydium CLMM 使用当前 tick 附近三个连续数组。完整窗口的数组 `-26760` 在 tick `-26738` 有挂单，rewards 配置拒绝了该窗口。原程序复演保留完整采集账户。
+
+```sh
+source_dir=integration/test/source/deployment-catalog
+for name in eight-chain-deployments solana-bank-recapture; do
+  tar -xkf "$source_dir/evidence/$name-2026-11-28.tar.gz"
+done
+catalog="$source_dir/recapture-2026-11-28.JK5g7GVQ/catalog.json"
+bank_directory="$source_dir/solana-rebuild/recapture-2026-11-28"
+output=$(mktemp -d "$PWD/integration/artifacts/local/solana-recapture.XXXXXXXX")
+tool=integration/tools/acceptance/r01_public_catalog_solana_process.py
+python3.11 "$tool" run --catalog "$catalog" --bank-directory "$bank_directory" \
+  --clmm-window nearest-three --output "$output"
+for label in cpmm clmm orca; do
+  python3.11 "$tool" verify-recorded --catalog "$catalog" \
+    --bank-directory "$bank_directory" --result "$output/$label/result.json"
+done
+```
+
+`solana-bank-recapture-2026-11-28.tar.gz` 的 SHA-256 为 `22f4bc4c5f749078a3e47276b8237bcef3761385406066c226408bebb2f6d4aa`。这次采集证明上述三个池在受控回放中的 Parser、Router 和原程序一致性。历史共识证明和原有执行银行夹具仍独立验收。
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行

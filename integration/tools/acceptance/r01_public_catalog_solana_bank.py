@@ -28,6 +28,7 @@ WSOL='So11111111111111111111111111111111111111112'
 GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
 READ_METHODS={'getMultipleAccounts','getBlock','getBlockTime','getGenesisHash','minimumLedgerSlot','getFirstAvailableBlock'}
 DEPS=ROOT/'integration/artifacts/local/r01-solana-rebuild/python'
+CATALOG = BASE / 'catalog.json'
 
 
 def verify_runtime_lock(lock):
@@ -137,9 +138,9 @@ def load_reference(ref):
     return json.loads(raw)
 
 
-def capture(protocol,pool_address,output,endpoint):
+def capture(protocol,pool_address,output,endpoint,*,catalog=CATALOG):
     require(len(b58decode(pool_address))==32,'pool-public-key');require(not output.exists(),'capture-destination-exists');output.mkdir(parents=True)
-    row=next(r for r in json.loads((BASE/'catalog.json').read_text())['deployments'] if r['protocol']==protocol)
+    row=next(r for r in json.loads(catalog.read_text())['deployments'] if r['protocol']==protocol)
     genesis=rpc_read(endpoint,'getGenesisHash',[]);(output/'genesis.json').write_text(json.dumps(genesis,indent=2)+'\n');require(genesis['response'].get('result')==GENESIS,'mainnet-genesis')
     discovery=rpc_read(endpoint,'getMultipleAccounts',[[pool_address,TOKEN,MEMO],{'encoding':'base64','commitment':'finalized'}])
     (output/'discovery.json').write_text(json.dumps(discovery,indent=2)+'\n');require('result' in discovery['response'],'rpc-discovery-error:'+str(discovery['response'].get('error')));pool_account=discovery['response']['result']['value'][0];require(pool_account is not None and pool_account['owner']==row['address'],'pool-program-owner')
@@ -173,14 +174,14 @@ def capture(protocol,pool_address,output,endpoint):
     (output/'sourcebank.json').write_text(json.dumps(manifest,indent=2)+'\n');return manifest
 
 
-def validate_capture(manifest):
+def validate_capture(manifest,*,catalog=CATALOG):
     require(manifest.get('schema_version')==1 and manifest.get('bank_kind')=='rpc-account-snapshot-for-local-new-bank','native-sourcebank-required')
     require(verify_rpc_record(load_reference(manifest['genesis']))['response'].get('result')==GENESIS,'capture-genesis')
     snapshot=verify_rpc_record(load_reference(manifest['accounts']));result=snapshot['response']['result'];addresses=snapshot['params'][0];accounts=result['value']
     require(snapshot['method']=='getMultipleAccounts' and len(addresses)==len(accounts) and len(set(addresses))==len(addresses),'snapshot-address-inventory')
     # Authenticate the unmodified original catalog row, including ProgramData and
     # source payload identity. A fixture cannot substitute its own deployment.
-    row=manifest['catalog_row'];trusted=next(r for r in json.loads((BASE/'catalog.json').read_text())['deployments'] if r['id']==row['id'])
+    row=manifest['catalog_row'];trusted=next(r for r in json.loads(catalog.read_text())['deployments'] if r['id']==row['id'])
     require(all(row[k]==trusted[k] for k in ['id','chain','protocol','address','version','chain_key','genesis_hash','anchor','runtime','upgrade']),'catalog-row-substitution')
     require(addresses[:2]==[row['address'],row['upgrade']['programdata']],'snapshot-program-addresses')
     binding_row=copy.deepcopy(row);binding_row['anchor']['height']=result['context']['slot']
@@ -224,10 +225,10 @@ def program_payload(address,mapping,bank_slot):
     return payload
 
 
-def run_native(manifest,amount=1000000,*,minimum_amount_out=1):
+def run_native(manifest,amount=1000000,*,minimum_amount_out=1,catalog=CATALOG):
     require(type(amount) is int and 0<amount<=1000000000,'controlled-swap-amount')
     require(type(minimum_amount_out) is int and 0<=minimum_amount_out<2**64,'controlled-minimum-output-u64')
-    mapping,binding,clock=validate_capture(manifest)
+    mapping,binding,clock=validate_capture(manifest,catalog=catalog)
     LiteSVM,Pubkey,Keypair,Instruction,AccountMeta,Transaction,Account,Clock=native_imports()
     svm=LiteSVM().with_mainnet_features();row=manifest['catalog_row'];pid=Pubkey.from_string(row['address']);pool=manifest['pool'];extras=manifest['extras']
     payload=account_bytes(mapping[row['upgrade']['programdata']])[45:]
@@ -314,14 +315,14 @@ def execution_quantities(manifest,execution):
     return {'pool_gross':gross,'recipient_token_delta':received,'after_chain_fees':None,'mint':pool['mint_b'],'unit':'token-base-units','recipient_token_account':address,'quantity_basis':{'pool_gross':'pool_output_vault_debit_after_pool_fees_before_transfer_or_chain_fees','recipient_token_delta':'actual_recipient_token_account_after_minus_before','after_chain_fees':'unavailable_no_chain_fee_conversion_model'}}
 
 
-def replay_selected_quantities(manifest,selection):
+def replay_selected_quantities(manifest,selection,*,catalog=CATALOG):
     """Finite test ABI projection of a normal Router Plan's selected quantities.
 
     This does not supply or claim a production Router Solana transaction adapter.
     The existing test encoder creates the same program-specific swap instruction
     as the reference replay, with the selected amount and exact minimum output.
     """
-    _,binding,_=validate_capture(manifest);pool=manifest['pool'];row=manifest['catalog_row']
+    _,binding,_=validate_capture(manifest,catalog=catalog);pool=manifest['pool'];row=manifest['catalog_row']
     block=verify_rpc_record(load_reference(manifest['block']))['response']['result']
     expected={'pool':pool['pool'],'program':row['address'],'programdata':row['upgrade']['programdata'],'upgrade_slot':row['upgrade']['slot'],'full_payload_sha256':row['runtime']['sha256'],'sourcebank_slot':binding['observed_context_slot'],'blockhash':block['blockhash'],'mint_in':pool['mint_a'],'mint_out':pool['mint_b'],'zero_for_one':True}
     require(all(selection.get(k)==v for k,v in expected.items()),'selected-plan-fixed-deployment-or-bank-mismatch')
@@ -329,15 +330,15 @@ def replay_selected_quantities(manifest,selection):
     payer=str(Keypair.from_seed(hashlib.sha256(b'R01-public-native-bank-payer').digest()).pubkey());recipient=str(Pubkey.from_bytes(hashlib.sha256(b'R01-distinct-net-recipient').digest()))
     require(selection.get('caller')==payer and selection.get('recipient')==recipient,'selected-plan-actor-mismatch')
     require(selection.get('production_instruction_provided') is False,'test-ABI-projection-authority-required')
-    replay=run_native(manifest,amount=selection['amount_in'],minimum_amount_out=selection['minimum_amount_out'])
+    replay=run_native(manifest,amount=selection['amount_in'],minimum_amount_out=selection['minimum_amount_out'],catalog=catalog)
     case=replay['cases'][1];encoded=base64.b64decode(case['instruction_data_base64'],validate=True)
     require(int.from_bytes(encoded[8:16],'little')==selection['amount_in'] and int.from_bytes(encoded[16:24],'little')==selection['minimum_amount_out'],'selected-quantity-ABI-encoding')
     success=replay['controlled_net_recipient_verified']
     return {'schema_version':1,'selection':selection,'instruction_authority':'existing finite test harness ABI encoder; no production Router transaction adapter','selection_origin_authority':'caller-supplied; process harness separately binds actual normal Router cached Plan evidence','production_router_instruction_execution_verified':False,'production_execution_adapter_claimed':False,'selected_quantities_native_execution_succeeded':success,'quantities':execution_quantities(manifest,replay) if success else None,'execution':replay,'quantity_basis':['pool_gross','recipient_token_delta','after_chain_fees_unavailable'],'historical_original_bank_verified':False}
 
 
-def verify_saved_execution(manifest,evidence):
-    replay=run_native(manifest)
+def verify_saved_execution(manifest,evidence,*,catalog=CATALOG):
+    replay=run_native(manifest,catalog=catalog)
     require(replay==evidence,'saved-native-execution-does-not-match-fresh-replay')
     require(replay['controlled_net_recipient_verified'] and not replay['historical_original_bank_verified'],'native-qualification-scope')
     return {'verified':True,'authority':'fresh-offline-native-execution','controlled_net_recipient_verified':True,'historical_original_bank_verified':False,'evidence_sha256':digest(json.dumps(evidence,sort_keys=True,separators=(',',':')).encode())}
@@ -348,11 +349,14 @@ def main():
     cap=subs.add_parser('capture');cap.add_argument('--protocol',required=True,choices=['raydium-cpmm','raydium-clmm','orca-whirlpools']);cap.add_argument('--pool',required=True);cap.add_argument('--output',type=Path,required=True);cap.add_argument('--endpoint',default='https://api.mainnet-beta.solana.com')
     run=subs.add_parser('run');run.add_argument('--sourcebank',type=Path,required=True);run.add_argument('--output',type=Path,required=True);run.add_argument('--amount',type=int,default=1000000)
     verify=subs.add_parser('verify');verify.add_argument('--sourcebank',type=Path,required=True);verify.add_argument('--evidence',type=Path,required=True)
+    for command in (cap, run, verify):
+        command.add_argument('--catalog', type=Path, default=CATALOG,
+                             help='trusted catalog with the pinned deployment identity')
     args=parser.parse_args()
-    if args.command=='verify':print(json.dumps(verify_saved_execution(json.loads(args.sourcebank.read_text()),json.loads(args.evidence.read_text())),indent=2));return
-    if args.command=='capture':result=capture(args.protocol,args.pool,args.output,args.endpoint);print(json.dumps({'sourcebank':str(args.output/'sourcebank.json'),'binding':result['binding']},indent=2))
+    if args.command=='verify':print(json.dumps(verify_saved_execution(json.loads(args.sourcebank.read_text()),json.loads(args.evidence.read_text()),catalog=args.catalog),indent=2));return
+    if args.command=='capture':result=capture(args.protocol,args.pool,args.output,args.endpoint,catalog=args.catalog);print(json.dumps({'sourcebank':str(args.output/'sourcebank.json'),'binding':result['binding']},indent=2))
     else:
-        result=run_native(json.loads(args.sourcebank.read_text()),args.amount);args.output.write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({k:result[k] for k in ['bank_kind','controlled_net_recipient_verified','historical_original_bank_verified','original_token_cpi_observed']},indent=2))
+        result=run_native(json.loads(args.sourcebank.read_text()),args.amount,catalog=args.catalog);args.output.write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({k:result[k] for k in ['bank_kind','controlled_net_recipient_verified','historical_original_bank_verified','original_token_cpi_observed']},indent=2))
         if not result['controlled_net_recipient_verified']:raise SystemExit(1)
 
 if __name__=='__main__':main()

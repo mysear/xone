@@ -26,23 +26,25 @@ import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
+from r01_public_catalog_solana_bank import CATALOG
 
 CLMM_WINDOWS=('full-captured','nearest-three')
 CHAIN='solana:mainnet-beta'
 FRESHNESS=315360000000
+BANK_DIRECTORY = BASE / 'solana-rebuild'
 SPECS={'cpmm':('cpmm-sourcebank-correct','raydium-cpmm-creator','raydium_cpmm'),
        'clmm':('clmm-sourcebank','raydium-clmm-rewards','raydium_clmm'),
        'orca':('orca-sourcebank','orca-whirlpools-rewards','orca_whirlpool')}
 
 class FixedBankRPC:
-    def __init__(self,label,*,clmm_window='full-captured'):
+    def __init__(self,label,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG):
         require(clmm_window in CLMM_WINDOWS,'unsupported-clmm-window')
         self.clmm_window=clmm_window
         require(label in SPECS,'unsupported-process-case')
         self.label=label;folder,_,_=SPECS[label]
-        self.sourcebank=BASE/'solana-rebuild'/folder/'sourcebank.json'
+        self.sourcebank=bank_directory/folder/'sourcebank.json'
         self.manifest=json.loads(self.sourcebank.read_text())
-        self.accounts,self.binding,self.clock=validate_capture(self.manifest)
+        self.accounts,self.binding,self.clock=validate_capture(self.manifest,catalog=catalog)
         self.slot=self.binding['observed_context_slot']
         self.block=verify_rpc_record(load_reference(self.manifest['block']))['response'].get('result')
         require(isinstance(self.block,dict) and self.block.get('blockhash'),'fixed-bank-block-missing')
@@ -286,9 +288,12 @@ def pin_binary(source,cache):
     return source,{'source':str(source),'archived_identical_bytes':str(target),'path':str(source),'sha256':h,'bytes':len(raw),'source_mtime_ns':source.stat().st_mtime_ns,'mode':'normal-production-binary; no fixture-parser'}
 
 
-def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured'):
+def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG):
     require(not output.exists(),'process-case-output-exists');output.mkdir(parents=True)
-    fixture=FixedBankRPC(label,clmm_window=clmm_window);native_path=BASE/'solana-rebuild'/(label+'-native-execution.json');native=json.loads(native_path.read_text());native_check=verify_saved_execution(fixture.manifest,native)
+    fixture=FixedBankRPC(label,clmm_window=clmm_window,bank_directory=bank_directory,catalog=catalog)
+    native_path=bank_directory/(label+'-native-execution.json')
+    native=json.loads(native_path.read_text())
+    native_check=verify_saved_execution(fixture.manifest,native,catalog=catalog)
     result={'schema_version':3,'tick_window':tick_window_declaration(fixture),'case':label,'authority':'fixed public accounts/Clock/blockhash served read-only to normal Rust parser and normal router over existing http-development journal','sourcebank':str(fixture.sourcebank.relative_to(ROOT)),'sourcebank_sha256':digest(fixture.sourcebank.read_bytes()),'sourcebank_slot':fixture.slot,'clock':fixture.clock,'block':fixture.block,'token_identity':fixture.token_identity(),'native_replay':native_check,'historical_original_bank_verified':False,'current_mainnet_freshness_claimed':False,'normal_process_quote_observed':False,'r01_pool_gross_verified':False,'selected_plan_recipient_token_delta_verified':False,'production_router_instruction_execution_verified':False}
     server=fixture.serve();processes=[];streams=[]
     try:
@@ -340,7 +345,7 @@ def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-c
             result['r01_pool_gross_verified']=comparison['r01_pool_gross_verified']
             if build.get('http_status')==200:
                 raise VerificationError('production-build-now-succeeded-preserve-instructions-for-direct-execution; test-ABI-fallback-not-authorized-for-this-response')
-            projection=replay_selected_quantities(fixture.manifest,selection);result['selected_plan_quantity_replay']=projection
+            projection=replay_selected_quantities(fixture.manifest,selection,catalog=catalog);result['selected_plan_quantity_replay']=projection
             if projection['selected_quantities_native_execution_succeeded']:
                 selected=projection['quantities'];received=selected['recipient_token_delta'];expected=reference_quantities['recipient_token_delta']
                 comparison['quantities']['recipient_token_delta'].update(router_selected_replay_value=received,verified=received==expected,reason='actual selected amount/minOut projected through existing test ABI and executed against original SBF/token programs')
@@ -363,7 +368,8 @@ def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-c
         result['process_exit_codes']=[p.returncode for p in processes]
         result['binary_source_changed_during_case']={alias:digest(Path(record['source']).read_bytes())!=record['sha256'] for alias,record in result.get('binaries',{}).items()}
         if any(result['binary_source_changed_during_case'].values()):result.update(r01_pool_gross_verified=False,selected_plan_recipient_token_delta_verified=False,production_router_instruction_execution_verified=False,error='normal binary changed during case')
-        result['original_account_bytes_and_clock_unchanged']=all(fixture.accounts[k]==v for k,v in validate_capture(fixture.manifest)[0].items())
+        accounts, _, _ = validate_capture(fixture.manifest, catalog=catalog)
+        result['original_account_bytes_and_clock_unchanged'] = fixture.accounts == accounts
         for alias in ['parser','router']:
             path=output/(alias+'.log')
             if path.exists():result[alias+'_log_sha256']=digest(path.read_bytes())
@@ -378,14 +384,14 @@ def recorded_http_body(record):
     return record['body']
 
 
-def verify_recorded_case(record):
+def verify_recorded_case(record,*,bank_directory=BANK_DIRECTORY,catalog=CATALOG):
     """Recheck a recorded normal Plan and freshly replay its selected quantities.
 
     This does not start the Parser/Router again or assert current quote validity.
     Full process reexecution uses run; this command verifies the retained record
     against the unchanged public input and newly executed original native SBF.
     """
-    fixture=FixedBankRPC(record['case'],clmm_window=record.get('tick_window',{}).get('requested_clmm_window','full-captured'))
+    fixture=FixedBankRPC(record['case'],clmm_window=record.get('tick_window',{}).get('requested_clmm_window','full-captured'),bank_directory=bank_directory,catalog=catalog)
     if 'tick_window' in record:require(record['tick_window']==tick_window_declaration(fixture),'recorded-window-declaration-substitution')
     require(record['sourcebank_sha256']==digest(fixture.sourcebank.read_bytes()),'recorded-sourcebank-hash')
     require(record['clock']==fixture.clock and record['block']==fixture.block,'recorded-fixed-bank-substitution')
@@ -397,11 +403,11 @@ def verify_recorded_case(record):
     quote=recorded_http_body(record['normal_quote_response']);evidence=recorded_http_body(record['normal_router_plan_evidence'])
     window_observation=observe_window_scope(fixture,recorded_http_body(record['parser_baseline']),quote)
     if 'window_scope_observation' in record:require(record['window_scope_observation']==window_observation,'recorded-window-scope-substitution')
-    native=json.loads((BASE/'solana-rebuild'/(fixture.label+'-native-execution.json')).read_text())
-    verify_saved_execution(fixture.manifest,native)
+    native=json.loads((bank_directory/(fixture.label+'-native-execution.json')).read_text())
+    verify_saved_execution(fixture.manifest,native,catalog=catalog)
     reference=execution_quantities(fixture.manifest,native);comparison=compare_quote(quote,reference)
     selection=selected_plan_quantities(quote,evidence,fixture,native)
-    projection=replay_selected_quantities(fixture.manifest,selection)
+    projection=replay_selected_quantities(fixture.manifest,selection,catalog=catalog)
     require(projection['selected_quantities_native_execution_succeeded'],'recorded-selected-quantity-native-failure')
     require(projection['execution']==record['selected_plan_quantity_replay']['execution'],'recorded-selected-instruction-or-state-mismatch')
     received=projection['quantities']['recipient_token_delta'];same=received==reference['recipient_token_delta']
@@ -427,17 +433,21 @@ def main():
     run=subs.add_parser('run');run.add_argument('--output',type=Path,required=True);run.add_argument('--labels',nargs='+',choices=list(SPECS),default=list(SPECS));run.add_argument('--parser-bin',type=Path,default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust');run.add_argument('--router-bin',type=Path,default=ROOT/'dex-router/target/debug/dex-router');run.add_argument('--timeout',type=int,default=45)
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
     for command in (prepare,run):command.add_argument('--clmm-window',choices=CLMM_WINDOWS,default='full-captured')
+    for command in (prepare, run, verify):
+        command.add_argument('--bank-directory', type=Path, default=BANK_DIRECTORY)
+        command.add_argument('--catalog', type=Path, default=CATALOG)
     args=parser.parse_args()
-    if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text())),indent=2));return
+    bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
+    if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
     output=args.output.resolve();require(output.is_relative_to(ROOT/'integration/artifacts/local'),'process-output-cache-scope');output.mkdir(parents=True,exist_ok=True)
     if args.command=='prepare':
         for label in SPECS:
-            fixture=FixedBankRPC(label,clmm_window=args.clmm_window);configs=make_configs(fixture,output/label,'http://127.0.0.1:19000',19001,19002,'r01-offline-process-fixture-local-token')
+            fixture=FixedBankRPC(label,clmm_window=args.clmm_window,**bank_inputs);configs=make_configs(fixture,output/label,'http://127.0.0.1:19000',19001,19002,'r01-offline-process-fixture-local-token')
             (output/(label+'-inputs.json')).write_text(json.dumps({'tick_window':tick_window_declaration(fixture),'sourcebank':str(fixture.sourcebank),'fixed_slot':fixture.slot,'clock':fixture.clock,'block':fixture.block,'token_identity':fixture.token_identity(),'pool_config':pool_config(fixture),'normal_configs':configs},indent=2)+'\n')
         print('prepared fixed sourcebank configurations');return
     results=[]
     for label in args.labels:
-        r=run_case(label,output/label,args.parser_bin.resolve(),args.router_bin.resolve(),args.timeout,clmm_window=args.clmm_window);results.append(r)
+        r=run_case(label,output/label,args.parser_bin.resolve(),args.router_bin.resolve(),args.timeout,clmm_window=args.clmm_window,**bank_inputs);results.append(r)
         print(json.dumps({'case':label,'normal_quote_observed':r['normal_process_quote_observed'],'r01_pool_gross_verified':r['r01_pool_gross_verified'],'selected_plan_recipient_token_delta_verified':r['selected_plan_recipient_token_delta_verified'],'error':r.get('error')}),flush=True)
     summary={'schema_version':3,'clmm_window':args.clmm_window,'requested_labels':args.labels,'cases':[{k:r.get(k) for k in ['case','normal_process_quote_observed','r01_pool_gross_verified','selected_plan_recipient_token_delta_verified','production_router_instruction_execution_verified','error']} for r in results],'all_r01_pool_gross_verified':all(r['r01_pool_gross_verified'] for r in results),'all_selected_plan_recipient_token_deltas_verified':all(r['selected_plan_recipient_token_delta_verified'] for r in results),'after_chain_fees':{'quantity_basis':'after_chain_fees_unavailable','used_to_grant_R01_qualification':False},'production_router_solana_transaction_adapter_claimed':False,'historical_original_bank_verified':False,'source_rebuild_match_claimed':False}
     summary['same_normal_binary_freeze']=same_binary_freeze(results)

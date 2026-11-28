@@ -480,6 +480,7 @@
 - Ethereum 在固定高度 26,511,767 加入 DAI/WETH Uniswap V2。独立证明、同块 Go 回执根与常规 Parser/Router 复演通过，原池与 Router 报价均为 165,074,215,811,127,810 个 DAI 最小单位。七链联调发布 12 个池。浏览器与 HTTP 实测留空地址时，100 USDC 经 WETH 两跳兑换 DAI，最大跳数为 1 时返回 `NO_ROUTE`。 [复验证据](integration/test/source/deployment-catalog/README.md#ethereum-daiweth-uniswap-v2-固定块报价)
 - 恢复 Pump Bonding 在 slot 467,957,791 的 Global 和 PumpSwap 在 slot 468,000,909 的 GlobalConfig。两份完整账户均匹配原 SHA-256。固定程序复演重新生成曲线、AMM、迁移、买卖目标及执行银行夹具。Rust Parser 4 项和 Router 14 项专项通过，独立复验通过 AMM 22 步、买入目标 7 步、卖出目标 18 步以及毕业迁移和直接使用新建池的 3 笔交易。原多账户 RPC 响应仍待恢复。
 - Pump Bonding 的验收投影器按实际路由搜索策略重算报价哈希。正常 Parser、PostgreSQL、Kafka 和两个 Router 实测 5 笔报价与原 SBF 执行一致，覆盖 7 类坏账户撤销与后续恢复，以及 Router 重启续接检查点。
+- Raydium CPMM、CLMM 和 Orca 三个主网池已按新 finalized slot 回采、归档并运行正常 Parser、Router 和原 SBF。三组正常报价及保留计划的独立复验通过。CLMM 完整窗口包含挂单，rewards 配置拒绝该窗口，限定为当前 tick 附近三个连续数组后通过。 [复验说明](integration/test/source/deployment-catalog/solana-rebuild/README.md#2026-11-28-固定快照复验)
 - 从另 33 个公开 finalized 区块重放 863 条 Loader Write，恢复 Pump Fee ProgramData（升级 slot 456,132,171）。完整账户和 SBF 均匹配固定摘要。
 - 从公开 finalized RPC 的 137 个区块按区块内交易顺序重放 Loader Write，恢复 Pump Bonding（升级 slot 458,921,440）与 Pump AMM（升级 slot 458,921,517）的 ProgramData。两份完整账户和其中的 SBF 均匹配既有 SHA-256。另保留已核对的 5 份 Program 与 FeeConfig 账户。
 - 恢复 Meteora DLMM 预言机环形缓冲区、未缓存价格与费率边界的原程序证据及两份报价夹具。固定 SBF 执行 25 例，23 例验证实际付款及收款，2 例验证拒绝后账户状态回滚。独立证据检查和 Router 两项差分均通过。
