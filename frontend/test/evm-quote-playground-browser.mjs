@@ -57,6 +57,13 @@ try {
   await page.locator('#error').filter({hasText: '当前币对至少需要 2 跳'}).waitFor();
 
   await page.fill('#maxHops', '2');
+  await page.fill('#amount', '100000000');
+  const smallReverse = await calculate({...reverse, amount: '100000000', hops: 2, status: 404});
+  assert.equal(smallReverse.error, 'NO_ROUTE');
+  const amountHint = page.locator('#error').filter({hasText: '请按当前卖出币种的最小单位填写数量'});
+  assert.doesNotMatch(await amountHint.textContent(), /最大跳数/);
+
+  await page.fill('#amount', reverse.amount);
   const restored = await calculate({...reverse, hops: 2, status: 200});
   assert.equal(restored.estimateOnly, true);
   assert(restored.routes.length > 0);
@@ -75,7 +82,7 @@ try {
   const hint = page.locator('#error');
   await hint.filter({hasText: '当前池图没有支持这对币种和方向的固定输出路线'}).waitFor();
   assert.doesNotMatch(await hint.textContent(), /最大跳数/);
-  console.log('Verified two-hop estimates in both directions and distinct hop-limit and fixed-output hints.');
+  console.log('Verified two-hop estimates in both directions and distinct hop-limit, input amount, and fixed-output hints.');
 } finally {
   await browser.close();
 }

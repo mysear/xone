@@ -210,13 +210,16 @@ $('quoteForm').addEventListener('submit',async event=>{
       const kind=$('quoteKind').value;
       const limit=state.metadata.limits.maxHops;
       const minimum=minimumQuoteHops(chain()?.pools||[], $('sellToken').value, $('buyToken').value, kind, limit);
-      if (kind==='EXACT_OUT' && minimum===null) {
-        message='当前池图没有支持这对币种和方向的固定输出路线。可试用 ExactIn（固定输入）。';
-      } else {
+      if (minimum===null) {
         message=kind==='EXACT_OUT'
-          ? `当前池图在 ${hops} 跳内找不到满足目标买入量的固定输出路线。`
-          : `当前池图在 ${hops} 跳内找不到满足卖出数量的路线。`;
-        if (minimum!==null && minimum>hops) message+=`当前币对至少需要 ${minimum} 跳，可把最大跳数设为 ${minimum} 后重试。`;
+          ? '当前池图没有支持这对币种和方向的固定输出路线。可试用 ExactIn（固定输入）。'
+          : '当前池图没有支持这对币种和方向的固定输入路线。';
+      } else if (minimum>hops) {
+        message=`当前币对至少需要 ${minimum} 跳，可把最大跳数设为 ${minimum} 后重试。`;
+      } else if (kind==='EXACT_OUT') {
+        message='当前路线无法满足目标买入数量。请核对目标买入数量和最大卖出数量。';
+      } else {
+        message='当前路线无法按这个卖出数量报价。请按当前卖出币种的最小单位填写数量。方向互换后，相同整数可能代表不同数量的币。';
       }
     }
     error(message);
