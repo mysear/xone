@@ -1,47 +1,102 @@
 """Normal-process replay must reject unrecorded calls and changed fixed-H identity."""
-import importlib
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
-TOOLS=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(TOOLS))
+from unittest.mock import patch
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import r01_fixed_evm_replay as fixed
+import r01_public_catalog_evm_process as process
+
+AVALANCHE = 'avalanche-getter-anchor.43nmhr50'
+BSC = 'bsc-lm-proof.CnFonFFC'
+
 
 class PublicProcessTests(unittest.TestCase):
-    def module(self):
-        self.assertTrue((TOOLS/'r01_public_catalog_evm_process.py').exists(),'normal EVM process harness missing')
-        return importlib.import_module('r01_public_catalog_evm_process')
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        fixed_archive_dir = fixed.BASE / 'evidence'
+        base = cls.root / fixed.BASE.relative_to(fixed.ROOT)
+        cls.history = base / 'evm-continuation-v2'
+        with patch.multiple(fixed, ROOT=cls.root, BASE=base):
+            for name in ('avalanche-uniswap-v3-101597996.tar.gz', 'bsc-pancake-v3-136166651.tar.gz'):
+                fixed.unpack(fixed_archive_dir / name, fixed.ARCHIVES[name])
+        cls.enterClassContext(patch.object(process, 'ROOT', cls.root))
+
+    def reference(self, path):
+        return {'path': path.relative_to(self.root).as_posix(),
+                'sha256': process.sha256(path.read_bytes())}
 
     def test_family_capability_does_not_promote_lfj_or_velodrome(self):
-        m=self.module()
-        self.assertIsNone(m.normal_profile('lfj-liquidity-book'))
-        self.assertIsNone(m.normal_profile('velodrome-v2'))
-        self.assertEqual(m.normal_profile('uniswap-v3'),'uniswap-v3')
-        self.assertEqual(m.normal_profile('aerodrome-v2'),'aerodrome-v2-volatile')
+        self.assertIsNone(process.normal_profile('lfj-liquidity-book'))
+        self.assertIsNone(process.normal_profile('velodrome-v2'))
+        self.assertEqual(process.normal_profile('uniswap-v3'), 'uniswap-v3')
+        self.assertEqual(process.normal_profile('aerodrome-v2'), 'aerodrome-v2-volatile')
 
     def test_fixed_h_call_refuses_wrong_anchor_and_public_writes(self):
-        m=self.module()
-        root=m.BASE/'avalanche-07';rpc=m.FixedRPC(root,{},[])
-        hash_=rpc.header['hash'];address='0x'+'12'*20
-        self.assertEqual(rpc.dispatch('eth_chainId',[]),'0xa86a')
-        with self.assertRaises(ValueError):rpc.dispatch('eth_sendRawTransaction',['0x12'])
-        with self.assertRaises(ValueError):rpc.dispatch('eth_call',[{'to':address,'data':'0x12345678'},{'blockHash':'0x'+'00'*32,'requireCanonical':True}])
-        with self.assertRaises(ValueError):rpc.dispatch('eth_call',[{'to':address,'data':'0x12345678'},{'blockHash':hash_,'requireCanonical':True}])
+        rpc = process.FixedRPC(self.history / AVALANCHE, {}, [])
+        call = {'to': '0x' + '12' * 20, 'data': '0x12345678'}
+        self.assertEqual(rpc.dispatch('eth_chainId', []), '0xa86a')
+        with self.assertRaisesRegex(ValueError, 'NORMAL_METHOD_NOT_CAPTURED'):
+            rpc.dispatch('eth_sendRawTransaction', ['0x12'])
+        with self.assertRaisesRegex(ValueError, 'NORMAL_WRONG_FIXED_HASH'):
+            rpc.dispatch('eth_call', [call, {'blockHash': '0x' + '00' * 32, 'requireCanonical': True}])
+        with self.assertRaisesRegex(ValueError, 'NORMAL_UNRECORDED_PUBLIC_ABI_CALL'):
+            rpc.dispatch('eth_call', [call, {'blockHash': rpc.header['hash'], 'requireCanonical': True}])
 
     def test_recent_only_endpoint_genesis_failure_keeps_exact_public_fallback(self):
-        m=self.module();rpc=m.FixedRPC(m.BASE/'bsc-06',{},[])
-        self.assertEqual(rpc.dispatch('eth_getBlockByNumber',['0x0',False])['hash'],'0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b')
+        source = self.history / BSC
+        anchor_path = source / 'anchor.json'
+        anchor = process.load_json(anchor_path)
+        original = anchor_path.read_bytes()
+        self.addCleanup(anchor_path.write_bytes, original)
+        shutil.copyfile(self.root / anchor['genesis']['path'], source / 'auxiliary-genesis.json')
+        anchor['genesis'] = self.reference(source / 'genesis.json')
+        failed = process.load_json(source / 'genesis.json')
+        self.assertIn('error', failed['response'])
+        anchor_path.write_text(json.dumps(anchor))
+        rpc = process.FixedRPC(source, {}, [])
+        genesis = rpc.dispatch('eth_getBlockByNumber', ['0x0', False])
+        self.assertEqual(genesis['hash'], '0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b')
 
     def test_preserved_failed_public_attempt_does_not_poison_success_cache(self):
-        m=self.module()
-        capture=m.load_json(m.BASE/'avalanche-uniswap-v3-normal-process-v1/capture.json')
-        self.assertEqual(len(m.captured_calls(capture)),capture['call_count'])
+        source = self.history / AVALANCHE
+        anchor = process.load_json(source / 'anchor.json')['anchor']
+        sample = source / 'deployment-capture-2_cqma8f/1/samples/avalanche-uniswap-v3/04-eth_call.json'
+        record = process.load_json(sample)
+        response = record['response']
+        request = {'id': response['id'], 'method': record['method'], 'params': record['params']}
+        success = source / 'test-success-batch.json'
+        success.write_text(json.dumps({'requests': [request], 'response': [response]}))
+        failed = source / 'test-failed-batch.json'
+        failed.write_text(json.dumps({'requests': [request],
+                                      'response': {'error': {'code': -32000, 'message': 'unavailable'}}}))
+        capture = {'catalog_row': {'anchor': anchor}, 'call_count': 1,
+                   'public_batches': [self.reference(failed), self.reference(success)]}
+        target = request['params'][0]
+        self.assertEqual(process.captured_calls(capture),
+                         {process.call_key(target['to'], target['data']): response['result']})
 
     def test_actual_original_receipts_and_block_projection_remain_bound(self):
-        m=self.module();rpc=m.FixedRPC(m.BASE/'avalanche-07',{},[])
-        block=rpc.dispatch('eth_getBlockByNumber',['finalized',False])
-        self.assertEqual(block['hash'],rpc.header['hash'])
-        self.assertEqual(block['transactions'],[x['hash'] for x in rpc.header['transactions']])
-        with self.assertRaises(ValueError):rpc.dispatch('eth_getBlockByNumber',['0x123',False])
+        source = self.history / AVALANCHE
+        receipts_wire = source / '023-block-receipts.json'
+        shutil.copyfile(receipts_wire, source / 'canonical-native-receipts.json')
+        rpc = process.FixedRPC(source, {}, [])
+        block = rpc.dispatch('eth_getBlockByNumber', ['finalized', False])
+        self.assertEqual(block['hash'], rpc.header['hash'])
+        self.assertEqual(block['transactions'], [tx['hash'] for tx in rpc.header['transactions']])
+        receipts = rpc.dispatch('eth_getBlockReceipts', [block['hash']])
+        self.assertEqual(receipts, process.load_json(receipts_wire)['response']['result'])
+        self.assertEqual([receipt['transactionHash'] for receipt in receipts], block['transactions'])
+        self.assertTrue(all(receipt['blockHash'] == block['hash'] for receipt in receipts))
+        with self.assertRaisesRegex(ValueError, 'NORMAL_UNRECORDED_HEADER'):
+            rpc.dispatch('eth_getBlockByNumber', ['0x123', False])
 
-if __name__=='__main__':unittest.main()
+
+if __name__ == '__main__':
+    unittest.main()
