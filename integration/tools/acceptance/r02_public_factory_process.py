@@ -3,9 +3,10 @@
 
 import argparse
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -455,11 +456,19 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
 
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument('--case', choices=CASES, default='ethereum')
+    args.add_argument('--case', choices=(*CASES, 'bsc'), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     opts = args.parse_args()
+    if opts.case == 'bsc':
+        primary = CASES['bsc-single-source']
+        witness = os.environ.get('XONE_BSC_WITNESS_RPC', '').strip()
+        if not witness or witness in primary.sources:
+            args.error('--case bsc requires a distinct archival XONE_BSC_WITNESS_RPC')
+        case = replace(primary, sources=(*primary.sources, witness))
+    else:
+        case = CASES[opts.case]
     output = Path(tempfile.mkdtemp(prefix='xone-r02-public-factory-'))
     print(f'Acceptance evidence: {output}', flush=True)
-    run(output, opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(), CASES[opts.case])
+    run(output, opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(), case)
     print(f'Passed: {output / "report.json"}')
