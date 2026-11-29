@@ -20,8 +20,8 @@ type forkReader interface {
 }
 
 type settlementForkReader interface {
+	settlementReader
 	Header(context.Context, string) (domain.BlockRef, error)
-	ReadSettlement(context.Context, uint64, domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error)
 }
 
 // recoverFork publishes a revocation barrier before doing bounded rollback and

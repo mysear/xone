@@ -139,6 +139,12 @@ func (f settlementForkFixture) ReadSettlement(_ context.Context, first uint64, h
 	return domain.BlockRef{}, nil, nil, errors.New("MISSING_SETTLEMENT_FIXTURE")
 }
 
+type settlementReadFunc func(context.Context, uint64, domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error)
+
+func (f settlementReadFunc) ReadSettlement(ctx context.Context, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error) {
+	return f(ctx, first, head)
+}
+
 func TestAvalancheBoundedForkRestoresSettledWindows(t *testing.T) {
 	ctx := context.Background()
 	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
@@ -217,6 +223,34 @@ func TestAvalancheBoundedForkRestoresSettledWindows(t *testing.T) {
 	if err != nil || parent.Reference.Block != base.Reference.Block || len(removed) != 3 {
 		t.Fatal(parent.Reference, removed, err)
 	}
+
+	t.Run("timeout retries the same unpublished window", func(t *testing.T) {
+		next := current.Reference.Block
+		next.Number++
+		next.ParentHash, next.Hash = next.Hash, fmt.Sprintf("0x%064x", next.Number+2000)
+		reads := 0
+		reader := settlementReadFunc(func(_ context.Context, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error) {
+			reads++
+			if first != next.Number || head != next {
+				t.Fatalf("retry changed the requested window: %d %v", first, head)
+			}
+			if reads == 1 {
+				return domain.BlockRef{}, nil, nil, context.DeadlineExceeded
+			}
+			facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
+				Blocks: []domain.FactBlock{{Block: next}}}
+			return next, current.Pools, facts, nil
+		})
+		updated, err := s.publishAvalancheSettlement(ctx, chain, current, next, reader, nil)
+		if err != nil || reads != 2 || updated.Reference.Block != next || updated.Reference.JournalSeq != current.Reference.JournalSeq+1 ||
+			updated.Reference.OnlineGeneration != current.Reference.OnlineGeneration {
+			t.Fatal(updated.Reference, reads, err)
+		}
+		records, err := store.Records(current.Reference.JournalSeq, 2)
+		if err != nil || len(records) != 1 || records[0].Kind != "BLOCK_COMMIT" || records[0].Reference != updated.Reference {
+			t.Fatal(records, err)
+		}
+	})
 }
 func TestDeepOrUnconfirmedForkCannotPublishReady(t *testing.T) {
 	for _, mode := range []string{"deep", "disagree", "gap"} {

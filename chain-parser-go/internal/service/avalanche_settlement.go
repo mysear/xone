@@ -16,6 +16,10 @@ import (
 
 const rawSettlementProvider = "settlement-state-from-recorded-rpc/v1"
 
+type settlementReader interface {
+	ReadSettlement(context.Context, uint64, domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error)
+}
+
 func (s *Service) syncAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter *evm.Adapter, selection *RuntimeScopeSelection) error {
 	for current.Reference.Block.Number < head.Number {
 		next, err := s.publishAvalancheSettlement(ctx, chain, current, head, adapter, selection)
@@ -27,7 +31,7 @@ func (s *Service) syncAvalancheSettlement(ctx context.Context, chain config.Chai
 	return ctx.Err()
 }
 
-func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter *evm.Adapter, selection *RuntimeScopeSelection) (domain.Snapshot, error) {
+func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter settlementReader, selection *RuntimeScopeSelection) (domain.Snapshot, error) {
 	writer := s.session(chain.Key)
 	source := ctx
 	if writer != nil {
@@ -45,6 +49,11 @@ func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.C
 	}
 	defer finish()
 	block, pools, facts, err := adapter.ReadSettlement(capture, current.Reference.Block.Number+1, head)
+	if errors.Is(err, context.DeadlineExceeded) && capture.Err() == nil {
+		// Retry the same unpublished window while the owner still has time to
+		// verify it. A new read checks the native proof and both anchors again.
+		block, pools, facts, err = adapter.ReadSettlement(capture, current.Reference.Block.Number+1, head)
+	}
 	if err != nil {
 		return current, err
 	}
