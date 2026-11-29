@@ -3,6 +3,7 @@
 import argparse
 import copy
 from contextlib import contextmanager, ExitStack
+from functools import partial
 import hashlib
 import json
 import os
@@ -34,8 +35,8 @@ V3_MULTICALL = {
 MULTICALL_TICK_LIMIT = 64
 
 
-def rpc(url, method, params):
-    reply = rpc_reply(url, {"id": 1, "jsonrpc": "2.0", "method": method, "params": params}, method)
+def rpc(url, method, params, *, exchange=None):
+    reply = (exchange or rpc_reply)(url, {"id": 1, "jsonrpc": "2.0", "method": method, "params": params}, method)
     if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or type(reply.get("id")) is not int
             or reply["id"] != 1 or reply.get("result") is None or "error" in reply):
         raise ValueError(f"{method} invalid RPC reply {reply.get('error') if isinstance(reply, dict) else 'envelope'}")
@@ -43,40 +44,45 @@ def rpc(url, method, params):
 
 
 def rpc_reply(url, request, method):
+    return json.loads(rpc_wire(url, request, method), object_pairs_hook=pairs)
+
+
+def rpc_wire(url, request, method):
     result = subprocess.run(
         ["curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https",
          "--max-time", "15", "--max-filesize", "4194304", "--compressed",
          "-H", "Content-Type: application/json", "--data-binary", "@-", url],
-        input=json.dumps(request), capture_output=True, text=True, timeout=18)
+        input=json.dumps(request).encode(), capture_output=True, timeout=18)
     if result.returncode:
-        raise ValueError(f"{method} {result.stderr.strip()}")
-    return json.loads(result.stdout, object_pairs_hook=pairs)
+        raise ValueError(f"{method} {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
 
 
-def block_from_provider(target, url, height, *, genesis_by_hash_fallback=False):
+def block_from_provider(target, url, height, *, genesis_by_hash_fallback=False, read=None):
     """Always check genesis on the same endpoint that supplies the block."""
+    read = read or rpc
     if target["family"] == "evm":
-        if rpc(url, "eth_chainId", []) != hex(target["chain_id"]):
+        if read(url, "eth_chainId", []) != hex(target["chain_id"]):
             raise RuntimeError("wrong EVM chain ID")
         try:
-            genesis = rpc(url, "eth_getBlockByNumber", ["0x0", False])
+            genesis = read(url, "eth_getBlockByNumber", ["0x0", False])
         except (ValueError, subprocess.TimeoutExpired):
             if not genesis_by_hash_fallback:
                 raise
-            genesis = rpc(url, "eth_getBlockByHash", [target["genesis_hash"], False])
+            genesis = read(url, "eth_getBlockByHash", [target["genesis_hash"], False])
         if genesis["number"] != "0x0" or genesis["hash"] != target["genesis_hash"]:
             raise RuntimeError("wrong EVM genesis")
-        block = rpc(url, "eth_getBlockByNumber", ["finalized" if height is None else hex(height), False])
+        block = read(url, "eth_getBlockByNumber", ["finalized" if height is None else hex(height), False])
         number, timestamp = int(block["number"], 16), int(block["timestamp"], 16)
         block_hash, parent = block["hash"], block["parentHash"]
         if any(not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", value)
                for value in (block_hash, parent)):
             raise RuntimeError("invalid EVM block hash")
     else:
-        if rpc(url, "getGenesisHash", []) != target["genesis_hash"]:
+        if read(url, "getGenesisHash", []) != target["genesis_hash"]:
             raise RuntimeError("wrong Solana genesis")
-        number = height if height is not None else rpc(url, "getSlot", [{"commitment": "finalized"}])
-        block = rpc(url, "getBlock", [number, SOL_BLOCK])
+        number = height if height is not None else read(url, "getSlot", [{"commitment": "finalized"}])
+        block = read(url, "getBlock", [number, SOL_BLOCK])
         timestamp, block_hash, parent = block["blockTime"], block["blockhash"], block["previousBlockhash"]
     if number <= 0 or timestamp <= 0 or not block_hash or not parent or (height is not None and number != height):
         raise RuntimeError("invalid block reference")
@@ -98,8 +104,8 @@ def check_block(target, urls, expected=None):
     raise RuntimeError(" | ".join(failures) or "empty RPC list")
 
 
-def abi_words(url, pool, selector, height, count):
-    raw = rpc(url, "eth_call", [{"to": pool, "data": selector}, height])
+def abi_words(url, pool, selector, height, count, *, read=None):
+    raw = (read or rpc)(url, "eth_call", [{"to": pool, "data": selector}, height])
     return decode_abi_words(raw, selector, count)
 
 
@@ -109,13 +115,13 @@ def decode_abi_words(raw, selector, count):
     return [int(raw[i:i+64], 16) for i in range(2, len(raw), 64)]
 
 
-def multicall_v3_ticks(url, address, pool, height, selectors):
+def multicall_v3_ticks(url, address, pool, height, selectors, *, read=None):
     # aggregate((address,bytes)[]) returns the execution height and bytes[] in order.
     count = len(selectors)
     offsets = ''.join(f'{32 * (count + 5 * index):064x}' for index in range(count))
     calls = ''.join(f'{int(pool, 16):064x}{64:064x}{36:064x}{selector[2:]:0<128}' for selector in selectors)
     data = f'0x252dba42{32:064x}{count:064x}{offsets}{calls}'
-    raw = rpc(url, 'eth_call', [dict(to=address, data=data), height])
+    raw = (read or rpc)(url, 'eth_call', [dict(to=address, data=data), height])
     values = decode_abi_words(raw, 'Multicall aggregate', 3 + 10 * count)
     if values[:3] != [int(height, 16), 64, count]:
         raise RuntimeError('invalid V3 Multicall execution height or result count')
@@ -129,8 +135,9 @@ def multicall_v3_ticks(url, address, pool, height, selectors):
     return answers
 
 
-def v3_tick_state(url, pool, height, tick, config):
-    spacing, = abi_words(url, pool, "0xd0c93a7c", height, 1)
+def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None):
+    read = read or rpc
+    spacing, = abi_words(url, pool, "0xd0c93a7c", height, 1, read=read)
     if not 0 < spacing < 16384:
         raise RuntimeError("invalid V3 tick spacing")
     center = (tick // spacing) // 256
@@ -141,7 +148,7 @@ def v3_tick_state(url, pool, height, tick, config):
     words, indices, ticks = [], [], []
     for pos in range(center - radius, center + radius + 1):
         selector = "0x5339c296" + f"{pos % (1 << 256):064x}"
-        bitmap, = abi_words(url, pool, selector, height, 1)
+        bitmap, = abi_words(url, pool, selector, height, 1, read=read)
         words.append(dict(word_pos=pos, bitmap=str(bitmap)))
         indices.extend((pos * 256 + bit) * spacing for bit in range(256) if bitmap & (1 << bit))
     if len(indices) > config["max_initialized_ticks"] or any(not -887272 <= index <= 887272 for index in indices):
@@ -149,7 +156,7 @@ def v3_tick_state(url, pool, height, tick, config):
     multicall = config.get('multicall_witness') if indices else None
     if multicall:
         address, expected_digest = V3_MULTICALL[multicall]
-        code = rpc(url, 'eth_getCode', [address, height])
+        code = read(url, 'eth_getCode', [address, height])
         if not isinstance(code, str) or not re.fullmatch(r'0x(?:[0-9a-fA-F]{2})+', code):
             raise RuntimeError('missing Multicall runtime')
         if hashlib.sha256(bytes.fromhex(code[2:])).hexdigest() != expected_digest:
@@ -159,13 +166,13 @@ def v3_tick_state(url, pool, height, tick, config):
         group = indices[offset:offset+batch_size]
         selectors = ["0xf30dba93" + f"{index % (1 << 256):064x}" for index in group]
         if multicall:
-            answers = multicall_v3_ticks(url, address, pool, height, selectors)
+            answers = multicall_v3_ticks(url, address, pool, height, selectors, read=read)
         elif len(group) == 1:
-            answers = [abi_words(url, pool, selectors[0], height, 8)]
+            answers = [abi_words(url, pool, selectors[0], height, 8, read=read)]
         else:
             requests = [dict(id=i, jsonrpc="2.0", method="eth_call", params=[dict(to=pool, data=selector), height])
                         for i, selector in enumerate(selectors, 1)]
-            reply = rpc_reply(url, requests, "V3 tick batch")
+            reply = (exchange or rpc_reply)(url, requests, "V3 tick batch")
             if (not isinstance(reply, list) or len(reply) != len(requests)
                     or any(not isinstance(row, dict) or row.get("jsonrpc") != "2.0" or type(row.get("id")) is not int
                            or "error" in row for row in reply)
@@ -183,44 +190,45 @@ def v3_tick_state(url, pool, height, tick, config):
     return dict(tick_spacing=spacing, tick_words=words, ticks=ticks)
 
 
-def check_public_pool(target, expected=None, urls=None, v3_config=None):
+def check_public_pool(target, expected=None, urls=None, v3_config=None, *, exchange=None):
     """Pin the deployed contracts and read their state on one finalized block."""
     probe = target["public_pool_probe"]
     pool = probe["pool"]
+    read = rpc if exchange is None else partial(rpc, exchange=exchange)
     failures = []
     for url in (urls if urls is not None else target["rpc_urls"]):
         try:
             ref = block_from_provider(target, url, expected["number_or_slot"] if expected else None,
-                                      genesis_by_hash_fallback=expected is not None)
+                                      genesis_by_hash_fallback=expected is not None, read=read)
             if expected is not None and ref != expected:
                 raise RuntimeError(f"parser block differs from {url} at {expected['number_or_slot']}")
             height = hex(ref["number_or_slot"])
-            code = rpc(url, "eth_getCode", [pool, height])
+            code = read(url, "eth_getCode", [pool, height])
             if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
                 raise RuntimeError("missing deployed pool code")
             if hashlib.sha256(bytes.fromhex(code[2:])).hexdigest() != probe["runtime_sha256"]:
                 raise RuntimeError(f"pool runtime differs at {height} on {url}")
             for key, selector in (("token0", "0x0dfe1681"), ("token1", "0xd21220a7"), ("factory", "0xc45a0155")):
-                value, = abi_words(url, pool, selector, height, 1)
+                value, = abi_words(url, pool, selector, height, 1, read=read)
                 if value != int(probe[key], 16):
                     raise RuntimeError(f"pool {key} differs at {height} on {url}")
             if probe["protocol"] in {"pancake-v2", "uniswap-v2-complete"}:
-                r0, r1, stamp = abi_words(url, pool, "0x0902f1ac", height, 3)
+                r0, r1, stamp = abi_words(url, pool, "0x0902f1ac", height, 3, read=read)
                 if r0 >= 1 << 112 or r1 >= 1 << 112 or stamp >= 1 << 32:
                     raise RuntimeError("invalid V2 reserve encoding")
                 state = dict(reserve0=str(r0), reserve1=str(r1))
             elif probe["protocol"] == "uniswap-v3":
-                slot = abi_words(url, pool, "0x3850c7bd", height, 7)
-                liquidity, = abi_words(url, pool, "0x1a686502", height, 1)
+                slot = abi_words(url, pool, "0x3850c7bd", height, 7, read=read)
+                liquidity, = abi_words(url, pool, "0x1a686502", height, 1, read=read)
                 tick = slot[1] - (1 << 256) if slot[1] >= 1 << 255 else slot[1]
                 if not 0 < slot[0] < 1 << 160 or not -887272 <= tick < 887272 or liquidity >= 1 << 128:
                     raise RuntimeError("invalid V3 price, tick or liquidity")
                 state = dict(sqrt_price_x96=str(slot[0]), tick=tick, liquidity=str(liquidity))
                 if v3_config is not None:
-                    state.update(v3_tick_state(url, pool, height, tick, v3_config))
+                    state.update(v3_tick_state(url, pool, height, tick, v3_config, read=read, exchange=exchange))
             else:
                 raise RuntimeError("unsupported public pool probe")
-            closing = rpc(url, "eth_getBlockByNumber", [height, False])
+            closing = read(url, "eth_getBlockByNumber", [height, False])
             if (closing["number"], closing["hash"], closing["parentHash"], int(closing["timestamp"], 16) * 1000) != (
                     height, ref["hash"], ref["parent_hash"], ref["timestamp_ms"]):
                 raise RuntimeError(f"provider changed block at {height} on {url}")
@@ -389,7 +397,7 @@ def check_owners(targets, binary, evm_replay=False):
         return rows
 
 
-def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False):
+def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False, exchange=None):
     project = target["owner"]
     expected = {(p["id"], p["protocol"], p["token0"], p["token1"]) for p in chain["pools"]}
     observed = {(p["pool_id"], p["protocol"], p["token0"], p["token1"]) for p in snapshot["pools"]}
@@ -410,7 +418,7 @@ def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False
                 probe["pool"], probe["protocol"], probe["token0"], probe["token1"]):
             raise ValueError("published pool differs from the public pool probe")
         v3_config = chain["pools"][0].get("v3") if verify_v3_ticks else None
-        row = check_public_pool(target, ref, urls, v3_config=v3_config)
+        row = check_public_pool(target, ref, urls, v3_config=v3_config, exchange=exchange)
         values = pool["v3"] if pool["protocol"] == "uniswap-v3" else pool
         if any(values[key] != observed for key, observed in row["contract_state"].items()):
             raise ValueError("parser pool state differs from the same-block contract reads")

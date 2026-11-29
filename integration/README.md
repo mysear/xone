@@ -62,7 +62,7 @@ make -C integration test
 
 用 `--capture-directory` 指定一个新目录可留存原始响应、Pebble 和 `online-window.json`。在线首末池状态核对完成后，工具先写入快照和连续 journal，再执行离线回放。该目录在回放失败后仍可用于复验。
 
-对已有采集目录使用 `--replay-directory` 可直接重新执行离线验收。指定与采集一致的 `--chain`，追赶和采集参数沿用留存配置。回放验证首末见证引用和完整 journal，在新临时目录通过两个本机端点读取原始归档。
+对已有采集目录使用 `--replay-directory` 可直接重新执行离线验收。指定与采集一致的 `--chain`，追赶和采集参数沿用留存配置。回放验证首末见证引用和完整 journal，在新临时目录通过两个本机端点读取原始归档。新采集在 `online-window.json` 的 `pool_witness_records` 保留首末池状态核对的 RPC 请求、原始响应及 SHA-256。离线按请求顺序重新解码并核对已发布池状态。旧归档继续核对已留存的池状态。
 
 Avalanche 高度 101,689,767–101,689,806 的归档保留了 840 条封存记录。复验会重建 32 个同代提交、2 条 Swap 和连接到后继 finalized 头的 60 个区块头。
 

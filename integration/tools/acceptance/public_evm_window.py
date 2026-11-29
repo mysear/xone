@@ -16,7 +16,8 @@ import urllib.error
 
 from beacon_owner_archive import LIMITS as REPLAY_LIMITS
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
-from public_rpc_smoke import ROOT, V3_MULTICALL, check_snapshot, owner_process, probe_owner_chain, rpc
+from public_rpc_smoke import (ROOT, V3_MULTICALL, check_public_pool, check_snapshot, owner_process,
+                              probe_owner_chain, rpc, rpc_wire)
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
 
 V2_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
@@ -32,6 +33,8 @@ BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 MAX_WINDOW_SECONDS = 1800
 MAX_FINALIZED_ANCESTRY_HEADERS = 128
 MAX_V2_SWAP_WINDOW_BLOCKS = 128
+MAX_POOL_WITNESS_CALLS = 4096
+MAX_POOL_WITNESS_BYTES = 16 << 20
 
 
 def capture_time_key(value):
@@ -221,6 +224,79 @@ def state_witness(chain):
     return dict(chain, rpc_urls=urls)
 
 
+def check_window_pool(target, witness, snapshot, max_age_ms):
+    if not target.get('public_pool_probe'):
+        return check_snapshot(target, witness, snapshot, max_age_ms, verify_v3_ticks=True)
+
+    records = defaultdict(list)
+    total = 0
+
+    def record(url, request, method):
+        nonlocal total
+        entries = records[url]
+        require(len(entries) < MAX_POOL_WITNESS_CALLS, 'PUBLIC_WINDOW_POOL_WITNESS_BUDGET')
+        total += len(canonical(request).encode())
+        require(total <= MAX_POOL_WITNESS_BYTES, 'PUBLIC_WINDOW_POOL_WITNESS_BUDGET')
+        try:
+            raw = rpc_wire(url, request, method)
+        except (ValueError, subprocess.TimeoutExpired):
+            entries.append(dict(request=request, response=None, response_sha256=None))
+            raise
+        total += len(raw)
+        require(total <= MAX_POOL_WITNESS_BYTES, 'PUBLIC_WINDOW_POOL_WITNESS_BUDGET')
+        entries.append(dict(request=request, response=raw.decode('utf-8'), response_sha256=sha(raw)))
+        return json.loads(raw, object_pairs_hook=pairs)
+
+    checked = check_snapshot(target, witness, snapshot, max_age_ms, verify_v3_ticks=True, exchange=record)
+    if records:
+        checked['rpc_records'] = records[checked['rpc']]
+    return checked
+
+
+def verify_pool_witness(target, chain, check, records):
+    witness = state_witness(chain)
+    endpoint = check['rpc']
+    require(endpoint in witness['rpc_urls'] and isinstance(records, list)
+            and 0 < len(records) <= MAX_POOL_WITNESS_CALLS,
+            'PUBLIC_WINDOW_POOL_WITNESS_SOURCE')
+    total = 0
+    for entry in records:
+        require(isinstance(entry, dict) and set(entry) == {'request', 'response', 'response_sha256'},
+                'PUBLIC_WINDOW_POOL_WITNESS_RESPONSE')
+        request = entry['request']
+        total += len(canonical(request).encode())
+        raw = entry['response']
+        if raw is None:
+            require(entry['response_sha256'] is None and isinstance(request, dict)
+                    and request.get('method') == 'eth_getBlockByNumber'
+                    and request.get('params') == ['0x0', False], 'PUBLIC_WINDOW_POOL_WITNESS_UNAVAILABLE')
+        else:
+            require(isinstance(raw, str), 'PUBLIC_WINDOW_POOL_WITNESS_RESPONSE')
+            data = raw.encode()
+            total += len(data)
+            require(entry['response_sha256'] == sha(data), 'PUBLIC_WINDOW_POOL_WITNESS_RESPONSE')
+        require(total <= MAX_POOL_WITNESS_BYTES, 'PUBLIC_WINDOW_POOL_WITNESS_BUDGET')
+
+    seen = 0
+
+    def recorded_reply(url, request, _method):
+        nonlocal seen
+        if url != endpoint or seen == len(records) or records[seen]['request'] != request:
+            raise RuntimeError('PUBLIC_WINDOW_POOL_WITNESS_REQUEST')
+        raw = records[seen]['response']
+        seen += 1
+        if raw is None:
+            raise ValueError('archived genesis lookup unavailable')
+        return json.loads(raw, object_pairs_hook=pairs)
+
+    result = check_public_pool(target, check['block'], [endpoint], witness['pools'][0].get('v3'),
+                               exchange=recorded_reply)
+    result.update(parser=target['owner'], pools=[result['pool']])
+    if result['protocol'] == 'uniswap-v3':
+        result['initialized_ticks'] = len(result['contract_state']['ticks'])
+    require(seen == len(records) and result == check, 'PUBLIC_WINDOW_POOL_WITNESS_PROJECTION')
+
+
 def verify_journal(first, last, records, minimum):
     start = first['reference']
     require(start['journal_seq'] == 1 and len(records) > minimum and records[0]['kind'] == 'ONLINE_BASELINE_COMMIT'
@@ -290,8 +366,7 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                 heads.scan()
                 require(heads.find(first) is not None, 'PUBLIC_WINDOW_INITIAL_FINALIZED_OBSERVATION')
                 deadline = time.monotonic() + timeout
-                first_check = check_snapshot(target, witness, first, config['startup']['max_baseline_age_ms'],
-                                             verify_v3_ticks=True)
+                first_check = check_window_pool(target, witness, first, config['startup']['max_baseline_age_ms'])
             distance = current['reference']['journal_seq'] - first['reference']['journal_seq']
             require(0 <= distance <= config['startup']['max_tail_blocks'], 'PUBLIC_WINDOW_TAIL_BOUND')
             if current['reference'] != dict(first['reference'], block=current['reference']['block'],
@@ -628,6 +703,10 @@ def replay_retained(binary, directory, target, minimum, require_swaps):
         require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key']
                 and check['pool'] == probe['pool'] and check.get('protocol', protocol) == protocol
                 and check['contract_state'] == {key: state[key] for key in fields}, 'PUBLIC_WINDOW_RETAINED_WITNESS')
+    if 'pool_witness_records' in online:
+        first_records, last_records = online['pool_witness_records']
+        verify_pool_witness(target, chain, first_check, first_records)
+        verify_pool_witness(target, chain, last_check, last_records)
     require(not require_swaps or 'swap_witness' in online, 'PUBLIC_WINDOW_SWAP_WITNESS_REQUIRED')
     ancestry = None
     if 'finalized_ancestry_head' in online:
@@ -717,9 +796,13 @@ def main(argv=None):
             first, last, records, first_check, successor = capture(args.go_binary.resolve(), config, target, directory,
                                                                    args.commits, args.window_timeout, args.require_swaps)
             witness = state_witness(chain)
-            last_check = check_snapshot(target, witness, last, config['startup']['max_baseline_age_ms'],
-                                        verify_v3_ticks=True)
+            last_check = check_window_pool(target, witness, last, config['startup']['max_baseline_age_ms'])
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
+            if 'rpc_records' in first_check or 'rpc_records' in last_check:
+                first_records, last_records = first_check.pop('rpc_records'), last_check.pop('rpc_records')
+                verify_pool_witness(target, chain, first_check, first_records)
+                verify_pool_witness(target, chain, last_check, last_records)
+                online['pool_witness_records'] = [first_records, last_records]
             if args.require_swaps:
                 online['swap_witness'], online['swap_witness_observations'] = witness_v2_swaps(target, records)
             ancestry = None

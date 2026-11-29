@@ -15,9 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, ETHEREUM_SWAP_WITNESS, ROOT,
                                OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
-                               NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key, config_for,
+                               NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key, check_window_pool, config_for,
                                main, replay_report, state_witness, verify_journal,
-                               verify_replay, witness_v2_swaps)
+                               verify_pool_witness, verify_replay, witness_v2_swaps)
 
 
 def encoded(value):
@@ -204,6 +204,64 @@ class PublicWindow(unittest.TestCase):
             self.assertEqual(replay.call_args.kwargs['ancestry'], ancestry)
             stored = json.loads((retained / 'online-window.json').read_bytes())
             self.assertEqual(stored['finalized_ancestry_head'], ancestry[1])
+
+    def test_pool_witness_replays_wire_responses_and_rejects_changes(self):
+        target = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']['bsc']
+        _, chain = config_for(target, ['https://one.example', 'https://two.example'])
+        probe = target['public_pool_probe']
+        witness = state_witness(chain)
+        expected = block(10)
+        header = dict(number='0xa', hash=expected['hash'], parentHash=expected['parent_hash'], timestamp='0xa')
+        snap = snapshot(expected, 1)
+        snap['reference']['owner_service'] = target['owner']
+        snap['pools'] = [dict(pool_id=probe['pool'], chain_key=chain['key'], protocol=probe['protocol'],
+                              token0=probe['token0'], token1=probe['token1'], reserve0='17', reserve1='23')]
+        words = {'0x0dfe1681': [int(probe['token0'], 16)], '0xd21220a7': [int(probe['token1'], 16)],
+                 '0xc45a0155': [int(probe['factory'], 16)], '0x0902f1ac': [17, 23, 0]}
+        code = b'\x60\x00'
+        probe['runtime_sha256'] = sha(code)
+
+        def fetch(_url, request, method):
+            params = request['params']
+            if method == 'eth_chainId':
+                value = hex(target['chain_id'])
+            elif method == 'eth_getBlockByNumber' and params[0] == '0x0':
+                raise ValueError('provider requires a block hash for genesis')
+            elif method == 'eth_getBlockByHash':
+                value = dict(number='0x0', hash=target['genesis_hash'])
+            elif method == 'eth_getBlockByNumber':
+                value = header
+            elif method == 'eth_getCode':
+                value = '0x' + code.hex()
+            else:
+                self.assertEqual(method, 'eth_call')
+                value = '0x' + ''.join(f'{word:064x}' for word in words[params[0]['data']])
+            return json.dumps(dict(jsonrpc='2.0', id=request['id'], result=value)).encode() + b'\r\n'
+
+        with patch('public_evm_window.rpc_wire', side_effect=fetch), patch('public_rpc_smoke.time.time', return_value=10):
+            check = check_window_pool(target, witness, snap, 1000)
+        records = check.pop('rpc_records')
+        with patch('public_rpc_smoke.rpc_wire') as upstream:
+            verify_pool_witness(target, chain, check, records)
+            upstream.assert_not_called()
+        self.assertTrue(records[0]['response'].endswith('\r\n'))
+        self.assertIsNone(records[1]['response'])
+
+        changed = copy.deepcopy(records)
+        changed[0]['response'] = changed[0]['response'].strip()
+        with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_POOL_WITNESS_RESPONSE'):
+            verify_pool_witness(target, chain, check, changed)
+        changed = copy.deepcopy(records)
+        changed[1], changed[2] = changed[2], changed[1]
+        with self.assertRaisesRegex(RuntimeError, 'PUBLIC_WINDOW_POOL_WITNESS_REQUEST'):
+            verify_pool_witness(target, chain, check, changed)
+        changed = copy.deepcopy(records)
+        response = json.loads(changed[-2]['response'])
+        response['result'] = '0x' + ''.join(f'{word:064x}' for word in (18, 23, 0))
+        changed[-2]['response'] = json.dumps(response)
+        changed[-2]['response_sha256'] = sha(changed[-2]['response'].encode())
+        with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_POOL_WITNESS_PROJECTION'):
+            verify_pool_witness(target, chain, check, changed)
 
     def test_replay_retained_window_never_starts_an_owner_or_checks_upstream(self):
         target = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']['bsc']
