@@ -23,9 +23,8 @@ class PublicProcessTests(unittest.TestCase):
         fixed_archive_dir = fixed.BASE / 'evidence'
         base = cls.root / fixed.BASE.relative_to(fixed.ROOT)
         cls.history = base / 'evm-continuation-v2'
-        with patch.multiple(fixed, ROOT=cls.root, BASE=base):
-            for name in ('avalanche-uniswap-v3-101597996.tar.gz', 'bsc-pancake-v3-136166651.tar.gz'):
-                fixed.unpack(fixed_archive_dir / name, fixed.ARCHIVES[name])
+        for name in ('avalanche-uniswap-v3-101597996.tar.gz', 'bsc-pancake-v3-136166651.tar.gz'):
+            fixed.unpack(fixed_archive_dir / name, fixed.ARCHIVES[name], workspace=cls.root)
         cls.enterClassContext(patch.object(process, 'ROOT', cls.root))
 
     def reference(self, path):
