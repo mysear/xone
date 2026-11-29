@@ -1,9 +1,6 @@
 """Counterexamples for the R01 Solana deployment and bank boundary."""
 import base64
 import copy
-import hashlib
-import importlib.util
-import json
 from pathlib import Path
 import struct
 import sys
@@ -12,9 +9,11 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import r01_public_catalog_solana_rebuild as subject
+from r01_native_catalog_fixtures import open_archive, read_member
 
-ROOT = TOOLS.parents[2]
-BASE = ROOT / 'integration/test/source/deployment-catalog'
+RECAPTURE_CATALOG = (
+    'integration/test/source/deployment-catalog/recapture-2026-11-28.JK5g7GVQ/catalog.json'
+)
 
 
 def elf(text=b'01234567', rodata=b'hello\x00'):
@@ -81,9 +80,13 @@ class ArtifactComparisonTests(unittest.TestCase):
 class DeploymentBindingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        rows = json.loads((BASE/'catalog.json').read_text())['deployments']
-        cls.row = next(r for r in rows if r['id']=='solana-raydium-cpmm')
-        cls.observation = json.loads((ROOT/cls.row['runtime']['observation']['path']).read_text())
+        with open_archive(
+            'eight-chain-deployments-2026-11-28.tar.gz',
+            'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23',
+        ) as archive:
+            rows = read_member(archive, RECAPTURE_CATALOG)['deployments']
+            cls.row = next(row for row in rows if row['id'] == 'solana-raydium-cpmm')
+            cls.observation = read_member(archive, cls.row['runtime']['observation']['path'])
 
     def test_actual_programdata_and_pda_bind(self):
         result = subject.bind_programdata(self.row, self.observation)
