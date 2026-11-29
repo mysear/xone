@@ -94,7 +94,7 @@ fn fixture_from_bank(bank: &Value, i: usize) -> (SplitPlan, Vec<Pool>, SplitExec
         owner_service: "chain-parser-go".into(),
         owner_assignment_version: 1,
     };
-    let shared = c.get("joined").is_some() || c.get("intermediate").is_some();
+    let shared = c.get("joined").is_some() || c.get("intermediate").is_some() || c["dag"] == true;
     let plan = if exact_out {
         let budget = if shared {
             "100000000000000000000000".parse().unwrap()
@@ -242,6 +242,40 @@ fn shared_prefix_binding_matches_mined_calldata_balances_and_pool_order() {
         let swap = stale[0].v2.as_mut().unwrap().swap.as_mut().unwrap();
         swap.bank_block_number += 1;
         assert!(shared_prefix::validate(&binding, &stale, &executor, &allowed).is_err());
+    }
+}
+
+#[test]
+fn shared_dag_binding_matches_mined_calldata_balances_and_pool_order() {
+    let report = shared_replay_report("dag-bank");
+    let bank = &report["binding"];
+    for i in 0..2 {
+        let (plan, pools, executor, case) = fixture_from_bank(bank, i);
+        let allowed = [executor.target.clone(), executor.router.target.clone()];
+        let binding = shared_dag::bind(&plan, &pools, &executor, &allowed).unwrap();
+        assert_eq!(binding.transaction.data, case["data"]);
+        assert_eq!(binding.sell_amount.to_string(), case["input"]);
+        assert_eq!(binding.buy_amount.to_string(), case["output"]);
+        assert_eq!(binding.max_sell_amount.to_string(), case["budget"]);
+        assert_eq!(binding.min_buy_amount, binding.buy_amount);
+        assert_eq!(binding.intermediate_tokens.len(), 3);
+        assert_eq!(
+            serde_json::json!(binding.step_pools.concat()),
+            case["poolOrder"]
+        );
+        let mut reversed = pools.clone();
+        reversed.reverse();
+        shared_dag::validate(&binding, &reversed, &executor, &allowed).unwrap();
+        assert_eq!(binding.context().chain_key, "evm:1337");
+        let mut tampered = binding.clone();
+        tampered.intermediate_tokens.pop();
+        assert!(shared_dag::validate(&tampered, &pools, &executor, &allowed).is_err());
+        tampered = binding.clone();
+        tampered.step_pools.reverse();
+        assert!(shared_dag::validate(&tampered, &pools, &executor, &allowed).is_err());
+        tampered = binding.clone();
+        tampered.transaction.data = "0x".into();
+        assert!(shared_dag::validate(&tampered, &pools, &executor, &allowed).is_err());
     }
 }
 

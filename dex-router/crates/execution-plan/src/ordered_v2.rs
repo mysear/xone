@@ -1,4 +1,5 @@
 //! Commitment for one call to OrderedV2Split. No runtime/code trust is inferred here.
+pub mod shared_dag;
 pub mod shared_prefix;
 pub mod shared_suffix;
 
