@@ -219,6 +219,8 @@ pub(crate) async fn disclose_shared_comparisons(
     response: &mut Value,
 ) -> Result<()> {
     let mut additional_attempts = 0;
+    let exact_out = matches!(selected, Selection::ExactOut(_));
+    let mut best = None;
     for flow in [SharedFlow::Suffix, SharedFlow::Prefix, SharedFlow::Dag] {
         if let Some(comparison) = compare_shared(
             config,
@@ -231,15 +233,54 @@ pub(crate) async fn disclose_shared_comparisons(
         .await?
         {
             additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
-            let field = match flow {
-                SharedFlow::Suffix => "sharedSuffixComparison",
-                SharedFlow::Prefix => "sharedPrefixComparison",
-                SharedFlow::Dag => "sharedDagComparison",
+            let (field, kind, quality_field) = match flow {
+                SharedFlow::Suffix => ("sharedSuffixComparison", "SHARED_SUFFIX", "sharedSuffix"),
+                SharedFlow::Prefix => ("sharedPrefixComparison", "SHARED_PREFIX", "sharedPrefix"),
+                SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG", "sharedDag"),
             };
+            if comparison["preferred"] == kind {
+                let shared = &comparison["shared"];
+                let parse_amount = |field: &str| -> Result<Amount> {
+                    shared[field]
+                        .as_str()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))
+                };
+                let amount = parse_amount(if exact_out { "input" } else { "output" })?;
+                let score = fee_adjusted_objective(&amount, &parse_amount("feeAtoms")?, exact_out);
+                if best.as_ref().is_none_or(|(current, _)| {
+                    if exact_out {
+                        &score < current
+                    } else {
+                        &score > current
+                    }
+                }) {
+                    let mut choice = json!({
+                        "kind":kind,
+                        "basisPlanHash":comparison["basisPlanHash"],
+                        "candidateHash":comparison["candidateHash"],
+                        "bindingHash":comparison["shared"]["bindingHash"],
+                        "input":comparison["shared"]["input"],
+                        "output":comparison["shared"]["output"],
+                        "objectiveAtoms":comparison["shared"]["objectiveAtoms"],
+                        "feeAtoms":comparison["shared"]["feeAtoms"],
+                        "priceBookHash":comparison["priceBookHash"],
+                        "publicationRevision":comparison["publicationRevision"],
+                        "scope":comparison["scope"],
+                        "steps":selected.response()["quality"][quality_field]["candidate"]["steps"],
+                    });
+                    choice["selectionHash"] = xone_domain::hash(&choice)?.into();
+                    best = Some((score, choice));
+                }
+            }
             response["quality"]["costRanking"][field] = comparison;
         }
     }
-    backend.check_current_prices()
+    backend.check_current_prices()?;
+    if let Some((_, choice)) = best {
+        response["quality"]["costRanking"]["executionSelection"] = choice;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

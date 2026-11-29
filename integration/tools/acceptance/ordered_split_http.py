@@ -394,6 +394,17 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 preferred = ('TIED' if ordered_objective == shared_objective else f'SHARED_{flow.upper()}'
                              if (shared_objective < ordered_objective) == exact_out else 'ORDERED_SPLIT')
                 require(comparison['preferred'] == preferred, 'candidate comparison did not select the best objective')
+                choice = ranking.get('executionSelection')
+                if preferred == f'SHARED_{flow.upper()}':
+                    require(choice['kind'] == preferred and choice['candidateHash'] == candidate['candidateHash']
+                            and choice['bindingHash'] == comparison['shared']['bindingHash']
+                            and choice['objectiveAtoms'] == comparison['shared']['objectiveAtoms'],
+                            'selected shared plan did not carry the audited comparison')
+                    require(choice['selectionHash'] == digest({
+                        key: value for key, value in choice.items() if key != 'selectionHash'
+                    }), 'selected shared plan hash mismatch')
+                else:
+                    require(choice is None, 'ordered split remained preferable')
             path = f"/v1/quotes/{quote['quoteId']}/simulate"
             status, replay = post(path, {candidate_field: candidate['candidateHash']})
             require(status == 200 and replay['verification']['success'], str(replay))
@@ -427,6 +438,22 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             require(built['simulationEvidenceHash'] == digest(replay) and
                     built['buildHash'] == digest({key: value for key, value in built.items() if key != 'buildHash'}),
                     'build or simulation evidence hash mismatch')
+            if compare:
+                chosen = quote['quality']['costRanking'].get('executionSelection')
+                for destination in (path, build_path):
+                    status, invalid = post(destination, {'executionSelectionHash': '0' * 64})
+                    require(status == 422 and invalid['error'] == 'EXECUTION_SELECTION_HASH_MISMATCH', str(invalid))
+                if chosen:
+                    selection_request = {'executionSelectionHash': chosen['selectionHash']}
+                    status, selected_replay = post(path, selection_request)
+                    require(status == 200 and selected_replay['executionSelectionHash'] == chosen['selectionHash']
+                            and selected_replay['transaction'] == replay['transaction']
+                            and selected_replay['bindingHash'] == chosen['bindingHash'], str(selected_replay))
+                    status, selected_build = post(build_path, selection_request)
+                    require(status == 200 and selected_build['executionSelectionHash'] == chosen['selectionHash']
+                            and selected_build['transaction'] == built['transaction']
+                            and selected_build['bindingHash'] == chosen['bindingHash']
+                            and selected_build['simulationEvidenceHash'] == digest(selected_replay), str(selected_build))
             status, invalid = post(build_path, {candidate_field: '0' * 64})
             require(status == 422 and invalid['error'] == mismatch, str(invalid))
             if not compare or flow == 'suffix':

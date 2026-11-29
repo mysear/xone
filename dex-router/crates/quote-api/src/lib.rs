@@ -1339,6 +1339,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,
         "INDEPENDENT_SIMULATION_UNAVAILABLE"
         | "SIMULATION_FAILED"
+        | "EXECUTION_SELECTION_HASH_MISMATCH"
         | "EXECUTION_ADAPTER_UNSUPPORTED"
         | "PREPARATION_RPC_NOT_CONFIGURED"
         | "PREPARATION_SINGLE_POOL_ONLY"
@@ -1482,6 +1483,8 @@ struct BuildRequest {
     shared_prefix_candidate_hash: Option<String>,
     #[serde(default, rename = "sharedDagCandidateHash")]
     shared_dag_candidate_hash: Option<String>,
+    #[serde(default, rename = "executionSelectionHash")]
+    execution_selection_hash: Option<String>,
 }
 
 async fn build_transaction(
@@ -1496,24 +1499,19 @@ async fn build_transaction(
     api.rate_limit().map_err(failure)?;
     let request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
-    if !valid_shared_candidate_request(
+    if !valid_shared_candidate_request([
         request.shared_prefix_candidate_hash.as_deref(),
         request.shared_suffix_candidate_hash.as_deref(),
         request.shared_dag_candidate_hash.as_deref(),
-    ) {
+        request.execution_selection_hash.as_deref(),
+    ]) {
         return Err(failure(err("INVALID_BUILD_REQUEST")));
     }
     if request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some()
+        || request.execution_selection_hash.is_some()
     {
-        let field = if request.shared_dag_candidate_hash.is_some() {
-            "sharedDagCandidateHash"
-        } else if request.shared_prefix_candidate_hash.is_some() {
-            "sharedPrefixCandidateHash"
-        } else {
-            "sharedSuffixCandidateHash"
-        };
         let Json(evidence) = run_simulation(
             &api,
             &id,
@@ -1522,6 +1520,7 @@ async fn build_transaction(
                 shared_suffix_candidate_hash: request.shared_suffix_candidate_hash,
                 shared_prefix_candidate_hash: request.shared_prefix_candidate_hash,
                 shared_dag_candidate_hash: request.shared_dag_candidate_hash,
+                execution_selection_hash: request.execution_selection_hash,
                 ..Default::default()
             },
         )
@@ -1542,7 +1541,16 @@ async fn build_transaction(
             "blockers": ["LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED"],
             "requiresSignature": true, "signed": false, "submitted": false,
         });
-        response[field] = evidence[field].clone();
+        for field in [
+            "sharedDagCandidateHash",
+            "sharedPrefixCandidateHash",
+            "sharedSuffixCandidateHash",
+            "executionSelectionHash",
+        ] {
+            if let Some(value) = evidence.get(field) {
+                response[field] = value.clone();
+            }
+        }
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
         return Ok(Json(response));
     }
@@ -1684,14 +1692,12 @@ struct SimulationRequest {
     shared_prefix_candidate_hash: Option<String>,
     #[serde(default, rename = "sharedDagCandidateHash")]
     shared_dag_candidate_hash: Option<String>,
+    #[serde(default, rename = "executionSelectionHash")]
+    execution_selection_hash: Option<String>,
 }
 
-fn valid_shared_candidate_request(
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-    dag: Option<&str>,
-) -> bool {
-    let mut candidates = [prefix, suffix, dag].into_iter().flatten();
+fn valid_shared_candidate_request(fields: [Option<&str>; 4]) -> bool {
+    let mut candidates = fields.into_iter().flatten();
     candidates.next().is_none_or(valid_candidate_hash) && candidates.next().is_none()
 }
 
@@ -1749,14 +1755,16 @@ async fn simulate_transaction(
             && (simulation_request.check_evm_receipt
                 || simulation_request.signed_evm_transaction.is_some()
                 || simulation_request.signed_op_transaction.is_some())
-        || !valid_shared_candidate_request(
+        || !valid_shared_candidate_request([
             simulation_request.shared_prefix_candidate_hash.as_deref(),
             simulation_request.shared_suffix_candidate_hash.as_deref(),
             simulation_request.shared_dag_candidate_hash.as_deref(),
-        )
+            simulation_request.execution_selection_hash.as_deref(),
+        ])
         || (simulation_request.shared_prefix_candidate_hash.is_some()
             || simulation_request.shared_suffix_candidate_hash.is_some()
-            || simulation_request.shared_dag_candidate_hash.is_some())
+            || simulation_request.shared_dag_candidate_hash.is_some()
+            || simulation_request.execution_selection_hash.is_some())
             && (simulation_request.check_evm_receipt
                 || simulation_request.check_evm_simulation
                 || simulation_request.signed_evm_transaction.is_some()
@@ -1814,7 +1822,7 @@ async fn run_simulation(
     let native_backend = simulation_request
         .check_evm_simulation
         .then(|| backend.clone());
-    let shared_candidate = simulation_request
+    let mut shared_candidate = simulation_request
         .shared_dag_candidate_hash
         .map(local_simulation::SharedCandidate::Dag)
         .or_else(|| {
@@ -1827,15 +1835,42 @@ async fn run_simulation(
                 .shared_suffix_candidate_hash
                 .map(local_simulation::SharedCandidate::Suffix)
         });
+    let execution_selection =
+        if let Some(selection_hash) = simulation_request.execution_selection_hash {
+            let choice = &cached.response()["quality"]["costRanking"]["executionSelection"];
+            let bad = || failure(err("EXECUTION_SELECTION_HASH_MISMATCH"));
+            if choice["selectionHash"].as_str() != Some(selection_hash.as_str()) {
+                return Err(bad());
+            }
+            let hash = choice["candidateHash"].as_str().ok_or_else(bad)?.to_owned();
+            shared_candidate = Some(match choice["kind"].as_str() {
+                Some("SHARED_DAG") => local_simulation::SharedCandidate::Dag(hash),
+                Some("SHARED_PREFIX") => local_simulation::SharedCandidate::Prefix(hash),
+                Some("SHARED_SUFFIX") => local_simulation::SharedCandidate::Suffix(hash),
+                _ => return Err(bad()),
+            });
+            Some((selection_hash, &choice["bindingHash"]))
+        } else {
+            None
+        };
     let executed = if let Some(candidate) = shared_candidate {
         let field = candidate.response_field();
         let digest = candidate.hash().to_owned();
         backend
             .execute_shared(api.config.clone(), cached.clone(), deadline, candidate)
             .await
-            .map(|mut response| {
+            .and_then(|mut response| {
                 response[field] = digest.into();
-                response
+                if let Some((selection_hash, binding_hash)) = execution_selection {
+                    if &response["bindingHash"] != binding_hash {
+                        return Err(local_simulation::Failure::new(
+                            "EXECUTION_SELECTION_HASH_MISMATCH",
+                            "binding",
+                        ));
+                    }
+                    response["executionSelectionHash"] = selection_hash.into();
+                }
+                Ok(response)
             })
     } else if let Some(signed) = simulation_request.signed_evm_transaction {
         backend
