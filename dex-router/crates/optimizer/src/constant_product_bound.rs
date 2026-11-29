@@ -2,7 +2,9 @@ use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
-use xone_domain::{err, lfj, slipstream_context, v2_swap, Amount, Pool, Result};
+use xone_domain::{
+    err, lfj, pancake_bsc_lm, pancake_lm, slipstream_context, v2_swap, Amount, Pool, Result,
+};
 use xone_routing::Edge;
 
 pub enum Objective<'a> {
@@ -32,6 +34,7 @@ enum Scope {
     WithPancakeV2,
     WithVolatilePools,
     WithConcentratedPools,
+    WithPancakeLm,
     WithSlipstream,
     WithLfj,
 }
@@ -83,6 +86,7 @@ pub fn evaluate<'a>(
             Scope::WithPancakeV2 => "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
             Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
             Scope::WithConcentratedPools => "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT",
+            Scope::WithPancakeLm => "RETAINED_SUPPORTED_PATHS_INCLUDING_PANCAKE_LM_AT_SNAPSHOT",
             Scope::WithSlipstream => "RETAINED_SUPPORTED_PATHS_INCLUDING_SLIPSTREAM_AT_SNAPSHOT",
             Scope::WithLfj => "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT",
         },
@@ -150,23 +154,29 @@ fn step_rate(
     exact_out: bool,
 ) -> Option<(BigUint, BigUint, Scope)> {
     let concentrated = match pool.protocol.as_str() {
-        "uniswap-v3" | "pancake-v3" if pool.fee_denominator == 1_000_000 => Some((
-            &pool.v3.as_ref()?.sqrt_price_x96.0,
-            1_000_000u64.checked_sub(pool.fee_numerator)?,
-            1_000_000u64,
-            Scope::WithConcentratedPools,
+        "uniswap-v3" | "pancake-v3" => Some((pool.v3.as_ref()?, Scope::WithConcentratedPools)),
+        pancake_lm::PROFILE => Some((&pool.pancake_lm.as_ref()?.core, Scope::WithPancakeLm)),
+        pancake_bsc_lm::PROFILE => Some((
+            &pool.pancake_bsc_lm.as_ref()?.ledger.core,
+            Scope::WithPancakeLm,
         )),
-        // The fee module may vary the nonnegative fee with origin or state.
-        // The undiscounted rate bounds every admitted fee and split order.
         slipstream_context::PROFILE => Some((
-            &pool.slipstream_context.as_ref()?.core.sqrt_price_x96.0,
-            1,
-            1,
+            &pool.slipstream_context.as_ref()?.core,
             Scope::WithSlipstream,
         )),
         _ => None,
     };
-    if let Some((price, fee_factor, fee_denominator, scope)) = concentrated {
+    if let Some((core, scope)) = concentrated {
+        let price = &core.sqrt_price_x96.0;
+        let (fee_factor, fee_denominator) = if scope == Scope::WithSlipstream {
+            // The undiscounted rate bounds every nonnegative dynamic fee.
+            (1, 1)
+        } else {
+            if pool.fee_denominator != 1_000_000 {
+                return None;
+            }
+            (1_000_000u64.checked_sub(pool.fee_numerator)?, 1_000_000u64)
+        };
         if price.is_zero() || fee_factor == 0 {
             return None;
         }

@@ -4,7 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 fn data() -> Value {
     serde_json::from_str(include_str!(
@@ -87,6 +87,36 @@ async fn bsc4_exact_output_http_matches_original_input_and_complete_plan() {
         assert_eq!(code, StatusCode::OK, "case {index}: {q}");
         assert_eq!(q["requiredSellAmount"], c["expected"]["consumed_in"]);
         assert_eq!(q["minBuyAmount"], request["buyAmount"]);
+        let pool = &s.pools[0];
+        let price = &s.pools[0]
+            .pancake_bsc_lm
+            .as_ref()
+            .unwrap()
+            .ledger
+            .core
+            .sqrt_price_x96
+            .0;
+        let price_squared = price * price;
+        let scale = Amount(1u8.into()).0 << 192usize;
+        let (out_rate, in_rate) = if c["zero_for_one"] == true {
+            (price_squared, scale)
+        } else {
+            (scale, price_squared)
+        };
+        let target: Amount = serde_json::from_value(request["buyAmount"].clone()).unwrap();
+        let required: Amount = serde_json::from_value(q["requiredSellAmount"].clone()).unwrap();
+        let out_rate = out_rate * (pool.fee_denominator - pool.fee_numerator);
+        let lower = (target.0 * &in_rate * pool.fee_denominator + &out_rate - 1u8) / &out_rate;
+        assert_eq!(
+            q["quality"]["objectiveBound"],
+            json!({
+                "scope": "RETAINED_SUPPORTED_PATHS_INCLUDING_PANCAKE_LM_AT_SNAPSHOT",
+                "objective": "REQUIRED_INPUT_LOWER_BOUND",
+                "candidatePaths": 1,
+                "limitAtoms": lower.to_string(),
+                "gapAtoms": (&required.0 - lower).to_string(),
+            })
+        );
         assert_eq!(q["quality"]["candidateScope"], json!([s.pools[0].pool_id]));
         assert_eq!(q["quality"]["excludedPools"], json!({}));
         assert_eq!(q["refund"], "0");
