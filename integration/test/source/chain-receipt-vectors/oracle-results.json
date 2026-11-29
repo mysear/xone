@@ -1,0 +1,140 @@
+[
+  {
+    "name": "arbitrum",
+    "chain_key": "evm:42161",
+    "block_number": "0x5f5e100",
+    "transactions": 4,
+    "receipts": 4,
+    "expected_root": "0x40487311cc318a2f859c5c1666452f399dab6b61803d56e667f84d0030de2d22",
+    "computed_root": "0x40487311cc318a2f859c5c1666452f399dab6b61803d56e667f84d0030de2d22",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "avalanche",
+    "chain_key": "evm:43114",
+    "block_number": "0x989680",
+    "transactions": 37,
+    "receipts": 37,
+    "expected_root": "0xa3b1f6c4fc3a718706ebda3e29cc205f9aba31411ec47493fa73d714ca3965a4",
+    "computed_root": "0xa3b1f6c4fc3a718706ebda3e29cc205f9aba31411ec47493fa73d714ca3965a4",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "avalanche-current",
+    "chain_key": "evm:43114",
+    "block_number": "0x5f06acb",
+    "transactions": 7,
+    "receipts": 7,
+    "expected_root": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+    "computed_root": "0x204e6c1a99936dcfe9e9805c1b773f2c9be29998792499e0f9c3317c170541e5",
+    "match": false,
+    "expected_match": false,
+    "expectation_met": true
+  },
+  {
+    "name": "base-canyon",
+    "chain_key": "evm:8453",
+    "block_number": "0x989680",
+    "transactions": 11,
+    "receipts": 11,
+    "expected_root": "0x7ae114ecfbd1ff637c3ac8618f9ef4227dca788a084ba685998a8d51f313a9b0",
+    "computed_root": "0x7ae114ecfbd1ff637c3ac8618f9ef4227dca788a084ba685998a8d51f313a9b0",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "base-regolith",
+    "chain_key": "evm:8453",
+    "block_number": "0xf4240",
+    "transactions": 1,
+    "receipts": 1,
+    "expected_root": "0x3f71ebd8822765e8146170b0f930f55f753dbb867f55e4e605894016cd32f1e2",
+    "computed_root": "0x3f71ebd8822765e8146170b0f930f55f753dbb867f55e4e605894016cd32f1e2",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "bsc",
+    "chain_key": "evm:56",
+    "block_number": "0x2160ec0",
+    "transactions": 79,
+    "receipts": 79,
+    "expected_root": "0x8d5c19208ade81358b3ef2361ae2faf53467c63480fa003e49e81a06318f36fb",
+    "computed_root": "0x8d5c19208ade81358b3ef2361ae2faf53467c63480fa003e49e81a06318f36fb",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "ethereum",
+    "chain_key": "evm:1",
+    "block_number": "0x1036640",
+    "transactions": 102,
+    "receipts": 102,
+    "expected_root": "0xdafc7e17d609503a08b1406eb69c714cb3e7ba51e84580977c449999068ae513",
+    "computed_root": "0xdafc7e17d609503a08b1406eb69c714cb3e7ba51e84580977c449999068ae513",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "optimism-canyon",
+    "chain_key": "evm:10",
+    "block_number": "0x7270e00",
+    "transactions": 21,
+    "receipts": 21,
+    "expected_root": "0x19621da149950d0ce03c1d9a877c7a0dc1cfe8f69b054cbe246c8bed8a49e665",
+    "computed_root": "0x19621da149950d0ce03c1d9a877c7a0dc1cfe8f69b054cbe246c8bed8a49e665",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "optimism-regolith",
+    "chain_key": "evm:10",
+    "block_number": "0x68e7780",
+    "transactions": 4,
+    "receipts": 4,
+    "expected_root": "0x543c65e13af160fdc55fa92cf07ddadfab44772d761f47d83fb2a8fbe00684be",
+    "computed_root": "0x543c65e13af160fdc55fa92cf07ddadfab44772d761f47d83fb2a8fbe00684be",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "name": "polygon",
+    "chain_key": "evm:137",
+    "block_number": "0x2faf080",
+    "transactions": 564,
+    "receipts": 564,
+    "expected_root": "0xbbdeef8478f908a12f86b906c43a4f0ef2bb62226ccae6af1e34668488ca8323",
+    "computed_root": "0xbbdeef8478f908a12f86b906c43a4f0ef2bb62226ccae6af1e34668488ca8323",
+    "match": true,
+    "expected_match": true,
+    "expectation_met": true
+  },
+  {
+    "bor": {
+      "derived_synthetic_hash": "0x10f57a5c9a15d219eda89d2131a5b12a80d2df676fa47f71c74c67dd15a665ed",
+      "synthetic_identity_match": true,
+      "root_without_synthetic": "0x41cd6d2e069f21ef60ec4ffd2be7442adfee95d9e210b4d16883e6c26951f5a5",
+      "root_excludes_synthetic": true
+    },
+    "name": "polygon-synthetic",
+    "chain_key": "evm:137",
+    "block_number": "0x2faf110",
+    "transactions": 390,
+    "receipts": 390,
+    "expected_root": "0x41cd6d2e069f21ef60ec4ffd2be7442adfee95d9e210b4d16883e6c26951f5a5",
+    "computed_root": "0x57f3648a62190fde42d9e0b4d5083dabdb065bcb9c64aef3b9dc85cee853ea53",
+    "match": false,
+    "expected_match": false,
+    "expectation_met": true
+  }
+]

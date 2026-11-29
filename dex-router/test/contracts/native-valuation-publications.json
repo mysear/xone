@@ -1,0 +1,661 @@
+{
+  "policies": [
+    {
+      "source_id": "PINNED_TEST_ORACLE_NOT_LIVE_MARKET",
+      "chain_key": "evm:31337",
+      "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "token": "0x0000000000000000000000000000000000000010",
+      "signers": {
+        "1": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+        "2": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "3": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+      },
+      "threshold": 2,
+      "max_age_ms": 60000,
+      "max_validity_ms": 60000
+    },
+    {
+      "source_id": "PINNED_TEST_ORACLE_NOT_LIVE_MARKET",
+      "chain_key": "evm:31337",
+      "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "token": "0x0000000000000000000000000000000000000020",
+      "signers": {
+        "1": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+        "2": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "3": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+      },
+      "threshold": 2,
+      "max_age_ms": 60000,
+      "max_validity_ms": 60000
+    }
+  ],
+  "anchor": {
+    "chain_key": "evm:31337",
+    "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "block_number": 10,
+    "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "timestamp_ms": 1700000000000
+  },
+  "books": {
+    "0": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "1",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "0d8bb97467cfa8b683470a7fd3a315fb9efc99b1ac5542d6ac3421a3a35a04bea1efcec7db9334f7d492fcc57022863661cef9806c6d22e9a3777b048ff0680c"
+            },
+            {
+              "key_id": "2",
+              "signature": "0c45def1f5529ef3151f11452fed099ef7c2a2fcb4a7c1ec9fd107d8728ff042806299aeed724085717b0fb28501c890859af4471ef2aa331574cbd888d2f202"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "1",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "008372b37bca65e8bc4fb6489a02e063b5f984c1f8119fe80a22446921408cc955a4bcd0a28be194084811a2a583bcf9a3b88e61feefc58895530e9a38f87606"
+            },
+            {
+              "key_id": "2",
+              "signature": "a51031036d8546a72359f7175d4ec76c83689d2252e856a051a6a2de3ba49810e018ec8172a20455b5bc23f6ea225dc6417cd0a1934b40d3808a78620d1c9102"
+            }
+          ]
+        }
+      ]
+    },
+    "1": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "2",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 1
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "da1364c13e67625d685c6b9885ab52aca88a8593ae9081f6144541d0a869297f12a51283d575ce6d70b7224c242c353894345c2961182174af3f204e62564b0a"
+            },
+            {
+              "key_id": "2",
+              "signature": "d27dfd3246950de6b5d339e0a1343fee5c0949b62f9f61b5f28b764767877d7c5bcee6d1d3f3716c9249848e0228901b6e57a75ecef5c5c0860b620536549b07"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "2",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 1
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "97b6f5ca5062698b5b4355d3ed494015da8c4e8dcf505c310746aa474e79a5bee0ac9cf9c4241e070d91ca5ead8622492f951423ce1c092f8bca375487d62803"
+            },
+            {
+              "key_id": "2",
+              "signature": "528622a10d50426ced102e14fbc49fa6800a882c6a0180eadbb831f994c253e9c10411dfed4e53e242868e512c67868f1927aa64664145146f844b9285374e02"
+            }
+          ]
+        }
+      ]
+    },
+    "2": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "3",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 2
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "5e889a54a3285acce6a4532153ab069ab402efa3d039c220f7f635ab62a809b78e91c59c434c6c4492cfe3bd57f392595c640cb0ee9e485dfaafc14740e6d20d"
+            },
+            {
+              "key_id": "2",
+              "signature": "9420ade49fb799c320d5324256f18aaec7bfd6297ffeaa05d3912abba6076dd566b9379ed20c1fe6f6671d4e9d325a706af87f366623fc2d64fe44543e517903"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "3",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 2
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "c23c5430123a0eecfc55ec616e0619c7d2b2d988ef2137584c9f62b64598aeaa111fe472a827d6e09e9345e5e9fd9dd37bdd2bf35722f46650c21d3cc2855e05"
+            },
+            {
+              "key_id": "2",
+              "signature": "8dd7797f97b17809e5a34855c7337a88c34d47e81da474fbe14529105ab38cb3dbc2306d7eeb56ba3c6dcb270aadb4d182654b5b4b757a900c6c7d4e948f110c"
+            }
+          ]
+        }
+      ]
+    },
+    "3": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "4",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 3
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "210e08c286ea9db57728038d6f1088e2a5799b0d12b80bca227074438af949601e52f9a5f4e22e9f7d03fa676ed30d4b3ab39c0bd3743a32042871c27cf9f40d"
+            },
+            {
+              "key_id": "2",
+              "signature": "681ad8c06b231ef59ece681866e202e8524dae20ef4f7b8b27737f75872ab9c43b560b9fa69fa32cdd74df9935aa43f73119eadf798fd7b42de5e11e6b9c6002"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "4",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 3
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "414df911d0f8b83ef5d6f0ace2c6e84c2c8ad4e3383fed6d6afc333f4c82948082ba7166c00b758aef3962be6e7e2c62ce3fc718841fad473a703623b1e5970c"
+            },
+            {
+              "key_id": "2",
+              "signature": "4b8433abde5f55c56d59893a419b2db479a0aa296c2278fd5ef41ffe006e08adfdbffacc3c6ca0ac9b6e1ee2cdbb08664336d50cfff97d8082b3a7a9721fcb08"
+            }
+          ]
+        }
+      ]
+    },
+    "conflict": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "99",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 2
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "0e0cf4fdb0567460136a5d8a00023ae3f0d9bbb155c81622e410db9fa9ae256f9b85af8ed500cb6acbb61530a1d05f5d179c414e115f52db45fbe6bf4eff4e01"
+            },
+            {
+              "key_id": "2",
+              "signature": "062d06ee48aef10e8342612d1d64963bda7b9a7fe8fb88b9203b411d328e02e470207ef51e9c8bb772bd5756f76e77b6f1dabe40ce4b27eb3c35c414591ea203"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "99",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 2
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "224108dd6d7e908c6610e38a3ef4a1d74cb8c2e5cc742e0d9024fb4e26cca37fd6348154a0f3828bef9b4358bc8545ba79416cd40174c13697920b87d5153402"
+            },
+            {
+              "key_id": "2",
+              "signature": "3f1506b01b2ae67252965061b384db36c1986fafc430333bfd6556c7c08e6c8c0c2faa1ec8ffb54cbc37d0e75aa0cb55b4e9af77791d727fa6144145cd684801"
+            }
+          ]
+        }
+      ]
+    },
+    "missing": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "4",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 3
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "210e08c286ea9db57728038d6f1088e2a5799b0d12b80bca227074438af949601e52f9a5f4e22e9f7d03fa676ed30d4b3ab39c0bd3743a32042871c27cf9f40d"
+            },
+            {
+              "key_id": "2",
+              "signature": "681ad8c06b231ef59ece681866e202e8524dae20ef4f7b8b27737f75872ab9c43b560b9fa69fa32cdd74df9935aa43f73119eadf798fd7b42de5e11e6b9c6002"
+            }
+          ]
+        }
+      ]
+    },
+    "stale": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "5",
+            "native_atoms": "3",
+            "observed_at_ms": 1699999939999,
+            "valid_until_ms": 1699999999999,
+            "publication_revision": 4
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "5e8c05e5304de746de2aa209158cbc4f05c9b2a68cf248c157d887f38d96b9b048f856c7ee53b148bc86b3160b85d0bab00599a1c59c704389a1e011c439ed0c"
+            },
+            {
+              "key_id": "2",
+              "signature": "19f1978446d666c07ac81785588e36194eba2f24d805f5a73379362f429edf42c972fc525fd962e42caaa1da81e48dd976c7d8f9d63af1180ebd3e9ffe62f401"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "5",
+            "native_atoms": "3",
+            "observed_at_ms": 1699999939999,
+            "valid_until_ms": 1699999999999,
+            "publication_revision": 4
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "fb4e9e8705d42400ed10fdf7e282f06ce884c9b1350615420e9b7eaf7970f81ff6d47db78241ca80ec82ac393ef100b7ca9d9b36dd6b993d71d3d37e09d1a90e"
+            },
+            {
+              "key_id": "2",
+              "signature": "ddd7fad7fd9ee2880101d5d1d60069fbb5c615640da64ff14452ae1e9ae6aa48a73b47245adda6b0da48e6a47db7e23a00ef158586cfc96fab1ff8a513b12a04"
+            }
+          ]
+        }
+      ]
+    },
+    "future": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "5",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000001,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 4
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "c05c1bfc52b4fc81bfbd17a123ec757333027f98b6ae7534d14174bc0d3c5ee5b5c25dc33bef7c2bf17cc431a83436a5e9b4087b2a61c1fcd1a140678862540e"
+            },
+            {
+              "key_id": "2",
+              "signature": "12a699c15ada58b1a9339aa072d2c41e721fb17f3d16d90d52e67106fa23a3690b06d329b0023b9610ba471c7aae8eba9039e376b4ffc7b505c083ef2a3a5e02"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "5",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000001,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 4
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "055dae8e6e4d9403c82565e0541a26a3d8c8c4b969dd86cb41bab7223c5d3dd1541bcbe34b8826ddfc8ff99576e2ec20c9ba18c28e235425be94cae1a847460f"
+            },
+            {
+              "key_id": "2",
+              "signature": "b16079475f0811cc47162601bf1ca3e6f206decb690631adad664777c1b27660a7290159dd869cb621a24faaac48953e3f403feb349efb88de2a241f73121b00"
+            }
+          ]
+        }
+      ]
+    },
+    "mixed": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "2",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 1
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "da1364c13e67625d685c6b9885ab52aca88a8593ae9081f6144541d0a869297f12a51283d575ce6d70b7224c242c353894345c2961182174af3f204e62564b0a"
+            },
+            {
+              "key_id": "2",
+              "signature": "d27dfd3246950de6b5d339e0a1343fee5c0949b62f9f61b5f28b764767877d7c5bcee6d1d3f3716c9249848e0228901b6e57a75ecef5c5c0860b620536549b07"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "3",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 2
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "c23c5430123a0eecfc55ec616e0619c7d2b2d988ef2137584c9f62b64598aeaa111fe472a827d6e09e9345e5e9fd9dd37bdd2bf35722f46650c21d3cc2855e05"
+            },
+            {
+              "key_id": "2",
+              "signature": "8dd7797f97b17809e5a34855c7337a88c34d47e81da474fbe14529105ab38cb3dbc2306d7eeb56ba3c6dcb270aadb4d182654b5b4b757a900c6c7d4e948f110c"
+            }
+          ]
+        }
+      ]
+    },
+    "tampered": {
+      "schema_version": 1,
+      "prices": [
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "b756fcdb011714dd251d066abb6bb19e9c06f59bc9b9316d2f1114b0ae9059c8",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000010",
+            "token_atoms": "3",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 9
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "5e889a54a3285acce6a4532153ab069ab402efa3d039c220f7f635ab62a809b78e91c59c434c6c4492cfe3bd57f392595c640cb0ee9e485dfaafc14740e6d20d"
+            },
+            {
+              "key_id": "2",
+              "signature": "9420ade49fb799c320d5324256f18aaec7bfd6297ffeaa05d3912abba6076dd566b9379ed20c1fe6f6671d4e9d325a706af87f366623fc2d64fe44543e517903"
+            }
+          ]
+        },
+        {
+          "observation": {
+            "schema_version": 1,
+            "policy_hash": "095ab2f0704c493ca0f938f1da3df4232b56e9cfac95c3c095f25c569c343a40",
+            "anchor": {
+              "chain_key": "evm:31337",
+              "genesis_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "block_number": 10,
+              "block_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "parent_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "timestamp_ms": 1700000000000
+            },
+            "token": "0x0000000000000000000000000000000000000020",
+            "token_atoms": "3",
+            "native_atoms": "3",
+            "observed_at_ms": 1700000000000,
+            "valid_until_ms": 1700000060000,
+            "publication_revision": 2
+          },
+          "signatures": [
+            {
+              "key_id": "1",
+              "signature": "c23c5430123a0eecfc55ec616e0619c7d2b2d988ef2137584c9f62b64598aeaa111fe472a827d6e09e9345e5e9fd9dd37bdd2bf35722f46650c21d3cc2855e05"
+            },
+            {
+              "key_id": "2",
+              "signature": "8dd7797f97b17809e5a34855c7337a88c34d47e81da474fbe14529105ab38cb3dbc2306d7eeb56ba3c6dcb270aadb4d182654b5b4b757a900c6c7d4e948f110c"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "scope": "PUBLIC_TEST_SIGNATURES_PROCESS_LOCAL_PUBLICATION_NOT_MARKET_OR_PRODUCTION"
+}

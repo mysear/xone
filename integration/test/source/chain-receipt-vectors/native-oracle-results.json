@@ -1,0 +1,119 @@
+{
+  "reference": "independent @ethereumjs/trie@6.2.1 + RLP@5.0.2 + keccak",
+  "headers": [
+    {
+      "name": "arbitrum",
+      "expected": "0xb5aeb03c97e45c59596b70905d077663bccfea4533bf3b2c3264871725ea86a8",
+      "computed": "0xb5aeb03c97e45c59596b70905d077663bccfea4533bf3b2c3264871725ea86a8",
+      "match": true
+    },
+    {
+      "name": "avalanche",
+      "expected": "0xce5c4ceb1b1c14ba8a0d58f23545106934278390446466810991245a9cff2a43",
+      "computed": "0xce5c4ceb1b1c14ba8a0d58f23545106934278390446466810991245a9cff2a43",
+      "match": true
+    },
+    {
+      "name": "avalanche-current",
+      "expected": "0xe1f917646c991682b37139d1b255ffd51cab04ba479bbe4843863802963bc578",
+      "computed": "0xe1f917646c991682b37139d1b255ffd51cab04ba479bbe4843863802963bc578",
+      "match": true
+    },
+    {
+      "name": "polygon-synthetic",
+      "expected": "0xc63c0ff174816b7983671e4b76140f57aa561e02d928829c22798e13471cc2b0",
+      "computed": "0xc63c0ff174816b7983671e4b76140f57aa561e02d928829c22798e13471cc2b0",
+      "match": true
+    }
+  ],
+  "bodies": [
+    {
+      "name": "arbitrum",
+      "transactions": 4,
+      "tx_identities_match": true,
+      "expected_root": "0x3520f0a90e53bd09997d0ffa8553f729df03d734ec3b0a4561f07bf14af7235f",
+      "computed_root": "0x3520f0a90e53bd09997d0ffa8553f729df03d734ec3b0a4561f07bf14af7235f",
+      "match": true
+    },
+    {
+      "name": "avalanche",
+      "transactions": 37,
+      "tx_identities_match": true,
+      "expected_root": "0xe2835ac5c760640d260f01032d09a7fff5f201654e3b8d84aae5221c6e86257e",
+      "computed_root": "0xe2835ac5c760640d260f01032d09a7fff5f201654e3b8d84aae5221c6e86257e",
+      "match": true
+    },
+    {
+      "name": "avalanche-current",
+      "transactions": 7,
+      "tx_identities_match": true,
+      "expected_root": "0x0a03cb6083c30f7ebfe78f283970ffc41ead85dd7b60b4cd759f54dc8c182be6",
+      "computed_root": "0x0a03cb6083c30f7ebfe78f283970ffc41ead85dd7b60b4cd759f54dc8c182be6",
+      "match": true
+    },
+    {
+      "name": "polygon-synthetic",
+      "transactions": 389,
+      "tx_identities_match": true,
+      "expected_root": "0x7d76ad7ccde94649ccc49557317d2366dd1ad4e99ff7852e15b7b9bf69560dc3",
+      "computed_root": "0x7d76ad7ccde94649ccc49557317d2366dd1ad4e99ff7852e15b7b9bf69560dc3",
+      "match": true
+    }
+  ],
+  "settlements": [
+    {
+      "file": "settlement.json",
+      "target_height": 99642059,
+      "settling_height": 99642066,
+      "window_start": 99642059,
+      "window_end": 99642059,
+      "receipts": 7,
+      "header_chain_match": true,
+      "expected_root": "0x204e6c1a99936dcfe9e9805c1b773f2c9be29998792499e0f9c3317c170541e5",
+      "computed_root": "0x204e6c1a99936dcfe9e9805c1b773f2c9be29998792499e0f9c3317c170541e5",
+      "match": true,
+      "state_height": 99642059,
+      "state_root": "0x328e7f6e2c9df8a819caae4f654fe43fb7ce746dfe4aa433303d57f2110bd52c"
+    },
+    {
+      "file": "settlement-multi.json",
+      "target_height": 99642060,
+      "settling_height": 99642068,
+      "window_start": 99642060,
+      "window_end": 99642061,
+      "receipts": 3,
+      "header_chain_match": true,
+      "expected_root": "0xb04088fb4e2606f6636d593cc95a7144f16395e8833eec6bcd20e4803b19aba2",
+      "computed_root": "0xb04088fb4e2606f6636d593cc95a7144f16395e8833eec6bcd20e4803b19aba2",
+      "match": true,
+      "state_height": 99642061,
+      "state_root": "0x63bf72e439afcdb5fcd5f61d2d419505a7ae1a1375f802cc1fcff7747b6e031b"
+    },
+    {
+      "file": "settlement-fresh.json",
+      "target_height": 99645675,
+      "settling_height": 99645682,
+      "window_start": 99645675,
+      "window_end": 99645675,
+      "receipts": 1,
+      "header_chain_match": true,
+      "expected_root": "0x9b529739f49d0d0ad0179d612ea2ffb0f5eae35181191bd5b119768dd90c2ee2",
+      "computed_root": "0x9b529739f49d0d0ad0179d612ea2ffb0f5eae35181191bd5b119768dd90c2ee2",
+      "match": true,
+      "state_height": 99645675,
+      "state_root": "0x8bd411c0e193d5e26593eced0c4c36e76c155b1d326939db4079cb02c8e5ffaa"
+    }
+  ],
+  "accounts": [
+    {
+      "file": "settlement-fresh.json",
+      "address": "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7",
+      "state_height": 99645675,
+      "state_root": "0x8bd411c0e193d5e26593eced0c4c36e76c155b1d326939db4079cb02c8e5ffaa",
+      "proof_nodes": 9,
+      "account_fields": 5,
+      "held_xchain_asset": "0x",
+      "match": true
+    }
+  ]
+}

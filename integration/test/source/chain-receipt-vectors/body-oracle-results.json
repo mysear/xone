@@ -1,0 +1,24 @@
+[
+  {
+    "name": "bsc",
+    "transactions": 79,
+    "tx_hashes_match": true,
+    "expected_transactions_root": "0xf5ba2a41324f5b450a7e774af81bf07be993c903bd98129996d14821f2c2998f",
+    "computed_transactions_root": "0xf5ba2a41324f5b450a7e774af81bf07be993c903bd98129996d14821f2c2998f",
+    "transactions_root_match": true,
+    "expected_header_hash": "0xdba069f603db6f3bb4f3335eb3784fe33e1e3f22f852c56a102021469e72330b",
+    "computed_header_hash": "0xdba069f603db6f3bb4f3335eb3784fe33e1e3f22f852c56a102021469e72330b",
+    "header_hash_match": true
+  },
+  {
+    "name": "optimism-regolith",
+    "transactions": 4,
+    "tx_hashes_match": true,
+    "expected_transactions_root": "0xdd53e37055d4c59f7528bf6fe0ab461d084c2050dbde72ade1bf565cd1f96e8f",
+    "computed_transactions_root": "0xdd53e37055d4c59f7528bf6fe0ab461d084c2050dbde72ade1bf565cd1f96e8f",
+    "transactions_root_match": true,
+    "expected_header_hash": "0x429308982bd568afa89a04ccbbc2f07b9058176e19fd6622fd87e346ef07ed23",
+    "computed_header_hash": "0x429308982bd568afa89a04ccbbc2f07b9058176e19fd6622fd87e346ef07ed23",
+    "header_hash_match": true
+  }
+]

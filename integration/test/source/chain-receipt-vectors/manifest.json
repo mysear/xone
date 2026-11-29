@@ -1,0 +1,756 @@
+{
+  "schema_version": 1,
+  "scope": "finite local public vectors and fixed primary source snapshots",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 20334,
+      "sha256": "7e3ba75e06d1031734697b1a0db1a0df82e09a84906512e1988e41a439ebcc41"
+    },
+    {
+      "path": "arbitrum/body.json",
+      "bytes": 3318,
+      "sha256": "a2eaf29f53bcb67b228bbe7c184eadade9646475fc443cc0468600e4832dce29"
+    },
+    {
+      "path": "arbitrum/full-block.json",
+      "bytes": 5290,
+      "sha256": "d8fc8a2b105902530e983c05297cc977808af9bc1c3c33c4d4a5e0c224fa6955"
+    },
+    {
+      "path": "arbitrum/rpc.json",
+      "bytes": 15579,
+      "sha256": "ebb4c79b523fe471d8fa5dead11e4054353dc2ce5a1b1c4a11820e89408d256a"
+    },
+    {
+      "path": "arbitrum/vector.json",
+      "bytes": 13772,
+      "sha256": "e9308982cbc86d94282ac29a6306cd3023e87acd52f8a8c184d233c545128aa1"
+    },
+    {
+      "path": "avalanche/body.json",
+      "bytes": 32833,
+      "sha256": "e8a8d14a126d5214fc00800ca5c7ffa7eabd84928e086b0b7a65a143c957715f"
+    },
+    {
+      "path": "avalanche/full-block.json",
+      "bytes": 38600,
+      "sha256": "91dcbec1a84fa2995d77b98828f289172aa98b20b8732f36fec3eacd5747c4e0"
+    },
+    {
+      "path": "avalanche/rpc.json",
+      "bytes": 131185,
+      "sha256": "c7dc19850f60da03e8570cdc398008d273a190d53c8fcebce1ad372da847fda2"
+    },
+    {
+      "path": "avalanche/vector.json",
+      "bytes": 112695,
+      "sha256": "c30e2f412a412fafded16a1adcbf6dd1b853450fcd672f7213ad8e76075d72da"
+    },
+    {
+      "path": "avalanche-current/body.json",
+      "bytes": 8051,
+      "sha256": "7cb3ff6d6fa0906ce62c82b69cde01011886099a7a94da5d4206bc9304991eab"
+    },
+    {
+      "path": "avalanche-current/fresh-pinned-state.json",
+      "bytes": 8231,
+      "sha256": "cf45359b30ee7273edf058b0a4d90fb752147696c5025b994ec1c78471e1fe2c"
+    },
+    {
+      "path": "avalanche-current/full-block.json",
+      "bytes": 9196,
+      "sha256": "95eabee8358426cfb63bc5e55142f4bf9d8a2849011f9e50fd8655bb532084b7"
+    },
+    {
+      "path": "avalanche-current/rpc.json",
+      "bytes": 24853,
+      "sha256": "57e4391a6733072163a8a0209eb36dc8154a08d3243f3b134478770139511992"
+    },
+    {
+      "path": "avalanche-current/settlement-fresh.json",
+      "bytes": 72153,
+      "sha256": "5dfb93e840f2075795a59ccd245e40d3119ae4aa6ec8d576b04a4aa7a66e9a8f"
+    },
+    {
+      "path": "avalanche-current/settlement-multi.json",
+      "bytes": 119195,
+      "sha256": "dc28238cc2dbb6a80b47800a09453d17f394c5b1cdc68059b59c80be0be167f7"
+    },
+    {
+      "path": "avalanche-current/settlement.json",
+      "bytes": 112410,
+      "sha256": "22051f34f146920e0e7762f73fe34c56110a2707695de6e4fe1a4901073ad5c5"
+    },
+    {
+      "path": "avalanche-current/vector.json",
+      "bytes": 22784,
+      "sha256": "455f213b643ac9b8799b9250505859edefa38f739e98d1ec1a15015baa67944a"
+    },
+    {
+      "path": "base-canyon/rpc.json",
+      "bytes": 45828,
+      "sha256": "f30e5b4b417fe00ab82260d543d8d45bce81caa073ba07cea5b4cf1e52feb59f"
+    },
+    {
+      "path": "base-canyon/vector.json",
+      "bytes": 42077,
+      "sha256": "b004ad28773a33c4eb2a719a25ef0303fd946abe087e80bf51538a3cda1a8418"
+    },
+    {
+      "path": "base-regolith/rpc.json",
+      "bytes": 4089,
+      "sha256": "efc34b1c8ae82acf76953b148787982bc433b40f622d5a35eedfa6486f3ff7c6"
+    },
+    {
+      "path": "base-regolith/vector.json",
+      "bytes": 3027,
+      "sha256": "19f46a210e2a6037eeff022e94477bc80aee58813e2d50f6feb3314fc6d6dc7c"
+    },
+    {
+      "path": "body-oracle-results.json",
+      "bytes": 1120,
+      "sha256": "7602424a9607d65293b25b7b3ed955f9b02803d473a6564b0537b8359fead76f"
+    },
+    {
+      "path": "bsc/body.json",
+      "bytes": 65697,
+      "sha256": "a0a7bf532c05202b4558cffb7416256c633e3b81f5535a89ea9b297ac39d350a"
+    },
+    {
+      "path": "bsc/rpc.json",
+      "bytes": 1144123,
+      "sha256": "038562f42fb27016853c8e5a06d05f6d49293eda380361ef6cc59e074b6a5e0f"
+    },
+    {
+      "path": "bsc/vector.json",
+      "bytes": 1072423,
+      "sha256": "ab9947562f09099d210647fcef50513bb35b8e273273438dc4bd737096cae800"
+    },
+    {
+      "path": "capture-body.py",
+      "bytes": 2157,
+      "sha256": "4c15b14b9ab5155d76e19388c672c254119d057625696ac39fd07d93528714fc"
+    },
+    {
+      "path": "capture-native.py",
+      "bytes": 3990,
+      "sha256": "b17e4e47da0d092bb2905e332dfa7db869381aae5803aea707753c82359742e0"
+    },
+    {
+      "path": "capture-polygon-bor.py",
+      "bytes": 2731,
+      "sha256": "7dd4d76523ed6b5063f9b9fe43930337ccf55eeaf07d240cbffc5d7d49e6fe02"
+    },
+    {
+      "path": "capture.py",
+      "bytes": 4958,
+      "sha256": "d67110160945b1d35cae458d80a85eec7c29bb90ced170968d6c0f0e49eaa4be"
+    },
+    {
+      "path": "encoding-vectors.json",
+      "bytes": 31559,
+      "sha256": "85c2207e5f48d5afc191ee70c63453236765288473e5247cbb1052908821c23d"
+    },
+    {
+      "path": "ethereum/rpc.json",
+      "bytes": 361973,
+      "sha256": "aa50445ad653610fd6a4aa3cbc5ea1e377f735df7f8e84fee57afaa69bf55550"
+    },
+    {
+      "path": "ethereum/vector.json",
+      "bytes": 338785,
+      "sha256": "2ee5cdf16bc4ddc2e80f87faf3d2e9ebe061c7fbbc82e054a4ebca0e90951feb"
+    },
+    {
+      "path": "manifest.py",
+      "bytes": 699,
+      "sha256": "f924a42c7b255a033aedf794c3c8321331d0921cbe6636d8d3f20e6638aa7a61"
+    },
+    {
+      "path": "native-oracle-results.json",
+      "bytes": 4388,
+      "sha256": "efe26f2b76aa87f142fde2eabbc9583b7b04a2a99a825f0b424c1609e718e209"
+    },
+    {
+      "path": "native-oracle.cjs",
+      "bytes": 6835,
+      "sha256": "fa29bc35dde6cb3c5c94d760687f5cfd1632eddd538a3aa8a06bf826d9274657"
+    },
+    {
+      "path": "optimism-canyon/rpc.json",
+      "bytes": 287317,
+      "sha256": "da07cd1ae2a268997b84b7f8093d6d2563a57896b456d0bb9c7759fbaad15e2d"
+    },
+    {
+      "path": "optimism-canyon/vector.json",
+      "bytes": 268748,
+      "sha256": "2a132a67a11f54e340a9fead9228255b07f8fc985f6cce026451b134678954dd"
+    },
+    {
+      "path": "optimism-regolith/body.json",
+      "bytes": 6972,
+      "sha256": "19454962034f71251b385c4150c599d90d52fa3d845f6f69a8f45bee1b961f18"
+    },
+    {
+      "path": "optimism-regolith/full-block.json",
+      "bytes": 6102,
+      "sha256": "e186dc26e42e21223613fc2d9ce46c9aabe4ddf669e42ff96fac09134a488b6c"
+    },
+    {
+      "path": "optimism-regolith/op-raw.json",
+      "bytes": 3889,
+      "sha256": "06a2a65f766845c98d3135990a86170a04f07385a9ec2ed652d66157bc642c7b"
+    },
+    {
+      "path": "optimism-regolith/rpc.json",
+      "bytes": 13956,
+      "sha256": "8d7c1145881326978812ae5ae1c8a780b60893770c2a259ed7b80d2ce81b346b"
+    },
+    {
+      "path": "optimism-regolith/vector.json",
+      "bytes": 12246,
+      "sha256": "b3cf41387f967fb4842a3bcb814a47001746b67231172b3234f16b7bcf145389"
+    },
+    {
+      "path": "oracle-results.json",
+      "bytes": 4688,
+      "sha256": "0a31cef0b9334885edc92d7ba258e31982b8a7447426d5fc666dd82a8970b233"
+    },
+    {
+      "path": "oracle.cjs",
+      "bytes": 6503,
+      "sha256": "fca023c238ac68a7564fb3323d2d8dadd7700dbf39c80eef15b2c892c73ce148"
+    },
+    {
+      "path": "polygon/rpc.json",
+      "bytes": 1750710,
+      "sha256": "50891f5a69c839d5269b207a94cd7e4a6af4313be5b1e9ad48b7e029f3c27bfe"
+    },
+    {
+      "path": "polygon/vector.json",
+      "bytes": 1650865,
+      "sha256": "20f73fbce7c59a2d88eea856794a0411eded4228feac83e06263550fec9dcb5d"
+    },
+    {
+      "path": "polygon-synthetic/full-block.json",
+      "bytes": 397031,
+      "sha256": "08bd32bff76ae7cae4c483d5b6e05997346c004c17db41ed2cea53af8b13b3fd"
+    },
+    {
+      "path": "polygon-synthetic/rpc.json",
+      "bytes": 1235230,
+      "sha256": "4094469aeb15fd82d838d7f2cf5368664d9daf45fb0b233947a2453e8938224d"
+    },
+    {
+      "path": "polygon-synthetic/two-provider.json.gz",
+      "bytes": 173846,
+      "sha256": "8b6da985a467064d50d830726632e4fdacbd731bd23bd3db56f5f9ad9753f35d"
+    },
+    {
+      "path": "polygon-synthetic/vector.json",
+      "bytes": 1165795,
+      "sha256": "772be04f6d05074d0f7c40d8afb50f23d99e20879a0d95e70423b61beb2fccd5"
+    },
+    {
+      "path": "project-historical.py",
+      "bytes": 2874,
+      "sha256": "90779632985521eab6e958cf8dfce131d277c5e769e107b4787b2ca709c5c923"
+    },
+    {
+      "path": "project-native.py",
+      "bytes": 1487,
+      "sha256": "feada5afd140a1fd2c9474ae101a08e98c81bbfbd230e609f5b52bc86cd36ff6"
+    },
+    {
+      "path": "sources/avalanchego-release/go.mod",
+      "bytes": 10209,
+      "sha256": "5413fb869c570997cb5da989e2dd173a2c143bd4674ac5d1e4295e47fe587bdc"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/params/config_extra.go",
+      "bytes": 656,
+      "sha256": "8a2c1ba4ab78100337f5b879c749d7d1e7edc42e9b6f656be52e0732f32ba0c1"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/params/config_libevm.go",
+      "bytes": 2338,
+      "sha256": "4c6432bc8146286ff6206b8c74de8b86f8183ede9f0262eb6773601b9db7bba6"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/params/hooks_libevm.go",
+      "bytes": 9080,
+      "sha256": "f19b120a5a02812f2c2974ec393f2d8e29fece627ff7f1cbc382ccf430377c60"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/block_ext.go",
+      "bytes": 4301,
+      "sha256": "4f3166d244986b532a4868fb9a61f9660da6dc4be88f521d845ddba99b730522"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/extra.go",
+      "bytes": 2734,
+      "sha256": "5accdde313542edf3834a3f3d814a8a313a3f44ecffa55d53f2950159d74f1ee"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/gen_header_serializable_json.go",
+      "bytes": 10197,
+      "sha256": "973b387c62a1275e22e472fbef892e8fcae39a760b59c85807fe2598773e369d"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/gen_header_serializable_rlp.go",
+      "bytes": 4405,
+      "sha256": "017d4d86ac0cd8402e0315e8d6bbd9884d87c4ce209561389665372100da0a56"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/hashes_ext.go",
+      "bytes": 298,
+      "sha256": "70a805d6830b2682260f7230dc53f836536febe36fc7352d80b80003fdd639fe"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/header_ext.go",
+      "bytes": 13201,
+      "sha256": "f3808d2241721a11278a3c3d5d30d61b8b9006932dd67bb099c6be6b498b8043"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/libevm.go",
+      "bytes": 1520,
+      "sha256": "4b81d930c2d1f5a92d1345c3e49b79de5055e9b778bda1da760356fa9a45a4d8"
+    },
+    {
+      "path": "sources/avalanchego-release/graft/coreth/plugin/evm/customtypes/state_account_ext.go",
+      "bytes": 874,
+      "sha256": "357f088fa18a5030f009ec1e3c9f6c5e50ecf5ff6b26a0308862837b7786d964"
+    },
+    {
+      "path": "sources/avalanchego-release/upgrade/upgrade.go",
+      "bytes": 9192,
+      "sha256": "cc75560d2d2752319e299dba7e902a79d93d89218f686a99476974c5e49094a9"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/access.go",
+      "bytes": 11757,
+      "sha256": "091774dea8780a0d93558120a4f0c0f9c5f56b1ca788368fda54e197e71a7bd0"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/block.go",
+      "bytes": 7258,
+      "sha256": "c126fb6f4a3f630018a795ae7bd47688d7978b32fb5ede1152b312fae00a9a1f"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/blockstest/blocks.go",
+      "bytes": 5811,
+      "sha256": "5db0a34786e24e3e1a20ef008773f658f9a2f30bf6e0ea7a8128e5f02bcd67e5"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/blockstest/chain.go",
+      "bytes": 4910,
+      "sha256": "4282aead5ad2383454528bab7b607dcec4cefbbc4f3315da35e6b7ba044aa075"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/cmpopt.go",
+      "bytes": 2156,
+      "sha256": "7b6c2ff72bf6ecab7f0baa22e11b22052d1618adee46c1c4895d3d3565e13e6b"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/execution.canoto.go",
+      "bytes": 9533,
+      "sha256": "3bbc7c7abdf3adfbc4e6a90f722e4193c2b2b5ff6cf3a06f874d4130568ecf42"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/execution.go",
+      "bytes": 13584,
+      "sha256": "3dd4978cce1cccf71f1d4bea857f335514a80522764e52d359db322dfe20a154"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/execution_test.go",
+      "bytes": 11687,
+      "sha256": "f041c301d3c5a1db9d4be9c381baa3be5ce241ff3d840a62b550ad20b3a7ea26"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/export.go",
+      "bytes": 3191,
+      "sha256": "35ed412eb22f10d43dadb6deef2bf4e8e1ab857f2cbfaa10d787235029085fb3"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/invariants.go",
+      "bytes": 6935,
+      "sha256": "723469ab4c0bef03d67fcc628dcd4e95bbccfe8134f6dc6efabc68c938fb18ca"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/parse.go",
+      "bytes": 2537,
+      "sha256": "cc0c458946373d5c00e4094b088eaba5ca8c56fd0aaf3306fae373fd5ff31285"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/settlement.go",
+      "bytes": 8541,
+      "sha256": "03f0b56033fc84d7470df09691cd0355f3fc3d0e54f976a402c9d3aa604cf96e"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/blocks/snow.go",
+      "bytes": 1496,
+      "sha256": "958d708ef02632c1ce80022948c1ad1628f988625c280d455e1eb6ae5cc70287"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/cchain/api.go",
+      "bytes": 13342,
+      "sha256": "0abcf805c269c88374d49d0529628fc78532ec23086b8e604caa0a9a8f57f54a"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/cchain/config.go",
+      "bytes": 11043,
+      "sha256": "35d281fbcbc5a48afd11aa2badd539fbe7ffc6cecd8e34cb7dfb8aa3715fe14d"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/cchain/cparams/config.go",
+      "bytes": 12219,
+      "sha256": "88750a6d662b067120411bf7577aea9bffa0129b1e8647a366aafee62362cdca"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/hook/hook.go",
+      "bytes": 10587,
+      "sha256": "e0854e440867e0961e0531198bf0c164be569fe22e47db0ecc70b18443939e59"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/hook/hookstest/stub.canoto.go",
+      "bytes": 40279,
+      "sha256": "13ab6aac44207eb2527aca578f27214e5e087dfb41e1d385b4e82f1e69fc37b3"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/hook/hookstest/stub.go",
+      "bytes": 11579,
+      "sha256": "4f1031ff33d016b94ac7a923e150b6d06c164ca9d83d967333a2addbb902364d"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/params/params.go",
+      "bytes": 2375,
+      "sha256": "43d9dbb6d9c4cf008ff79edd26888dee3d8801bc2cb637a72534fbc3b0cdf16d"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/sae/rpc/blocks.go",
+      "bytes": 3106,
+      "sha256": "bdeb338ae5cdcd8379c89b21c845e412d20dc2c7fa2bcb226d4ff094c8fbb7db"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/sae/rpc/custom.go",
+      "bytes": 6865,
+      "sha256": "66e345997f4965a333fc6b1c05587cd81dde6030594fd06ec1857900934ff040"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/sae/rpc/headers.go",
+      "bytes": 2807,
+      "sha256": "47dfddeac0cd7a02190339357be39bed2d810ce15f2278346780ead385d6c6ed"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/sae/rpc/readers.go",
+      "bytes": 1971,
+      "sha256": "c5ccb25312c6fd1eae2102c5256e38d947569967d5a2ce297794bb331cd3a00c"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/sae/rpc/receipts.go",
+      "bytes": 3572,
+      "sha256": "a5db126a8bb79ab5ae44b41075f35088c7d80be18ebac4a98ca38121182ee320"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/sae/rpc/transactions.go",
+      "bytes": 859,
+      "sha256": "9e925ecded1703fe4c110d69d7db23dee24e6e3c6830d95a6f35801f6f593d55"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/saexec/receipts.go",
+      "bytes": 4278,
+      "sha256": "ecbd36d3d9662d55111cb5b19e8597ab4b99de6c6e3c28b1c958d6e04c5c0954"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/types/dbconv.go",
+      "bytes": 548,
+      "sha256": "2aeb29b2f58723daea4071860199d06028e686c3b93f6c66ae288dd42e7ffd84"
+    },
+    {
+      "path": "sources/avalanchego-release/vms/saevm/types/types.go",
+      "bytes": 1124,
+      "sha256": "7f28393a953b772d5b6998afbb8b615b4e18e6982d7a55a34ceeb429e64535f7"
+    },
+    {
+      "path": "sources/bor/core/rawdb/bor_receipt.go",
+      "bytes": 7150,
+      "sha256": "13322dc479389f62395d1bf85108656a9ea2609cbbe941439f5ac1d3ffc31645"
+    },
+    {
+      "path": "sources/bor/core/types/block.go",
+      "bytes": 27938,
+      "sha256": "e7e19d64096959caca6d5b8e53deaca12cb98ff4786bb5904e4be5ce05ad3b24"
+    },
+    {
+      "path": "sources/bor/core/types/bor_receipt.go",
+      "bytes": 3533,
+      "sha256": "722e674f752800a5a865b38137b921c317edc43618474e2a871fc15de8298472"
+    },
+    {
+      "path": "sources/bor/core/types/receipt.go",
+      "bytes": 13754,
+      "sha256": "47305c85cf08e92d26e2587edc7468a7fb52fa624dee0ba58d18fc3f05a878bc"
+    },
+    {
+      "path": "sources/bor/core/types/transaction.go",
+      "bytes": 22869,
+      "sha256": "64ed947614636ad99a78311892f1d8f5f17a287aa86513fc6f0e7ac5722f5d3c"
+    },
+    {
+      "path": "sources/bor/eth/bor_api_backend.go",
+      "bytes": 4808,
+      "sha256": "d52ef82ac157ec0e5af4ea3f76ad58202acaee61a80dc5ca0cf5449c37e7a482"
+    },
+    {
+      "path": "sources/bor/eth/bor_api_backend_test.go",
+      "bytes": 1885,
+      "sha256": "a714a21e550b59a970cd92b424611dae959c1e04ef30164ee25008e34d79547f"
+    },
+    {
+      "path": "sources/bor/eth/filters/bor_api.go",
+      "bytes": 2686,
+      "sha256": "c34e966ab15bb3e4e68062aa08fb41d0d994dfcc566e4f9241e3641b1bee650d"
+    },
+    {
+      "path": "sources/bor/internal/ethapi/api.go",
+      "bytes": 107438,
+      "sha256": "a1f96bdc4ad99d636f142aed22b55ec999648da448e65270f8a64e1d36dc1148"
+    },
+    {
+      "path": "sources/bor/internal/ethapi/bor_api.go",
+      "bytes": 48742,
+      "sha256": "5a49ba29cc45302bf24fb254feb0993c652f93225240f0f4ec514ef3c21d47d9"
+    },
+    {
+      "path": "sources/bor/internal/ethapi/bor_api_test.go",
+      "bytes": 144264,
+      "sha256": "2952c6d8a03580d9289414038d6ed48116ab7908d5beb3127341a22e0f83ece0"
+    },
+    {
+      "path": "sources/bor/params/config.go",
+      "bytes": 180217,
+      "sha256": "322153f97a16990b37bfc34b03c2d535942cc736caf9d254275b690fbd2ddb57"
+    },
+    {
+      "path": "sources/bor/tests/bor/bor_api_test.go",
+      "bytes": 9407,
+      "sha256": "9f21c04c2cb3c627097ca3ea94fcd073eab9e0997842202dfcd7dd9cd9ac982f"
+    },
+    {
+      "path": "sources/bsc/consensus/parlia/parlia.go",
+      "bytes": 95021,
+      "sha256": "54d49ff4247b40cc100656adbc30b614423a46949f26a390531f839370bdeaf2"
+    },
+    {
+      "path": "sources/bsc/core/types/block.go",
+      "bytes": 23541,
+      "sha256": "c3f0261422244967c66b24ec26bf43cc02900f8b6b054f9f681d97f5fbc0e95a"
+    },
+    {
+      "path": "sources/bsc/core/types/receipt.go",
+      "bytes": 14776,
+      "sha256": "19a57a8b8797b6426fcb58969be76f858900f099a3697e5bf11e71c70cb8100b"
+    },
+    {
+      "path": "sources/bsc/core/types/transaction.go",
+      "bytes": 21595,
+      "sha256": "ff94ed79c52a8c5ee160bc9e8997e9cac12cdd4a95121a5ecf958324d6823c83"
+    },
+    {
+      "path": "sources/bsc/params/config.go",
+      "bytes": 92071,
+      "sha256": "815ade15961dc4255de0edef17554549051e88810173f7972a00ef86eeb75745"
+    },
+    {
+      "path": "sources/coreth/core/blockchain.go",
+      "bytes": 84003,
+      "sha256": "71c8e8dc854cb6bcca94f90e6c823e8a646bfe6e6bc481f6f4dd3ed3f253f2e5"
+    },
+    {
+      "path": "sources/coreth/core/types/block.go",
+      "bytes": 15081,
+      "sha256": "951fb68cf5e8aa392567c33b5b790f8ed8649954eb157c9b7d32afa095593e41"
+    },
+    {
+      "path": "sources/coreth/core/types/receipt.go",
+      "bytes": 12324,
+      "sha256": "7154a51e187adf33722707f5f9c678b7533024ce65101d65b1f6d3a9a417cad0"
+    },
+    {
+      "path": "sources/coreth/core/types/state_account.go",
+      "bytes": 4193,
+      "sha256": "28094da123d975863645f2090b0a9058c007db81abbed21581d2850cb07522a9"
+    },
+    {
+      "path": "sources/coreth/core/types/transaction.go",
+      "bytes": 18311,
+      "sha256": "9696b788ef58bd54fba1d378a4960904adec92b19eec9b142014238d52fe97b8"
+    },
+    {
+      "path": "sources/coreth/go.mod",
+      "bytes": 6206,
+      "sha256": "a738399fa81d5d301d2c2d97823f35b5c0a3124b2ff26d1b7d54c20b1741533a"
+    },
+    {
+      "path": "sources/coreth/params/config.go",
+      "bytes": 43546,
+      "sha256": "51bad590f382e3c8c75898f71ee236f8c54938b1d8c66c7cfc93052b50e0fcbb"
+    },
+    {
+      "path": "sources/geth/core/types/receipt.go",
+      "bytes": 14609,
+      "sha256": "96fc564b4e20c21679aac544ef9e84fabbf87cfb9c2e15a9fd69d3c524bb328a"
+    },
+    {
+      "path": "sources/geth/core/types/transaction.go",
+      "bytes": 21973,
+      "sha256": "c1b986f94b1cce18f81d3828c826b58d9e8afd243aced3c8ade412dc90ae4b3a"
+    },
+    {
+      "path": "sources/libevm-current/core/types/gen_account_rlp.go",
+      "bytes": 496,
+      "sha256": "f528c156f21ec87f2574b12ee9b37ebb97d5a32d6d7db38e3921a2a8d2cdb36f"
+    },
+    {
+      "path": "sources/libevm-current/core/types/gen_header_rlp.go",
+      "bytes": 1916,
+      "sha256": "271890ad50810fc14c085c2a7ba31b26aedf0b61ab9437580dfffed6615e964f"
+    },
+    {
+      "path": "sources/libevm-current/core/types/gen_log_rlp.go",
+      "bytes": 402,
+      "sha256": "7544131586dc196d8914caf0195645d498509ebc89e6258b461bb7d4f3ec80bd"
+    },
+    {
+      "path": "sources/libevm-current/core/types/gen_slim_account_rlp.libevm.go",
+      "bytes": 492,
+      "sha256": "05d8f6cfa95391940f15f7d2ce0f6a9567bba0eb7253e907c73e82bc9e076089"
+    },
+    {
+      "path": "sources/libevm-current/core/types/gen_withdrawal_rlp.go",
+      "bytes": 367,
+      "sha256": "c2d892bc6d10145f90a845aaa8e63f0b5d6be25df95dcfff56fa54ee2be922ca"
+    },
+    {
+      "path": "sources/libevm-current/core/types/receipt.go",
+      "bytes": 12109,
+      "sha256": "7ddf5978ecefd7d273dde34cf1146cb5b23e6fc70d2a4f072127c4ac4756fcb8"
+    },
+    {
+      "path": "sources/libevm-current/core/types/rlp_payload.libevm.go",
+      "bytes": 14588,
+      "sha256": "701acf2c19f7ba542174268abb5fdc73e1b4ae2e2c737756e9b9aa3c02cf7ed8"
+    },
+    {
+      "path": "sources/libevm-current/core/types/state_account.go",
+      "bytes": 3955,
+      "sha256": "876cf248063917ca2836b9dfdeff3e93b61b56dd6e4fc94685e3e6b2b7b80083"
+    },
+    {
+      "path": "sources/libevm-current/core/types/transaction.go",
+      "bytes": 17954,
+      "sha256": "1c16f6009cbb3d63a8f05a0b4dbb27ac389a2fd424717e54ab21df09c30d2ae6"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/arb_types.go",
+      "bytes": 21898,
+      "sha256": "905a769259cbbcc397f7479b2b5a45aa7f1dfd94a71935692f1dd125f0501662"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/arbitrum_legacy_tx.go",
+      "bytes": 1751,
+      "sha256": "ef476309c86460979dc80833e21f920fba74fa9cd9aa30180416513c9cc157e5"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/arbitrum_signer.go",
+      "bytes": 3502,
+      "sha256": "0db68d4c489c8bf6c34f84a7ba24aa294e12b1e38bdfcbb77a7616676e958f85"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/block.go",
+      "bytes": 18069,
+      "sha256": "eac9d097b6f849694debde721d194961e73eaa0ac47472fb4095796ef04587a9"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/receipt.go",
+      "bytes": 17399,
+      "sha256": "b30c6d802ce511640ed3e4607355d98ff10fe39fcf5d48e03922b2e143e38359"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/receipt_arbitrum.go",
+      "bytes": 887,
+      "sha256": "7dcaf73e996659ca7aa3ec24037478e53a4314e51fdfb3b34bf54964fa31ccd3"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/transaction.go",
+      "bytes": 23112,
+      "sha256": "bf810b16453725c599e4b1374d345e0bd8b71881063c483a80cea88add720c19"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/tx_access_list.go",
+      "bytes": 4443,
+      "sha256": "3559717c7895b93cef6c811109f2e4825a922ef484244ba6aae2d34130f92332"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/tx_blob.go",
+      "bytes": 13170,
+      "sha256": "fa1f8169114959956d270b75214adc62975fc9409a75f6905664f28c2e8f0717"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/tx_dynamic_fee.go",
+      "bytes": 3991,
+      "sha256": "5230e0036b4412e6f7314989e0240740873aa16c638d7c352b52bf91b175d74d"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/tx_legacy.go",
+      "bytes": 4194,
+      "sha256": "63104c77d0306ae5082e32baa558ead641f1aefc1c7566db1e0df6954fb38c2f"
+    },
+    {
+      "path": "sources/nitro-geth/core/types/tx_setcode.go",
+      "bytes": 7377,
+      "sha256": "b9ba5d2fbbfa5a1a46e9edd7d00cbb6f0b651599da555744ece0f071f99273d6"
+    },
+    {
+      "path": "sources/op-geth/core/state_processor.go",
+      "bytes": 14626,
+      "sha256": "a85631266dfe6d4e44b94022faff5eb47394743b20cbd03a57f9b667b198eea1"
+    },
+    {
+      "path": "sources/op-geth/core/types/block.go",
+      "bytes": 19286,
+      "sha256": "0dfcfcaa2c30cbc4cca1d4aca31710831e3e3fd77194d0d950388ea244be3c9b"
+    },
+    {
+      "path": "sources/op-geth/core/types/deposit_tx.go",
+      "bytes": 4125,
+      "sha256": "e98f34eb17ee70a6248306642e48125d10816f0b462dda093ec0a15e1745068a"
+    },
+    {
+      "path": "sources/op-geth/core/types/post_exec_tx.go",
+      "bytes": 1796,
+      "sha256": "26b4478285d0b216e864b5364b13604ffa19b1ad4a8f21df57cc5c1b4e881de6"
+    },
+    {
+      "path": "sources/op-geth/core/types/receipt.go",
+      "bytes": 23374,
+      "sha256": "88a4aadec7089276bc80daa7bb3f7470151cbfaa3c0a9356dda4bfbdf6463b5d"
+    },
+    {
+      "path": "sources/op-geth/core/types/transaction.go",
+      "bytes": 24953,
+      "sha256": "7f85c486dbc77df81d02d551d7ab8700323c518375281320ae5d2ee1792ca2f5"
+    },
+    {
+      "path": "sources/superchain-registry/superchain/configs/mainnet/op.toml",
+      "bytes": 1967,
+      "sha256": "419779a2c50fa240b97d2e783cb356ec718072011d6d86636c9d10b922121c99"
+    },
+    {
+      "path": "sources/superchain-registry-base/superchain/configs/mainnet/base.toml",
+      "bytes": 1880,
+      "sha256": "74f60e7f9e931fb4858883b59b4a096338623a8185ffffc4529c203ffe8403d1"
+    }
+  ]
+}
