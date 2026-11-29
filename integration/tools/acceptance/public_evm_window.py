@@ -597,6 +597,15 @@ def replay_retained(binary, directory, target, minimum, require_swaps):
     require(chain['key'] == target['chain_key'] and len(set(chain['rpc_urls'])) == 2
             and all(url.startswith('https://') for url in chain['rpc_urls']) and not chain.get('proof_rpc_url'),
             'PUBLIC_WINDOW_RETAINED_SCOPE')
+    probe = target['public_pool_probe']
+    protocol = probe['protocol']
+    identity_fields = ('protocol', 'token0', 'token1')
+    pool, = chain['pools']
+    profile = pool['v3' if protocol == 'uniswap-v3' else 'v2']
+    require(chain['genesis_hash'] == target['genesis_hash'] and pool['id'] == probe['pool']
+            and all(pool[key] == probe[key] for key in (*identity_fields, 'fee_numerator', 'fee_denominator'))
+            and profile['expected_factory'] == probe['factory']
+            and profile['expected_code_sha256'] == probe['runtime_sha256'], 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
     config['state']['path'] = str(directory / 'state')
     online_path = directory / 'online-window.json'
     require(online_path.stat().st_size <= 512 << 20, 'PUBLIC_WINDOW_JOURNAL_FILE_BUDGET')
@@ -607,8 +616,18 @@ def replay_retained(binary, directory, target, minimum, require_swaps):
     verify_journal(first, last, records, minimum)
     first_check, last_check = online['pool_checks']
     for check, snapshot in ((first_check, first), (last_check, last)):
-        require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key'],
-                'PUBLIC_WINDOW_RETAINED_WITNESS')
+        published, = snapshot['pools']
+        require(published['pool_id'] == probe['pool'] and published['chain_key'] == chain['key']
+                and all(published[key] == probe[key] for key in identity_fields), 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
+        if protocol == 'uniswap-v3':
+            state = published['v3']
+            fields = ('sqrt_price_x96', 'tick', 'liquidity', 'tick_spacing', 'tick_words', 'ticks')
+        else:
+            state = published
+            fields = ('reserve0', 'reserve1')
+        require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key']
+                and check['pool'] == probe['pool'] and check.get('protocol', protocol) == protocol
+                and check['contract_state'] == {key: state[key] for key in fields}, 'PUBLIC_WINDOW_RETAINED_WITNESS')
     require(not require_swaps or 'swap_witness' in online, 'PUBLIC_WINDOW_SWAP_WITNESS_REQUIRED')
     ancestry = None
     if 'finalized_ancestry_head' in online:

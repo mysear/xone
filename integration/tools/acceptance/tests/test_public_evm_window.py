@@ -13,9 +13,9 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
-from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, ETHEREUM_SWAP_WITNESS,
+from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, ETHEREUM_SWAP_WITNESS, ROOT,
                                OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
-                               NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key,
+                               NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key, config_for,
                                main, replay_report, state_witness, verify_journal,
                                verify_replay, witness_v2_swaps)
 
@@ -206,16 +206,21 @@ class PublicWindow(unittest.TestCase):
             self.assertEqual(stored['finalized_ancestry_head'], ancestry[1])
 
     def test_replay_retained_window_never_starts_an_owner_or_checks_upstream(self):
+        target = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']['bsc']
+        old_config, chain = config_for(target, ['https://one.example', 'https://two.example'])
+        configured, = chain['pools']
         snapshots = [snapshot(block(height), seq) for seq, height in enumerate(range(10, 14), 1)]
+        for snap in snapshots:
+            snap['pools'][0] = dict(pool_id=configured['id'], chain_key=chain['key'], reserve0='17', reserve1='23',
+                                    **{key: configured[key] for key in ('protocol', 'token0', 'token1')})
         first, last = snapshots[0], snapshots[-1]
         records = [dict(reference=snap['reference'], pools=snap['pools'], payload_hash='a' * 64,
                         kind='ONLINE_BASELINE_COMMIT' if seq == 1 else 'BLOCK_COMMIT', record_id=f'evm:56/1/{seq}')
                    for seq, snap in enumerate(snapshots, 1)]
-        checks = [dict(block=snap['reference']['block']) for snap in (first, last)]
+        checks = [dict(block=snap['reference']['block'], pool=configured['id'],
+                       contract_state=dict(reserve0='17', reserve1='23')) for snap in (first, last)]
         online = dict(first=first, last=last, records=records, pool_checks=checks)
-        old_config = dict(chains=[dict(key='evm:56', rpc_urls=['https://one.example', 'https://two.example'])],
-                          state=dict(path='/old/state'), startup=dict(max_tail_blocks=8, max_baseline_age_ms=2400000),
-                          journal=dict(poll_interval_ms=2000, raw_evidence=dict(max_bytes=512 << 20)))
+        old_config['state']['path'] = '/old/state'
         with tempfile.TemporaryDirectory() as tmp:
             retained = Path(tmp).resolve()
             (retained / 'config-dev.yaml').write_text(json.dumps(old_config))
@@ -241,10 +246,23 @@ class PublicWindow(unittest.TestCase):
                 with redirect_stderr(StringIO()) as errors:
                     self.assertEqual(main(['--replay-directory', tmp]), 1)
                 self.assertIn('PUBLIC_WINDOW_RETAINED_WITNESS', errors.getvalue())
-                replay.assert_called_once()
                 checks[1]['block'] = last['reference']['block']
+                checks[1]['contract_state']['reserve0'] = '18'
+                (retained / 'online-window.json').write_text(json.dumps(online))
+                with redirect_stderr(StringIO()) as errors:
+                    self.assertEqual(main(['--replay-directory', tmp]), 1)
+                self.assertIn('PUBLIC_WINDOW_RETAINED_WITNESS', errors.getvalue())
+                checks[1]['contract_state']['reserve0'] = '17'
                 online['finalized_ancestry_head'] = 'a' * 64
                 (retained / 'online-window.json').write_text(json.dumps(online))
+                modified = copy.deepcopy(old_config)
+                modified['chains'][0]['pools'][0]['v2']['expected_code_sha256'] = 'b' * 64
+                (retained / 'config-dev.yaml').write_text(json.dumps(modified))
+                with redirect_stderr(StringIO()) as errors:
+                    self.assertEqual(main(['--replay-directory', tmp]), 1)
+                self.assertIn('PUBLIC_WINDOW_RETAINED_POOL_SCOPE', errors.getvalue())
+                replay.assert_called_once()
+                (retained / 'config-dev.yaml').write_text(json.dumps(old_config))
                 self.assertEqual(main(['--replay-directory', tmp]), 0)
                 self.assertEqual(replay.call_args.kwargs['ancestry'], (retained / 'finalized-ancestry.ndjson', 'a' * 64))
 
