@@ -7,6 +7,7 @@ use xone_domain::{v2_swap, Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
 pub const CANDIDATE_VERSION: &str = "xone-shared-v2-suffix/1";
+pub const PREFIX_CANDIDATE_VERSION: &str = "xone-shared-v2-prefix/1";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,11 +21,13 @@ pub struct FlowStep {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SharedSuffixQuote {
+pub struct SharedFlowQuote {
     pub sell_amount: Amount,
     pub buy_amount: Amount,
     pub steps: Vec<FlowStep>,
 }
+
+pub type SharedSuffixQuote = SharedFlowQuote;
 
 /// Replay fan-in through a shared physical suffix on a private snapshot.
 /// Caller funds are partitioned among the prefixes, their outputs are spent
@@ -127,11 +130,113 @@ pub fn quote_suffix_exact_out(
     ))
 }
 
+/// Spend the total input on the common prefix once, then split its output
+/// according to the basis allocation's input weights.
+pub fn quote_prefix(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
+    let routes = &allocation.routes;
+    if routes.len() < 2 || !allocation.refund.0.is_zero() || allocation.sell_amount.0.is_zero() {
+        return None;
+    }
+    let paths = routes
+        .iter()
+        .map(|r| (r.path.edges.as_slice(), r.path.tokens.as_slice()))
+        .collect::<Vec<_>>();
+    let (prefix, mut state) = prefix_state(pools, &paths)?;
+    let prefix_output = evaluate_path(&mut state, prefix, &allocation.sell_amount).ok()?;
+    let mut steps = vec![prefix_step(
+        prefix,
+        allocation.sell_amount.clone(),
+        prefix_output.clone(),
+    )];
+    let mut cumulative_weight = BigUint::zero();
+    let mut distributed = BigUint::zero();
+    let mut bought = BigUint::zero();
+    for (route, (edges, _)) in routes.iter().zip(paths) {
+        cumulative_weight += &route.amount_in.0;
+        if cumulative_weight > allocation.sell_amount.0 {
+            return None;
+        }
+        let next = &prefix_output.0 * &cumulative_weight / &allocation.sell_amount.0;
+        let input = Amount::checked(&next - &distributed).ok()?;
+        distributed = next;
+        let branch = &edges[prefix.len()..];
+        let output = evaluate_path(&mut state, branch, &input).ok()?;
+        bought += &output.0;
+        steps.push(branch_step(branch, input, output));
+    }
+    if cumulative_weight != allocation.sell_amount.0 || distributed != prefix_output.0 {
+        return None;
+    }
+    link_pool_steps(&mut steps);
+    Some(SharedFlowQuote {
+        sell_amount: allocation.sell_amount.clone(),
+        buy_amount: Amount::checked(bought).ok()?,
+        steps,
+    })
+}
+
+/// Price branch targets in execution order and acquire their exact combined
+/// input once. Every prefix pool is disjoint from every branch.
+pub fn quote_prefix_exact_out(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+) -> Option<SharedFlowQuote> {
+    if allocation.routes.len() < 2
+        || allocation.target_output.0.is_zero()
+        || allocation.gross_buy_amount.is_some()
+        || allocation
+            .routes
+            .iter()
+            .any(|route| route.target_output.is_some())
+    {
+        return None;
+    }
+    let paths = allocation
+        .routes
+        .iter()
+        .map(|r| (r.edges.as_slice(), r.tokens.as_slice()))
+        .collect::<Vec<_>>();
+    let (prefix, mut state) = prefix_state(pools, &paths)?;
+    let mut branch_input = BigUint::zero();
+    let mut bought = BigUint::zero();
+    let mut branches = Vec::with_capacity(paths.len());
+    for (route, (edges, _)) in allocation.routes.iter().zip(paths) {
+        let branch = &edges[prefix.len()..];
+        let quote = exact_out::evaluate_path(&mut state, branch, &route.amount_out, funds).ok()?;
+        if quote.amount_out != route.amount_out || quote.target_output.is_some() {
+            return None;
+        }
+        branch_input += &quote.amount_in.0;
+        bought += &quote.amount_out.0;
+        branches.push(branch_step(branch, quote.amount_in, quote.amount_out));
+    }
+    if bought != allocation.target_output.0 {
+        return None;
+    }
+    let required = Amount::checked(branch_input).ok()?;
+    let quote = exact_out::evaluate_path(&mut state, prefix, &required, funds).ok()?;
+    if quote.amount_in.0 > allocation.input_budget.0
+        || quote.amount_out != required
+        || quote.target_output.is_some()
+    {
+        return None;
+    }
+    let mut steps = vec![prefix_step(prefix, quote.amount_in.clone(), required)];
+    steps.extend(branches);
+    link_pool_steps(&mut steps);
+    Some(SharedFlowQuote {
+        sell_amount: quote.amount_in,
+        buy_amount: allocation.target_output.clone(),
+        steps,
+    })
+}
+
 fn shared_state<'a>(
     pools: &[Pool],
     paths: &[(&'a [Edge], &[String])],
 ) -> Option<(&'a [Edge], BTreeMap<String, Pool>)> {
-    let (reference, tokens) = *paths.first()?;
+    let (reference, _) = *paths.first()?;
     let suffix_len = (1..reference.len())
         .take_while(|&len| {
             paths.iter().all(|(edges, _)| {
@@ -140,7 +245,30 @@ fn shared_state<'a>(
         })
         .last()?;
     let suffix = &reference[reference.len() - suffix_len..];
-    let suffix_ids: BTreeSet<_> = suffix.iter().map(|e| e.pool_id.as_str()).collect();
+    Some((suffix, validated_state(pools, paths)?))
+}
+
+fn prefix_state<'a>(
+    pools: &[Pool],
+    paths: &[(&'a [Edge], &[String])],
+) -> Option<(&'a [Edge], BTreeMap<String, Pool>)> {
+    let (reference, _) = *paths.first()?;
+    let prefix_len = (1..reference.len())
+        .take_while(|&len| {
+            paths
+                .iter()
+                .all(|(edges, _)| edges.len() > len && edges.starts_with(&reference[..len]))
+        })
+        .last()?;
+    let prefix = &reference[..prefix_len];
+    Some((prefix, validated_state(pools, paths)?))
+}
+
+fn validated_state(
+    pools: &[Pool],
+    paths: &[(&[Edge], &[String])],
+) -> Option<BTreeMap<String, Pool>> {
+    let (_, tokens) = *paths.first()?;
     let state: BTreeMap<_, _> = pools
         .iter()
         .map(|p| (p.pool_id.clone(), p.clone()))
@@ -159,9 +287,6 @@ fn shared_state<'a>(
                 .collect::<BTreeSet<_>>()
                 .len()
                 != edges.len()
-            || edges[..edges.len() - suffix_len]
-                .iter()
-                .any(|e| suffix_ids.contains(e.pool_id.as_str()))
         {
             return None;
         }
@@ -184,7 +309,7 @@ fn shared_state<'a>(
             }
         }
     }
-    Some((suffix, state))
+    Some(state)
 }
 
 fn prefix_step(edges: &[Edge], amount_in: Amount, amount_out: Amount) -> FlowStep {
@@ -197,13 +322,13 @@ fn prefix_step(edges: &[Edge], amount_in: Amount, amount_out: Amount) -> FlowSte
     }
 }
 
-fn join_steps(
-    mut steps: Vec<FlowStep>,
-    suffix: &[Edge],
-    merged_input: Amount,
-    sell_amount: Amount,
-    buy_amount: Amount,
-) -> SharedSuffixQuote {
+fn branch_step(edges: &[Edge], amount_in: Amount, amount_out: Amount) -> FlowStep {
+    let mut step = prefix_step(edges, amount_in, amount_out);
+    step.input_from_steps.push(0);
+    step
+}
+
+fn link_pool_steps(steps: &mut [FlowStep]) {
     let mut last_pool_step = BTreeMap::new();
     for (index, step) in steps.iter_mut().enumerate() {
         step.pool_state_from_steps = step
@@ -214,6 +339,16 @@ fn join_steps(
             .into_iter()
             .collect();
     }
+}
+
+fn join_steps(
+    mut steps: Vec<FlowStep>,
+    suffix: &[Edge],
+    merged_input: Amount,
+    sell_amount: Amount,
+    buy_amount: Amount,
+) -> SharedSuffixQuote {
+    link_pool_steps(&mut steps);
     steps.push(FlowStep {
         edges: suffix.to_vec(),
         amount_in: merged_input,

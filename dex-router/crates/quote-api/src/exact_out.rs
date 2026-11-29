@@ -314,6 +314,13 @@ impl Api {
             )
             .map(|candidate| crate::shared_suffix_evidence(&commitment.plan_hash, candidate))
             .transpose()?;
+            let shared_prefix = xone_optimizer::shared_v2::quote_prefix_exact_out(
+                &worker_view.pools,
+                &commitment.allocation,
+                funds,
+            )
+            .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
+            .transpose()?;
             Ok((
                 commitment,
                 candidates,
@@ -322,13 +329,22 @@ impl Api {
                 cost_ranking,
                 objective_bound,
                 shared_suffix,
+                shared_prefix,
             ))
         });
-        let (plan, candidates, optimized, expires, cost_ranking, objective_bound, shared_suffix) =
-            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
-                .await
-                .map_err(|_| err("BUDGET_EXHAUSTED"))?
-                .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
+        let (
+            plan,
+            candidates,
+            optimized,
+            expires,
+            cost_ranking,
+            objective_bound,
+            shared_suffix,
+            shared_prefix,
+        ) = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
+            .await
+            .map_err(|_| err("BUDGET_EXHAUSTED"))?
+            .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
         let quote_id = format!(
             "xo-{}",
@@ -399,6 +415,9 @@ impl Api {
         }
         if let Some(candidate) = shared_suffix {
             quality["sharedSuffix"] = candidate;
+        }
+        if let Some(candidate) = shared_prefix {
+            quality["sharedPrefix"] = candidate;
         }
         let protocol_view_ids = view.protocol_bindings(
             plan.allocation

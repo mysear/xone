@@ -92,6 +92,106 @@ async fn call(
 }
 
 #[tokio::test]
+async fn common_v2_prefix_replays_once_and_funds_both_branches() {
+    let f = data();
+    let mut snapshot = source(&f);
+    let address = |i: u8| format!("0x{i:040x}");
+    let template = snapshot.pools[0].clone();
+    snapshot.pools = [
+        (10, 1, 2, "10000000"),
+        (11, 2, 4, "80000"),
+        (12, 2, 3, "150000"),
+        (13, 3, 4, "150000"),
+    ]
+    .into_iter()
+    .map(|(id, from, to, reserve)| {
+        let mut pool = template.clone();
+        pool.pool_id = address(id);
+        pool.token0 = address(from);
+        pool.token1 = address(to);
+        pool.reserve0 = reserve.parse().unwrap();
+        pool.reserve1 = pool.reserve0.clone();
+        let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        swap.raw_balance0 = pool.reserve0.clone();
+        swap.raw_balance1 = pool.reserve1.clone();
+        pool
+    })
+    .collect();
+    snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
+    snapshot.reference.adapter_set_hash = hash(&[&template.adapter_version]).unwrap();
+    let api = api(&snapshot);
+    let request = json!({
+        "chainKey":"evm:31337", "sellToken":address(1), "buyToken":address(4),
+        "caller":address(20), "recipient":address(21), "slippageBps":50,
+        "verification":"FAST"
+    });
+    let amount = |value: &Value| value.as_str().unwrap().parse::<u128>().unwrap();
+    for (url, kind, key, total) in [
+        ("/v1/quote", "EXACT_IN", "sellAmount", "130005"),
+        ("/v1/quote-exact-out", "EXACT_OUT", "buyAmount", "60001"),
+    ] {
+        let mut body = request.clone();
+        body["kind"] = json!(kind);
+        body[key] = json!(total);
+        if kind == "EXACT_OUT" {
+            body["maxSellAmount"] = json!("300000");
+        }
+        let (status, quote) = call(&api, "POST", url, body, true).await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        let flow = &quote["quality"]["sharedPrefix"];
+        assert_eq!(flow["executionSupported"], false, "{quote}");
+        assert_eq!(flow["basisPlanHash"], quote["planHash"]);
+        let candidate = &flow["candidate"];
+        let steps = candidate["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["edges"][0]["pool_id"], address(10));
+        assert_eq!(steps[0]["amountIn"], candidate["sellAmount"]);
+        assert_eq!(steps[1]["inputFromSteps"], json!([0]));
+        assert_eq!(steps[2]["inputFromSteps"], json!([0]));
+        assert_eq!(
+            amount(&steps[0]["amountOut"]),
+            amount(&steps[1]["amountIn"]) + amount(&steps[2]["amountIn"])
+        );
+        assert_eq!(
+            amount(&candidate["buyAmount"]),
+            amount(&steps[1]["amountOut"]) + amount(&steps[2]["amountOut"])
+        );
+        for step in steps {
+            let edges = step["edges"].as_array().unwrap();
+            let reserve_for = |edge: &Value| {
+                let pool = snapshot
+                    .pools
+                    .iter()
+                    .find(|pool| edge["pool_id"] == pool.pool_id)
+                    .unwrap();
+                pool.reserve0.to_string().parse::<u128>().unwrap()
+            };
+            if kind == "EXACT_IN" {
+                let output = edges.iter().fold(amount(&step["amountIn"]), |input, edge| {
+                    let reserve = reserve_for(edge);
+                    input * 997 * reserve / (reserve * 1000 + input * 997)
+                });
+                assert_eq!(output, amount(&step["amountOut"]));
+            } else {
+                let input = edges
+                    .iter()
+                    .rev()
+                    .fold(amount(&step["amountOut"]), |output, edge| {
+                        let reserve = reserve_for(edge);
+                        reserve * output * 1000 / ((reserve - output) * 997) + 1
+                    });
+                assert_eq!(input, amount(&step["amountIn"]));
+            }
+        }
+        if kind == "EXACT_OUT" {
+            assert_eq!(candidate["buyAmount"], total);
+        } else {
+            assert_eq!(candidate["sellAmount"], total);
+        }
+    }
+}
+
+#[tokio::test]
 async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
     use std::sync::{Arc, Mutex};
 
