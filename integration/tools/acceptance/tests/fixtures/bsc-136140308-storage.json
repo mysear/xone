@@ -1,0 +1,23 @@
+{
+  "endpoint": "https://bsc-dataseed1.ninicoin.io",
+  "method": "eth_getStorageAt",
+  "params": [
+    "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae",
+    "0x0000000000000000000000000000000000000000000000000000000000000008",
+    "0x81d5614"
+  ],
+  "observed_at": "2026-11-28T01:11:55.918003+00:00",
+  "response_budget_bytes": 16777216,
+  "timeout_seconds": 18,
+  "user_agent": "XONE-source-evidence/1.0",
+  "consensus_verified": false,
+  "http_status": 200,
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": "0x6b0a2a3d00000000033580faf4e1ab7560f600000006f3f98320af2cafe729d4"
+  },
+  "response_sha256": "d8a21e882465d4e2aae9f59225fabce8695b1b8171199b3087ed7940d78f7a7e",
+  "response_bytes": 102,
+  "final_endpoint": "https://bsc-dataseed1.ninicoin.io"
+}
