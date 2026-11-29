@@ -15,7 +15,7 @@ import time
 import urllib.error
 
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
-from public_rpc_smoke import ROOT, check_snapshot, owner_process, probe_owner_chain, rpc
+from public_rpc_smoke import ROOT, V3_MULTICALL, check_snapshot, owner_process, probe_owner_chain, rpc
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_V1, STAGED_V2, read_window
 
 PANCAKE_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
@@ -139,13 +139,16 @@ def state_witness(chain):
     primary, secondary = chain['rpc_urls']
     # check_snapshot tries the URLs in reverse order and reports the one used.
     v3_witness = {'evm:10': (OP_STATE_WITNESS, 4), 'evm:8453': (BASE_STATE_WITNESS, 1)}.get(chain['key'])
-    if v3_witness is not None:
-        witness, batch_size = v3_witness
+    if v3_witness is not None or chain['key'] in V3_MULTICALL:
         scope = copy.deepcopy(chain)
-        scope['rpc_urls'] = [secondary] if witness in (primary, secondary) else [secondary, witness]
-        scope['pools'][0]['v3']['tick_read_batch_size'] = batch_size
-        if chain['key'] == 'evm:8453':
-            scope['pools'][0]['v3']['base_multicall_witness'] = True
+        scope['rpc_urls'] = [secondary]
+        config = scope['pools'][0]['v3']
+        if v3_witness is not None:
+            witness, config['tick_read_batch_size'] = v3_witness
+            if witness not in (primary, secondary):
+                scope['rpc_urls'].append(witness)
+        if chain['key'] in V3_MULTICALL:
+            config['multicall_witness'] = chain['key']
         return scope
     urls = [BSC_STATE_WITNESS, secondary] if chain['key'] == 'evm:56' and BSC_STATE_WITNESS != primary else [secondary]
     return dict(chain, rpc_urls=urls)

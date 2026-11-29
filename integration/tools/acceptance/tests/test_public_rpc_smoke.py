@@ -100,9 +100,11 @@ class PublicPoolProbe(unittest.TestCase):
                 smoke.check_public_pool(self.target)
             self.assertEqual(set(self.servers), {self.target["rpc_urls"][0]})
 
-    def test_base_v3_multicall_binds_runtime_height_and_order(self):
+    def test_v3_multicall_binds_runtime_height_and_order(self):
         url, _ = self.target['rpc_urls']
         pool = self.pool['pool']
+        profile = 'evm:42161'
+        multicall, _ = smoke.V3_MULTICALL[profile]
         seen = []
         reply = [100, 64, 2, 64, 352, 256, 60, 3, 0, 0, 0, 0, 0, 1,
                  256, 70, (1 << 256) - 7, 0, 0, 0, 0, 0, 1]
@@ -110,9 +112,9 @@ class PublicPoolProbe(unittest.TestCase):
         def rpc(endpoint, method, params):
             self.assertEqual(endpoint, url)
             if method == 'eth_getCode':
-                self.assertEqual(params, [smoke.BASE_MULTICALL3, '0x64'])
+                self.assertEqual(params, [multicall, '0x64'])
                 return '0x6000'
-            if params[0]['to'] != smoke.BASE_MULTICALL3:
+            if params[0]['to'] != multicall:
                 return self.rpc(endpoint, method, params)
             call, height = params
             self.assertEqual((method, height), ('eth_call', '0x64'))
@@ -127,12 +129,12 @@ class PublicPoolProbe(unittest.TestCase):
             return '0x' + ''.join(f'{word:064x}' for word in reply)
 
         config = dict(tick_word_radius=0, tick_read_batch_size=1, max_initialized_ticks=256,
-                      base_multicall_witness=True)
+                      multicall_witness=profile)
         with patch.object(smoke, 'rpc', rpc):
             with self.assertRaisesRegex(RuntimeError, 'runtime differs'):
                 smoke.v3_tick_state(url, pool, '0x64', -3, config)
             self.assertFalse(seen)
-            with patch.object(smoke, 'BASE_MULTICALL3_SHA256', self.pool['runtime_sha256']):
+            with patch.dict(smoke.V3_MULTICALL, {profile: (multicall, self.pool['runtime_sha256'])}):
                 ticks = smoke.v3_tick_state(url, pool, '0x64', -3, config)['ticks']
                 self.assertEqual([tick['liquidity_net'] for tick in ticks], ['3', '-7'])
                 self.assertEqual(len(seen), 1)

@@ -139,6 +139,11 @@ class PublicWindow(unittest.TestCase):
                 self.assertEqual(scope['pools'][0]['v3']['tick_read_batch_size'], batch)
                 self.assertEqual(chain['pools'][0]['v3']['tick_read_batch_size'], 8)
                 self.assertEqual(state_witness(dict(chain, rpc_urls=[url, secondary]))['rpc_urls'], [secondary])
+        chain = dict(key='evm:42161', rpc_urls=[primary, secondary], pools=[dict(v3=dict(tick_read_batch_size=4))])
+        scope = state_witness(chain)
+        self.assertEqual(scope['rpc_urls'], [secondary])
+        self.assertEqual(scope['pools'][0]['v3']['multicall_witness'], chain['key'])
+        self.assertNotIn('multicall_witness', chain['pools'][0]['v3'])
 
     def write_header(self, directory, ref, url, *, tag=None, captured_at='2026-11-23T05:00:00.1Z',
                      empty=False, **fields):
