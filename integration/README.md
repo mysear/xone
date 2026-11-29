@@ -90,6 +90,18 @@ printf '%s  %s\n' 7b2ba649ea450a1b14ad8c7fb7a8f2f7340c2e732d0bafff8cf59699215d3b
     --replay-directory "$xone_window" --replay-binary "$xone_window/replay-beacon-window"
 ```
 
+Base 高度 63,641,334–63,641,410 的归档包含 76 个连续提交、1,490 条 owner 原始记录和 34 条首末池状态核对响应。两端各复核 211 个初始化 tick。复验报告 SHA-256 为 `c917067f00f65958ae8418dd7ba67e722b88a87f49adbee24510137131e31a48`。
+
+```sh
+xone_window=$(mktemp -d)
+xone_archive=integration/test/source/deployment-catalog/evidence/base-finalized-window-63641334.tar.gz
+printf '%s  %s\n' b815da41d1957b2f8b5de70cef95e77757d0231ea8e9497cc57b15c0b43ecf32 "$xone_archive" | shasum -a 256 -c - &&
+  tar -xzf "$xone_archive" -C "$xone_window" &&
+  (cd chain-parser-go && go build -o "$xone_window/replay-beacon-window" ./cmd/replay-beacon-window) &&
+  python3 -B integration/tools/acceptance/public_evm_window.py --chain base --commits 76 \
+    --replay-directory "$xone_window" --replay-binary "$xone_window/replay-beacon-window"
+```
+
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。
