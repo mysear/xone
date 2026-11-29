@@ -359,6 +359,9 @@ pub(super) async fn prepare(
     result["quoteId"] = id.into();
     result["quoteKind"] = if s.exact { "EXACT_OUT" } else { "EXACT_IN" }.into();
     result["minBuyAmount"] = if s.exact { s.amount } else { s.limit }.to_string().into();
+    if let Some(policy) = quote.get("statePolicy") {
+        result["statePolicy"] = policy.clone();
+    }
     result
         .as_object_mut()
         .ok_or_else(|| failure(bad()))?

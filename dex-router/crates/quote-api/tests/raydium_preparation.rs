@@ -4,7 +4,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
-use execution_bank::{Bank, AUTH};
+use execution_bank::{serve_quote_head, Bank, AUTH};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -36,34 +36,13 @@ async fn solana_head_slot_age_is_enforced_for_quotes_and_preparation() {
     let bank = Bank::raydium(0);
     let (rpc, rpc_task) = bank.serve().await;
     let (fixture_api, snapshot) = bank.api(&rpc);
-    let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let age = Arc::new(AtomicU64::new(3));
+    let (owner_url, owner_task) = serve_quote_head(snapshot.reference.clone(), age.clone()).await;
     let mut config = (*fixture_api.config).clone();
-    config.config.journal.source_urls = vec![format!("http://{}", owner.local_addr().unwrap())];
+    config.config.journal.source_urls = vec![owner_url];
     config.config.api.quote_timeout_ms = 1_000;
     let api = xone_quote_api::Api::new(config).unwrap();
     api.replica.install_baseline(snapshot.clone()).unwrap();
-
-    let age = Arc::new(AtomicU64::new(3));
-    let handler_age = age.clone();
-    let reference = snapshot.reference.clone();
-    let owner_api = axum::Router::new().route(
-        "/internal/chains/solana:mainnet-beta/quote-head",
-        axum::routing::get(move || {
-            let mut head = reference.block.clone();
-            head.number_or_slot += handler_age.load(Ordering::Acquire);
-            head.parent_hash = reference.block.hash.clone();
-            head.hash = bs58::encode([88u8; 32]).into_string();
-            let reference = reference.clone();
-            async move {
-                axum::Json(json!({
-                    "snapshotRef": reference,
-                    "observedHead": head,
-                    "observedAtMs": xone_observability::now_ms(),
-                }))
-            }
-        }),
-    );
-    let owner_task = tokio::spawn(async move { axum::serve(owner, owner_api).await.unwrap() });
 
     let mut request = bank.request();
     request["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":3});

@@ -141,7 +141,15 @@ pub(crate) async fn verify_wallet(
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
     api.rate_limit().map_err(failure)?;
-    let (_, info, _) = signed(&api, &id, &preparation, &request).map_err(failure)?;
+    let (p, info, _) = signed(&api, &id, &preparation, &request).map_err(failure)?;
+    let _permit = api
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("RATE_LIMITED")))?;
+    solana_simulation::check_current_policy(&api, &p)
+        .await
+        .map_err(failure)?;
     Ok(Json(
         json!({"signature":info.signature,"transactionSha256":info.transaction_sha256,"messageSha256":info.message_sha256,"preparationHash":preparation,"evidenceHash":request.evidence_hash,"signed":true,"submitted":false}),
     ))
@@ -358,6 +366,9 @@ pub(crate) async fn submit(
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
     let (p, info, raw) = signed(&api, &id, &preparation, &request).map_err(failure)?;
+    solana_simulation::check_current_policy(&api, &p)
+        .await
+        .map_err(failure)?;
     let chain = api
         .config
         .config
@@ -368,7 +379,9 @@ pub(crate) async fn submit(
     let preflight = preflight(&api, &p, &raw, &chain.genesis_hash)
         .await
         .map_err(failure)?;
-    solana_simulation::current(&api, &p).map_err(failure)?;
+    solana_simulation::check_current_policy(&api, &p)
+        .await
+        .map_err(failure)?;
     let now = now_ms();
     let receipt = Receipt {
         schema_version: 1,

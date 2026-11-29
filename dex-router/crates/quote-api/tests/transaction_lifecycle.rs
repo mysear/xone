@@ -5,8 +5,12 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use execution_bank::{wallet_worker, Bank, AUTH};
+use execution_bank::{serve_quote_head, wallet_worker, Bank, AUTH};
 use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tower::ServiceExt;
 async fn call(api: &xone_quote_api::Api, path: &str, value: Value) -> (StatusCode, Value) {
     let response = api
@@ -48,6 +52,16 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         let (base, snapshot) = bank.api(&url);
         let mut config = (*base.config).clone();
         drop(base);
+        let age = Arc::new(AtomicU64::new(3));
+        let mut quote_request = bank.request();
+        let owner_task = if mode == "ready" {
+            let (owner_url, task) = serve_quote_head(snapshot.reference.clone(), age.clone()).await;
+            config.config.journal.source_urls = vec![owner_url];
+            quote_request["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":3});
+            Some(task)
+        } else {
+            None
+        };
         let directory = tempfile::tempdir().unwrap();
         config.config.api.solana_runtime_manifest = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -66,7 +80,7 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             .into();
         let api = xone_quote_api::Api::new(config.clone()).unwrap();
         api.replica.install_baseline(snapshot.clone()).unwrap();
-        let (status, q) = call(&api, "/v1/quote-exact-out", bank.request()).await;
+        let (status, q) = call(&api, "/v1/quote-exact-out", quote_request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{mode}: {q}");
         let id = q["quoteId"].as_str().unwrap();
         if mode == "ready" {
@@ -77,6 +91,15 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         *bank.mode.lock().unwrap() = "ready".into();
         let prep = p["preparationHash"].as_str().unwrap();
         let prefix = format!("/v1/quotes/{id}/preparations/{prep}");
+        if mode == "ready" {
+            assert_eq!(p["statePolicy"], quote_request["statePolicy"]);
+            age.store(4, Ordering::Release);
+            let (status, error) =
+                call(&api, &format!("{prefix}/simulate-independent"), Value::Null).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error["error"], "STATE_TOO_OLD");
+            age.store(3, Ordering::Release);
+        }
         let mut disabled = config.clone();
         disabled.config.api.transaction_submission_enabled = false;
         disabled.config.api.transaction_receipt_journal.clear();
@@ -125,6 +148,17 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         assert_eq!(e["signature"], signed["signature"]);
         assert_eq!(e["submitted"], false);
         if mode == "ready" {
+            age.store(4, Ordering::Release);
+            let calls_before = bank.calls.lock().unwrap().len();
+            for action in ["verify-signature", "submit"] {
+                let (status, error) =
+                    call(&api, &format!("{prefix}/{action}"), request.clone()).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(error["error"], "STATE_TOO_OLD");
+            }
+            assert_eq!(bank.calls.lock().unwrap().len(), calls_before);
+            assert!(bank.transactions.lock().unwrap().is_empty());
+            age.store(3, Ordering::Release);
             let original_slot = p["observedSlot"].as_u64().unwrap();
             assert_eq!(p["costs"]["feeObservedSlot"], original_slot + 1);
             for (fault, expected) in [
@@ -299,5 +333,8 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         );
         drop(api);
         task.abort();
+        if let Some(task) = owner_task {
+            task.abort();
+        }
     }
 }

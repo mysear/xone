@@ -82,7 +82,7 @@ pub(crate) fn selected(api: &Api, id: &str, preparation: &str) -> Result<Prepare
     current(api, &p)?;
     Ok(p)
 }
-pub(crate) fn current(api: &Api, p: &Prepared) -> Result<()> {
+fn current(api: &Api, p: &Prepared) -> Result<()> {
     api.check_view(&p.view)?;
     if now_ms() >= p.context.deadline_ms {
         return Err(err("QUOTE_EXPIRED"));
@@ -91,6 +91,13 @@ pub(crate) fn current(api: &Api, p: &Prepared) -> Result<()> {
         return Err(err("QUOTE_STATE_CHANGED"));
     }
     Ok(())
+}
+
+pub(super) async fn check_current_policy(api: &Api, prepared: &Prepared) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(api.config.config.api.quote_timeout_ms);
+    api.check_cached_state_policy(&prepared.view, &prepared.result, deadline)
+        .await?;
+    current(api, prepared)
 }
 
 #[derive(Deserialize)]
@@ -227,6 +234,7 @@ pub(crate) async fn simulate(
             .unwrap_or_default()
     };
     let p = selected(&api, &id, &preparation).map_err(failure)?;
+    check_current_policy(&api, &p).await.map_err(failure)?;
     let engine = api
         .solana_sbf
         .as_ref()
@@ -315,7 +323,7 @@ pub(crate) async fn simulate(
     let costs = native_economics::evaluated(&p.context, &p.result, &evidence, cost_source)
         .map_err(failure)?;
     evidence["costs"] = costs;
-    current(&api, &p).map_err(failure)?;
+    check_current_policy(&api, &p).await.map_err(failure)?;
     evidence["quoteId"] = id.into();
     evidence["protocolViewIds"] = json!(p
         .view

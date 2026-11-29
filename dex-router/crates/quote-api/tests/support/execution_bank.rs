@@ -4,10 +4,45 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use xone_domain::{hash, scope_hash, BlockRef, Pool, Snapshot, SnapshotRef, SCHEMA_VERSION};
 pub const AUTH: &str = "xone-execution-browser-test-only-2026";
+
+pub async fn serve_quote_head(
+    reference: SnapshotRef,
+    age: Arc<AtomicU64>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = owner.local_addr().unwrap();
+    let path = format!("/internal/chains/{}/quote-head", reference.block.chain_key);
+    let handler = Router::new().route(
+        &path,
+        axum::routing::get(move || {
+            let mut head = reference.block.clone();
+            let slots = age.load(Ordering::Acquire);
+            if slots > 0 {
+                head.number_or_slot += slots;
+                head.parent_hash = reference.block.hash.clone();
+                head.hash = bs58::encode([88u8; 32]).into_string();
+            }
+            let reference = reference.clone();
+            async move {
+                Json(json!({
+                    "snapshotRef": reference,
+                    "observedHead": head,
+                    "observedAtMs": xone_observability::now_ms(),
+                }))
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(owner, handler).await.unwrap() });
+    (format!("http://{addr}"), task)
+}
+
 #[derive(Clone)]
 pub struct Bank {
     pub data: Arc<Value>,
