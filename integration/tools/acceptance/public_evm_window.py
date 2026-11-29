@@ -3,7 +3,7 @@
 import argparse
 import copy
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 import json
 from pathlib import Path
@@ -351,6 +351,8 @@ def main(argv=None):
                         help='override the owner catch-up limit for this capture and replay')
     parser.add_argument('--block-stage-workers', type=int, choices=range(1, 5),
                         help='override the owner staging concurrency for this capture')
+    parser.add_argument('--capture-directory', type=Path,
+                        help='retain the online journal and raw evidence in a new private directory')
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     args = parser.parse_args(argv)
@@ -371,13 +373,24 @@ def main(argv=None):
             chain['block_stage_workers'] = args.block_stage_workers
         if not (2 <= args.commits <= config['startup']['max_tail_blocks'] and 1 <= args.window_timeout <= 600):
             parser.error('--commits must fit a multi-block tail and --window-timeout must be 1 to 600 seconds')
-        with tempfile.TemporaryDirectory(prefix='xone-public-evm-window-') as tmp:
+        retained = args.capture_directory
+        if retained is not None:
+            retained = retained.resolve()
+            retained.mkdir(mode=0o700)
+        workspace = nullcontext(retained) if retained else tempfile.TemporaryDirectory(prefix='xone-public-evm-window-')
+        with workspace as tmp:
             directory = Path(tmp)
             first, last, records, first_check = capture(args.go_binary.resolve(), config, target, directory,
                                                         args.commits, args.window_timeout, args.require_swaps)
             witness = state_witness(chain)
             last_check = check_snapshot(target, witness, last, config['startup']['max_baseline_age_ms'])
             swaps = witness_bsc_swaps(target, records) if args.require_swaps else None
+            if retained is not None:
+                online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
+                if swaps is not None:
+                    online['swap_witness'] = swaps
+                with (directory / 'online-window.json').open('x') as output:
+                    json.dump(online, output)
             result = replay(args.replay_binary.resolve(), directory, config, chain, first, last, records)
             result['pool_checks'] = [first_check, last_check]
             result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']

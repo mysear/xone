@@ -1,6 +1,6 @@
 import base64
 import copy
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -47,6 +47,24 @@ class PublicWindow(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers']),
                          (2400000, 512, 4))
+
+    def test_capture_retains_online_window_on_replay_failure(self):
+        first, last = snapshot(block(10), 1), snapshot(block(13), 4)
+        records = [dict(kind='ONLINE_BASELINE_COMMIT', reference=first['reference'])]
+        first_check, last_check = dict(height=10), dict(height=13)
+        with tempfile.TemporaryDirectory() as tmp:
+            retained = Path(tmp) / 'capture'
+            args = ['--capture-directory', str(retained)]
+            with patch('public_evm_window.capture', return_value=(first, last, records, first_check)) as collect, \
+                    patch('public_evm_window.check_snapshot', return_value=last_check), \
+                    patch('public_evm_window.replay', side_effect=RuntimeError('REPLAY_FAILED')), \
+                    redirect_stderr(StringIO()):
+                self.assertEqual(main(args), 1)
+                self.assertEqual(main(args), 1)
+            collect.assert_called_once()
+            stored = json.loads((retained / 'online-window.json').read_bytes())
+            self.assertEqual(stored, dict(first=first, last=last, records=records, pool_checks=[first_check, last_check]))
+            self.assertEqual(retained.stat().st_mode & 0o077, 0)
 
     def test_capture_order_retains_nanoseconds_and_requires_utc(self):
         prefix = '2026-11-23T05:00:00'
