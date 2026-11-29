@@ -612,8 +612,26 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 time.sleep(max(0, expires - time.time()) + .05)
                 status, invalid = post(build_path, build_request)
                 require(status == 409 and invalid['error'] == 'QUOTE_EXPIRED', str(invalid))
+            if refresh and compare:
+                verified_request = info[key] | {'verification': 'VERIFIED'}
+                status, verified = post('/v1/' + endpoint, verified_request)
+                require(status == 200 and verified['verification']['level'] == 'VERIFIED', str(verified))
+                status, record = post(f"/internal/quotes/{verified['quoteId']}/evidence")
+                proof = record['quote_verification_evidence']
+                baseline = proof['nodeSimulation']
+                require(status == 200 and proof['planHash'] == verified['planHash']
+                        and baseline['sourceStateRoot'] == node[1]
+                        and baseline['settlement']['actualInputConsumed'] == verified['consumedIn']
+                        and baseline['settlement']['actualBuyAmount'] == verified['grossBuyAmount']
+                        and verified['verification']['evidenceId'] == digest(proof), str(record))
+                status, carried = post('/v1/' + endpoint, verified_request)
+                require(status == 200 and carried == verified, str(carried))
+                (output / 'verified-quote.json').write_text(json.dumps(verified) + '\n')
             if rewind:
                 rewind()
+                if refresh and compare:
+                    status, invalid = post('/v1/' + endpoint, verified_request)
+                    require(status == 409 and invalid['error'] == 'SNAPSHOT_REORGED', str(invalid))
                 for destination in (path, build_path):
                     for selected in requests:
                         status, invalid = post(destination, selected | {'checkEvmSimulation': True})
