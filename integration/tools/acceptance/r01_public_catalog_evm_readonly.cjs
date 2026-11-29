@@ -9,7 +9,7 @@ const {Trie}=require(path.join(ROOT,'integration/.runtime/receipt-root-reference
 const ganache=require(path.join(ROOT,'integration/.runtime/stable-reference/node_modules/ganache'));
 const {readNativeSuccessors,verifyEvidence}=require('./r01_public_catalog_evm_commitments.cjs');
 const {storageTrieKey,verifyPrestate}=require('./r01_public_catalog_proof.cjs');
-const {traceProof}=require('./r01_public_catalog_evm_trie.cjs');
+const {traceProof,traceProofFromPool}=require('./r01_public_catalog_evm_trie.cjs');
 const load=p=>JSON.parse(fs.readFileSync(p)),bytes=s=>Buffer.from(s.slice(2),'hex'),hex=b=>'0x'+Buffer.from(b).toString('hex'),sha=b=>crypto.createHash('sha256').update(b).digest('hex'),hash=ethers.utils.keccak256;
 const ref=p=>({path:path.relative(ROOT,p),sha256:sha(fs.readFileSync(p))});
 const readRef=r=>{assert(typeof r.path==='string'&&!path.isAbsolute(r.path)&&!r.path.split('/').includes('..'),'READONLY_REF_PATH');const b=fs.readFileSync(path.join(ROOT,r.path));assert.equal(sha(b),r.sha256,'READONLY_SOURCE_HASH');return JSON.parse(b);};
@@ -25,13 +25,17 @@ async function loadBank(directory,supplements=[]){
  const stateRoot=validation.state_root, stateAnchor=validation.execution_state_anchor;
  const proofOptions={allowAbsentRPCZeroHashes:true,accountEncoding:stateAnchor?.account_encoding,
   storageKeyEncoding:stateAnchor?.storage_key_encoding};
- const bank={directory,evidence,validation,anchor,original,accounts:new Map(),accountNodes:new Set(),headers:new Map(),ledger:[],misses:[],stateCache:new Map()};
+ const bank={directory,evidence,validation,anchor,original,accounts:new Map(),headers:new Map(),ledger:[],misses:[],stateCache:new Map()};
+ const accountNodes = new Map();
  const keepHeader=h=>{if(h&&h.hash&&h.number){bank.headers.set(h.number,h);bank.headers.set(h.hash,h);}};keepHeader(original);
  for(const r of load(path.join(directory,'rpc-index.json')).records){const row=readRef(r);if(['eth_getBlockByNumber','eth_getBlockByHash'].includes(row.method)&&row.response?.result)keepHeader(row.response.result);}
  for(const r of [anchor.genesis,anchor.witness].filter(Boolean)){const row=readRef(r);if(row.response?.result)keepHeader(row.response.result);}
  function add(deployment,provenance){
-  const a=deployment.address.toLowerCase(),p=deployment.proof;for(const node of p.accountProof)bank.accountNodes.add(node);
+  const a=deployment.address.toLowerCase(),p=deployment.proof;
   const accountPath=resolvePath(stateRoot,hash(a),p.accountProof),exists=accountPath.value!==null,effectiveStorageRoot=exists?ethers.utils.RLP.decode(accountPath.value)[2]:hash('0x80');
+  for (const node of accountPath.nodes) {
+   if (!node.inline) accountNodes.set(node.hash, node.encoded);
+  }
   if(!bank.accounts.has(a))bank.accounts.set(a,{...deployment,exists,effectiveStorageRoot,nodes:new Set(),sources:[]});
   const account=bank.accounts.get(a);assert.equal(account.code,deployment.code,'SUPPLEMENT_CODE_CHANGED');assert.equal(account.proof.storageHash,p.storageHash,'SUPPLEMENT_STORAGE_ROOT_CHANGED');
   for(const slot of p.storageProof)for(const node of slot.proof)account.nodes.add(node);account.sources.push(provenance);
@@ -45,7 +49,7 @@ async function loadBank(directory,supplements=[]){
  }
  function account(address){
   address=address.toLowerCase();if(bank.accounts.has(address))return bank.accounts.get(address);
-  const traced=resolvePath(stateRoot,hash(address),[...bank.accountNodes]);
+  const traced=traceProofFromPool(stateRoot,hash(address),accountNodes);
   assert.equal(traced.value,null,'READONLY_ACCOUNT_RUNTIME_NOT_CAPTURED:'+address);
   const p={address,nonce:'0x0',balance:'0x0',codeHash:hash('0x'),storageHash:hash('0x80'),accountProof:traced.nodes.filter(n=>!n.inline).map(n=>n.encoded),storageProof:[]};const absent={address,code:'0x',proof:p,exists:false,effectiveStorageRoot:hash('0x80'),nodes:new Set(),sources:[ref(ep)],derived_absence:traced};bank.accounts.set(address,absent);return absent;
  }

@@ -76,7 +76,7 @@ const [bankPath, getterInput] = process.argv.slice(2);
         await assert.rejects(bank.request({method:'evm_setAccountStorageAt',params:[]}),/READ_ONLY/);
         assert.equal(await bank.request({method:'eth_chainId',params:[]}), '0x2105');
         await assert.rejects(bank.request({method:'eth_getCode',params:['0x'+'11'.repeat(20), 'latest']}),
-            /TRACE_PROOF_BUDGET|MISSING_NODE/);
+            /TRACE_MISSING_NODE/);
         """)
 
     def test_actual_clone_runtime_and_supplements_still_execute(self):
@@ -138,6 +138,17 @@ const [bankPath, getterInput] = process.argv.slice(2);
         const proof=(await tr.createProof(Buffer.from(a.slice(2),'hex'))).map(x=>'0x'+Buffer.from(x).toString('hex'));
         const root='0x'+Buffer.from(tr.root()).toString('hex');
         assert.throws(()=>m.resolvePath(root,b,proof),/MISSING_NODE/);
+
+        const {traceProofFromPool} = require('./integration/tools/acceptance/r01_public_catalog_evm_trie.cjs');
+        const pool = new Map(proof.map(node => [ethers.utils.keccak256(node), node]));
+        for (let i = 0; i < 129; i++) {
+            const node = ethers.utils.RLP.encode(['0x' + i.toString(16).padStart(2, '0'), '0x']);
+            pool.set(ethers.utils.keccak256(node), node);
+        }
+        const absent = '0x' + '33'.repeat(32);
+        assert.throws(() => m.resolvePath(root, absent, [...pool.values()]), /TRACE_PROOF_BUDGET/);
+        assert.equal(traceProofFromPool(root, absent, pool).status, 'ABSENT_EMPTY_BRANCH');
+        assert.throws(() => traceProofFromPool(root, b, pool), /TRACE_MISSING_NODE/);
         """)
 
 if __name__=='__main__':unittest.main()

@@ -18,14 +18,18 @@ const big = s => s === '0x' ? 0n : BigInt(s);
 const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 
 function traceProof(root, key, proof) {
-    assert(/^0x[0-9a-f]{64}$/.test(root), 'TRACE_ROOT');
-    assert(/^0x(?:[0-9a-f]{2})*$/.test(key), 'TRACE_KEY');
     assert(Array.isArray(proof) && proof.length <= 128, 'TRACE_PROOF_BUDGET');
     const pool = new Map();
     for (const node of proof) {
         assert(/^0x(?:[0-9a-f]{2})+$/.test(node), 'TRACE_NODE_BYTES');
         pool.set(hash(node), node);
     }
+    return traceProofFromPool(root, key, pool);
+}
+
+function traceProofFromPool(root, key, pool) {
+    assert(/^0x[0-9a-f]{64}$/.test(root), 'TRACE_ROOT');
+    assert(/^0x(?:[0-9a-f]{2})*$/.test(key), 'TRACE_KEY');
     const nodes = [], nibbles = key.slice(2);
     let ref = root, offset = 0;
     const done = (status, value = null) => ({root, key, status, value, nodes});
@@ -101,7 +105,7 @@ async function auditEvidence(evidence) {
     return {schema_version: 1, kind: 'authenticated-native-proof-path-diagnostic', anchor, accounts, storage_contradictions, qualified: false, account_commitments_verified: accounts.length, genuine_absent_accounts: accounts.filter(r => r.account.value === null).length, rule: 'diagnostic cannot grant deployment qualification, choose another root, substitute a key, normalize nonzero state, or attribute the cause to a provider/codec'};
 }
 
-module.exports = {traceProof, auditEvidence};
+module.exports = {traceProof, traceProofFromPool, auditEvidence};
 if (require.main === module) {
     const input = path.resolve(process.argv[2]), output = path.resolve(process.argv[3]);
     const raw = fs.readFileSync(input);
