@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use xone_domain::{v2_swap, Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
+pub mod dag;
+
 pub const CANDIDATE_VERSION: &str = "xone-shared-v2-suffix/1";
 pub const PREFIX_CANDIDATE_VERSION: &str = "xone-shared-v2-prefix/1";
 

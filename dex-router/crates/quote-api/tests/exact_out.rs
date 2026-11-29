@@ -93,35 +93,53 @@ async fn call(
 
 #[tokio::test]
 async fn common_v2_prefix_replays_once_and_funds_both_branches() {
+    assert_shared_v2_flow(false).await;
+}
+
+#[tokio::test]
+async fn shared_v2_dag_funds_branches_and_rejoins_before_the_last_swap() {
+    assert_shared_v2_flow(true).await;
+}
+
+async fn assert_shared_v2_flow(dag: bool) {
     let f = data();
     let mut snapshot = source(&f);
     let address = |i: u8| format!("0x{i:040x}");
     let template = snapshot.pools[0].clone();
-    snapshot.pools = [
+    let mut definitions = vec![
         (10, 1, 2, "10000000"),
         (11, 2, 4, "80000"),
         (12, 2, 3, "150000"),
         (13, 3, 4, "150000"),
-    ]
-    .into_iter()
-    .map(|(id, from, to, reserve)| {
-        let mut pool = template.clone();
-        pool.pool_id = address(id);
-        pool.token0 = address(from);
-        pool.token1 = address(to);
-        pool.reserve0 = reserve.parse().unwrap();
-        pool.reserve1 = pool.reserve0.clone();
-        let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
-        swap.raw_balance0 = pool.reserve0.clone();
-        swap.raw_balance1 = pool.reserve1.clone();
-        pool
-    })
-    .collect();
+    ];
+    if dag {
+        definitions.push((14, 4, 5, "10000000"));
+    }
+    snapshot.pools = definitions
+        .into_iter()
+        .map(|(id, from, to, reserve)| {
+            let mut pool = template.clone();
+            pool.pool_id = address(id);
+            pool.token0 = address(from);
+            pool.token1 = address(to);
+            pool.reserve0 = reserve.parse().unwrap();
+            pool.reserve1 = pool.reserve0.clone();
+            let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            swap.raw_balance0 = pool.reserve0.clone();
+            swap.raw_balance1 = pool.reserve1.clone();
+            pool
+        })
+        .collect();
     snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
     snapshot.reference.adapter_set_hash = hash(&[&template.adapter_version]).unwrap();
-    let api = api(&snapshot);
+    let mut config = config_with_cost("0");
+    if dag {
+        config.config.routing.max_hops = 4;
+    }
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(snapshot.clone()).unwrap();
     let request = json!({
-        "chainKey":"evm:31337", "sellToken":address(1), "buyToken":address(4),
+        "chainKey":"evm:31337", "sellToken":address(1), "buyToken":address(if dag { 5 } else { 4 }),
         "caller":address(20), "recipient":address(21), "slippageBps":50,
         "verification":"FAST"
     });
@@ -138,12 +156,15 @@ async fn common_v2_prefix_replays_once_and_funds_both_branches() {
         }
         let (status, quote) = call(&api, "POST", url, body, true).await;
         assert_eq!(status, StatusCode::OK, "{quote}");
-        let flow = &quote["quality"]["sharedPrefix"];
-        assert_eq!(flow["executionSupported"], false, "{quote}");
+        let flow = &quote["quality"][if dag { "sharedDag" } else { "sharedPrefix" }];
+        assert_eq!(
+            flow["executionSupported"], false,
+            "routes: {}",
+            quote["routes"]
+        );
         assert_eq!(flow["basisPlanHash"], quote["planHash"]);
         let candidate = &flow["candidate"];
         let steps = candidate["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 3);
         assert_eq!(steps[0]["edges"][0]["pool_id"], address(10));
         assert_eq!(steps[0]["amountIn"], candidate["sellAmount"]);
         assert_eq!(steps[1]["inputFromSteps"], json!([0]));
@@ -152,10 +173,31 @@ async fn common_v2_prefix_replays_once_and_funds_both_branches() {
             amount(&steps[0]["amountOut"]),
             amount(&steps[1]["amountIn"]) + amount(&steps[2]["amountIn"])
         );
-        assert_eq!(
-            amount(&candidate["buyAmount"]),
-            amount(&steps[1]["amountOut"]) + amount(&steps[2]["amountOut"])
-        );
+        if dag {
+            assert_eq!(steps.len(), 5);
+            let tail = &steps[4];
+            assert_eq!(tail["edges"][0]["pool_id"], address(14));
+            let dependencies = tail["inputFromSteps"].as_array().unwrap();
+            assert_eq!(dependencies.len(), 2);
+            assert_eq!(
+                amount(&tail["amountIn"]),
+                dependencies
+                    .iter()
+                    .map(|index| amount(&steps[index.as_u64().unwrap() as usize]["amountOut"]))
+                    .sum()
+            );
+            assert_eq!(tail["amountOut"], candidate["buyAmount"]);
+            assert_eq!(
+                flow["candidateHash"],
+                hash(&("xone-shared-v2-dag/1", &quote["planHash"], candidate)).unwrap()
+            );
+        } else {
+            assert_eq!(steps.len(), 3);
+            assert_eq!(
+                amount(&candidate["buyAmount"]),
+                amount(&steps[1]["amountOut"]) + amount(&steps[2]["amountOut"])
+            );
+        }
         for step in steps {
             let edges = step["edges"].as_array().unwrap();
             let reserve_for = |edge: &Value| {

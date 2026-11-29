@@ -321,6 +321,13 @@ impl Api {
             )
             .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
             .transpose()?;
+            let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_out(
+                &worker_view.pools,
+                &commitment.allocation,
+                funds,
+            )
+            .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
+            .transpose()?;
             Ok((
                 commitment,
                 candidates,
@@ -330,6 +337,7 @@ impl Api {
                 objective_bound,
                 shared_suffix,
                 shared_prefix,
+                shared_dag,
             ))
         });
         let (
@@ -341,6 +349,7 @@ impl Api {
             objective_bound,
             shared_suffix,
             shared_prefix,
+            shared_dag,
         ) = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
             .await
             .map_err(|_| err("BUDGET_EXHAUSTED"))?
@@ -418,6 +427,9 @@ impl Api {
         }
         if let Some(candidate) = shared_prefix {
             quality["sharedPrefix"] = candidate;
+        }
+        if let Some(candidate) = shared_dag {
+            quality["sharedDag"] = candidate;
         }
         let protocol_view_ids = view.protocol_bindings(
             plan.allocation

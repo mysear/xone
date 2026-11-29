@@ -685,6 +685,12 @@ impl Api {
                 xone_optimizer::shared_v2::quote_prefix(&worker_view.pools, &plan.allocation)
                     .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
                     .transpose()?;
+            let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_in(
+                &worker_view.pools,
+                &plan.allocation,
+            )
+            .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
+            .transpose()?;
             let candidate_search = json!({
                 "strategy": search_strategy,
                 "maxHops": search_budget.max_hops,
@@ -708,6 +714,7 @@ impl Api {
                 objective_bound,
                 shared_suffix,
                 shared_prefix,
+                shared_dag,
             ))
         });
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -723,6 +730,7 @@ impl Api {
             objective_bound,
             shared_suffix,
             shared_prefix,
+            shared_dag,
         ) = tokio::time::timeout(remaining, task)
             .await
             .map_err(|_| err("BUDGET_EXHAUSTED"))?
@@ -747,6 +755,9 @@ impl Api {
         }
         if let Some(candidate) = shared_prefix {
             response["quality"]["sharedPrefix"] = candidate;
+        }
+        if let Some(candidate) = shared_dag {
+            response["quality"]["sharedDag"] = candidate;
         }
         if let Some(ranking) = cost_ranking {
             if expires <= now_ms() {
@@ -1430,6 +1441,24 @@ fn shared_prefix_evidence(
     ))?;
     Ok(json!({
         "scope": "SNAPSHOT_SHARED_V2_PREFIX_REPLAY",
+        "basisPlanHash": plan_hash,
+        "candidateHash": candidate_hash,
+        "candidate": candidate,
+        "executionSupported": false,
+    }))
+}
+
+fn shared_dag_evidence(
+    plan_hash: &str,
+    candidate: xone_optimizer::shared_v2::SharedFlowQuote,
+) -> Result<Value> {
+    let candidate_hash = hash(&(
+        xone_optimizer::shared_v2::dag::CANDIDATE_VERSION,
+        plan_hash,
+        &candidate,
+    ))?;
+    Ok(json!({
+        "scope": "SNAPSHOT_SHARED_V2_DAG_REPLAY",
         "basisPlanHash": plan_hash,
         "candidateHash": candidate_hash,
         "candidate": candidate,
