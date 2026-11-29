@@ -588,7 +588,8 @@ class PublicWindow(unittest.TestCase):
                         timestamp=hex(ref['timestamp_ms']//1000))
 
         with patch('public_evm_window.rpc', side_effect=read_witness):
-            observed = witness_v2_swaps(target, records)
+            observed, observations = witness_v2_swaps(target, records)
+            observations = copy.deepcopy(observations)
             self.assertEqual((observed['count'], observed['first_swap']), (1, swap))
             replies[:] = [dict(reply, blockHash=last['hash'])]
             with self.assertRaisesRegex(ValueError, 'WITNESS_LOG_IDENTITY'):
@@ -607,14 +608,29 @@ class PublicWindow(unittest.TestCase):
                 witness_v2_swaps(target, broken)
 
         online = dict(first=records[0], last=records[-1], records=records, pool_checks=[],
-                      swap_witness=observed)
+                      swap_witness=observed, swap_witness_observations=observations)
         config = dict(startup=dict(max_baseline_age_ms=60000, max_tail_blocks=8),
                       journal=dict(poll_interval_ms=2000, raw_evidence=dict(max_bytes=1024)))
-        owner_chain = dict(key=chain, pools=[probe])
-        with patch('public_evm_window.replay', return_value=dict(history={'passed': True})) as replay:
+        owner_chain = dict(key=chain, pools=[dict(id=pool, token0=token0, token1=token1, protocol=protocol)])
+        with (patch('public_evm_window.replay', return_value=dict(history={'passed': True})) as replay,
+              patch('public_evm_window.rpc', side_effect=AssertionError('unexpected network read'))):
             result = replay_report(Path('replay'), Path('/private'), config, owner_chain, online)
             self.assertEqual(result['swap_witness'], observed)
+            legacy = {key: value for key, value in online.items() if key != 'swap_witness_observations'}
+            legacy['swap_witness'] = {key: value for key, value in observed.items() if key != 'observations_sha256'}
+            self.assertEqual(replay_report(Path('replay'), Path('/private'), config, owner_chain, legacy)[
+                'swap_witness'], legacy['swap_witness'])
             replay.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS'):
+                replay_report(Path('replay'), Path('/private'), config, owner_chain, dict(legacy, swap_witness=observed))
+            tampered = copy.deepcopy(online)
+            tampered['swap_witness_observations']['logs'][0]['data'] = reply['data'][:-2] + '12'
+            with self.assertRaisesRegex(ValueError, 'WITNESS_FACTS'):
+                replay_report(Path('replay'), Path('/private'), config, owner_chain, tampered)
+            tampered = copy.deepcopy(online)
+            tampered['swap_witness_observations']['last_block']['hash'] = first['hash']
+            with self.assertRaisesRegex(ValueError, 'WITNESS_BLOCK'):
+                replay_report(Path('replay'), Path('/private'), config, owner_chain, tampered)
             online['swap_witness'] = dict(observed, swaps_sha256='0' * 64)
             with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS'):
                 replay_report(Path('replay'), Path('/private'), config, owner_chain, online)

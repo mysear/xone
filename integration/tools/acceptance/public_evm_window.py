@@ -363,23 +363,40 @@ def witness_v2_swaps(target, records):
     chain = target['chain_key']
     witness = V2_SWAP_WITNESSES.get((chain, probe['protocol']))
     require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
+    endpoint, _ = witness
+    first, last = (records[index]['reference']['block']['number_or_slot'] for index in (0, -1))
+    require(2 <= last - first <= MAX_V2_SWAP_WINDOW_BLOCKS, 'V2_SWAP_WITNESS_RANGE')
+    observations = dict(
+        rpc=endpoint,
+        logs=rpc(endpoint, 'eth_getLogs', [dict(
+            address=probe['pool'], topics=[V2_SWAP_TOPIC], fromBlock=hex(first + 1), toBlock=hex(last))]),
+        chain_id=rpc(endpoint, 'eth_chainId', []),
+        first_block=rpc(endpoint, 'eth_getBlockByNumber', [hex(first), False]),
+        last_block=rpc(endpoint, 'eth_getBlockByNumber', [hex(last), False]),
+    )
+    return verify_v2_swap_witness(target, records, observations), observations
+
+
+def verify_v2_swap_witness(target, records, observations):
+    probe = target['public_pool_probe']
+    chain = target['chain_key']
+    witness = V2_SWAP_WITNESSES.get((chain, probe['protocol']))
+    require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
     endpoint, decoder_version = witness
+    require(observations['rpc'] == endpoint, 'V2_SWAP_WITNESS_PROVIDER')
     first, last = (records[index]['reference']['block'] for index in (0, -1))
     blocks = {record['reference']['block']['number_or_slot']: record['reference']['block'] for record in records[1:]}
     require(2 <= len(blocks) <= MAX_V2_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
             and first['chain_key'] == chain and all(block['chain_key'] == chain for block in blocks.values())
             and last['number_or_slot'] - first['number_or_slot'] == len(blocks), 'V2_SWAP_WITNESS_RANGE')
-    logs = rpc(endpoint, 'eth_getLogs', [dict(
-        address=probe['pool'], topics=[V2_SWAP_TOPIC],
-        fromBlock=hex(first['number_or_slot'] + 1), toBlock=hex(last['number_or_slot']))])
+    logs = observations['logs']
     require(isinstance(logs, list) and logs, 'V2_SWAP_WITNESS_EMPTY')
     # The two owner RPCs already bind genesis and the native commitments.
     # Bind this log observation to that window by chain ID and both numbered
     # anchors. The public log endpoint need only serve the recent window.
-    require(rpc(endpoint, 'eth_chainId', []) == hex(int(chain.split(':')[1])), 'V2_SWAP_WITNESS_CHAIN')
-    for anchor in (first, last):
+    require(observations['chain_id'] == hex(int(chain.split(':')[1])), 'V2_SWAP_WITNESS_CHAIN')
+    for anchor, raw in ((first, observations['first_block']), (last, observations['last_block'])):
         number = hex(anchor['number_or_slot'])
-        raw = rpc(endpoint, 'eth_getBlockByNumber', [number, False])
         require((raw['number'], raw['hash'], raw['parentHash'], int(raw['timestamp'], 16) * 1000)
                 == (number, anchor['hash'], anchor['parent_hash'], anchor['timestamp_ms']), 'V2_SWAP_WITNESS_BLOCK')
     expected = defaultdict(list)
@@ -412,7 +429,9 @@ def witness_v2_swaps(target, records):
                 and not batch.get('reverted_blocks') and batch.get('blocks') == [dict(block=block, swaps=swaps)],
                 'V2_SWAP_WITNESS_FACTS')
         verified.extend(swaps)
-    return v2_swap_witness_report(endpoint, verified)
+    report = v2_swap_witness_report(endpoint, verified)
+    report['observations_sha256'] = sha(canonical(observations).encode())
+    return report
 
 
 def v2_swap_witness_report(endpoint, swaps):
@@ -537,7 +556,14 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
 
 
 def replay_report(binary, directory, config, chain, online, *, ancestry=None):
-    if 'swap_witness' in online:
+    if 'swap_witness_observations' in online:
+        pool, = chain['pools']
+        probe = dict(pool=pool['id'], protocol=pool['protocol'], token0=pool['token0'], token1=pool['token1'])
+        target = dict(chain_key=chain['key'], public_pool_probe=probe)
+        witness = verify_v2_swap_witness(target, online['records'], online['swap_witness_observations'])
+        require(online.get('swap_witness') == witness, 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS')
+    elif 'swap_witness' in online:
+        # Older windows retained a summary and native owner evidence only.
         pool, = chain['pools']
         scope = V2_SWAP_WITNESSES.get((chain['key'], pool['protocol']))
         require(scope is not None, 'V2_SWAP_WITNESS_SCOPE')
@@ -676,7 +702,7 @@ def main(argv=None):
                                         verify_v3_ticks=True)
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
             if args.require_swaps:
-                online['swap_witness'] = witness_v2_swaps(target, records)
+                online['swap_witness'], online['swap_witness_observations'] = witness_v2_swaps(target, records)
             ancestry = None
             try:
                 if successor is not None:
