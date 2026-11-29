@@ -16,9 +16,10 @@ import r01_getter_proofs as m
 from r01_fixed_evm_replay import ARCHIVES, BASE_BLOCK, unpack
 
 CATALOG = m.ROOT / 'integration/test/source/deployment-catalog'
-POLYGON = m.FRESH_ROOT / 'polygon-refresh-03'
-ARBITRUM = m.FRESH_ROOT / 'arbitrum-refresh-03'
-PREVIOUS = CATALOG / 'evm-normal-v4/polygon-uniswap-v3-02/input.json'
+PARENT_ARCHIVE = (
+    'fresh-getter-parents-2026-11-30.tar.gz',
+    '0ef4c048493d9ff8d6a835fc5a2665f8523c5f071bb0ea3553489417d0a748d0',
+)
 
 
 class GetterPlanTests(unittest.TestCase):
@@ -211,9 +212,64 @@ class GetterPlanTests(unittest.TestCase):
 
 
 class FreshAdmissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        m.OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+        workspace = tempfile.TemporaryDirectory(prefix='xone-fresh-getter-', dir=m.OUTPUT_ROOT)
+        cls.addClassCleanup(workspace.cleanup)
+        root = Path(workspace.name).resolve()
+        for filename in ('fixed-evm-2026-11-28.tar.gz', 'op-arbitrum-fixed-2026-11-28.tar.gz'):
+            unpack(CATALOG / 'evidence' / filename, ARCHIVES[filename], workspace=root)
+        filename, digest = PARENT_ARCHIVE
+        unpack(CATALOG / 'evidence' / filename, digest, workspace=root)
+        data = root / CATALOG.relative_to(m.ROOT)
+        cls.fresh_root = root / 'fresh'
+        cls.previous_paths = {}
+        for chain, block in (('polygon', 'polygon-getter-anchor.6x8jv5hh'),
+                             ('arbitrum', 'anchor-iteration-ee66n2qk/arbitrum')):
+            source = data / 'evm-continuation-v2' / block
+            destination = cls.fresh_root / chain
+            destination.mkdir(parents=True)
+            for _, filename in m.INPUT_FILES:
+                shutil.copyfile(source / filename, destination / filename)
+            anchor = m.load_json(source / 'anchor.json')
+            for field in ('header', 'genesis'):
+                wire = root / anchor[field]['path']
+                observed = m.reference(wire)
+                m.require(observed['sha256'] == anchor[field]['sha256'], 'GETTER_FIXTURE_SOURCE_HASH')
+                anchor[field] = observed
+            (destination / 'anchor.json').write_text(json.dumps(anchor) + '\n')
+
+            records = data / 'evidence/fresh-getter-parents' / chain
+            block = m.load_json(source / 'prestate-evidence.json')['block']
+            previous_number = int(block['number'], 16) - 1
+            header = m.load_json(records / 'header.json')
+            result = header['response']['result']
+            m.require(header['method'] == 'eth_getBlockByNumber' and header['params'] == [hex(previous_number), False]
+                      and result['number'] == hex(previous_number) and result['hash'] == block['parentHash'],
+                      'GETTER_FIXTURE_PARENT_HEADER')
+            case = m.load_json(source / 'execution-plan.json')['cases'][0]
+            previous = {'id': case['catalog_deployment_id'], 'chain': chain, 'protocol': case['protocol'],
+                        'chain_id': anchor['anchor']['chain_id'], 'chain_key': anchor['anchor']['chain_key'],
+                        'genesis_hash': anchor['genesis_hash'],
+                        'anchor': {'height': previous_number, 'hash': result['hash']}}
+            for role in ('pool', 'factory'):
+                code = m.load_json(records / f'{role}.json')
+                address = case[role]
+                runtime_hash = hashlib.sha256(bytes.fromhex(code['response']['result'][2:])).hexdigest()
+                m.require(code['method'] == 'eth_getCode' and code['params'] == [address, hex(previous_number)]
+                          and runtime_hash == case[f'{role}_runtime_sha256'], 'GETTER_FIXTURE_PARENT_RUNTIME')
+                previous[role] = address
+                previous[f'{role}_runtime_sha256'] = runtime_hash
+            path = root / f'{chain}-previous.json'
+            path.write_text(json.dumps({'schema_version': 4, 'row': previous}) + '\n')
+            cls.previous_paths[chain] = path
+        cls.polygon = cls.fresh_root / 'polygon'
+        cls.arbitrum = cls.fresh_root / 'arbitrum'
+
     def setUp(self):
-        self.previous = m.load_json(PREVIOUS)
-        self.files = {name: m.load_json(POLYGON / name) for _, name in m.INPUT_FILES}
+        self.previous = m.load_json(self.previous_paths['polygon'])
+        self.files = {name: m.load_json(self.polygon / name) for _, name in m.INPUT_FILES}
         self.original_load = m.load_json
 
     def admit(self, mutate=None, previous=None):
@@ -222,15 +278,15 @@ class FreshAdmissionTests(unittest.TestCase):
             mutate(files)
         def load(path):
             path = Path(path)
-            return files[path.name] if path.parent == POLYGON and path.name in files else self.original_load(path)
+            return files[path.name] if path.parent == self.polygon and path.name in files else self.original_load(path)
         with patch.object(m, 'load_json', side_effect=load):
-            return m.fresh_row(self.previous if previous is None else previous, POLYGON)
+            return m.fresh_row(self.previous if previous is None else previous, self.polygon)
 
     def test_actual_fresh_polygon_admission(self):
         row, anchor = self.admit()
-        self.assertEqual(row['anchor']['height'], 96898774)
+        self.assertEqual(row['anchor']['height'], 98087772)
         self.assertEqual(row['anchor']['hash'], anchor['anchor']['hash'])
-        self.assertEqual(row['inputs']['prestate'], m.reference(POLYGON / 'prestate-evidence.json'))
+        self.assertEqual(row['inputs']['prestate'], m.reference(self.polygon / 'prestate-evidence.json'))
         self.assertNotIn('source_runtime', row['inputs'])
 
     def test_chain_and_version_mismatches(self):
@@ -278,13 +334,16 @@ class FreshAdmissionTests(unittest.TestCase):
                 self.admit(mutation)
 
     def test_actual_arbitrum_missing_accounts_stay_rejected(self):
-        previous = m.load_json(CATALOG / 'evm-normal-v4/arbitrum-uniswap-v3-02/input.json')
-        evidence = m.load_json(ARBITRUM / 'prestate-evidence.json')
+        previous = m.load_json(self.previous_paths['arbitrum'])
+        evidence = m.load_json(self.arbitrum / 'prestate-evidence.json')
         self.assertEqual({p['address'] for p in evidence['missing_proofs']}, {
-            '0x8b194beae1d3e0788a1a35173978001acdfba668',
-            '0x9d271a4e9523d74572b618ec10419a0a330e1bf0'})
+            '0x000000000000000000000000000000000000cafe',
+            '0x00000000000000000000000000000000000a4b05',
+            '0x2bbbd8e26fecbef5ec9a31dd4159dbb0d3c55c2e',
+            '0x82af49447d8a07e3bd95bd0d56f35241523fbab1',
+            '0xaf88d065e77c8cc2239327c5edb3a432268e5831'})
         with self.assertRaisesRegex(ValueError, 'GETTER_BASE_PRESTATE_INCOMPLETE'):
-            m.fresh_row(previous, ARBITRUM)
+            m.fresh_row(previous, self.arbitrum)
 
     def test_proof_key_set_cannot_duplicate_omit_or_overflow(self):
         proof = {'address': '0xabc', 'accountProof': ['0xc0'],
@@ -300,21 +359,22 @@ class FreshAdmissionTests(unittest.TestCase):
 
     def test_output_scope_and_rejection_report_without_network(self):
         with tempfile.TemporaryDirectory(prefix='r01-getter-test-', dir=m.OUTPUT_ROOT) as tmp:
-            with patch.object(m, 'OUTPUT_ROOT', Path(tmp)), patch.object(m, 'fetch_rpc') as fetch:
+            with patch.multiple(m, OUTPUT_ROOT=Path(tmp), FRESH_ROOT=self.fresh_root), \
+                    patch.object(m, 'fetch_rpc') as fetch:
                 with self.assertRaisesRegex(ValueError, 'GETTER_NEW_OUTPUT'):
-                    m.capture(PREVIOUS, POLYGON, Path(tmp) / 'outside-prefix')
-                previous = CATALOG / 'evm-normal-v4/arbitrum-uniswap-v3-02/input.json'
+                    m.capture(self.previous_paths['polygon'], self.polygon, Path(tmp) / 'outside-prefix')
+                previous = self.previous_paths['arbitrum']
                 output = Path(tmp) / 'r01-getter-rejected'
-                report = m.capture(previous, ARBITRUM, output)
+                report = m.capture(previous, self.arbitrum, output)
                 self.assertFalse(report['passed'])
                 self.assertFalse(report['full_R01_qualified'])
                 self.assertEqual(report['error'], 'GETTER_BASE_PRESTATE_INCOMPLETE')
                 self.assertEqual(m.load_json(output / 'report.json'), report)
                 fetch.assert_not_called()
                 with self.assertRaisesRegex(ValueError, 'GETTER_NEW_OUTPUT'):
-                    m.capture(previous, ARBITRUM, output)
+                    m.capture(previous, self.arbitrum, output)
                 with self.assertRaisesRegex(ValueError, 'GETTER_FRESH_DIRECTORY'):
-                    m.capture(PREVIOUS, CATALOG / 'evm-continuation-v2/polygon-01',
+                    m.capture(self.previous_paths['polygon'], CATALOG / 'evm-continuation-v2/polygon-01',
                               Path(tmp) / 'r01-getter-old')
 
 

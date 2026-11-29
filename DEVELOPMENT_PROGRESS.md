@@ -6443,3 +6443,11 @@ BSC 高度 136,183,024 的 PancakeSwap V2 工厂使用公开包中的源文件�
 四款工厂的三项精确源码测试在 Python 3.11 普通与优化模式通过。两份新归档覆盖工厂源码和运行时代码复验。其他历史范围和封存输入按原门禁验收。
 
 [Velodrome V2 归档](integration/test/source/deployment-catalog/evidence/optimism-velodrome-v2-exact-source-160123776.tar.gz) · [PancakeSwap V2 归档](integration/test/source/deployment-catalog/evidence/bsc-pancake-v2-exact-source-136183024.tar.gz)
+
+## 固定 getter 读集与新高度准入回归（2026-11-30，R01）
+
+Base 高度 63,180,533 的原 VM 归档覆盖 263 次调用、255 个初始化 tick 和 1,023 个 MPT 绑定的 storage key。离线重执行一条 `ticks()` 并逐项匹配四次 SLOAD。单个 bitmap word 的 256 tick、1,027 key 上限继续单独验证。Avalanche 和 BSC 的五项固定进程回归使用隔离目录读取归档。
+
+Polygon 高度 98,087,772 通过新高度准入。Arbitrum 高度 528,150,486 的首次归档缺五个账户证明，准入返回 `GETTER_BASE_PRESTATE_INCOMPLETE`。两链都已回采各自父块头和同父块的工厂及池运行时代码，用作测试的前一版本输入。Getter 全部 17 项回归通过。
+
+[父块观察归档](integration/test/source/deployment-catalog/evidence/fresh-getter-parents-2026-11-30.tar.gz) · [Getter 回归](integration/tools/acceptance/tests/test_r01_getter_proofs.py)
