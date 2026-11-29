@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 
+from beacon_owner_archive import LIMITS as REPLAY_LIMITS
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
 from public_rpc_smoke import ROOT, V3_MULTICALL, check_snapshot, owner_process, probe_owner_chain, rpc
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
@@ -529,6 +530,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None):
     result['max_tail_blocks'] = config['startup']['max_tail_blocks']
     result['block_stage_workers'] = chain.get('block_stage_workers', 2)
     result['poll_interval_ms'] = config['journal']['poll_interval_ms']
+    result['raw_evidence_max_bytes'] = config['journal']['raw_evidence']['max_bytes']
     if 'swap_witness' in online:
         require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
         result['swap_witness'] = online['swap_witness']
@@ -580,6 +582,8 @@ def main(argv=None):
     parser.add_argument('--block-stage-workers', type=int, choices=range(1, 5),
                         help='override the owner staging concurrency for this capture')
     parser.add_argument('--poll-interval-ms', type=int, help='override the owner polling interval for this capture')
+    parser.add_argument('--raw-evidence-max-mib', type=int,
+                        help='override the capture archive byte budget within the offline replay limit')
     parser.add_argument('--rpc-urls', nargs=2, metavar=('PRIMARY', 'SECONDARY'),
                         help='use two public HTTPS RPC endpoints for this capture')
     mode = parser.add_mutually_exclusive_group()
@@ -598,7 +602,8 @@ def main(argv=None):
     try:
         if args.replay_directory is not None:
             if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
-                                                    args.block_stage_workers, args.poll_interval_ms, args.rpc_urls)):
+                                                    args.block_stage_workers, args.poll_interval_ms,
+                                                    args.raw_evidence_max_mib, args.rpc_urls)):
                 parser.error('--replay-directory uses the retained capture configuration')
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
                                      target, args.commits, args.require_swaps)
@@ -619,6 +624,13 @@ def main(argv=None):
             if not 1 <= args.poll_interval_ms <= 60000:
                 parser.error('--poll-interval-ms must be between 1 and 60000')
             config['journal']['poll_interval_ms'] = args.poll_interval_ms
+        if args.raw_evidence_max_mib is not None:
+            raw = config['journal']['raw_evidence']
+            maximum = REPLAY_LIMITS['max_bytes'] >> 20
+            minimum = (raw['max_record_bytes'] + (1 << 20) - 1) >> 20
+            if not minimum <= args.raw_evidence_max_mib <= maximum:
+                parser.error(f'--raw-evidence-max-mib must be between {minimum} and {maximum}')
+            raw['max_bytes'] = args.raw_evidence_max_mib << 20
         if not (2 <= args.commits <= config['startup']['max_tail_blocks']
                 and 1 <= args.window_timeout <= MAX_WINDOW_SECONDS):
             parser.error(f'--commits must fit a multi-block tail and --window-timeout must be 1 to {MAX_WINDOW_SECONDS} seconds')
