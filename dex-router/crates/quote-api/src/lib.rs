@@ -1894,7 +1894,7 @@ async fn run_simulation(
                 Some("SHARED_SUFFIX") => local_simulation::SharedCandidate::Suffix(hash),
                 _ => return Err(bad()),
             });
-            Some((selection_hash, &choice["bindingHash"]))
+            Some((selection_hash, choice))
         } else {
             None
         };
@@ -1913,15 +1913,6 @@ async fn run_simulation(
         )
         .await
         .map_err(simulation_failure)?;
-        if execution_selection.is_some()
-            && fixture.execution_environment.block_hash
-                != backend.fixture().execution_environment.block_hash
-        {
-            return Err(simulation_failure(local_simulation::Failure::new(
-                "EVM_NODE_SIMULATION_REORGED",
-                "rpc_state",
-            )));
-        }
         let caller = cached.context().caller.clone();
         let prepare =
             tokio::task::spawn_blocking(move || backend.with_verified_fixture(fixture, &caller));
@@ -1938,6 +1929,17 @@ async fn run_simulation(
     } else {
         backend
     };
+    if let Some((_, choice)) = &execution_selection {
+        let block = choice["executionBlockHash"]
+            .as_str()
+            .ok_or_else(|| failure(err("EXECUTION_SELECTION_HASH_MISMATCH")))?;
+        if block != backend.fixture().execution_environment.block_hash {
+            return Err(simulation_failure(local_simulation::Failure::new(
+                "EVM_NODE_SIMULATION_REORGED",
+                "execution_selection",
+            )));
+        }
+    }
     let native_backend = simulation_request
         .check_evm_simulation
         .then(|| backend.clone());
@@ -1949,13 +1951,16 @@ async fn run_simulation(
             .await
             .and_then(|mut response| {
                 response[field] = digest.into();
-                if let Some((selection_hash, binding_hash)) = execution_selection {
-                    if &response["bindingHash"] != binding_hash {
-                        return Err(local_simulation::Failure::new(
-                            "EXECUTION_SELECTION_HASH_MISMATCH",
-                            "binding",
-                        ));
-                    }
+                if let Some((selection_hash, choice)) = execution_selection {
+                    candidate_costs::recheck_execution_selection(
+                        choice,
+                        &response,
+                        cached.context(),
+                        matches!(&cached, local_simulation::Selection::ExactOut(_)),
+                    )
+                    .map_err(|error| {
+                        local_simulation::Failure::new(&error.0, "execution_selection")
+                    })?;
                     response["executionSelectionHash"] = selection_hash.into();
                 }
                 Ok(response)

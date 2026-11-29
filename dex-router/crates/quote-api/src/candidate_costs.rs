@@ -257,15 +257,19 @@ pub(crate) async fn disclose_shared_comparisons(
                         &score > current
                     }
                 }) {
+                    let costs = &shared["execution"]["costs"];
                     let mut choice = json!({
                         "kind":kind,
                         "basisPlanHash":comparison["basisPlanHash"],
                         "candidateHash":comparison["candidateHash"],
-                        "bindingHash":comparison["shared"]["bindingHash"],
-                        "input":comparison["shared"]["input"],
-                        "output":comparison["shared"]["output"],
-                        "objectiveAtoms":comparison["shared"]["objectiveAtoms"],
-                        "feeAtoms":comparison["shared"]["feeAtoms"],
+                        "bindingHash":shared["bindingHash"],
+                        "input":shared["input"],
+                        "output":shared["output"],
+                        "objectiveAtoms":shared["objectiveAtoms"],
+                        "feeAtoms":shared["feeAtoms"],
+                        "executionBlockHash":backend.fixture().execution_environment.block_hash,
+                        "executionFeeNative":costs["gasNative"],
+                        "payerNetNativeDebit":costs["payerNetNativeDebit"],
                         "priceBookHash":comparison["priceBookHash"],
                         "publicationRevision":comparison["publicationRevision"],
                         "scope":comparison["scope"],
@@ -489,6 +493,41 @@ fn valuation_matches(ranking: &Value, economics: &Value) -> bool {
     ranking["priceBookHash"] == economics["priceBookHash"]
         && ranking["publicationRevision"].as_u64()
             == Some(economics["publicationRevision"].as_u64().unwrap_or(0))
+}
+
+pub(crate) fn recheck_execution_selection(
+    choice: &Value,
+    response: &Value,
+    context: &Context,
+    exact_out: bool,
+) -> Result<()> {
+    let bad = || err("EXECUTION_SELECTION_HASH_MISMATCH");
+    let parse = |field: &str| -> Result<Amount> {
+        choice[field]
+            .as_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(bad)
+    };
+    let binding = choice["bindingHash"].as_str().ok_or_else(bad)?;
+    let input = parse("input")?;
+    let output = parse("output")?;
+    let fee = audited_cost(response, binding, context, &input, &output, exact_out)
+        .map_err(|_| bad())?
+        .ok_or_else(bad)?;
+    let costs = &response["costs"];
+    if !valuation_matches(choice, &costs["transactionEconomics"]) {
+        return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
+    }
+    let objective =
+        fee_adjusted_objective(if exact_out { &input } else { &output }, &fee, exact_out);
+    if parse("executionFeeNative")?.to_string() != costs["gasNative"]
+        || parse("payerNetNativeDebit")?.to_string() != costs["payerNetNativeDebit"]
+        || fee != parse("feeAtoms")?
+        || choice["objectiveAtoms"] != objective.to_string()
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 /// Publish only the selected, successfully executed plan's partial costs. The
@@ -742,6 +781,63 @@ mod tests {
                 "nativeFunding":{"scope":"DECLARED_ZERO_VALUE_EVM_OPERATIONS","bindingHash":"binding","payer":"caller","sourceBalanceNative":"100","minimumOpeningBalanceNative":"30","totalNetDebitNative":"3","additionalNativeRequired":"0"},
                 "transactionEconomics":{"bindingHash":"binding","recipient":"recipient","payerNetNativeDebit":"3","actualInput":"12","actualOutput":"10","costBasis":"SOURCE_AUDITED_PAYER_NET_NATIVE_DEBIT","buyTokenFee":fee,"sellTokenFee":fee}}});
         (context, response)
+    }
+    #[test]
+    fn execution_selection_rejects_changed_fees_or_objective() {
+        let (context, mut response) = record("4");
+        response["costs"]["gasNative"] = "5".into();
+        response["costs"]["transactionEconomics"]["priceBookHash"] = "prices".into();
+        response["costs"]["transactionEconomics"]["publicationRevision"] = 1.into();
+        for (exact_out, objective) in [(false, "6"), (true, "16")] {
+            let choice = json!({
+                "bindingHash":"binding", "input":"12", "output":"10",
+                "feeAtoms":"4", "objectiveAtoms":objective, "executionFeeNative":"5",
+                "payerNetNativeDebit":"3", "priceBookHash":"prices", "publicationRevision":1,
+            });
+            recheck_execution_selection(&choice, &response, &context, exact_out).unwrap();
+            let mut changed = response.clone();
+            changed["costs"]["gasNative"] = "6".into();
+            assert_eq!(
+                recheck_execution_selection(&choice, &changed, &context, exact_out)
+                    .unwrap_err()
+                    .0,
+                "EXECUTION_SELECTION_HASH_MISMATCH"
+            );
+            // A rounded token fee may stay the same when the native debit changes.
+            let mut changed = response.clone();
+            changed["costs"]["payerNetNativeDebit"] = "4".into();
+            changed["costs"]["nativeFunding"]["totalNetDebitNative"] = "4".into();
+            changed["costs"]["transactionEconomics"]["payerNetNativeDebit"] = "4".into();
+            assert!(audited_cost(
+                &changed,
+                "binding",
+                &context,
+                &"12".parse().unwrap(),
+                &"10".parse().unwrap(),
+                exact_out
+            )
+            .is_ok());
+            assert_eq!(
+                recheck_execution_selection(&choice, &changed, &context, exact_out)
+                    .unwrap_err()
+                    .0,
+                "EXECUTION_SELECTION_HASH_MISMATCH"
+            );
+            let mut changed_choice = choice.clone();
+            changed_choice["objectiveAtoms"] = "0".into();
+            assert!(
+                recheck_execution_selection(&changed_choice, &response, &context, exact_out)
+                    .is_err()
+            );
+            let mut changed = response.clone();
+            changed["costs"]["transactionEconomics"]["publicationRevision"] = 2.into();
+            assert_eq!(
+                recheck_execution_selection(&choice, &changed, &context, exact_out)
+                    .unwrap_err()
+                    .0,
+                "NATIVE_VALUATION_QUOTE_PRICE_CHANGED"
+            );
+        }
     }
     #[test]
     fn candidate_execution_costs_reject_cross_plan_amount_recipient_and_fee_audits() {

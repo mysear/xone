@@ -498,7 +498,10 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 if preferred == f'SHARED_{flow.upper()}':
                     require(choice['kind'] == preferred and choice['candidateHash'] == candidate['candidateHash']
                             and choice['bindingHash'] == comparison['shared']['bindingHash']
-                            and choice['objectiveAtoms'] == comparison['shared']['objectiveAtoms'],
+                            and choice['objectiveAtoms'] == comparison['shared']['objectiveAtoms']
+                            and choice['feeAtoms'] == comparison['shared']['feeAtoms']
+                            and choice['executionFeeNative'] == executions[1]['costs']['gasNative']
+                            and choice['payerNetNativeDebit'] == executions[1]['costs']['payerNetNativeDebit'],
                             'selected shared plan did not carry the audited comparison')
                     require(choice['selectionHash'] == digest({
                         key: value for key, value in choice.items() if key != 'selectionHash'
@@ -561,6 +564,11 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and observed['settlement']['actualBuyAmount'] == outcome['actual_buy_amount']
                             and observed['evidenceHash'] == digest({key: v for key, v in observed.items() if key != 'evidenceHash'}),
                             'Geth candidate evidence mismatch')
+                    if 'executionSelectionHash' in selected:
+                        require(selection['executionBlockHash'] == observed['executionContextBlockHash']
+                                and selection['executionFeeNative'] == observed['executionFee']['amountWei']
+                                and selection['payerNetNativeDebit'] == checked['costs']['payerNetNativeDebit'],
+                                'Geth execution differs from the fee-ranked selection')
                     status, built_checked = post(build_path, request)
                     require(status == 200 and all(built_checked[key] == value for key, value in selected.items())
                             and built_checked['nodeSimulation'] == observed
