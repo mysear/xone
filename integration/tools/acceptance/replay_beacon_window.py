@@ -35,8 +35,7 @@ class ArchiveRPC(RecordedRPC):
         self.source = source
         self.expected_chain = expected_chain
         self.index = {}
-        self.rate_limited_batches = {}
-        self.empty_replies = {}
+        self.fallbacks = {}
         self.errors = 0
         self.served = 0
         self.served_batches = 0
@@ -52,7 +51,7 @@ class ArchiveRPC(RecordedRPC):
                     and reply['id'] == 1 and 'result' not in reply and isinstance(reply.get('error'), dict)
                     and type(reply['error'].get('code')) is int and reply['error']['code'] == -32005
                     and len({key.lower() for key in reply}) == len(reply)):
-                self.add_rate_limited_batch(path, method, params, body)
+                self.add_fallback(path, method, params, body)
                 return
             if (not isinstance(reply, list) or len(reply) != len(params)
                     or any(not isinstance(r, dict) or r.get('jsonrpc') != '2.0' or type(r.get('id')) is not int
@@ -65,7 +64,7 @@ class ArchiveRPC(RecordedRPC):
                 rate_limited = [r for r in reply if 'result' not in r and isinstance(r.get('error'), dict)
                                 and r['error'].get('code') == -32005]
                 if len(successes) + len(rate_limited) == len(reply):
-                    self.add_rate_limited_batch(path, method, params, body)
+                    self.add_fallback(path, method, params, body)
                 else:
                     self.errors += 1
                 return
@@ -73,12 +72,18 @@ class ArchiveRPC(RecordedRPC):
             reply.sort(key=lambda r: r['id'])
         elif (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0' or type(reply.get('id')) is not int
                 or reply['id'] != 1 or 'error' in reply or reply.get('result') is None):
-            self.errors += 1
             if not body:
                 # Retain the missing result so the replay client can fail over.
                 # The archive contains the body, without the HTTP status.
-                key = (method, canonical(params))
-                self.empty_replies[key] = path, None, sha(body)
+                self.add_fallback(path, method, params, body)
+            elif (method == 'eth_getBlockReceipts' and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
+                  and type(reply.get('id')) is int and reply['id'] == 1 and 'result' not in reply
+                  and isinstance(reply.get('error'), dict) and type(reply['error'].get('code')) is int
+                  and reply['error']['code'] == -32601 and len({key.lower() for key in reply}) == len(reply)):
+                # Reproduce the native reader's supported per-transaction fallback.
+                self.add_fallback(path, method, params, body)
+            else:
+                self.errors += 1
             return
         key = (method, canonical(params))
         digest = sha(canonical(reply).encode())
@@ -87,13 +92,15 @@ class ArchiveRPC(RecordedRPC):
         else:
             self.index[key] = path, digest, sha(body)
 
-    def add_rate_limited_batch(self, path, method, params, body):
+    def add_fallback(self, path, method, params, body):
         self.errors += 1
         key = (method, canonical(params))
         digest = sha(body)
-        previous = self.rate_limited_batches.get(key)
-        if previous is None or digest < previous[2]:
-            self.rate_limited_batches[key] = path, None, digest
+        previous = self.fallbacks.get(key)
+        # Prefer an explicit provider error over an empty response.
+        priority = (not body, digest)
+        if previous is None or priority < previous[1]:
+            self.fallbacks[key] = path, priority, digest
 
     def dispatch(self, request):
         if isinstance(request, list):
@@ -104,7 +111,7 @@ class ArchiveRPC(RecordedRPC):
 
     def response(self, method, params):
         key = (method, canonical(params))
-        record = self.index.get(key) or self.rate_limited_batches.get(key) or self.empty_replies.get(key)
+        record = self.index.get(key) or self.fallbacks.get(key)
         require(record is not None, 'UNRECORDED_RPC_REQUEST')
         path, _, raw_digest = record
         owner, data, identity = sealed_payload(path, FILE_LIMIT, self.expected_chain)

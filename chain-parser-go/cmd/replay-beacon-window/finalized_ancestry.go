@@ -31,7 +31,7 @@ type finalizedAncestryReport struct {
 func verifyFinalizedAncestry(ctx context.Context, path string, bounds finalizedAncestryBounds) (finalizedAncestryReport, error) {
 	var report finalizedAncestryReport
 	first, last := bounds.First, bounds.Last
-	if first.ChainKey != last.ChainKey || (first.ChainKey != "evm:8453" && first.ChainKey != "evm:42161") ||
+	if first.ChainKey != last.ChainKey || (first.ChainKey != "evm:8453" && first.ChainKey != "evm:42161" && first.ChainKey != "evm:43114") ||
 		first.Number == 0 || last.Number <= first.Number || last.Number-first.Number >= finalizedAncestryMaxHeaders ||
 		first.TimestampMS == 0 || last.TimestampMS < first.TimestampMS || first.TimestampMS%1000 != 0 || last.TimestampMS%1000 != 0 {
 		return report, errors.New("FINALIZED_ANCESTRY_BOUNDS")
@@ -66,6 +66,9 @@ func verifyFinalizedAncestry(ctx context.Context, path string, bounds finalizedA
 		block := header.Block
 		if block.Number != fmt.Sprintf("0x%x", height) || (previous != "" && !rpc.SameEVMHash(previous, block.ParentHash)) {
 			return finalizedAncestryReport{}, errors.New("FINALIZED_ANCESTRY_LINK")
+		}
+		if height == last.Number && first.ChainKey == "evm:43114" && header.SettledHeight != nil && *header.SettledHeight < first.Number {
+			return finalizedAncestryReport{}, errors.New("FINALIZED_ANCESTRY_UNSETTLED")
 		}
 		for _, endpoint := range []domain.BlockRef{first, last} {
 			if height == endpoint.Number && (!rpc.SameEVMHash(block.Hash, endpoint.Hash) ||

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -8,13 +10,71 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/domain"
 )
+
+func TestAvalancheFinalizedAncestryRequiresSettledExecution(t *testing.T) {
+	source, err := os.Open("../../test/fixtures/historical-receipts/avalanche-current/settlement.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	compressed, err := gzip.NewReader(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compressed.Close()
+	var proof evm.SAEExecutionProof
+	if err = json.NewDecoder(compressed).Decode(&proof); err != nil || len(proof.Headers) < 3 {
+		t.Fatalf("settlement header fixture: %d headers (%v)", len(proof.Headers), err)
+	}
+	ctx := context.Background()
+	reference := func(raw json.RawMessage) domain.BlockRef {
+		t.Helper()
+		header, err := evm.VerifyChainHeaderJSON(ctx, "evm:43114", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		number, nerr := strconv.ParseUint(header.Block.Number[2:], 16, 64)
+		stamp, terr := strconv.ParseUint(header.Block.Timestamp[2:], 16, 64)
+		if nerr != nil || terr != nil {
+			t.Fatal(nerr, terr)
+		}
+		return domain.BlockRef{ChainKey: "evm:43114", Number: number, Hash: header.Block.Hash,
+			ParentHash: header.Block.ParentHash, TimestampMS: stamp * 1000}
+	}
+	var data bytes.Buffer
+	path := filepath.Join(t.TempDir(), "headers.ndjson")
+	check := func(first int) (finalizedAncestryReport, error) {
+		t.Helper()
+		data.Reset()
+		for _, header := range proof.Headers[first:] {
+			if err := json.Compact(&data, header); err != nil {
+				t.Fatal(err)
+			}
+			data.WriteByte('\n')
+		}
+		if err := os.WriteFile(path, data.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bounds := finalizedAncestryBounds{First: reference(proof.Headers[first]), Last: reference(proof.Headers[len(proof.Headers)-1])}
+		return verifyFinalizedAncestry(ctx, path, bounds)
+	}
+	report, err := check(0)
+	if err != nil || report.Headers != uint64(len(proof.Headers)) {
+		t.Fatalf("settled ancestry: %+v (%v)", report, err)
+	}
+	if _, err = check(len(proof.Headers) - 2); err == nil || err.Error() != "FINALIZED_ANCESTRY_UNSETTLED" {
+		t.Fatalf("unsettled ancestry: %v", err)
+	}
+}
 
 func TestFinalizedAncestryRequiresEveryNativeHeaderAndBothAnchors(t *testing.T) {
 	headers := make([]*types.Header, 3)

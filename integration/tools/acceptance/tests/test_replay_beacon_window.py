@@ -111,6 +111,25 @@ class HistoricalWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
             source.response(method, ['0x2', False])
 
+    def test_replay_preserves_sealed_unsupported_bulk_receipts(self):
+        source = ArchiveRPC('source', 'evm:43114')
+        method = 'eth_getBlockReceipts'
+        params = ['0x' + 'ab' * 32]
+        raw = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method does not exist"}}'
+        for invalid in [raw.replace(b'-32601', b'-32000'), raw[:-1] + b',"result":[]}']:
+            source.add(Path('invalid.raw'), method, params, invalid)
+            with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+                source.response(method, params)
+        source.add(Path('missing.raw'), method, params, b'')
+        source.add(Path('unsupported.raw'), method, params, raw)
+        with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
+                patch('replay_beacon_window.rpc_observation', return_value=(method, params, raw)) as observation:
+            self.assertEqual(source.response(method, params), raw)
+            success = b'{"jsonrpc":"2.0","id":1,"result":[]}'
+            source.add(Path('success.raw'), method, params, success)
+            observation.return_value = (method, params, success)
+            self.assertEqual(source.response(method, params), success)
+
     def test_replay_preserves_whole_batch_rate_limit(self):
         source = ArchiveRPC('source')
         calls = [dict(id=i, jsonrpc='2.0', method='eth_call', params=[{'data': '0x01'}, '0x50']) for i in (1, 2)]
