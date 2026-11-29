@@ -87,6 +87,48 @@ async fn call(
         serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
     (code, value)
 }
+
+#[tokio::test]
+async fn source_allowlist_applies_to_both_quote_modes_and_addressless_estimates() {
+    let f = data();
+    let api = api(&source(&f));
+    let exact_out = request(&f);
+    let exact_in = json!({
+        "chainKey": exact_out["chainKey"], "kind": "EXACT_IN",
+        "sellToken": exact_out["sellToken"], "buyToken": exact_out["buyToken"],
+        "sellAmount": f["grid"]["best_required_input"], "caller": exact_out["caller"],
+        "recipient": exact_out["recipient"], "slippageBps": 50, "verification": "FAST",
+    });
+    for (url, body) in [("/v1/quote", exact_in), ("/v1/quote-exact-out", exact_out)] {
+        for estimate_only in [false, true] {
+            let mut body = body.clone();
+            if estimate_only {
+                let fields = body.as_object_mut().unwrap();
+                fields.remove("caller");
+                fields.remove("recipient");
+            }
+            body["constraints"] = json!({"maxHops": 3});
+            let (status, legacy) = call(&api, "POST", url, body.clone(), true).await;
+            assert_eq!(status, StatusCode::OK, "{legacy}");
+
+            body["constraints"]["allowSources"] = json!(["local-amm", "rfq"]);
+            let (status, allowed) = call(&api, "POST", url, body.clone(), true).await;
+            assert_eq!(status, StatusCode::OK, "{allowed}");
+            assert_eq!(allowed["grossBuyAmount"], legacy["grossBuyAmount"]);
+            if !estimate_only {
+                assert_ne!(allowed["requestHash"], legacy["requestHash"]);
+            }
+
+            for sources in [json!([]), json!(["rfq"])] {
+                body["constraints"]["allowSources"] = sources;
+                let (status, denied) = call(&api, "POST", url, body.clone(), true).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+                assert_eq!(denied["error"], "NO_ROUTE");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn exact_out_http_matches_original_grid_and_has_distinct_amount_and_plan_contracts() {
     let f = data();

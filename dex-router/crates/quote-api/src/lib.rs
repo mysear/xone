@@ -55,7 +55,18 @@ use xone_state_replica::{QuoteView, Replica};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Constraints {
     pub max_hops: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_sources: Option<Vec<String>>,
 }
+
+fn check_quote_sources(constraints: Option<&Constraints>) -> Result<()> {
+    let allowed = constraints.and_then(|limits| limits.allow_sources.as_ref());
+    if allowed.is_some_and(|sources| !sources.iter().any(|source| source == "local-amm")) {
+        return Err(err("NO_ROUTE"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuoteRequest {
@@ -92,7 +103,7 @@ impl QuoteRequest {
             return Err(err("VERIFICATION_UNSUPPORTED"));
         }
         estimate::validate_addresses(&self.caller, &self.recipient, &self.verification)?;
-        Ok(())
+        check_quote_sources(self.constraints.as_ref())
     }
 }
 // Reader::poll returns None both for an idle consumer and for a consumed

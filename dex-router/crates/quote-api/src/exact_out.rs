@@ -59,7 +59,7 @@ impl ExactOutRequest {
         if !["FAST", "VERIFIED"].contains(&self.verification.as_str()) {
             return Err(err("VERIFICATION_UNSUPPORTED"));
         }
-        Ok(())
+        check_quote_sources(self.constraints.as_ref())
     }
 }
 #[derive(Clone)]
