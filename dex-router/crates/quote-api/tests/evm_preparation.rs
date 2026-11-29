@@ -87,6 +87,67 @@ async fn explicit_evm_preparation_binds_quote_view_and_downloadable_wire() {
     assert!(observations.lock().unwrap().len() > 25);
 }
 #[tokio::test]
+async fn evm_preparation_rechecks_the_quote_head_before_reading_transaction_state() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let (fixture_api, snapshot, mut request, observations, rpc_task) = setup("ready").await;
+    let advance = Arc::new(AtomicBool::new(false));
+    let bank = snapshot.reference.clone();
+    let owner = axum::Router::new().route(
+        "/internal/chains/evm:31337/quote-head",
+        axum::routing::get({
+            let advance = advance.clone();
+            move || {
+                let bank = bank.clone();
+                let advance = advance.load(Ordering::SeqCst);
+                async move {
+                    let mut head = bank.block.clone();
+                    if advance {
+                        head.number_or_slot += 1;
+                        head.parent_hash = head.hash;
+                        head.hash = format!("0x{}", "23".repeat(32));
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    axum::Json(json!({"snapshotRef":bank,"observedHead":head,"observedAtMs":now}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = fixture_api.config.as_ref().clone();
+    config.config.journal.source_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let owner_task = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+    request["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":0});
+    let quote = api
+        .quote(serde_json::from_value(request).unwrap())
+        .await
+        .unwrap();
+    let id = quote["quoteId"].as_str().unwrap();
+    let payload = serde_json::to_value(source::request()).unwrap();
+
+    advance.store(true, Ordering::SeqCst);
+    let (status, rejected) = call(&api, id, payload.clone(), true).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{rejected}");
+    assert_eq!(rejected["error"], "STATE_TOO_OLD");
+    assert!(observations.lock().unwrap().is_empty());
+
+    advance.store(false, Ordering::SeqCst);
+    let (status, prepared) = call(&api, id, payload, true).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["ready"], true);
+    rpc_task.abort();
+    owner_task.abort();
+}
+
+#[tokio::test]
 async fn evm_prepare_auth_unknown_context_and_reorg_do_not_call_rpc() {
     let (api, mut snapshot, request, observations, task) = setup("ready").await;
     let q = api

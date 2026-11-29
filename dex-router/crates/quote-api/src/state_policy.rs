@@ -62,14 +62,9 @@ impl Api {
         let Some(policy) = policy else {
             return Ok(());
         };
-        let observation = self
-            .read_policy_head(view, policy.consistency, deadline)
+        let (observation, age) = self
+            .state_policy_observation(view, policy, deadline)
             .await?;
-        let age = observation.observed_head.number_or_slot - view.reference.block.number_or_slot;
-        if age > policy.max_age_blocks {
-            return Err(err("STATE_TOO_OLD"));
-        }
-        self.check_view(view)?;
         response["statePolicy"] = json!(policy);
         response["observedHead"] = json!(observation.observed_head);
         response["observedAtMs"] = observation.observed_at_ms.into();
@@ -78,6 +73,38 @@ impl Api {
             .saturating_sub(view.reference.block.timestamp_ms)
             .into();
         Ok(())
+    }
+
+    pub(super) async fn check_cached_state_policy(
+        &self,
+        view: &QuoteView,
+        quote: &Value,
+        deadline: Instant,
+    ) -> Result<()> {
+        if let Some(policy) = quote.get("statePolicy") {
+            let policy =
+                StatePolicy::deserialize(policy).map_err(|_| err("INVALID_STATE_POLICY"))?;
+            self.state_policy_observation(view, &policy, deadline)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn state_policy_observation(
+        &self,
+        view: &QuoteView,
+        policy: &StatePolicy,
+        deadline: Instant,
+    ) -> Result<(OwnerObservation, u64)> {
+        let observation = self
+            .read_policy_head(view, policy.consistency, deadline)
+            .await?;
+        self.check_view(view)?;
+        let age = observation.observed_head.number_or_slot - view.reference.block.number_or_slot;
+        if age > policy.max_age_blocks {
+            return Err(err("STATE_TOO_OLD"));
+        }
+        Ok((observation, age))
     }
 
     async fn read_policy_head(

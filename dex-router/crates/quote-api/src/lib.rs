@@ -1440,7 +1440,10 @@ async fn build_transaction(
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
         return Ok(Json(response));
     }
-    if let Some(response) = v4_execution::build(&api, &id).await.map_err(failure)? {
+    if let Some(response) = v4_execution::build(&api, &id, deadline)
+        .await
+        .map_err(failure)?
+    {
         return Ok(Json(response));
     }
     if let Some(backend) = api.local_simulation.clone().filter(|b| b.has_op_source()) {
@@ -1470,12 +1473,16 @@ async fn build_transaction(
         api.check_view(selected.view()).map_err(failure)?;
         api.check_quote_prices(selected.response())
             .map_err(failure)?;
-        let deadline = Instant::now()
-            + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
+        api.check_cached_state_policy(selected.view(), selected.response(), deadline)
+            .await
+            .map_err(failure)?;
         let mut response = backend
             .build_op_template(api.config.clone(), selected.clone(), deadline)
             .await
             .map_err(simulation_failure)?;
+        api.check_cached_state_policy(selected.view(), selected.response(), deadline)
+            .await
+            .map_err(failure)?;
         if selected.expires() <= now_ms() {
             return Err(failure(err("QUOTE_EXPIRED")));
         }
@@ -1674,6 +1681,9 @@ async fn run_simulation(
         return Err(failure(err("QUOTE_EXPIRED")));
     }
     api.check_view(cached.view()).map_err(failure)?;
+    api.check_cached_state_policy(cached.view(), cached.response(), deadline)
+        .await
+        .map_err(failure)?;
     api.metrics
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);
@@ -1752,6 +1762,9 @@ async fn run_simulation(
             return Err(simulation_failure(error));
         }
     };
+    api.check_cached_state_policy(cached.view(), cached.response(), deadline)
+        .await
+        .map_err(failure)?;
     match cached {
         local_simulation::Selection::ExactIn(cached) => {
             publish_simulation(api, id, &cached, response)

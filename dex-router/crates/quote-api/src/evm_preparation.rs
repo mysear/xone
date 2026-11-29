@@ -87,6 +87,7 @@ pub(super) async fn prepare(
     Path(id): Path<String>,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
+    let started = Instant::now();
     api.authorize(&headers).map_err(failure)?;
     api.rate_limit().map_err(failure)?;
     let request: Request = serde_json::from_slice(&body)
@@ -102,10 +103,14 @@ pub(super) async fn prepare(
         .map_err(|_| failure(err("CACHE_LOCK")))?
         .get(&id)
         .cloned();
-    let (view, context, capture, kind) = if let Some(cached) = exact_in {
+    let (view, context, capture, kind, quote, deadline) = if let Some(cached) = exact_in {
         current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
         api.check_quote_prices(&cached.response).map_err(failure)?;
         let cfg = config(&api, &cached.plan.context.chain_key).map_err(failure)?;
+        let deadline = started + Duration::from_millis(cfg.timeout_ms);
+        api.check_cached_state_policy(&cached.view, &cached.response, deadline)
+            .await
+            .map_err(failure)?;
         let bound = bind_v2_execution(
             &cached.plan,
             &cached.view.pools,
@@ -116,7 +121,14 @@ pub(super) async fn prepare(
         let capture = evm_rpc::prepare(&cfg, Bound::ExactIn(&bound), &cached.view.pools, request)
             .await
             .map_err(failure)?;
-        (cached.view, cached.plan.context, capture, "EXACT_IN")
+        (
+            cached.view,
+            cached.plan.context,
+            capture,
+            "EXACT_IN",
+            cached.response,
+            deadline,
+        )
     } else {
         let cached = api
             .exact_out_cache
@@ -128,6 +140,10 @@ pub(super) async fn prepare(
         current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
         api.check_quote_prices(&cached.response).map_err(failure)?;
         let cfg = config(&api, &cached.plan.context.chain_key).map_err(failure)?;
+        let deadline = started + Duration::from_millis(cfg.timeout_ms);
+        api.check_cached_state_policy(&cached.view, &cached.response, deadline)
+            .await
+            .map_err(failure)?;
         let bound = bind_v2_exact_out_execution(
             &cached.plan,
             &cached.view.pools,
@@ -138,8 +154,18 @@ pub(super) async fn prepare(
         let capture = evm_rpc::prepare(&cfg, Bound::ExactOut(&bound), &cached.view.pools, request)
             .await
             .map_err(failure)?;
-        (cached.view, cached.plan.context, capture, "EXACT_OUT")
+        (
+            cached.view,
+            cached.plan.context,
+            capture,
+            "EXACT_OUT",
+            cached.response,
+            deadline,
+        )
     };
+    api.check_cached_state_policy(&view, &quote, deadline)
+        .await
+        .map_err(failure)?;
     current(&api, &view, &context).map_err(failure)?;
     let component = if kind == "EXACT_OUT" {
         &capture.result["component"]["preparation"]
@@ -280,6 +306,9 @@ pub(super) async fn simulate(
         .filter(|p| p.hash == preparation_hash)
         .cloned()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
+    api.check_cached_state_policy(cached.view(), cached.response(), deadline)
+        .await
+        .map_err(failure)?;
     api.metrics
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);
@@ -307,6 +336,9 @@ pub(super) async fn simulate(
     if Instant::now() >= deadline {
         return Err(failure(err("SIMULATION_TIMEOUT")));
     }
+    api.check_cached_state_policy(cached.view(), cached.response(), deadline)
+        .await
+        .map_err(failure)?;
     current(&api, cached.view(), cached.context()).map_err(failure)?;
     api.check_quote_prices(cached.response()).map_err(failure)?;
     response["apiPreparationHash"] = prepared.hash.into();

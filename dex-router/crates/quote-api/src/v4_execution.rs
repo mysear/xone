@@ -62,7 +62,7 @@ pub(super) fn configured(api: &Api, pool: &xone_domain::Pool) -> bool {
     configuration(&api.config.config.api, pool).is_some()
 }
 
-pub(super) async fn build(api: &Api, id: &str) -> Result<Option<Value>> {
+pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Option<Value>> {
     let started = Instant::now();
     if api.config.config.api.v4_execution.is_empty()
         && api.config.config.api.infinity_execution.is_empty()
@@ -153,6 +153,7 @@ pub(super) async fn build(api: &Api, id: &str) -> Result<Option<Value>> {
         Ok(())
     };
     check()?;
+    api.check_cached_state_policy(view, quote, deadline).await?;
     let chain = api
         .config
         .config
@@ -182,10 +183,12 @@ pub(super) async fn build(api: &Api, id: &str) -> Result<Option<Value>> {
         if evidence["nodeSimulation"]["bindingHash"] != bound.binding_hash {
             return Err(err("SIMULATION_FAILED"));
         }
-        let deadline = started + Duration::from_millis(api.config.config.api.quote_timeout_ms);
-        api.recheck_verified_quote(Some(evidence), view, expires, deadline)
+        let verify_deadline =
+            deadline.min(started + Duration::from_millis(api.config.config.api.quote_timeout_ms));
+        api.recheck_verified_quote(Some(evidence), view, expires, verify_deadline)
             .await?;
     }
+    api.check_cached_state_policy(view, quote, deadline).await?;
     check()?;
     let approval = (context.sell_token != ZERO_ADDRESS).then(|| {
         super::evm_approval::Requirement {
