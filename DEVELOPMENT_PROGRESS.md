@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I8 Balancer V2 双币 Weighted 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|按快照储备、固定权重和输入费率计算双向 ExactIn 毛输出上界与 ExactOut 所需输入下界。210 组原回调的同向共享池拆单及 46 个原回调 ExactOut 向量通过限界和 gap 复验。46 个无地址估算返回相同金额界。|已覆盖双币固定权重池。多币与 Managed 金额界待验收。|
 |I8 Pump Bonding Curve 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|用虚拟代币和 SOL 储备计算双向 ExactIn 毛输出上界与 ExactOut 所需输入下界。11 项 HTTP、原 SBF 数学和迁移回归通过，覆盖无地址估算、gap 和已结束曲线排除。|金额界覆盖同一快照、共享池同方向执行的保留候选路径。|
 |I8 PumpSwap 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|使用基础币储备与含 Boost 虚拟库存的报价币储备，给出双向 ExactIn 毛输出上界、ExactOut 所需输入下界和 gap。9 个原 SBF 交易通过报价、无地址估算和独立仿真复验，另通过签名回执与 sell-target 回归。|边界覆盖同一快照、共享池同方向执行的保留候选路径。|
 |I8 Meteora DLMM 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|按兑换方向取已定价 bin 的最优 Q64.64 费前兑换率，给出 ExactIn 毛输出上界与 ExactOut 所需输入下界。459 个原程序成功向量通过双向界限、gap 及无地址估算对照，覆盖 Bitmap、Rewards、Orders 和 Token-2022。另复验 MM 和 OnlyY。|边界覆盖同一快照、共享池同方向执行的保留候选路径。|

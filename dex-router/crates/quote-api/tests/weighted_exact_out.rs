@@ -5,7 +5,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 fn corpus() -> Value {
@@ -116,6 +116,24 @@ async fn weighted_http_targets_plans_views_and_limits_match_original_callbacks()
         assert_eq!(q["requiredSellAmount"], c["expected"]["amount_in"]);
         assert_eq!(q["grossBuyAmount"], c["target"]);
         assert_eq!(q["outputSurplus"], "0");
+        if p.weighted.is_some() {
+            let bound = &q["quality"]["objectiveBound"];
+            assert_eq!(
+                bound["scope"],
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_WEIGHTED_TWO_TOKEN_AT_SNAPSHOT"
+            );
+            assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+            let limit: Amount = bound["limitAtoms"].as_str().unwrap().parse().unwrap();
+            let cost: Amount = serde_json::from_value(q["requiredSellAmount"].clone()).unwrap();
+            assert_eq!(bound["gapAtoms"], (cost.0 - limit.0).to_string());
+            let mut estimate = req.clone();
+            estimate.as_object_mut().unwrap().remove("caller");
+            estimate.as_object_mut().unwrap().remove("recipient");
+            let (status, result) = call(&api, "/v1/quote-exact-out", estimate).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["estimateOnly"], true);
+            assert_eq!(result["quality"]["objectiveBound"], *bound);
+        }
         let id = q["quoteId"].as_str().unwrap();
         let (_, e) = call(
             &api,

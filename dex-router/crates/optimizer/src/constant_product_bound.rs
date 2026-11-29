@@ -46,6 +46,7 @@ enum Scope {
     WithMeteoraDlmm,
     WithPumpSwap,
     WithPumpCurve,
+    WithWeightedTwoToken,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -108,6 +109,9 @@ pub fn evaluate<'a>(
             Scope::WithMeteoraDlmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_METEORA_DLMM_AT_SNAPSHOT",
             Scope::WithPumpSwap => "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_SWAP_AT_SNAPSHOT",
             Scope::WithPumpCurve => "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_CURVE_AT_SNAPSHOT",
+            Scope::WithWeightedTwoToken => {
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_WEIGHTED_TWO_TOKEN_AT_SNAPSHOT"
+            }
         },
         objective: kind,
         candidate_paths,
@@ -287,6 +291,36 @@ fn step_rate(
             (base, quote)
         };
         return Some((output, input, Scope::WithPumpSwap));
+    }
+    if matches!(
+        pool.protocol.as_str(),
+        "balancer-v2-weighted2-equal" | "balancer-v2-weighted2-static"
+    ) {
+        pool.validate().ok()?;
+        let state = pool.weighted.as_ref()?;
+        let (balance_in, weight_in, balance_out, weight_out) = if zero_for_one {
+            (
+                &pool.reserve0,
+                &state.weight0,
+                &pool.reserve1,
+                &state.weight1,
+            )
+        } else {
+            (
+                &pool.reserve1,
+                &state.weight1,
+                &pool.reserve0,
+                &state.weight0,
+            )
+        };
+        // In raw units the scaling factors cancel. The weighted invariant's
+        // slope decreases in the swap direction, and callback rounding and
+        // the input fee can only make that rate worse for the trader.
+        return Some((
+            &balance_out.0 * &weight_in.0 * (pool.fee_denominator - pool.fee_numerator),
+            &balance_in.0 * &weight_out.0 * pool.fee_denominator,
+            Scope::WithWeightedTwoToken,
+        ));
     }
     let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
         v2_swap::PROFILE => {

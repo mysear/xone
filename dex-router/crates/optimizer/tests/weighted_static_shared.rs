@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use xone_domain::{Amount, Pool};
-use xone_optimizer::{evaluate_allocation, AllocatedRoute};
+use xone_optimizer::{
+    constant_product_bound::{evaluate, Objective},
+    evaluate_allocation, AllocatedRoute,
+};
 use xone_routing::{evaluate_path, Graph, PathQuote};
 #[test]
 fn weighted_static_shared_pool_replays_both_directions_and_recalculates_candidates() {
@@ -70,6 +73,21 @@ fn weighted_static_shared_pool_replays_both_directions_and_recalculates_candidat
             assert_eq!(actual.path.amount_out, e);
             assert_eq!(actual.path.amount_in, actual.amount_in);
         }
+        let input = Amount(a.routes.iter().map(|route| &route.amount_in.0).sum());
+        let output = Amount(a.routes.iter().map(|route| &route.amount_out.0).sum());
+        let bound = evaluate(
+            std::slice::from_ref(&p),
+            [a.routes[0].path.edges.as_slice()],
+            Objective::ExactIn {
+                input: &input,
+                selected_output: &output,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let bound = serde_json::to_value(bound).unwrap();
+        let limit: Amount = bound["limitAtoms"].as_str().unwrap().parse().unwrap();
+        assert_eq!(bound["gapAtoms"], (limit.0 - output.0).to_string());
     }
 }
 
