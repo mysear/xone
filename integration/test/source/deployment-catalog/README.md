@@ -26,6 +26,19 @@ python3 integration/tools/acceptance/r01_fixed_evm_replay.py \
 
 每次运行使用一个尚未创建的 `r01-public-` 输出目录。`fixed-replay-report.json` 记录状态证明、Go 回执核验日志和 14 项常规服务报价的路径与摘要。固定块回放关闭后台历史补洞。回放要求 HTTP 200、逐项匹配原池实际收款，且没有未归档的 RPC 请求或回放期间的公网请求。此复验覆盖池级毛额。链费和生产执行资格另有独立验收。
 
+### Ethereum Current V2 原高度回采
+
+[回采归档](evidence/ethereum-historical-current-v2/)保留高度 26,438,995 和 26,439,090 的各 32 条 RPC 记录。QuickNode 提供状态证明，Tenderly 提供独立区块及回执。离线测试核对原清单中的块哈希、池配置和完整池状态，并在高度 26,439,090 执行原 WETH 和池字节码，验证报价到账量以及多取一个最小单位的回退。回采归档使用各自的摘要。R01 聚合仍依赖原封存输入。
+
+```sh
+execution_output=$(mktemp -d)
+(cd chain-parser-go && XONE_PUBLIC_V2_EXECUTION_OUTPUT="$execution_output" \
+  go test -race -count=1 ./internal/chain/evm -run '^TestV2RecapturedHistorical')
+XONE_PUBLIC_V2_EXECUTION_OUTPUT="$execution_output" \
+  rustup run 1.90.0 cargo test --locked --manifest-path dex-router/Cargo.toml \
+    -p xone-protocol-math --test public_v2_execution -- --include-ignored
+```
+
 ### 采集新的固定块
 
 在仓库根目录执行以下命令。每链写入独立目录，保留链 ID、创世块、primary 的 finalized 完整块与 witness 的同高度头。两源身份均与 `integration/config/chain-targets.json` 一致才会选用。重建区块头和交易根时，使用 `r01_public_catalog_evm_commitments.cjs` 导出的 `verifyBody(chain, header)`，其中 `header` 是 `anchor.json` 的 `header` 引用所指 RPC 回应的 `response.result`。Avalanche 的目标高度状态证明还需要其后继结算头。

@@ -26,6 +26,7 @@ import (
 )
 
 const publicV2FixtureRoot = "../../../test/fixtures/current-v2-public"
+const recapturedV2Root = "../../../../integration/test/source/deployment-catalog/evidence/ethereum-historical-current-v2"
 
 type publicV2Manifest struct {
 	Schema       int               `json:"schema_version"`
@@ -63,9 +64,6 @@ func publicV2RequestKey(method string, params []json.RawMessage) string {
 	_ = json.Unmarshal(raw, &value)
 	raw, _ = json.Marshal(value)
 	return method + ":" + string(raw)
-}
-func publicV2Fixture(t *testing.T) (publicV2Manifest, map[string][]publicV2Read) {
-	return publicV2FixtureAt(t, publicV2FixtureRoot)
 }
 func publicV2FixtureAt(t *testing.T, root string) (publicV2Manifest, map[string][]publicV2Read) {
 	t.Helper()
@@ -180,7 +178,12 @@ func publicV2FixtureAt(t *testing.T, root string) (publicV2Manifest, map[string]
 }
 func publicV2Adapter(t *testing.T, fault string) (*Adapter, publicV2Manifest, *atomic.Int64) {
 	t.Helper()
-	m, records := publicV2Fixture(t)
+	return publicV2AdapterAt(t, publicV2FixtureRoot, fault, false)
+}
+
+func publicV2AdapterAt(t *testing.T, root, fault string, separateProof bool) (*Adapter, publicV2Manifest, *atomic.Int64) {
+	t.Helper()
+	m, records := publicV2FixtureAt(t, root)
 	var mutations atomic.Int64
 	urls := []string{}
 	for _, endpoint := range m.Endpoints {
@@ -247,6 +250,9 @@ func publicV2Adapter(t *testing.T, fault string) (*Adapter, publicV2Manifest, *a
 		urls = append(urls, server.URL)
 	}
 	chain := config.Chain{Key: "evm:1", Genesis: "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3", Pools: []config.PoolConfig{m.Pool}, Confirmation: "finalized", BlockIntegrity: ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto", NativeProof: &config.NativeProofConfig{MaxBytes: 64 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}}
+	if separateProof {
+		chain.ProofRPCURL = urls[0]
+	}
 	return &Adapter{Chain: chain, Client: rpc.New(urls, 60*time.Second, 16<<20)}, m, &mutations
 }
 func stringMustJSON(value any) string { raw, _ := json.Marshal(value); return string(raw) }
@@ -272,6 +278,36 @@ func TestV2CompleteRealPublicFixtureRejectsOriginalProofAndHeaderMutation(t *tes
 			_, pools, e := a.ReadState(context.Background(), "finalized", false)
 			if e == nil || len(pools) != 0 || mutations.Load() == 0 {
 				t.Fatal("real public rejection not exercised", fault, e, pools, mutations.Load())
+			}
+		})
+	}
+}
+
+func TestV2RecapturedHistoricalBlocks(t *testing.T) {
+	for _, name := range []string{"current-v2-public", "current-v2-execution-public"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(recapturedV2Root, name)
+			adapter, manifest, _ := publicV2AdapterAt(t, root, "", true)
+
+			raw, err := os.ReadFile(filepath.Join("../../../../integration/tools/reference", name, "source-metadata.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pinned publicV2Manifest
+			if err := json.Unmarshal(raw, &pinned); err != nil {
+				t.Fatal(err)
+			}
+			if manifest.Block != pinned.Block || !reflect.DeepEqual(manifest.Pool, pinned.Pool) || !reflect.DeepEqual(manifest.Expected, pinned.Expected) {
+				t.Fatal("recapture differs from the pinned block or pool")
+			}
+
+			ctx := context.Background()
+			if err := adapter.Client.VerifyEVM(ctx, adapter.Chain.Key, adapter.Chain.Genesis); err != nil {
+				t.Fatal(err)
+			}
+			ref, pools, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", pinned.Block.Number))
+			if err != nil || ref != pinned.Block || len(pools) != 1 || !reflect.DeepEqual(pools[0], pinned.Expected) {
+				t.Fatalf("historical pool replay: block=%v pools=%d error=%+v", ref, len(pools), err)
 			}
 		})
 	}

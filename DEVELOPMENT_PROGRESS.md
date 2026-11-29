@@ -500,6 +500,7 @@
 - Current V2 公开来源采集增加同一 finalized 块的正常解析器重启，留存两个 RPC 对固定高度区块头的原始响应。Ethereum 26,514,453 的 33 份新归档通过正常进程离线报价、Router 冷恢复、解析器代际推进和五类坏数据拒绝。该次验收使用新采集块，两份历史固定输入仍待恢复。
 - 回到 Current V2 的两个原高度 26,438,995 和 26,439,090，使用 QuickNode 获取 MPT 证明、Tenderly 提供第二份区块回执。两个区块在 Go `ReadComplete` 的公网读取和双源离线重放中均与各自的原清单区块和完整池状态一致。每个高度的两个回放来源分别处理 43 和 9 次读取，未归档请求为零。旧执行高度补采收款方 DAI 和调用方 WETH 余额证明后，原合约字节码实测收到 17,974,138,206,626,645,829 个 DAI 最小单位，多取一个最小单位触发 `UniswapV2: K` 回退。Go 的证据缺失与执行预算回归、Rust 的到账和完整执行后状态差分均通过。回采归档摘要与旧归档摘要不同。原字节恢复及 R01 聚合验收仍缺旧归档、`stage-scope.json`、`normal-results-index.json`、固定摘要的 `sealed-inputs.json` 和 `avalanche-07`。
 - 用同一组 Go Parser 和 Rust Router 复验七条 EVM 链的 14 个固定池样本。14 项 HTTP 报价均与原合约收款一致，回放期间公网请求及未归档 RPC 请求均为零。Base Slipstream 复演 3,264 次原合约 getter。将 Ethereum DAI/WETH 并入统一复验入口。R01 的原聚合验收仍待恢复固定输入。 [批量复验入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验)
+- 入库 Ethereum Current V2 两个原高度的新 RPC 归档，每个高度 32 条。定向竞态测试离线验证原清单区块、双源回执、MPT 池状态与原合约报价，覆盖缺失证明、步数上限和取消。Rust 核对到账量及完整池后状态。R01 原封存输入仍待恢复。 [复验入口](integration/test/source/deployment-catalog/README.md#ethereum-current-v2-原高度回采)
 - Uniswap V3 模板回归直接使用入库的 Ethereum 源码、Ethereum 与 OP Mainnet 两池的固定块 runtime 及 getter 证据。固定编译器重建的模板匹配两个池，各自的 runtime 摘要不同，篡改指令字节和池自身地址均被拒绝。普通及优化模式的模板回归和 Go 模板竞态回归通过。
 - RPC 归档计数回归改用 Ethereum 26,511,767 的 8 份留存存储证明和 512 个不同的存储键。离线测试验证 455 条派生记录、450 次真实请求上限、重启计数和证明引用篡改等 17 项行为，普通及优化模式均通过。旧 Avalanche Coreth 固定清单仍待恢复。
 - Coreth 归档绑定回归使用 Avalanche 101,597,996 的原始 64 槽 RPC 证明，在测试中构造逻辑键别名并固定清单摘要。验证历史证明查询、存储读取、重启和篡改拒绝。普通及优化模式各 43 项通过，生产验收仍使用原固定清单摘要。

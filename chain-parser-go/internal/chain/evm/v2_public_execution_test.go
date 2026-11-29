@@ -118,9 +118,9 @@ func publicABI(signature string, words ...[]byte) []byte {
 	}
 	return out
 }
-func loadPublicExecutionBank(t *testing.T) publicExecutionBank {
+func loadPublicExecutionBank(t *testing.T, root string) publicExecutionBank {
 	t.Helper()
-	m, rows := publicV2FixtureAt(t, publicExecutionRoot)
+	m, rows := publicV2FixtureAt(t, root)
 	bank := publicExecutionBank{Manifest: m, Accounts: map[common.Address]VerifiedAccountCommitment{}, Codes: map[common.Address][]byte{}, Slots: map[publicStorageKey]common.Hash{}}
 	var header json.RawMessage
 	proofs := []json.RawMessage{}
@@ -166,14 +166,16 @@ func loadPublicExecutionBank(t *testing.T) publicExecutionBank {
 	if err != nil || verified.Block.Hash != m.Block.Hash {
 		t.Fatal("public execution header", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(publicExecutionRoot, "manifest.json"))
+	raw, err := os.ReadFile(filepath.Join(root, "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var meta struct {
 		Extras struct {
-			File, SHA string
-			Bytes     int
+			File    string `json:"file"`
+			SHA     string `json:"sha256"`
+			Bytes   int    `json:"bytes"`
+			Records int    `json:"records"`
 		} `json:"execution_extras"`
 		Request struct {
 			Sell string `json:"sellAmount"`
@@ -182,23 +184,14 @@ func loadPublicExecutionBank(t *testing.T) publicExecutionBank {
 			Output string `json:"grossBuyAmount"`
 		} `json:"quote_response"`
 	}
-	// The source metadata uses explicit sha256 rather than a generalized trust flag.
-	var metadata map[string]json.RawMessage
-	json.Unmarshal(raw, &metadata)
 	if err = json.Unmarshal(raw, &meta); err != nil {
 		t.Fatal(err)
 	}
-	var extras struct {
-		File    string `json:"file"`
-		SHA     string `json:"sha256"`
-		Bytes   int    `json:"bytes"`
-		Records int    `json:"records"`
-	}
-	json.Unmarshal(metadata["execution_extras"], &extras)
+	extras := meta.Extras
 	if extras.File != "extra-proofs.json" || extras.Bytes <= 0 || extras.Bytes > 1<<20 || extras.Records != 2 {
 		t.Fatal("execution extra proof inventory")
 	}
-	additional, err := os.ReadFile(filepath.Join(publicExecutionRoot, extras.File))
+	additional, err := os.ReadFile(filepath.Join(root, extras.File))
 	if err != nil || len(additional) != extras.Bytes || publicV2Digest(additional) != extras.SHA {
 		t.Fatal("extra proof bytes", err)
 	}
@@ -400,7 +393,16 @@ func executePublicSwap(ctx context.Context, bank publicExecutionBank, requested 
 	return result, returned, nil
 }
 func TestV2RealPublicOriginalExecutionMatchesQuoteAndMaximalIntegerOutput(t *testing.T) {
-	bank := loadPublicExecutionBank(t)
+	checkPublicExecution(t, publicExecutionRoot)
+}
+
+func TestV2RecapturedHistoricalExecution(t *testing.T) {
+	checkPublicExecution(t, filepath.Join(recapturedV2Root, "current-v2-execution-public"))
+}
+
+func checkPublicExecution(t *testing.T, root string) {
+	t.Helper()
+	bank := loadPublicExecutionBank(t, root)
 	result, _, err := executePublicSwap(context.Background(), bank, bank.Quoted, 1000000)
 	if err != nil {
 		t.Fatal(err)
@@ -415,7 +417,7 @@ func TestV2RealPublicOriginalExecutionMatchesQuoteAndMaximalIntegerOutput(t *tes
 			t.Fatal(err)
 		}
 		raw, _ := json.MarshalIndent(map[string]any{"schema_version": 1, "authority": "PROVED_PUBLIC_BANK_ORIGINAL_CODE_LOCAL_CALL_SEQUENCE_COUNTERFACTUAL_NATIVE_FUNDING", "result": result, "consensus_verified": false, "production_ready": false, "chain_fees_complete": false, "public_transactions_submitted": false, "go_ethereum_version": "v1.16.7", "source_manifest_sha256": func() string {
-			raw, _ := os.ReadFile(filepath.Join(publicExecutionRoot, "manifest.json"))
+			raw, _ := os.ReadFile(filepath.Join(root, "manifest.json"))
 			return publicV2Digest(raw)
 		}()}, "", "  ")
 		if err = os.WriteFile(filepath.Join(out, "original-public-v2-execution.json"), raw, 0600); err != nil {
@@ -424,9 +426,18 @@ func TestV2RealPublicOriginalExecutionMatchesQuoteAndMaximalIntegerOutput(t *tes
 	}
 }
 func TestV2RealPublicOriginalExecutionRejectsMissingProofAndBoundsWork(t *testing.T) {
+	checkPublicExecutionRejections(t, publicExecutionRoot)
+}
+
+func TestV2RecapturedHistoricalExecutionRejectsMissingProofAndBoundsWork(t *testing.T) {
+	checkPublicExecutionRejections(t, filepath.Join(recapturedV2Root, "current-v2-execution-public"))
+}
+
+func checkPublicExecutionRejections(t *testing.T, root string) {
+	t.Helper()
 	for _, fault := range []string{"missing-slot", "unproved-account", "instructions", "canceled"} {
 		t.Run(fault, func(t *testing.T) {
-			bank := loadPublicExecutionBank(t)
+			bank := loadPublicExecutionBank(t, root)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			limit := 1000000
