@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"xone/chain-parser-go/internal/bootstrap"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -122,25 +124,25 @@ func (p *nativeHeadProbe) confirm(number, hash string) error {
 
 // Only a verified but stale moving tip can trigger selection of another
 // endpoint's tag. Never replace a signed/numeric target, an invalid proof or
-// a future clock. The original provider still supplies the full block, and
-// the usual header/body/receipt witnesses and final re-anchor still run.
-func (a *Adapter) selectNativeHead(r *nativeProofReader, tag string) (ChainHeaderCommitment, string, error) {
-	var empty ChainHeaderCommitment
+// a future clock. Before returning a peer's view, confirm it on the
+// original provider.
+func (a *Adapter) selectNativeHead(r *nativeProofReader, tag string) (nativeHeadView, error) {
+	var empty nativeHeadView
 	probe := nativeHeadProbe{reader: r, headersLeft: r.limits.MaxHeaders, maxAgeMS: a.OnlineMaxAgeMS}
 	if !movingHeadTag(tag) {
 		probe.maxAgeMS = 0
 	}
 	view, err := probe.observe(tag)
 	if err == nil {
-		return view.tip, view.settled.Hash, nil
+		return view, nil
 	}
 	if err != bootstrap.ErrBaselineTooOld {
-		return empty, "", err
+		return empty, err
 	}
 
 	seen := map[string]string{}
 	if err := view.remember(seen); err != nil {
-		return empty, "", err
+		return empty, err
 	}
 	primary := r.client
 	defer func() { r.client = primary }()
@@ -155,7 +157,7 @@ func (a *Adapter) selectNativeHead(r *nativeProofReader, tag string) (ChainHeade
 		}
 		if err == bootstrap.ErrBaselineTooOld {
 			if err = view.remember(seen); err != nil {
-				return empty, "", err
+				return empty, err
 			}
 			continue
 		}
@@ -164,30 +166,49 @@ func (a *Adapter) selectNativeHead(r *nativeProofReader, tag string) (ChainHeade
 			case rpc.RateLimited, rpc.Transient, rpc.Unavailable:
 				continue
 			}
-			return empty, "", err
+			return empty, err
 		}
 		freshHeight, _ := canonicalIndex(view.tip.Block.Number)
 		staleHeights := slices.Sorted(maps.Keys(seen))
 		if err = view.remember(seen); err != nil {
-			return empty, "", err
+			return empty, err
 		}
 		for _, height := range staleHeights {
 			n, _ := canonicalIndex(height)
 			if n > freshHeight {
-				return empty, "", errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
+				return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
 			}
 			if err = probe.confirm(height, seen[height]); err != nil {
-				return empty, "", err
+				return empty, err
 			}
 		}
 		r.client = primary
 		if err = probe.confirm(view.tip.Block.Number, view.tip.Block.Hash); err != nil {
-			return empty, "", err
+			return empty, err
 		}
-		return view.tip, view.settled.Hash, nil
+		return view, nil
 	}
 	if err := r.ctx.Err(); err != nil {
-		return empty, "", err
+		return empty, err
 	}
-	return empty, "", bootstrap.ErrBaselineTooOld
+	return empty, bootstrap.ErrBaselineTooOld
+}
+
+// A finalized Avalanche poll only needs the settled reference. Settlement
+// staging independently verifies the full execution bodies before publishing.
+func (a *Adapter) avalancheFinalizedHeader(ctx context.Context) (domain.BlockRef, error) {
+	limits, err := NativeRuntimeLimits(a.Chain)
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	reader, err := newNativeProofReader(ctx, a, limits)
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	defer reader.cancel()
+	view, err := a.selectNativeHead(reader, "finalized")
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	return blockReference(a.Chain.Key, view.settled)
 }

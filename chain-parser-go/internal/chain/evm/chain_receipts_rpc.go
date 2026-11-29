@@ -663,26 +663,23 @@ func (a *Adapter) ReadNativeSettledBlockProof(ctx context.Context, tag string, l
 		return empty, err
 	}
 	defer r.cancel()
-	head, expectedHash, err := a.selectNativeHead(r, tag)
+	view, err := a.selectNativeHead(r, tag)
 	if err != nil {
 		return empty, err
 	}
-	height, _ := canonicalIndex(head.Block.Number)
-	if head.SettledHeight != nil {
-		height = *head.SettledHeight
-	}
+	height, _ := canonicalIndex(view.settled.Number)
 	header, body, err := r.fullBlock(height)
 	if err != nil {
 		return empty, err
 	}
-	if header.Block.Hash != expectedHash {
+	if header.Block.Hash != view.settled.Hash {
 		return empty, errors.New("NATIVE_PROOF_HEAD_REORG")
 	}
 	proof, err := r.proveBody(header, body)
 	if err != nil {
 		return empty, err
 	}
-	copy := head.Block
+	copy := view.tip.Block
 	proof.ObservedHead = &copy
 	proof.ProofBytesUsed = r.limits.MaxBytes - r.budget.remaining
 	return proof, nil

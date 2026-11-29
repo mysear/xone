@@ -432,6 +432,9 @@ func blockReference(chain string, b RawBlock) (domain.BlockRef, error) {
 	return ref, nil
 }
 func (a *Adapter) Header(ctx context.Context, tag string) (domain.BlockRef, error) {
+	if a.Chain.Key == "evm:43114" && a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 && tag == "finalized" {
+		return a.avalancheFinalizedHeader(ctx)
+	}
 	b, e := a.Block(ctx, tag)
 	if e != nil {
 		return domain.BlockRef{}, e

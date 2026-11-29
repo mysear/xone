@@ -49,6 +49,21 @@ func newNativeHeadEndpoint() *normalNativeFixture {
 		headers: map[string]json.RawMessage{}, full: map[string]json.RawMessage{}, receipts: map[string][]Receipt{}}
 }
 
+func TestAvalancheFinalizedHeaderReadsSettledReferenceWithoutBody(t *testing.T) {
+	f := newNormalNativeFixture(t, "avalanche-current")
+	f.full = nil
+	a := &Adapter{Client: rpc.New([]string{f.serve(t).URL}, 5*time.Second, 16<<20), Chain: f.chain}
+	expected, err := blockReference(f.chain.Key, f.target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Header(context.Background(), "finalized")
+	if err != nil || got != expected || f.tagReads.Load() != 1 || f.fullReads.Load() != 0 {
+		t.Fatalf("finalized reference = %+v (%v), want %+v, tag reads = %d, body reads = %d",
+			got, err, expected, f.tagReads.Load(), f.fullReads.Load())
+	}
+}
+
 func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
 	f := newNormalNativeFixture(t, "avalanche-current")
 	var fields map[string]json.RawMessage
@@ -77,6 +92,9 @@ func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
 	_, err = a.ReadNativeSettledBlockProof(context.Background(), "latest", nativeProofTestLimits())
 	if err == nil || err.Error() != "NATIVE_HEAD_SETTLEMENT_ANCESTRY" {
 		t.Fatalf("expected disconnected settlement rejection, got %v", err)
+	}
+	if _, err = a.Header(context.Background(), "finalized"); err == nil || err.Error() != "NATIVE_HEAD_SETTLEMENT_ANCESTRY" {
+		t.Fatalf("expected disconnected finalized reference rejection, got %v", err)
 	}
 	if f.fullReads.Load() != 0 {
 		t.Fatal("read execution body before verifying its ancestry")
@@ -160,7 +178,7 @@ func TestOnlineNativeHeadSelection(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, _, err = a.selectNativeHead(reader, tag)
+				_, err = a.selectNativeHead(reader, tag)
 				reader.cancel()
 				if err != nil {
 					t.Fatal(err)
