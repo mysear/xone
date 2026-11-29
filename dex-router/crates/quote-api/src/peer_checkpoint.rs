@@ -4,8 +4,8 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
 use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::{Bootstrap, Cursor};
 
@@ -42,24 +42,25 @@ pub(super) async fn checkpoint(
 
 impl Api {
     pub(super) async fn restore_peer_checkpoint(&self, chain: &str) -> Result<()> {
-        let mut candidates = JoinSet::new();
-        for source in &self.config.config.journal.checkpoint_peer_urls {
-            let path = format!("{source}/internal/chains/{chain}/peer-checkpoint");
-            let api = self.clone();
-            candidates.spawn(async move {
-                let raw = api.fetch_raw_limited(&path, 65536).await?;
-                serde_json::from_slice::<PeerCheckpoint>(&raw)
-                    .map_err(|_| err("CHECKPOINT_PEER_RESPONSE_INVALID"))
-            });
-        }
-        while let Some(candidate) = candidates.join_next().await {
-            let result = async {
-                let candidate = candidate.map_err(|_| err("CHECKPOINT_PEER_REQUEST_TASK"))??;
-                let boot = self.attest_peer_checkpoint(chain, candidate).await?;
-                self.restore_kafka_checkpoint(chain, boot, "PEER_CHECKPOINT_AND_KAFKA")
-                    .await
-            }
-            .await;
+        const MAX_IN_FLIGHT_PEERS: usize = 8;
+        // Poll the complete recovery attempts here. Dropping the losers keeps
+        // their background Kafka reads from installing a competing checkpoint.
+        let mut attempts = stream::iter(self.config.config.journal.checkpoint_peer_urls.clone())
+            .map(|source| {
+                let api = self.clone();
+                let chain = chain.to_owned();
+                async move {
+                    let path = format!("{source}/internal/chains/{chain}/peer-checkpoint");
+                    let raw = api.fetch_raw_limited(&path, 65536).await?;
+                    let candidate = serde_json::from_slice::<PeerCheckpoint>(&raw)
+                        .map_err(|_| err("CHECKPOINT_PEER_RESPONSE_INVALID"))?;
+                    let boot = api.attest_peer_checkpoint(&chain, candidate).await?;
+                    api.restore_kafka_checkpoint(&chain, boot, "PEER_CHECKPOINT_AND_KAFKA")
+                        .await
+                }
+            })
+            .buffer_unordered(MAX_IN_FLIGHT_PEERS);
+        while let Some(result) = attempts.next().await {
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) => self.logger.event(

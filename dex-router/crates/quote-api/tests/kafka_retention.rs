@@ -239,7 +239,7 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
         .config
         .journal
         .source_auth_tokens
-        .insert(invalid_url, cfg.token.clone());
+        .insert(invalid_url.clone(), cfg.token.clone());
     let invalid_candidate = Arc::new(RwLock::new(Value::Null));
     let response = invalid_candidate.clone();
     let invalid_app = Router::new().route(
@@ -262,8 +262,18 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
     candidate["reference"]["block"]["timestamp_ms"] = json!(now_ms().saturating_sub(120_000));
     *invalid_candidate.write().unwrap() = candidate;
     assert_unready(&Api::new(invalid_cfg).unwrap()).await;
-    invalid_task.abort();
-    assert!(invalid_task.await.unwrap_err().is_cancelled());
+    let mut candidate =
+        json!({"reference": committed.snapshot.reference, "cursor": committed.cursor});
+    candidate["reference"]["block"]["hash"] = json!(format!("0x{}", "ab".repeat(32)));
+    *invalid_candidate.write().unwrap() = candidate;
+    cfg.config
+        .journal
+        .checkpoint_peer_urls
+        .push(invalid_url.clone());
+    cfg.config
+        .journal
+        .source_auth_tokens
+        .insert(invalid_url, cfg.token.clone());
     cfg.config
         .journal
         .checkpoint_peer_urls
@@ -331,6 +341,8 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
     stalled_task.abort();
     assert!(stalled_task.await.unwrap_err().is_cancelled());
     assert_unready(&Api::new(cfg).unwrap()).await;
+    invalid_task.abort();
+    assert!(invalid_task.await.unwrap_err().is_cancelled());
     peer_task.abort();
 }
 
