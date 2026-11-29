@@ -66,12 +66,28 @@ func (v *runtimeCanonicalView) contains(ctx context.Context, height uint64, hash
 				if e != nil {
 					return false, errors.Join(ErrRuntimeDiscoveryGap, e)
 				}
-				for _, record := range records {
-					b := record.Reference.Block
+				remember := func(b domain.BlockRef) error {
+					lowestHeight := v.lowest.Reference.Block.Number
+					if b.Number >= lowestHeight || lowestHeight-b.Number > v.remaining {
+						return nil
+					}
 					if old, ok := v.journalParents[b.Hash]; ok && old != b {
-						return false, ingest.ErrCorrupt
+						return ingest.ErrCorrupt
 					}
 					v.journalParents[b.Hash] = b
+					return nil
+				}
+				for _, record := range records {
+					if e = remember(record.Reference.Block); e != nil {
+						return false, e
+					}
+					if record.NormalizedFacts != nil && record.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+						for _, fact := range record.NormalizedFacts.Blocks {
+							if e = remember(fact.Block); e != nil {
+								return false, e
+							}
+						}
+					}
 				}
 			}
 			b, ok := v.journalParents[v.lowest.Reference.Block.ParentHash]

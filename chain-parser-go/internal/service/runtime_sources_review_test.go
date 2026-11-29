@@ -16,7 +16,11 @@ import (
 	"testing"
 	"time"
 	"xone/chain-parser-go/internal/chain/evm"
+	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/reducer"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -268,5 +272,68 @@ func TestRuntimeSourcesReviewCanonicalAncestorsSurviveUndoPruning(t *testing.T) 
 	progress, err := s.runtimeDiscoveryProgress(ch.Key)
 	if err != nil || progress["queued_complete_blocks"] != 2 {
 		t.Fatal("canonical observations discarded while changing source fence", progress, err)
+	}
+}
+
+func TestRuntimeSourcesFollowIntermediateSettlementBlocksAfterUndoPruning(t *testing.T) {
+	ctx := context.Background()
+	chain := config.Chain{Key: "evm:43114", Owner: "chain-parser-go", Assignment: 1, ReorgWindow: 128}
+	fixture, err := testSnapshotSource(t)(ctx, chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := fixture.Reference.Block
+	anchor.ChainKey, anchor.Hash, anchor.ParentHash = chain.Key, runtimeHash("a"), runtimeHash("b")
+	for i := range fixture.Pools {
+		fixture.Pools[i].ChainKey = chain.Key
+	}
+	initial, err := domain.NewCurrentStateBaseline(anchor, fixture.Pools, chain.Owner, chain.Assignment, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial.Reference.OnlineGeneration, initial.Reference.WriterEpoch, initial.Reference.JournalSeq = 1, 1, 1
+	store, err := reducer.Open(t.TempDir(), chain.Owner, chain.Assignment, chain.ReorgWindow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.InstallBaseline(initial); err != nil {
+		t.Fatal(err)
+	}
+	first := anchor
+	first.Number++
+	first.ParentHash, first.Hash = anchor.Hash, runtimeHash("c")
+	second := first
+	second.Number++
+	second.ParentHash, second.Hash = first.Hash, runtimeHash("d")
+	settled := second
+	settled.Number++
+	settled.ParentHash, settled.Hash = second.Hash, runtimeHash("e")
+	next := initial
+	next.Reference.Block = settled
+	next.Reference.JournalSeq++
+	facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
+		Blocks: []domain.FactBlock{{Block: first}, {Block: second}, {Block: settled}}}
+	if err = store.ApplyLocal(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next, NormalizedFacts: facts}); err != nil {
+		t.Fatal(err)
+	}
+	next.Reference.OnlineGeneration++
+	next.Reference.WriterEpoch++
+	next.Reference.JournalSeq++
+	next.Reference.Block.Number++
+	next.Reference.Block.ParentHash, next.Reference.Block.Hash = settled.Hash, runtimeHash("f")
+	if err = store.InstallBaseline(next); err != nil {
+		t.Fatal(err)
+	}
+	service := Service{stores: map[string]*reducer.Store{chain.Key: store}}
+	view, err := service.runtimeCanonicalView(chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := view.contains(ctx, first.Number, first.Hash); err != nil || !ok {
+		t.Fatal("lost the intermediate execution block after pruning undo", ok, err)
+	}
+	if ok, err := view.contains(ctx, first.Number, runtimeHash("9")); err != nil || ok {
+		t.Fatal("accepted conflicting intermediate ancestry", ok, err)
 	}
 }
