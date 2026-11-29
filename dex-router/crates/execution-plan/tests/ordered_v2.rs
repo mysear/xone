@@ -535,6 +535,39 @@ fn shared_prefix_worker_replays_all_four_mined_plans() {
 }
 
 #[test]
+#[ignore = "requires independently mined shared DAG bank and built stdio worker"]
+fn shared_dag_worker_replays_both_mined_plans() {
+    let path = std::env::var("XONE_SHARED_DAG_REPORT").unwrap();
+    let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let bank = &report["executionBank"];
+    let worker = std::env::var("XONE_SPLIT_WORKER").unwrap();
+    let runs = bank["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 10);
+    for (i, run) in runs.iter().step_by(5).enumerate() {
+        let (plan, pools, executor, case) = fixture_from_bank(&report["binding"], i);
+        let allowed = [executor.target.clone(), executor.router.target.clone()];
+        let bound = shared_dag::bind(&plan, &pools, &executor, &allowed).unwrap();
+        assert_eq!(bound.transaction.data, run["data"]);
+        let mut request = bank_worker_request(bank, run, &pools, &allowed);
+        request["shared_dag"] = serde_json::json!({"bound": bound, "expected_executor": executor});
+        let response = invoke(&worker, &request);
+        assert!(response["error"].is_null(), "{}", response["error"]);
+        let outcome = &response["outcome"];
+        assert_eq!(outcome["matches_plan"], true);
+        assert_eq!(outcome["actual_input_consumed"], case["input"]);
+        assert_eq!(outcome["actual_buy_amount"], case["output"]);
+        assert_eq!(outcome["execution"]["gas_used"].to_string(), run["gasUsed"]);
+        assert_eq!(
+            outcome["native_fees"]["effective_gas_price"],
+            run["effectiveGasPrice"]
+        );
+        request["shared_dag"]["bound"]["intermediate_tokens"] = serde_json::json!([]);
+        let rejected = invoke(&worker, &request);
+        assert_eq!(rejected["error"]["phase"], "binding");
+    }
+}
+
+#[test]
 #[ignore = "requires independently mined caller approvals"]
 fn exact_approval_calldata_matches_both_mined_sequences() {
     let report: Value = serde_json::from_slice(

@@ -634,6 +634,7 @@ fn signed_worker_request(c: &Case) -> xone_simulation::worker::WorkerRequest {
         split: None,
         shared_suffix: None,
         shared_prefix: None,
+        shared_dag: None,
         bound: if c.exact.is_some() {
             None
         } else {

@@ -206,6 +206,8 @@ pub struct WorkerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_prefix: Option<WorkerSharedPrefix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_dag: Option<WorkerSharedDag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<BoundEvmExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_out_bound: Option<BoundEvmExactOutExecution>,
@@ -231,6 +233,12 @@ pub struct WorkerSharedSuffix {
 #[serde(deny_unknown_fields)]
 pub struct WorkerSharedPrefix {
     pub bound: xone_execution_plan::ordered_v2::shared_prefix::BoundSharedPrefix,
+    pub expected_executor: xone_execution_plan::ordered_v2::SplitExecutor,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSharedDag {
+    pub bound: xone_execution_plan::ordered_v2::shared_dag::BoundSharedDag,
     pub expected_executor: xone_execution_plan::ordered_v2::SplitExecutor,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -403,7 +411,31 @@ pub fn run_stdio() -> Result<()> {
     } else {
         None
     };
-    let result = if let Some(shared) = &request.shared_prefix {
+    let result = if let Some(shared) = &request.shared_dag {
+        if request.shared_prefix.is_some()
+            || request.shared_suffix.is_some()
+            || request.singleton.is_some()
+            || request.direct_wrap.is_some()
+            || request.split.is_some()
+            || request.bound.is_some()
+            || request.exact_out_bound.is_some()
+            || request.prepared.is_some()
+            || op_context.is_some()
+        {
+            return Err(err("SIMULATION_WORKER_BINDING"));
+        }
+        evm_fixture::simulate_bound_shared_dag(
+            &shared.bound,
+            &shared.expected_executor,
+            &request.pools,
+            &request.allowed_targets,
+            &request.fixture,
+            &request.transaction_context,
+            &request.budget,
+            control,
+        )
+        .map(Completed::Plain)
+    } else if let Some(shared) = &request.shared_prefix {
         if request.shared_suffix.is_some()
             || request.singleton.is_some()
             || request.direct_wrap.is_some()
