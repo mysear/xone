@@ -65,6 +65,27 @@ async fn main() {
     }
 }
 
+async fn post(
+    api: &xone_quote_api::Api,
+    token: &str,
+    path: String,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let request = Request::post(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = api.handler().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
 async fn assert_replay(
     case: &Value,
     dir: &Path,
@@ -165,38 +186,19 @@ async fn assert_replay(
     }
     let token = config.token.clone();
     let rpc_state = std::env::var_os("XONE_SINGLETON_VERIFIED_RPC_STATE").is_some();
-    if let Some(mined) = &mined {
-        config.config.routing.quote_ttl_ms = mined.quote_ttl_ms();
-        if mined.transaction_index() != 0 {
-            config.config.simulation.evm_cancun_verified_chain = pool.chain_key.clone();
-            config.config.simulation.evm_cancun_verified_rpc_state = rpc_state;
-            config.config.api.quote_timeout_ms = 15_000;
-        }
+    if mined
+        .as_ref()
+        .is_some_and(|node| node.transaction_index() != 0)
+    {
+        config.config.simulation.evm_cancun_verified_chain = pool.chain_key.clone();
+        config.config.simulation.evm_cancun_verified_rpc_state = rpc_state;
+        config.config.api.quote_timeout_ms = 15_000;
     }
-    let api = xone_quote_api::Api::new(config).unwrap();
-    api.replica
-        .install_baseline(Snapshot {
-            reference,
-            pools: vec![pool],
-            source: "LOCAL_SINGLETON_REPLAY".into(),
-            history_gaps: vec![],
-        })
-        .unwrap();
-    let call = |path: String, body: Value| {
-        let request = Request::post(path)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let handler = api.handler();
-        async move {
-            let resp = handler.oneshot(request).await.unwrap();
-            let status = resp.status();
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-                .await
-                .unwrap();
-            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
-        }
+    let snapshot = Snapshot {
+        reference,
+        pools: vec![pool],
+        source: "LOCAL_SINGLETON_REPLAY".into(),
+        history_gaps: vec![],
     };
     let context = &case["context"];
     let kind = &case["quoteKind"];
@@ -214,8 +216,38 @@ async fn assert_replay(
         request["maxSellAmount"] = json!("1100000");
         "/v1/quote-exact-out"
     };
-    let (status, quote) = call(path.into(), request.clone()).await;
-    assert_eq!(status, 200, "{quote}");
+    let mut initialization_ms = 0;
+    let mut attempt = 0;
+    let (api, quote) = loop {
+        let mut config = config.clone();
+        let started_at = xone_observability::now_ms();
+        if let Some(node) = &mined {
+            config.config.routing.quote_ttl_ms = node.quote_ttl_ms(started_at, initialization_ms);
+        }
+        let ttl = config.config.routing.quote_ttl_ms;
+        let api = xone_quote_api::Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot.clone()).unwrap();
+        let (status, quote) = post(&api, &token, path.into(), request.clone()).await;
+        assert_eq!(status, 200, "{quote}");
+        if let Some(node) = &mined {
+            let expires = quote["validity"]["expiresAtMs"].as_u64().unwrap();
+            if expires / 1000 != node.deadline() {
+                // The mined transaction commits to the deadline in calldata. Calibrate
+                // the fresh API's startup time using the timestamp of the actual quote.
+                attempt += 1;
+                assert!(
+                    attempt < 3,
+                    "quote deadline {} differs from mined deadline {}",
+                    expires / 1000,
+                    node.deadline()
+                );
+                initialization_ms = expires.saturating_sub(ttl).saturating_sub(started_at);
+                continue;
+            }
+        }
+        break (api, quote);
+    };
+    let call = |path, body| post(&api, &token, path, body);
     if let Some(mined) = mined.as_ref().filter(|node| node.transaction_index() != 0) {
         if request["sellToken"] != xone_domain::singleton::ZERO_ADDRESS
             && request["buyToken"] != xone_domain::singleton::ZERO_ADDRESS

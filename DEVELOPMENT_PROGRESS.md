@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I8 Cancun 单池签名回放复验（2026-11-29）|§14.2–14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|验收工具根据实际报价时间校准单池回放期限，编码的截止秒与预先出块的交易一致。24 组签名和 24 组未签名 HTTP 回放通过，另通过 24 组含提款区块的 Geth 交易索引回执对照，覆盖费用、日志、余额及重组拒绝。|仍使用固定执行样本。 [单池回放](dex-router/crates/quote-api/examples/singleton_replay.rs)|
 |I8 共享计划费用优先选择复核（2026-11-29）|§14.3、§15.3、§17；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|选择哈希绑定执行区块、执行费和付款人本币净扣款。仿真和构建复核成交金额、费用、签名价格发布版本及目标值。Geth 验收覆盖三类候选的双金额模式、固定买入量的共享前缀选择和执行块回退。报价库 70 项通过。|完整链费和实时状态验收待完成。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 Cancun 标准 V2 VERIFIED 构建（2026-11-29）|§14.2–14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|常规 `/build` 对原 VERIFIED V2 计划重新验证规范块和同一套节点仿真证据，将原报价证据 ID 绑定到待签名交易。四组 ExactIn 和 ExactOut HTTP 构建通过，块回退后拒绝签名模板。报价库 69 项通过。|实时执行和完整链费待验收。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 Cancun 标准 V2 VERIFIED 报价（2026-11-29）|§14.2–14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|配置 Cancun 取证链后，标准 V2 基准计划可由 REVM 与 Geth 独立对照后发布 VERIFIED。固定输入和固定输出在前缀及 DAG 银行的四组报价通过，核对证据摘要、实际金额、缓存命中和执行块回退。|后续核对构建准入和完整链费。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|

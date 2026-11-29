@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use xone_domain::{singleton::ZERO_ADDRESS, Amount};
@@ -491,10 +491,15 @@ impl Mined {
             "TRANSACTION_INDEX"
         }
     }
-    pub(super) fn quote_ttl_ms(&self) -> u64 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        // Allow the quote handler most of a second to encode the mined deadline.
-        self.deadline * 1000 + 100 - now.as_millis() as u64
+    pub(super) fn deadline(&self) -> u64 {
+        self.deadline
+    }
+
+    pub(super) fn quote_ttl_ms(&self, now_ms: u64, initialization_ms: u64) -> u64 {
+        // The contract uses seconds. Aim at the middle of the mined second.
+        (self.deadline * 1000 + 500)
+            .checked_sub(now_ms + initialization_ms)
+            .expect("mined transaction deadline elapsed during replay setup")
     }
 
     pub(super) fn inject(&self, fault: Fault) {
