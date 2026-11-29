@@ -1579,6 +1579,7 @@ fn diagnostic_response(
         .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "native_fee_funding"))?;
     let mut payer_net_debit = Value::Null;
     let mut returned_priority = Value::Null;
+    let mut native_swap_principal = Amount::zero();
     let mut balance_reconciliation =
         json!({"status":"UNAVAILABLE","reason":"LEGACY_NATIVE_BALANCES_NOT_REPORTED"});
     if commitment
@@ -1651,6 +1652,7 @@ fn diagnostic_response(
                         Amount::checked(&balances.beneficiary_after.0 + &spent.0)
                             .map_err(|_| invalid())?;
                 }
+                native_swap_principal = spent;
             }
             if singleton.context.buy_token == ZERO_ADDRESS {
                 let bought: Amount = serde_json::from_value(outcome["actual_buy_amount"].clone())
@@ -1749,11 +1751,14 @@ fn diagnostic_response(
         let bad = || Failure::new("SIMULATION_WORKER_PROTOCOL", "sequence_funding");
         let swap_debit: Amount =
             serde_json::from_value(payer_net_debit.clone()).map_err(|_| bad())?;
+        let value = &commitment.transaction.value;
+        let reserve = Amount::checked(&model.gas_limit_reserve.0 + &value.0).map_err(|_| bad())?;
+        let debit = Amount::checked(&swap_debit.0 + &native_swap_principal.0).map_err(|_| bad())?;
         let operations = approval
             .iter()
             .flat_map(|(receipts, _, _)| receipts.iter())
             .map(|(_, (fee, payer))| (&fee.gas_limit_reserve, &payer.net_native_debit))
-            .chain(std::iter::once((&model.gas_limit_reserve, &swap_debit)));
+            .chain(std::iter::once((&reserve, &debit)));
         let (minimum, spent) =
             xone_execution_preparation::evm_native_cost::sequence_funding(operations)
                 .map_err(|_| bad())?;
@@ -1769,6 +1774,15 @@ fn diagnostic_response(
         costs["nativeFunding"] = json!({"scope":"DECLARED_ZERO_VALUE_EVM_OPERATIONS", "payer":commitment.transaction.from,
             "bindingHash":commitment.binding_hash, "sourceBalanceNative":opening, "minimumOpeningBalanceNative":minimum,
             "totalNetDebitNative":spent, "additionalNativeRequired":"0"});
+        if *value != Amount::zero() {
+            costs["maximumFundingAdmission"] = "SOURCE_BALANCE_COVERS_BOUND_VALUE_AND_GAS_RESERVE".into();
+            let funding = &mut costs["nativeFunding"];
+            funding["scope"] = "DECLARED_NATIVE_VALUE_EVM_OPERATIONS".into();
+            funding["transactionValueReservedNative"] = json!(value);
+            funding["swapPrincipalNative"] = json!(native_swap_principal);
+            funding["networkFeeDebitNative"] =
+                json!(Amount::checked(&spent.0 - &native_swap_principal.0).map_err(|_| bad())?);
+        }
     }
     if let Some((receipts, _, _)) = approval {
         let bad = || Failure::new("SIMULATION_APPROVAL_SEQUENCE_RECEIPT", "approval_fees");

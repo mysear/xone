@@ -1,7 +1,7 @@
 //! Exercise normal quote and simulation HTTP handlers with the same-executable worker.
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
-use xone_domain::{Pool, Snapshot, SnapshotRef};
+use xone_domain::{Amount, Pool, Snapshot, SnapshotRef};
 use xone_simulation::worker::LocalSimulationBundle;
 
 #[path = "singleton_replay/node.rs"]
@@ -302,6 +302,42 @@ async fn assert_replay(
     assert_eq!(replay["transaction"], build["transaction"]);
     assert_eq!(replay["outcome"]["actual_input_consumed"], case["input"]);
     assert_eq!(replay["outcome"]["actual_buy_amount"], case["output"]);
+    let check_native_funding = |replay: &Value| {
+        let amount = |value: &Value| value.as_str().unwrap().parse::<Amount>().unwrap().0;
+        let costs = &replay["costs"];
+        let funding = &costs["nativeFunding"];
+        let value = amount(&build["transaction"]["value"]);
+        let minimum = amount(&costs["maxExecutionReserveNative"]) + &value;
+        let fee = amount(&costs["payerNetNativeDebit"]);
+        assert_eq!(funding["bindingHash"], replay["bindingHash"]);
+        assert_eq!(
+            funding["sourceBalanceNative"],
+            replay["outcome"]["native_fees"]["caller_before"]
+        );
+        assert!(amount(&funding["sourceBalanceNative"]) >= minimum);
+        assert_eq!(funding["minimumOpeningBalanceNative"], minimum.to_string());
+        let principal = if value.bits() == 0 {
+            assert_eq!(funding["scope"], "DECLARED_ZERO_VALUE_EVM_OPERATIONS");
+            value
+        } else {
+            assert_eq!(funding["scope"], "DECLARED_NATIVE_VALUE_EVM_OPERATIONS");
+            assert_eq!(
+                funding["transactionValueReservedNative"],
+                build["transaction"]["value"]
+            );
+            assert_eq!(funding["swapPrincipalNative"], case["input"]);
+            assert_eq!(
+                funding["networkFeeDebitNative"],
+                costs["payerNetNativeDebit"]
+            );
+            amount(&case["input"])
+        };
+        assert_eq!(
+            funding["totalNetDebitNative"],
+            (fee + principal).to_string()
+        );
+    };
+    check_native_funding(&replay);
     let calldata = |data: &Value| hex::decode(&data.as_str().unwrap()[2..]).unwrap();
     let original = calldata(&case["calldata"]);
     let built = calldata(&build["transaction"]["data"]);
@@ -335,6 +371,7 @@ async fn assert_replay(
     );
     assert_eq!(replay["outcome"]["actual_input_consumed"], case["input"]);
     assert_eq!(replay["outcome"]["actual_buy_amount"], case["output"]);
+    check_native_funding(&replay);
     if let Some(mined) = &mined {
         assert_eq!(signed, mined.signed);
         if mined.transaction_index() != 0 {
