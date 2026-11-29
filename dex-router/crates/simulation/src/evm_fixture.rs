@@ -697,6 +697,21 @@ fn delta_hash(state: &revm::primitives::EvmState) -> Result<String> {
     }
     canonical_hash(&rows)
 }
+
+fn execution_logs_hash(execution: &ExecutionResult) -> Result<String> {
+    let logs = execution
+        .logs()
+        .iter()
+        .map(|log| {
+            serde_json::json!({
+                "address": format!("{:#x}", log.address),
+                "topics": log.data.topics().iter().map(|topic| format!("{topic:#x}")).collect::<Vec<_>>(),
+                "data": format!("0x{}", hex::encode(log.data.data.as_ref())),
+            })
+        })
+        .collect::<Vec<_>>();
+    canonical_hash(&logs)
+}
 struct Runner<'a> {
     caller_address: Address,
     budget: &'a SimulationBudget,
@@ -2348,7 +2363,9 @@ fn simulate_execution(
         authority: DataAuthority::ProvidedLocalState,
         plan_validation: "BOUND_REVALIDATED".into(),
         execution: EvmReceipt {
-            logs_hash: None,
+            logs_hash: shared_flow
+                .map(|_| execution_logs_hash(&actual.result))
+                .transpose()?,
             status,
             gas_used: actual.result.gas_used(),
             gas_refunded,

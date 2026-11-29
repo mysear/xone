@@ -53,7 +53,8 @@ pub(crate) async fn recheck(
                 &source.chain_key,
                 source.number_or_slot,
                 &source.hash,
-                execution_hash
+                execution_hash,
+                "cancun",
             ),
         )?;
         if source_header["hash"] != source.hash {
@@ -73,6 +74,7 @@ async fn check_canonical(
     source_height: u64,
     source_hash: &str,
     execution_hash: &str,
+    fork: &str,
 ) -> Result<()> {
     let height = source_height
         .checked_add(1)
@@ -87,7 +89,7 @@ async fn check_canonical(
     if current["hash"] != execution_hash || current["parentHash"] != source_hash {
         return Err(err("EVM_NODE_SIMULATION_REORGED"));
     }
-    verify_execution_header(&current, "cancun")
+    verify_execution_header(&current, fork)
 }
 
 async fn observe(
@@ -107,11 +109,15 @@ async fn observe(
         serde_json::from_value(replay["transactionContext"].clone()).map_err(|_| unsupported())?;
     let local: SimulationOutcome =
         serde_json::from_value(replay["outcome"].clone()).map_err(|_| unsupported())?;
-    if env.fork != "cancun"
+    if !matches!(
+        (env.fork.as_str(), env.parent_beacon_block_root.as_ref()),
+        ("shanghai", None) | ("cancun", Some(_))
+    )
         || source.chain_key != *chain
         || transaction.chain_key != *chain
         || transaction.from != context.caller
         || tx.chain_id != env.chain_id
+        || local.execution.logs_hash.is_none()
         || local.approval.is_some()
         || local.allowance_reset.is_some()
         || local.wrap.is_some()
@@ -119,10 +125,6 @@ async fn observe(
     {
         return Err(unsupported());
     }
-    let beacon_root = env
-        .parent_beacon_block_root
-        .as_ref()
-        .ok_or_else(unsupported)?;
     let chain_id = format!("0x{:x}", env.chain_id);
     let height = format!("0x{:x}", env.block_number);
     let request = |method, params| rpc(api, chain, method, params);
@@ -134,7 +136,7 @@ async fn observe(
     if observed_chain != chain_id
         || genesis["hash"] != source.genesis_hash
         || execution["hash"] != env.block_hash
-        || execution["parentBeaconBlockRoot"] != *beacon_root
+        || execution["parentBeaconBlockRoot"] != json!(env.parent_beacon_block_root)
     {
         return Err(bad());
     }
@@ -153,13 +155,17 @@ async fn observe(
     } else {
         call["gasPrice"] = format!("0x{:x}", tx.gas_price.0).into();
     }
+    let mut block_overrides = json!({
+        "number":height,"time":execution["timestamp"],"gasLimit":execution["gasLimit"],
+        "feeRecipient":env.coinbase,"prevRandao":env.prevrandao,
+        "baseFeePerGas":execution["baseFeePerGas"],
+    });
+    if let Some(root) = &env.parent_beacon_block_root {
+        block_overrides["beaconRoot"] = root.clone().into();
+    }
     let options = json!({
         "validation":true,"returnFullTransactions":true,"blockStateCalls":[{
-            "blockOverrides":{
-                "number":height,"time":execution["timestamp"],"gasLimit":execution["gasLimit"],
-                "feeRecipient":env.coinbase,"prevRandao":env.prevrandao,
-                "baseFeePerGas":execution["baseFeePerGas"],"beaconRoot":beacon_root
-            },
+            "blockOverrides":block_overrides,
             "calls":[call]
         }]
     });
@@ -212,6 +218,7 @@ async fn observe(
         source.block_number,
         &source.block_hash,
         &env.block_hash,
+        &env.fork,
     )
     .await?;
     let mut evidence = json!({

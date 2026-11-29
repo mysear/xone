@@ -1766,7 +1766,6 @@ async fn simulate_transaction(
             || simulation_request.shared_dag_candidate_hash.is_some()
             || simulation_request.execution_selection_hash.is_some())
             && (simulation_request.check_evm_receipt
-                || simulation_request.check_evm_simulation
                 || simulation_request.signed_evm_transaction.is_some()
                 || simulation_request.signed_op_transaction.is_some())
     {

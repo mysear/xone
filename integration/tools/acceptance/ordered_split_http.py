@@ -1,7 +1,10 @@
 """Run both normal quote endpoints over a mined shared-pool bank."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import subprocess
 import sys
 import time
@@ -289,11 +292,83 @@ def audit_approval(rows, bank, mode, exact, quote, selected):
     require(selected is not None and quote['costs']['approvalNative'] == selected['costs']['approvalNative'], 'selected approval disclosure')
 
 
-def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None):
+@contextmanager
+def shared_geth_bank(node, report, output):
+    output.mkdir(parents=True)
+    bank = report['executionBank']
+    environment = bank['runs'][0]['execution_environment']
+    genesis = output / 'genesis.json'
+    genesis.write_text(json.dumps(dict(
+        config=dict.fromkeys(('homesteadBlock', 'eip150Block', 'eip155Block', 'eip158Block',
+                              'byzantiumBlock', 'constantinopleBlock', 'petersburgBlock',
+                              'istanbulBlock', 'berlinBlock', 'londonBlock', 'mergeNetsplitBlock',
+                              'terminalTotalDifficulty', 'shanghaiTime'), 0) | {'chainId': environment['chain_id']},
+        timestamp=hex(int(time.time()) - 2), gasLimit=hex(environment['gas_limit']), difficulty='0x0',
+        baseFeePerGas=hex(int(bank['state_anchor']['base_fee_per_gas'])),
+        alloc={account['address']: dict(balance=hex(int(account['balance'])), nonce=hex(account['nonce']),
+                                        code=account['code'], storage={row['slot']: row['value']
+                                            for row in account['storage'] if int(row['value'], 16)})
+               for account in bank['accounts'] if account['exists']},
+    )))
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    endpoint = f'http://127.0.0.1:{port}'
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def rpc(method, params):
+        payload = dict(jsonrpc='2.0', id=1, method=method, params=params)
+        request = urllib.request.Request(endpoint, json.dumps(payload).encode(),
+                                         {'Content-Type': 'application/json'})
+        with opener.open(request, timeout=5) as response:
+            result = json.load(response)
+        require('result' in result, str(result))
+        return result['result']
+
+    with (output / 'geth.log').open('w') as log, subprocess.Popen(
+            [node, genesis, str(port)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log) as geth:
+        try:
+            start = time.monotonic()
+            while True:
+                try:
+                    first = rpc('eth_getBlockByNumber', ['0x0', False])
+                    break
+                except urllib.error.URLError:
+                    require(geth.poll() is None and time.monotonic() - start < 20, 'Geth startup')
+                    time.sleep(.05)
+            for _ in range(2):
+                geth.stdin.write(b'mine\n')
+                geth.stdin.flush()
+                require(select.select([geth.stdout], [], [], 10)[0] and geth.stdout.readline(), 'Geth mining')
+            source, execution = (rpc('eth_getBlockByNumber', [hex(height), False]) for height in (1, 2))
+            require(source and execution and execution.get('parentBeaconBlockRoot') is None, 'Shanghai headers')
+            anchor = bank['state_anchor']
+            anchor.update(block_number=1, block_hash=source['hash'], parent_hash=source['parentHash'],
+                          timestamp=int(source['timestamp'], 16), genesis_hash=first['hash'],
+                          base_fee_per_gas=str(int(source['baseFeePerGas'], 16)))
+            environment.update(block_number=2, block_hash=execution['hash'], parent_hash=execution['parentHash'],
+                               timestamp=int(execution['timestamp'], 16), coinbase=execution['miner'],
+                               prevrandao=execution['mixHash'], base_fee=str(int(execution['baseFeePerGas'], 16)))
+            report['binding']['block'].update(number_or_slot=1, hash=source['hash'],
+                                              parent_hash=source['parentHash'], timestamp_ms=anchor['timestamp'] * 1000)
+            for pool in report['binding']['pools']:
+                pool['v2']['swap'].update(bank_block_hash=source['hash'], bank_block_number=1,
+                                          bank_unix_timestamp=anchor['timestamp'])
+            path = output / 'bank.json'
+            path.write_text(json.dumps(report))
+            yield path, endpoint, source['stateRoot']
+        finally:
+            geth.terminate()
+            geth.wait(timeout=10)
+
+
+def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None, node=None):
     output.mkdir(parents=True)
     info_path = output / 'ready.json'
     env = {key: value for key, value in os.environ.items() if not key.startswith('XONE_')}
     env[f'XONE_SHARED_{flow.upper()}_BANK'] = str(bank)
+    if node:
+        env['XONE_SHARED_NODE_RPC'] = node[0]
     quality_field = 'shared' + flow.title()
     candidate_field = quality_field + 'CandidateHash'
     mismatch = f'EXECUTION_SHARED_{flow.upper()}_HASH_MISMATCH'
@@ -423,6 +498,29 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             require(replay['authority'] == 'PROVIDED_LOCAL_STATE' and not replay['verified']
                     and replay['costs']['callerApproval']['status'] == 'SUFFICIENT',
                     'candidate evidence scope or allowance')
+            if node:
+                selection = quote['quality']['costRanking'].get('executionSelection') if compare else None
+                requests = [{candidate_field: candidate['candidateHash']}]
+                if selection:
+                    requests.append({'executionSelectionHash': selection['selectionHash']})
+                for selected in requests:
+                    status, checked = post(path, selected | {'checkEvmSimulation': True})
+                    require(status == 200, str(checked))
+                    observed = checked['nodeSimulation']
+                    require(checked['transaction'] == replay['transaction']
+                            and checked['bindingHash'] == observed['bindingHash'] == replay['bindingHash']
+                            and observed['authority'] == 'CANONICAL_RPC_SIMULATED'
+                            and observed['sourceStateRoot'] == node[1]
+                            and observed['sourceBlockHash'] == report['executionBank']['state_anchor']['block_hash']
+                            and observed['executionContextBlockHash'] == report['executionBank']['runs'][0]['execution_environment']['block_hash']
+                            and observed['gasUsed'] == outcome['execution']['gas_used']
+                            and observed['logsHash'] == outcome['execution']['logs_hash']
+                            and observed['settlement']['actualInputConsumed'] == outcome['actual_input_consumed']
+                            and observed['settlement']['actualBuyAmount'] == outcome['actual_buy_amount']
+                            and observed['evidenceHash'] == digest({key: v for key, v in observed.items() if key != 'evidenceHash'}),
+                            'Geth candidate evidence mismatch')
+                    filename = 'node-selection.json' if 'executionSelectionHash' in selected else 'node-simulation.json'
+                    (output / filename).write_text(json.dumps(checked) + '\n')
             status, invalid = post(path, {candidate_field: '0' * 64})
             require(status == 422 and invalid['error'] == mismatch,
                     str(invalid))
@@ -473,7 +571,18 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             process.wait(timeout=10)
 
 
-if __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
+if __name__ == '__main__' and sys.argv[1:2] == ['--shared-geth']:
+    flow = sys.argv[2]
+    require(flow in ('prefix', 'suffix', 'dag'), 'Unsupported shared flow')
+    binary, bank, output, node = (Path(arg).resolve() for arg in sys.argv[3:])
+    report = json.loads(bank.read_bytes())
+    with shared_geth_bank(node, report, output) as (bank, endpoint, state_root):
+        for exact_out in (False, True):
+            key = 'exact-out' if exact_out else 'exact-in'
+            shared_flow_scenario(binary, bank, report, output / key, flow=flow, exact_out=exact_out,
+                                 node=(endpoint, state_root))
+    (output / 'report.json').write_text(json.dumps(dict(passed=True, amount_modes=2)) + '\n')
+elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])
     report = json.loads(bank.read_bytes())
     shared_flow_scenario(binary, bank, report, output)

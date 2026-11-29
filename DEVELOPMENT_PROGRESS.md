@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I8 标准 V2 共享执行节点仿真（2026-11-29）|§14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|常规 `/simulate` 可将共享前缀、后缀、DAG 候选哈希或费用优先选择哈希与 `checkEvmSimulation` 一同提交。Shanghai 固定块用独立 Geth 校验源块账户和存储证明、交易字段、Gas、日志与两端余额。三类候选各通过 ExactIn、ExactOut，ExactOut 前缀另通过费用优先选择哈希。|实时构建准入和完整链费待验收。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I7-R02 以太坊 Uniswap V2 完整池在线成交（2026-11-29）|§7.3、§7.9；WP04、WP05、WP07|LOCAL_SCOPE_VERIFIED|开发配置开启 `uniswap_v2_complete_journal`，使用原生回执解码发布完整池 Swap，Go 与 Rust 核对同链池型与代币。以太坊高度 26,518,100 的 DAI/WETH 成交在普通 Adapter 双源验证后经 Go Journal 和 Rust Kafka 解码，独立回执核对 250 DAI 输入及 151,772,781,724,654,039 wei WETH 输出。旧 32 块窗口用新二进制回放，报告逐字节一致。|真实区块已验证，生产 Kafka 故障域待验收。|
 |I8 Solana HEAD 报价策略（2026-11-29）|§15.2–15.4；WP16、WP20|LOCAL_SCOPE_VERIFIED|Rust owner 从同一 RPC 检查创世身份、已提交块和 confirmed head，跳过的 slot 计入新鲜度距离。缓存报价和交易准备检查当前 head，过期返回 `STATE_TOO_OLD`。解析器 10 项与 Router 17 项通过，覆盖分叉、错链、超龄及原 SBF 准备回归。|外部 Yellowstone 完整 bank 与生产执行验收仍待完成。|
 |I8 Solana HEAD 交易生命周期（2026-11-29）|§14、§15、§17；WP15、WP16、WP17|LOCAL_SCOPE_VERIFIED|交易准备哈希绑定报价的新鲜度策略。独立仿真、签名校验和提交前复核 owner head，提交在预检后再次复核。Raydium 和八种本地钱包生命周期场景通过。超过 slot 上限时三个入口返回 `STATE_TOO_OLD`，验收确认未调用交易 RPC。|公链执行与独立故障域待验收。|

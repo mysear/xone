@@ -249,8 +249,17 @@ struct Case {
     tx: TransactionContext,
 }
 fn case(buy_delta: u64, revert: bool) -> Case {
+    let mut f = fixture();
+    let anchor = &f.state_anchor;
     let mut snapshot: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.reference.block = xone_domain::BlockRef {
+        chain_key: anchor.chain_key.clone(),
+        number_or_slot: anchor.block_number,
+        hash: anchor.block_hash.clone(),
+        parent_hash: anchor.parent_hash.clone(),
+        timestamp_ms: anchor.timestamp * 1000,
+    };
     snapshot.pools.truncate(1);
     let mut pair_entries = vec![
         ("factory()", ret(&[addr_word(FACTORY)])),
@@ -259,7 +268,7 @@ fn case(buy_delta: u64, revert: bool) -> Case {
     ];
     pair_entries.push((
         "getReserves()",
-        ret(&[num(1_000_000), num(2_000_000), num(1792886400)]),
+        ret(&[num(1_000_000), num(2_000_000), num(anchor.timestamp)]),
     ));
     let pair_code = dispatch(pair_entries, vec![0x5f, 0x5f, 0xfd]);
     let factory_code = ret(&[addr_word(PAIR)]);
@@ -330,7 +339,6 @@ fn case(buy_delta: u64, revert: bool) -> Case {
         &[ROUTER.into()],
     )
     .unwrap();
-    let mut f = fixture();
     let coinbase = f.execution_environment.coinbase.clone();
     f.accounts = vec![
         account(CALLER, vec![], 1_000_000_000_000, 7, vec![]),

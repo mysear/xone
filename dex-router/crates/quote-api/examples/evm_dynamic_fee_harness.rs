@@ -314,6 +314,9 @@ async fn main() {
         config.config.chains.retain(|c| c.key == rpc.chain_key);
     }
     config.config.chains[0].genesis_hash = rpc.genesis_hash;
+    if let Ok(endpoint) = std::env::var("XONE_SHARED_NODE_RPC") {
+        config.config.chains[0].rpc_urls = vec![endpoint];
+    }
     if prepared_http.is_some() {
         config.config.chains[0].rpc_urls = vec![rpc.url.clone()];
         config.config.api.evm_preparation.insert(
