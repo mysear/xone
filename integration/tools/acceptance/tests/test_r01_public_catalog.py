@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import sys
@@ -14,7 +15,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import r01_public_catalog as m
 from r01_fixed_evm_replay import ARCHIVES, BASE, ETHEREUM_ARCHIVE, ETHEREUM_BLOCK, unpack
-from r01_native_catalog_fixtures import ETH_SOURCE, ETH_SOURCE_DIGEST
+from r01_native_catalog_fixtures import ETH_SOURCE, ETH_SOURCE_DIGEST, open_archive, read_member
 from r01_public_catalog_exact_replay import EXACT_CASES, fixture_path
 
 class CatalogTests(unittest.TestCase):
@@ -258,14 +259,40 @@ class RetainedDeploymentTests(unittest.TestCase):
         row=copy.deepcopy(original);row['anchor']['hash']='0x'+'11'*32
         with self.assertRaisesRegex(m.CatalogError,'PROOF_ANCHOR'):m.preflight_rebuild(self.root,row)
 
+
+class OriginalRuntimeExecutionTests(unittest.TestCase):
     def test_replayed_execution_receipt_and_balance_tamper_fails(self):
-        import subprocess
-        fixture=self.rows['ethereum-uniswap-v2']['execution']['fixture']
-        script="const fs=require('node:fs'),h=require(process.argv[1]);let x=JSON.parse(fs.readFileSync(process.argv[2]));x.cases[0].expected.recipient_buy_after='0';try{h.validateExecution(x,process.argv[3]);process.exit(2)}catch(e){console.error(e.message);process.exit(1)}"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_replay.cjs'),str(self.root/fixture['path']),self.rows['ethereum-uniswap-v2']['runtime']['sha256']],capture_output=True,text=True,timeout=30)
-        self.assertEqual(p.returncode,1)
-        self.assertNotIn("Cannot find module '"+str(TOOLS/'r01_public_catalog_replay.cjs'),p.stderr)
-        self.assertIn('Expected values',p.stderr)
+        member = BASE.relative_to(m.ROOT) / 'evm-continuation-v2' / ETHEREUM_BLOCK / 'execution-plan.json'
+        with open_archive(ETHEREUM_ARCHIVE, ARCHIVES[ETHEREUM_ARCHIVE]) as archive:
+            plan = read_member(archive, member.as_posix())
+        pool = next(case for case in plan['cases'] if case['protocol'] == 'uniswap-v2')
+        script = """
+const assert = require('node:assert/strict');
+const { generate } = require(process.argv[1]);
+const { validateExecution } = require(process.argv[2]);
+const runtime = process.argv[3];
+
+async function main() {
+  const fixture = await generate();
+  const baseline = validateExecution(fixture, runtime);
+  assert.equal(baseline.success_count, 6);
+  assert.equal(baseline.revert_count, 4);
+  const wrongBalance = structuredClone(fixture);
+  wrongBalance.cases[0].expected.recipient_buy_after = '0';
+  assert.throws(() => validateExecution(wrongBalance, runtime, false), /EXECUTION_RECIPIENT_DELTA/);
+  const wrongReceipt = structuredClone(fixture);
+  wrongReceipt.cases[0].evidence.receipt.transactionHash = '0x' + '00'.repeat(32);
+  assert.throws(() => validateExecution(wrongReceipt, runtime, false), /EXECUTION_RECEIPT_HASH/);
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run([
+            'node', '-e', script,
+            str(TOOLS.parent / 'reference/evm-execution/generate.cjs'),
+            str(TOOLS / 'r01_public_catalog_replay.cjs'), pool['pool_runtime_sha256'],
+        ], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr[-2500:])
 
 class FailClosedCatalogTests(unittest.TestCase):
     def test_empty_scope_and_catalog_are_not_an_acceptance(self):
