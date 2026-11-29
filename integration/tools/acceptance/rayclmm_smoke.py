@@ -48,7 +48,7 @@ class Chain:
     if self.bad=='bitmap':integer(d,904,1)
    if address==s['vault0']and self.bad=='vault-authority':d[32:64]=keybytes(p['token0'])
    if address in array_ids:
-    if self.bad=='limit-order':integer(d,44+116,1)
+    if self.bad=='limit-order':integer(d,44+124,1)
     if self.bad=='tick-net':
      for i in range(60):
       at=44+i*168
@@ -119,7 +119,7 @@ def run():
     report['checks'].append('sequential-finalized-config-fee-change-updates-both-replica-state-and-native-matched-amounts')
     for fault in ['program-code','program-slot','token-code','clock-slot','pool-pause','fee-on-output','custom-seed','dynamic-fee','not-open','reward','vault-authority','limit-order','tick-net','missing-array','observation-index']:
      old={a:check(a) for a in ['router1','router2']};chain.bad=fault;chain.head+=1
-     for a in old:await_condition(lambda:status(a)[0]==503,'invalid CLMM dependency not revoked');quote(base(a),token,'evm:31337','B')
+     for a in old:await_condition(lambda:status(a)[0]==503,f'{a}: invalid CLMM dependency {fault} not revoked');quote(base(a),token,'evm:31337','B')
      chain.bad=None
      for a in old:await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>old[a]['onlineGeneration'],'CLMM qualified scope not restored');check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
