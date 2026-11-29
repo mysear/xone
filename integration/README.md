@@ -104,6 +104,8 @@ printf '%s  %s\n' b815da41d1957b2f8b5de70cef95e77757d0231ea8e9497cc57b15c0b43ecf
     --replay-directory "$xone_window" --replay-binary "$xone_window/replay-beacon-window"
 ```
 
+Base 高度 64,002,232–64,002,264 的现场复验使用采集器自动选择的后继 finalized 头。沿用上述命令，归档改为 `base-finalized-window-64002232.tar.gz`，归档 SHA-256 为 `d2aeda823f3e10c966e52374215e8e9a1e4565cb0f342a5d170fd6916db58173`，提交数为 `32`。离线报告 SHA-256 为 `3a3a609c369fa0caa0f159b02559bb87e5a56c51504030c2c0088b659fd3c4e4`。
+
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。
