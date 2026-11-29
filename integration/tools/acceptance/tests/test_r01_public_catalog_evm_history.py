@@ -270,17 +270,99 @@ const {code, source} = JSON.parse(fs.readFileSync(0, 'utf8'));
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/chain-receipt-vectors/avalanche-current/settlement-fresh.json')],capture_output=True,text=True,timeout=30)
         self.assertEqual(p.returncode,0,p.stderr)
 
+    def verify_recaptured_absence(self, chain, height, body):
+        from r01_fixed_evm_replay import ACCOUNT_ABSENCE_ARCHIVE, BASE
+
+        root = TOOLS.parents[2]
+        filename, digest = ACCOUNT_ABSENCE_ARCHIVE
+        source = BASE / 'evidence' / filename
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), digest)
+        target = BASE.relative_to(root) / f'evidence/absence-anchors/{chain}-{height}'
+        with tarfile.open(source, 'r:gz') as archive:
+            def read(member, expected_digest=None):
+                with archive.extractfile(member.as_posix()) as stream:
+                    raw = stream.read()
+                if expected_digest is not None:
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), expected_digest)
+                return json.loads(raw)
+
+            def observation(ref):
+                path = Path(ref['path'])
+                self.assertEqual(path.parent, target)
+                record = read(path, ref['sha256'])
+                self.assertEqual(record['http_status'], 200)
+                return record
+
+            anchor = read(target / 'anchor.json')
+            identities = anchor['provider_identities']
+            self.assertEqual(len(identities), 2)
+            for identity in identities.values():
+                self.assertEqual(observation(identity['chain_id'])['response']['result'],
+                                 hex(anchor['anchor']['chain_id']))
+                self.assertEqual(observation(identity['genesis'])['response']['result']['hash'],
+                                 anchor['genesis_hash'])
+            evidence = read(target / 'prestate-evidence.json')
+            header = observation(anchor['header'])['response']['result']
+            self.assertEqual(evidence['block'], header)
+            self.assertEqual(header['number'], hex(height))
+            witness = observation(anchor['witness'])['response']['result']
+            for key in ('number', 'hash', 'stateRoot'):
+                self.assertEqual(header[key], witness[key])
+            self.assertEqual(evidence['expected_block_hash'], witness['hash'])
+            refs = read(target / 'absence-observations.json')
+            proof, storage, code = (observation(refs[k]) for k in ('proof', 'storage', 'code'))
+            deployment, = evidence['deployments']
+            address = deployment['address']
+            self.assertEqual((proof['method'], proof['params']), ('eth_getProof', [address, [], hex(height)]))
+            self.assertEqual((code['method'], code['params']), ('eth_getCode', [address, hex(height)]))
+            self.assertEqual(storage['method'], 'eth_getStorageAt')
+            self.assertEqual([storage['params'][0], storage['params'][2]], [address, hex(height)])
+            self.assertEqual(deployment['proof'], proof['response']['result'])
+            self.assertEqual(deployment['code'], code['response']['result'])
+            unproven = None
+            if chain == 'bsc':
+                unproven = read(target / '015-absence-proof.json')['response']['result']
+
+        script = """
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {verifyEvidence} = require(process.argv[1]);
+const {evidence, storage, unproven} = JSON.parse(fs.readFileSync(0, 'utf8'));
+(async () => {
+    const report = await verifyEvidence(evidence, [storage]);
+    assert.equal(report.absent_accounts, 1);
+    assert.equal(report.storage_slots, 0);
+    assert.equal(report.public_prestate_reads_bound, 1);
+""" + body + """
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            ['node', '-e', script, str(TOOLS / 'r01_public_catalog_evm_commitments.cjs')],
+            input=json.dumps({'evidence': evidence, 'storage': storage, 'unproven': unproven}),
+            capture_output=True, text=True, timeout=45,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_proven_absence_covers_any_zero_storage_read_without_fabricating_key_proofs(self):
-        root=TOOLS.parents[2]
-        script="const fs=require('node:fs'),path=require('node:path'),h=require(process.argv[1]),d=process.argv[2],root=process.argv[3],e=require(path.join(d,'prestate-evidence.json')),i=require(path.join(d,'rpc-index.json'));const records=i.records.map(x=>require(path.join(root,x.path)));(async()=>{await h.verifyEvidence(e,records);let r=structuredClone(records);const absent=new Set(e.deployments.filter(x=>x.code==='0x'&&BigInt(x.proof.balance)===0n&&BigInt(x.proof.nonce)===0n).map(x=>x.address));let x=r.find(x=>x.method==='eth_getStorageAt'&&absent.has(x.params[0])&&x.response?.result);if(!x)throw Error('ABSENT_READ_TEST_MISSING');x.response.result='0x1';let failed=false;try{await h.verifyEvidence(e,r)}catch(e){failed=true}if(!failed)throw Error('NONZERO_ABSENT_STORAGE_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/bsc-05'),str(root)],capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,0,p.stderr)
+        self.verify_recaptured_absence('bsc', 136451215, """
+    storage.response.result = '0x1';
+    await assert.rejects(verifyEvidence(evidence, [storage]), /PROVEN_EMPTY_STORAGE_NONZERO_READ/);
+    assert.equal(unproven.accountProof, null);
+    evidence.deployments[0].proof = unproven;
+    await assert.rejects(verifyEvidence(evidence, []), /PRESTATE_ACCOUNT_PROOF_SHAPE/);
+""")
 
     def test_absence_rpc_zero_hash_sentinel_requires_a_real_absence_proof(self):
-        root=TOOLS.parents[2]
-        script="const h=require(process.argv[1]),e=require(process.argv[2]);(async()=>{await h.verifyEvidence(e,[]);let bad=structuredClone(e);let a=bad.deployments.find(d=>d.proof.codeHash==='0x'+'00'.repeat(32));if(!a)throw Error('REAL_ABSENCE_SENTINEL_MISSING');a.code='0x6000';let failed=false;try{await h.verifyEvidence(bad,[])}catch(e){failed=true}if(!failed)throw Error('ABSENCE_CODE_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/polygon-01/prestate-evidence.json')],capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,0,p.stderr)
+        self.verify_recaptured_absence('polygon', 98175131, """
+    const [deployment] = evidence.deployments;
+    assert.equal(deployment.proof.codeHash, '0x' + '00'.repeat(32));
+    assert.equal(deployment.proof.storageHash, '0x' + '00'.repeat(32));
+    deployment.code = '0x6000';
+    await assert.rejects(verifyEvidence(evidence, []), /ABSENT_ACCOUNT_CODE/);
+    deployment.code = '0x';
+    deployment.proof.accountProof = [];
+    await assert.rejects(verifyEvidence(evidence, []), /Invalid proof provided/);
+""")
 
     def test_failed_transport_records_do_not_poison_an_offline_success_cache(self):
         from tempfile import TemporaryDirectory

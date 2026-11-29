@@ -13,7 +13,7 @@ TOOL=TOOLS/'r01_public_catalog_evm_readonly.cjs'
 ROOT = TOOLS.parents[2]
 sys.path.insert(0, str(TOOLS))
 
-from r01_fixed_evm_replay import ARCHIVES, BASE, BASE_BLOCK, unpack
+from r01_fixed_evm_replay import ACCOUNT_ABSENCE_ARCHIVE, ARCHIVES, BASE, BASE_BLOCK, unpack
 
 class ProofRuntimeTests(unittest.TestCase):
     @classmethod
@@ -27,11 +27,14 @@ class ProofRuntimeTests(unittest.TestCase):
         unpack(BASE / 'evidence/base-complete-prestate-63180533.tar.gz',
                '7cebc5ad5be98ac816a1feede42825351ce84af2e84b4b95e6fa82fbb5a39798',
                workspace=cls.root)
+        filename, digest = ACCOUNT_ABSENCE_ARCHIVE
+        unpack(BASE / 'evidence' / filename, digest, workspace=cls.root)
         history = catalog / 'evm-continuation-v2'
         cls.bank = history / BASE_BLOCK
         shutil.copyfile(history / 'base-complete-proof-63180533.qaf1qfky/prestate-evidence.json',
                         cls.bank / 'prestate-evidence-v2.json')
         cls.getter_input = catalog / 'evm-normal-v4/base-aerodrome-v2-fixed-h.80092axw/input-02.json'
+        cls.absence_bank = catalog / 'evidence/absence-anchors/polygon-98175131'
         tool_dir = cls.root / TOOLS.relative_to(ROOT)
         tool_dir.mkdir(parents=True)
         for filename in (TOOL.name, 'r01_public_catalog_evm_trie.cjs', 'r01_public_catalog_fork.cjs',
@@ -40,19 +43,18 @@ class ProofRuntimeTests(unittest.TestCase):
         cls.tool = tool_dir / TOOL.name
         (cls.root / 'integration/.runtime').symlink_to(ROOT / 'integration/.runtime', target_is_directory=True)
 
-    def node(self, body, *, original_workspace=False):
+    def node(self, body):
         script = """
 const m = require(process.argv[1]);
 const assert = require('node:assert/strict');
-const [bankPath, getterInput] = process.argv.slice(2);
+const [bankPath, getterInput, absenceBank] = process.argv.slice(2);
 (async () => {
 """ + body + """
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-        tool = TOOL if original_workspace else self.tool
         result = subprocess.run(
-            ['node', '-e', script, str(tool), str(self.bank), str(self.getter_input)],
-            cwd=ROOT if original_workspace else self.root,
+            ['node', '-e', script, str(self.tool), str(self.bank), str(self.getter_input), str(self.absence_bank)],
+            cwd=self.root,
             capture_output=True, text=True, timeout=40,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -105,10 +107,17 @@ const [bankPath, getterInput] = process.argv.slice(2);
 
     def test_proven_absent_account_rpc_sentinel_derives_zero_storage(self):
         self.node("""
-        const bank=await m.loadBank('integration/test/source/deployment-catalog/evm-continuation-v2/polygon-01');
-        const a=bank.evidence.deployments.find(d=>d.proof.storageHash==='0x'+'00'.repeat(32));assert(a,'real absent sentinel fixture');
-        const result=await bank.storage(a.address,'0x123456');assert.equal(BigInt(result.value),0n);assert.equal(result.root,'0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421');
-        """, original_workspace=True)
+        const bank = await m.loadBank(absenceBank);
+        assert.equal(bank.validation.height, 98175131);
+        assert.equal(bank.validation.absent_accounts, 1);
+        const [account] = bank.evidence.deployments;
+        assert.equal(account.proof.storageHash, '0x' + '00'.repeat(32));
+        assert.deepEqual(account.proof.storageProof, []);
+        const result = await bank.storage(account.address, '0x123456');
+        assert.equal(BigInt(result.value), 0n);
+        assert.equal(result.path, 'ABSENT_EMPTY_TRIE');
+        assert.equal(result.root, '0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421');
+        """)
 
     def test_missing_storage_proof_path_is_never_zero_filled(self):
         self.node("""

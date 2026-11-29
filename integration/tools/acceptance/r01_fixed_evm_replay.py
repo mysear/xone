@@ -21,6 +21,10 @@ TOOLS = Path(__file__).resolve().parent
 HISTORY = BASE / 'evm-continuation-v2'
 NORMAL = BASE / 'evm-normal-v4'
 ETHEREUM_ARCHIVE = 'ethereum-uniswap-26511767.tar.gz'
+ACCOUNT_ABSENCE_ARCHIVE = (
+    'polygon-bsc-account-absence-2026-11-30.tar.gz',
+    '8c17ebab782156d8cb4cbcd752f88e85954b64da04f37c6dae95683c2cf409a3',
+)
 ARCHIVES = {
     ETHEREUM_ARCHIVE: '48f6a43e8837cbb63b4a11c12164308932b7436bdd98f6680c9fbe70fa0dcdd1',
     'ethereum-uniswap-normal-26511767.tar.gz': 'c948c52ca5d11b91532b1f2b5516797202b5fc97a89144385893d04b1fa0610d',

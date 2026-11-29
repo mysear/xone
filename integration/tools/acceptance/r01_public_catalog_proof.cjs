@@ -23,6 +23,8 @@ async function verifyPrestate(evidence,records=[],options={}){
  const stateRoot=evidence.block.stateRoot,trie=new Trie(),accounts=new Map();let slots=0,absent=0;const nativeFields={};
  for(const deployment of evidence.deployments){
   const address=deployment.address.toLowerCase(),p=deployment.proof;for(const field of ['balance','nonce'])assert(typeof p[field]==='string'&&/^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(p[field]),'REQUIRED_ACCOUNT_QUANTITY:'+field);for(const field of ['codeHash','storageHash'])assert(typeof p[field]==='string'&&/^0x[0-9a-f]{64}$/.test(p[field]),'REQUIRED_ACCOUNT_HASH:'+field);assert(!accounts.has(address),'DUPLICATE_PRESTATE_ACCOUNT');assert.equal(p.address.toLowerCase(),address,'PRESTATE_PROOF_ADDRESS');
+  assert(Array.isArray(p.accountProof), 'PRESTATE_ACCOUNT_PROOF_SHAPE');
+  assert(Array.isArray(p.storageProof), 'PRESTATE_STORAGE_PROOF_SHAPE');
   const value=await trie.verifyProof(bytes(stateRoot),bytes(ethers.utils.keccak256(address)),p.accountProof.map(bytes));
   const actual=value?ethers.utils.RLP.decode(hex(value)):null;
   if(!actual){
