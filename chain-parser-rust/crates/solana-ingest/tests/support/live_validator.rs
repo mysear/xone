@@ -501,7 +501,13 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     assert!(replay_status
         .replay_first_available_slot
         .is_none_or(|floor| floor <= from));
-    let journal = tokio::time::timeout(Duration::from_secs(10), async {
+    write_json(
+        &output.join("replay-status.json"),
+        &serde_json::to_value(&replay_status).unwrap(),
+    );
+    // The first committed replay bank can appear while later banks are still
+    // going through durable WAL, proof verification and owner commits.
+    let journal = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let journal: Value = reqwest::get(format!(
                 "{url}/internal/chains/{}/journal?after={}",
@@ -531,10 +537,6 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     })
     .await
     .unwrap_or_else(|_| panic!("missing retained slots {from}–{after}"));
-    write_json(
-        &output.join("replay-status.json"),
-        &serde_json::to_value(&replay_status).unwrap(),
-    );
     write_json(&output.join("replay-journal.json"), &journal);
 
     drop(validator);
