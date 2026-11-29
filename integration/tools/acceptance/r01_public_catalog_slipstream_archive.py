@@ -65,6 +65,7 @@ def merge(evidence, proof_refs, code_refs):
             slots[address][key] = normalized
         row['proof'] = {**account_proof, 'storageProof': list(slots[address].values())}
         row.pop('proof_source', None)
+        row.pop('proof_sources', None)
         row.pop('code_source', None)
 
     require(not codes, 'SLIPSTREAM_ARCHIVE_UNUSED_CODE')

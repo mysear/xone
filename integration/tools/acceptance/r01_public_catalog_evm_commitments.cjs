@@ -42,12 +42,16 @@ async function verifyEvidence(evidence,records){
  const stateAnchor=evidence.chain==='avalanche'?verifySAEStateAnchor(evidence.native_headers,Number(BigInt(evidence.block.number))):null;
  if(stateAnchor)assert.equal(stateAnchor.block_hash,evidence.block.hash,'SAE_STATE_TARGET_HASH');
  for (const deployment of evidence.deployments) {
-  if (!deployment.proof_source) continue;
-  const source = readTranscript(deployment.proof_source);
-  const keys = deployment.proof.storageProof.map(slot => '0x' + slot.key.slice(2).toLowerCase().padStart(64, '0')).sort();
-  assert.equal(source.method, 'eth_getProof', 'RECOVERED_PROOF_METHOD');
-  assert.deepEqual(source.params, [deployment.address, keys, evidence.block.number], 'RECOVERED_PROOF_REQUEST');
-  assert.deepEqual(source.response.result, deployment.proof, 'RECOVERED_PROOF_RESULT');
+  if (deployment.proof_sources !== undefined) {
+   assert(deployment.proof_source === undefined, 'RECOVERED_PROOF_SOURCES');
+   verifyProofChunks(deployment, evidence.block.number);
+  } else if (deployment.proof_source) {
+   const source = readTranscript(deployment.proof_source);
+   const keys = proofKeys(deployment.proof.storageProof);
+   assert.equal(source.method, 'eth_getProof', 'RECOVERED_PROOF_METHOD');
+   assert.deepEqual(source.params, [deployment.address, keys, evidence.block.number], 'RECOVERED_PROOF_REQUEST');
+   assert.deepEqual(source.response.result, deployment.proof, 'RECOVERED_PROOF_RESULT');
+  }
   if (deployment.code_source) {
    const code = readTranscript(deployment.code_source);
    assert.equal(code.method, 'eth_getCode', 'RECOVERED_CODE_METHOD');
@@ -59,6 +63,39 @@ async function verifyEvidence(evidence,records){
  return {passed:true,execution_state_anchor:stateAnchor,chain:evidence.chain,chain_id:evidence.chain_id,header,accounts:proof.accounts,storage_slots:proof.storage_slots,absent_accounts:proof.absent_accounts,public_prestate_reads_bound:proof.public_prestate_reads_bound,state_root:proof.state_root,height:proof.height,native_body_transactions_verified:true,full_native_body_receipt_verified:false,authority:'secure MPT against independently hashed explicit native header root; not a generic Ethereum body/receipt verifier',consensus_verified:false};
 }
 module.exports={verifyHeader,verifyBody,verifySAEStateAnchor,verifyEvidence,readNativeSuccessors};
+
+function proofKeys(storage) {
+ return storage.map(slot => {
+  assert(/^0x[0-9a-fA-F]{1,64}$/.test(slot.key), 'RECOVERED_PROOF_KEY');
+  return '0x' + slot.key.slice(2).toLowerCase().padStart(64, '0');
+ }).sort();
+}
+
+function verifyProofChunks(deployment, height) {
+ const refs = deployment.proof_sources;
+ const {storageProof: expected, ...account} = deployment.proof;
+ assert(Array.isArray(refs) && refs.length >= 2 && refs.length <= 256, 'RECOVERED_PROOF_SOURCES');
+ const storage = [];
+ let endpoint;
+ for (const ref of refs) {
+  const source = readTranscript(ref);
+  assert(typeof source.endpoint === 'string' && source.endpoint.length > 0, 'RECOVERED_PROOF_ENDPOINT');
+  endpoint ??= source.endpoint;
+  assert.equal(source.endpoint, endpoint, 'RECOVERED_PROOF_ENDPOINT');
+  assert.equal(source.method, 'eth_getProof', 'RECOVERED_PROOF_METHOD');
+  assert(source.http_status === 200 && source.response?.jsonrpc === '2.0' &&
+         source.response.id === 1 && source.response.error === undefined &&
+         source.response.result && typeof source.response.result === 'object', 'RECOVERED_PROOF_RESPONSE');
+  const {storageProof: chunk, ...observed} = source.response.result;
+  assert(Array.isArray(chunk) && chunk.length > 0 && storage.length + chunk.length <= 256,
+         'RECOVERED_PROOF_CHUNK_BUDGET');
+  assert.deepEqual(source.params, [deployment.address, proofKeys(chunk), height], 'RECOVERED_PROOF_REQUEST');
+  assert.deepEqual(observed, account, 'RECOVERED_PROOF_ACCOUNT');
+  storage.push(...chunk);
+ }
+ assert.equal(new Set(proofKeys(storage)).size, storage.length, 'RECOVERED_PROOF_DUPLICATE_KEY');
+ assert.deepEqual(storage, expected, 'RECOVERED_PROOF_RESULT');
+}
 
 function readTranscript(ref){
  assert(typeof ref.path==='string'&&!path.isAbsolute(ref.path)&&!ref.path.split(path.sep).includes('..'),

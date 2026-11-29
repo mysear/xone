@@ -413,7 +413,34 @@ def verify_simulation_views(expected,observed):
     require(all(expected[k]==v for k,v in observed.items()),'SIMULATION_HEADER_VIEW_REPLAY')
     return sorted(set(expected)-set(observed))
 
-def recover_prestate(directory, endpoint=None):
+def recover_account_proof(call, provider, address, slots, tag, keys_per_request):
+    account = None
+    storage = []
+    refs = []
+    for offset in range(0, max(1, len(slots)), keys_per_request):
+        keys = slots[offset:offset + keys_per_request]
+        ref, proof = call(provider, 'eth_getProof', [address, keys, tag], 'recovery-proof')
+        if not isinstance(proof, dict):
+            return None
+        entries = proof.get('storageProof')
+        if not isinstance(entries, list) or not all(
+                isinstance(entry, dict) and isinstance(entry.get('key'), str)
+                and re.fullmatch(r'0x[0-9a-fA-F]{1,64}', entry['key']) for entry in entries):
+            return None
+        observed = sorted('0x' + entry['key'][2:].lower().zfill(64) for entry in entries)
+        if observed != keys:
+            return None
+        fields = {key: value for key, value in proof.items() if key != 'storageProof'}
+        if account is not None and fields != account:
+            return None
+        account = fields
+        storage.extend(entries)
+        refs.append(ref)
+    return {**account, 'storageProof': storage}, refs
+
+
+def recover_prestate(directory, endpoint=None, keys_per_request=256):
+    require(1 <= keys_per_request <= 256, 'PRESTATE_RECOVERY_PROOF_KEY_LIMIT')
     directory = directory.resolve()
     require(directory.is_relative_to(OUT.resolve()), 'OWNED_EVM_DIRECTORY')
     output = directory / 'prestate-evidence-v2.json'
@@ -453,17 +480,10 @@ def recover_prestate(directory, endpoint=None):
                 len(accounts[address]) <= 256, 'PRESTATE_RECOVERY_STORAGE_INVENTORY')
         slots = sorted({storage_trie_key(evidence['chain'], slot) for slot in accounts[address]})
         for provider in endpoints:
-            proof_ref, proof = call(provider, 'eth_getProof', [address, slots, tag], 'recovery-proof')
-            if not isinstance(proof, dict):
+            collected = recover_account_proof(call, provider, address, slots, tag, keys_per_request)
+            if collected is None:
                 continue
-            entries = proof.get('storageProof')
-            if not isinstance(entries, list) or not all(
-                    isinstance(entry, dict) and isinstance(entry.get('key'), str) and
-                    re.fullmatch(r'0x[0-9a-fA-F]{1,64}', entry['key']) for entry in entries):
-                continue
-            keys = sorted('0x' + entry['key'][2:].lower().zfill(64) for entry in entries)
-            if keys != slots:
-                continue
+            proof, refs = collected
             code_ref = None
             key = canonical_key('eth_getCode', [address, tag])
             cached_code = archive.cache.get(key)
@@ -473,8 +493,9 @@ def recover_prestate(directory, endpoint=None):
                 code_ref, code = call(provider, 'eth_getCode', [address, tag], 'recovery-code')
             if not isinstance(code, str):
                 continue
+            sources = {'proof_source': refs[0]} if len(refs) == 1 else {'proof_sources': refs}
             recovered.append({'address': address, 'code': code, 'proof': proof,
-                              'proof_source': proof_ref, 'code_source': code_ref})
+                              'code_source': code_ref, **sources})
             break
         else:
             unavailable.append(address)
@@ -504,13 +525,16 @@ def main():
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--catalog', type=Path)
     parser.add_argument('--proof-endpoint')
+    parser.add_argument('--proof-keys-per-request', type=int)
     args = parser.parse_args()
     if args.command in ('anchor', 'catalog', 'capture') and args.chain is None:
         parser.error('--chain is required for anchor, catalog and capture')
     if args.catalog and args.command != 'capture':
         parser.error('--catalog is only used by capture')
-    if args.proof_endpoint and args.command != 'recover-prestate':
-        parser.error('--proof-endpoint is only used by recover-prestate')
+    if (args.proof_endpoint or args.proof_keys_per_request is not None) and args.command != 'recover-prestate':
+        parser.error('proof options are only used by recover-prestate')
+    if args.proof_keys_per_request is not None and not 1 <= args.proof_keys_per_request <= 256:
+        parser.error('--proof-keys-per-request must be between 1 and 256')
     if args.command == 'settlement' and args.chain not in (None, 'avalanche'):
         parser.error('settlement requires an Avalanche anchor')
     if args.command == 'anchor':
@@ -539,7 +563,7 @@ def main():
         require(directory.is_relative_to(OUT.resolve()), 'OWNED_EVM_DIRECTORY')
         result = capture_receipts(directory)
     elif args.command == 'recover-prestate':
-        result = recover_prestate(args.directory, args.proof_endpoint)
+        result = recover_prestate(args.directory, args.proof_endpoint, args.proof_keys_per_request or 256)
     elif args.command in ('capture', 'resume'):
         result = capture(args.chain, args.directory, resume=args.command == 'resume', catalog_path=args.catalog)
     else:

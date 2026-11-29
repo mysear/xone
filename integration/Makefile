@@ -630,6 +630,8 @@ r01-r04-foundation-test:
 	python3 -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog.py
 	python3 -OO -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog.py
 	$(MAKE) r01-getter-proof-test
+	python3 -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog_evm_history.py
+	python3 -OO -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog_evm_history.py
 	python3 -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog_history.py
 	python3 -OO -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog_history.py
 	python3 -m unittest discover -s tools/acceptance/tests -p test_r01_public_catalog_solana_rebuild.py

@@ -12,6 +12,96 @@ TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 
 class MultiChainEvidenceTests(unittest.TestCase):
+    def test_recover_account_proof_chunks_are_bound_to_the_original_header(self):
+        from tempfile import TemporaryDirectory
+        from r01_public_catalog_evm_history import recover_account_proof
+
+        root = TOOLS.parents[2]
+        catalog = root / 'integration/test/source/deployment-catalog'
+        member = catalog.relative_to(root) / 'evm-continuation-v2/bsc-lm-proof.CnFonFFC/prestate-evidence.json'
+        with tarfile.open(catalog / 'evidence/bsc-pancake-v3-136166651.tar.gz') as archive:
+            with archive.extractfile(member.as_posix()) as stream:
+                evidence = json.load(stream)
+        deployment = next(row for row in evidence['deployments'] if len(row['proof']['storageProof']) > 2)
+        address = deployment['address']
+        height = evidence['block']['number']
+        endpoint = 'https://fixture.invalid'
+        proof = deployment['proof']
+        account = {key: value for key, value in proof.items() if key != 'storageProof'}
+        entries = {'0x' + row['key'][2:].lower().zfill(64): row for row in proof['storageProof']}
+        slots = sorted(entries)[:3]
+
+        with TemporaryDirectory(dir=root) as tmp:
+            folder = Path(tmp)
+
+            def call(provider, method, params, name):
+                self.assertEqual((provider, method, params[0], params[2], name),
+                                 (endpoint, 'eth_getProof', address, height, 'recovery-proof'))
+                result = {**account, 'storageProof': [entries[key] for key in reversed(params[1])]}
+                wire = {'endpoint': provider, 'method': method, 'params': params, 'http_status': 200,
+                        'response': {'jsonrpc': '2.0', 'id': 1, 'result': result}}
+                return write_record(wire, str(len(params[1]))), result
+
+            def write_record(wire, name):
+                data = json.dumps(wire).encode()
+                path = folder / (name + '.json')
+                path.write_bytes(data)
+                return {'path': str(path.relative_to(root)), 'sha256': hashlib.sha256(data).hexdigest()}
+
+            recovered, refs = recover_account_proof(call, endpoint, address, slots, height, 2)
+            self.assertEqual(len(refs), 2)
+            self.assertEqual(len(recovered['storageProof']), 3)
+            self.assertIsNone(recover_account_proof(
+                lambda provider, method, params, name: ({}, {**account, 'storageProof': []}),
+                endpoint, address, slots, height, 2))
+            first = json.loads((root / refs[0]['path']).read_bytes())
+            wrong_height = write_record({**first, 'params': [address, slots[:2], '0x1']}, 'wrong-height')
+            wrong_provider = write_record({**first, 'endpoint': 'https://other.invalid'}, 'wrong-provider')
+            wrong_nonce = hex(int(account['nonce'], 16) + 1)
+            wrong_account = write_record({
+                **first, 'response': {**first['response'], 'result': {**first['response']['result'], 'nonce': wrong_nonce}},
+            }, 'wrong-account')
+            corrupt_result = first['response']['result']
+            slot = corrupt_result['storageProof'][0]
+            wrong_value = {**slot, 'value': hex(int(slot['value'], 16) ^ 1)}
+            corrupt_result['storageProof'][0] = wrong_value
+            corrupt_proof = write_record(first, 'corrupt-proof')
+            evidence['deployments'] = [{**deployment, 'proof': recovered, 'proof_sources': refs}]
+            script = """
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {verifyEvidence} = require(process.argv[1]);
+const {evidence, wrongHeight, wrongProvider, wrongAccount, corruptProof, wrongValue} =
+    JSON.parse(fs.readFileSync(0, 'utf8'));
+(async () => {
+    const deployment = evidence.deployments[0];
+    const [first, last] = deployment.proof_sources;
+    const report = await verifyEvidence(evidence, []);
+    assert.equal(report.storage_slots, 3);
+    for (const [sources, error] of [
+        [[wrongHeight, last], /RECOVERED_PROOF_REQUEST/],
+        [[wrongProvider, last], /RECOVERED_PROOF_ENDPOINT/],
+        [[wrongAccount, last], /RECOVERED_PROOF_ACCOUNT/],
+        [[first, first, last], /RECOVERED_PROOF_DUPLICATE_KEY/],
+        [[last, first], /RECOVERED_PROOF_RESULT/],
+    ]) {
+        deployment.proof_sources = sources;
+        await assert.rejects(verifyEvidence(evidence, []), error);
+    }
+    deployment.proof_sources = [corruptProof, last];
+    deployment.proof.storageProof[0] = wrongValue;
+    await assert.rejects(verifyEvidence(evidence, []), /PRESTATE_STORAGE_VALUE/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+            result = subprocess.run(
+                ['node', '-e', script, str(TOOLS / 'r01_public_catalog_evm_commitments.cjs')],
+                input=json.dumps({'evidence': evidence, 'wrongHeight': wrong_height,
+                                  'wrongProvider': wrong_provider, 'wrongAccount': wrong_account,
+                                  'corruptProof': corrupt_proof, 'wrongValue': wrong_value}),
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_anchor_uses_only_witnesses_with_the_expected_identity_and_state_root(self):
         import r01_public_catalog_evm_history as evm
 
