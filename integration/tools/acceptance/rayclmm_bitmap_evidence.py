@@ -50,6 +50,7 @@ def run():
  assert cpmm['invalid_source_restart_outcome']in ['REJECTED_PROGRAM_VERSION','LIVE_SCOPE_REVOKED']
  assert process['tool_sha256']==sha(ROOT/'integration/tools/acceptance/rayclmm_bitmap_smoke.py')
  assert diff['tool_sha256']==sha(ROOT/'integration/tools/acceptance/rayclmm_bitmap_differential.py')
+ assert diff['runner_sha256']==sha(ROOT/'integration/tools/acceptance/rayclmm_differential.py')
  corpus=json.loads((ROOT/'integration/test/contracts/rayclmm-bitmap-quotes.json').read_text());same=[v for v in corpus['sequences']if len({step['zero_for_one']for step in v['steps']})==1]
  report={'passed':True,'source_matches_fresh_verification':True,'source_tree_sha256':digest,'fresh_scope_reports':names,'cases':counts['cases'],'successful_cases':counts['successful_cases'],'reverted_cases':counts['reverted_cases'],'shared_sequences':counts['sequences'],'sequence_steps':counts['sequence_steps'],'shared_allocation_sequences':len(same),'shared_allocation_steps':sum(len(v['steps'])for v in same),'source_index_vectors':86,'invalid_source_index_vectors':4,'process_checks':28,'actual_extension_bit_and_array_change_verified':True,'original_480_and_968_corpora_unchanged':True,'retained_archives_and_225_sources_reverified':True,'review_stages_closed':True,'production_ready':False,'full_work_packages_accepted':0,'measured_at_unix_ms':int(time.time()*1000)}
  (OUT/'rayclmm-bitmap-final-source.json').write_text(json.dumps(report,indent=2)+'\n');return report

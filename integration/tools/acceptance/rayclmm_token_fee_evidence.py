@@ -43,6 +43,7 @@ def run():
  assert review['spec_review']['status']=='CLOSED'and review['code_quality_review']['status']=='CLOSED'
  assert process['tool_sha256']==sha(ROOT/'integration/tools/acceptance/rayclmm_token_fee_smoke.py')
  assert diff['tool_sha256']==sha(ROOT/'integration/tools/acceptance/rayclmm_token_fee_differential.py')
+ assert diff['runner_sha256']==sha(ROOT/'integration/tools/acceptance/rayclmm_differential.py')
  report={'passed':True,'source_matches_fresh_verification':True,'source_tree_sha256':digest,'fresh_scope_reports':names,'cases':968,'successful_cases':636,'reverted_cases':332,'shared_sequences':24,'sequence_steps':192,'shared_allocation_sequences':16,'shared_allocation_steps':128,'process_checks':21,'fee_modes':[1,2],'actual_pool_mode_change_verified':True,'old_480_case_corpus_unchanged':True,'retained_archives_and_225_sources_reverified':True,'review_stages_closed':True,'production_ready':False,'full_work_packages_accepted':0,'measured_at_unix_ms':int(time.time()*1000)}
  (OUT/'rayclmm-token-fee-final-source.json').write_text(json.dumps(report,indent=2)+'\n');return report
 if __name__=='__main__':print(json.dumps(run(),indent=2))

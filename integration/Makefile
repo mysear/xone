@@ -153,9 +153,11 @@ orca-reference-refresh:
 
 rayclmm_reference_python ?= python3.11
 
-.PHONY: rayclmm-differential-test rayclmm-quote-test rayclmm-reference-refresh
+.PHONY: rayclmm-differential-test rayclmm-all-differential-test rayclmm-quote-test rayclmm-reference-refresh
 rayclmm-differential-test:
 	python3 tools/acceptance/rayclmm_differential.py
+rayclmm-all-differential-test:
+	python3 tools/acceptance/rayclmm_differential.py --all
 rayclmm-quote-test: build debug-build rayclmm-differential-test
 	python3 tools/acceptance/rayclmm_smoke.py
 rayclmm-reference-refresh:
