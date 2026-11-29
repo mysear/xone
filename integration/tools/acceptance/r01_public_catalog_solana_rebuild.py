@@ -9,13 +9,29 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+from shutil import copyfile
 import struct
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = ROOT / 'integration/test/source/deployment-catalog'
 LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111'
 ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+RECAPTURE_ARCHIVE = 'eight-chain-deployments-2026-11-28.tar.gz'
+RECAPTURE_DIGEST = 'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23'
+RECAPTURE_CATALOG = 'recapture-2026-11-28.JK5g7GVQ/catalog.json'
+RAYDIUM_BUILDS = {
+    'raydium-cpmm': ('54087c85069ae825230578871f45d3bf3995c903304ce3b80678ced311188d6f',
+                    ('cpmm-linux-unmapped', 'cpmm-linux-baseline', 'cpmm-linux-remap')),
+    'raydium-clmm': ('69698e538df6449eac5cc363d0bb5fd0a2402120f53b7c1ca693bd7704e015a1',
+                    ('clmm-linux-remap', 'clmm-linux-unmapped')),
+}
+ORCA_BUILDS = (
+    ('v144', 'whirlpool_v144.so', 'XONE_R01_ORCA_V144_ARTIFACT'),
+    ('v152', 'whirlpool_modern.so', 'XONE_R01_ORCA_V152_ARTIFACT'),
+)
 
 
 class VerificationError(ValueError):
@@ -166,9 +182,71 @@ def audit_catalog(catalog):
     return {'schema_version':1,'deployments':results,'all_source_builds_matched':False,'historical_original_bank_verified':False}
 
 
+def stage_recorded_orca_build(root, version, filename, artifact_variable):
+    local_artifact = ROOT / 'integration/artifacts/local/r01-orca-linux' / filename
+    artifact = Path(os.environ.get(artifact_variable, local_artifact))
+    require(artifact.is_file(), f'Missing pinned Linux {version} Whirlpool build: {artifact}')
+    require(artifact.stat().st_size <= 32 << 20, 'ORCA_RECORDED_ARTIFACT_SIZE')
+    report = BASE / 'sbf-builds' / f'orca-whirlpools-linux-{version}.json'
+    report_data = report.read_bytes()
+    require(json.loads(report_data)['artifact']['path'] == filename, 'ORCA_RECORDED_ARTIFACT_PATH')
+    copyfile(artifact, root / filename)
+    (root / report.name).write_bytes(report_data)
+    return {'path': report.name, 'sha256': digest(report_data)}
+
+
+def verify_recorded_recapture(root):
+    from r01_fixed_evm_replay import unpack
+    from r01_public_catalog import load_json, validate_solana
+
+    unpack(BASE / 'evidence' / RECAPTURE_ARCHIVE, RECAPTURE_DIGEST, workspace=root)
+    base = BASE.relative_to(ROOT)
+    catalog = load_json(root / base / RECAPTURE_CATALOG)
+    target = load_json(ROOT / 'integration/config/chain-targets.json')['targets']['solana']
+    rows = [row for row in catalog['deployments'] if row['chain'] == 'solana']
+    require(len(rows) == 3 and {row['protocol'] for row in rows} == {*RAYDIUM_BUILDS, 'orca-whirlpools'},
+            'SOLANA_RECORDED_RECAPTURE_SCOPE')
+
+    results = []
+    for row in rows:
+        protocol = row['protocol']
+        if protocol == 'orca-whirlpools':
+            references = [stage_recorded_orca_build(root, *build) for build in ORCA_BUILDS]
+        else:
+            archive_digest, candidates = RAYDIUM_BUILDS[protocol]
+            unpack(BASE / 'evidence' / f'{protocol}-linux-sbf.tar.gz', archive_digest, workspace=root)
+            reports = [base / 'sbf-recapture' / candidate / 'comparison.json' for candidate in candidates]
+            references = [{'path': report.as_posix(), 'sha256': digest((root / report).read_bytes())}
+                          for report in reports]
+        row['sbf_build_attempts'] = references
+        verified = validate_solana(root, row, target)
+        attempts = verified['sbf_build_attempts']
+        require(sum(attempt['executable_match'] for attempt in attempts) == 1,
+                f'SOLANA_RECORDED_EXACT_BUILD_COUNT:{protocol}')
+        results.append({'id': row['id'], 'protocol': protocol, **verified})
+    return {
+        'schema_version': 1,
+        'deployments': results,
+        'all_deployment_executables_matched': True,
+        'compiler_reexecution_required_for_source_qualification': True,
+        'historical_original_bank_verified': False,
+    }
+
+
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--catalog',type=Path,default=BASE/'catalog.json');parser.add_argument('--output',type=Path);args=parser.parse_args()
-    result=audit_catalog(json.loads(args.catalog.read_text()));text=json.dumps(result,indent=2)+'\n'
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--catalog', type=Path, default=BASE / 'catalog.json')
+    source.add_argument('--replay-recorded', action='store_true',
+                        help='Compare the pinned Linux artifacts with the archived Solana deployments')
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    if args.replay_recorded:
+        with TemporaryDirectory(prefix='xone-r01-solana-rebuild-') as directory:
+            result = verify_recorded_recapture(Path(directory))
+    else:
+        result = audit_catalog(json.loads(args.catalog.read_text()))
+    text = json.dumps(result, indent=2) + '\n'
     if args.output:args.output.write_text(text)
     else:print(text,end='')
 
