@@ -35,6 +35,16 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_optimism_successor_can_cover_a_skipped_finalized_height(self):
+        chain = dict(key='evm:10', rpc_urls=[], native_proof=dict(max_lookahead=0))
+        heads = FinalizedObservations(Path('/unused'), chain, {})
+        target = snapshot(block(12, chain['key']), 3)
+        witness = dict(block=block(200, chain['key']), provider_id='provider',
+                       record_sha256='a' * 64, captured_at='2026-11-30T00:00:00Z')
+        heads.finalized[200].append(witness)
+        self.assertIsNone(heads.find(target))
+        self.assertEqual(heads.successor(target), witness)
+
     def test_l2_successor_and_numbered_headers_for_skipped_finalized_height(self):
         chain = dict(key='evm:8453', rpc_urls=['https://one.example'],
                      native_proof=dict(max_lookahead=0))

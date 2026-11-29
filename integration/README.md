@@ -78,7 +78,7 @@ printf '%s  %s\n' 676c6c362d60f99355ff605a923f5d40f9ecaeeb1412d3bf407d7ad559cf4f
 
 V3 连续窗口在首末固定高度逐项复核 tick spacing、bitmap 和初始化 tick 的流动性。OP Mainnet 与 Base 优先用独立的官方 RPC 和 Tenderly 查询各自的池状态。报告记录实际响应的来源及核验后的池数据。
 
-Base 与 Arbitrum 的 finalized 高度越过末次提交时，可用后继 finalized 头作为结算锚点。采集并行读取最多 4,096 个编号头并核对父哈希，Go 离线阶段逐个重算原生区块哈希。
+OP Mainnet、Base 和 Arbitrum 的 finalized 高度越过末次提交时，可用后继 finalized 头作为结算锚点。采集并行读取最多 4,096 个编号头并核对父哈希，Go 离线阶段逐个重算原生区块哈希。
 
 Arbitrum 高度 528,430,660–528,430,724 的归档包含 64 个连续提交、1,243 条 owner 原始记录和 34 条首末池状态核对响应。Tenderly 在首末高度各核对 239 个初始化 tick。复验报告 SHA-256 为 `1d5a2a4815e3f243d9bd1ae740c67358c3056f72dfaf27bcefa4cc57c575edb5`。
 
@@ -105,6 +105,8 @@ printf '%s  %s\n' b815da41d1957b2f8b5de70cef95e77757d0231ea8e9497cc57b15c0b43ecf
 ```
 
 Base 高度 64,002,232–64,002,264 的现场复验使用采集器自动选择的后继 finalized 头。沿用上述命令，归档改为 `base-finalized-window-64002232.tar.gz`，归档 SHA-256 为 `d2aeda823f3e10c966e52374215e8e9a1e4565cb0f342a5d170fd6916db58173`，提交数为 `32`。离线报告 SHA-256 为 `3a3a609c369fa0caa0f159b02559bb87e5a56c51504030c2c0088b659fd3c4e4`。
+
+OP Mainnet 高度 160,197,183–160,197,215 的归档包含 32 个同代连续提交、572 条 owner 原始记录及 38 条独立池状态响应。Go 把末次提交连接到 finalized 高度 160,197,357，逐个重算 143 个区块头。OP 官方 RPC 在窗口两端各复核 28 个初始化 tick。沿用上述复验命令，将归档改为 `op-finalized-window-160197183.tar.gz`，使用 `--chain optimism --commits 32`。归档 SHA-256 为 `cc17dcb34d6d0b47d4b79927a96532f615ee0f889a72a3aae7c3641426272da0`，离线报告 SHA-256 为 `70c2a979b30e0f5f6dc8c8d1b4933d8e7bef57d2adfdce69e754672f2f91fe9f`。
 
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
