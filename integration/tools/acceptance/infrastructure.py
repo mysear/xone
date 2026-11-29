@@ -193,7 +193,8 @@ log.retention.hours=1
     def start(self):
         if all((PG / name).is_file() for name in ("initdb", "pg_ctl", "psql")):
             command([PG / "initdb", "-D", self.path / "pg", "-U", "xone_test", "-A", "trust", "--no-locale", "-E", "UTF8"])
-            command([PG / "pg_ctl", "-D", self.path / "pg", "-l", self.path / "postgres.log", "-o", f"-h 127.0.0.1 -p {self.pgport} -k {self.path}", "-w", "start"])
+            options = f"-h 127.0.0.1 -p {self.pgport} -c unix_socket_directories="
+            command([PG / "pg_ctl", "-D", self.path / "pg", "-l", self.path / "postgres.log", "-o", options, "-w", "start"])
             self.pg_started = True
             self.dsn = f"postgresql://xone_test@127.0.0.1:{self.pgport}/postgres?sslmode=disable"
             self.dsnfile = self.path / "postgres-dsn"
