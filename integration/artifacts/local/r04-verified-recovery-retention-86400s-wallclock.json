@@ -1,0 +1,105 @@
+{
+  "passed": true,
+  "state": "LOCAL_VERIFIED_RECOVERY_WALLCLOCK_SCOPE_VERIFIED",
+  "authority": "controlled Cancun Geth with PostgreSQL, Kafka and normal service binaries",
+  "source_tree_sha256": "c2a58fcb8709b04b19e227aaf0f26779402e75e5b19c3d6a1552cd79d1d29161",
+  "binary_sha256": {
+    "chain-parser-go/bin/chain-parser-go": "d43ac0af7c26fb7375b93a7291f02262d7397d573cfd789275b356167c33e6e0",
+    "dex-router/target/debug/dex-router": "d4ce76904696c754d7cb89c34918354a58382c0bf2fda1556738b90a4987de25"
+  },
+  "fixture_sha256": "3888bf2b14dde2203bb9b131a6c310b431a8824c75efe3c7f9799b8d3f89d16f",
+  "runner_sha256": "96792b989789ea8fdcaca3f00b909851c80297b184bde126ab402cf9ac1b798a",
+  "fixture_builder_sha256": "e84c2a88de79bf8dd731e2f27ecda12e98f0f36465fe5973f06cde76e4de5502",
+  "geth_sha256": "445fa678055bdd9780ab9f56c4323d4ab3f05eb3a2464fc8b50c65748e9ed409",
+  "planned_offline_seconds": 86400,
+  "all_services_stopped_at_unix_ms": 1795885451074,
+  "observed_offline_ms": 86400018,
+  "checkpoint_cursor": 3,
+  "snapshot_ref": {
+    "adapter_set_hash": "2cb5d33553141d09cfd6e1495d9b65a6b7deea4dee4a088a395334f4507b2495",
+    "block": {
+      "chain_key": "evm:31337",
+      "hash": "0xa8cdc924609af70ba95fd4404efe7b1f0625f4f231100266cc4030297bfc5f92",
+      "number_or_slot": 4,
+      "parent_hash": "0xb79a5cd7f471688b13184a4dc2fb00177f32e27f8db2bb838738900846b2d204",
+      "timestamp_ms": 1795971853000
+    },
+    "canonical_epoch": 1,
+    "journal_seq": 3,
+    "online_generation": 2,
+    "owner_assignment_version": 1,
+    "owner_service": "chain-parser-go",
+    "schema_version": 1,
+    "scope_hash": "a5af261a6ea828a86dddb5a6430568169156e99901a735402f0243fad7709132",
+    "writer_epoch": 2
+  },
+  "first_qualified_scope_ms": 2794,
+  "first_successful_quote_ms": 2808,
+  "target_scope_ms": 2804,
+  "target_pool_ids": [
+    "0xf2e246bb76df876cef8b38ae84130f4f55de395b/0x7273a6d9c6e88370d9dcac059894c0d224151fe5661e8c803236953590647c02"
+  ],
+  "first_verified_quote_ms": 3541,
+  "router_startup_timing": {
+    "first_qualified_snapshot_ms": 2440,
+    "first_quote_generation": 2,
+    "first_successful_quote_ms": 2847,
+    "first_verified_quote_generation": 2,
+    "first_verified_quote_ms": 3580,
+    "history_blocks_readiness": false,
+    "last_qualified_pool_count": 1,
+    "observed": true,
+    "online_generation": 2,
+    "timing_origin": "quote_api_created"
+  },
+  "verified_amount": "982979",
+  "native_evidence": {
+    "authority": "CANONICAL_RPC_SIMULATED",
+    "bindingHash": "0f4b914256ce8b89b8fc11346ae7c3480b15d4dcea0674dbbe6ae99bb2adb3b5",
+    "evidenceHash": "ce751d3157e147d00d4839269fb7da8c32004464b11c7f808d2b2028c264cbbb",
+    "executionContextBlockHash": "0x6f1821d06a64106542571fe512bb28ac7924d6a217548a0657518a1793ce379a",
+    "gasUsed": 135434,
+    "localReceiptHash": "c3b7bf053c55dc4f32f21166663cb020af7aedfb1bf6d08e9b5849427483450f",
+    "logsHash": "de5091cd9ff86a9df29a45fcfe58d1fbb0638b5192c466d3e737f185a20955b0",
+    "requestHash": "7f88b07665f56cb7b09b02161707290f458c5419410e59c460b0ccdf05eb5028",
+    "returnData": "0x00000000000000000000000000000000000000000000000000000000000f424000000000000000000000000000000000000000000000000000000000000effc3",
+    "settlement": {
+      "actualBuyAmount": "982979",
+      "actualInputConsumed": "1000000",
+      "callerSellAfter": "999999998000000",
+      "callerSellBefore": "999999999000000",
+      "recipientBuyAfter": "1965960",
+      "recipientBuyBefore": "982981"
+    },
+    "sourceBlockHash": "0xa8cdc924609af70ba95fd4404efe7b1f0625f4f231100266cc4030297bfc5f92",
+    "sourceStateRoot": "0x27ea0b3ddb22c767d46287a877e8053f40b26fbbcdecd51050a44b1a0ee6f1ce"
+  },
+  "retention": {
+    "initial_cursor": 3,
+    "low_watermark_before": 0,
+    "low_watermark_after": 8,
+    "restored_cursor": 11,
+    "cold_quote_without_owner_status": 503,
+    "verified_quote_without_owner_status": 503,
+    "rpc_topology": "two loopback URLs for one controlled Geth node",
+    "history_gaps": [
+      {
+        "from": 1,
+        "reason": "HEAD_FIRST_HISTORY_DECOUPLED",
+        "to": 1
+      },
+      {
+        "from": 3,
+        "reason": "HEAD_FIRST_HISTORY_DECOUPLED",
+        "to": 3
+      }
+    ]
+  },
+  "initial_block": {
+    "chain_key": "evm:31337",
+    "hash": "0xbbd653e77c00ca2a0dde8ca8885d537ba001090ffc9c20257111fb57b92f0b6b",
+    "number_or_slot": 2,
+    "parent_hash": "0x4a3ee6c49727b569124cfdcfe6874855a433585793cbde9f33119065ea4aa986",
+    "timestamp_ms": 1795885446000
+  }
+}
