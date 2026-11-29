@@ -9,11 +9,34 @@ import urllib.request
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import r01_public_catalog_solana_process as process
+import r01_public_catalog_solana_bank as bank
 from r01_public_catalog_solana_rebuild import VerificationError
+from test_r01_public_catalog_solana_bank import RECAPTURE, RecapturedBankTests
 
-class FixedRPCTests(unittest.TestCase):
+class RecapturedProcessTests(RecapturedBankTests):
     @classmethod
-    def setUpClass(cls):cls.fixture=process.FixedBankRPC('clmm')
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.bank_directory = cls.catalog.parent / 'sourcebanks'
+        for folder, _, _ in process.SPECS.values():
+            member = Path(folder) / 'sourcebank.json'
+            destination = cls.bank_directory / member
+            destination.parent.mkdir(parents=True)
+            destination.write_bytes(cls.snapshot_bytes(RECAPTURE / member))
+        loader = patch.object(process, 'load_reference', bank.load_reference)
+        loader.start()
+        cls.addClassCleanup(loader.stop)
+
+    @classmethod
+    def fixed_bank(cls, label, **options):
+        return process.FixedBankRPC(label, bank_directory=cls.bank_directory, catalog=cls.catalog, **options)
+
+
+class FixedRPCTests(RecapturedProcessTests):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.fixture = cls.fixed_bank('clmm')
 
     def test_real_loopback_http_serves_original_clock(self):
         f=self.fixture;server=f.serve()
@@ -51,32 +74,30 @@ class FixedRPCTests(unittest.TestCase):
         f=self.fixture
         with self.assertRaises(VerificationError):f.dispatch('getMultipleAccounts',[[process.CLOCK],{'encoding':'base64','commitment':'finalized','minContextSlot':f.slot+1}])
 
-class ProcessConfigTests(unittest.TestCase):
+class ProcessConfigTests(RecapturedProcessTests):
     def test_normal_binary_is_executed_at_original_project_path(self):
-        parent=process.ROOT/'integration/artifacts/local/r01-solana-rebuild'
-        with tempfile.TemporaryDirectory(dir=parent,prefix='binary-pin-test-') as directory:
+        with tempfile.TemporaryDirectory(prefix='binary-pin-test-') as directory:
             original=Path(sys.executable).resolve();command_path,record=process.pin_binary(original,Path(directory))
             self.assertEqual(command_path,original)
             self.assertEqual(record['sha256'],process.digest(original.read_bytes()))
 
     def test_configs_select_normal_rpc_parser_and_normal_router(self):
-        f=process.FixedBankRPC('cpmm');cfg=process.make_configs(f,Path('/tmp/unused-r01-config'), 'http://127.0.0.1:9000',9001,9002,'r01-local-auth-token-with-32-characters')
+        f=self.fixed_bank('cpmm');cfg=process.make_configs(f,Path('/tmp/unused-r01-config'), 'http://127.0.0.1:9000',9001,9002,'r01-local-auth-token-with-32-characters')
         self.assertEqual(cfg['parser']['service']['mode'],'rpc');self.assertEqual(cfg['parser']['service']['name'],'chain-parser-rust')
         self.assertEqual(cfg['router']['journal']['source_auth_tokens'],{'http://127.0.0.1:9001':'r01-local-auth-token-with-32-characters'});self.assertEqual(cfg['router']['service']['name'],'dex-router');self.assertEqual(cfg['parser']['chains'][0]['genesis_hash'],process.GENESIS)
         self.assertEqual(cfg['parser']['chains'][0]['key'],'solana:mainnet-beta');self.assertEqual(cfg['router']['journal']['source_urls'],['http://127.0.0.1:9001'])
 
     def test_freshness_policy_is_explicit_without_altering_clock(self):
-        f=process.FixedBankRPC('orca');before=copy.deepcopy(f.accounts[process.CLOCK]);cfg=process.make_configs(f,Path('/tmp/unused-r01-config'),'http://127.0.0.1:9000',9001,9002,'r01-local-auth-token-with-32-characters')
+        f=self.fixed_bank('orca');before=copy.deepcopy(f.accounts[process.CLOCK]);cfg=process.make_configs(f,Path('/tmp/unused-r01-config'),'http://127.0.0.1:9000',9001,9002,'r01-local-auth-token-with-32-characters')
         self.assertEqual(cfg['parser']['startup']['max_baseline_age_ms'],315360000000)
         self.assertEqual(cfg['router']['routing']['max_state_age_ms'],315360000000);self.assertEqual(f.accounts[process.CLOCK],before)
 
     def test_upgradeable_token_owner_is_preserved_and_elf_pin_is_explicit(self):
-        f=process.FixedBankRPC('cpmm');p=process.pool_config(f);identity=f.token_identity()
+        f=self.fixed_bank('cpmm');p=process.pool_config(f);identity=f.token_identity()
         self.assertEqual(identity['owner'],process.LOADER);self.assertEqual(p['raydium_cpmm']['expected_token_program_code_sha256'],identity['payload_sha256'])
         self.assertNotEqual(identity['payload_sha256'],identity['program_account_sha256'])
 
-def specimen(fixture):
-    native=json.loads((process.BASE/'solana-rebuild'/(fixture.label+'-native-execution.json')).read_text())
+def specimen(fixture, native):
     gross=native['cases'][1]['net_recipient_raw_delta'];minimum=gross*9950//10000
     edge={'protocol':process.SPECS[fixture.label][1],'pool_id':fixture.manifest['pool']['pool'],'zero_for_one':True,'to':fixture.manifest['pool']['mint_b']}
     path={'amount_in':'1000000','amount_out':str(gross),'edges':[edge],'tokens':[process.WSOL,fixture.manifest['pool']['mint_b']]}
@@ -86,40 +107,40 @@ def specimen(fixture):
     quote={'quoteId':'unit-only-not-a-normal-process-quote','planHash':plan['plan_hash'],'snapshotRef':plan['snapshot'],'grossBuyAmount':str(gross),'minBuyAmount':str(minimum),'netBuyAmountEstimate':None,'costs':{'unavailableReason':'CHAIN_FEE_MODEL_NOT_IMPLEMENTED'},'consumedIn':'1000000','refund':'0','routes':[route]}
     return quote,{'quote':copy.deepcopy(quote),'execution_plan':plan,'expired':False,'snapshot_valid':True},native
 
-class UpgradeConfigTests(unittest.TestCase):
+class UpgradeConfigTests(RecapturedProcessTests):
     def test_actual_upgrade_mode_is_explicit_for_each_protocol(self):
         for label in ['cpmm','clmm','orca']:
             with self.subTest(protocol=label):
-                fixture=process.FixedBankRPC(label);identity=fixture.token_identity();config=process.pool_config(fixture)
+                fixture=self.fixed_bank(label);identity=fixture.token_identity();config=process.pool_config(fixture)
                 nested=config[process.SPECS[label][2]]
                 self.assertEqual(nested['token_program_upgrade'],{'programdata':identity['programdata'],'deployed_slot':identity['upgrade_slot']})
                 self.assertEqual(nested['expected_token_program_code_sha256'],identity['payload_sha256'])
 
     def test_declared_token_programdata_owner_is_not_trusted_by_generator(self):
-        fixture=process.FixedBankRPC('cpmm');pd=fixture.token_identity()['programdata']
+        fixture=self.fixed_bank('cpmm');pd=fixture.token_identity()['programdata']
         fixture.accounts[pd]['owner']=process.TOKEN
         with self.assertRaises(VerificationError):fixture.token_identity()
 
     def test_immutable_mode_does_not_invent_upgrade_configuration(self):
-        fixture=process.FixedBankRPC('cpmm')
+        fixture=self.fixed_bank('cpmm')
         with patch.object(fixture,'token_identity',return_value={'programdata':None,'payload_sha256':'0'*64}):
             config=process.pool_config(fixture)
         self.assertNotIn('token_program_upgrade',config['raydium_cpmm'])
 
-class ClmmWindowTests(unittest.TestCase):
+class ClmmWindowTests(RecapturedProcessTests):
     def test_default_preserves_full_captured_config(self):
-        f=process.FixedBankRPC('clmm')
+        f=self.fixed_bank('clmm')
         self.assertEqual(f.clmm_window,'full-captured')
         self.assertEqual(process.pool_config(f)['raydium_clmm']['tick_array_starts'],
                          sorted(t['start'] for t in f.manifest['extras']['tick_arrays']))
 
     def test_nearest_three_uses_negative_floor_and_original_superset(self):
-        full=process.FixedBankRPC('clmm');f=process.FixedBankRPC('clmm',clmm_window='nearest-three')
+        full=self.fixed_bank('clmm');f=self.fixed_bank('clmm',clmm_window='nearest-three')
         before=copy.deepcopy(f.accounts);manifest=copy.deepcopy(f.manifest)
         declaration=process.tick_window_declaration(f)
-        self.assertEqual(declaration['declared_starts'],[-24180,-24120,-24060])
-        self.assertEqual(declaration['tick_lower_inclusive'],-24180)
-        self.assertEqual(declaration['tick_upper_exclusive'],-24000)
+        self.assertEqual(declaration['declared_starts'],[-26640, -26580, -26520])
+        self.assertEqual(declaration['tick_lower_inclusive'],-26640)
+        self.assertEqual(declaration['tick_upper_exclusive'],-26460)
         self.assertEqual(declaration['input_amount'],1000000)
         self.assertEqual(len(declaration['captured_arrays']),7)
         self.assertEqual(len(declaration['declared_arrays']),3)
@@ -129,27 +150,27 @@ class ClmmWindowTests(unittest.TestCase):
         self.assertFalse(declaration['whole_pool_or_all_inputs_claimed'])
 
     def test_missing_selected_array_cannot_be_synthesized_or_widened(self):
-        f=process.FixedBankRPC('clmm',clmm_window='nearest-three')
-        selected=next(t for t in f.manifest['extras']['tick_arrays'] if t['start']==-24180)
+        f=self.fixed_bank('clmm',clmm_window='nearest-three')
+        selected=next(t for t in f.manifest['extras']['tick_arrays'] if t['start']==-26640)
         del f.accounts[selected['address']]
         with self.assertRaises(VerificationError):process.pool_config(f)
 
     def test_duplicate_captured_start_is_rejected(self):
-        f=process.FixedBankRPC('clmm',clmm_window='nearest-three')
+        f=self.fixed_bank('clmm',clmm_window='nearest-three')
         f.manifest['extras']['tick_arrays'].append(copy.deepcopy(f.manifest['extras']['tick_arrays'][0]))
         with self.assertRaises(VerificationError):process.tick_window_declaration(f)
 
     def test_unknown_window_rejected(self):
-        with self.assertRaises(VerificationError):process.FixedBankRPC('clmm',clmm_window='automatic')
+        with self.assertRaises(VerificationError):self.fixed_bank('clmm',clmm_window='automatic')
 
     def test_clmm_option_does_not_change_other_protocols(self):
         for label in ['cpmm','orca']:
-            full=process.FixedBankRPC(label);f=process.FixedBankRPC(label,clmm_window='nearest-three')
+            full=self.fixed_bank(label);f=self.fixed_bank(label,clmm_window='nearest-three')
             self.assertEqual(process.pool_config(f),process.pool_config(full))
             self.assertEqual(process.tick_window_declaration(f)['effective_clmm_window'],'not-applicable')
 
     def test_actual_scope_hash_is_not_replaced_by_window_declaration_hash(self):
-        f=process.FixedBankRPC('clmm',clmm_window='nearest-three')
+        f=self.fixed_bank('clmm',clmm_window='nearest-three')
         d=process.tick_window_declaration(f)
         scope=process.digest(json.dumps([f.manifest['pool']['pool']],separators=(',',':')).encode())
         baseline={'reference':{'scope_hash':scope},'pools':[{'pool_id':f.manifest['pool']['pool'],'raydium_clmm':{'tick_arrays':[
@@ -162,7 +183,7 @@ class ClmmWindowTests(unittest.TestCase):
         with self.assertRaises(VerificationError):process.observe_window_scope(f,baseline)
 
     def test_wrong_quote_scope_is_rejected_even_if_window_matches(self):
-        f=process.FixedBankRPC('cpmm');scope=process.digest(json.dumps([f.manifest['pool']['pool']],separators=(',',':')).encode())
+        f=self.fixed_bank('cpmm');scope=process.digest(json.dumps([f.manifest['pool']['pool']],separators=(',',':')).encode())
         baseline={'reference':{'scope_hash':scope},'pools':[{'pool_id':f.manifest['pool']['pool']}]}
         with self.assertRaises(VerificationError):process.observe_window_scope(f,baseline,{'snapshotRef':{'scope_hash':'0'*64}})
 
@@ -203,41 +224,46 @@ class BinaryFreezeTests(unittest.TestCase):
         case={'binaries':{'parser':{'sha256':'a'*64},'router':{'sha256':'b'*64}},'binary_source_changed_during_case':{'parser':True,'router':False}}
         self.assertFalse(process.same_binary_freeze([case]))
 
-class RouterPlanTests(unittest.TestCase):
+class RouterPlanTests(RecapturedProcessTests):
     @classmethod
-    def setUpClass(cls):cls.fixture=process.FixedBankRPC('cpmm')
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.fixture = cls.fixed_bank('cpmm')
+
+    def specimen(self):
+        return specimen(self.fixture, self.recaptured('cpmm-native-execution.json'))
 
     def test_router_status_uses_snapshot_ref_and_ready(self):
-        q,e,n=specimen(self.fixture);reference=e['execution_plan']['snapshot']
+        q,e,n=self.specimen();reference=e['execution_plan']['snapshot']
         self.assertTrue(process.router_scope_ready({'http_status':200,'body':{'ready':True,'snapshot_ref':reference}},reference))
         self.assertFalse(process.router_scope_ready({'http_status':200,'body':{'ready':False,'snapshot_ref':reference}},reference))
         self.assertFalse(process.router_scope_ready({'http_status':200,'body':{'ready':True,'snapshot_ref':{}}},reference))
 
     def test_single_pool_selected_amount_and_minimum_are_bound(self):
-        q,e,n=specimen(self.fixture);s=process.selected_plan_quantities(q,e,self.fixture,n)
+        q,e,n=self.specimen();s=process.selected_plan_quantities(q,e,self.fixture,n)
         self.assertEqual(s['amount_in'],1000000);self.assertEqual(s['minimum_amount_out'],int(q['minBuyAmount']))
         self.assertFalse(s['production_instruction_provided'])
         self.assertEqual(s['optimizer_after_route_activation_cost']['quantity_basis'],'after_configured_route_activation_cost')
         self.assertFalse(s['optimizer_after_route_activation_cost']['used_as_chain_fee_net'])
 
     def test_minimum_cannot_be_changed_to_one(self):
-        q,e,n=specimen(self.fixture);e['execution_plan']['min_buy_amount']='1'
+        q,e,n=self.specimen();e['execution_plan']['min_buy_amount']='1'
         with self.assertRaises(VerificationError):process.selected_plan_quantities(q,e,self.fixture,n)
 
     def test_rehashed_wrong_slippage_floor_is_rejected(self):
-        q,e,n=specimen(self.fixture);p=e['execution_plan'];p['min_buy_amount']=str(int(p['min_buy_amount'])+1);p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];q['minBuyAmount']=p['min_buy_amount'];e['quote']=copy.deepcopy(q)
+        q,e,n=self.specimen();p=e['execution_plan'];p['min_buy_amount']=str(int(p['min_buy_amount'])+1);p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];q['minBuyAmount']=p['min_buy_amount'];e['quote']=copy.deepcopy(q)
         with self.assertRaises(VerificationError):process.selected_plan_quantities(q,e,self.fixture,n)
 
     def test_other_bank_is_not_silently_rebound(self):
-        q,e,n=specimen(self.fixture);p=e['execution_plan'];p['snapshot']['block']['hash']='other';p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
+        q,e,n=self.specimen();p=e['execution_plan'];p['snapshot']['block']['hash']='other';p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
         with self.assertRaises(VerificationError):process.selected_plan_quantities(q,e,self.fixture,n)
 
     def test_split_or_multi_hop_requires_separate_support(self):
-        q,e,n=specimen(self.fixture);p=e['execution_plan'];p['allocation']['routes'].append(copy.deepcopy(p['allocation']['routes'][0]));p['plan_hash']=process.plan_hash(p);q['routes']=p['allocation']['routes'];q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
+        q,e,n=self.specimen();p=e['execution_plan'];p['allocation']['routes'].append(copy.deepcopy(p['allocation']['routes'][0]));p['plan_hash']=process.plan_hash(p);q['routes']=p['allocation']['routes'];q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
         with self.assertRaises(VerificationError):process.selected_plan_quantities(q,e,self.fixture,n)
 
     def test_pool_selection_and_recipient_cannot_be_swapped(self):
-        q,e,n=specimen(self.fixture);p=e['execution_plan'];p['context']['recipient']=n['payer'];p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
+        q,e,n=self.specimen();p=e['execution_plan'];p['context']['recipient']=n['payer'];p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
         with self.assertRaises(VerificationError):process.selected_plan_quantities(q,e,self.fixture,n)
 
 class RecordedNormalPlanTests(unittest.TestCase):
