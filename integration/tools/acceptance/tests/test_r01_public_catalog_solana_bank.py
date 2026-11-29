@@ -4,12 +4,55 @@ import copy
 from pathlib import Path
 import struct
 import json
+import tarfile
+import tempfile
 from unittest.mock import patch
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import r01_public_catalog_solana_bank as bank
 from r01_public_catalog_solana_rebuild import VerificationError,b58encode
+
+RECAPTURE = bank.BASE.relative_to(bank.ROOT) / 'solana-rebuild/recapture-2026-11-28'
+
+
+class RecapturedBankTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        def open_archive(name, digest):
+            path = bank.BASE / 'evidence' / name
+            bank.require(bank.digest(path.read_bytes()) == digest, 'recapture-archive-hash')
+            archive = tarfile.open(path, 'r:gz')
+            cls.addClassCleanup(archive.close)
+            return archive
+
+        cls.snapshot = open_archive('solana-bank-recapture-2026-11-28.tar.gz',
+                                    '22f4bc4c5f749078a3e47276b8237bcef3761385406066c226408bebb2f6d4aa')
+        deployments = open_archive('eight-chain-deployments-2026-11-28.tar.gz',
+                                   'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23')
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.catalog = Path(directory.name) / 'catalog.json'
+        member = bank.BASE.relative_to(bank.ROOT) / 'recapture-2026-11-28.JK5g7GVQ/catalog.json'
+        with deployments.extractfile(member.as_posix()) as source:
+            cls.catalog.write_bytes(source.read())
+
+        def read_reference(ref):
+            raw = cls.snapshot_bytes(Path(ref['path']))
+            bank.require(bank.digest(raw) == ref['sha256'] and len(raw) == ref['bytes'], 'recapture-member-hash')
+            return json.loads(raw)
+
+        loader = patch.object(bank, 'load_reference', read_reference)
+        loader.start()
+        cls.addClassCleanup(loader.stop)
+
+    @classmethod
+    def snapshot_bytes(cls, path):
+        with cls.snapshot.extractfile(path.as_posix()) as member:
+            return member.read()
+
+    def recaptured(self, path):
+        return json.loads(self.snapshot_bytes(RECAPTURE / path))
 
 
 def token(amount=100,owner=bytes([2])*32,mint=bytes([1])*32):
@@ -65,11 +108,13 @@ class TokenAccountTests(unittest.TestCase):
         with self.assertRaises(VerificationError):bank.decode_clock(data[:32])
 
 
-class OriginalTokenBindingTests(unittest.TestCase):
+class OriginalTokenBindingTests(RecapturedBankTests):
     @classmethod
     def setUpClass(cls):
-        cls.manifest=json.loads((bank.BASE/'solana-rebuild/cpmm-sourcebank-correct/sourcebank.json').read_text())
-        cls.mapping=bank.validate_capture(cls.manifest)[0];cls.slot=cls.manifest['binding']['observed_context_slot']
+        super().setUpClass()
+        manifest = json.loads(cls.snapshot_bytes(RECAPTURE / 'cpmm-sourcebank-correct/sourcebank.json'))
+        cls.mapping, binding, _ = bank.validate_capture(manifest, catalog=cls.catalog)
+        cls.slot = binding['observed_context_slot']
         cls.pd=bank.b58encode(bank.account_bytes(cls.mapping[bank.TOKEN])[4:])
 
     def test_actual_token_payload_is_full_original_ELF(self):
@@ -93,46 +138,53 @@ class OriginalTokenBindingTests(unittest.TestCase):
         with self.assertRaises(VerificationError):bank.program_payload(bank.TOKEN,mapping,self.slot)
 
 @unittest.skipUnless(bank.DEPS.is_dir(), 'workspace-local solders runtime must be acquired for native replay')
-class ActualDeployedSBFReplayTests(unittest.TestCase):
+class ActualDeployedSBFReplayTests(RecapturedBankTests):
     def test_saved_execution_is_verified_by_a_fresh_native_replay(self):
-        base=bank.BASE/'solana-rebuild'
-        manifest=json.loads((base/'cpmm-sourcebank-correct/sourcebank.json').read_text())
-        evidence=json.loads((base/'cpmm-native-execution.json').read_text())
-        self.assertTrue(bank.verify_saved_execution(manifest,evidence)['verified'])
+        manifest = self.recaptured('cpmm-sourcebank-correct/sourcebank.json')
+        evidence = self.recaptured('cpmm-native-execution.json')
+        self.assertTrue(bank.verify_saved_execution(manifest, evidence, catalog=self.catalog)['verified'])
         evidence['cases'][1]['net_recipient_raw_delta']+=1
-        with self.assertRaises(VerificationError):bank.verify_saved_execution(manifest,evidence)
+        with self.assertRaises(VerificationError):
+            bank.verify_saved_execution(manifest, evidence, catalog=self.catalog)
 
     def test_selected_minimum_is_encoded_and_quantities_are_separate(self):
-        base=bank.BASE/'solana-rebuild';manifest=json.loads((base/'cpmm-sourcebank-correct/sourcebank.json').read_text())
-        reference=json.loads((base/'cpmm-native-execution.json').read_text());minimum=reference['cases'][1]['net_recipient_raw_delta']*9950//10000
-        replay=bank.run_native(manifest,minimum_amount_out=minimum)
+        manifest = self.recaptured('cpmm-sourcebank-correct/sourcebank.json')
+        reference = self.recaptured('cpmm-native-execution.json')
+        minimum = reference['cases'][1]['net_recipient_raw_delta'] * 9950 // 10000
+        replay = bank.run_native(manifest, minimum_amount_out=minimum, catalog=self.catalog)
         data=base64.b64decode(replay['cases'][1]['instruction_data_base64'])
         self.assertEqual(int.from_bytes(data[16:24],'little'),minimum)
         quantities=bank.execution_quantities(manifest,replay)
-        self.assertEqual(quantities['pool_gross'],337524356);self.assertEqual(quantities['recipient_token_delta'],337524356)
+        self.assertEqual(quantities['pool_gross'], 70086)
+        self.assertEqual(quantities['recipient_token_delta'], 70086)
         self.assertIsNone(quantities['after_chain_fees'])
 
     def test_three_selected_quantity_ABI_replays_preserve_reference_token_deltas(self):
-        base=bank.BASE/'solana-rebuild'
         for label,folder in [('cpmm','cpmm-sourcebank-correct'),('clmm','clmm-sourcebank'),('orca','orca-sourcebank')]:
             with self.subTest(program=label):
-                manifest=json.loads((base/folder/'sourcebank.json').read_text());reference=json.loads((base/(label+'-native-execution.json')).read_text());pool=manifest['pool'];row=manifest['catalog_row'];block=bank.load_reference(manifest['block'])['response']['result']
+                manifest = self.recaptured(f'{folder}/sourcebank.json')
+                reference = self.recaptured(f'{label}-native-execution.json')
+                pool = manifest['pool']
+                row = manifest['catalog_row']
+                block = bank.load_reference(manifest['block'])['response']['result']
                 selection={'plan_hash':'unit-only-selection-not-normal-Router-evidence','pool':pool['pool'],'program':row['address'],'programdata':row['upgrade']['programdata'],'upgrade_slot':row['upgrade']['slot'],'full_payload_sha256':row['runtime']['sha256'],'sourcebank_slot':reference['clock']['slot'],'blockhash':block['blockhash'],'caller':reference['payer'],'recipient':reference['recipient'],'mint_in':pool['mint_a'],'mint_out':pool['mint_b'],'zero_for_one':True,'amount_in':1000000,'minimum_amount_out':reference['cases'][1]['net_recipient_raw_delta']*9950//10000,'production_instruction_provided':False}
-                replay=bank.replay_selected_quantities(manifest,selection)
+                replay = bank.replay_selected_quantities(manifest, selection, catalog=self.catalog)
                 self.assertTrue(replay['selected_quantities_native_execution_succeeded'])
                 self.assertFalse(replay['production_router_instruction_execution_verified'])
                 self.assertIn('caller-supplied',replay['selection_origin_authority'])
                 self.assertEqual(replay['quantities']['recipient_token_delta'],reference['cases'][1]['net_recipient_raw_delta'])
                 self.assertEqual(replay['execution']['clock'],reference['clock'])
                 bad=copy.deepcopy(selection);bad['sourcebank_slot']+=1
-                with self.assertRaises(VerificationError):bank.replay_selected_quantities(manifest,bad)
+                with self.assertRaises(VerificationError):
+                    bank.replay_selected_quantities(manifest, bad, catalog=self.catalog)
 
     def test_three_actual_programs_replay_offline_with_distinct_net_recipient(self):
-        cases=[('cpmm','cpmm-sourcebank-correct',337524356),('clmm','clmm-sourcebank',90091),('orca','orca-sourcebank',90094)]
+        cases = [('cpmm', 'cpmm-sourcebank-correct', 70086), ('clmm', 'clmm-sourcebank', 70255),
+                 ('orca', 'orca-sourcebank', 70241)]
         for label,folder,expected in cases:
             with self.subTest(program=label):
-                manifest=json.loads((bank.BASE/'solana-rebuild'/folder/'sourcebank.json').read_text())
-                result=bank.run_native(manifest)
+                manifest = self.recaptured(f'{folder}/sourcebank.json')
+                result = bank.run_native(manifest, catalog=self.catalog)
                 self.assertTrue(result['controlled_net_recipient_verified'])
                 self.assertTrue(result['original_token_cpi_observed'])
                 self.assertTrue(result['recipient_is_distinct_from_payer'])
