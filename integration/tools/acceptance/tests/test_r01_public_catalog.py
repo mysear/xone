@@ -13,6 +13,9 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import r01_public_catalog as m
+from r01_fixed_evm_replay import ARCHIVES, BASE, ETHEREUM_ARCHIVE, ETHEREUM_BLOCK, unpack
+from r01_native_catalog_fixtures import ETH_SOURCE, ETH_SOURCE_DIGEST
+from r01_public_catalog_exact_replay import EXACT_CASES, fixture_path
 
 class CatalogTests(unittest.TestCase):
     def test_missing_catalog_is_explicit_failure(self):
@@ -278,23 +281,93 @@ class LargePublicCompilerInputTests(unittest.TestCase):
         self.assertEqual(p.returncode,0,p.stderr)
 
 class PublicSourceReportTests(unittest.TestCase):
-    setUpClass=classmethod(RetainedDeploymentTests.setUpClass.__func__)
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory(prefix='xone-public-source-')
+        cls.addClassCleanup(directory.cleanup)
+        cls.root = Path(directory.name).resolve()
+        compiler_case = 'base-aerodrome-slipstream'
+        compiler_archive, compiler_digest = EXACT_CASES[compiler_case]
+        for name, digest in (
+            (ETHEREUM_ARCHIVE, ARCHIVES[ETHEREUM_ARCHIVE]),
+            (ETH_SOURCE, ETH_SOURCE_DIGEST),
+            (compiler_archive, compiler_digest),
+        ):
+            unpack(BASE / 'evidence' / name, digest, workspace=cls.root)
+
+        node_modules = Path('integration/.runtime/stable-reference/node_modules')
+        (cls.root / node_modules).parent.mkdir(parents=True)
+        (cls.root / node_modules).symlink_to(m.ROOT / node_modules, target_is_directory=True)
+        reports = cls.root / 'integration/artifacts/local'
+        reports.mkdir(parents=True)
+
+        def ref(path):
+            return {'path': path.relative_to(cls.root).as_posix(), 'sha256': m.sha256(path.read_bytes())}
+
+        catalog_root = cls.root / BASE.relative_to(m.ROOT)
+        sources = catalog_root / 'ethereum-source-26511767.QtMdQkte'
+        bundle = m.load_json(sources / 'bundle.json')
+        deployment = next(row for row in bundle['entries'] if row['id'] == 'ethereum-uniswap-v3')
+        source_ref = deployment['factory']['source']
+        source = m.json_blob(cls.root, source_ref)
+        version = source['compilation']['compilerVersion']
+        compiler = next(row for row in bundle['compilers'] if row['version'] == version)
+        compiler_name = f'soljson-v{version}.js'
+        compiler_ref = ref(cls.root / fixture_path(compiler_case) / compiler_name)
+        m.require(compiler_ref['sha256'] == compiler['blob']['sha256'], 'ARCHIVED_COMPILER_PIN')
+        observation = ref(
+            catalog_root / 'evm-continuation-v2' / ETHEREUM_BLOCK /
+            'deployment-capture-l3pkfvwu/1/008-eth_getCode.json'
+        )
+        runtime = m.rpc(cls.root, observation, 'eth_getCode', [source['address'].lower(), hex(bundle['anchor']['height'])])
+        runtime_hash = m.sha256(bytes.fromhex(runtime[2:]))
+        entry = {
+            'id': deployment['id'], 'runtime_observation': observation, 'runtime_sha256': runtime_hash,
+            'source': {'blob': source_ref, 'url': f"https://sourcify.dev/server/v2/contract/1/{source['address']}?fields=all"},
+            'compiler': {**compiler, 'blob': compiler_ref, 'url': f'https://binaries.soliditylang.org/bin/{compiler_name}'},
+        }
+        replayed = m.replay_public_sources(cls.root, [entry])[entry['id']]
+        m.require(replayed['source_rebuild_verified'], replayed)
+        manifest = reports / 'manifest.json'
+        manifest.write_text(json.dumps({'entries': [entry]}))
+        report = reports / 'report.json'
+        report.write_text(json.dumps({'entries': [replayed]}))
+        cls.row = {
+            'id': entry['id'], 'runtime': {'sha256': runtime_hash, 'observation': observation},
+            'public_source_compilation': {
+                'entry_id': entry['id'], 'input_manifest': ref(manifest),
+                'report': ref(report), 'reported_rebuilt': True,
+            },
+        }
+
     def test_public_source_runtime_compiler_settings_and_report_tamper(self):
-        from unittest.mock import patch
-        row=self.rows['ethereum-uniswap-v3'];original=m.json_blob
-        manifest=m.json_blob(self.root,row['public_source_compilation']['input_manifest'])
-        entry=next(e for e in manifest['entries'] if e['id']==row['id'])
-        for change in ['compiler','settings','runtime','report']:
-            def changed(root,ref):
-                d=original(root,ref)
-                if ref==entry['source']['blob']:
-                    if change=='compiler':d['compilation']['compilerVersion']='0.8.19+commit.7dd6d404'
-                    if change=='settings':d['compilation']['compilerSettings']['optimizer']['runs']+=1
-                    if change=='runtime':d['runtimeBytecode']['onchainBytecode']='0x6000'
-                if change=='report' and ref==row['public_source_compilation']['report']:
-                    target=next(r for r in d['entries'] if r['id']==row['id']);target['source_files']['fake.sol']='00'*32
-                return d
-            with self.subTest(change=change),patch.object(m,'json_blob',side_effect=changed),self.assertRaises(m.CatalogError):
+        row = self.row
+        original = m.json_blob
+        entry, baseline = m.preflight_public_source(self.root, row)
+        self.assertTrue(baseline['source_rebuild_verified'])
+        errors = {
+            'compiler': 'PUBLIC_SOURCE_COMPILER_SETTINGS',
+            'settings': 'PUBLIC_SOURCE_COMPILER_SETTINGS',
+            'runtime': 'SOURCE_REPOSITORY_RUNTIME_BINDING',
+            'report': 'PUBLIC_REBUILD_FULL_SOURCE_SETTINGS',
+        }
+        for change, error in errors.items():
+            def changed(root, ref):
+                data = original(root, ref)
+                if ref == entry['source']['blob']:
+                    if change == 'compiler':
+                        data['compilation']['compilerVersion'] = '0.8.19+commit.7dd6d404'
+                    if change == 'settings':
+                        data['compilation']['compilerSettings']['optimizer']['runs'] += 1
+                    if change == 'runtime':
+                        data['runtimeBytecode']['onchainBytecode'] = '0x6000'
+                if change == 'report' and ref == row['public_source_compilation']['report']:
+                    target = next(result for result in data['entries'] if result['id'] == row['id'])
+                    target['source_files']['fake.sol'] = '00' * 32
+                return data
+
+            with self.subTest(change=change), patch.object(m, 'json_blob', side_effect=changed), \
+                    self.assertRaisesRegex(m.CatalogError, error):
                 m.preflight_public_source(self.root,row)
 
 
