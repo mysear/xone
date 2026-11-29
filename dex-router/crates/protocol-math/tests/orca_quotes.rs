@@ -1,9 +1,16 @@
 use xone_domain::{Amount, Pool};
 use xone_protocol_math::orca;
-pub use xone_protocol_math::Swap;
 
 fn pool() -> Pool {
-    serde_json::from_str(include_str!("../../../test/contracts/orca-state.json")).unwrap()
+    let mut pool: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/orca-state.json")).unwrap();
+    let state = pool.orca_whirlpool.as_mut().unwrap();
+    // Keep the generated pool identity and tick-array PDAs. These cases use
+    // shallow liquidity so their fixed amounts cross the intended boundaries.
+    state.liquidity = amount(1_000_000_000);
+    state.fee_growth_global0 = Amount::zero();
+    state.fee_growth_global1 = Amount::zero();
+    pool
 }
 fn amount(n: u64) -> Amount {
     n.to_string().parse().unwrap()
