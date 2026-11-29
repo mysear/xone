@@ -3,7 +3,7 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, meteora, orca, pancake_bsc_lm, pancake_lm, pump_amm, raydium,
+    err, infinity_bin, lfj, meteora, orca, pancake_bsc_lm, pancake_lm, pump, pump_amm, raydium,
     raydium_clmm, slipstream_context, v2_swap, Amount, Pool, Result,
 };
 use xone_routing::Edge;
@@ -45,6 +45,7 @@ enum Scope {
     WithRaydiumClmm,
     WithMeteoraDlmm,
     WithPumpSwap,
+    WithPumpCurve,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -106,6 +107,7 @@ pub fn evaluate<'a>(
             Scope::WithRaydiumClmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CLMM_AT_SNAPSHOT",
             Scope::WithMeteoraDlmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_METEORA_DLMM_AT_SNAPSHOT",
             Scope::WithPumpSwap => "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_SWAP_AT_SNAPSHOT",
+            Scope::WithPumpCurve => "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_CURVE_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -250,6 +252,23 @@ fn step_rate(
     if meteora::supports_profile(&pool.protocol) {
         let (output, input) = meteora_rate(pool.meteora.as_ref()?, zero_for_one)?;
         return Some((output, input, Scope::WithMeteoraDlmm));
+    }
+    if pump::supports_curve_profile(&pool.protocol) {
+        pool.validate().ok()?;
+        let curve = pool.pump.as_ref()?.data(&pool.pool_id, 166).ok()?;
+        let token = meteora::u64_at(&curve, 8);
+        let sol = meteora::u64_at(&curve, 16);
+        if curve[48] != 0 || token == 0 || sol == 0 {
+            return None;
+        }
+        // Settlement moves the virtual reserves monotonically in the trade
+        // direction. The real vault caps and fees can only reduce the fill.
+        let (output, input) = if zero_for_one {
+            (sol, token)
+        } else {
+            (token, sol)
+        };
+        return Some((output.into(), input.into(), Scope::WithPumpCurve));
     }
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {

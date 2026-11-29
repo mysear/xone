@@ -4,7 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, meteora, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 fn data() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/pump-bonding.json")).unwrap()
@@ -70,6 +70,51 @@ fn request(s: &Snapshot, step: &Value) -> Value {
     };
     json!({"chainKey":p.chain_key,"kind":"EXACT_IN","sellToken":a,"buyToken":b,"sellAmount":step["amount"],"caller":p.pump.as_ref().unwrap().user,"recipient":p.pump.as_ref().unwrap().user,"slippageBps":50,"verification":"FAST"})
 }
+
+async fn check_curve_bound(api: &Api, pool: &Pool, path: &str, request: &Value, quote: &Value) {
+    let raw = pool
+        .pump
+        .as_ref()
+        .unwrap()
+        .data(&pool.pool_id, 166)
+        .unwrap();
+    let token = Amount(meteora::u64_at(&raw, 8).into());
+    let sol = Amount(meteora::u64_at(&raw, 16).into());
+    let (out_rate, in_rate) = if request["sellToken"] == pool.token0 {
+        (&sol.0, &token.0)
+    } else {
+        (&token.0, &sol.0)
+    };
+    let amount = |value: &Value| -> Amount { serde_json::from_value(value.clone()).unwrap() };
+    let (objective, limit, gap) = if request["kind"] == "EXACT_OUT" {
+        let cost = amount(&quote["requiredSellAmount"]).0;
+        let target = amount(&request["buyAmount"]).0;
+        let lower = (target * in_rate + (out_rate - 1u8)) / out_rate;
+        let gap = cost - &lower;
+        ("REQUIRED_INPUT_LOWER_BOUND", lower, gap)
+    } else {
+        let output = amount(&quote["grossBuyAmount"]).0;
+        let upper = amount(&request["sellAmount"]).0 * out_rate / in_rate;
+        let gap = &upper - output;
+        ("GROSS_OUTPUT_UPPER_BOUND", upper, gap)
+    };
+    let bound = json!({
+        "scope": "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_CURVE_AT_SNAPSHOT",
+        "objective": objective, "candidatePaths": 1,
+        "limitAtoms": limit.to_string(), "gapAtoms": gap.to_string()
+    });
+    assert_eq!(quote["quality"]["objectiveBound"], bound);
+    let mut request = request.clone();
+    let fields = request.as_object_mut().unwrap();
+    fields.remove("caller");
+    fields.remove("recipient");
+    let (status, estimate) = call(api, path, request).await;
+    assert_eq!(status, StatusCode::OK, "{estimate}");
+    assert_eq!(estimate["estimateOnly"], true);
+    assert_eq!(estimate["grossBuyAmount"], quote["grossBuyAmount"]);
+    assert_eq!(estimate["quality"]["objectiveBound"], bound);
+}
+
 #[tokio::test]
 async fn pump_original_classic_sol_quotes_are_exact_and_complete_curves_are_excluded() {
     let f = data();
@@ -103,6 +148,7 @@ async fn pump_original_classic_sol_quotes_are_exact_and_complete_curves_are_excl
             s["user_token_delta"].as_i64().unwrap()
         };
         assert_eq!(q["grossBuyAmount"], expected.to_string());
+        check_curve_bound(&api, &snapshot.pools[0], "/v1/quote", &req, &q).await;
         assert_eq!(q["verification"]["level"], "INDICATIVE");
         assert!(q["netBuyAmountEstimate"].is_null());
         let mut bad = req;
@@ -140,6 +186,7 @@ async fn pump_exact_token_output_http_preserves_original_sol_limit_and_completio
         assert_eq!(status, StatusCode::OK, "{q}");
         assert_eq!(q["requiredSellAmount"], c["required_input"]);
         assert_eq!(q["grossBuyAmount"], c["target"]);
+        check_curve_bound(&api, p, "/v1/quote-exact-out", &req, &q).await;
         assert_eq!(q["unusedInputBudget"], "0");
         assert_eq!(q["outputSurplus"], "0");
         let (_, e) = call(
@@ -276,6 +323,7 @@ async fn pump_sol_target_http_preserves_ceil_fee_minimum_and_explicit_output_sur
         assert_eq!(status, StatusCode::OK, "{q}");
         assert_eq!(q["grossBuyAmount"], c["actual_output"]);
         assert_eq!(q["requiredSellAmount"], c["required_input"]);
+        check_curve_bound(&api, p, "/v1/quote-exact-out", &req, &q).await;
         let delta = c["actual_output"].as_str().unwrap().parse::<u64>().unwrap()
             - c["target"].as_str().unwrap().parse::<u64>().unwrap();
         assert_eq!(q["outputSurplus"].as_str().unwrap(), delta.to_string());
