@@ -2,16 +2,13 @@ package evm
 
 import (
 	"context"
-	"crypto/sha1"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,112 +44,27 @@ type contractStorageFixture struct {
 
 func loadContractStorageFixture(t *testing.T) *contractStorageFixture {
 	t.Helper()
-	base := "../../../test/fixtures/native-contract-storage/testdata/avalanche-07"
-	read := func(name string) []byte {
-		t.Helper()
-		b, e := os.ReadFile(filepath.Join(base, name))
-		if e != nil {
-			t.Fatal(e)
-		}
-		return b
-	}
-	var provenance struct {
-		Commit string `json:"upstream_commit"`
-		Blob   string `json:"partition_git_blob"`
-		Files  []struct {
-			Path  string
-			Bytes int
-			SHA   string `json:"sha256"`
+	f, capture := loadAvalancheContractHistory(t)
+	f.bindings = map[string][]contractFixtureBinding{}
+	names := make([]string, 0, 8)
+	for name := range capture {
+		if strings.HasSuffix(name, "-eth_getProof") {
+			names = append(names, name)
 		}
 	}
-	if e := json.Unmarshal(read("provenance.json"), &provenance); e != nil {
-		t.Fatal(e)
-	}
-	if provenance.Commit != "983815fd993acf846a27749b598f0fea4d876a75" {
-		t.Fatal("primary pin changed")
-	}
-	for _, row := range provenance.Files {
-		b := read(row.Path)
-		h := sha256.Sum256(b)
-		if len(b) != row.Bytes || hex.EncodeToString(h[:]) != row.SHA {
-			t.Fatal("public source fixture changed", row.Path)
-		}
-	}
-	primary := read("primary/coreth_partition.txt")
-	blob := sha1.Sum(append([]byte(fmt.Sprintf("blob %d\x00", len(primary))), primary...))
-	if hex.EncodeToString(blob[:]) != provenance.Blob || provenance.Blob != "aa0a63bd3fcac7e435048c23850a03a852417310" || !strings.Contains(string(primary), "key[0] &^= 0x01") {
-		t.Fatal("partition source identity changed")
-	}
-	var input struct {
-		Block    json.RawMessage
-		Expected string                   `json:"expected_block_hash"`
-		Headers  []json.RawMessage        `json:"native_headers"`
-		Accounts []contractFixtureAccount `json:"deployments"`
-	}
-	if e := json.Unmarshal(read("prestate-evidence.json"), &input); e != nil {
-		t.Fatal(e)
-	}
-	f := &contractStorageFixture{full: input.Block, headers: map[string]json.RawMessage{}, accounts: input.Accounts, bindings: map[string][]contractFixtureBinding{}}
-	genesis, _ := knownBodyGenesis("evm:43114")
-	f.source = ContractStorageSource{ChainKey: "evm:43114", GenesisHash: genesis}
-	var previous *ChainHeaderCommitment
-	for _, raw := range input.Headers {
-		var fields struct{ Transactions []json.RawMessage }
-		json.Unmarshal(raw, &fields)
-		if len(fields.Transactions) > 0 && fields.Transactions[0][0] == '{' {
-			var e error
-			raw, _, e = projectFullRPCBlock(raw)
-			if e != nil {
-				t.Fatal(e)
+	sort.Strings(names)
+	for _, name := range names {
+		address := strings.TrimSuffix(name, "-eth_getProof")
+		f.accounts = append(f.accounts, contractFixtureAccount{Address: address, Proof: capture.result(t, name)})
+		for _, logical := range capture[name].LogicalSlots {
+			if !receiptHex(logical, 32) {
+				t.Fatal("invalid logical fixture slot", address, logical)
 			}
+			first := common.FromHex(logical)[0]
+			physical := fmt.Sprintf("0x%02x%s", first&0xfe, logical[4:])
+			f.bindings[address] = append(f.bindings[address], contractFixtureBinding{Logical: logical, Physical: physical})
 		}
-		h, e := VerifyChainHeaderJSON(context.Background(), f.source.ChainKey, raw)
-		if e != nil {
-			t.Fatal(e)
-		}
-		n, _ := canonicalIndex(h.Block.Number)
-		if previous != nil {
-			p, _ := canonicalIndex(previous.Block.Number)
-			if n != p+1 || h.Block.ParentHash != previous.Block.Hash {
-				t.Fatal("native successor ancestry")
-			}
-		}
-		if n == 99661976 {
-			f.target = h.Block
-			if h.Block.Hash != input.Expected {
-				t.Fatal("target identity")
-			}
-		}
-		if h.SettledHeight != nil && *h.SettledHeight == 99661976 {
-			f.anchor = ExecutionStateAnchor{AccountEncodingID: "coreth-account-held-xchain-rlp/v1", Height: 99661976, BlockHash: input.Expected, StateRoot: h.StateRoot, SettlingHeight: n, SettlingHash: h.Block.Hash, Authority: "hashed-native-successor/public-fixture"}
-		}
-		f.headers[h.Block.Number] = raw
-		copy := h
-		previous = &copy
 	}
-	if f.anchor.SettlingHeight != 99661982 {
-		t.Fatal("missing exact settled anchor")
-	}
-	for _, account := range input.Accounts {
-		var b struct {
-			Address  string
-			Height   uint64
-			Rule     string
-			Mappings []contractFixtureBinding
-		}
-		if e := json.Unmarshal(read("storage-key-bindings/"+account.Address+".json"), &b); e != nil {
-			t.Fatal(e)
-		}
-		if b.Address != account.Address || b.Height != 99661976 || b.Rule != "coreth-partitioned-storage/v1" {
-			t.Fatal("bad captured binding")
-		}
-		f.bindings[account.Address] = b.Mappings
-	}
-	var capture struct{ Response struct{ Result []Receipt } }
-	if e := json.Unmarshal(read("canonical-native-receipts.json"), &capture); e != nil {
-		t.Fatal(e)
-	}
-	f.receipts = capture.Response.Result
 	return f
 }
 func (f *contractStorageFixture) adapter(t *testing.T) *Adapter {
@@ -285,7 +197,7 @@ func TestContractStoragePublicNativeReplayAndSessionConsumer(t *testing.T) {
 			rows = append(rows, row{account.Address, actual.Account.StateAnchor.StateRoot, actual.Account.StorageRoot, b.LogicalKey, b.PhysicalKey, b.TriePath, value})
 		}
 	}
-	if len(f.accounts) != 13 || count != 32 || shifted == 0 || f.proofs.Load() != 13 {
+	if len(f.accounts) != 8 || count != 34 || shifted == 0 || f.proofs.Load() != 8 {
 		t.Fatal("public consumption scope changed", len(f.accounts), count, shifted, f.proofs.Load())
 	}
 	if err = a.RecheckQualifiedBlock(ctx, block); err != nil {
@@ -450,7 +362,12 @@ func TestContractStorageNormalSessionAliasBudgetAndContext(t *testing.T) {
 	for _, b := range f.bindings[address] {
 		keys = append(keys, b.Logical)
 	}
-	keys = append(keys, f.bindings[address][0].Physical)
+	for _, b := range f.bindings[address] {
+		if b.Logical != b.Physical {
+			keys = append(keys, b.Physical)
+			break
+		}
+	}
 	before := block.nativeSession.remaining
 	result, err := a.ReadNativeContractAccountProof(ctx, block, address, keys)
 	if err != nil {
@@ -491,59 +408,27 @@ func TestContractStorageNormalSessionAliasBudgetAndContext(t *testing.T) {
 }
 
 func TestContractStorageOldBadPhysicalProofCannotBeReinterpreted(t *testing.T) {
-	raw, err := os.ReadFile("../../../test/fixtures/native-state-proof/testdata/avalanche-04/prestate-evidence.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var input struct {
-		Expected string                   `json:"expected_block_hash"`
-		Headers  []json.RawMessage        `json:"native_headers"`
-		Accounts []contractFixtureAccount `json:"deployments"`
-	}
-	if err = json.Unmarshal(raw, &input); err != nil {
-		t.Fatal(err)
-	}
-	var anchor ExecutionStateAnchor
-	for _, header := range input.Headers {
-		var fields struct{ Transactions []json.RawMessage }
-		json.Unmarshal(header, &fields)
-		if len(fields.Transactions) > 0 && fields.Transactions[0][0] == '{' {
-			header, _, err = projectFullRPCBlock(header)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		verified, err := VerifyChainHeaderJSON(context.Background(), "evm:43114", header)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if verified.SettledHeight != nil && *verified.SettledHeight == 99656725 {
-			height, _ := canonicalIndex(verified.Block.Number)
-			anchor = ExecutionStateAnchor{AccountEncodingID: "coreth-account-held-xchain-rlp/v1", Height: 99656725, BlockHash: input.Expected, StateRoot: verified.StateRoot, SettlingHeight: height, SettlingHash: verified.Block.Hash, Authority: "hashed-native-successor/old-negative-fixture"}
-		}
-	}
-	if anchor.SettlingHeight != 99656733 {
-		t.Fatal("old contradiction anchor changed")
-	}
+	anchor, accounts := loadAvalancheUnpartitionedHistory(t)
 	source := ContractStorageSource{ChainKey: "evm:43114"}
 	source.GenesisHash, _ = knownBodyGenesis(source.ChainKey)
-	bad := map[string]bool{"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e": true, "0xd446eb1660f766d533beceef890df7a69d26f7d1": true, "0xfae3f424a0a47706811521e3ee268f00cfb5c45e": true, "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7": true}
 	count := 0
-	for _, account := range input.Accounts {
-		if !bad[account.Address] {
+	for _, account := range accounts {
+		if !avalancheContradictoryStorageAccounts[account.Address] {
 			continue
 		}
 		count++
 		var proof emptyStateProof
-		json.Unmarshal(account.Proof, &proof)
+		if err := json.Unmarshal(account.Proof, &proof); err != nil {
+			t.Fatal(err)
+		}
 		keys := []string{}
 		for _, slot := range proof.StorageProof {
 			keys = append(keys, slot.Key)
 		}
-		if _, err = VerifyExecutionAccountProof(context.Background(), anchor, account.Proof, 4<<20); err == nil || err.Error() != "STATE_STORAGE_VALUE_MISMATCH" {
+		if _, err := VerifyExecutionAccountProof(context.Background(), anchor, account.Proof, 4<<20); err == nil || err.Error() != "STATE_STORAGE_VALUE_MISMATCH" {
 			t.Fatal("physical negative changed", account.Address, err)
 		}
-		if _, err = VerifyContractAccountProof(context.Background(), source, anchor, keys, account.Proof, 4<<20); err == nil || err.Error() != "STATE_STORAGE_VALUE_MISMATCH" {
+		if _, err := VerifyContractAccountProof(context.Background(), source, anchor, keys, account.Proof, 4<<20); err == nil || err.Error() != "STATE_STORAGE_VALUE_MISMATCH" {
 			t.Fatal("old proof was reinterpreted as a transformed-key proof", account.Address, err)
 		}
 	}

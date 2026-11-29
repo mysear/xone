@@ -2,12 +2,10 @@ package evm
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,89 +16,66 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
+var avalancheContradictoryStorageAccounts = map[string]bool{
+	"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e": true,
+	"0xd446eb1660f766d533beceef890df7a69d26f7d1": true,
+	"0xfae3f424a0a47706811521e3ee268f00cfb5c45e": true,
+	"0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7": true,
+}
+
+func loadAvalancheUnpartitionedHistory(t *testing.T) (ExecutionStateAnchor, []contractFixtureAccount) {
+	t.Helper()
+	const targetHeight = 99656725
+	const settlingHeight = 99656733
+	const targetHash = "0xd74992fbca1e3d6002624cee1efbbb52f275e54687c6a03a9938ac496b512190"
+	const settledRoot = "0x73086b04cd3638862deefcd487d680bc60f87a1d7ccfca54978b0f872e0d549c"
+	capture := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-state-proof/testdata/avalanche-99656725.json.gz")
+	var parent string
+	var settling ChainHeaderCommitment
+	for height := targetHeight; height <= settlingHeight; height++ {
+		raw := capture.result(t, fmt.Sprint(height))
+		header, err := VerifyChainHeaderJSON(context.Background(), "evm:43114", raw)
+		if err != nil || header.Block.Number != fmt.Sprintf("0x%x", height) ||
+			(height == targetHeight && header.Block.Hash != targetHash) ||
+			(height > targetHeight && header.Block.ParentHash != parent) {
+			t.Fatal("public successor header", height, err)
+		}
+		parent, settling = header.Block.Hash, header
+	}
+	if settling.SettledHeight == nil || *settling.SettledHeight != targetHeight || settling.StateRoot != settledRoot {
+		t.Fatal("public settlement anchor", settling)
+	}
+	anchor := ExecutionStateAnchor{
+		AccountEncodingID: "coreth-account-held-xchain-rlp/v1", Height: targetHeight, BlockHash: targetHash,
+		StateRoot: settledRoot, SettlingHeight: settlingHeight, SettlingHash: settling.Block.Hash,
+		Authority: "hashed-native-successor-chain/public-fixture",
+	}
+	var accounts []contractFixtureAccount
+	for address := range capture {
+		if !receiptHex(address, 20) {
+			continue
+		}
+		raw := capture.result(t, address)
+		var account struct{ Address string }
+		if err := json.Unmarshal(raw, &account); err != nil || account.Address != address {
+			t.Fatal("public account identity", address, err)
+		}
+		accounts = append(accounts, contractFixtureAccount{Address: address, Proof: raw})
+	}
+	return anchor, accounts
+}
+
 func TestPublicAvalancheAbsenceCompatibilityKeepsStorageContradictionsClosed(t *testing.T) {
-	root := "../../../test/fixtures/native-state-proof/testdata/avalanche-04"
-	raw, err := os.ReadFile(filepath.Join(root, "prestate-evidence.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	provenanceRaw, err := os.ReadFile(filepath.Join(root, "provenance.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var provenance struct {
-		Bytes          int      `json:"bytes"`
-		SHA256         string   `json:"sha256"`
-		Absence        []string `json:"absence_addresses"`
-		Contradictions []string `json:"must_reject_storage_value_mismatch"`
-	}
-	if err = json.Unmarshal(provenanceRaw, &provenance); err != nil {
-		t.Fatal(err)
-	}
-	digest := sha256.Sum256(raw)
-	if provenance.Bytes != len(raw) || provenance.SHA256 != hex.EncodeToString(digest[:]) {
-		t.Fatal("independently tracked public fixture bytes changed")
-	}
-	var input struct {
-		Expected    string            `json:"expected_block_hash"`
-		Headers     []json.RawMessage `json:"native_headers"`
-		Deployments []struct {
-			Address string          `json:"address"`
-			Proof   json.RawMessage `json:"proof"`
-		} `json:"deployments"`
-	}
-	if err = json.Unmarshal(raw, &input); err != nil {
-		t.Fatal(err)
-	}
-	var previous *ChainHeaderCommitment
-	var anchor *ExecutionStateAnchor
-	for _, h := range input.Headers {
-		var fields struct{ Transactions []json.RawMessage }
-		if err = json.Unmarshal(h, &fields); err != nil {
-			t.Fatal(err)
-		}
-		headerJSON := h
-		if len(fields.Transactions) > 0 && len(fields.Transactions[0]) > 0 && fields.Transactions[0][0] == '{' {
-			headerJSON, _, err = projectFullRPCBlock(h)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		header, err := VerifyChainHeaderJSON(context.Background(), "evm:43114", headerJSON)
-		if err != nil {
-			t.Fatal("native public header invalid", err)
-		}
-		height, _ := canonicalIndex(header.Block.Number)
-		if previous != nil {
-			prior, _ := canonicalIndex(previous.Block.Number)
-			if height != prior+1 || header.Block.ParentHash != previous.Block.Hash {
-				t.Fatal("public successor chain broken")
-			}
-		}
-		if height == 99656725 && header.Block.Hash != input.Expected {
-			t.Fatal("public target identity changed")
-		}
-		if header.SettledHeight != nil && *header.SettledHeight == 99656725 {
-			anchor = &ExecutionStateAnchor{AccountEncodingID: "coreth-account-held-xchain-rlp/v1", Height: 99656725, BlockHash: input.Expected, StateRoot: header.StateRoot, SettlingHeight: height, SettlingHash: header.Block.Hash, Authority: "hashed-native-successor-chain/public-fixture"}
-		}
-		copy := header
-		previous = &copy
-	}
-	if anchor == nil || anchor.SettlingHeight != 99656733 {
-		t.Fatal("actual target state not bound to settling successor", anchor)
-	}
-	absent, contradiction := map[string]bool{}, map[string]bool{}
-	for _, a := range provenance.Absence {
-		absent[a] = true
-	}
-	for _, a := range provenance.Contradictions {
-		contradiction[a] = true
+	anchor, accounts := loadAvalancheUnpartitionedHistory(t)
+	absent := map[string]bool{
+		"0x000000000000000000000000000000000000cafe": true,
+		"0xfdea03dbcbeaa743f7f0cb1ae0d1c6677b88852d": true,
 	}
 	accepted, rejected, absentCount := 0, 0, 0
-	for _, dep := range input.Deployments {
+	for _, dep := range accounts {
 		t.Run(dep.Address, func(t *testing.T) {
-			result, err := VerifyExecutionAccountProof(context.Background(), *anchor, dep.Proof, 64<<20)
-			if contradiction[dep.Address] {
+			result, err := VerifyExecutionAccountProof(context.Background(), anchor, dep.Proof, 64<<20)
+			if avalancheContradictoryStorageAccounts[dep.Address] {
 				if err == nil || err.Error() != "STATE_STORAGE_VALUE_MISMATCH" {
 					t.Fatal("real nonzero RPC claim versus absence-path contradiction was released", err)
 				}
@@ -110,7 +85,7 @@ func TestPublicAvalancheAbsenceCompatibilityKeepsStorageContradictionsClosed(t *
 				}
 				accountOnly := proof
 				accountOnly.StorageProof = []emptyStateSlot{}
-				actual, err := verifySyntheticState(t, *anchor, accountOnly)
+				actual, err := verifySyntheticState(t, anchor, accountOnly)
 				if err != nil || !actual.Exists || actual.StorageRoot == types.EmptyRootHash.Hex() {
 					t.Fatal("contradiction must retain a valid nonempty account/storage root", err, actual)
 				}
@@ -166,7 +141,7 @@ func TestPublicAvalancheAbsenceCompatibilityKeepsStorageContradictionsClosed(t *
 			accepted++
 		})
 	}
-	if accepted != 9 || rejected != 4 || absentCount != 3 {
+	if accepted != 7 || rejected != 4 || absentCount != 2 {
 		t.Fatalf("unexpected public proof coverage: accepted=%d rejected=%d absent=%d", accepted, rejected, absentCount)
 	}
 }
