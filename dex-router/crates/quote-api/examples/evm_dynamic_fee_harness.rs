@@ -290,6 +290,9 @@ async fn main() {
     if std::env::var_os("XONE_SHARED_PREFIX_NO_EXECUTOR").is_some() {
         bundle.shared_prefix_executor = None;
     }
+    if std::env::var_os("XONE_SHARED_DAG_NO_EXECUTOR").is_some() {
+        bundle.shared_dag_executor = None;
+    }
     std::fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     let mut config = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),

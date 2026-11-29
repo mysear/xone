@@ -219,22 +219,22 @@ pub(crate) async fn disclose_shared_comparisons(
     response: &mut Value,
 ) -> Result<()> {
     let mut additional_attempts = 0;
-    for prefix in [false, true] {
+    for flow in [SharedFlow::Suffix, SharedFlow::Prefix, SharedFlow::Dag] {
         if let Some(comparison) = compare_shared(
             config,
             backend,
             &selected,
             deadline,
-            prefix,
+            flow,
             additional_attempts,
         )
         .await?
         {
             additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
-            let field = if prefix {
-                "sharedPrefixComparison"
-            } else {
-                "sharedSuffixComparison"
+            let field = match flow {
+                SharedFlow::Suffix => "sharedSuffixComparison",
+                SharedFlow::Prefix => "sharedPrefixComparison",
+                SharedFlow::Dag => "sharedDagComparison",
             };
             response["quality"]["costRanking"][field] = comparison;
         }
@@ -242,32 +242,26 @@ pub(crate) async fn disclose_shared_comparisons(
     backend.check_current_prices()
 }
 
+#[derive(Clone, Copy)]
+enum SharedFlow {
+    Suffix,
+    Prefix,
+    Dag,
+}
+
 async fn compare_shared(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
     selected: &Selection,
     deadline: Instant,
-    prefix: bool,
+    flow: SharedFlow,
     additional_attempts: u64,
 ) -> Result<Option<Value>> {
     let quote = selected.response();
-    let (field, preferred_shared, missing, execution_unavailable, valuation_unavailable) = if prefix
-    {
-        (
-            "sharedPrefix",
-            "SHARED_PREFIX",
-            "SHARED_PREFIX_EXECUTOR_UNAVAILABLE",
-            "SHARED_PREFIX_EXECUTION_UNAVAILABLE",
-            "SHARED_PREFIX_VALUATION_UNAVAILABLE",
-        )
-    } else {
-        (
-            "sharedSuffix",
-            "SHARED_SUFFIX",
-            "SHARED_SUFFIX_EXECUTOR_UNAVAILABLE",
-            "SHARED_SUFFIX_EXECUTION_UNAVAILABLE",
-            "SHARED_SUFFIX_VALUATION_UNAVAILABLE",
-        )
+    let (field, preferred_shared) = match flow {
+        SharedFlow::Prefix => ("sharedPrefix", "SHARED_PREFIX"),
+        SharedFlow::Suffix => ("sharedSuffix", "SHARED_SUFFIX"),
+        SharedFlow::Dag => ("sharedDag", "SHARED_DAG"),
     };
     let candidate = &quote["quality"][field];
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
@@ -275,7 +269,7 @@ async fn compare_shared(
     };
     let ranking = &quote["quality"]["costRanking"];
     let ordered = &ranking["selectedExecution"];
-    let status = |code| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
+    let status = |code: &str| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
     if ordered["verification"]["success"] != true {
         return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
     }
@@ -288,8 +282,8 @@ async fn compare_shared(
     {
         return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
     }
-    let binding = if prefix {
-        backend
+    let binding = match flow {
+        SharedFlow::Prefix => backend
             .shared_prefix_binding(config, selected, candidate_hash)
             .map(|v| {
                 v.map(|v| {
@@ -299,9 +293,8 @@ async fn compare_shared(
                         v.bound.buy_amount,
                     )
                 })
-            })
-    } else {
-        backend
+            }),
+        SharedFlow::Suffix => backend
             .shared_suffix_binding(config, selected, candidate_hash)
             .map(|v| {
                 v.map(|v| {
@@ -311,13 +304,30 @@ async fn compare_shared(
                         v.bound.buy_amount,
                     )
                 })
-            })
+            }),
+        SharedFlow::Dag => backend
+            .shared_dag_binding(config, selected, candidate_hash)
+            .map(|v| {
+                v.map(|v| {
+                    (
+                        v.bound.binding_hash,
+                        v.bound.sell_amount,
+                        v.bound.buy_amount,
+                    )
+                })
+            }),
     };
     let (shared_hash, shared_input, shared_output) = match binding {
         Ok(Some(binding)) => binding,
-        Ok(None) => return Ok(Some(status(missing))),
+        Ok(None) => {
+            return Ok(Some(status(&format!(
+                "{preferred_shared}_EXECUTOR_UNAVAILABLE"
+            ))))
+        }
         Err(e) if e.0 == "EXECUTION_ADAPTER_UNSUPPORTED" => {
-            return Ok(Some(status(missing)));
+            return Ok(Some(status(&format!(
+                "{preferred_shared}_EXECUTOR_UNAVAILABLE"
+            ))));
         }
         Err(e) => return Err(e),
     };
@@ -352,10 +362,10 @@ async fn compare_shared(
     let execution_deadline = deadline.min(
         Instant::now() + Duration::from_millis(config.config.simulation.timeout_ms.min(60_000)),
     );
-    let candidate = if prefix {
-        SharedCandidate::Prefix(candidate_hash.into())
-    } else {
-        SharedCandidate::Suffix(candidate_hash.into())
+    let candidate = match flow {
+        SharedFlow::Prefix => SharedCandidate::Prefix(candidate_hash.into()),
+        SharedFlow::Suffix => SharedCandidate::Suffix(candidate_hash.into()),
+        SharedFlow::Dag => SharedCandidate::Dag(candidate_hash.into()),
     };
     let shared = match backend
         .clone()
@@ -370,7 +380,7 @@ async fn compare_shared(
         Ok(shared) => shared,
         Err(failure) => {
             return Ok(Some(
-                json!({"status":execution_unavailable,"reason":failure.code,"candidateHash":candidate_hash,"attempts":1}),
+                json!({"status":format!("{preferred_shared}_EXECUTION_UNAVAILABLE"),"reason":failure.code,"candidateHash":candidate_hash,"attempts":1}),
             ))
         }
     };
@@ -384,7 +394,7 @@ async fn compare_shared(
     )?
     else {
         return Ok(Some(
-            json!({"status":valuation_unavailable,"candidateHash":candidate_hash,"attempts":1}),
+            json!({"status":format!("{preferred_shared}_VALUATION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1}),
         ));
     };
     let economics = &shared["costs"]["transactionEconomics"];
