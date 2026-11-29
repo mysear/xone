@@ -1,5 +1,6 @@
 use serde_json::Value;
 use xone_domain::{Amount, Pool};
+use xone_optimizer::constant_product_bound::{evaluate, Objective};
 use xone_optimizer::exact_out::{evaluate_allocation, optimize, ExactOutProposal};
 use xone_optimizer::OptimizationLimits;
 use xone_routing::{Edge, Funds};
@@ -67,6 +68,17 @@ fn slipstream_ordered_exact_output_allocations_recompute_reused_physical_pool() 
         assert_eq!(a.required_input.0, expected);
         assert_eq!(a.target_output, target);
         assert_eq!(a.routes.len(), 2);
+        let bound = evaluate(
+            std::slice::from_ref(&p),
+            proposals.iter().map(|proposal| proposal.edges.as_slice()),
+            Objective::ExactOut {
+                output: &target,
+                selected_input: &a.required_input,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(serde_json::to_value(bound).unwrap()["candidatePaths"], 2);
         let first = &a.routes[0];
         let isolated = xone_protocol_math_indirect(&p, &e, &first.amount_out, funds);
         assert_eq!(isolated, first.amount_in);

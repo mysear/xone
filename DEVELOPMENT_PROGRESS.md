@@ -685,6 +685,7 @@
 - Pancake V2 ExactIn 使用固定费率 25/10,000 和同方向储备变化计算保留路径的毛输出上界与差距。两池、双向、输入 1–100 的整数拆分穷举通过。无地址估算复用同一金额界计算，只有覆盖全部保留路径时才披露。定向优化器 3 项及正常 HTTP 测试 12 项通过。Pancake V2 的 ExactOut 尚未开放。[金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs)
 - Aerodrome V2 和 Velodrome V2 波动池接入 ExactIn 路径上界。费用按输入整数向下取整，小额交易可能免扣费用，因此上界使用未折费的储备比。两个协议的双向定向回归覆盖费用舍成零的边界，优化器 4 项和正常 HTTP 12 项通过。稳定池仍保留独立定价模型。[金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs)
 - Uniswap V3 和 Pancake V3 标准池接入 ExactIn 毛输出上界与 ExactOut 输入下界。按固定快照的平方价格和费率聚合多跳边际率，共享池方向相反时省略金额界。两个协议双向验证非零起始 tick、小额及跨初始化 tick。正常 HTTP 核对原合约 ExactOut 向量、两跳和拆单，含 14 项 HTTP 与 5 项金额界回归。[金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs)
+- Aerodrome Slipstream 接入 ExactIn 毛输出上界与 ExactOut 输入下界。按曲线快照的未扣费边际率覆盖随调用方和状态变化的非负费用。18 组原合约 ExactOut 向量覆盖双向报价，对应的无地址 ExactIn 估算也独立核对上界和差距。同池顺序拆单回归及既有 5 项金额界回归通过。[HTTP 验收](dex-router/crates/quote-api/tests/slipstream_exact_out.rs)
 
 ### I9 上线前基础设施
 
