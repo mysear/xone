@@ -343,25 +343,30 @@ pub fn evaluate_path_context(
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
+        let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
+        let curve_single_pool = curve
+            && (funds.is_some()
+                || matches!(
+                    pool.protocol.as_str(),
+                    "curve-plain2-basic" | "curve-metausd-direct"
+                ));
         // The callback-funded CL templates have only been admitted for one
         // physical pool. It cannot silently become a V2 or mixed multi-hop route.
-        let single_pool_evm =
-            matches!(
-                pool.protocol.as_str(),
-                "pancake-infinity-bin"
-                    | "uniswap-v4"
-                    | "pancake-infinity-cl"
-                    | "balancer-v2-stable2"
-                    | "balancer-v2-weighted2-equal"
-                    | "balancer-v2-weighted2-static"
-                    | "balancer-v2-weighted-multi"
-                    | "balancer-v2-managed-snapshot"
-                    | "balancer-v2-managed-fees"
-                    | "balancer-v2-composable-regular"
-                    | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
-                    | "curve-plain2-basic"
-                    | "curve-metausd-direct"
-            ) || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
+        let single_pool_evm = matches!(
+            pool.protocol.as_str(),
+            "pancake-infinity-bin"
+                | "uniswap-v4"
+                | "pancake-infinity-cl"
+                | "balancer-v2-stable2"
+                | "balancer-v2-weighted2-equal"
+                | "balancer-v2-weighted2-static"
+                | "balancer-v2-weighted-multi"
+                | "balancer-v2-managed-snapshot"
+                | "balancer-v2-managed-fees"
+                | "balancer-v2-composable-regular"
+                | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
+        ) || curve_single_pool
+            || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
             || xone_protocol_math::raydium_clmm::supports_profile(&pool.protocol)
             || xone_protocol_math::orca::supports_profile(&pool.protocol)
@@ -391,7 +396,7 @@ pub fn evaluate_path_context(
                     "uniswap-v4" | "pancake-infinity-cl" | "pancake-infinity-bin"
                 ) {
                     "EXACT_OUT_SINGLETON_SINGLE_POOL_ONLY"
-                } else if pool.protocol == "curve-plain2-basic" {
+                } else if curve {
                     "EXACT_OUT_CURVE_SINGLE_POOL_ONLY"
                 } else {
                     "EXACT_OUT_BALANCER_SINGLE_POOL_ONLY"
@@ -454,10 +459,7 @@ pub fn evaluate_path_context(
                 .vault
         } else if let Some(state) = &pool.weighted {
             &state.vault
-        } else if matches!(
-            pool.protocol.as_str(),
-            "curve-metausd-direct" | "curve-plain2-basic"
-        ) {
+        } else if curve && edges.len() == 1 {
             &pool.pool_id
         } else if let Some(state) = &pool.multi_asset {
             &state.vault

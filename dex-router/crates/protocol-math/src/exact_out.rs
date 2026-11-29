@@ -17,6 +17,7 @@ pub struct ExactOutSwap {
 pub fn supports_protocol(protocol: &str) -> bool {
     if crate::managed_v2_pool::supports_regular_exact_out(protocol)
         || crate::singleton::supports_exact_out(protocol)
+        || xone_domain::protocols::curve_exact_out(protocol)
         || matches!(
             protocol,
             "pancake-infinity-bin"
@@ -28,11 +29,6 @@ pub fn supports_protocol(protocol: &str) -> bool {
                 | "balancer-v2-managed-fees"
                 | "balancer-v2-composable-regular"
                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
-                | "curve-plain2-basic"
-                | "curve-plain3-basic"
-                | "curve-plain4-basic"
-                | "curve-metausd-direct"
-                | "curve-stableswap-ng"
         )
     {
         return true;

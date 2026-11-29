@@ -255,3 +255,116 @@ async fn curve_plain2_http_estimates_exact_out_in_both_directions() {
         assert_eq!(estimate["routes"][0]["edges"][0]["pool_id"], pool.pool_id);
     }
 }
+
+#[tokio::test]
+async fn curve_multicoin_exact_out_quote_binds_the_pool_and_input_coin() {
+    let (api, mut snapshot) = setup();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/curve-multi-quotes.json"
+    ))
+    .unwrap();
+    let ng: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/curve-ng-service-state.json"
+    ))
+    .unwrap();
+    let ng_case = ng["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| {
+            let original = &case["original"];
+            original["index_in"]
+                .as_u64()
+                .is_some_and(|index| index >= 2)
+                && original["expected"]["amount_out"]
+                    .as_str()
+                    .is_some_and(|amount| amount != "0")
+        })
+        .unwrap();
+
+    for (protocol, model) in [
+        ("curve-plain3-basic", "Plain3Basic"),
+        ("curve-plain4-basic", "Plain4Basic"),
+        ("curve-stableswap-ng", ""),
+    ] {
+        let (pool, sample) = if model.is_empty() {
+            let pool: Pool = serde_json::from_value(ng_case["pool"].clone()).unwrap();
+            let state = pool
+                .multi_asset
+                .as_ref()
+                .unwrap()
+                .curve_ng
+                .as_ref()
+                .unwrap();
+            snapshot.reference.block.number_or_slot = state.block_number;
+            snapshot.reference.block.hash = state.block_hash.clone();
+            snapshot.reference.block.timestamp_ms = state.timestamp * 1000;
+            (pool, &ng_case["original"])
+        } else {
+            let sample = cases["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| {
+                    case["model"] == model
+                        && case["index_in"] == 2
+                        && case["expected"]["amount_out"]
+                            .as_str()
+                            .is_some_and(|amount| amount != "0")
+                })
+                .unwrap();
+            let digest = "a".repeat(64);
+            let assets: Vec<_> = sample["balances"].as_array().unwrap().iter()
+                .zip(sample["rates"].as_array().unwrap())
+                .enumerate().map(|(index, (balance, scaling))| {
+                    json!({"token":format!("0x{:040x}", index + 1),"balance":balance,"scaling":scaling,"code_sha256":digest})
+                }).collect();
+            let pool: Pool = serde_json::from_value(json!({
+                "chain_key":"evm:31337","pool_id":"0x000000000000000000000000000000000000000f",
+                "protocol":protocol,"adapter_version":format!("{protocol}/factory-1"),"token_behavior":"standard",
+                "token0":assets[0]["token"],"token1":assets[1]["token"],"reserve0":assets[0]["balance"],"reserve1":assets[1]["balance"],
+                "fee_numerator":sample["fee"].as_str().unwrap().parse::<u64>().unwrap(),"fee_denominator":10_000_000_000u64,
+                "multi_asset":{"assets":assets,"code_sha256":digest,"vault":"","vault_code_sha256":"","pool_id":"","weights":[],
+                    "amplification":sample["amp"],"admin_fee":5_000_000_000u64}
+            })).unwrap();
+            (pool, sample)
+        };
+        let pair = tokens(
+            &pool,
+            sample["index_in"].as_u64().unwrap() as usize,
+            sample["index_out"].as_u64().unwrap() as usize,
+        );
+        install(&api, &mut snapshot, vec![pool.clone()]);
+        let target = &sample["expected"]["amount_out"];
+        let (status, quote) = call(
+            &api,
+            "/v1/quote-exact-out",
+            request(&pair, target, sample["input"].clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{protocol}: {quote}");
+        assert_eq!(quote["grossBuyAmount"], *target);
+        let mut plan: xone_execution_plan::exact_out::ExactOutPlan = serde_json::from_value(
+            call(
+                &api,
+                &format!(
+                    "/internal/quotes/{}/evidence",
+                    quote["quoteId"].as_str().unwrap()
+                ),
+                Value::Null,
+            )
+            .await
+            .1["execution_plan"]
+                .clone(),
+        )
+        .unwrap();
+        xone_execution_plan::exact_out::verify(&plan).unwrap();
+        assert_eq!(
+            plan.allocation.routes[0].edges[0].from_token.as_deref(),
+            Some(pair[0].as_str())
+        );
+        assert_eq!(plan.allocation.routes[0].factory, pool.pool_id);
+        plan.allocation.routes[0].factory = pair[0].clone();
+        assert!(xone_execution_plan::exact_out::verify(&plan).is_err());
+    }
+}
