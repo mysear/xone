@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "state": "LOCAL_RECOVERY_PROCESS_SCOPE_VERIFIED",
+  "passed": true,
+  "all_requested_features_complete": false,
+  "production_ready": false,
+  "authority": "controlled single-pool RPC with empty blocks; actual PG/Kafka and normal Go/quote binaries",
+  "source_tree_sha256": "2cc058c820a02469e6b1478ffea4ee5cdf1f61d7846ad56ab755b3e25ecb91e4",
+  "started_at_unix_ms": 1795892473635,
+  "hours_are_height_gap_equivalents": true,
+  "cases": [],
+  "binary_sha256": {
+    "chain-parser-go/bin/chain-parser-go": "d43ac0af7c26fb7375b93a7291f02262d7397d573cfd789275b356167c33e6e0",
+    "dex-router/target/debug/dex-router": "d4ce76904696c754d7cb89c34918354a58382c0bf2fda1556738b90a4987de25"
+  },
+  "runner_sha256": "7c0404ec2ab05c5ed876d48aa0262dc87f40bc8df5e6b8c1eb95efefd1568525",
+  "planned_offline_seconds": 86400,
+  "all_services_stopped_at_unix_ms": 1795892495371,
+  "retention": {
+    "expired_cursor": 3,
+    "restored_cursor": 11,
+    "low_watermark_before": 0,
+    "low_watermark_after": 8,
+    "old_height": 100,
+    "current_height": 7300,
+    "followed_height": 7301,
+    "history_gaps": [
+      {
+        "from": 1,
+        "to": 99,
+        "reason": "HEAD_FIRST_HISTORY_DECOUPLED"
+      },
+      {
+        "from": 101,
+        "to": 7299,
+        "reason": "HEAD_FIRST_HISTORY_DECOUPLED"
+      }
+    ],
+    "online_generation": 2,
+    "history_paused": true,
+    "wallclock_downtime_simulated": false,
+    "requested_offline_ms": 86400000,
+    "observed_offline_ms": 86400021,
+    "first_qualified_scope_ms": 11358,
+    "first_successful_quote_ms": 11393,
+    "quote_verification": "INDICATIVE",
+    "first_verified_quote_ms": null,
+    "router_startup_timing": {
+      "first_qualified_snapshot_ms": 11474,
+      "first_quote_generation": 2,
+      "first_successful_quote_ms": 11523,
+      "first_verified_quote_generation": null,
+      "first_verified_quote_ms": null,
+      "history_blocks_readiness": false,
+      "last_qualified_pool_count": 1,
+      "observed": true,
+      "online_generation": 2,
+      "timing_origin": "quote_api_created"
+    },
+    "verified_quote_attempt": {
+      "http_status": 422,
+      "error": "INDEPENDENT_SIMULATION_UNAVAILABLE"
+    },
+    "stale_primary_head_reads": 7
+  },
+  "metrics_observation": "xone_first_qualified_snapshot_seconds{chain=\"evm:31337\"} 11.474\nxone_first_successful_quote_seconds{chain=\"evm:31337\"} 11.523\nxone_last_qualified_scope_pool_count{chain=\"evm:31337\"} 1\nxone_simulation_started_total 0\nxone_simulation_success_total 0\nxone_simulation_failed_total 0\nxone_simulation_busy_total 0\nxone_quote_requests_total 4\nxone_quote_success_total 2\nxone_quote_failed_total 2\nxone_quote_rate_limited_total 0\nxone_log_dropped_total 0\n",
+  "completed_at_unix_ms": 1795978927133
+}
