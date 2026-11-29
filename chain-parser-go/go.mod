@@ -81,6 +81,7 @@ require (
 )
 
 require (
+	github.com/deckarep/golang-set/v2 v2.6.0 // indirect
 	github.com/kilic/bls12-381 v0.1.0 // indirect
 	github.com/protolambda/bls12-381-util v0.1.0 // indirect
 	github.com/protolambda/zrnt v0.34.1 // indirect

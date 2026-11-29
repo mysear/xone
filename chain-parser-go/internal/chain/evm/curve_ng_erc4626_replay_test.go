@@ -155,6 +155,7 @@ func TestCurveNGMainnetErc4626MinedExchange(t *testing.T) {
 	if rateCalls != 1 {
 		t.Fatal("missing unique in-transaction conversion")
 	}
+	replayCurveNGMinedEVM(t, ctx, adapter.Client, tracer, body, receipts, receipt)
 	evidence := struct {
 		Parent    string        `json:"parent_protobuf_hex"`
 		After     string        `json:"after_protobuf_hex"`
