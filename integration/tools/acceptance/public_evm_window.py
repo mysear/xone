@@ -143,6 +143,8 @@ def state_witness(chain):
         scope = copy.deepcopy(chain)
         scope['rpc_urls'] = [secondary] if witness in (primary, secondary) else [secondary, witness]
         scope['pools'][0]['v3']['tick_read_batch_size'] = batch_size
+        if chain['key'] == 'evm:8453':
+            scope['pools'][0]['v3']['base_multicall_witness'] = True
         return scope
     urls = [BSC_STATE_WITNESS, secondary] if chain['key'] == 'evm:56' and BSC_STATE_WITNESS != primary else [secondary]
     return dict(chain, rpc_urls=urls)

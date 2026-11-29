@@ -22,6 +22,9 @@ from current_v2_evidence import pairs
 ROOT = Path(__file__).resolve().parents[3]
 SOL_BLOCK = {"commitment": "finalized", "transactionDetails": "none", "rewards": False,
              "maxSupportedTransactionVersion": 0}
+BASE_MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11"
+BASE_MULTICALL3_SHA256 = "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"
+BASE_MULTICALL3_TICK_LIMIT = 64
 
 
 def rpc(url, method, params):
@@ -94,6 +97,26 @@ def decode_abi_words(raw, selector, count):
     return [int(raw[i:i+64], 16) for i in range(2, len(raw), 64)]
 
 
+def base_multicall_v3_ticks(url, pool, height, selectors):
+    # aggregate((address,bytes)[]) returns the execution height and bytes[] in order.
+    count = len(selectors)
+    offsets = ''.join(f'{32 * (count + 5 * index):064x}' for index in range(count))
+    calls = ''.join(f'{int(pool, 16):064x}{64:064x}{36:064x}{selector[2:]:0<128}' for selector in selectors)
+    data = f'0x252dba42{32:064x}{count:064x}{offsets}{calls}'
+    raw = rpc(url, 'eth_call', [dict(to=BASE_MULTICALL3, data=data), height])
+    values = decode_abi_words(raw, 'Multicall3 aggregate', 3 + 10 * count)
+    if values[:3] != [int(height, 16), 64, count]:
+        raise RuntimeError('invalid V3 Multicall3 execution height or result count')
+    answers = []
+    for index in range(count):
+        offset = count + 9 * index
+        start = 3 + offset
+        if values[3 + index] != 32 * offset or values[start] != 256:
+            raise RuntimeError('invalid V3 Multicall3 tick result layout')
+        answers.append(values[start+1:start+9])
+    return answers
+
+
 def v3_tick_state(url, pool, height, tick, config):
     spacing, = abi_words(url, pool, "0xd0c93a7c", height, 1)
     if not 0 < spacing < 16384:
@@ -111,10 +134,20 @@ def v3_tick_state(url, pool, height, tick, config):
         indices.extend((pos * 256 + bit) * spacing for bit in range(256) if bitmap & (1 << bit))
     if len(indices) > config["max_initialized_ticks"] or any(not -887272 <= index <= 887272 for index in indices):
         raise RuntimeError("invalid V3 initialized tick coverage")
+    multicall = config.get('base_multicall_witness', False) and bool(indices)
+    if multicall:
+        code = rpc(url, 'eth_getCode', [BASE_MULTICALL3, height])
+        if not isinstance(code, str) or not re.fullmatch(r'0x(?:[0-9a-fA-F]{2})+', code):
+            raise RuntimeError('missing Base Multicall3 runtime')
+        if hashlib.sha256(bytes.fromhex(code[2:])).hexdigest() != BASE_MULTICALL3_SHA256:
+            raise RuntimeError('Base Multicall3 runtime differs')
+        batch_size = BASE_MULTICALL3_TICK_LIMIT
     for offset in range(0, len(indices), batch_size):
         group = indices[offset:offset+batch_size]
         selectors = ["0xf30dba93" + f"{index % (1 << 256):064x}" for index in group]
-        if len(group) == 1:
+        if multicall:
+            answers = base_multicall_v3_ticks(url, pool, height, selectors)
+        elif len(group) == 1:
             answers = [abi_words(url, pool, selectors[0], height, 8)]
         else:
             requests = [dict(id=i, jsonrpc="2.0", method="eth_call", params=[dict(to=pool, data=selector), height])

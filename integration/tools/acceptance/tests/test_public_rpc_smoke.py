@@ -100,6 +100,46 @@ class PublicPoolProbe(unittest.TestCase):
                 smoke.check_public_pool(self.target)
             self.assertEqual(set(self.servers), {self.target["rpc_urls"][0]})
 
+    def test_base_v3_multicall_binds_runtime_height_and_order(self):
+        url, _ = self.target['rpc_urls']
+        pool = self.pool['pool']
+        seen = []
+        reply = [100, 64, 2, 64, 352, 256, 60, 3, 0, 0, 0, 0, 0, 1,
+                 256, 70, (1 << 256) - 7, 0, 0, 0, 0, 0, 1]
+
+        def rpc(endpoint, method, params):
+            self.assertEqual(endpoint, url)
+            if method == 'eth_getCode':
+                self.assertEqual(params, [smoke.BASE_MULTICALL3, '0x64'])
+                return '0x6000'
+            if params[0]['to'] != smoke.BASE_MULTICALL3:
+                return self.rpc(endpoint, method, params)
+            call, height = params
+            self.assertEqual((method, height), ('eth_call', '0x64'))
+            self.assertTrue(call['data'].startswith('0x252dba42'))
+            body = smoke.decode_abi_words('0x' + call['data'][10:], 'aggregate input', 14)
+            self.assertEqual(body[:4], [32, 2, 64, 224])
+            for offset, tick in ((4, -6), (9, -3)):
+                self.assertEqual(body[offset:offset+3], [int(pool, 16), 64, 36])
+                encoded = ''.join(f'{word:064x}' for word in body[offset+3:offset+5])
+                self.assertEqual(encoded, 'f30dba93' + f'{tick % (1 << 256):064x}' + '0'*56)
+            seen.append(call['data'])
+            return '0x' + ''.join(f'{word:064x}' for word in reply)
+
+        config = dict(tick_word_radius=0, tick_read_batch_size=1, max_initialized_ticks=256,
+                      base_multicall_witness=True)
+        with patch.object(smoke, 'rpc', rpc):
+            with self.assertRaisesRegex(RuntimeError, 'runtime differs'):
+                smoke.v3_tick_state(url, pool, '0x64', -3, config)
+            self.assertFalse(seen)
+            with patch.object(smoke, 'BASE_MULTICALL3_SHA256', self.pool['runtime_sha256']):
+                ticks = smoke.v3_tick_state(url, pool, '0x64', -3, config)['ticks']
+                self.assertEqual([tick['liquidity_net'] for tick in ticks], ['3', '-7'])
+                self.assertEqual(len(seen), 1)
+                reply[0] += 1
+                with self.assertRaisesRegex(RuntimeError, 'execution height'):
+                    smoke.v3_tick_state(url, pool, '0x64', -3, config)
+
     def test_fallback_rechecks_identity_and_reads_state_from_the_responding_provider(self):
         self.change = "offline"
         with patch.object(smoke, "rpc", self.rpc):
