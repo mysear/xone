@@ -302,6 +302,7 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
             recipient: pool.token1.clone(),
             slippage_bps: 50,
             verification: "FAST".into(),
+            state_policy: None,
             constraints: None,
         })
         .await

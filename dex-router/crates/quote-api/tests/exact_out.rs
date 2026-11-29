@@ -39,6 +39,11 @@ fn api(s: &Snapshot) -> Api {
     api_with_cost(s, "0")
 }
 fn api_with_cost(s: &Snapshot, cost: &str) -> Api {
+    let api = Api::new(config_with_cost(cost)).unwrap();
+    api.replica.install_baseline(s.clone()).unwrap();
+    api
+}
+fn config_with_cost(cost: &str) -> xone_config::ConfigSnapshot {
     let mut c = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
         "dex-router",
@@ -53,9 +58,7 @@ fn api_with_cost(s: &Snapshot, cost: &str) -> Api {
     c.config.routing.max_expansions = 10000;
     c.config.routing.max_candidates = 10;
     c.config.api.quote_timeout_ms = 10000;
-    let api = Api::new(c).unwrap();
-    api.replica.install_baseline(s.clone()).unwrap();
-    api
+    c
 }
 fn request(f: &Value) -> Value {
     json!({"chainKey":"evm:31337", "kind":"EXACT_OUT", "sellToken": f["grid"]["paths"][0][0],
@@ -86,6 +89,120 @@ async fn call(
     let value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
     (code, value)
+}
+
+#[tokio::test]
+async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
+    use std::sync::{Arc, Mutex};
+
+    let f = data();
+    let snapshot = source(&f);
+    let bank = snapshot.reference.clone();
+    let observation = Arc::new(Mutex::new(json!({
+        "snapshotRef": bank,
+        "observedHead": bank.block,
+    })));
+    let body = observation.clone();
+    let source_auth = "state-policy-owner-test-credential";
+    let owner = axum::Router::new().route(
+        "/internal/chains/evm:31337/quote-head",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let body = body.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {source_auth}"));
+                let mut value = body.lock().unwrap().clone();
+                if value.get("observedAtMs").is_none() {
+                    value["observedAtMs"] = json!(std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64);
+                }
+                axum::Json(value)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+    let mut config = config_with_cost("0");
+    config.config.journal.source_urls = vec![source_url.clone()];
+    config
+        .config
+        .journal
+        .source_auth_tokens
+        .insert(source_url, source_auth.into());
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+
+    let exact_out = request(&f);
+    let exact_in = json!({
+        "chainKey": exact_out["chainKey"], "kind": "EXACT_IN",
+        "sellToken": exact_out["sellToken"], "buyToken": exact_out["buyToken"],
+        "sellAmount": f["grid"]["best_required_input"], "caller": exact_out["caller"],
+        "recipient": exact_out["recipient"], "slippageBps": 50, "verification": "FAST",
+    });
+    let same = observation.lock().unwrap().clone();
+    let mut ahead = same.clone();
+    ahead["observedHead"]["number_or_slot"] = json!(bank.block.number_or_slot + 1);
+    ahead["observedHead"]["hash"] = json!(format!("0x{}", "ab".repeat(32)));
+    ahead["observedHead"]["parent_hash"] = json!(bank.block.hash);
+
+    for (url, body) in [("/v1/quote", exact_in), ("/v1/quote-exact-out", exact_out)] {
+        for estimate in [false, true] {
+            let mut request = body.clone();
+            if estimate {
+                let fields = request.as_object_mut().unwrap();
+                fields.remove("caller");
+                fields.remove("recipient");
+            }
+            *observation.lock().unwrap() = same.clone();
+            let (status, legacy) = call(&api, "POST", url, request.clone(), true).await;
+            assert_eq!(status, StatusCode::OK, "{legacy}");
+            assert!(legacy.get("statePolicy").is_none());
+
+            request["statePolicy"] = json!({"consistency": "HEAD", "maxAgeBlocks": 0});
+            let (status, exact) = call(&api, "POST", url, request.clone(), true).await;
+            assert_eq!(status, StatusCode::OK, "{exact}");
+            assert_eq!(exact["grossBuyAmount"], legacy["grossBuyAmount"]);
+            assert_eq!(exact["statePolicy"], request["statePolicy"]);
+            assert_eq!(exact["stateAgeBlocks"], 0);
+            assert_eq!(exact["observedHead"], same["observedHead"]);
+
+            *observation.lock().unwrap() = ahead.clone();
+            let (status, old) = call(&api, "POST", url, request.clone(), true).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{old}");
+            assert_eq!(old["error"], "STATE_TOO_OLD");
+
+            request["statePolicy"]["maxAgeBlocks"] = json!(1);
+            let (status, boundary) = call(&api, "POST", url, request.clone(), true).await;
+            assert_eq!(status, StatusCode::OK, "{boundary}");
+            assert_eq!(boundary["stateAgeBlocks"], 1);
+            assert_eq!(boundary["observedHead"], ahead["observedHead"]);
+            if !estimate {
+                assert_ne!(exact["requestHash"], boundary["requestHash"]);
+            }
+
+            for invalid in [
+                ("canonical_epoch", json!(bank.canonical_epoch + 1)),
+                ("online_generation", json!(bank.online_generation + 1)),
+                ("writer_epoch", json!(bank.writer_epoch + 1)),
+            ] {
+                let mut wrong = ahead.clone();
+                wrong["snapshotRef"][invalid.0] = invalid.1;
+                *observation.lock().unwrap() = wrong;
+                let (status, rejected) = call(&api, "POST", url, request.clone(), true).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{rejected}");
+                assert_eq!(rejected["error"], "QUOTE_HEAD_UNAVAILABLE");
+            }
+            let mut stale = ahead.clone();
+            stale["observedAtMs"] = json!(1);
+            *observation.lock().unwrap() = stale;
+            let (status, rejected) = call(&api, "POST", url, request, true).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{rejected}");
+            assert_eq!(rejected["error"], "QUOTE_HEAD_UNAVAILABLE");
+        }
+    }
+    server.abort();
 }
 
 #[tokio::test]

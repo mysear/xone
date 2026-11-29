@@ -27,6 +27,7 @@ pub(super) struct Estimate {
     sell_token: String,
     buy_token: String,
     constraints: Option<Constraints>,
+    state_policy: Option<StatePolicy>,
     amounts: Amounts,
 }
 
@@ -37,6 +38,7 @@ impl From<QuoteRequest> for Estimate {
             sell_token: request.sell_token,
             buy_token: request.buy_token,
             constraints: request.constraints,
+            state_policy: request.state_policy,
             amounts: Amounts::ExactIn {
                 sell: request.sell_amount,
             },
@@ -51,6 +53,7 @@ impl From<ExactOutRequest> for Estimate {
             sell_token: request.sell_token,
             buy_token: request.buy_token,
             constraints: request.constraints,
+            state_policy: request.state_policy,
             amounts: Amounts::ExactOut {
                 buy: request.buy_amount,
                 max_sell: request.max_sell_amount,
@@ -60,7 +63,7 @@ impl From<ExactOutRequest> for Estimate {
 }
 
 impl Api {
-    pub(super) async fn estimate(&self, request: Estimate) -> Result<Value> {
+    pub(super) async fn estimate(&self, mut request: Estimate) -> Result<Value> {
         let view = self.replica.view(&request.chain)?;
         self.check_view(&view)?;
         let routing = &self.config.config.routing;
@@ -96,16 +99,19 @@ impl Api {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let worker_view = view.clone();
+        let policy = request.state_policy.take();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             calculate(request, &worker_view, budget, limits, &cancelled, deadline)
         });
-        let response =
+        let mut response =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
                 .await
                 .map_err(|_| err("BUDGET_EXHAUSTED"))?
                 .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
+        self.apply_state_policy(&view, policy.as_ref(), deadline, &mut response)
+            .await?;
         Ok(response)
     }
 }

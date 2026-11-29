@@ -20,6 +20,7 @@ import (
 type startupRPC struct {
 	broken        atomic.Bool
 	nextFinalized atomic.Uint64
+	nextLatest    atomic.Uint64
 	identityReads atomic.Int64
 	stateReads    atomic.Int64
 	onIdentity    func()
@@ -79,6 +80,10 @@ func startupRPCChain(t *testing.T, base config.Chain, id uint64, fault string) (
 			height := uint64(100)
 			if tag == "finalized" {
 				if next := node.nextFinalized.Swap(0); next != 0 {
+					height = next
+				}
+			} else if tag == "latest" {
+				if next := node.nextLatest.Swap(0); next != 0 {
 					height = next
 				}
 			} else if strings.HasPrefix(tag, "0x") {

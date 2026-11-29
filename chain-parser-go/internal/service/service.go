@@ -710,6 +710,7 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/chains/{chain}/ensure-pool-scope", s.ensurePoolScope)
 	mux.HandleFunc("GET /internal/chains/{chain}/source-status", s.runtimeSourceStatus)
+	mux.HandleFunc("GET /internal/chains/{chain}/quote-head", s.quoteHead)
 	if s.rawMaintenance != nil {
 		mux.Handle("/internal/chains/", s.rawMaintenance.Handler())
 	}

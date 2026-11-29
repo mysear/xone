@@ -15,6 +15,56 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+func TestQuoteHeadUsesIndependentLatestAndRequiresActiveOwner(t *testing.T) {
+	cfg := startupIsolationConfig(t)
+	cfg.Token = "quote-head-fixture"
+	ch, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")
+	ch.Confirmation = "finalized"
+	cfg.Config.Chains[0] = ch
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	store := s.stores[ch.Key]
+	bank, ready := store.CurrentReference()
+	if !ready {
+		t.Fatal("missing baseline")
+	}
+	read := func(token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest("GET", "/internal/chains/"+ch.Key+"/quote-head", nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, request)
+		return response
+	}
+	node.nextLatest.Store(bank.Block.Number + 3)
+	if response := read("wrong-token"); response.Code != http.StatusUnauthorized {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	response := read(cfg.Token)
+	var observation quoteHeadObservation
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &observation) != nil ||
+		observation.SnapshotRef != bank || observation.ObservedHead.Number != bank.Block.Number+3 ||
+		observation.ObservedAtMS < observation.ObservedHead.TimestampMS {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	node.nextLatest.Store(bank.Block.Number - 1)
+	if response := read(cfg.Token); response.Code != http.StatusServiceUnavailable {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	if after, ready := store.CurrentReference(); !ready || after != bank {
+		t.Fatal(after, ready)
+	}
+	store.Suspend()
+	if response := read(cfg.Token); response.Code != http.StatusServiceUnavailable {
+		t.Fatal(response.Code, response.Body.String())
+	}
+}
+
 func TestLaggingFinalizedHeadPreservesConfirmedOwner(t *testing.T) {
 	cfg := startupIsolationConfig(t)
 	ch, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")

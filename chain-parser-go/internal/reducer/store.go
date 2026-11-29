@@ -115,10 +115,25 @@ func clone(snapshot domain.Snapshot) domain.Snapshot {
 func (s *Store) Current() (domain.Snapshot, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.failed || s.current == nil || !s.authorityDeadline.IsZero() && time.Now().After(s.authorityDeadline) {
+	if !s.currentReady() {
 		return domain.Snapshot{}, false
 	}
 	return clone(*s.current), true
+}
+
+// CurrentReference observes the same readiness barrier without copying pools.
+func (s *Store) CurrentReference() (domain.SnapshotRef, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.currentReady() {
+		return domain.SnapshotRef{}, false
+	}
+	return s.current.Reference, true
+}
+
+func (s *Store) currentReady() bool {
+	return !s.closed && !s.failed && s.current != nil &&
+		(s.authorityDeadline.IsZero() || !time.Now().After(s.authorityDeadline))
 }
 func (s *Store) DurableRef() domain.SnapshotRef { s.mu.RLock(); defer s.mu.RUnlock(); return s.durable }
 func (s *Store) Suspend()                       { s.mu.Lock(); defer s.mu.Unlock(); s.current = nil }

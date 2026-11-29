@@ -2,11 +2,11 @@ mod approval_sequence;
 mod cache_gc;
 mod candidate_costs;
 mod cost_fallback;
+mod estimate;
 mod evm_approval;
 mod evm_preparation;
 mod evm_receipt;
 mod exact_out;
-mod estimate;
 mod execution_receipts;
 mod failure_fees;
 mod native_economics;
@@ -23,6 +23,7 @@ mod local_simulation;
 mod peer_checkpoint;
 mod quote_verification;
 mod recovery_metrics;
+mod state_policy;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
@@ -35,6 +36,7 @@ use futures_util::{stream, StreamExt};
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub use state_policy::{Consistency, StatePolicy};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -81,6 +83,8 @@ pub struct QuoteRequest {
     pub recipient: String,
     pub slippage_bps: u16,
     pub verification: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_policy: Option<StatePolicy>,
     pub constraints: Option<Constraints>,
 }
 
@@ -492,12 +496,22 @@ impl Api {
                     )
                 })
         };
-        if let Some((cached_view, expires, response, evidence)) = existing {
+        if let Some((cached_view, expires, mut response, evidence)) = existing {
             if verified_backend.is_some() {
                 self.recheck_verified_quote(evidence.as_ref(), &cached_view, expires, deadline)
                     .await?;
             }
             self.check_view(&cached_view)?;
+            self.apply_state_policy(
+                &cached_view,
+                request.state_policy.as_ref(),
+                deadline,
+                &mut response,
+            )
+            .await?;
+            if expires <= now_ms() {
+                return Err(err("QUOTE_EXPIRED"));
+            }
             if let Some(backend) = &cost_backend {
                 backend.check_current_prices()?;
             }
@@ -754,6 +768,13 @@ impl Api {
             }
             backend.check_current_prices()?;
         }
+        self.apply_state_policy(
+            &view,
+            request.state_policy.as_ref(),
+            deadline,
+            &mut cached.response,
+        )
+        .await?;
         let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         self.check_view(&view)?;
         if expires <= now_ms() {
@@ -1252,6 +1273,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "CHAIN_NOT_READY"
         | "STATE_TOO_OLD"
+        | "QUOTE_HEAD_UNAVAILABLE"
         | "CHECKPOINT_PEER_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_ACK_UNCERTAIN"

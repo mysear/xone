@@ -212,3 +212,49 @@ func (a *Adapter) avalancheFinalizedHeader(ctx context.Context) (domain.BlockRef
 	}
 	return blockReference(a.Chain.Key, view.settled)
 }
+
+// QuoteHead reads latest and checks the published block at its fixed height.
+// Native mode verifies both headers with one provider and one proof budget.
+func (a *Adapter) QuoteHead(ctx context.Context, bank domain.BlockRef) (domain.BlockRef, error) {
+	read := func(tag string) (domain.BlockRef, error) { return a.Header(ctx, tag) }
+	if a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
+		limits, err := NativeRuntimeLimits(a.Chain)
+		if err != nil {
+			return domain.BlockRef{}, err
+		}
+		reader, err := newNativeProofReader(ctx, a, limits)
+		if err != nil {
+			return domain.BlockRef{}, err
+		}
+		defer reader.cancel()
+		probe := nativeHeadProbe{reader: reader, headersLeft: limits.MaxHeaders}
+		read = func(tag string) (domain.BlockRef, error) {
+			header, err := probe.header(tag)
+			if err != nil {
+				return domain.BlockRef{}, err
+			}
+			return blockReference(a.Chain.Key, header.Block)
+		}
+	}
+	head, err := read("latest")
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	if head.ChainKey != bank.ChainKey || head.Number < bank.Number || head.TimestampMS < bank.TimestampMS {
+		return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
+	}
+	confirmed := head
+	if head.Number > bank.Number {
+		if head.Number-bank.Number == 1 && head.ParentHash != bank.Hash {
+			return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
+		}
+		confirmed, err = read(fmt.Sprintf("0x%x", bank.Number))
+		if err != nil {
+			return domain.BlockRef{}, err
+		}
+	}
+	if confirmed != bank {
+		return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
+	}
+	return head, nil
+}

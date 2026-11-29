@@ -389,6 +389,7 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
         recipient: "alice".into(),
         slippage_bps: 100,
         verification: "FAST".into(),
+        state_policy: None,
         constraints: None,
     };
     let token = f.api.config.token.clone();

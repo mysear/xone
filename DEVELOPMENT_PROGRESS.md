@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新：2026-11-28。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新：2026-11-29。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。
 
@@ -36,7 +36,7 @@
 |WP13|部分完成|最多8路整数网格、独立池DP、共享物理池顺序重算、金额守恒|通用共享DAG、完整可信费用净评分、网格外gap；[优化搜索](dex-router/crates/optimizer/src/search.rs)、[费用评分](dex-router/crates/optimizer/src/cost_scoring.rs)|
 |WP14|部分完成|V2单路线至8跳准备、部分本地split executor、Solana单池钱包闭环|其他协议/多池/共享DAG执行器、完整EVM钱包签名发送回执；[EVM准备](dex-router/crates/quote-api/src/evm_preparation.rs)、[Solana准备](dex-router/crates/quote-api/src/preparation.rs)|
 |WP15|部分完成|严格缺状态拒绝的REVM/SBF、取消/期限/子进程预算、限定真实余额差|可信当前完整bank、全链规则/全协议/复杂计划仿真；[通用verify明确不可用](dex-router/crates/simulation/src/lib.rs)、[本地EVM后端](dex-router/crates/quote-api/src/local_simulation.rs)|
-|WP16|部分完成|ExactIn/Out、来源白名单、认证、期限、缓存、single-flight、版本与新鲜度检查|statePolicy、多租户独立额度、完整 VERIFIED 执行和完整 API 待验收。[API入口](dex-router/crates/quote-api/src/lib.rs)、[ExactOut](dex-router/crates/quote-api/src/exact_out.rs)|
+|WP16|部分完成|ExactIn/Out、来源白名单、认证、期限、缓存、single-flight、版本与新鲜度检查。普通 EVM owner 支持 HEAD 报价策略|交易构建和仿真的状态策略复核、Solana 来源、多租户独立额度、完整 VERIFIED 执行和完整 API 待验收。[API入口](dex-router/crates/quote-api/src/lib.rs)、[ExactOut](dex-router/crates/quote-api/src/exact_out.rs)|
 |WP17|部分完成|health/startup/链状态、SIGTERM、日志指标和开发compose|真实多AZ/PG/Kafka故障、灰度、监控/OTel与批准SLO；[开发compose](integration/compose/compose.yaml)、[单机基础设施](integration/tools/acceptance/infrastructure.py)|
 |WP18|完整交付未启动/未验收|七链原生承诺规则、多链配置与部分公开链样本|第二/第三真实链全闭环及费用/版本/恢复/上线验收；阶段242–243已补[Go](chain-parser-go/internal/service/startup.go)与[Rust](chain-parser-rust/crates/solana-ingest/src/service_startup.rs)失败链启动隔离，慢链并发调度仍缺|
 |WP19|部分完成|Go analytics有限Job/只读连续worker、cursor/幂等/失败checkpoint|专属DLQ/raw重放、多插件配额、ClickHouse；Rust analytics显式未启用；[Go worker](chain-parser-go/internal/analysis/worker.go)、[Rust角色](chain-parser-rust/crates/solana-ingest/src/service.rs)|
@@ -6318,3 +6318,9 @@ R03 验收基础设施在本机缺少 PostgreSQL 13 或 Kafka 安装时自动切
 ## Curve Meta underlying 正常 API 与恢复联验（2026-11-27，阶段269，P0-2）
 
 使用四个固定 protobuf 快照和三笔连续 underlying 交换，routing 的双向共享 base 状态测试以及 `xone-quote-api` 的正常 HTTP ExactIn/ExactOut 入口、Meta/base 后状态差分、快照推进和冷启动恢复均通过。验证命令为 `cargo +1.90.0 test --locked -p xone-routing --test curve_meta_underlying` 与 `cargo +1.90.0 test --locked -p xone-quote-api --test curve_meta_underlying_wire`，各 1 项通过。该范围仍依赖显式 base pool 状态和固定 bank，真实链收款、allowance、独立执行与生产 VERIFIED 继续关闭。
+
+## EVM 报价 HEAD 状态策略（2026-11-29，阶段270）
+
+ExactIn、ExactOut 和无地址估算接收 `statePolicy`。Go owner 按最新链头和固定高度复核已提交快照，Rust Router 要求观测绑定同一完整快照引用。缓存命中重新读取链头，超过请求允许的块差时返回 `STATE_TOO_OLD`。
+
+Rust API 的两套测试共 14 项通过，Go 服务及 EVM 链头定向竞态测试通过。使用公开 Avalanche RPC 运行正常 Go owner 和 Rust Router，实测快照落后链头 24 块时，`maxAgeBlocks: 60` 返回无地址估算，`maxAgeBlocks: 0` 返回 `STATE_TOO_OLD`。本轮通过范围为普通 EVM owner 的 HEAD 报价，交易构建及仿真复核、预算内等待新快照和其他来源待验收。
