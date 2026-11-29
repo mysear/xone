@@ -116,6 +116,52 @@ func TestRetryClassificationAndRateBudget(t *testing.T) {
 	}
 }
 
+func TestAttemptTimeoutLeavesTimeForRetry(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":true}`)
+	}))
+	defer server.Close()
+	client := New([]string{server.URL}, 2*time.Second, 1024)
+	if err := client.SetPolicy(Policy{MaxAttempts: 2, AttemptTimeout: 150 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	_, pinned := client.ProviderClients()
+	var result bool
+	if err := pinned[0].Call(context.Background(), "eth_blockNumber", nil, &result); err != nil || !result {
+		t.Fatalf("retry result = %t (%v)", result, err)
+	}
+	if observed := client.Providers()[0]; observed.Attempts != 2 || observed.Failures != 1 {
+		t.Fatalf("unexpected attempt counts %+v", observed)
+	}
+}
+
+func TestAttemptTimeoutDoesNotRetryOverallDeadline(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := New([]string{server.URL}, 2*time.Second, 1024)
+	if err := client.SetPolicy(Policy{MaxAttempts: 3, AttemptTimeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	var result bool
+	err := client.Call(ctx, "eth_blockNumber", nil, &result)
+	if !errors.Is(err, context.DeadlineExceeded) || client.Providers()[0].Attempts != 1 {
+		t.Fatalf("overall deadline result = %v, server attempts = %d", err, attempts.Load())
+	}
+}
+
 func TestRateBudgetWaitsForSharedEndpointAndHonorsCancellation(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

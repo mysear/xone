@@ -65,7 +65,7 @@ func Classify(err error) ErrorClass {
 		return RateLimited
 	case code == "RPC_HTTP_401" || code == "RPC_HTTP_403":
 		return AccessDenied
-	case code == "RPC_NETWORK" || code == "RPC_ERROR_-32603":
+	case code == "RPC_NETWORK" || code == "RPC_ERROR_-32603" || code == "RPC_ATTEMPT_TIMEOUT":
 		return Transient
 	case strings.HasPrefix(code, "RPC_HTTP_"):
 		status, _ := strconv.Atoi(strings.TrimPrefix(code, "RPC_HTTP_"))
@@ -96,6 +96,7 @@ type Policy struct {
 	MaxAttempts       int
 	BaseBackoff       time.Duration
 	MaxBackoff        time.Duration
+	AttemptTimeout    time.Duration
 	RequestsPerSecond float64
 	Burst             int
 	MaxRateWait       time.Duration
@@ -155,7 +156,9 @@ func (c *Client) state(url string) *providerState {
 	return s
 }
 func (c *Client) SetPolicy(p Policy) error {
-	if p.MaxAttempts < 0 || p.MaxAttempts > 1024 || p.BaseBackoff < 0 || p.MaxBackoff < 0 || p.BaseBackoff > p.MaxBackoff || p.RequestsPerSecond < 0 || math.IsNaN(p.RequestsPerSecond) || math.IsInf(p.RequestsPerSecond, 0) || p.Burst < 0 || (p.RequestsPerSecond > 0 && p.Burst == 0) || p.MaxRateWait < 0 || (p.MaxRateWait > 0 && p.RequestsPerSecond == 0) {
+	if p.MaxAttempts < 0 || p.MaxAttempts > 1024 || p.BaseBackoff < 0 || p.MaxBackoff < 0 || p.BaseBackoff > p.MaxBackoff ||
+		p.AttemptTimeout < 0 || p.RequestsPerSecond < 0 || math.IsNaN(p.RequestsPerSecond) || math.IsInf(p.RequestsPerSecond, 0) ||
+		p.Burst < 0 || (p.RequestsPerSecond > 0 && p.Burst == 0) || p.MaxRateWait < 0 || (p.MaxRateWait > 0 && p.RequestsPerSecond == 0) {
 		return errors.New("RPC_POLICY_INVALID")
 	}
 	c.mu.Lock()
@@ -267,7 +270,16 @@ func (c *Client) attempt(ctx context.Context, url, method string, params, out an
 		}
 	}
 	start := time.Now()
-	err := c.callURL(ctx, url, method, params, out)
+	attemptCtx := ctx
+	if p.AttemptTimeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, p.AttemptTimeout)
+		defer cancel()
+	}
+	err := c.callURL(attemptCtx, url, method, params, out)
+	if p.AttemptTimeout > 0 && err == context.DeadlineExceeded && ctx.Err() == nil && attemptCtx.Err() == context.DeadlineExceeded {
+		err = errors.New("RPC_ATTEMPT_TIMEOUT")
+	}
 	s.mu.Lock()
 	s.obs.LastLatency = time.Since(start)
 	s.latency[s.obs.Attempts%providerLatencyWindow] = s.obs.LastLatency

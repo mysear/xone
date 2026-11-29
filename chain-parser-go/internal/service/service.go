@@ -94,6 +94,7 @@ func newChainRPC(chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.
 		policy.MaxAttempts = retry.MaxAttempts
 		policy.BaseBackoff = time.Duration(retry.BaseBackoffMS) * time.Millisecond
 		policy.MaxBackoff = time.Duration(retry.MaxBackoffMS) * time.Millisecond
+		policy.AttemptTimeout = time.Duration(retry.AttemptTimeoutMS) * time.Millisecond
 	}
 	if rate := chain.RPCRateLimit; rate != nil {
 		policy.RequestsPerSecond = rate.RequestsPerSecond

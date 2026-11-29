@@ -11,7 +11,14 @@ func TestRPCReadRetryBounds(t *testing.T) {
 		cfg   RPCRetryConfig
 		valid bool
 	}{
-		{RPCRetryConfig{3, 1, 10}, true}, {RPCRetryConfig{0, 1, 10}, false}, {RPCRetryConfig{17, 1, 10}, false}, {RPCRetryConfig{2, 0, 5}, false}, {RPCRetryConfig{2, 10, 5}, false}, {RPCRetryConfig{2, 1, cfg.Config.Journal.TimeoutMS}, false},
+		{RPCRetryConfig{MaxAttempts: 3, BaseBackoffMS: 1, MaxBackoffMS: 10}, true},
+		{RPCRetryConfig{MaxAttempts: 3, BaseBackoffMS: 1, MaxBackoffMS: 10, AttemptTimeoutMS: 5}, true},
+		{RPCRetryConfig{MaxAttempts: 0, BaseBackoffMS: 1, MaxBackoffMS: 10}, false},
+		{RPCRetryConfig{MaxAttempts: 17, BaseBackoffMS: 1, MaxBackoffMS: 10}, false},
+		{RPCRetryConfig{MaxAttempts: 2, MaxBackoffMS: 5}, false},
+		{RPCRetryConfig{MaxAttempts: 2, BaseBackoffMS: 10, MaxBackoffMS: 5}, false},
+		{RPCRetryConfig{MaxAttempts: 2, BaseBackoffMS: 1, MaxBackoffMS: cfg.Config.Journal.TimeoutMS}, false},
+		{RPCRetryConfig{MaxAttempts: 2, BaseBackoffMS: 1, MaxBackoffMS: 5, AttemptTimeoutMS: cfg.Config.Journal.TimeoutMS}, false},
 	} {
 		cfg.Config.Chains[0].RPCRetry = &tc.cfg
 		err = cfg.Config.Validate("chain-parser-go")

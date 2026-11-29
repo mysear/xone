@@ -298,9 +298,10 @@ type WebsocketConfig struct {
 	MaxBackoffMS       uint64 `json:"max_backoff_ms"`
 }
 type RPCRetryConfig struct {
-	MaxAttempts   int    `json:"max_attempts"`
-	BaseBackoffMS uint64 `json:"base_backoff_ms"`
-	MaxBackoffMS  uint64 `json:"max_backoff_ms"`
+	MaxAttempts      int    `json:"max_attempts"`
+	BaseBackoffMS    uint64 `json:"base_backoff_ms"`
+	MaxBackoffMS     uint64 `json:"max_backoff_ms"`
+	AttemptTimeoutMS uint64 `json:"attempt_timeout_ms,omitempty"`
 }
 type RPCRateLimitConfig struct {
 	RequestsPerSecond float64 `json:"requests_per_second"`
@@ -665,7 +666,9 @@ func (c Config) Validate(expected string) error {
 			}
 		}
 		if retry := ch.RPCRetry; retry != nil {
-			if expected != "chain-parser-go" || len(ch.RPCURLs) == 0 || retry.MaxAttempts < 1 || retry.MaxAttempts > 16 || retry.BaseBackoffMS == 0 || retry.BaseBackoffMS > retry.MaxBackoffMS || retry.MaxBackoffMS > 60000 || retry.MaxBackoffMS >= c.Journal.TimeoutMS {
+			if expected != "chain-parser-go" || len(ch.RPCURLs) == 0 || retry.MaxAttempts < 1 || retry.MaxAttempts > 16 ||
+				retry.BaseBackoffMS == 0 || retry.BaseBackoffMS > retry.MaxBackoffMS || retry.MaxBackoffMS > 60000 ||
+				retry.MaxBackoffMS >= c.Journal.TimeoutMS || retry.AttemptTimeoutMS >= c.Journal.TimeoutMS {
 				return errors.New("CONFIG_RPC_RETRY")
 			}
 		}
