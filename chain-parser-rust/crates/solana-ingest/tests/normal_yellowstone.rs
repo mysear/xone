@@ -622,6 +622,38 @@ async fn normal_raw_ack_survives_unsupported_frame_and_missing_or_cross_session_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_change_before_first_frame_restarts_native_registration() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let first = h.connection().await;
+
+    h.catalog.revision += 1;
+    write_json(&h.directory.0.join("catalog.json"), &h.catalog);
+    first.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    wait(&parser, |status| {
+        status.last_error == "STREAM_ADMITTED_CATALOG_CHANGED"
+    })
+    .await;
+
+    let next = h.connection().await;
+    assert_ne!(first.session, next.session);
+    let manifests = h.directory.0.join("manifests");
+    assert!(!manifests.join(format!("{}.request", first.session)).exists());
+    let request: Value = serde_json::from_slice(
+        &std::fs::read(manifests.join(format!("{}.request", next.session))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(request["catalog_identity"], h.catalog.identity().unwrap());
+    assert_eq!(request["catalog_revision"], h.catalog.revision);
+
+    h.save_manifest(&h.manifest(&next, 100));
+    h.send_block(&next, 100, true).await;
+    wait(&parser, |status| status.phase == "LIVE").await;
+    parser.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_admitted_catalog_expands_normal_scope_without_startup_yaml_pool() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

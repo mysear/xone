@@ -62,7 +62,8 @@ impl SourceRegistration {
         let catalog = AdmittedCatalog::load(&parser.config.resolve(&cfg.catalog_file), chain, cfg)?;
         let directory = parser.config.resolve(&cfg.manifest_directory);
         std::fs::create_dir_all(&directory).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
-        let target = parser.scope_target(chain, &catalog.chain(chain))?;
+        let admitted = parser.validate_admitted_catalog(chain, &catalog)?;
+        let target = parser.scope_target(chain, &admitted)?;
         let body = json!({"version":1,"chain_key":chain.key,"genesis_hash":chain.genesis_hash,"source_id":cfg.source_id,"session_id":session,"catalog_identity":catalog.identity()?,"catalog_revision":catalog.revision,"scope_accounts":crate::rpc::required_scope(&target)?,"expires_ms":0});
         let mut result = Self {
             path: directory.join(format!("{session}.request")),
@@ -112,6 +113,10 @@ impl Parser {
             return Ok((chain.clone(), None));
         };
         let catalog = AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
+        let admitted = self.validate_admitted_catalog(chain, &catalog)?;
+        Ok((admitted, Some(catalog.identity()?)))
+    }
+    fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
         let mut validated = self.config.config.clone();
         let target = validated
@@ -121,7 +126,7 @@ impl Parser {
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
         *target = chain.clone();
         validated.validate("chain-parser-rust")?;
-        Ok((chain, Some(catalog.identity()?)))
+        Ok(chain)
     }
     pub(super) fn validate_stream_publication(
         &self,
@@ -316,7 +321,6 @@ impl Parser {
             let mut assembler: Option<StreamAssembler> = None;
             let mut assembly_scope = std::collections::BTreeSet::new();
             let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
-            let mut catalog_identity = None;
             let mut published_in_session = false;
             let mut replay_sufficient = false;
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
@@ -348,26 +352,20 @@ impl Parser {
                 subscription.respond_to_ping(&record)?;
                 let catalog = AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
                 let identity = catalog.identity()?;
-                if catalog_identity
-                    .as_ref()
-                    .is_some_and(|old| *old != identity)
-                {
+                if native_request.body["catalog_identity"].as_str() != Some(identity.as_str()) {
                     return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
                 }
-                let (admitted, validated_identity) = self.admitted_chain(chain)?;
-                if validated_identity.as_ref() != Some(&identity) {
-                    return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
-                }
-                catalog_identity = Some(identity.clone());
+                let admitted = self.validate_admitted_catalog(chain, &catalog)?;
                 let target = self.scope_target(chain, &admitted)?;
-                let requested_scope = crate::rpc::required_scope(&target)?.iter()
+                let requested_accounts = crate::rpc::required_scope(&target)?;
+                let requested_scope = requested_accounts.iter()
                     .map(|id| crate::bank_manifest::key(id)).collect::<Result<std::collections::BTreeSet<_>>>()?;
                 if assembler.is_some() && !requested_scope.is_subset(&assembly_scope) {
                     // Scope expansion requires a new native request/session and
                     // a newly completed bank. Never reuse a smaller proof.
                     return Err(err("STREAM_SCOPE_CHANGED"));
                 }
-                let requested_accounts=serde_json::to_value(crate::rpc::required_scope(&target)?)
+                let requested_accounts=serde_json::to_value(requested_accounts)
                     .map_err(|_|err("NATIVE_SOURCE_REQUEST_IO"))?;
                 if native_request.body["scope_accounts"] != requested_accounts {
                     native_request.body["scope_accounts"]=requested_accounts;
