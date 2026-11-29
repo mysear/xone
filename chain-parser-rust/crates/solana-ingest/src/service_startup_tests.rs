@@ -12,8 +12,9 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct Provider {
-    fault: Arc<AtomicU8>, // 0: normal, 1: HTTP unavailable, 2: wrong genesis, 3: paused genesis
+    fault: Arc<AtomicU8>, // 0: normal, 1: offline, 2: wrong genesis, 3: paused, 4: forked head
     slot: Arc<AtomicU64>,
+    head_slot: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
     genesis: String,
@@ -41,6 +42,10 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
     let result = match method {
         "getGenesisHash" if p.fault.load(Ordering::Acquire) == 2 => json!("wrong-genesis"),
         "getGenesisHash" => json!(p.genesis),
+        "getSlot" => {
+            assert_eq!(q["params"][0]["commitment"], "confirmed");
+            json!(p.head_slot.load(Ordering::Acquire))
+        }
         "getMultipleAccounts" => {
             let accounts = q["params"][0]
                 .as_array()
@@ -63,12 +68,20 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
         }
         "getBlock" => {
             let height = q["params"][0].as_u64().unwrap();
-            let (hash, parent) = match height {
-                100 => (p.hash.clone(), orca_support::key(71)),
-                101 => (orca_support::key(78), p.hash.clone()),
+            let (hash, parent, parent_slot) = match height {
+                100 => (p.hash.clone(), orca_support::key(71), 99),
+                101 => (orca_support::key(78), p.hash.clone(), 100),
+                103 => {
+                    let parent = if p.fault.load(Ordering::Acquire) == 4 {
+                        orca_support::key(79)
+                    } else {
+                        p.hash.clone()
+                    };
+                    (orca_support::key(80), parent, 100)
+                }
                 _ => panic!("unknown fixture block {height}"),
             };
-            json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":height-1})
+            json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot})
         }
         _ => panic!("unexpected RPC method: {q}"),
     };
@@ -103,6 +116,7 @@ async fn provider(
     let state = Provider {
         fault: Arc::new(AtomicU8::new(fault)),
         slot: Arc::new(AtomicU64::new(100)),
+        head_slot: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
         genesis: format!("genesis-{label}"),
@@ -145,6 +159,50 @@ async fn chain_status(parser: &Parser, key: &str) -> StatusCode {
         .await
         .into_response()
         .status()
+}
+
+#[tokio::test]
+async fn quote_head_checks_owner_bank_across_skipped_slots() {
+    let (chain, rpc, task) = provider("quote-head", 0, 70).await;
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    cfg.token = "quote-head-fixture".into();
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    rpc.head_slot.store(103, Ordering::Release);
+
+    let get_head = |headers| quote_head(State(parser.clone()), headers, Path(chain.key.clone()));
+    assert_eq!(
+        get_head(HeaderMap::new()).await.unwrap_err().0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer quote-head-fixture".parse().unwrap(),
+    );
+    let Json(observation) = get_head(headers.clone()).await.unwrap();
+    let reference = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(observation["snapshotRef"], json!(reference));
+    assert_eq!(observation["observedHead"]["number_or_slot"], 103);
+    assert_eq!(
+        observation["observedHead"]["parent_hash"],
+        reference.block.hash
+    );
+
+    rpc.fault.store(4, Ordering::Release);
+    assert_eq!(
+        get_head(headers.clone()).await.unwrap_err().1 .0["error"],
+        "QUOTE_HEAD_UNAVAILABLE"
+    );
+    rpc.fault.store(2, Ordering::Release);
+    assert_eq!(
+        get_head(headers).await.unwrap_err().1 .0["error"],
+        "QUOTE_HEAD_UNAVAILABLE"
+    );
+    parser.close().await;
+    drop(parser);
+    task.abort();
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 async fn wait_until(check: impl Fn() -> bool) {

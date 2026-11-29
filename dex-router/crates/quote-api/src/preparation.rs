@@ -211,7 +211,7 @@ struct Selection {
 fn bad() -> xone_domain::Error {
     err("PREPARATION_ACCOUNT_INVALID")
 }
-fn select(api: &Api, id: &str) -> Result<Selection> {
+fn select(api: &Api, id: &str) -> Result<(Selection, Value)> {
     if let Some(c) = api
         .cache
         .lock()
@@ -241,7 +241,7 @@ fn select(api: &Api, id: &str) -> Result<Selection> {
         )?;
         selection.expected_input = route.amount_in.0.to_u64().ok_or_else(bad)?;
         selection.expected_output = route.amount_out.0.to_u64().ok_or_else(bad)?;
-        return Ok(selection);
+        return Ok((selection, c.response));
     }
     let c = api
         .exact_out_cache
@@ -272,7 +272,7 @@ fn select(api: &Api, id: &str) -> Result<Selection> {
     )?;
     selection.expected_input = route.amount_in.0.to_u64().ok_or_else(bad)?;
     selection.expected_output = route.amount_out.0.to_u64().ok_or_else(bad)?;
-    Ok(selection)
+    Ok((selection, c.response))
 }
 fn selected(
     view: Arc<QuoteView>,
@@ -336,12 +336,19 @@ pub(super) async fn prepare(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let s = select(&api, &id).map_err(failure)?;
+    let (s, quote) = select(&api, &id).map_err(failure)?;
     current(&api, &s).map_err(failure)?;
-    let deadline = Duration::from_millis(api.config.config.api.quote_timeout_ms.clamp(1000, 15000));
-    let result = tokio::time::timeout(deadline, prepare_inner(&api, &s, request))
+    let deadline = Instant::now()
+        + Duration::from_millis(api.config.config.api.quote_timeout_ms.clamp(1000, 15000));
+    api.check_cached_state_policy(&s.view, &quote, deadline)
+        .await
+        .map_err(failure)?;
+    let result = tokio::time::timeout_at(deadline.into(), prepare_inner(&api, &s, request))
         .await
         .map_err(|_| failure(err("PREPARATION_RPC_TIMEOUT")))?
+        .map_err(failure)?;
+    api.check_cached_state_policy(&s.view, &quote, deadline)
+        .await
         .map_err(failure)?;
     current(&api, &s).map_err(failure)?;
     let captured = result.accounts;

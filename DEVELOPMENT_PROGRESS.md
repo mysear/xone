@@ -36,7 +36,7 @@
 |WP13|部分完成|最多8路整数网格、独立池DP、共享物理池顺序重算、金额守恒|通用共享DAG、完整可信费用净评分、网格外gap；[优化搜索](dex-router/crates/optimizer/src/search.rs)、[费用评分](dex-router/crates/optimizer/src/cost_scoring.rs)|
 |WP14|部分完成|V2单路线至8跳准备、部分本地split executor、Solana单池钱包闭环|其他协议/多池/共享DAG执行器、完整EVM钱包签名发送回执；[EVM准备](dex-router/crates/quote-api/src/evm_preparation.rs)、[Solana准备](dex-router/crates/quote-api/src/preparation.rs)|
 |WP15|部分完成|严格缺状态拒绝的REVM/SBF、取消/期限/子进程预算、限定真实余额差|可信当前完整bank、全链规则/全协议/复杂计划仿真；[通用verify明确不可用](dex-router/crates/simulation/src/lib.rs)、[本地EVM后端](dex-router/crates/quote-api/src/local_simulation.rs)|
-|WP16|部分完成|ExactIn/Out、来源白名单、认证、期限、缓存、single-flight、版本与新鲜度检查。普通 EVM HEAD 报价可在预算内等新快照，EVM 执行入口复核策略|Solana 来源、多租户独立额度、完整 VERIFIED 执行和完整 API 待验收。[API入口](dex-router/crates/quote-api/src/lib.rs)、[ExactOut](dex-router/crates/quote-api/src/exact_out.rs)|
+|WP16|部分完成|ExactIn/Out、来源白名单、认证、期限、缓存、single-flight、版本与新鲜度检查。EVM 和 Solana HEAD 报价可在预算内等新快照，EVM 执行及 Solana 交易准备复核策略|Solana 生产来源、多租户独立额度、完整 VERIFIED 执行和完整 API 待验收。[API入口](dex-router/crates/quote-api/src/lib.rs)、[ExactOut](dex-router/crates/quote-api/src/exact_out.rs)|
 |WP17|部分完成|health/startup/链状态、SIGTERM、日志指标和开发compose|真实多AZ/PG/Kafka故障、灰度、监控/OTel与批准SLO；[开发compose](integration/compose/compose.yaml)、[单机基础设施](integration/tools/acceptance/infrastructure.py)|
 |WP18|完整交付未启动/未验收|七链原生承诺规则、多链配置与部分公开链样本|第二/第三真实链全闭环及费用/版本/恢复/上线验收；阶段242–243已补[Go](chain-parser-go/internal/service/startup.go)与[Rust](chain-parser-rust/crates/solana-ingest/src/service_startup.rs)失败链启动隔离，慢链并发调度仍缺|
 |WP19|部分完成|Go analytics有限Job/只读连续worker、cursor/幂等/失败checkpoint|专属DLQ/raw重放、多插件配额、ClickHouse；Rust analytics显式未启用；[Go worker](chain-parser-go/internal/analysis/worker.go)、[Rust角色](chain-parser-rust/crates/solana-ingest/src/service.rs)|
@@ -69,6 +69,7 @@
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
 |I7-R02 以太坊 Uniswap V2 完整池在线成交（2026-11-29）|§7.3、§7.9；WP04、WP05、WP07|LOCAL_SCOPE_VERIFIED|开发配置开启 `uniswap_v2_complete_journal`，使用原生回执解码发布完整池 Swap，Go 与 Rust 核对同链池型与代币。以太坊高度 26,518,100 的 DAI/WETH 成交在普通 Adapter 双源验证后经 Go Journal 和 Rust Kafka 解码，独立回执核对 250 DAI 输入及 151,772,781,724,654,039 wei WETH 输出。旧 32 块窗口用新二进制回放，报告逐字节一致。|真实区块已验证，生产 Kafka 故障域待验收。|
+|I8 Solana HEAD 报价策略（2026-11-29）|§15.2–15.4；WP16、WP20|LOCAL_SCOPE_VERIFIED|Rust owner 从同一 RPC 检查创世身份、已提交块和 confirmed head，跳过的 slot 计入新鲜度距离。缓存报价和交易准备检查当前 head，过期返回 `STATE_TOO_OLD`。解析器 10 项与 Router 17 项通过，覆盖分叉、错链、超龄及原 SBF 准备回归。|外部 Yellowstone 完整 bank 与生产执行验收仍待完成。|
 |I7-R02 以太坊双源连续采集（2026-11-29）|§7.1–7.3、§7.9；WP04、WP05、WP07|LOCAL_SCOPE_VERIFIED|常规 Go owner 使用 dRPC 和 PublicNode 在 26,519,081–26,519,113 完成同一代次的 32 个连续提交。PublicNode 独立复核首末 DAI/WETH Uniswap V2 储备。空库重放从 889 条原始归档重建首末快照和全部提交，两路闭环响应 1,355 和 233 次。33 项公网验收脚本测试在普通与优化模式均通过。窗口 SHA-256 为 `3fa18b9b0c92115d5a904aa379c654dfdcfdcaa26a99e331de5b3d823836b13b`。|该窗口池无 Swap。独立生产故障域待验收。 [采集与回放入口](integration/tools/acceptance/public_evm_window.py)|
 |I7-R03 Yellowstone 原始流采集心跳（2026-11-29）|§7、§18、§28.22；WP04、WP05、WP07、WP20、WP24|LOCAL_SCOPE_VERIFIED|有限采集 CLI 在原始帧写入 WAL 并通过严格投影后回应 Ping。回环 gRPC 验证响应的 protobuf 字节、后续帧的连续游标及两帧的 WAL 原文。10 项传输测试通过，采集 CLI 编译通过。|独立外部 Yellowstone 完整区块、账户流与同源历史 bank 待验收。|
 |I8 Balancer Managed V2 普通兑换金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|用同快照现金与托管余额之和、当前权重及输入费计算普通代币对金额界。Go 快照连续 ExactOut、无地址估算、真实 Vault 差分及 BPT／breaker 回归合计 17 项通过。|BPT 专用兑换继续按自身结算规则处理，待补独立金额界。|

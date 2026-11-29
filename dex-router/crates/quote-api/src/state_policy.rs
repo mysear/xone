@@ -27,6 +27,9 @@ impl OwnerObservation {
         let owner = &self.snapshot_ref;
         let head = &self.observed_head;
         let hash_valid = |hash: &str| {
+            if owner.block.chain_key.starts_with("solana:") {
+                return xone_domain::raydium::validate_pubkey(hash).is_ok();
+            }
             hash.len() == 66
                 && hash.starts_with("0x")
                 && hash.as_bytes()[2..]
@@ -149,7 +152,7 @@ impl Api {
         deadline: Instant,
     ) -> Result<OwnerObservation> {
         let chain = &view.reference.block.chain_key;
-        if !chain.starts_with("evm:") {
+        if !chain.starts_with("evm:") && !chain.starts_with("solana:") {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
         }
         let endpoint = match consistency {

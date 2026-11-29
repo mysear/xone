@@ -56,6 +56,73 @@ impl Rpc {
     pub async fn current_baseline(&self, ch: &Chain) -> Result<Snapshot> {
         self.current_baseline_recorded(ch, None).await
     }
+
+    pub(crate) async fn quote_head(
+        &self,
+        chain: &Chain,
+        bank: &BlockRef,
+        max_age_ms: u64,
+    ) -> Result<BlockRef> {
+        for url in &chain.rpc_urls {
+            if let Ok(head) = self.quote_head_at(url, chain, bank, max_age_ms).await {
+                return Ok(head);
+            }
+        }
+        Err(err("QUOTE_HEAD_UNAVAILABLE"))
+    }
+
+    async fn quote_head_at(
+        &self,
+        url: &str,
+        chain: &Chain,
+        bank: &BlockRef,
+        max_age_ms: u64,
+    ) -> Result<BlockRef> {
+        let genesis = self.call(url, "getGenesisHash", json!([])).await?;
+        if genesis.as_str() != Some(chain.genesis_hash.as_str()) {
+            return Err(err("RPC_GENESIS_MISMATCH"));
+        }
+        let slot = self
+            .call(url, "getSlot", json!([{"commitment":"confirmed"}]))
+            .await?
+            .as_u64()
+            .filter(|slot| *slot >= bank.number_or_slot)
+            .ok_or_else(|| err("QUOTE_HEAD_BANK_MISMATCH"))?;
+        let header = self
+            .call(url, "getBlock", block_params(slot, "confirmed"))
+            .await?;
+        let head = block_reference(&chain.key, slot, &header)?;
+        let confirmed = if slot == bank.number_or_slot {
+            head.clone()
+        } else {
+            let parent = header["parentSlot"]
+                .as_u64()
+                .ok_or_else(|| err("BLOCK_PARENT_SLOT_INVALID"))?;
+            if parent < bank.number_or_slot
+                || (parent == bank.number_or_slot && head.parent_hash != bank.hash)
+            {
+                return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
+            }
+            let fixed = self
+                .call(
+                    url,
+                    "getBlock",
+                    block_params(bank.number_or_slot, "confirmed"),
+                )
+                .await?;
+            block_reference(&chain.key, bank.number_or_slot, &fixed)?
+        };
+        let now = xone_observability::now_ms();
+        if confirmed != *bank
+            || head.timestamp_ms < bank.timestamp_ms
+            || head.timestamp_ms > now.saturating_add(30_000)
+            || now.saturating_sub(head.timestamp_ms) > max_age_ms
+        {
+            return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
+        }
+        Ok(head)
+    }
+
     pub async fn current_baseline_recorded(
         &self,
         ch: &Chain,
@@ -105,6 +172,26 @@ impl Rpc {
         }
         Err(last)
     }
+}
+
+fn block_params(slot: u64, commitment: &str) -> Value {
+    json!([slot, {
+        "commitment": commitment,
+        "transactionDetails": "none",
+        "rewards": false,
+        "maxSupportedTransactionVersion": 0
+    }])
+}
+
+fn block_reference(chain: &str, slot: u64, header: &Value) -> Result<BlockRef> {
+    let (hash, parent_hash, timestamp_ms) = validate_bank_anchor(header, slot)?;
+    Ok(BlockRef {
+        chain_key: chain.into(),
+        number_or_slot: slot,
+        hash: hash.into(),
+        parent_hash: parent_hash.into(),
+        timestamp_ms,
+    })
 }
 
 fn decode_reply(b: &[u8]) -> Result<Value> {
@@ -266,14 +353,8 @@ impl BaselineReader<'_> {
         Ok((decode_reply(&body)?, body.len()))
     }
     async fn block_at(&mut self, ch: &Chain, slot: u64) -> Result<Value> {
-        self.call(
-            "getBlock",
-            json!([slot,{
-                "commitment":ch.confirmation_tag,"transactionDetails":"none","rewards":false,
-                "maxSupportedTransactionVersion":0
-            }]),
-        )
-        .await
+        self.call("getBlock", block_params(slot, &ch.confirmation_tag))
+            .await
     }
     /// A provider-declared current bootstrap, not an independent account-bank
     /// proof or historical snapshot. No context chasing or cross-provider merge.
@@ -630,8 +711,8 @@ impl BaselineReader<'_> {
         })
     }
 }
-fn validate_bank_anchor(block: &Value, slot: u64) -> Result<()> {
-    block["blockTime"]
+fn validate_bank_anchor(block: &Value, slot: u64) -> Result<(&str, &str, u64)> {
+    let timestamp_ms = block["blockTime"]
         .as_u64()
         .ok_or_else(|| err("BLOCK_TIME_MISSING"))?
         .checked_mul(1000)
@@ -653,7 +734,7 @@ fn validate_bank_anchor(block: &Value, slot: u64) -> Result<()> {
     if hash == parent {
         return Err(err("BLOCK_PARENT_HASH_INVALID"));
     }
-    Ok(())
+    Ok((hash, parent, timestamp_ms))
 }
 fn validate_shard_clock(value: &Value, slot: u64) -> Result<()> {
     let clock = crate::raydium::RpcAccount::decode(value)
@@ -885,7 +966,9 @@ pub fn required_scope(ch: &Chain) -> Result<BTreeSet<String>> {
             | "orca-whirlpools-adaptive"
             | "orca-whirlpools-adaptive-rewards"
             | "orca-whirlpools-adaptive-dynamic"
-            | xone_domain::orca_token_2022::PROFILE => ids.extend(crate::orca::required_accounts(p)?),
+            | xone_domain::orca_token_2022::PROFILE => {
+                ids.extend(crate::orca::required_accounts(p)?)
+            }
             "raydium-cpmm-creator" => ids.extend(crate::raydium::required_accounts(p)?),
             "raydium-cpmm"
                 if p.program_id == CPMM_PROGRAM

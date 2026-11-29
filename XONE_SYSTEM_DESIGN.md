@@ -1682,6 +1682,8 @@ EVM 的REVM数据库按blockHash读取账户、代码和storage，缓存键必�
 
 示例地址为占位符，不可直接执行。金额是原子单位字符串；JSON number禁止作为金额输入。用户滑点不得被后端悄悄改成15%或50%。
 
+Solana 的 `HEAD` 使用解析 owner 在同一 RPC 核实的 confirmed head 和已提交快照。`maxAgeBlocks` 与 `stateAgeBlocks` 按 slot 差计量，包括跳过的 slot。
+
 ### 15.3 报价响应关键字段
 
 ```text

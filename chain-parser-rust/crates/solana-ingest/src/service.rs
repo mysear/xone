@@ -570,6 +570,7 @@ impl Parser {
             )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
+            .route("/internal/chains/{chain}/quote-head", get(quote_head))
             .route(
                 "/internal/chains/{chain}/execution-bank",
                 get(execution_bank),
@@ -784,6 +785,44 @@ async fn baseline(
 ) -> std::result::Result<Json<Snapshot>, (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
     Ok(Json(s.checked_current(&chain).await.map_err(failure)?))
+}
+
+async fn quote_head(
+    State(s): State<Parser>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    s.authorize(&headers).map_err(failure)?;
+    let config = &s.config.config;
+    let chain = config
+        .chains
+        .iter()
+        .find(|c| c.key == key)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
+    if s.source.is_some() || config.service.mode != "rpc" {
+        return Err(failure(err("QUOTE_HEAD_UNAVAILABLE")));
+    }
+    tokio::time::timeout(
+        Duration::from_millis(config.journal.request_timeout_ms),
+        async {
+            let before = s.checked_current(&key).await?.reference;
+            let head = s
+                .rpc
+                .quote_head(chain, &before.block, config.startup.max_baseline_age_ms)
+                .await?;
+            if s.checked_current(&key).await?.reference != before {
+                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+            }
+            Ok(Json(json!({
+                "snapshotRef": before,
+                "observedHead": head,
+                "observedAtMs": now_ms(),
+            })))
+        },
+    )
+    .await
+    .map_err(|_| failure(err("QUOTE_HEAD_UNAVAILABLE")))?
+    .map_err(failure)
 }
 
 #[derive(serde::Deserialize)]
