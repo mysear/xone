@@ -139,16 +139,27 @@ def await_condition(predicate, message, timeout=25):
 
 def run(transport):
     report = {'profile': 'synthetic-evm-fork-' + transport, 'production_ready': False, 'checks': []}
+    if transport == 'kafka':
+        cargo = Path.home() / '.cargo/bin/cargo'
+        reader_test = [str(cargo), '+1.90.0', 'test', '--locked', '-p', 'xone-quote-api', '--lib']
+        env = os.environ.copy()
+        env['PATH'] = str(cargo.parent) + os.pathsep + env['PATH']
+        build_log = OUT / 'reorg-reader-build.log'
+        with build_log.open('w') as stream:
+            build = subprocess.run([*reader_test, '--no-run'], cwd=ROOT / 'dex-router',
+                                   env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
+        if build.returncode:
+            raise RuntimeError(f'Kafka reader recovery test build failed. See {build_log}')
+
     chain = Chain()
     providers = [chain.provider(False), chain.provider(True)]
     processes, logs = {}, {}
     try:
         with (Infrastructure() if transport == 'kafka' else nullcontext(SimpleNamespace(broker='127.0.0.1:9092', dsnfile=''))) as infra, tempfile.TemporaryDirectory(prefix='xone-reorg-') as folder:
             if transport == 'kafka':
-                env = os.environ.copy()
-                env['PATH'] = str(Path.home() / '.cargo/bin') + ':' + env['PATH']
                 env['XONE_TEST_KAFKA_BROKER'] = infra.broker
-                command = [str(Path.home() / '.cargo/bin/cargo'), '+1.90.0', 'test', '--locked', '-p', 'xone-quote-api', '--lib', 'kafka_poll_failure_between_barrier_and_commit_resumes_exact_applied_cursor', '--', '--nocapture']
+                command = [*reader_test, 'kafka_poll_failure_between_barrier_and_commit_resumes_exact_applied_cursor',
+                           '--', '--nocapture']
                 result = subprocess.run(command, cwd=ROOT / 'dex-router', env=env, capture_output=True, text=True, timeout=90)
                 (OUT / 'reorg-reader-recovery.log').write_text(result.stdout + result.stderr)
                 if result.returncode:

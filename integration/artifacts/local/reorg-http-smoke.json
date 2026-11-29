@@ -1,0 +1,16 @@
+{
+  "profile": "synthetic-evm-fork-http-development",
+  "production_ready": false,
+  "checks": [
+    "temporary-source-outage-revokes-scope-but-recovery-does-not-invent-fork-epoch",
+    "scope-revocation-invalidates-both-router-quote-handles-before-recovery",
+    "two-block-undo-and-ordered-replacement-commit-preserve-generation",
+    "replacement-branch-undo-supports-second-fork",
+    "provider-disagreement-and-parser-restart-cannot-clear-durable-revocation",
+    "qualified-head-first-recovery-advances-generation-and-confirmed-canonical-epoch"
+  ],
+  "unconfirmed_restart_outcome": "REJECTED",
+  "passed": true,
+  "measured_at_unix_ms": 1795978422004,
+  "tool_sha256": "e6dc048dc1b8a8f8970082851f0a5ec4420fd125fc554d0079fc896e9d1cda2f"
+}

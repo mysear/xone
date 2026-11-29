@@ -1,0 +1,23 @@
+{
+  "profile": "synthetic-evm-fork-kafka",
+  "production_ready": false,
+  "checks": [
+    "kafka-poll-failure-after-begin-resumes-applied-cursor-and-matching-commit-without-restart",
+    "temporary-source-outage-revokes-scope-but-recovery-does-not-invent-fork-epoch",
+    "isolated-analytics-job-consumes-normalized-swaps-and-restart-is-idempotent",
+    "scope-revocation-invalidates-both-router-quote-handles-before-recovery",
+    "analytics-durable-revocation-withholds-half-reorg-release",
+    "two-block-undo-and-ordered-replacement-commit-preserve-generation",
+    "reorg-journal-removes-old-high-low-and-matches-independent-window-recomputation",
+    "replacement-branch-undo-supports-second-fork",
+    "reorg-removing-all-trades-emits-explicit-window-delete-revision",
+    "provider-disagreement-and-parser-restart-cannot-clear-durable-revocation",
+    "qualified-head-first-recovery-advances-generation-and-confirmed-canonical-epoch",
+    "analytics-head-first-recovery-discloses-history-gap-without-reading-online-kv",
+    "analytics-poison-fact-stops-only-job-retains-cursor-and-durably-revokes-release"
+  ],
+  "unconfirmed_restart_outcome": "REJECTED",
+  "passed": true,
+  "measured_at_unix_ms": 1795978486562,
+  "tool_sha256": "e6dc048dc1b8a8f8970082851f0a5ec4420fd125fc554d0079fc896e9d1cda2f"
+}

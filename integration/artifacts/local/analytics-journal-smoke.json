@@ -1,0 +1,17 @@
+{
+  "profile": "synthetic-evm-fork-kafka",
+  "production_ready": false,
+  "checks": [
+    "isolated-analytics-job-consumes-normalized-swaps-and-restart-is-idempotent",
+    "analytics-durable-revocation-withholds-half-reorg-release",
+    "reorg-journal-removes-old-high-low-and-matches-independent-window-recomputation",
+    "reorg-removing-all-trades-emits-explicit-window-delete-revision",
+    "analytics-head-first-recovery-discloses-history-gap-without-reading-online-kv",
+    "analytics-poison-fact-stops-only-job-retains-cursor-and-durably-revokes-release"
+  ],
+  "unconfirmed_restart_outcome": "REJECTED",
+  "passed": true,
+  "measured_at_unix_ms": 1795978486562,
+  "tool_sha256": "e6dc048dc1b8a8f8970082851f0a5ec4420fd125fc554d0079fc896e9d1cda2f",
+  "scope": "normalized-v2-facts-isolated-analytics-job"
+}
