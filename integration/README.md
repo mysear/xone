@@ -108,6 +108,8 @@ Base 高度 64,002,232–64,002,264 的现场复验使用采集器自动选择�
 
 OP Mainnet 高度 160,197,183–160,197,215 的归档包含 32 个同代连续提交、572 条 owner 原始记录及 38 条独立池状态响应。Go 把末次提交连接到 finalized 高度 160,197,357，逐个重算 143 个区块头。OP 官方 RPC 在窗口两端各复核 28 个初始化 tick。沿用上述复验命令，将归档改为 `op-finalized-window-160197183.tar.gz`，使用 `--chain optimism --commits 32`。归档 SHA-256 为 `cc17dcb34d6d0b47d4b79927a96532f615ee0f889a72a3aae7c3641426272da0`，离线报告 SHA-256 为 `70c2a979b30e0f5f6dc8c8d1b4933d8e7bef57d2adfdce69e754672f2f91fe9f`。
 
+OP Mainnet 使用 512 MiB 归档预算的现场复验覆盖高度 160,197,930–160,197,994，共 64 个同代连续提交。保留 1,144 条 owner 记录、38 条独立池状态响应及通往 finalized 高度 160,198,135 的 142 个原生区块头。复验使用 `op-finalized-window-160197930.tar.gz` 和 `--chain optimism --commits 64`。归档 SHA-256 为 `7c208ce53b0ca1b6264c1b71bed757416ab446928c3010add5176b7e06b95cf6`，离线报告 SHA-256 为 `96f8b0dd284976a76dce1d194c24996f062dcc69181c4afe76a53400809f5506`。
+
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。

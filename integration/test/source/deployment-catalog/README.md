@@ -17,7 +17,7 @@ npm ci --prefix integration/.runtime/receipt-root-reference --ignore-scripts --n
 PYTHONPATH=integration/tools/acceptance python3 -c 'from r01_public_catalog_evm_history import prepare_helper_compiler; prepare_helper_compiler()'
 mkdir -p replay-bin
 (cd chain-parser-go && go build -trimpath -o ../replay-bin/chain-parser-go ./cmd/chain-parser)
-cargo +1.90.0 build --locked --manifest-path dex-router/Cargo.toml \
+rustup run 1.90.0 cargo build --locked --manifest-path dex-router/Cargo.toml \
     --target-dir dex-router/target --bin dex-router
 python3 integration/tools/acceptance/r01_fixed_evm_replay.py \
     --parser-bin replay-bin/chain-parser-go --router-bin dex-router/target/debug/dex-router \
