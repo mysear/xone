@@ -48,6 +48,7 @@ enum Scope {
     WithPumpCurve,
     WithWeightedTwoToken,
     WithWeightedMulti,
+    WithManagedSnapshot,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -115,6 +116,9 @@ pub fn evaluate<'a>(
             }
             Scope::WithWeightedMulti => {
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_WEIGHTED_MULTI_AT_SNAPSHOT"
+            }
+            Scope::WithManagedSnapshot => {
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_SNAPSHOT_AT_SNAPSHOT"
             }
         },
         objective: kind,
@@ -272,7 +276,12 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
         };
         return Some((output.into(), input.into(), Scope::WithPumpCurve));
     }
-    if pool.protocol == "balancer-v2-weighted-multi" {
+    let weighted_multi_scope = match pool.protocol.as_str() {
+        "balancer-v2-weighted-multi" => Some(Scope::WithWeightedMulti),
+        "balancer-v2-managed-snapshot" => Some(Scope::WithManagedSnapshot),
+        _ => None,
+    };
+    if let Some(scope) = weighted_multi_scope {
         pool.validate().ok()?;
         let state = pool.multi_asset.as_ref()?;
         let input = edge.from_token.as_ref()?;
@@ -292,7 +301,7 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
             (&state.assets[source].balance, &state.weights[source]),
             (&state.assets[target].balance, &state.weights[target]),
         )?;
-        return Some((output, input, Scope::WithWeightedMulti));
+        return Some((output, input, scope));
     }
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
