@@ -151,6 +151,27 @@ class RecapturedDeploymentTests(unittest.TestCase):
             row=copy.deepcopy(original);mutate(row)
             with self.subTest(row=row['version']),self.assertRaises(m.CatalogError):self.evm(row)
 
+    def test_custom_factory_dependency_getter_and_code_are_bound(self):
+        deployment = 'base-aerodrome-v2'
+        name, digest = EXACT_CASES[deployment]
+        unpack(BASE / 'evidence' / name, digest, workspace=self.root)
+        manifest = m.load_json(self.root / fixture_path(deployment) / 'manifest.json')
+        entry = next(entry for entry in manifest['entries'] if entry['id'] == deployment)
+        original = copy.deepcopy(self.rows[deployment])
+        self.assertEqual(entry['runtime_observation']['sha256'], original['runtime']['observation']['sha256'])
+        dependency, = entry['implementation_dependencies']
+        original['upgrade']['dependencies'] = [{**dependency, 'role': 'implementation'}]
+        self.assertTrue(self.evm(original)['runtime_observed'])
+
+        for field, value, error in (
+            ('address', '0x' + '11' * 20, 'DEPENDENCY_GETTER_TARGET'),
+            ('sha256', '00' * 32, 'PROXY_DEPENDENCY_RUNTIME'),
+        ):
+            row = copy.deepcopy(original)
+            row['upgrade']['dependencies'][0][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(m.CatalogError, error):
+                self.evm(row)
+
     def test_actual_clone_implementation_cannot_be_omitted_or_changed(self):
         original=self.rows['base-aerodrome-v2']
         self.assertTrue(any(s.get('implementation') for s in original['sample_pools']))
@@ -226,14 +247,6 @@ class RetainedDeploymentTests(unittest.TestCase):
         cls.catalog=m.load_json(cls.root/'integration/test/source/deployment-catalog/catalog.json')
         cls.targets=m.load_json(cls.root/'integration/config/chain-targets.json')
         cls.rows={r['id']:r for r in cls.catalog['deployments']}
-
-    def test_custom_factory_dependency_getter_and_code_are_bound(self):
-        original=self.rows['base-aerodrome-v2']
-        target=self.targets['targets']['base']
-        row=copy.deepcopy(original);row['upgrade']['dependencies'][0]['address']='0x'+'11'*20
-        with self.assertRaises(m.CatalogError):m.validate_evm(self.root,row,target)
-        row=copy.deepcopy(original);row['upgrade']['dependencies'][0]['sha256']='00'*32
-        with self.assertRaises(m.CatalogError):m.validate_evm(self.root,row,target)
 
     def test_compiler_source_proof_and_runtime_reports_cannot_be_substituted(self):
         original=self.rows['ethereum-uniswap-v2']
