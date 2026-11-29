@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I8 Meteora DLMM 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|按兑换方向取已定价 bin 的最优 Q64.64 费前兑换率，给出 ExactIn 毛输出上界与 ExactOut 所需输入下界。459 个原程序成功向量通过双向界限、gap 及无地址估算对照，覆盖 Bitmap、Rewards、Orders 和 Token-2022。另复验 MM 和 OnlyY。|边界覆盖同一快照、共享池同方向执行的保留候选路径。|
 |I8 Raydium CLMM 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|按 Q64.64 起始价格给出保留路径的 ExactIn 毛输出上界及 ExactOut 所需输入下界。使用原程序固定语料核对六种模型的双向 ExactOut，另验证各模型双向 ExactIn 及双池候选。|边界覆盖同一快照、共享池同方向执行的保留候选路径。|
 |I8 标准 V2 共享后缀费用对比（2026-11-28）|§13.6、§14.2、§15；WP13、WP15、WP16|LOCAL_SCOPE_VERIFIED|在同一快照、调用者、估值版本和模拟预算内重放有序拆单与共享后缀。20 项 HTTP 场景通过，独立重算 ExactIn 和 ExactOut 净额并验证预算耗尽、过期估值及执行器缺失|报价披露本地 EVM 执行费对比。完整链费、资金约束和正常报价选择待验收|
 |I7 自建 Yellowstone 连续流（2026-11-28）|§7、§18、§28.22；WP04、WP05、WP07、WP24|LOCAL_SCOPE_VERIFIED|正式 Parser 验证同会话连续 finalized bank、真实账户写入、断线后的实际留存补洞及同账本节点重启。留存流从 slot 49 恢复并逐槽提交。完整联测与 26 项 Parser、传输回归通过|继续验收生产独立故障域|

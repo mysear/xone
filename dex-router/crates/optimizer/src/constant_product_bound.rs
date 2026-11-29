@@ -3,7 +3,7 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, orca, pancake_bsc_lm, pancake_lm, raydium, raydium_clmm,
+    err, infinity_bin, lfj, meteora, orca, pancake_bsc_lm, pancake_lm, raydium, raydium_clmm,
     slipstream_context, v2_swap, Amount, Pool, Result,
 };
 use xone_routing::Edge;
@@ -43,6 +43,7 @@ enum Scope {
     WithSingletonCl,
     WithOrcaWhirlpool,
     WithRaydiumClmm,
+    WithMeteoraDlmm,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -102,6 +103,7 @@ pub fn evaluate<'a>(
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_ORCA_WHIRLPOOL_AT_SNAPSHOT"
             }
             Scope::WithRaydiumClmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CLMM_AT_SNAPSHOT",
+            Scope::WithMeteoraDlmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_METEORA_DLMM_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -243,6 +245,10 @@ fn step_rate(
         let (output, input) = bin_rate(bins, state.active_id, state.bin_step, zero_for_one)?;
         return Some((output, input, Scope::WithInfinityBin));
     }
+    if meteora::supports_profile(&pool.protocol) {
+        let (output, input) = meteora_rate(pool.meteora.as_ref()?, zero_for_one)?;
+        return Some((output, input, Scope::WithMeteoraDlmm));
+    }
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
         return None;
@@ -337,6 +343,42 @@ fn bin_rate<'a>(
     }
     let price = best?;
     let scale = BigUint::one() << 128usize;
+    Some(if zero_for_one {
+        (price, scale)
+    } else {
+        (scale, price)
+    })
+}
+
+fn meteora_rate(state: &meteora::MeteoraState, zero_for_one: bool) -> Option<(BigUint, BigUint)> {
+    let pair = state.pair().ok()?;
+    let active = i64::from(meteora::i32_at(&pair, 76));
+    let mut best_price: Option<u128> = None;
+    for array in &state.bin_arrays {
+        let start = array.index.checked_mul(70)?;
+        let raw = meteora::bytes(&array.data, meteora::ARRAY_SIZE).ok()?;
+        for (offset, bin) in (0i64..70).zip(raw[56..].chunks_exact(meteora::BIN_SIZE)) {
+            let id = start.checked_add(offset)?;
+            let cached = meteora::u128_at(bin, 16);
+            // Swaps move the active bin in the same direction as the fill.
+            // MM and order fills share the stored price before swap and transfer fees.
+            if cached > 0
+                && (if zero_for_one {
+                    id <= active
+                } else {
+                    id >= active
+                })
+            {
+                best_price = Some(match best_price {
+                    Some(price) if zero_for_one => price.max(cached),
+                    Some(price) => price.min(cached),
+                    None => cached,
+                });
+            }
+        }
+    }
+    let price = BigUint::from(best_price?);
+    let scale = BigUint::one() << 64usize;
     Some(if zero_for_one {
         (price, scale)
     } else {

@@ -4,7 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 fn setup(f: &Value, index: usize) -> (Api, Snapshot) {
     let mut c = xone_config::load(
@@ -99,6 +99,34 @@ async fn extended_dlmm_profiles_http_use_original_net_credits_and_complete_amoun
             assert_eq!(status, StatusCode::OK, "{file} {index} {q}");
             assert_eq!(q["grossBuyAmount"], step["actual_output"]);
             assert_eq!(q["consumedIn"], step["actual_input"]);
+            let bound = &q["quality"]["objectiveBound"];
+            assert_eq!(
+                bound["scope"], "RETAINED_SUPPORTED_PATHS_INCLUDING_METEORA_DLMM_AT_SNAPSHOT",
+                "{file} {index}"
+            );
+            assert_eq!(bound["candidatePaths"], 1);
+            let limit: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+            let gap = if exact {
+                assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+                let input: Amount = serde_json::from_value(step["actual_input"].clone()).unwrap();
+                assert!(limit.0 <= input.0, "{file} {index}");
+                input.0 - limit.0
+            } else {
+                assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
+                let output: Amount = serde_json::from_value(step["actual_output"].clone()).unwrap();
+                assert!(limit.0 >= output.0, "{file} {index}");
+                limit.0 - output.0
+            };
+            assert_eq!(bound["gapAtoms"], gap.to_string());
+            let mut estimate_request = req.clone();
+            let estimate_fields = estimate_request.as_object_mut().unwrap();
+            estimate_fields.remove("caller");
+            estimate_fields.remove("recipient");
+            let (status, estimate) = call(&api, path, estimate_request).await;
+            assert_eq!(status, StatusCode::OK, "{file} {index} {estimate}");
+            assert_eq!(estimate["estimateOnly"], true);
+            assert_eq!(estimate["grossBuyAmount"], step["actual_output"]);
+            assert_eq!(estimate["quality"]["objectiveBound"], *bound);
             let (_, e) = call(
                 &api,
                 &format!(
