@@ -84,7 +84,9 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
     caller:lower(caller),recipient:lower(recipient),deadlineMs:deadline*1000,cases:[]};
   if (ordered) binding.orderedExecutor = {...binding.executor,
     target:lower(ordered.address), code_sha256:await runtime(ordered.address)};
-  const bank = captureBank ? await splitBank(provider,base,{caller,recipient,batch,router,factory,weth,tokens,pairs,shared,ordered}) : null;
+  const bank = captureBank ? await splitBank(provider,base,{
+    caller,recipient,batch,router,factory,weth,tokens,pairs,shared:shared || sharedPrefix,ordered
+  }) : null;
   if (sharedPrefix) {
     const fork = tokens[2];
     const prefix = [sell.address, fork.address];
@@ -130,14 +132,16 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       await restore();
 
       const cap = exactOut ? input.mul(10050).add(9999).div(10000) : input;
+      const fees = { ...gas, maxFeePerGas: 2000000000, maxPriorityFeePerGas: 100000000 };
       const execute = (budget, minimum, legs = branches) =>
-        batch.execute(exactOut, recipient, budget, minimum, deadline, legs, prefix, gas);
+        batch.execute(exactOut, recipient, budget, minimum, deadline, legs, prefix, fees);
       const receipt = await mined(execute(cap, output));
       assert.deepEqual(await state(), expected);
       assert.deepEqual(await balances(), forkBefore);
       const swaps = receipt.logs.filter(log => log.topics[0] === pairs[0].interface.getEventTopic('Swap'));
       const order = reverse ? [3, 2, 1, 0] : [3, 1, 0, 2];
       assert.deepEqual(swaps.map(log => log.address), order.map(i => pairs[i].address));
+      if (bank) await bank.record(receipt);
       binding.cases.push({exactOut, reverse, input: String(input), output: String(output),
         budget: String(cap), intermediate: String(intermediate), prefix: prefix.map(lower),
         legs: paths.map((route, i) => ({amount: String(amounts[i]), tokens: [sell.address, ...route].map(lower)})),
@@ -154,12 +158,13 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       ]) {
         const failure = await execute(budget, minimum, legs);
         await assert.rejects(failure.wait(), e => e.receipt?.status === 0 && e.receipt.logs.length === 0);
+        if (bank) await bank.record(await provider.getTransactionReceipt(failure.hash));
         assert.deepEqual(await state(), before);
         assert.deepEqual(await balances(), forkBefore);
         await restore();
       }
     }
-    return {authority: 'LOCAL_ORIGINAL_ROUTER_DIFFERENTIAL', compiler: solc.version(), binding};
+    return {authority: 'LOCAL_ORIGINAL_ROUTER_DIFFERENTIAL', compiler: solc.version(), binding, executionBank: bank?.result};
   }
   if (shared) {
     const join = tokens[2];
@@ -428,10 +433,11 @@ async function main() {
   const compareShared = ['--compare-shared-exact-in', '--compare-shared-exact-out'].includes(process.argv[3]);
   const sharedExactOut = ['--shared-suffix-exact-out-bank', '--compare-shared-exact-out'].includes(process.argv[3]);
   const shared = compareShared || sharedExactOut || ['--shared-suffix', '--shared-suffix-bank'].includes(process.argv[3]);
-  const sharedPrefix = process.argv[3] === '--shared-prefix';
+  const sharedPrefixBank = process.argv[3] === '--shared-prefix-bank';
+  const sharedPrefix = sharedPrefixBank || process.argv[3] === '--shared-prefix';
   const transport=ganache.provider({logging:{quiet:true},wallet:wrapped ? {deterministic:true,defaultBalance:100000} : {deterministic:true},chain:{hardfork:'shanghai',time:new Date('2026-11-17Z')},miner:{timestampIncrement:1}});
   try {
-    const captureBank=wrapped || sharedExactOut || compareShared || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
+    const captureBank=wrapped || sharedExactOut || compareShared || sharedPrefixBank || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
     const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix);
     if (!wrapped && !shared && !sharedPrefix) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
     report.passed = true;

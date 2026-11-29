@@ -633,6 +633,7 @@ fn signed_worker_request(c: &Case) -> xone_simulation::worker::WorkerRequest {
         protocol: WORKER_PROTOCOL.into(),
         split: None,
         shared_suffix: None,
+        shared_prefix: None,
         bound: if c.exact.is_some() {
             None
         } else {

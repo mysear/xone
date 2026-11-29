@@ -21,6 +21,7 @@ use std::{
 };
 pub use wrap::{WrapReceipt, WrapSequence};
 use xone_domain::{Amount, Pool};
+use xone_execution_plan::ordered_v2::shared_prefix::{self, BoundSharedPrefix};
 use xone_execution_plan::ordered_v2::shared_suffix::{self, BoundSharedSuffix};
 use xone_execution_plan::ordered_v2::{self, BoundSplit, SplitExecutor, SplitPlan};
 use xone_execution_plan::{
@@ -1562,6 +1563,30 @@ pub fn simulate_bound_shared_suffix(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_bound_shared_prefix(
+    bound: &BoundSharedPrefix,
+    expected: &SplitExecutor,
+    pools: &[Pool],
+    allowed: &[String],
+    fixture: &FixtureState,
+    tx: &TransactionContext,
+    budget: &SimulationBudget,
+    control: core::ExecutionControl,
+) -> Result<SimulationOutcome> {
+    simulate_execution(
+        BoundSource::SharedPrefix(bound, expected),
+        pools,
+        allowed,
+        fixture,
+        tx,
+        budget,
+        control,
+        None,
+        None,
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalReceipt {
@@ -1600,6 +1625,7 @@ enum BoundSource<'a> {
     ExactIn(&'a BoundEvmExecution, Option<&'a WrapSequence>),
     ExactOut(&'a BoundEvmExactOutExecution, Option<&'a WrapSequence>),
     SharedSuffix(&'a BoundSharedSuffix, &'a SplitExecutor),
+    SharedPrefix(&'a BoundSharedPrefix, &'a SplitExecutor),
     Split(
         &'a BoundSplit,
         &'a SplitExecutor,
@@ -1617,6 +1643,7 @@ impl Serialize for BoundSource<'_> {
             Self::ExactIn(b, Some(w)) => ("ordered-wrap-sequence/1", b, w).serialize(serializer),
             Self::ExactOut(b, None) => b.serialize(serializer),
             Self::SharedSuffix(b, _) => b.serialize(serializer),
+            Self::SharedPrefix(b, _) => b.serialize(serializer),
             Self::ExactOut(b, Some(w)) => ("ordered-wrap-sequence/1", b, w).serialize(serializer),
             Self::Split(b, _, None, None) => b.serialize(serializer),
             Self::Split(b, _, Some(seq), Some(wrap)) => {
@@ -1638,6 +1665,31 @@ struct BoundView<'a> {
     executor: &'a ExecutorIdentity,
     touched_pool_ids: Vec<&'a String>,
 }
+impl<'a> BoundView<'a> {
+    fn split(
+        plan: &'a SplitPlan,
+        executor: &'a SplitExecutor,
+        transaction: &'a Transaction,
+        ordered_pools: &'a [Vec<String>],
+    ) -> Self {
+        let (context, snapshot) = match plan {
+            SplitPlan::ExactIn(p) => (&p.context, &p.snapshot),
+            SplitPlan::ExactOut(p) => (&p.context, &p.snapshot),
+        };
+        let mut seen = BTreeSet::new();
+        Self {
+            context,
+            snapshot,
+            transaction,
+            executor: &executor.router,
+            touched_pool_ids: ordered_pools
+                .iter()
+                .flatten()
+                .filter(|id| seen.insert(*id))
+                .collect(),
+        }
+    }
+}
 impl BoundSource<'_> {
     fn view(&self) -> BoundView<'_> {
         match self {
@@ -1655,40 +1707,13 @@ impl BoundSource<'_> {
                 executor: &b.executor,
                 touched_pool_ids: b.touched_pool_ids.iter().collect(),
             },
-            Self::SharedSuffix(b, executor) => {
-                let mut seen = BTreeSet::new();
-                BoundView {
-                    context: b.context(),
-                    snapshot: b.snapshot(),
-                    transaction: &b.transaction,
-                    executor: &executor.router,
-                    touched_pool_ids: b
-                        .step_pools
-                        .iter()
-                        .flatten()
-                        .filter(|id| seen.insert(*id))
-                        .collect(),
-                }
+            Self::SharedSuffix(b, e) => {
+                BoundView::split(&b.basis_plan, e, &b.transaction, &b.step_pools)
             }
-            Self::Split(b, e, _, _) => {
-                let (context, snapshot) = match &b.plan {
-                    SplitPlan::ExactIn(p) => (&p.context, &p.snapshot),
-                    SplitPlan::ExactOut(p) => (&p.context, &p.snapshot),
-                };
-                let mut seen = BTreeSet::new();
-                BoundView {
-                    context,
-                    snapshot,
-                    transaction: &b.transaction,
-                    executor: &e.router,
-                    touched_pool_ids: b
-                        .leg_pools
-                        .iter()
-                        .flatten()
-                        .filter(|id| seen.insert(*id))
-                        .collect(),
-                }
+            Self::SharedPrefix(b, e) => {
+                BoundView::split(&b.basis_plan, e, &b.transaction, &b.step_pools)
             }
+            Self::Split(b, e, _, _) => BoundView::split(&b.plan, e, &b.transaction, &b.leg_pools),
         }
     }
     fn validate(&self, pools: &[Pool], allowed: &[String]) -> xone_domain::Result<()> {
@@ -1696,7 +1721,16 @@ impl BoundSource<'_> {
             Self::ExactIn(b, _) => validate_bound_execution(b, pools, allowed),
             Self::ExactOut(b, _) => validate_bound_exact_out_execution(b, pools, allowed),
             Self::SharedSuffix(b, e) => shared_suffix::validate(b, pools, e, allowed),
+            Self::SharedPrefix(b, e) => shared_prefix::validate(b, pools, e, allowed),
             Self::Split(b, e, _, _) => ordered_v2::validate(b, pools, e, allowed),
+        }
+    }
+
+    fn shared_flow(&self) -> Option<(&str, &str, &[Vec<String>])> {
+        match self {
+            Self::SharedSuffix(b, e) => Some((&e.target, &b.join_token, &b.step_pools)),
+            Self::SharedPrefix(b, e) => Some((&e.target, &b.fork_token, &b.step_pools)),
+            _ => None,
         }
     }
 }
@@ -1762,7 +1796,7 @@ fn simulate_execution(
             ))
         }
         BoundSource::Split(_, _, seq, wrap) => (seq, wrap),
-        BoundSource::SharedSuffix(_, _) => (None, None),
+        BoundSource::SharedSuffix(_, _) | BoundSource::SharedPrefix(_, _) => (None, None),
         BoundSource::ExactIn(_, wrap) | BoundSource::ExactOut(_, wrap) => {
             (wrap.and_then(|w| w.router_approval.as_ref()), wrap)
         }
@@ -1935,6 +1969,7 @@ fn simulate_execution(
         BoundSource::ExactIn(b, _) => &b.plan.allocation.sell_amount,
         BoundSource::ExactOut(b, _) => &b.plan.allocation.required_input,
         BoundSource::SharedSuffix(b, _) => &b.sell_amount,
+        BoundSource::SharedPrefix(b, _) => &b.sell_amount,
         BoundSource::Split(b, _, _, _) => match &b.plan {
             SplitPlan::ExactIn(p) => &p.allocation.sell_amount,
             SplitPlan::ExactOut(p) => &p.allocation.required_input,
@@ -1961,7 +1996,9 @@ fn simulate_execution(
         runner.tx = next_tx;
     }
     let allowance_phase = match source {
-        BoundSource::Split(_, e, _, _) | BoundSource::SharedSuffix(_, e) => {
+        BoundSource::Split(_, e, _, _)
+        | BoundSource::SharedSuffix(_, e)
+        | BoundSource::SharedPrefix(_, e) => {
             code_check(&image, &e.target, &e.code_sha256)?;
             runner.expect_address(image.clone(), &e.target, "router()", &[], &e.router.target)?;
             Some("split_caller_allowance_before")
@@ -2015,20 +2052,16 @@ fn simulate_execution(
         &context.recipient,
         "recipient_buy_before",
     )?;
-    let shared_balances = if let BoundSource::SharedSuffix(b, e) = source {
+    let shared_flow = source.shared_flow();
+    let shared_balances = if let Some((executor, intermediate, _)) = shared_flow {
         Some((
             runner.balance(
                 image.clone(),
                 &context.sell_token,
-                &e.target,
+                executor,
                 "shared_sell_before",
             )?,
-            runner.balance(
-                image.clone(),
-                &b.join_token,
-                &e.target,
-                "shared_join_before",
-            )?,
+            runner.balance(image.clone(), intermediate, executor, "shared_join_before")?,
         ))
     } else {
         None
@@ -2184,6 +2217,10 @@ fn simulate_execution(
             SplitPlan::ExactIn(_) => Amounts::In(&b.buy_amount, &b.min_buy_amount),
             SplitPlan::ExactOut(_) => Amounts::Out(&b.buy_amount, &b.max_sell_amount),
         },
+        BoundSource::SharedPrefix(b, _) => match &b.basis_plan {
+            SplitPlan::ExactIn(_) => Amounts::In(&b.buy_amount, &b.min_buy_amount),
+            SplitPlan::ExactOut(_) => Amounts::Out(&b.buy_amount, &b.max_sell_amount),
+        },
         BoundSource::Split(b, _, _, _) => match &b.plan {
             SplitPlan::ExactIn(p) => Amounts::In(&p.allocation.gross_buy_amount, &p.min_buy_amount),
             SplitPlan::ExactOut(p) => Amounts::Out(&p.allocation.target_output, &p.max_sell_amount),
@@ -2214,15 +2251,17 @@ fn simulate_execution(
             )
         }
     };
-    if let (BoundSource::SharedSuffix(b, e), Some((sell, join))) = (source, shared_balances) {
+    if let (Some((executor, intermediate, ordered_pools)), Some((sell, join))) =
+        (shared_flow, shared_balances)
+    {
         let sell_after = runner.balance(
             post.clone(),
             &context.sell_token,
-            &e.target,
+            executor,
             "shared_sell_after",
         )?;
         let join_after =
-            runner.balance(post.clone(), &b.join_token, &e.target, "shared_join_after")?;
+            runner.balance(post.clone(), intermediate, executor, "shared_join_after")?;
         let topic = keccak256("Swap(address,uint256,uint256,uint256,uint256,address)");
         let swaps = actual
             .result
@@ -2230,8 +2269,7 @@ fn simulate_execution(
             .iter()
             .filter(|log| log.data.topics().first() == Some(&topic))
             .map(|log| log.address);
-        let expected = b
-            .step_pools
+        let expected = ordered_pools
             .iter()
             .flatten()
             .map(|id| address(id))

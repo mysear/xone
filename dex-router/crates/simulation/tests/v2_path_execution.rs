@@ -187,6 +187,12 @@ fn shared_suffix_receipts_match_all_logs_and_declared_poststate() {
     replay_split_bank("XONE_SHARED_SUFFIX_REPORT", 2, |_| true);
 }
 
+#[test]
+#[ignore = "requires independently mined original shared prefix bank"]
+fn shared_prefix_receipts_match_all_logs_and_declared_poststate() {
+    replay_split_bank("XONE_SHARED_PREFIX_REPORT", 16, |i| i % 4 == 0);
+}
+
 fn replay_split_bank(env: &str, expected_runs: usize, succeeds: impl Fn(usize) -> bool) {
     let bytes = std::fs::read(std::env::var(env).unwrap()).unwrap();
     let report: Value = serde_json::from_slice(&bytes).unwrap();
