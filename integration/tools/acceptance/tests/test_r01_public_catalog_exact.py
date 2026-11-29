@@ -17,7 +17,7 @@ import r01_public_catalog as catalog
 from r01_public_catalog_evm_acceptance import validate_execution
 import r01_public_catalog_exact_replay as exact
 import r01_public_catalog_history as history
-from r01_public_catalog_solana_rebuild import ORCA_BUILDS, stage_recorded_orca_build, verify_recorded_recapture
+from r01_public_catalog_solana_rebuild import recorded_orca_builds, verify_recorded_recapture
 from r01_fixed_evm_replay import ARCHIVES, ETHEREUM_ARCHIVE, ETHEREUM_BLOCK, unpack
 from r01_native_catalog_fixtures import ETH_SOURCE, ETH_SOURCE_DIGEST, open_archive, read_member
 ROOT=TOOLS.parents[2]
@@ -179,7 +179,8 @@ class SBFRecordedBuildTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             row, payload = self.deployment_payload(root, 'orca-whirlpools')
-            row['sbf_build_attempts'] = [stage_recorded_orca_build(root, *ORCA_BUILDS[1])]
+            _, mismatch = recorded_orca_builds(root)
+            row['sbf_build_attempts'] = [mismatch]
             result, = catalog.validate_sbf_build_attempts(root, row, payload)
         self.assertFalse(result['executable_match'])
         self.assertEqual(result['first_byte_difference'], 24)

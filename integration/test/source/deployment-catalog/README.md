@@ -326,7 +326,7 @@ SBF payload 含 allocation padding，合计 12,979,699 字节；不把有 paddin
 
 严格 R01 范围的资格规则是：明确 H/hash 下检查过的状态／代码承诺 + 精确公开源码编译重建 + 原 runtime 的独立实际收款执行。用户允许本地原合约执行，因此明确限定的 Ethereum 单部署范围可通过；这不代表共识验证、原链历史仿真、全部版本、D1/Q2 全范围或生产就绪。其余条目必须维持 `NOT_QUALIFIED`，逐项给出状态证明、升级、source/compiler、执行或 domain profile 缺项。
 
-后续固定归档在 slot 474,853,078、474,853,089 和 474,853,109 分别核对了 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools 的 ProgramData。三份重建 ELF 与部署内容逐字节一致，分配尾部全为零。运行 `python3 integration/tools/acceptance/r01_public_catalog_solana_rebuild.py --replay-recorded` 可重验归档、部署身份和字节匹配。历史 bank 的状态承诺和在该 bank 上执行原程序的收款证据仍待验收。LFJ 与 Velodrome 请求的 profile 未在当前 Go／Rust domain 同时存在，目录没有自行补 Go／Rust 支持。
+后续固定归档在 slot 474,853,078、474,853,089 和 474,853,109 分别核对了 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools 的 ProgramData。三份重建 ELF 与部署内容逐字节一致，分配尾部全为零。运行 `python3 integration/tools/acceptance/r01_public_catalog_solana_rebuild.py --replay-recorded` 可用仓库归档重验部署身份、字节匹配和四份原始编译差异。历史 bank 的状态承诺和在该 bank 上执行原程序的收款证据仍待验收。LFJ 与 Velodrome 请求的 profile 未在当前 Go／Rust domain 同时存在，目录没有自行补 Go／Rust 支持。
 
 ## 本轮新增：不可变历史锚点与精确 metadata
 

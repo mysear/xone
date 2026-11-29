@@ -32,6 +32,8 @@ ORCA_BUILDS = (
     ('v144', 'whirlpool_v144.so', 'XONE_R01_ORCA_V144_ARTIFACT'),
     ('v152', 'whirlpool_modern.so', 'XONE_R01_ORCA_V152_ARTIFACT'),
 )
+ORCA_ARCHIVE = 'orca-whirlpools-linux-sbf.tar.gz'
+ORCA_ARCHIVE_DIGEST = '07853d20436b698ce3fa039509590a82c1587f0ed71c216af3adff30e350a6c6'
 
 
 class VerificationError(ValueError):
@@ -183,8 +185,8 @@ def audit_catalog(catalog):
 
 
 def stage_recorded_orca_build(root, version, filename, artifact_variable):
-    local_artifact = ROOT / 'integration/artifacts/local/r01-orca-linux' / filename
-    artifact = Path(os.environ.get(artifact_variable, local_artifact))
+    archived_artifact = root / BASE.relative_to(ROOT) / 'sbf-recapture/orca-linux' / filename
+    artifact = Path(os.environ.get(artifact_variable, archived_artifact))
     require(artifact.is_file(), f'Missing pinned Linux {version} Whirlpool build: {artifact}')
     require(artifact.stat().st_size <= 32 << 20, 'ORCA_RECORDED_ARTIFACT_SIZE')
     report = BASE / 'sbf-builds' / f'orca-whirlpools-linux-{version}.json'
@@ -193,6 +195,13 @@ def stage_recorded_orca_build(root, version, filename, artifact_variable):
     copyfile(artifact, root / filename)
     (root / report.name).write_bytes(report_data)
     return {'path': report.name, 'sha256': digest(report_data)}
+
+
+def recorded_orca_builds(root):
+    from r01_fixed_evm_replay import unpack
+
+    unpack(BASE / 'evidence' / ORCA_ARCHIVE, ORCA_ARCHIVE_DIGEST, workspace=root)
+    return [stage_recorded_orca_build(root, *build) for build in ORCA_BUILDS]
 
 
 def verify_recorded_recapture(root):
@@ -211,7 +220,7 @@ def verify_recorded_recapture(root):
     for row in rows:
         protocol = row['protocol']
         if protocol == 'orca-whirlpools':
-            references = [stage_recorded_orca_build(root, *build) for build in ORCA_BUILDS]
+            references = recorded_orca_builds(root)
         else:
             archive_digest, candidates = RAYDIUM_BUILDS[protocol]
             unpack(BASE / 'evidence' / f'{protocol}-linux-sbf.tar.gz', archive_digest, workspace=root)
