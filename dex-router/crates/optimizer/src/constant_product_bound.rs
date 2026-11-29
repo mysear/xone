@@ -3,8 +3,8 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, meteora, orca, pancake_bsc_lm, pancake_lm, raydium, raydium_clmm,
-    slipstream_context, v2_swap, Amount, Pool, Result,
+    err, infinity_bin, lfj, meteora, orca, pancake_bsc_lm, pancake_lm, pump_amm, raydium,
+    raydium_clmm, slipstream_context, v2_swap, Amount, Pool, Result,
 };
 use xone_routing::Edge;
 
@@ -44,6 +44,7 @@ enum Scope {
     WithOrcaWhirlpool,
     WithRaydiumClmm,
     WithMeteoraDlmm,
+    WithPumpSwap,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -104,6 +105,7 @@ pub fn evaluate<'a>(
             }
             Scope::WithRaydiumClmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CLMM_AT_SNAPSHOT",
             Scope::WithMeteoraDlmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_METEORA_DLMM_AT_SNAPSHOT",
+            Scope::WithPumpSwap => "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_SWAP_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -252,6 +254,20 @@ fn step_rate(
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
         return None;
+    }
+    if pump_amm::supports_profile(&pool.protocol) {
+        pool.validate().ok()?;
+        let virtual_quote = pump_amm::virtual_quote(pool.pump.as_ref()?, pool).ok()?;
+        // Fees and integer rounding reduce the executable rate. The boost
+        // stays fixed as same-direction fills move the spendable reserves.
+        let quote = &pool.reserve1.0 + virtual_quote;
+        let base = pool.reserve0.0.clone();
+        let (output, input) = if zero_for_one {
+            (quote, base)
+        } else {
+            (base, quote)
+        };
+        return Some((output, input, Scope::WithPumpSwap));
     }
     let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
         v2_swap::PROFILE => {

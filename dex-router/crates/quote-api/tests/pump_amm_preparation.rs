@@ -47,18 +47,57 @@ async fn pump_swap_canonical_boost_all_instruction_kinds_prepare_and_execute_ind
     for index in 0..9 {
         let bank = Bank::pump_amm(index);
         let (url, task) = bank.serve().await;
-        let (api, _) = bank.api_with_manifest(
+        let (api, snapshot) = bank.api_with_manifest(
             &url,
             Some(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../test/contracts/sbf-runtime/rpc-capture.json"
             )),
         );
-        let (endpoint, request) = quote_request(&bank);
-        let (status, q) = call(&api, endpoint, request).await;
+        let (endpoint, mut request) = quote_request(&bank);
+        let (status, q) = call(&api, endpoint, request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{index}: {q}");
         assert_eq!(q["grossBuyAmount"], bank.data["actualOutput"]);
         assert_eq!(q["consumedIn"], bank.data["requiredInput"]);
+        let pool = &snapshot.pools[0];
+        let base = &pool.reserve0.0;
+        let quote = &pool.reserve1.0
+            + xone_domain::pump_amm::virtual_quote(pool.pump.as_ref().unwrap(), pool).unwrap();
+        let (output_rate, input_rate) = if request["sellToken"] == pool.token0 {
+            (&quote, base)
+        } else {
+            (base, &quote)
+        };
+        let atoms = |value: &Value| -> xone_domain::Amount {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        let (objective, limit, gap) = if request["kind"] == "EXACT_OUT" {
+            let input = atoms(&bank.data["requiredInput"]).0;
+            let target = atoms(&request["buyAmount"]).0;
+            let lower = (target * input_rate + (output_rate - 1u8)) / output_rate;
+            let gap = input - &lower;
+            ("REQUIRED_INPUT_LOWER_BOUND", lower, gap)
+        } else {
+            let input = atoms(&request["sellAmount"]).0;
+            let output = atoms(&bank.data["actualOutput"]).0;
+            let upper = input * output_rate / input_rate;
+            let gap = &upper - output;
+            ("GROSS_OUTPUT_UPPER_BOUND", upper, gap)
+        };
+        let bound = json!({
+            "scope": "RETAINED_SUPPORTED_PATHS_INCLUDING_PUMP_SWAP_AT_SNAPSHOT",
+            "objective": objective, "candidatePaths": 1,
+            "limitAtoms": limit.to_string(), "gapAtoms": gap.to_string()
+        });
+        assert_eq!(q["quality"]["objectiveBound"], bound, "case {index}");
+        let fields = request.as_object_mut().unwrap();
+        fields.remove("caller");
+        fields.remove("recipient");
+        let (status, estimate) = call(&api, endpoint, request).await;
+        assert_eq!(status, StatusCode::OK, "{index}: {estimate}");
+        assert_eq!(estimate["estimateOnly"], true);
+        assert_eq!(estimate["grossBuyAmount"], bank.data["actualOutput"]);
+        assert_eq!(estimate["quality"]["objectiveBound"], bound);
         if index == 8 {
             assert_eq!(q["outputSurplus"], "47185");
             assert_eq!(q["minBuyAmount"], "1000");
