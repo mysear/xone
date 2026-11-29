@@ -125,6 +125,7 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
     let source_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
     let mut config = config_with_cost("0");
+    config.config.api.quote_timeout_ms = 1500;
     config.config.journal.source_urls = vec![source_url.clone()];
     config
         .config

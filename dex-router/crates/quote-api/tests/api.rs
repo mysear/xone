@@ -17,6 +17,81 @@ fn baseline() -> Snapshot {
 fn request() -> Value {
     json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"C","sellAmount":"10003","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"})
 }
+
+#[tokio::test]
+async fn head_policy_requotes_on_the_new_bank_within_the_request_budget() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config();
+    config.config.journal.source_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+    let api = Api::new(config).unwrap();
+    let initial = baseline();
+    api.replica.install_baseline(initial.clone()).unwrap();
+    let mut next = initial.clone();
+    next.reference.journal_seq += 1;
+    next.reference.block.number_or_slot += 1;
+    next.reference.block.parent_hash = initial.reference.block.hash.clone();
+    next.reference.block.hash = format!("0x{}", "cd".repeat(32));
+    next.pools[0].reserve1 = serde_json::from_value(json!("2000000")).unwrap();
+    let commit = xone_domain::Record {
+        reference: next.reference.clone(),
+        kind: "BLOCK_COMMIT".into(),
+        record_id: xone_domain::hash(&next.reference).unwrap(),
+        payload_hash: xone_domain::hash(&next.pools).unwrap(),
+        pools: next.pools.clone(),
+        normalized_facts: None,
+    };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let owner = axum::Router::new().route(
+        "/internal/chains/evm:31337/quote-head",
+        axum::routing::get({
+            let reads = reads.clone();
+            let replica = api.replica.clone();
+            let head = next.reference.block.clone();
+            move || {
+                let number = reads.fetch_add(1, Ordering::SeqCst);
+                let reference = if number == 0 {
+                    replica.apply(commit.clone()).unwrap();
+                    initial.reference.clone()
+                } else {
+                    commit.reference.clone()
+                };
+                let head = head.clone();
+                async move {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    axum::Json(
+                        json!({"snapshotRef":reference,"observedHead":head,"observedAtMs":now}),
+                    )
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+    let mut request = request();
+    let previous = api
+        .quote(serde_json::from_value(request.clone()).unwrap())
+        .await
+        .unwrap();
+    request["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":0});
+    let quote = api
+        .quote(serde_json::from_value(request).unwrap())
+        .await
+        .unwrap();
+    let current = api.replica.view("evm:31337").unwrap();
+    assert_eq!(quote["quoteViewId"], current.view_id);
+    assert_eq!(quote["stateAgeBlocks"], 0);
+    assert_ne!(quote["grossBuyAmount"], previous["grossBuyAmount"]);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
 #[tokio::test]
 async fn api_scope_string_amount_and_verification_semantics() {
     let api = Api::new(config()).unwrap();

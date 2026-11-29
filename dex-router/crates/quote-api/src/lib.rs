@@ -446,7 +446,13 @@ impl Api {
     pub async fn quote(&self, request: QuoteRequest) -> Result<Value> {
         request.validate()?;
         if request.caller.is_empty() {
-            return self.estimate(request.into()).await;
+            return self
+                .quote_with_current_view(
+                    &request.chain_key,
+                    request.state_policy.is_some(),
+                    |view, deadline| self.estimate(request.clone().into(), view, deadline),
+                )
+                .await;
         }
         let verified_backend = self.verified_backend(
             &request.verification,
@@ -454,7 +460,23 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        let view = self.replica.view(&request.chain_key)?;
+        self.quote_with_current_view(
+            &request.chain_key,
+            request.state_policy.is_some(),
+            |view, deadline| {
+                self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline)
+            },
+        )
+        .await
+    }
+
+    async fn quote_exact_in_at(
+        &self,
+        request: &QuoteRequest,
+        view: Arc<QuoteView>,
+        verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
+        deadline: Instant,
+    ) -> Result<Value> {
         self.check_view(&view)?;
         let cost_backend = if self.config.config.simulation.candidate_cost_max_plans > 0 {
             self.local_simulation
@@ -475,10 +497,7 @@ impl Api {
         let shard = u64::from_str_radix(&request_hash[..16], 16)
             .map_err(|_| err("HASH_ENCODING"))? as usize
             % self.flights.len();
-        let started = Instant::now();
-        let timeout = Duration::from_millis(self.config.config.api.quote_timeout_ms);
-        let deadline = started + timeout;
-        let _flight = tokio::time::timeout(timeout, self.flights[shard].lock())
+        let _flight = tokio::time::timeout_at(deadline.into(), self.flights[shard].lock())
             .await
             .map_err(|_| err("BUDGET_EXHAUSTED"))?;
         let existing = {

@@ -52,6 +52,41 @@ impl OwnerObservation {
 }
 
 impl Api {
+    pub(super) async fn quote_with_current_view<F>(
+        &self,
+        chain: &str,
+        wait_for_fresh_state: bool,
+        mut quote: impl FnMut(Arc<QuoteView>, Instant) -> F,
+    ) -> Result<Value>
+    where
+        F: std::future::Future<Output = Result<Value>>,
+    {
+        let deadline =
+            Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
+        let mut view = self.replica.view(chain)?;
+        loop {
+            let result = quote(view.clone(), deadline).await;
+            if !wait_for_fresh_state || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD")
+            {
+                return result;
+            }
+            let interval =
+                Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100));
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return result;
+                }
+                let current = self.replica.view(chain)?;
+                if current.view_id != view.view_id {
+                    view = current;
+                    break;
+                }
+                tokio::time::sleep_until((now + interval).min(deadline).into()).await;
+            }
+        }
+    }
+
     pub(super) async fn apply_state_policy(
         &self,
         view: &QuoteView,

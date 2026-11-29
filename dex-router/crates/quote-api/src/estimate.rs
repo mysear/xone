@@ -23,7 +23,6 @@ enum Amounts {
 }
 
 pub(super) struct Estimate {
-    chain: String,
     sell_token: String,
     buy_token: String,
     constraints: Option<Constraints>,
@@ -34,7 +33,6 @@ pub(super) struct Estimate {
 impl From<QuoteRequest> for Estimate {
     fn from(request: QuoteRequest) -> Self {
         Self {
-            chain: request.chain_key,
             sell_token: request.sell_token,
             buy_token: request.buy_token,
             constraints: request.constraints,
@@ -49,7 +47,6 @@ impl From<QuoteRequest> for Estimate {
 impl From<ExactOutRequest> for Estimate {
     fn from(request: ExactOutRequest) -> Self {
         Self {
-            chain: request.chain_key,
             sell_token: request.sell_token,
             buy_token: request.buy_token,
             constraints: request.constraints,
@@ -63,8 +60,12 @@ impl From<ExactOutRequest> for Estimate {
 }
 
 impl Api {
-    pub(super) async fn estimate(&self, mut request: Estimate) -> Result<Value> {
-        let view = self.replica.view(&request.chain)?;
+    pub(super) async fn estimate(
+        &self,
+        mut request: Estimate,
+        view: Arc<QuoteView>,
+        deadline: Instant,
+    ) -> Result<Value> {
         self.check_view(&view)?;
         let routing = &self.config.config.routing;
         let max_hops = request
@@ -89,8 +90,6 @@ impl Api {
             max_splits: routing.max_splits,
             max_evaluations: routing.max_expansions,
         };
-        let deadline =
-            Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
         let permit = self
             .permits
             .clone()
@@ -230,7 +229,7 @@ fn calculate(
     if let Some(bound) = objective_bound {
         response["quality"]["objectiveBound"] = json!(bound);
     }
-    response["chainKey"] = json!(request.chain);
+    response["chainKey"] = json!(view.reference.block.chain_key);
     response["snapshotRef"] = json!(view.reference);
     response["quoteViewId"] = json!(view.view_id);
     response["graphVersion"] = json!(view.graph_version);

@@ -36,7 +36,7 @@
 |WP13|部分完成|最多8路整数网格、独立池DP、共享物理池顺序重算、金额守恒|通用共享DAG、完整可信费用净评分、网格外gap；[优化搜索](dex-router/crates/optimizer/src/search.rs)、[费用评分](dex-router/crates/optimizer/src/cost_scoring.rs)|
 |WP14|部分完成|V2单路线至8跳准备、部分本地split executor、Solana单池钱包闭环|其他协议/多池/共享DAG执行器、完整EVM钱包签名发送回执；[EVM准备](dex-router/crates/quote-api/src/evm_preparation.rs)、[Solana准备](dex-router/crates/quote-api/src/preparation.rs)|
 |WP15|部分完成|严格缺状态拒绝的REVM/SBF、取消/期限/子进程预算、限定真实余额差|可信当前完整bank、全链规则/全协议/复杂计划仿真；[通用verify明确不可用](dex-router/crates/simulation/src/lib.rs)、[本地EVM后端](dex-router/crates/quote-api/src/local_simulation.rs)|
-|WP16|部分完成|ExactIn/Out、来源白名单、认证、期限、缓存、single-flight、版本与新鲜度检查。普通 EVM owner 支持 HEAD 报价策略，EVM 构建、准备和仿真复核生效策略|预算内等待新快照、Solana 来源、多租户独立额度、完整 VERIFIED 执行和完整 API 待验收。[API入口](dex-router/crates/quote-api/src/lib.rs)、[ExactOut](dex-router/crates/quote-api/src/exact_out.rs)|
+|WP16|部分完成|ExactIn/Out、来源白名单、认证、期限、缓存、single-flight、版本与新鲜度检查。普通 EVM HEAD 报价可在预算内等新快照，EVM 执行入口复核策略|Solana 来源、多租户独立额度、完整 VERIFIED 执行和完整 API 待验收。[API入口](dex-router/crates/quote-api/src/lib.rs)、[ExactOut](dex-router/crates/quote-api/src/exact_out.rs)|
 |WP17|部分完成|health/startup/链状态、SIGTERM、日志指标和开发compose|真实多AZ/PG/Kafka故障、灰度、监控/OTel与批准SLO；[开发compose](integration/compose/compose.yaml)、[单机基础设施](integration/tools/acceptance/infrastructure.py)|
 |WP18|完整交付未启动/未验收|七链原生承诺规则、多链配置与部分公开链样本|第二/第三真实链全闭环及费用/版本/恢复/上线验收；阶段242–243已补[Go](chain-parser-go/internal/service/startup.go)与[Rust](chain-parser-rust/crates/solana-ingest/src/service_startup.rs)失败链启动隔离，慢链并发调度仍缺|
 |WP19|部分完成|Go analytics有限Job/只读连续worker、cursor/幂等/失败checkpoint|专属DLQ/raw重放、多插件配额、ClickHouse；Rust analytics显式未启用；[Go worker](chain-parser-go/internal/analysis/worker.go)、[Rust角色](chain-parser-rust/crates/solana-ingest/src/service.rs)|
@@ -6328,3 +6328,7 @@ Rust API 的两套测试共 14 项通过，Go 服务及 EVM 链头定向竞态�
 ## EVM 执行入口复核报价 HEAD 策略（2026-11-29，阶段271）
 
 EVM 构建、交易准备及仿真从缓存报价读取原状态策略，执行前和结果发布前复核同一快照。Api、ExactOut、EVM 准备、独立仿真及仿真请求共 27 项测试通过。专项回归验证链头推进后交易准备在访问交易状态 RPC 前返回 `STATE_TOO_OLD`，链头匹配时原准备流程成功。各执行适配器的实时边界和端到端生产验收仍待完成。
+
+## 报价预算内等待新快照（2026-11-29，阶段272）
+
+带 `statePolicy` 的 ExactIn、ExactOut 和无地址估算在收到 `STATE_TOO_OLD` 后等待 Router 的快照引用推进。新快照使用剩余时间重新计算，期限内没有变化时保留原错误。专项回归在第一次链头读取期间推进同代 journal，确认第二次计算使用更新后的储备、金额和快照引用。API、ExactOut 及 EVM 准备共 20 项回归通过。
