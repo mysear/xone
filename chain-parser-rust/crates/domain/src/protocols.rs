@@ -77,6 +77,17 @@ pub const NAMES: &[&str] = &[
     crate::pancake_lm::PROFILE,
     "pancake-v3",
 ];
+pub fn curve_exact_out(name: &str) -> bool {
+    matches!(
+        name,
+        "curve-plain2-basic"
+            | "curve-plain3-basic"
+            | "curve-plain4-basic"
+            | "curve-metausd-direct"
+            | "curve-stableswap-ng"
+    )
+}
+
 pub fn protocol(name: &str) -> Option<Profile> {
     let (family, adapter, n, d, bits, identity) = match name {
         crate::v2_swap::PROFILE => ("v2", crate::v2_swap::ADAPTER, 3, 1000, 0, true),

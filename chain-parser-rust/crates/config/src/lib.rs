@@ -87,6 +87,9 @@ pub struct Api {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub infinity_execution:
         BTreeMap<String, BTreeMap<String, evm_preparation::InfinityExecutionConfig>>,
+    /// Chain key -> pool address -> CurveNGSingleSwap executor address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub curve_ng_execution: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -847,6 +850,28 @@ impl Config {
             }
             for (manager, execution) in managers {
                 execution.validate(manager)?;
+            }
+        }
+        for (chain, pools) in &self.api.curve_ng_execution {
+            let valid_address = |address: &str| {
+                address != xone_domain::singleton::ZERO_ADDRESS
+                    && xone_domain::protocols::validate_address(address).is_ok()
+            };
+            if expected != "dex-router"
+                || !chain.starts_with("evm:")
+                || !(1..=128).contains(&pools.len())
+                || !self.chains.iter().any(|c| {
+                    &c.key == chain
+                        && c.rpc_urls.len() == 1
+                        && c.genesis_hash
+                            .strip_prefix("0x")
+                            .is_some_and(evm_preparation::valid_digest)
+                })
+                || pools.iter().any(|(pool, executor)| {
+                    pool == executor || !valid_address(pool) || !valid_address(executor)
+                })
+            {
+                return Err(err("CURVE_NG_EXECUTION_CONFIG"));
             }
         }
         let s = &self.startup;

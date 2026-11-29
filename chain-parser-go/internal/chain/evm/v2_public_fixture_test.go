@@ -26,7 +26,16 @@ import (
 )
 
 const publicV2FixtureRoot = "../../../test/fixtures/current-v2-public"
-const recapturedV2Root = "../../../../integration/test/source/deployment-catalog/evidence/ethereum-historical-current-v2"
+const recapturedV2Root = "../../../test/fixtures/ethereum-historical-current-v2"
+
+func requireRestoredV2Fixture(t *testing.T, root string) {
+	t.Helper()
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		t.Skip("original acquisition requires restore_current_v2_fixture.py")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+}
 
 type publicV2Manifest struct {
 	Schema       int               `json:"schema_version"`
@@ -257,6 +266,7 @@ func publicV2AdapterAt(t *testing.T, root, fault string, separateProof bool) (*A
 }
 func stringMustJSON(value any) string { raw, _ := json.Marshal(value); return string(raw) }
 func TestV2CompleteRealPublicFixtureNormalReadAuthenticatesBodyStateAndTokenBalances(t *testing.T) {
+	requireRestoredV2Fixture(t, publicV2FixtureRoot)
 	for attempt := 0; attempt < 2; attempt++ {
 		t.Run(fmt.Sprint(attempt), func(t *testing.T) {
 			a, m, _ := publicV2Adapter(t, "")
@@ -272,6 +282,7 @@ func TestV2CompleteRealPublicFixtureNormalReadAuthenticatesBodyStateAndTokenBala
 	}
 }
 func TestV2CompleteRealPublicFixtureRejectsOriginalProofAndHeaderMutation(t *testing.T) {
+	requireRestoredV2Fixture(t, publicV2FixtureRoot)
 	for _, fault := range []string{"proof-node", "header-root"} {
 		t.Run(fault, func(t *testing.T) {
 			a, _, mutations := publicV2Adapter(t, fault)
@@ -289,7 +300,7 @@ func TestV2RecapturedHistoricalBlocks(t *testing.T) {
 			root := filepath.Join(recapturedV2Root, name)
 			adapter, manifest, _ := publicV2AdapterAt(t, root, "", true)
 
-			raw, err := os.ReadFile(filepath.Join("../../../../integration/tools/reference", name, "source-metadata.json"))
+			raw, err := os.ReadFile(filepath.Join(root, "source-metadata.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,6 +319,15 @@ func TestV2RecapturedHistoricalBlocks(t *testing.T) {
 			ref, pools, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", pinned.Block.Number))
 			if err != nil || ref != pinned.Block || len(pools) != 1 || !reflect.DeepEqual(pools[0], pinned.Expected) {
 				t.Fatalf("historical pool replay: block=%v pools=%d error=%+v", ref, len(pools), err)
+			}
+			for _, fault := range []string{"proof-node", "header-root"} {
+				t.Run(fault, func(t *testing.T) {
+					altered, _, mutations := publicV2AdapterAt(t, root, fault, true)
+					_, pools, _, err := altered.ReadComplete(ctx, fmt.Sprintf("0x%x", pinned.Block.Number))
+					if err == nil || len(pools) != 0 || mutations.Load() == 0 {
+						t.Fatal("recaptured evidence mutation was not rejected", fault, err, len(pools))
+					}
+				})
 			}
 		})
 	}

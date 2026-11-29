@@ -393,6 +393,7 @@ func executePublicSwap(ctx context.Context, bank publicExecutionBank, requested 
 	return result, returned, nil
 }
 func TestV2RealPublicOriginalExecutionMatchesQuoteAndMaximalIntegerOutput(t *testing.T) {
+	requireRestoredV2Fixture(t, publicExecutionRoot)
 	checkPublicExecution(t, publicExecutionRoot)
 }
 
@@ -426,6 +427,7 @@ func checkPublicExecution(t *testing.T, root string) {
 	}
 }
 func TestV2RealPublicOriginalExecutionRejectsMissingProofAndBoundsWork(t *testing.T) {
+	requireRestoredV2Fixture(t, publicExecutionRoot)
 	checkPublicExecutionRejections(t, publicExecutionRoot)
 }
 

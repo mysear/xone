@@ -12,6 +12,8 @@ checked = []
 
 
 def check_copy(source, target):
+    if not source.is_file():
+        raise SystemExit(f'Missing source fixture: {source.relative_to(root)}')
     if not target.is_file():
         raise SystemExit(f'Contract mismatch: {target.relative_to(root)}')
     data = source.read_bytes()
@@ -103,7 +105,10 @@ for service in ['chain-parser-rust', 'dex-router']:
 # set and every byte; never relax the cross-project dependency rule above.
 source_root = root / 'integration/test/source'
 local_source_root = root / 'chain-parser-go/test/fixtures/source/testdata'
-manifest = json.loads((source_root / 'chain-receipt-vectors/manifest.json').read_text())
+receipt_manifest = source_root / 'chain-receipt-vectors/manifest.json'
+if not receipt_manifest.is_file():
+    raise SystemExit(f'Missing source fixture: {receipt_manifest.relative_to(root)}')
+manifest = json.loads(receipt_manifest.read_text())
 source_files = {
     Path('chain-receipt-vectors/manifest.json'),
     Path('ethereum-mainnet/uniswap-v2-26355865-evidence.json'),
@@ -149,16 +154,29 @@ for relative in sorted(source_files):
     if entry is not None and (len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']):
         raise SystemExit(f'Public source fixture digest mismatch: {relative}')
 source_fixture_count = len(source_files)
-check_copy(root/'integration/tools/reference/current-v2-public/source-metadata.json',source_root/'current-v2-public/manifest.json')
-source_fixture_count += 1
-for name in ['manifest.json','responses.json.gz']:
-    check_copy(source_root/'current-v2-public'/name, root/'chain-parser-go/test/fixtures/current-v2-public'/name)
-    source_fixture_count += 1
-check_copy(root/'integration/tools/reference/current-v2-execution-public/source-metadata.json',source_root/'current-v2-execution-public/manifest.json')
-source_fixture_count += 1
-for name in ['manifest.json','responses.json.gz','extra-proofs.json']:
-    check_copy(source_root/'current-v2-execution-public'/name, root/'chain-parser-go/test/fixtures/current-v2-execution-public'/name)
-    source_fixture_count += 1
+go_fixtures = local_source_root.parent.parent
+recapture = 'ethereum-historical-current-v2'
+for profile, files in {
+    'current-v2-public': ['manifest.json', 'responses.json.gz'],
+    'current-v2-execution-public': ['manifest.json', 'responses.json.gz', 'extra-proofs.json'],
+}.items():
+    before = len(checked)
+    pin = root / 'integration/tools/reference' / profile / 'source-metadata.json'
+    local_recapture = go_fixtures / recapture / profile
+    check_copy(pin, local_recapture / 'source-metadata.json')
+    for name in files:
+        check_copy(source_root / 'deployment-catalog/evidence' / recapture / profile / name,
+                   local_recapture / name)
+
+    # Optional copies of the original acquisition are installed together by
+    # restore_current_v2_fixture.py for the dedicated original-source gates.
+    original = source_root / profile
+    original_local = go_fixtures / profile
+    if original.exists() or original_local.exists():
+        check_copy(pin, original / 'manifest.json')
+        for name in files:
+            check_copy(original / name, original_local / name)
+    source_fixture_count += len(checked) - before
 
 print(json.dumps({
     'passed': True,
