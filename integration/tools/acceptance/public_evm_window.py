@@ -62,8 +62,8 @@ class FinalizedObservations:
             if owner['ProviderID'] in (STAGED_V1, STAGED_V2, STAGED_SETTLEMENT):
                 continue
             require(owner['ProviderID'] in self.providers, 'PUBLIC_WINDOW_ARCHIVE_PROVIDER')
-            method, params, body = rpc_observation(owner, payload, identity, REPLAY_METHODS)
-            if (method != 'eth_getBlockByNumber' or not isinstance(params, list) or len(params) != 2
+            method, params, body, status = rpc_observation(owner, payload, identity, REPLAY_METHODS)
+            if (status != 200 or method != 'eth_getBlockByNumber' or not isinstance(params, list) or len(params) != 2
                     or params[1] is not False or not isinstance(params[0], str)
                     or (params[0] != 'finalized' and not params[0].startswith('0x'))):
                 continue
@@ -122,11 +122,11 @@ class NumberedArchiveRPC(ArchiveRPC):
         self.state_peer = None
         self.rerouted_state_requests = 0
 
-    def add(self, path, method, params, body):
+    def add(self, path, method, params, body, status=200):
         if (method == 'eth_getBlockByNumber' and isinstance(params, list) and params
                 and params[0] in ('latest', 'safe', 'finalized', 'pending')):
             return
-        super().add(path, method, params, body)
+        super().add(path, method, params, body, status)
 
     def result_digest(self, method, reply):
         if self.expected_chain == 'evm:56' and method == 'eth_getBlockByNumber' and isinstance(reply['result'], dict):
@@ -135,7 +135,7 @@ class NumberedArchiveRPC(ArchiveRPC):
             reply = dict(reply, result={key: value for key, value in reply['result'].items() if key != 'size'})
         return super().result_digest(method, reply)
 
-    def response(self, method, params):
+    def response_http(self, method, params):
         # The online owner may select the state provider before issuing a read.
         # Recover that selection using the exact hash-pinned request in the peer archive.
         if (self.state_peer is not None and method in ('eth_call', 'eth_getCode')
@@ -146,11 +146,11 @@ class NumberedArchiveRPC(ArchiveRPC):
                 and re.fullmatch(r'0x[0-9a-f]{64}', params[1]['blockHash'])):
             key = method, canonical(params)
             if key not in self.index and key not in self.fallbacks and key in self.state_peer.index:
-                response = ArchiveRPC.response(self.state_peer, method, params)
+                response = ArchiveRPC.response_http(self.state_peer, method, params)
                 with self.lock:
                     self.rerouted_state_requests += 1
                 return response
-        return super().response(method, params)
+        return super().response_http(method, params)
 
 
 def config_for(target, rpc_urls=None):

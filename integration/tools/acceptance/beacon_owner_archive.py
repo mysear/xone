@@ -35,13 +35,16 @@ def audit_archive(directory, blocks, endpoints=ENDPOINTS):
             derived[block['hash']] = block
             continue
         require(source in providers, 'CAPTURE_PROVIDER')
-        method, params, body = rpc_observation(owner, data, identity, METHODS | {'eth_getRawTransactionByHash'})
+        method, params, body, status = rpc_observation(owner, data, identity, METHODS | {'eth_getRawTransactionByHash'})
         methods[source][method] += 1
+        error = {'provider': providers[source], 'method': method, 'params': params, 'file': path.name}
+        if status != 200:
+            errors.append(dict(error, http_status=status))
+            continue
         try:
             response = json.loads(body, object_pairs_hook=pairs)
         except (UnicodeDecodeError, json.JSONDecodeError):
             response = None
-        error = {'provider': providers[source], 'method': method, 'params': params, 'file': path.name}
         if not isinstance(response, dict) or response.get('jsonrpc') != '2.0' or response.get('id') != 1:
             errors.append(dict(error, reason='RPC_ENVELOPE_UNAVAILABLE'))
             continue

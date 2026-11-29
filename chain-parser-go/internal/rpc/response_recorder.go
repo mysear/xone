@@ -17,9 +17,11 @@ const RecordingFailed ErrorClass = "recording_failed"
 // Copies of params/body belong to the recorder. It must honor ctx and durably
 // complete its own write before returning nil. ProviderID never contains a URL.
 type ResponseRecorder func(ctx context.Context, providerID, method string, params json.RawMessage, response []byte) error
+type HTTPResponseRecorder func(ctx context.Context, providerID, method string, params json.RawMessage, response []byte, status int) error
+
 type recorderState struct {
 	mu     sync.RWMutex
-	record ResponseRecorder
+	record HTTPResponseRecorder
 }
 
 func (c *Client) recorderState() *recorderState {
@@ -35,12 +37,23 @@ func (c *Client) recorderState() *recorderState {
 // ProviderClients. nil disables it. Callback failures are local critical errors,
 // not provider failures eligible for retry, capability downgrade or failover.
 func (c *Client) SetRecorder(record ResponseRecorder) {
+	if record == nil {
+		c.SetHTTPRecorder(nil)
+		return
+	}
+	c.SetHTTPRecorder(func(ctx context.Context, providerID, method string, params json.RawMessage, response []byte, _ int) error {
+		return record(ctx, providerID, method, params, response)
+	})
+}
+
+// SetHTTPRecorder receives the upstream status along with the original body.
+func (c *Client) SetHTTPRecorder(record HTTPResponseRecorder) {
 	state := c.recorderState()
 	state.mu.Lock()
 	state.record = record
 	state.mu.Unlock()
 }
-func (c *Client) recordResponse(ctx context.Context, providerID, method string, request, response []byte) error {
+func (c *Client) recordResponse(ctx context.Context, providerID, method string, request, response []byte, status int) error {
 	state := c.recorderState()
 	state.mu.RLock()
 	record := state.record
@@ -57,7 +70,7 @@ func (c *Client) recordResponse(ctx context.Context, providerID, method string, 
 	} else if err := json.Unmarshal(request, &envelope); err != nil {
 		return &CallError{ProviderID: providerID, Class: RecordingFailed, Code: ErrRecordingFailed.Error(), Cause: errors.Join(ErrRecordingFailed, err)}
 	}
-	err := record(ctx, providerID, method, append(json.RawMessage(nil), envelope.Params...), append([]byte(nil), response...))
+	err := record(ctx, providerID, method, append(json.RawMessage(nil), envelope.Params...), append([]byte(nil), response...), status)
 	if err != nil {
 		if contextErr := ctx.Err(); contextErr != nil && err == contextErr {
 			return contextErr

@@ -69,16 +69,19 @@ def rpc_observation(owner, data, identity, methods):
     require(owner['Height'] == 0 and owner['Hash'] == identity['data_sha256']
             and re.fullmatch(r'rpc-[0-9a-f]{24}', owner['ProviderID']), 'CAPTURE_OWNER')
     observation=json.loads(data,object_pairs_hook=pairs)
+    status=observation.pop('http_status', 200)
+    require(type(status) is int and 100 <= status <= 999, 'CAPTURE_HTTP_STATUS')
     require(set(observation)=={'source_kind','method','params','response'} and observation['source_kind']=='raw-json-rpc-response' and observation['method'] in methods,'CAPTURE_METHOD')
     # Go's recorder seals an empty HTTP body as a nil byte slice.
     response=observation['response']
     body=b'' if response is None else base64.b64decode(response,validate=True)
-    return observation['method'], observation['params'], body
+    return observation['method'], observation['params'], body, status
 
 
 def sealed_record(path):
     owner, data, identity = sealed_payload(path, 32 << 20)
-    method, params, body = rpc_observation(owner, data, identity, METHODS)
+    method, params, body, status = rpc_observation(owner, data, identity, METHODS)
+    require(status == 200, 'CAPTURE_SUCCESS_REQUIRED')
     response=json.loads(body,object_pairs_hook=pairs)
     require(response.get('jsonrpc')=='2.0' and response.get('id')==1 and 'result' in response and 'error' not in response,'CAPTURE_SUCCESS_REQUIRED')
     return owner['ProviderID'],method,params,body,identity
@@ -111,6 +114,8 @@ class RecordedRPC:
         require(isinstance(request,dict) and type(request.get('id')) is int and request['id']==1
                 and request.get('jsonrpc')=='2.0','REQUEST_ID')
         return self.response(request['method'],request.get('params',[]))
+    def dispatch_http(self, request):
+        return self.dispatch(request), 200
     def start(self):
         owner=self
         class Handler(BaseHTTPRequestHandler):
@@ -118,11 +123,12 @@ class RecordedRPC:
             def do_POST(self):
                 try:
                     size=int(self.headers.get('Content-Length','0'));require(0<size<=65536,'REQUEST_BUDGET')
-                    body=owner.dispatch(json.loads(self.rfile.read(size),object_pairs_hook=pairs))
+                    body,status=owner.dispatch_http(json.loads(self.rfile.read(size),object_pairs_hook=pairs))
                 except (ValueError,KeyError,TypeError) as error:
                     with owner.lock:owner.trace.append({'error':str(error)})
                     body=json.dumps({'jsonrpc':'2.0','id':1,'error':{'code':-32000,'message':str(error)}}).encode()
-                self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+                    status=200
+                self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=self.server.serve_forever,daemon=True).start()
         return 'http://127.0.0.1:'+str(self.server.server_port)
     def close(self):

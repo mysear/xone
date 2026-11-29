@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -141,7 +142,7 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 	}
 	source := &historyPublicSource{adapter: evm.Adapter{Client: client, Chain: chain}, recorder: newRawRecorder(key, archive), maxBytes: 4 * maxBytes}
 	source.installNativeHistoryEvidence()
-	client.SetRecorder(source.record)
+	client.SetHTTPRecorder(source.recordHTTP)
 	opts.ReadFacts = source.read
 	opts.RawArchive = archive
 	opts.MaxRawPins = 512
@@ -191,6 +192,10 @@ type historyPublicSource struct {
 }
 
 func (h *historyPublicSource) record(ctx context.Context, provider, method string, params json.RawMessage, response []byte) error {
+	return h.recordHTTP(ctx, provider, method, params, response, http.StatusOK)
+}
+
+func (h *historyPublicSource) recordHTTP(ctx context.Context, provider, method string, params json.RawMessage, response []byte, status int) error {
 	h.recordMu.Lock()
 	defer h.recordMu.Unlock()
 	cost := len(params) + len(response)
@@ -202,6 +207,7 @@ func (h *historyPublicSource) record(ctx context.Context, provider, method strin
 	key := ""
 	if group != nil {
 		digest := sha256.New()
+		_ = binary.Write(digest, binary.BigEndian, uint16(status))
 		for _, part := range [][]byte{[]byte(provider), []byte(method), params, response} {
 			_ = binary.Write(digest, binary.BigEndian, uint64(len(part)))
 			_, _ = digest.Write(part)
@@ -216,7 +222,7 @@ func (h *historyPublicSource) record(ctx context.Context, provider, method strin
 			return ctx.Err()
 		}
 	}
-	if e := h.recorder.capture(ctx, provider, method, params, response); e != nil {
+	if e := h.recorder.captureHTTP(ctx, provider, method, params, response, status); e != nil {
 		return e
 	}
 	if group != nil {

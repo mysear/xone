@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"xone/chain-parser-go/internal/ingest"
 )
@@ -30,15 +31,23 @@ func newRawRecorder(chain string, archive *ingest.Archive) *rawRecorder {
 	return &rawRecorder{chain: chain, archive: archive, boot: hex.EncodeToString(token[:])}
 }
 func (r *rawRecorder) capture(ctx context.Context, provider, method string, params json.RawMessage, response []byte) error {
+	return r.captureHTTP(ctx, provider, method, params, response, http.StatusOK)
+}
+
+func (r *rawRecorder) captureHTTP(ctx context.Context, provider, method string, params json.RawMessage, response []byte, status int) error {
 	if e := ctx.Err(); e != nil {
 		return e
 	}
+	if status == http.StatusOK {
+		status = 0 // The original successful observation format implies HTTP 200.
+	}
 	data, e := json.Marshal(struct {
-		Kind     string          `json:"source_kind"`
-		Method   string          `json:"method"`
-		Params   json.RawMessage `json:"params"`
-		Response []byte          `json:"response"`
-	}{"raw-json-rpc-response", method, params, response})
+		Kind       string          `json:"source_kind"`
+		Method     string          `json:"method"`
+		Params     json.RawMessage `json:"params"`
+		Response   []byte          `json:"response"`
+		HTTPStatus int             `json:"http_status,omitempty"`
+	}{"raw-json-rpc-response", method, params, response, status})
 	if e != nil {
 		return errors.New("SOURCE_ARCHIVE_ENCODING")
 	}

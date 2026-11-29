@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
@@ -279,9 +281,12 @@ class PublicWindow(unittest.TestCase):
         return path, params, reply
 
     def write_rpc(self, directory, chain, url, method, params, reply,
-                  *, captured_at='2026-11-23T05:00:00.1Z', empty=False):
-        raw = encoded(dict(source_kind='raw-json-rpc-response', method=method, params=params,
-                           response=None if empty else base64.b64encode(reply).decode()))
+                  *, captured_at='2026-11-23T05:00:00.1Z', empty=False, http_status=None):
+        observation = dict(source_kind='raw-json-rpc-response', method=method, params=params,
+                           response=None if empty else base64.b64encode(reply).decode())
+        if http_status is not None:
+            observation['http_status'] = http_status
+        raw = encoded(observation)
         owner = dict(Chain=chain, Height=0, Hash=sha(raw), ProviderID=provider_id(url))
         identifier = sha(encoded(owner))
         sealed = dict(Ref=dict(ID=identifier, Digest=sha(raw), Owner=owner, Bytes=len(raw)),
@@ -329,6 +334,24 @@ class PublicWindow(unittest.TestCase):
             path = self.write_rpc(Path(tmp), chain, url, method, params, conflict)
             with self.assertRaisesRegex(ValueError, 'AMBIGUOUS_CAPTURE_RESULT'):
                 archive.add(path, method, params, conflict)
+
+    def test_replayed_http_status_matches_the_sealed_response(self):
+        chain, url, method, params = 'evm:56', 'https://one.example', 'eth_getBlockByNumber', ['0xc', False]
+        archive = NumberedArchiveRPC(provider_id(url), chain)
+        body = encoded(dict(jsonrpc='2.0', id=1, result={'hash': block(12)['hash']}))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_rpc(Path(tmp), chain, url, method, params, body, http_status=429)
+            archive.add(path, method, params, body, 429)
+            request = urllib.request.Request(archive.start(), encoded(dict(jsonrpc='2.0', id=1, method=method, params=params)))
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(request, timeout=3)
+                with raised.exception as reply:
+                    self.assertEqual((reply.code, reply.read()), (429, body))
+            finally:
+                archive.close()
+            self.assertFalse(archive.index)
+            self.assertEqual(archive.served, 1)
 
     def test_moving_heads_are_exact_sealed_observations_and_never_served(self):
         first, last = block(10), block(13)

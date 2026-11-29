@@ -24,7 +24,7 @@ class HistoricalWindow(unittest.TestCase):
                 responses[path] = owner, json.dumps(dict(block=block)).encode(), dict(data_sha256=digest)
             with patch('replay_beacon_window.sealed_payload', side_effect=lambda path, *_: responses[path]), \
                     patch('replay_beacon_window.rpc_observation', return_value=(
-                        'eth_chainId', [], b'{"jsonrpc":"2.0","id":1,"result":"0x38"}')):
+                        'eth_chainId', [], b'{"jsonrpc":"2.0","id":1,"result":"0x38"}', 200)):
                 _, legacy = read_window(directory, [endpoint], 'evm:56')
                 _, current = read_window(directory, [endpoint], 'evm:56', staged_provider=STAGED_V2)
                 self.assertEqual((legacy, current), ({(7, 'block'): 'old'}, {(7, 'block'): 'new'}))
@@ -42,10 +42,10 @@ class HistoricalWindow(unittest.TestCase):
         source.add(path, BATCH_METHOD, calls, raw)
         source.add(path, BATCH_METHOD, calls, json.dumps(list(reversed(replies))).encode())
         with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID':'source'}, b'', {})), \
-                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw)) as observation:
+                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw, 200)) as observation:
             self.assertEqual(source.dispatch(calls), raw)
             self.assertEqual((source.served, source.served_batches), (1, 1))
-            observation.return_value = (BATCH_METHOD, calls, raw + b' ')
+            observation.return_value = (BATCH_METHOD, calls, raw + b' ', 200)
             with self.assertRaisesRegex(ValueError, 'REPLAY_RESPONSE_CHANGED'):
                 source.dispatch(calls)
             self.assertEqual((source.served, source.served_batches), (1, 1))
@@ -78,19 +78,19 @@ class HistoricalWindow(unittest.TestCase):
         limited = [dict(id=1, jsonrpc='2.0', error=dict(code=-32005, message='Rate limit exceeded'))]
         raw = json.dumps(limited).encode()
         with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
-                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw)) as observation:
+                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw, 200)) as observation:
             bad = [dict(limited[0], error=dict(code=-32602))]
             source.add(Path('invalid.raw'), BATCH_METHOD, calls, json.dumps(bad).encode())
             with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
                 source.dispatch(calls)
             source.add(Path('limited.raw'), BATCH_METHOD, calls, raw)
             self.assertEqual(source.dispatch(calls), raw)
-            observation.return_value = (BATCH_METHOD, calls, raw + b' ')
+            observation.return_value = (BATCH_METHOD, calls, raw + b' ', 200)
             with self.assertRaisesRegex(ValueError, 'REPLAY_RESPONSE_CHANGED'):
                 source.dispatch(calls)
             success = json.dumps([dict(id=1, jsonrpc='2.0', result='0x01')]).encode()
             source.add(Path('success.raw'), BATCH_METHOD, calls, success)
-            observation.return_value = (BATCH_METHOD, calls, success)
+            observation.return_value = (BATCH_METHOD, calls, success, 200)
             self.assertEqual(source.dispatch(calls), success)
 
     def test_sealed_empty_reply_preserves_failover_and_prefers_success(self):
@@ -101,12 +101,12 @@ class HistoricalWindow(unittest.TestCase):
         source.add(empty, method, params, b'')
         self.assertEqual((source.index, source.errors), ({}, 1))
         with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})) as seal, \
-                patch('replay_beacon_window.rpc_observation', return_value=(method, params, b'')) as observation:
+                patch('replay_beacon_window.rpc_observation', return_value=(method, params, b'', 200)) as observation:
             self.assertEqual(source.response(method, params), b'')
             seal.assert_called_once_with(empty, unittest.mock.ANY, 'evm:1')
             success = b'{"jsonrpc":"2.0","id":1,"result":{"hash":"a","number":"0x1"}}'
             source.add(Path('success.raw'), method, params, success)
-            observation.return_value = (method, params, success)
+            observation.return_value = (method, params, success, 200)
             self.assertEqual(source.response(method, params), success)
         with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
             source.response(method, ['0x2', False])
@@ -123,11 +123,11 @@ class HistoricalWindow(unittest.TestCase):
         source.add(Path('missing.raw'), method, params, b'')
         source.add(Path('unsupported.raw'), method, params, raw)
         with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
-                patch('replay_beacon_window.rpc_observation', return_value=(method, params, raw)) as observation:
+                patch('replay_beacon_window.rpc_observation', return_value=(method, params, raw, 200)) as observation:
             self.assertEqual(source.response(method, params), raw)
             success = b'{"jsonrpc":"2.0","id":1,"result":[]}'
             source.add(Path('success.raw'), method, params, success)
-            observation.return_value = (method, params, success)
+            observation.return_value = (method, params, success, 200)
             self.assertEqual(source.response(method, params), success)
 
     def test_replay_preserves_whole_batch_rate_limit(self):
@@ -140,7 +140,7 @@ class HistoricalWindow(unittest.TestCase):
             source.dispatch(calls)
         source.add(Path('limited.raw'), BATCH_METHOD, calls, raw)
         with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
-                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw)):
+                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw, 200)):
             self.assertEqual(source.dispatch(calls), raw)
         self.assertEqual((source.errors, source.served_batches), (2, 1))
 

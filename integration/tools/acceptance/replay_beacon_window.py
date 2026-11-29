@@ -40,7 +40,10 @@ class ArchiveRPC(RecordedRPC):
         self.served = 0
         self.served_batches = 0
 
-    def add(self, path, method, params, body):
+    def add(self, path, method, params, body, status=200):
+        if status != 200:
+            self.add_fallback(path, method, params, body, status)
+            return
         try:
             reply = json.loads(body, object_pairs_hook=pairs)
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -90,42 +93,50 @@ class ArchiveRPC(RecordedRPC):
         if key in self.index:
             require(self.index[key][1] == digest, 'AMBIGUOUS_CAPTURE_RESULT')
         else:
-            self.index[key] = path, digest, sha(body)
+            self.index[key] = path, digest, sha(body), status
 
     def result_digest(self, method, reply):
         return sha(canonical(reply).encode())
 
-    def add_fallback(self, path, method, params, body):
+    def add_fallback(self, path, method, params, body, status=200):
         self.errors += 1
         key = (method, canonical(params))
         digest = sha(body)
         previous = self.fallbacks.get(key)
-        # Prefer an explicit provider error over an empty response.
-        priority = (not body, digest)
+        # Prefer a recorded HTTP error, then an explicit JSON-RPC error.
+        priority = (status == 200, not body, status, digest)
         if previous is None or priority < previous[1]:
-            self.fallbacks[key] = path, priority, digest
+            self.fallbacks[key] = path, priority, digest, status
 
     def dispatch(self, request):
+        return self.dispatch_http(request)[0]
+
+    def dispatch_http(self, request):
         if isinstance(request, list):
             require(valid_call_batch(request), 'REPLAY_INVALID_CALL_BATCH')
-            return self.response(BATCH_METHOD, request)
-        require(not isinstance(request, dict) or request.get('method') != BATCH_METHOD, 'REPLAY_INVALID_CALL_BATCH')
-        return super().dispatch(request)
+            return self.response_http(BATCH_METHOD, request)
+        require(isinstance(request, dict) and type(request.get('id')) is int and request['id'] == 1
+                and request.get('jsonrpc') == '2.0', 'REQUEST_ID')
+        require(request.get('method') != BATCH_METHOD, 'REPLAY_INVALID_CALL_BATCH')
+        return self.response_http(request['method'], request.get('params', []))
 
     def response(self, method, params):
+        return self.response_http(method, params)[0]
+
+    def response_http(self, method, params):
         key = (method, canonical(params))
         record = self.index.get(key) or self.fallbacks.get(key)
         require(record is not None, 'UNRECORDED_RPC_REQUEST')
-        path, _, raw_digest = record
+        path, _, raw_digest, status = record
         owner, data, identity = sealed_payload(path, FILE_LIMIT, self.expected_chain)
         require(owner['ProviderID'] == self.source, 'REPLAY_UNKNOWN_PROVIDER')
-        recorded, arguments, body = rpc_observation(owner, data, identity, REPLAY_METHODS)
+        recorded, arguments, body, recorded_status = rpc_observation(owner, data, identity, REPLAY_METHODS)
         require((recorded, canonical(arguments)) == key, 'REPLAY_REQUEST_CHANGED')
-        require(sha(body) == raw_digest, 'REPLAY_RESPONSE_CHANGED')
+        require(sha(body) == raw_digest and recorded_status == status, 'REPLAY_RESPONSE_CHANGED')
         with self.lock:
             self.served += 1
             self.served_batches += method == BATCH_METHOD
-        return body
+        return body, status
 
 
 def read_window(directory, endpoints, expected_chain='evm:1', rpc_type=ArchiveRPC, staged_provider=STAGED_V1):
@@ -150,8 +161,8 @@ def read_window(directory, endpoints, expected_chain='evm:1', rpc_type=ArchiveRP
                 staged[key] = identity['data_sha256']
         else:
             require(source in sources, 'REPLAY_UNKNOWN_PROVIDER')
-            method, params, body = rpc_observation(owner, data, identity, REPLAY_METHODS)
-            sources[source].add(path, method, params, body)
+            method, params, body, status = rpc_observation(owner, data, identity, REPLAY_METHODS)
+            sources[source].add(path, method, params, body, status)
     require(all(rpc.index for rpc in sources.values()), 'REPLAY_SOURCE_COVERAGE')
     return sources, staged
 

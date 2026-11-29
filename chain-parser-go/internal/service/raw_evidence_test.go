@@ -18,11 +18,16 @@ func TestNormalRPCResponseIsArchivedBeforeDecodeFailureAndSurvivesReopen(t *test
 	if e != nil {
 		t.Fatal(e)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`not-json`)) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/limited" {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+		w.Write([]byte(`not-json`))
+	}))
 	defer server.Close()
 	client := rpc.New([]string{server.URL}, time.Second, 4096)
 	tracker := newRawRecorder("evm:31337", archive)
-	client.SetRecorder(tracker.capture)
+	client.SetHTTPRecorder(tracker.captureHTTP)
 	var value string
 	if e = client.Call(context.Background(), "eth_chainId", []any{}, &value); e == nil {
 		t.Fatal("invalid JSON accepted")
@@ -36,13 +41,27 @@ func TestNormalRPCResponseIsArchivedBeforeDecodeFailureAndSurvivesReopen(t *test
 		t.Fatal(e)
 	}
 	var observed struct {
-		Response []byte `json:"response"`
+		Response   []byte `json:"response"`
+		HTTPStatus int    `json:"http_status"`
 	}
-	if json.Unmarshal(raw, &observed) != nil || string(observed.Response) != "not-json" {
+	if json.Unmarshal(raw, &observed) != nil || string(observed.Response) != "not-json" || observed.HTTPStatus != 0 {
 		t.Fatal("response not retained", string(raw))
 	}
 	if e = tracker.quarantine("RPC_INVALID_ENVELOPE", "chain"); e != nil {
 		t.Fatal(e)
+	}
+	limited := rpc.New([]string{server.URL + "/limited"}, time.Second, 4096)
+	limited.SetHTTPRecorder(tracker.captureHTTP)
+	if e = limited.Call(context.Background(), "eth_chainId", []any{}, &value); rpc.Classify(e) != rpc.RateLimited {
+		t.Fatalf("expected upstream rate limit, got %v", e)
+	}
+	limitedRef, ok := tracker.last()
+	if !ok || limitedRef.ID == ref.ID {
+		t.Fatal("raw rate limit observation missing")
+	}
+	raw, e = archive.Read(limitedRef)
+	if e != nil || json.Unmarshal(raw, &observed) != nil || string(observed.Response) != "not-json" || observed.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("upstream status or body missing: %v %s", e, raw)
 	}
 	archive.Close()
 	archive, e = ingest.OpenArchive(directory, limits)

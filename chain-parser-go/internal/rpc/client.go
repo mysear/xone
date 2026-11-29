@@ -78,7 +78,7 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	requestBytes := b
 	b, e = io.ReadAll(io.LimitReader(res.Body, int64(c.MaxBytes)+1))
 	if e == nil && len(b) <= c.MaxBytes {
-		if err := c.recordResponse(ctx, endpointID(url), method, requestBytes, b); err != nil {
+		if err := c.recordResponse(ctx, endpointID(url), method, requestBytes, b, res.StatusCode); err != nil {
 			return err
 		}
 	}
