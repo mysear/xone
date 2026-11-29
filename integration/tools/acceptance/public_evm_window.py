@@ -24,6 +24,7 @@ BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 MAX_WINDOW_SECONDS = 1800
+MAX_AVALANCHE_ANCESTRY_HEADERS = 128
 
 
 def capture_time_key(value):
@@ -103,6 +104,15 @@ class FinalizedObservations:
             if block == target:
                 return path
         return None
+
+    def avalanche_successor(self, snapshot):
+        if self.chain != 'evm:43114':
+            return None
+        height = snapshot['reference']['block']['number_or_slot']
+        return min((row for settled, rows in self.finalized.items() if settled >= height for row in rows
+                    if 0 < row['block']['number_or_slot'] - height < MAX_AVALANCHE_ANCESTRY_HEADERS),
+                   key=lambda row: (row['block']['number_or_slot'], capture_time_key(row['captured_at']),
+                                    row['provider_id'], row['record_sha256']), default=None)
 
 
 class NumberedArchiveRPC(ArchiveRPC):
@@ -254,14 +264,16 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                     for sequence in range(len(records), max(minimum, checked_sequence), -1):
                         record = records[sequence - 1]
                         end = dict(first, reference=record['reference'], pools=record['pools'])
-                        if heads.find(end) is None:
+                        exact_witness = heads.find(end)
+                        successor = None if exact_witness else heads.avalanche_successor(end)
+                        if not (exact_witness or successor):
                             continue
                         checked_sequence = sequence
                         prefix = records[:sequence]
                         if not require_swaps or any(
                                 block['swaps'] for record in prefix[1:]
                                 for block in (record.get('normalized_facts') or {}).get('blocks', [])):
-                            return first, end, prefix, first_check
+                            return first, end, prefix, first_check, successor
                         break
             time.sleep(0.6)
         if current is None:
@@ -350,6 +362,46 @@ def witness_bsc_swaps(target, records):
                 swaps_sha256=sha(canonical(verified).encode()))
 
 
+def capture_avalanche_ancestry(directory, config, chain, last, successor):
+    archive = Path(config['state']['path']) / 'raw-evidence' / 'evm-43114'
+    heads = FinalizedObservations(archive, chain, config['journal']['raw_evidence'])
+    heads.scan()
+    # The owner may have sealed another observation during shutdown.
+    if heads.find(last) is not None:
+        return None
+    target = last['reference']['block']
+    terminal = successor['block']
+    height = terminal['number_or_slot']
+    require(0 < height - target['number_or_slot'] < MAX_AVALANCHE_ANCESTRY_HEADERS,
+            'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_RANGE')
+    urls = sorted(chain['rpc_urls'], key=lambda url: provider_id(url) != successor['provider_id'])
+    expected = terminal['hash']
+    headers = []
+    for number in range(height, target['number_or_slot'] - 1, -1):
+        for url in urls:
+            try:
+                header = rpc(url, 'eth_getBlockByHash', [expected, False])
+            except (ValueError, subprocess.TimeoutExpired):
+                continue
+            if not isinstance(header, dict):
+                continue
+            parent = header.get('parentHash')
+            if (header.get('hash') == expected and header.get('number') == hex(number)
+                    and isinstance(parent, str) and re.fullmatch(r'0x[0-9a-f]{64}', parent)):
+                break
+        else:
+            raise ValueError(f'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_HEADER height={number}')
+        headers.append(header)
+        expected = header['parentHash']
+    require(headers[-1]['hash'] == target['hash'] and expected == target['parent_hash'],
+            'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_ENDPOINT')
+    path = directory / 'finalized-ancestry.ndjson'
+    with path.open('x') as output:
+        for header in reversed(headers):
+            output.write(canonical(header) + '\n')
+    return path, successor['record_sha256']
+
+
 def replay(binary, directory, config, chain, first, last, records, *, ancestry=None):
     archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
     heads = FinalizedObservations(archive, chain, config['journal']['raw_evidence'])
@@ -358,8 +410,9 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
     ancestry_report = None
     if ancestry is not None:
         path, head_digest = ancestry
-        terminal = next((row for candidates in heads.finalized.values() for row in candidates
-                         if row['record_sha256'] == head_digest), None)
+        height = last['reference']['block']['number_or_slot']
+        terminal = next((row for settled, candidates in heads.finalized.items() if settled >= height
+                         for row in candidates if row['record_sha256'] == head_digest), None)
         require(terminal is not None and end is None, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_WITNESS')
         bounds = dict(first=last['reference']['block'], last=terminal['block'])
         output = subprocess.run([str(binary), '--verify-finalized-ancestry', str(path)],
@@ -514,18 +567,25 @@ def main(argv=None):
         workspace = nullcontext(retained) if retained else tempfile.TemporaryDirectory(prefix='xone-public-evm-window-')
         with workspace as tmp:
             directory = Path(tmp)
-            first, last, records, first_check = capture(args.go_binary.resolve(), config, target, directory,
-                                                        args.commits, args.window_timeout, args.require_swaps)
+            first, last, records, first_check, successor = capture(args.go_binary.resolve(), config, target, directory,
+                                                                   args.commits, args.window_timeout, args.require_swaps)
             witness = state_witness(chain)
             last_check = check_snapshot(target, witness, last, config['startup']['max_baseline_age_ms'],
                                         verify_v3_ticks=True)
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
             if args.require_swaps:
                 online['swap_witness'] = witness_bsc_swaps(target, records)
-            if retained is not None:
-                with (directory / 'online-window.json').open('x') as output:
-                    json.dump(online, output)
-            result = replay_report(args.replay_binary.resolve(), directory, config, chain, online)
+            ancestry = None
+            try:
+                if successor is not None:
+                    ancestry = capture_avalanche_ancestry(directory, config, chain, last, successor)
+                    if ancestry is not None:
+                        online['finalized_ancestry_head'] = ancestry[1]
+            finally:
+                if retained is not None:
+                    with (directory / 'online-window.json').open('x') as output:
+                        json.dump(online, output)
+            result = replay_report(args.replay_binary.resolve(), directory, config, chain, online, ancestry=ancestry)
             print(json.dumps(result), flush=True)
     except (KeyError, TypeError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'{args.chain} public EVM window FAILED {error}', file=sys.stderr, flush=True)

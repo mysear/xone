@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, OP_STATE_WITNESS,
                                PANCAKE_SWAP_TOPIC, FinalizedObservations,
-                               NumberedArchiveRPC, capture, capture_time_key, main, state_witness, verify_journal,
+                               NumberedArchiveRPC, capture, capture_avalanche_ancestry, capture_time_key,
+                               main, state_witness, verify_journal,
                                verify_replay, witness_bsc_swaps)
 
 
@@ -32,6 +33,50 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_avalanche_successor_must_have_settled_the_window_end(self):
+        chain = dict(key='evm:43114', rpc_urls=[], native_proof=dict(max_lookahead=8))
+        heads = FinalizedObservations(Path('/unused'), chain, {})
+        target = snapshot(block(12, chain['key']), 3)
+
+        def observation(height):
+            return dict(block=block(height, chain['key']), provider_id='one', record_sha256='a' * 64,
+                        captured_at='2026-11-29T00:00:00Z')
+
+        heads.finalized[11].append(observation(13))
+        heads.finalized[139].append(observation(140))
+        self.assertIsNone(heads.avalanche_successor(target))
+        eligible = observation(15)
+        heads.finalized[13].extend([observation(16), eligible])
+        self.assertEqual(heads.avalanche_successor(target), eligible)
+
+    def test_avalanche_successor_headers_are_fetched_by_parent_hash(self):
+        chain = dict(key='evm:43114', rpc_urls=['https://one.example', 'https://two.example'],
+                     native_proof=dict(max_lookahead=8))
+        config = dict(state=dict(path='/unused'), journal=dict(raw_evidence={}))
+        target = snapshot(block(12, chain['key']), 3)
+        terminal = block(14, chain['key'])
+        digest = 'a' * 64
+        successor = dict(block=terminal, provider_id=provider_id(chain['rpc_urls'][1]), record_sha256=digest)
+        raw = [dict(hash=b['hash'], parentHash=b['parent_hash'], number=hex(h))
+               for h in range(12, 15) for b in [block(h, chain['key'])]]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(FinalizedObservations, 'scan'), \
+                patch('public_evm_window.rpc', side_effect=[ValueError('throttle'), *reversed(raw)]) as fetch:
+            path, witness = capture_avalanche_ancestry(Path(tmp), config, chain, target, successor)
+            self.assertEqual(witness, digest)
+            self.assertEqual([json.loads(line) for line in path.read_text().splitlines()], raw)
+            self.assertEqual([call.args for call in fetch.call_args_list], [
+                (chain['rpc_urls'][url], 'eth_getBlockByHash', [raw[header]['hash'], False])
+                for url, header in [(1, 2), (0, 2), (1, 1), (1, 0)]
+            ])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(FinalizedObservations, 'scan'), \
+                patch('public_evm_window.rpc', side_effect=reversed(raw)):
+            target['reference']['block']['hash'] = block(170, chain['key'])['hash']
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_ENDPOINT'):
+                capture_avalanche_ancestry(Path(tmp), config, chain, target, successor)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_avalanche_journal_requires_each_execution_block_in_settlement(self):
         first, last = snapshot(block(10, 'evm:43114'), 1), snapshot(block(12, 'evm:43114'), 2)
         baseline = dict(kind='ONLINE_BASELINE_COMMIT', reference=first['reference'], pools=first['pools'],
@@ -51,7 +96,7 @@ class PublicWindow(unittest.TestCase):
         args = ['--chain', 'optimism', '--max-finalized-age-seconds', '2400',
                 '--max-tail-blocks', '512', '--block-stage-workers', '4']
         output = StringIO()
-        with patch('public_evm_window.capture', return_value=({}, {}, [], {})) as collect, \
+        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
                 patch('public_evm_window.check_snapshot', return_value={}) as check, \
                 patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(output):
             self.assertEqual(main(args), 0)
@@ -67,7 +112,7 @@ class PublicWindow(unittest.TestCase):
     def test_multicall_is_shared_between_capture_and_replay(self):
         for name in ('base', 'arbitrum'):
             with self.subTest(chain=name), \
-                    patch('public_evm_window.capture', return_value=({}, {}, [], {})) as collect, \
+                    patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
                     patch('public_evm_window.check_snapshot', return_value={}), \
                     patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
                 self.assertEqual(main(['--chain', name]), 0)
@@ -84,7 +129,7 @@ class PublicWindow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             retained = Path(tmp) / 'capture'
             args = ['--capture-directory', str(retained)]
-            with patch('public_evm_window.capture', return_value=(first, last, records, first_check)) as collect, \
+            with patch('public_evm_window.capture', return_value=(first, last, records, first_check, None)) as collect, \
                     patch('public_evm_window.check_snapshot', return_value=last_check), \
                     patch('public_evm_window.replay', side_effect=RuntimeError('REPLAY_FAILED')), \
                     redirect_stderr(StringIO()):
@@ -94,6 +139,22 @@ class PublicWindow(unittest.TestCase):
             stored = json.loads((retained / 'online-window.json').read_bytes())
             self.assertEqual(stored, dict(first=first, last=last, records=records, pool_checks=[first_check, last_check]))
             self.assertEqual(retained.stat().st_mode & 0o077, 0)
+
+    def test_capture_retains_successor_proof_for_offline_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            retained = Path(tmp) / 'capture'
+            args = ['--chain', 'avalanche', '--capture-directory', str(retained)]
+            successor = dict(record_sha256='a' * 64)
+            ancestry = retained / 'finalized-ancestry.ndjson', successor['record_sha256']
+            with patch('public_evm_window.capture', return_value=({}, {}, [], {}, successor)), \
+                    patch('public_evm_window.check_snapshot', return_value={}), \
+                    patch('public_evm_window.capture_avalanche_ancestry', return_value=ancestry) as collect, \
+                    patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
+                self.assertEqual(main(args), 0)
+            self.assertEqual(collect.call_args.args[-1], successor)
+            self.assertEqual(replay.call_args.kwargs['ancestry'], ancestry)
+            stored = json.loads((retained / 'online-window.json').read_bytes())
+            self.assertEqual(stored['finalized_ancestry_head'], ancestry[1])
 
     def test_replay_retained_window_never_starts_an_owner_or_checks_upstream(self):
         snapshots = [snapshot(block(height), seq) for seq, height in enumerate(range(10, 14), 1)]
@@ -295,7 +356,7 @@ class PublicWindow(unittest.TestCase):
                 patch.object(FinalizedObservations, 'scan'), patch.object(FinalizedObservations, 'find', return_value=[True]), \
                 patch('public_evm_window.time.sleep'):
             self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
-                             (first, last, records, {'verified': True}))
+                             (first, last, records, {'verified': True}, None))
             self.assertEqual(events, [('sample', 1), ('check', 1), ('sample', 3)])
 
             replaced = copy.deepcopy(last)
@@ -322,7 +383,7 @@ class PublicWindow(unittest.TestCase):
             with patch.object(FinalizedObservations, 'scan', new=scan), \
                     patch.object(FinalizedObservations, 'find', new=witnessed):
                 self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
-                                 (first, last, records[:3], {'verified': True}))
+                                 (first, last, records[:3], {'verified': True}, None))
 
     def test_capture_timeout_reports_committed_progress_and_finalized_target(self):
         first, partial = snapshot(block(10), 1), snapshot(block(14), 5)
