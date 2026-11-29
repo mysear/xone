@@ -210,6 +210,21 @@ class GetterPlanTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         print(run.stdout.strip())
 
+    def test_schema5_rejects_a_different_prestate_file(self):
+        archived = m.load_json(self.probe_input)
+        archived['schema_version'] = 5
+        relative = self.probe_input.relative_to(self.root).as_posix()
+        archived['row']['inputs']['prestate'] = {
+            'path': relative, 'sha256': hashlib.sha256(self.probe_input.read_bytes()).hexdigest()}
+        source = self.root / 'wrong-selected-prestate.json'
+        source.write_text(json.dumps(archived))
+        out = self.root / 'wrong-selected-prestate-result.json'
+        run = subprocess.run(['node', str(self.tool_dir / 'r01_public_catalog_evm_readonly.cjs'),
+                              str(source), str(out)], cwd=self.root, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('READONLY_PRESTATE_PATH', run.stderr)
+        self.assertFalse(out.exists())
+
 
 class FreshAdmissionTests(unittest.TestCase):
     @classmethod
@@ -228,6 +243,8 @@ class FreshAdmissionTests(unittest.TestCase):
         for chain, block in (('polygon', 'polygon-getter-anchor.6x8jv5hh'),
                              ('arbitrum', 'anchor-iteration-ee66n2qk/arbitrum')):
             source = data / 'evm-continuation-v2' / block
+            if chain == 'arbitrum':
+                cls.recovered = source / 'prestate-evidence-v2.json'
             destination = cls.fresh_root / chain
             destination.mkdir(parents=True)
             for _, filename in m.INPUT_FILES:
@@ -262,7 +279,11 @@ class FreshAdmissionTests(unittest.TestCase):
                 previous[role] = address
                 previous[f'{role}_runtime_sha256'] = runtime_hash
             path = root / f'{chain}-previous.json'
-            path.write_text(json.dumps({'schema_version': 4, 'row': previous}) + '\n')
+            previous_input = {'schema_version': 4, 'row': previous}
+            if chain == 'arbitrum':
+                retained_parent = CATALOG / 'evidence/arbitrum-getter-parent-528150485.json'
+                m.require(m.load_json(retained_parent) == previous_input, 'GETTER_FIXTURE_PARENT_INPUT')
+            path.write_text(json.dumps(previous_input) + '\n')
             cls.previous_paths[chain] = path
         cls.polygon = cls.fresh_root / 'polygon'
         cls.arbitrum = cls.fresh_root / 'arbitrum'
@@ -344,6 +365,43 @@ class FreshAdmissionTests(unittest.TestCase):
             '0xaf88d065e77c8cc2239327c5edb3a432268e5831'})
         with self.assertRaisesRegex(ValueError, 'GETTER_BASE_PRESTATE_INCOMPLETE'):
             m.fresh_row(previous, self.arbitrum)
+
+    def test_arbitrum_recovery_preserves_original_accounts_and_anchor(self):
+        previous = m.load_json(self.previous_paths['arbitrum'])
+        recovered = m.load_json(self.recovered)
+        original = m.load_json(self.arbitrum / 'prestate-evidence.json')
+        with tempfile.TemporaryDirectory(dir=self.fresh_root) as tmp:
+            directory = Path(tmp)
+            for _, filename in m.INPUT_FILES:
+                shutil.copyfile(self.arbitrum / filename, directory / filename)
+            selected = directory / self.recovered.name
+            shutil.copyfile(self.recovered, selected)
+            row, _ = m.fresh_row(previous, directory)
+            self.assertEqual(row['anchor']['height'], 528150486)
+            self.assertEqual(row['inputs']['prestate'], m.reference(selected))
+
+            for field, error in (
+                ('block', 'GETTER_RECOVERED_PRESTATE_CHANGED'),
+                ('original', 'GETTER_RECOVERED_PRESTATE_CHANGED'),
+                ('accounts', 'GETTER_RECOVERED_PRESTATE_ACCOUNTS'),
+                ('source', 'GETTER_RECOVERED_PRESTATE_SOURCE'),
+                ('slot', 'GETTER_PROOF_KEYS'),
+            ):
+                broken = copy.deepcopy(recovered)
+                added = broken['deployments'][len(original['deployments']):]
+                if field == 'block':
+                    broken['block']['stateRoot'] = '0x' + '0' * 64
+                elif field == 'original':
+                    broken['deployments'][0]['code'] = '0x'
+                elif field == 'accounts':
+                    broken['deployments'].pop()
+                elif field == 'source':
+                    added[0].pop('proof_source')
+                else:
+                    next(row['proof']['storageProof'] for row in added if row['proof']['storageProof']).pop()
+                selected.write_text(json.dumps(broken))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                    m.fresh_row(previous, directory)
 
     def test_proof_key_set_cannot_duplicate_omit_or_overflow(self):
         proof = {'address': '0xabc', 'accountProof': ['0xc0'],

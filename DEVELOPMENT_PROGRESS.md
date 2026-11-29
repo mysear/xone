@@ -6479,3 +6479,5 @@ Base 高度 63,180,533 的原 VM 归档覆盖 263 次调用、255 个初始化 t
 Polygon 高度 98,087,772 通过新高度准入。Arbitrum 高度 528,150,486 的首次归档缺五个账户证明，准入返回 `GETTER_BASE_PRESTATE_INCOMPLETE`。两链都已回采各自父块头和同父块的工厂及池运行时代码，用作测试的前一版本输入。Getter 全部 17 项回归通过。
 
 [父块观察归档](integration/test/source/deployment-catalog/evidence/fresh-getter-parents-2026-11-30.tar.gz) · [Getter 回归](integration/tools/acceptance/tests/test_r01_getter_proofs.py)
+
+Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补证和 11 份池存储补证。准入检查原有账户与区块承诺，离线执行器读取按路径和 SHA-256 固定的状态输入。两种 Python 模式的原合约执行结果一致，覆盖 264 次 getter、256 个初始化 tick 和 1,027 个 MPT 存储键，公网请求为零。 [复验命令](integration/test/source/deployment-catalog/README.md#op-mainnet-与-arbitrum-one-固定块报价)

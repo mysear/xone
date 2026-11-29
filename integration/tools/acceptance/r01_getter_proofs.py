@@ -17,7 +17,11 @@ from r01_public_catalog import (ROOT, load_json, public_rpc_endpoint, read_blob,
 from r01_public_catalog_capture import fetch_rpc, reference, write_new
 from r01_public_catalog_evm_history import CHAINS
 
-FRESH_ROOT = ROOT / 'integration/test/source/deployment-catalog/evm-fresh-v5'
+CATALOG = ROOT / 'integration/test/source/deployment-catalog'
+FRESH_ROOT = CATALOG / 'evm-fresh-v5'
+CONTINUATION = CATALOG / 'evm-continuation-v2'
+RETAINED_FRESH = (CONTINUATION / 'polygon-getter-anchor.6x8jv5hh',
+                  CONTINUATION / 'anchor-iteration-ee66n2qk/arbitrum')
 OUTPUT_ROOT = ROOT / 'integration/artifacts/local'
 MAX_CALLS, ACQUISITION_SECONDS = 48, 120
 INPUT_FILES = (('anchor', 'anchor.json'), ('plan', 'execution-plan.json'),
@@ -50,6 +54,31 @@ def blob_json(ref):
     return load_json(ROOT / ref['path'])
 
 
+def prestate_for_replay(directory):
+    base_path = directory / 'prestate-evidence.json'
+    base = load_json(base_path)
+    recovered_path = directory / 'prestate-evidence-v2.json'
+    if not recovered_path.exists():
+        return base_path, base
+
+    require(base['missing_proofs'], 'GETTER_AMBIGUOUS_PRESTATE')
+    recovered = load_json(recovered_path)
+    original = base['deployments']
+    deployments = recovered['deployments']
+    additions = deployments[len(original):]
+    unchanged = {key: value for key, value in base.items() if key not in ('deployments', 'missing_proofs')}
+    require(recovered == dict(unchanged, deployments=deployments, missing_proofs=[])
+            and deployments[:len(original)] == original, 'GETTER_RECOVERED_PRESTATE_CHANGED')
+    missing = {row['address']: row['storage_slots'] for row in base['missing_proofs']}
+    require(len(missing) == len(base['missing_proofs']) == len(additions)
+            and set(missing) == {row['address'] for row in additions}, 'GETTER_RECOVERED_PRESTATE_ACCOUNTS')
+    for row in additions:
+        address = row['address']
+        require(row.get('proof_source'), 'GETTER_RECOVERED_PRESTATE_SOURCE')
+        verify_proof_candidate(row['proof'], address, missing[address])
+    return recovered_path, recovered
+
+
 def fresh_row(previous, directory):
     require(previous.get('schema_version') == 4, 'GETTER_PREVIOUS_VERSION')
     old = previous['row']
@@ -60,12 +89,9 @@ def fresh_row(previous, directory):
     require(type(old['chain_id']) is int and old['chain_id'] == chain_id and
             old['chain_key'] == f'evm:{chain_id}', 'GETTER_CHAIN_BINDING')
     saved = load_json(directory / 'anchor.json')
-    evidence = load_json(directory / 'prestate-evidence.json')
+    prestate_path, evidence = prestate_for_replay(directory)
     require(saved.get('schema_version') == evidence.get('schema_version') == 2,
             'GETTER_FRESH_VERSION')
-    # The original runner prefers v2 when present. Never silently bind another file.
-    require(not (directory / 'prestate-evidence-v2.json').exists(),
-            'GETTER_AMBIGUOUS_PRESTATE')
     anchor, block = saved['anchor'], evidence['block']
     require(type(anchor['height']) is int and anchor['height'] > old['anchor']['height']
             and anchor['hash'] != old['anchor']['hash'], 'GETTER_NEW_ANCHOR_REQUIRED')
@@ -120,6 +146,7 @@ def fresh_row(previous, directory):
     row['anchor'] = {k: anchor[k] for k in ('height', 'hash')}
     row['genesis_observation'] = saved['genesis']
     row['inputs'] = {key: reference(directory / name) for key, name in INPUT_FILES}
+    row['inputs']['prestate'] = reference(prestate_path)
     return row, saved
 
 
@@ -199,10 +226,11 @@ def replay(input_path, output, stem, report):
     return load_json(execution)
 
 
-def capture(previous_path, directory, output):
+def capture(previous_path, directory, output, retained_getter_input=None):
     previous_path, directory, output = (p.resolve() for p in (previous_path, directory, output))
-    require(directory.is_relative_to(FRESH_ROOT.resolve()) and directory != FRESH_ROOT.resolve(),
-            'GETTER_FRESH_DIRECTORY')
+    fresh_root = FRESH_ROOT.resolve()
+    require((directory.is_relative_to(fresh_root) and directory != fresh_root)
+            or directory in RETAINED_FRESH, 'GETTER_FRESH_DIRECTORY')
     require(output.parent == OUTPUT_ROOT.resolve() and output.name.startswith('r01-getter-')
             and not output.exists(), 'GETTER_NEW_OUTPUT')
     require(previous_path.is_relative_to(ROOT), 'GETTER_PREVIOUS_PATH')
@@ -223,9 +251,21 @@ def capture(previous_path, directory, output):
         report['missing_base_proofs'] = load_json(directory / 'prestate-evidence.json')['missing_proofs']
         row, saved = fresh_row(load_json(previous_path), directory)
         report.update(id=row['id'], anchor=row['anchor'], inputs=row['inputs'])
+        supplements = []
+        if retained_getter_input is not None:
+            report['retained_getter_input'] = reference(retained_getter_input)
+            retained = blob_json(report['retained_getter_input'])
+            scope = ('id', 'chain', 'chain_key', 'chain_id', 'genesis_hash', 'protocol',
+                     'anchor', 'pool', 'factory', 'pool_runtime_sha256', 'factory_runtime_sha256')
+            require(retained['schema_version'] == 4 and
+                    all(retained['row'][key] == row[key] for key in scope), 'GETTER_RETAINED_SCOPE')
+            supplements = retained['supplements']
+            require(isinstance(supplements, list) and 0 < len(supplements) <= MAX_CALLS,
+                    'GETTER_RETAINED_SUPPLEMENTS')
+            report['supplements'] = supplements
         baseline_input = output / 'baseline-input.json'
         write_new(baseline_input, (json.dumps(dict(schema_version=5, row=row,
-            previous_input=report['previous_input'], supplements=[]), indent=2) + '\n').encode())
+            previous_input=report['previous_input'], supplements=supplements), indent=2) + '\n').encode())
         report['baseline_input'] = reference(baseline_input)
         baseline = replay(baseline_input, output, 'baseline', report)
         report.update(baseline_getter_calls=len(baseline['calls']),
@@ -245,6 +285,7 @@ def capture(previous_path, directory, output):
                           closure_source='new original-VM execution over retained MPT; no public reads')
             write_new(output / 'report.json', (json.dumps(report, indent=2) + '\n').encode())
             return report
+        require(retained_getter_input is None, 'GETTER_RETAINED_CLOSURE_INCOMPLETE')
         endpoints = list(dict.fromkeys(saved['endpoints'] + CHAINS[row['chain']][1]))
         started, validated = time.monotonic(), set()
         tag = hex(row['anchor']['height'])
@@ -330,8 +371,10 @@ def main():
     parser.add_argument('--previous-input', type=Path, required=True)
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--retained-getter-input', type=Path,
+                        help='same-block getter input with retained eth_getProof supplements')
     args = parser.parse_args()
-    result = capture(args.previous_input, args.directory, args.out)
+    result = capture(args.previous_input, args.directory, args.out, args.retained_getter_input)
     print(json.dumps(result, indent=2))
     return 0 if result['passed'] else 1
 

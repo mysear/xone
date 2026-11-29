@@ -16,8 +16,13 @@ const readRef=r=>{assert(typeof r.path==='string'&&!path.isAbsolute(r.path)&&!r.
 const uint=h=>h==='0x'?0n:BigInt(h),word=h=>'0x'+uint(h).toString(16).padStart(64,'0');
 const resolvePath=(root,key,nodes)=>traceProof(root,key,nodes);
 
-async function loadBank(directory,supplements=[]){
- directory=path.resolve(directory);const ep=path.join(directory,fs.existsSync(path.join(directory,'prestate-evidence-v2.json'))?'prestate-evidence-v2.json':'prestate-evidence.json'),evidence=load(ep);
+async function loadBank(directory,supplements=[],expectedPrestate){
+ directory=path.resolve(directory);
+ const recovered=path.join(directory,'prestate-evidence-v2.json');
+ const ep=fs.existsSync(recovered)?recovered:path.join(directory,'prestate-evidence.json');
+ if(expectedPrestate)assert.equal(path.relative(ROOT,ep),expectedPrestate.path,'READONLY_PRESTATE_PATH');
+ const evidence=expectedPrestate?readRef(expectedPrestate):load(ep);
+ const sourcePrestate=expectedPrestate??ref(ep);
  assert(['ethereum','base','optimism','polygon','arbitrum','bsc','avalanche'].includes(evidence.chain),'READONLY_CHAIN_UNSUPPORTED');
  if(evidence.chain==='avalanche'&&!evidence.native_headers)evidence.native_headers=readNativeSuccessors(directory,evidence.block);
  const validation=await verifyEvidence(evidence,[]),anchor=load(path.join(directory,'anchor.json')),original=readRef(anchor.header).response.result;
@@ -25,7 +30,7 @@ async function loadBank(directory,supplements=[]){
  const stateRoot=validation.state_root, stateAnchor=validation.execution_state_anchor;
  const proofOptions={allowAbsentRPCZeroHashes:true,accountEncoding:stateAnchor?.account_encoding,
   storageKeyEncoding:stateAnchor?.storage_key_encoding};
- const bank={directory,evidence,validation,anchor,original,accounts:new Map(),headers:new Map(),ledger:[],misses:[],stateCache:new Map()};
+ const bank={directory,evidence,sourcePrestate,validation,anchor,original,accounts:new Map(),headers:new Map(),ledger:[],misses:[],stateCache:new Map()};
  const accountNodes = new Map();
  const keepHeader=h=>{if(h&&h.hash&&h.number){bank.headers.set(h.number,h);bank.headers.set(h.hash,h);}};keepHeader(original);
  for(const r of load(path.join(directory,'rpc-index.json')).records){const row=readRef(r);if(['eth_getBlockByNumber','eth_getBlockByHash'].includes(row.method)&&row.response?.result)keepHeader(row.response.result);}
@@ -40,7 +45,7 @@ async function loadBank(directory,supplements=[]){
   const account=bank.accounts.get(a);assert.equal(account.code,deployment.code,'SUPPLEMENT_CODE_CHANGED');assert.equal(account.proof.storageHash,p.storageHash,'SUPPLEMENT_STORAGE_ROOT_CHANGED');
   for(const slot of p.storageProof)for(const node of slot.proof)account.nodes.add(node);account.sources.push(provenance);
  }
- for(const d of evidence.deployments)add(d,ref(ep));
+ for(const d of evidence.deployments)add(d,sourcePrestate);
  for(const supplement of supplements){
   const wire=load(path.resolve(supplement));assert.equal(wire.method,'eth_getProof','SUPPLEMENT_METHOD');assert.equal(wire.params[2],original.number,'SUPPLEMENT_FIXED_H');const p=wire.response?.result;assert(p,'SUPPLEMENT_RESULT');assert.equal(p.address.toLowerCase(),wire.params[0].toLowerCase(),'SUPPLEMENT_ADDRESS');
   const prior=bank.accounts.get(p.address.toLowerCase());assert(prior,'SUPPLEMENT_UNKNOWN_RUNTIME');const deployment={address:p.address.toLowerCase(),code:prior.code,proof:p};
@@ -51,7 +56,7 @@ async function loadBank(directory,supplements=[]){
   address=address.toLowerCase();if(bank.accounts.has(address))return bank.accounts.get(address);
   const traced=traceProofFromPool(stateRoot,hash(address),accountNodes);
   assert.equal(traced.value,null,'READONLY_ACCOUNT_RUNTIME_NOT_CAPTURED:'+address);
-  const p={address,nonce:'0x0',balance:'0x0',codeHash:hash('0x'),storageHash:hash('0x80'),accountProof:traced.nodes.filter(n=>!n.inline).map(n=>n.encoded),storageProof:[]};const absent={address,code:'0x',proof:p,exists:false,effectiveStorageRoot:hash('0x80'),nodes:new Set(),sources:[ref(ep)],derived_absence:traced};bank.accounts.set(address,absent);return absent;
+  const p={address,nonce:'0x0',balance:'0x0',codeHash:hash('0x'),storageHash:hash('0x80'),accountProof:traced.nodes.filter(n=>!n.inline).map(n=>n.encoded),storageProof:[]};const absent={address,code:'0x',proof:p,exists:false,effectiveStorageRoot:hash('0x80'),nodes:new Set(),sources:[sourcePrestate],derived_absence:traced};bank.accounts.set(address,absent);return absent;
  }
  bank.storage=async(address,key)=>{
   address=address.toLowerCase();key=word(key);const id=address+':'+key;if(bank.stateCache.has(id))return bank.stateCache.get(id);
@@ -229,8 +234,11 @@ async function probe(inputFile,out,{catalogV3=false}={}){
  const isDaiWeth = row.id === 'ethereum-uniswap-v2-dai-weth' && row.chain === 'ethereum' &&
   row.protocol === 'uniswap-v2' && row.pool === '0xa478c2975ab1ea89e8196811f51a7b7ade33eb11';
  assert(isLfj || isDaiWeth || (cases.includes(row.id)&&row.id===row.chain+'-'+row.protocol),'BOUNDED_GETTER_SCOPE');
- for(const r of Object.values(row.inputs))if(r&&typeof r==='object'&&r.path&&r.sha256)readRef(r);
- const bank=await loadBank(path.join(ROOT,row.directory),(input.supplements||[]).map(r=>{readRef(r);return path.join(ROOT,r.path);}));assert.equal(bank.validation.height,row.anchor.height,'READONLY_ROW_H');assert.equal(bank.evidence.block.hash,row.anchor.hash,'READONLY_ROW_HASH');assert.equal(bank.evidence.chain_id,String(row.chain_id),'READONLY_ROW_CHAIN');assert.equal(sha(bytes(bank.accounts.get(row.pool).code)),row.pool_runtime_sha256,'READONLY_ROW_RUNTIME');assert(bank.accounts.has(row.factory)&&sha(bytes(bank.accounts.get(row.factory).code))===row.factory_runtime_sha256,'READONLY_ROW_FACTORY_RUNTIME');
+ const expectedPrestate=input.schema_version===5?row.inputs.prestate:undefined;
+ if(input.schema_version===5)assert(expectedPrestate?.path&&expectedPrestate?.sha256,'READONLY_PRESTATE_REF');
+ for(const r of Object.values(row.inputs))if(r!==expectedPrestate&&r&&typeof r==='object'&&r.path&&r.sha256)readRef(r);
+ const bank=await loadBank(path.join(ROOT,row.directory),(input.supplements||[]).map(r=>{readRef(r);return path.join(ROOT,r.path);}),expectedPrestate);
+ assert.equal(bank.validation.height,row.anchor.height,'READONLY_ROW_H');assert.equal(bank.evidence.block.hash,row.anchor.hash,'READONLY_ROW_HASH');assert.equal(bank.evidence.chain_id,String(row.chain_id),'READONLY_ROW_CHAIN');assert.equal(sha(bytes(bank.accounts.get(row.pool).code)),row.pool_runtime_sha256,'READONLY_ROW_RUNTIME');assert(bank.accounts.has(row.factory)&&sha(bytes(bank.accounts.get(row.factory).code))===row.factory_runtime_sha256,'READONLY_ROW_FACTORY_RUNTIME');
  if (row.implementation_address || isLfj) {
   const clone = isLfj
    ? /^0x363d3d373d3d3d3d61002c806035363936013d73([0-9a-f]{40})5af43d3d93803e603357fd5bf3[0-9a-f]{84}002c$/
@@ -276,7 +284,7 @@ async function probe(inputFile,out,{catalogV3=false}={}){
    }
   }
  }catch(e){if(e.admission)admissionRejection=e.message;else failure=e.message;}finally{await vm.close();}
- const result={schema_version:4,trace_format:'deduplicated-code-ledger/v1',id:row.id,anchor:row.anchor,input:ref(path.resolve(inputFile)),source_prestate:ref(path.join(bank.directory,fs.existsSync(path.join(bank.directory,'prestate-evidence-v2.json'))?'prestate-evidence-v2.json':'prestate-evidence.json')),passed:!failure,error:failure??null,normal_admission_rejection:admissionRejection??null,calls,authenticated_reads:bank.ledger,missing:bank.misses,public_network_requests:0,public_writes:0,local_hardfork:'shanghai',caller:load(path.join(bank.directory,'fork-execution.json')).sender,caller_policy:'existing public EOA, authenticated original balance/nonce; local eth_call only; no original state override',normal_parser_typed_baseline_injected:false};
+ const result={schema_version:4,trace_format:'deduplicated-code-ledger/v1',id:row.id,anchor:row.anchor,input:ref(path.resolve(inputFile)),source_prestate:bank.sourcePrestate,passed:!failure,error:failure??null,normal_admission_rejection:admissionRejection??null,calls,authenticated_reads:bank.ledger,missing:bank.misses,public_network_requests:0,public_writes:0,local_hardfork:'shanghai',caller:load(path.join(bank.directory,'fork-execution.json')).sender,caller_policy:'existing public EOA, authenticated original balance/nonce; local eth_call only; no original state override',normal_parser_typed_baseline_injected:false};
  if(isLfj)result.storage_reads=storageReads;
  if(input.trace_format==='indexed-proof-ledger/v2')Object.assign(result,compactTrace(calls,bank.ledger));
  fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({id:row.id,passed:result.passed,calls:calls.length,error:result.error,missing:result.missing},null,2));return result;

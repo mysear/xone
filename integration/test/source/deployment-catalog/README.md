@@ -273,6 +273,19 @@ node integration/tools/acceptance/r01_public_catalog_evm_commitments.cjs \
 
 三条报价均返回 HTTP 200，RPC 缺项和回放外网请求均为零。Velodrome V2 的回放包含两条公共链路一致返回的 OP 高度 1 交易回执，供 Parser 启动时读取。Go 分别验证 75 笔 OP 回执和 3 笔 Arbitrum 回执。
 
+Arbitrum 固定高度的 getter 可单独离线复验。以下命令使用从仓库根目录展开的上述归档和同一套 Node.js 依赖。
+
+```sh
+xone_catalog=integration/test/source/deployment-catalog
+python3 -B integration/tools/acceptance/r01_getter_proofs.py \
+  --previous-input "$xone_catalog/evidence/arbitrum-getter-parent-528150485.json" \
+  --directory "$xone_catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/arbitrum" \
+  --retained-getter-input "$xone_catalog/evm-normal-v4/arbitrum-uniswap-v3-fixed-h.el56r46q/input-01.json" \
+  --out "integration/artifacts/local/r01-getter-arbitrum-$(date +%s)"
+```
+
+复验按父块观察核对部署版本，使用已补齐的 5 个账户及 11 份池存储证明。原合约执行 264 次 getter，核对 256 个初始化 tick 和 1,027 个存储键，公网请求为零。
+
 ### Avalanche Uniswap V3 固定块报价
 
 从仓库根目录展开 `evidence/avalanche-uniswap-v3-101597996.tar.gz`，SHA-256 为 `9de2500bc750f8428d89e93cda26ee3bb09741d543cba63c65774328d950e85f`。按上一节准备编译器，使用 `evm-continuation-v2/avalanche-getter-anchor.43nmhr50` 核验状态承诺并重放原池，使用其中的 `receipt-input.json` 执行 Go 回执根联验。

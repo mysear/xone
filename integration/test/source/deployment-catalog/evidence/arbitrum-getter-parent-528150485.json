@@ -1,0 +1,19 @@
+{
+  "schema_version": 4,
+  "row": {
+    "id": "arbitrum-uniswap-v3",
+    "chain": "arbitrum",
+    "protocol": "uniswap-v3",
+    "chain_id": 42161,
+    "chain_key": "evm:42161",
+    "genesis_hash": "0x7ee576b35482195fc49205cec9af72ce14f003b9ae69f6ba0faef4514be8b442",
+    "anchor": {
+      "height": 528150485,
+      "hash": "0xcd7b2392458f167286e80c0db9d8d5941b99d503438492ea377fad5aacc1179b"
+    },
+    "pool": "0xc6962004f452be9203591991d15f6b388e09e8d0",
+    "pool_runtime_sha256": "a723f86636f9367338bcbcf899ab27aa8d56fe5a787f8bf57ec841c68e9952da",
+    "factory": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+    "factory_runtime_sha256": "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572"
+  }
+}
