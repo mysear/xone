@@ -88,6 +88,33 @@ func TestCheckpointRetentionPlanProtectsCurrentCandidatesAndNewestBackupsWithout
 	if !selected[2] || !selected[3] || selected[1] || selected[5] || selected[6] || reasons[1] != "CANDIDATE_REFERENCE" || reasons[5] != "LATEST_BACKUP" || reasons[6] != "CURRENT_STATE" {
 		t.Fatal(selected, reasons)
 	}
+	var bytesOnDisk uint64
+	namespace := filepath.Join(directory, "public-v2")
+	if e := filepath.WalkDir(namespace, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		metadata, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		bytesOnDisk += uint64(metadata.Size())
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if plan.ReadBytes != bytesOnDisk {
+		t.Fatalf("read %d bytes from a %d-byte retention inventory", plan.ReadBytes, bytesOnDisk)
+	}
+	exactBudget := policy
+	exactBudget.MaxReadBytes = bytesOnDisk
+	if _, e := remote.PlanRetention(directory, boots[5], exactBudget, now, nil); e != nil {
+		t.Fatal(e)
+	}
+	exactBudget.MaxReadBytes--
+	if _, e := remote.PlanRetention(directory, boots[5], exactBudget, now, nil); e == nil || e.Error() != "CHECKPOINT_RETENTION_READ_BUDGET" {
+		t.Fatal("one byte below the inventory budget", e)
+	}
 	same, e := remote.PlanRetention(directory, boots[5], policy, now, nil)
 	if e != nil || same.PlanID != plan.PlanID || same.NamespaceSHA256 != plan.NamespaceSHA256 {
 		t.Fatal("read-only plan changed filesystem or encoding", e)

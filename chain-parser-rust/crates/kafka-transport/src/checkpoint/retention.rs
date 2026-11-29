@@ -183,9 +183,9 @@ impl<F: Fn() -> Result<()>> Reader<'_, F> {
         {
             return Err(err("CHECKPOINT_RETENTION_READ_BUDGET"));
         }
-        let raw = local::read_regular(path, maximum)?;
-        if raw.len() as u64 > self.policy.max_read_bytes - self.read_bytes {
-            return Err(err("CHECKPOINT_RETENTION_READ_BUDGET"));
+        let raw = local::read_regular(path, metadata.len() as usize)?;
+        if raw.len() as u64 != metadata.len() {
+            return Err(err("CHECKPOINT_RETENTION_FILE_CHANGED"));
         }
         self.read_bytes += raw.len() as u64;
         Ok(raw)
@@ -258,12 +258,10 @@ pub fn plan(
                 },
             );
         } else if name.starts_with("candidate-") {
-            let id = name
-                .strip_prefix("candidate-")
+            name.strip_prefix("candidate-")
                 .and_then(|s| s.strip_suffix(".json"))
                 .filter(|s| digest(s))
                 .ok_or_else(|| err("CHECKPOINT_RETENTION_CANDIDATE"))?;
-            let _ = id;
             let raw = reader.read(&namespace.join(&name), &metadata, 65536)?;
             let p: RemotePublication =
                 serde_json::from_slice(&raw).map_err(|_| err("CHECKPOINT_RETENTION_CANDIDATE"))?;
@@ -323,6 +321,9 @@ pub fn plan(
         }
         let mut bytes = BTreeMap::new();
         for (name, metadata) in &object.files {
+            if name == "manifest.json" {
+                continue;
+            }
             let max = if name == "bootstrap.pb" {
                 m.size as usize
             } else {
@@ -332,6 +333,7 @@ pub fn plan(
             bytes.insert(name.clone(), raw);
         }
         decode(&manifest, &bytes["bootstrap.pb"], &pin, maximum)?;
+        bytes.insert("manifest.json".into(), manifest);
         let expected = RemotePublication {
             manifest_url: format!("{base}/public-v2/{}/manifest.json", m.sha256),
             manifest_sha256: pin.clone(),

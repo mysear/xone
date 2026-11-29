@@ -86,17 +86,34 @@ fn current_go_retention_directory_and_entire_plan_match_rust_without_mutation() 
     assert!(!actual.applied);
     assert_eq!(actual.selected_objects, 2);
     let mut read_limited = policy.clone();
-    read_limited.max_read_bytes = 1;
-    assert!(retention::plan(
+    read_limited.max_read_bytes = actual.read_bytes;
+    let exact_budget = retention::plan(
         &directory.join("objects"),
         &boot,
         8 << 20,
         base,
         &read_limited,
         now,
-        || Ok(())
+        || Ok(()),
     )
-    .is_err());
+    .unwrap();
+    assert_eq!(exact_budget.read_bytes, actual.read_bytes);
+    assert_eq!(exact_budget.namespace_sha256, actual.namespace_sha256);
+    read_limited.max_read_bytes -= 1;
+    assert_eq!(
+        retention::plan(
+            &directory.join("objects"),
+            &boot,
+            8 << 20,
+            base,
+            &read_limited,
+            now,
+            || Ok(())
+        )
+        .unwrap_err()
+        .0,
+        "CHECKPOINT_RETENTION_READ_BUDGET"
+    );
     let mut object_limited = policy.clone();
     object_limited.max_objects = 2;
     assert!(retention::plan(

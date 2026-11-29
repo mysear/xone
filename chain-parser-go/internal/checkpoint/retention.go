@@ -113,12 +113,12 @@ func (r *Remote) planRetention(dir string, boot journal.Bootstrap, policy config
 		if size < 0 || size > maximum || uint64(size) > availableRead-readBytes {
 			return nil, errors.New("CHECKPOINT_RETENTION_READ_BUDGET")
 		}
-		raw, e := readRegular(root, name, maximum)
+		raw, e := readRegular(root, name, size)
 		if e != nil {
 			return nil, e
 		}
-		if uint64(len(raw)) > availableRead-readBytes {
-			return nil, errors.New("CHECKPOINT_RETENTION_READ_BUDGET")
+		if int64(len(raw)) != size {
+			return nil, errors.New("CHECKPOINT_RETENTION_FILE_CHANGED")
 		}
 		readBytes += uint64(len(raw))
 		return raw, nil
@@ -278,7 +278,11 @@ func (r *Remote) planRetention(dir string, boot journal.Bootstrap, policy config
 			continue
 		}
 		// Hash complete bytes, not metadata-only stubs, within the explicit read budget.
+		object.raw["manifest.json"] = manifest
 		for name, meta := range object.files {
+			if name == "manifest.json" {
+				continue
+			}
 			maximum := int64(maxManifestBytes)
 			if name == "bootstrap.pb" {
 				maximum = int64(m.Size)
