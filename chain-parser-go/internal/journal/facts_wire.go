@@ -118,17 +118,28 @@ func (u Unit) ValidateFacts() error {
 		pancakeScope = pancakeScope || p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil
 	}
 	nativeBNB := u.NormalizedFacts.DecoderVersion == domain.NativeBNBV2SwapDecoder
+	settlement := u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
 	if nativeBNB && !pancakeScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
-			if !ok || (p.Protocol != "uniswap-v2" && !(nativeBNB && p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil)) ||
+			if !ok || (p.Protocol != "uniswap-v2" && !(nativeBNB && p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil) &&
+				!(settlement && p.Protocol == "uniswap-v3" && p.ChainKey == "evm:43114" && p.V3 != nil)) ||
 				p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")
 			}
 		}
 	}
 	return nil
+}
+
+// Extends checks the first execution block of a validated journal commit.
+func (u Unit) Extends(previous domain.BlockRef) bool {
+	first := u.Snapshot.Reference.Block
+	if u.NormalizedFacts != nil && u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder && len(u.NormalizedFacts.Blocks) != 0 {
+		first = u.NormalizedFacts.Blocks[0].Block
+	}
+	return first.ChainKey == previous.ChainKey && first.Number > previous.Number && first.Number-previous.Number == 1 && first.ParentHash == previous.Hash
 }

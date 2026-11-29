@@ -153,7 +153,7 @@ func (s *JournalState) apply(u journal.Unit, cursor journal.Cursor) error {
 			s.Pending = u.Kind
 			s.Ready = false
 		case "BLOCK_COMMIT":
-			if s.Pending != "" || r.CanonicalEpoch != old.CanonicalEpoch || r.Block.ParentHash != old.Block.Hash || r.Block.Number <= old.Block.Number || r.Block.Number-old.Block.Number != 1 {
+			if s.Pending != "" || r.CanonicalEpoch != old.CanonicalEpoch || !u.Extends(old.Block) {
 				return errors.New("ANALYTICS_BLOCK_CONTINUITY")
 			}
 			if u.NormalizedFacts == nil {

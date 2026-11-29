@@ -460,7 +460,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 			return errors.New("BASELINE_REQUIRED")
 		}
 		old := s.current.Reference
-		if r.JournalSeq != old.JournalSeq+1 || r.Block.Number != old.Block.Number+1 || r.Block.ParentHash != old.Block.Hash || r.OnlineGeneration != old.OnlineGeneration || r.CanonicalEpoch != old.CanonicalEpoch || r.WriterEpoch < old.WriterEpoch || r.ScopeHash != old.ScopeHash {
+		if r.JournalSeq != old.JournalSeq+1 || !u.Extends(old.Block) || r.OnlineGeneration != old.OnlineGeneration || r.CanonicalEpoch != old.CanonicalEpoch || r.WriterEpoch < old.WriterEpoch || r.ScopeHash != old.ScopeHash {
 			return errors.New("NON_CONTIGUOUS_BLOCK")
 		}
 	} else if u.Kind == "REORG_BEGIN" || u.Kind == "ONLINE_SCOPE_REVOKED" {

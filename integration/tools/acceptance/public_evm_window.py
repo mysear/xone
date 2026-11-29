@@ -16,7 +16,7 @@ import urllib.error
 
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
 from public_rpc_smoke import ROOT, V3_MULTICALL, check_snapshot, owner_process, probe_owner_chain, rpc
-from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_V1, STAGED_V2, read_window
+from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
 
 PANCAKE_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
 BSC_SWAP_WITNESS = 'https://bsc-rpc.publicnode.com'
@@ -56,7 +56,7 @@ class FinalizedObservations:
             require(len(self.files) <= self.bounds['max_records'] and self.bytes <= self.bounds['max_bytes'],
                     'PUBLIC_WINDOW_ARCHIVE_BUDGET')
             owner, payload, identity = sealed_payload(path, FILE_LIMIT, self.chain, with_capture_time=True)
-            if owner['ProviderID'] in (STAGED_V1, STAGED_V2):
+            if owner['ProviderID'] in (STAGED_V1, STAGED_V2, STAGED_SETTLEMENT):
                 continue
             require(owner['ProviderID'] in self.providers, 'PUBLIC_WINDOW_ARCHIVE_PROVIDER')
             method, params, body = rpc_observation(owner, payload, identity, REPLAY_METHODS)
@@ -120,6 +120,9 @@ def config_for(target):
             and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
+    if chain['key'] == 'evm:43114':
+        chain['rpc_urls'] = ['https://avalanche-c-chain-rpc.publicnode.com',
+                             'https://avalanche.api.onfinality.io/public/ext/bc/C/rpc']
     if chain['key'] in V3_MULTICALL:
         chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000)
         for pool in chain['pools']:
@@ -137,7 +140,8 @@ def config_for(target):
 def state_witness(chain):
     primary, secondary = chain['rpc_urls']
     # check_snapshot tries the URLs in reverse order and reports the one used.
-    v3_witness = {'evm:10': (OP_STATE_WITNESS, 4), 'evm:8453': (BASE_STATE_WITNESS, 1)}.get(chain['key'])
+    v3_witness = {'evm:10': (OP_STATE_WITNESS, 4), 'evm:8453': (BASE_STATE_WITNESS, 1),
+                  'evm:43114': ('https://avalanche.gateway.tenderly.co', 1)}.get(chain['key'])
     if v3_witness is not None or chain['key'] in V3_MULTICALL:
         scope = copy.deepcopy(chain)
         scope['rpc_urls'] = [secondary]
@@ -163,8 +167,17 @@ def verify_journal(first, last, records, minimum):
         block = ref['block']
         if index:
             prior = previous['block']
-            require(record['kind'] == 'BLOCK_COMMIT' and block['chain_key'] == prior['chain_key']
-                    and block['number_or_slot'] == prior['number_or_slot'] + 1 and block['parent_hash'] == prior['hash']
+            facts = record.get('normalized_facts') or {}
+            blocks = [block]
+            if block['chain_key'] == 'evm:43114' and facts.get('decoder_version') == 'avalanche-settled-swaps/1':
+                blocks = [fact['block'] for fact in facts['blocks']]
+                require(1 <= len(blocks) <= 128 and blocks[-1] == block and not facts.get('reverted_blocks'),
+                        'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY')
+            for member in blocks:
+                require(member['chain_key'] == prior['chain_key'] and member['number_or_slot'] == prior['number_or_slot'] + 1
+                        and member['parent_hash'] == prior['hash'], 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY')
+                prior = member
+            require(record['kind'] == 'BLOCK_COMMIT'
                     and ref == dict(previous, block=block, journal_seq=previous['journal_seq'] + 1),
                     'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY')
         record_id = f"{block['chain_key']}/{ref['online_generation']}/{ref['journal_seq']}"
@@ -227,24 +240,15 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                     f"height={actual['block']['number_or_slot']} generation={actual['online_generation']} "
                     f"journal_seq={actual['journal_seq']} {parser_log_tail(log)}"
                 )
-            if distance >= minimum and current['reference']['journal_seq'] > checked_sequence:
+            if current['reference']['journal_seq'] >= minimum + 1 and current['reference']['journal_seq'] > checked_sequence:
                 heads.scan()
-                finalized_current = heads.find(current)
-                start_height = first['reference']['block']['number_or_slot']
-                current_height = current['reference']['block']['number_or_slot']
-                candidates = sorted((height for height in heads.finalized
-                                     if max(minimum, checked_sequence) <= height - start_height
-                                     and height < current_height), reverse=True)
-                if finalized_current is not None or candidates:
+                if heads.finalized or heads.find(current) is not None:
                     records = read_journal(read, path, current)
                     verify_journal(first, current, records, minimum)
-                    if finalized_current is not None:
-                        candidates.insert(0, current_height)
-                    for height in candidates:
-                        sequence = height - start_height + 1
+                    for sequence in range(len(records), max(minimum, checked_sequence), -1):
                         record = records[sequence - 1]
                         end = dict(first, reference=record['reference'], pools=record['pools'])
-                        if height != current_height and heads.find(end) is None:
+                        if heads.find(end) is None:
                             continue
                         checked_sequence = sequence
                         prefix = records[:sequence]
@@ -364,8 +368,9 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
     require(begin and end and capture_time_key(begin[0]['captured_at']) < capture_time_key(end[0]['captured_at']),
             'PUBLIC_WINDOW_FINALIZED_ORDER')
     pancake = chain['key'] == 'evm:56' and any(pool['protocol'] == 'pancake-v2' for pool in chain['pools'])
+    staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if pancake else STAGED_V1
     sources, staged = read_window(archive, chain['rpc_urls'], chain['key'], rpc_type=NumberedArchiveRPC,
-                                  staged_provider=STAGED_V2 if pancake else STAGED_V1)
+                                  staged_provider=staged_provider)
     loopback = copy.deepcopy(config)
     loopback['state']['path'] = str(directory / 'reconstruction')
     start = first['reference']['block']['number_or_slot']

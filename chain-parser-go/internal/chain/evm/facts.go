@@ -57,9 +57,9 @@ func uniswapV3FactPool(pool config.PoolConfig) bool {
 }
 
 func swapFactPool(pool config.PoolConfig, version string) bool {
-	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol ||
+	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && version != domain.AvalancheSettlementDecoder ||
 		version == domain.NativeBNBV2SwapDecoder && pancakeV2FactPool(pool) ||
-		version == domain.NativeAvalancheV3HistoryDecoder && uniswapV3FactPool(pool)
+		(version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
 }
 
 // V2JournalDecoder identifies the fact coverage of the admitted snapshot scope.

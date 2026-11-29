@@ -109,24 +109,55 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 		Rows:          make([]numberedObservation, 0, last-first),
 	}
 	current := initial
-	for height := first + 1; ; height++ {
-		block, pools, swaps, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", height))
-		if err != nil {
-			return nil, fmt.Errorf("decode %d: %w", height, err)
-		}
-		if block.Number != height || block.ChainKey != chain.Key || block.ParentHash != current.Reference.Block.Hash {
-			return nil, errors.New("REPLAY_ANCESTRY")
-		}
-		digest, err := stagedDigest(block, pools, swaps)
+	var terminal domain.BlockRef
+	if chain.Key == "evm:43114" {
+		terminal, err = adapter.Header(ctx, fmt.Sprintf("0x%x", last))
 		if err != nil {
 			return nil, err
 		}
+	}
+	for current.Reference.Block.Number < last {
+		height := current.Reference.Block.Number + 1
+		var block domain.BlockRef
+		var pools []domain.Pool
+		var swaps []domain.SwapFact
+		var facts *domain.FactBatch
+		if chain.Key == "evm:43114" {
+			block, pools, facts, err = adapter.ReadSettlement(ctx, height, terminal)
+		} else {
+			block, pools, swaps, err = adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", height))
+			facts = evm.V2JournalFacts(chain, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode %d: %w", height, err)
+		}
+		previous := current.Reference.Block
 		after := current.Reference.JournalSeq
 		current.Reference.Block = block
 		current.Reference.JournalSeq++
 		current.Pools = pools
-		facts := evm.V2JournalFacts(chain, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)
-		if err = store.ApplyLocal(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: current, NormalizedFacts: facts}); err != nil {
+		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: current, NormalizedFacts: facts}
+		if !unit.Extends(previous) {
+			return nil, errors.New("REPLAY_ANCESTRY")
+		}
+		var digest string
+		swapCount := len(swaps)
+		if chain.Key == "evm:43114" {
+			raw, err := json.Marshal(unit)
+			if err != nil {
+				return nil, err
+			}
+			digest = fmt.Sprintf("%x", sha256.Sum256(raw))
+			for _, member := range facts.Blocks {
+				swapCount += len(member.Swaps)
+			}
+		} else {
+			digest, err = stagedDigest(block, pools, swaps)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err = store.ApplyLocal(unit); err != nil {
 			return nil, err
 		}
 		records, err := store.Records(after, 1)
@@ -139,7 +170,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 		record := records[0]
 		report.Rows = append(report.Rows, numberedObservation{
 			Block: block, Reference: record.Reference, Kind: record.Kind, RecordID: record.RecordID,
-			PayloadHash: record.PayloadHash, Digest: digest, SwapCount: len(swaps), Facts: record.NormalizedFacts,
+			PayloadHash: record.PayloadHash, Digest: digest, SwapCount: swapCount, Facts: record.NormalizedFacts,
 		})
 		if chain.Key == "evm:56" && len(swaps) != 0 && report.History == nil {
 			report.History, err = replayHistoricalSwaps(ctx, adapter, block, record.NormalizedFacts)
@@ -147,15 +178,13 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 				return nil, fmt.Errorf("decode history %d: %w", height, err)
 			}
 		}
-		if height == last {
-			snapshot, ready := store.Current()
-			if !ready || snapshot.Reference != current.Reference {
-				return nil, errors.New("REPLAY_JOURNAL_SNAPSHOT")
-			}
-			report.Final = snapshot
-			return report, nil
-		}
 	}
+	snapshot, ready := store.Current()
+	if !ready || snapshot.Reference != current.Reference {
+		return nil, errors.New("REPLAY_JOURNAL_SNAPSHOT")
+	}
+	report.Final = snapshot
+	return report, nil
 }
 
 // Re-read a nonempty block through the history adapter against the sealed

@@ -288,9 +288,38 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 			return ref, nil, nil, e
 		}
 	}
-	stateReader, e := a.nativeStateReader(ctx, b)
+	pools, e := a.readPoolsAt(ctx, b, ref)
 	if e != nil {
 		return ref, nil, nil, e
+	}
+	// The anchor must still be canonical after all state calls; unsupported EIP-1898 is a hard failure.
+	check, e := a.recheckBlock(ctx, b)
+	if e != nil {
+		return ref, nil, nil, e
+	}
+	if !sameReceiptAnchor(b, check) {
+		return ref, nil, nil, errors.New("ANCHOR_REORGED")
+	}
+	if checkOriginAge != nil {
+		if e = checkOriginAge(); e != nil {
+			return ref, nil, nil, e
+		}
+	}
+	if completeBlock && a.OnComplete != nil {
+		if ctx.Err() != nil {
+			return ref, nil, nil, ctx.Err()
+		}
+		if e = a.OnComplete(ctx, b, completedReceipts); e != nil {
+			return ref, nil, nil, e
+		}
+	}
+	return ref, pools, facts, nil
+}
+
+func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockRef) ([]domain.Pool, error) {
+	stateReader, e := a.nativeStateReader(ctx, b)
+	if e != nil {
+		return nil, e
 	}
 	pools := make([]domain.Pool, 0, len(a.Chain.Pools))
 	remainingPoolBytes := a.Client.MaxBytes
@@ -298,7 +327,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 	for _, p := range a.Chain.Pools {
 		profile, ok := domain.Protocol(p.Protocol)
 		if !ok {
-			return ref, nil, nil, errors.New("PROTOCOL_UNSUPPORTED")
+			return nil, errors.New("PROTOCOL_UNSUPPORTED")
 		}
 		var pool domain.Pool
 		if profile.Family == "infinity-bin" {
@@ -306,7 +335,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 		} else if profile.Family == "singleton-advanced" {
 			v := p.SingletonAdvanced
 			if v == nil {
-				return ref, nil, nil, errors.New("SINGLETON_ADVANCED_CONFIG_REQUIRED")
+				return nil, errors.New("SINGLETON_ADVANCED_CONFIG_REQUIRED")
 			}
 			state := v.StateAt(b.Hash)
 			observed, err := stateReader.ReadSingletonAdvanced(ctx, SingletonAdvancedReadConfig{State: state, TickWordRadius: v.TickWordRadius, MaxInitializedTicks: v.MaxInitializedTicks, MaxSteps: v.MaxSteps})
@@ -353,45 +382,24 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 			if b.nativeSession != nil {
 				e = b.nativeSession.stateReadError(e)
 			}
-			return ref, nil, nil, e
+			return nil, e
 		}
 		encoded, err := json.Marshal(pool)
 		if err != nil {
-			return ref, nil, nil, err
+			return nil, err
 		}
 		if len(encoded) > remainingPoolBytes-256 {
-			return ref, nil, nil, errors.New("POOL_STATE_BUDGET")
+			return nil, errors.New("POOL_STATE_BUDGET")
 		}
 		remainingPoolBytes -= len(encoded) + 256
 		if b.nativeSession != nil {
 			if err = b.nativeSession.retainPool(encoded); err != nil {
-				return ref, nil, nil, err
+				return nil, err
 			}
 		}
 		pools = append(pools, pool)
 	}
-	// The anchor must still be canonical after all state calls; unsupported EIP-1898 is a hard failure.
-	check, e := a.recheckBlock(ctx, b)
-	if e != nil {
-		return ref, nil, nil, e
-	}
-	if !sameReceiptAnchor(b, check) {
-		return ref, nil, nil, errors.New("ANCHOR_REORGED")
-	}
-	if checkOriginAge != nil {
-		if e = checkOriginAge(); e != nil {
-			return ref, nil, nil, e
-		}
-	}
-	if completeBlock && a.OnComplete != nil {
-		if ctx.Err() != nil {
-			return ref, nil, nil, ctx.Err()
-		}
-		if e = a.OnComplete(ctx, b, completedReceipts); e != nil {
-			return ref, nil, nil, e
-		}
-	}
-	return ref, pools, facts, nil
+	return pools, nil
 }
 
 func (a *Adapter) ConfirmBlock(ctx context.Context, block domain.BlockRef) error {

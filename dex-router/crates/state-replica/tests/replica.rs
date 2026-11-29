@@ -92,6 +92,60 @@ fn record(s: &Snapshot, kind: &str) -> Record {
         pools: s.pools.clone(),
     }
 }
+
+#[test]
+fn avalanche_settlement_preserves_every_parent_and_advances_once() {
+    let chain = "evm:43114";
+    let mut baseline = snapshot();
+    baseline.reference.block.chain_key = chain.into();
+    baseline.reference.block.hash = format!("0x{:064x}", 1);
+    baseline.reference.block.parent_hash = format!("0x{:064x}", 0);
+    for pool in &mut baseline.pools {
+        pool.chain_key = chain.into();
+    }
+    let replica = Replica::new(vec![(chain.into(), "chain-parser-go".into(), 1)]);
+    replica.install_baseline(baseline.clone()).unwrap();
+
+    let mut middle = baseline.reference.block.clone();
+    middle.number_or_slot += 1;
+    middle.parent_hash = baseline.reference.block.hash.clone();
+    middle.hash = format!("0x{:064x}", 2);
+    let mut next = baseline.clone();
+    next.reference.journal_seq += 1;
+    next.reference.block.number_or_slot += 2;
+    next.reference.block.parent_hash = middle.hash.clone();
+    next.reference.block.hash = format!("0x{:064x}", 3);
+    let mut commit = record(&next, "BLOCK_COMMIT");
+    assert_eq!(
+        replica.apply(commit.clone()).unwrap_err().0,
+        "BLOCK_CONTINUITY"
+    );
+    commit.normalized_facts = Some(facts::FactBatch {
+        schema_version: 1,
+        decoder_version: "avalanche-settled-swaps/1".into(),
+        blocks: vec![
+            facts::FactBlock {
+                block: middle,
+                swaps: vec![],
+            },
+            facts::FactBlock {
+                block: next.reference.block.clone(),
+                swaps: vec![],
+            },
+        ],
+        reverted_blocks: vec![],
+    });
+    let mut disconnected = commit.clone();
+    disconnected.normalized_facts.as_mut().unwrap().blocks[0]
+        .block
+        .parent_hash = format!("0x{:064x}", 4);
+    assert_eq!(
+        replica.apply(disconnected).unwrap_err().0,
+        "BLOCK_CONTINUITY"
+    );
+    replica.apply(commit).unwrap();
+    assert_eq!(replica.view(chain).unwrap().reference, next.reference);
+}
 #[test]
 fn reorg_barrier_revokes_all_handles_and_requires_exact_commit() {
     let mut s = snapshot();

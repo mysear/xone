@@ -32,6 +32,21 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_avalanche_journal_requires_each_execution_block_in_settlement(self):
+        first, last = snapshot(block(10, 'evm:43114'), 1), snapshot(block(12, 'evm:43114'), 2)
+        baseline = dict(kind='ONLINE_BASELINE_COMMIT', reference=first['reference'], pools=first['pools'],
+                        record_id='evm:43114/1/1', payload_hash='a' * 64)
+        commit = dict(kind='BLOCK_COMMIT', reference=last['reference'], pools=last['pools'],
+                      record_id='evm:43114/1/2', payload_hash='b' * 64)
+        with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY'):
+            verify_journal(first, last, [baseline, commit], 1)
+        commit['normalized_facts'] = dict(decoder_version='avalanche-settled-swaps/1',
+                                          blocks=[dict(block=block(h, 'evm:43114'), swaps=[]) for h in (11, 12)])
+        verify_journal(first, last, [baseline, commit], 1)
+        commit['normalized_facts']['blocks'].pop(0)
+        with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY'):
+            verify_journal(first, last, [baseline, commit], 1)
+
     def test_window_configuration_is_shared_with_replay_and_reported(self):
         args = ['--chain', 'optimism', '--max-finalized-age-seconds', '2400',
                 '--max-tail-blocks', '512', '--block-stage-workers', '4']

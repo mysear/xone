@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
 )
@@ -12,28 +13,29 @@ import (
 const RawReorgOwnerKind = "raw-reorg-owner-v1"
 const RawOwnerUnitCaptureVersion = "owner-unit-capture-v1"
 const RawReorgDecoderVersion = "reorg-unit/public-adapter-v1"
+const rawSettlementOwnerKind = "raw-settlement-owner-v1"
+const rawSettlementDecoderVersion = "settlement-unit/public-adapter-v1"
 
-// BeginOwnerCapture owns the entire multi-read reorg, not an individual block.
-// Neither nested Observe nor control publications can acknowledge these inputs.
+// BeginOwnerCapture owns all reads contributing to one journal unit.
 func (m *RawMaintenance) BeginOwnerCapture(ctx context.Context, key, purpose string) (context.Context, func(), error) {
 	if m == nil {
 		return ctx, func() {}, nil
 	}
-	if purpose != "reorg" {
+	if purpose != "reorg" && purpose != "settlement" {
 		return nil, nil, errors.New("RAW_OWNER_CAPTURE_PURPOSE")
 	}
+	kind := "owner-" + purpose
 	if g, _ := ctx.Value(rawCaptureKey{}).(*rawCapture); g != nil {
-		if g.Chain != key || g.Kind != "owner-reorg" {
+		if g.Chain != key || g.Kind != kind {
 			return nil, nil, ingest.ErrOwnership
 		}
 		return ctx, func() {}, nil
 	}
-	child, _, finish, e := m.beginResponsibleCapture(ctx, key, "owner-reorg")
+	child, _, finish, e := m.beginResponsibleCapture(ctx, key, kind)
 	return child, finish, e
 }
 
-// OwnerUnitRecords binds the exact complete REORG_COMMIT (including every fact
-// block) to a compact group root. It does not relax reducer StageReorg checks.
+// OwnerUnitRecords binds all facts and state in a commit to the raw inputs.
 func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit) (map[string]json.RawMessage, error) {
 	if m == nil {
 		return nil, nil
@@ -41,11 +43,14 @@ func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit
 	if unit.Kind == "REORG_BEGIN" || unit.Kind == "ONLINE_SCOPE_REVOKED" {
 		return nil, nil
 	}
-	if unit.Kind != "REORG_COMMIT" {
+	purpose, ownerKind, decoder := "owner-reorg", RawReorgOwnerKind, RawReorgDecoderVersion
+	if unit.Kind == "BLOCK_COMMIT" && unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+		purpose, ownerKind, decoder = "owner-settlement", rawSettlementOwnerKind, rawSettlementDecoderVersion
+	} else if unit.Kind != "REORG_COMMIT" {
 		return nil, errors.New("RAW_OWNER_UNIT_KIND")
 	}
 	g, _ := ctx.Value(rawCaptureKey{}).(*rawCapture)
-	if g == nil || g.Chain != unit.Snapshot.Reference.Block.ChainKey || g.Kind != "owner-reorg" {
+	if g == nil || g.Chain != unit.Snapshot.Reference.Block.ChainKey || g.Kind != purpose {
 		return nil, errors.New("RAW_OWNER_UNIT_CAPTURE_REQUIRED")
 	}
 	id, e := unit.CanonicalHash()
@@ -78,7 +83,12 @@ func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit
 		return nil, ctx.Err()
 	}
 	reference := "owner-unit-" + g.ID
-	ref, e := m.putEvidencePinned(ctx, g.Chain, ingest.Owner{Chain: g.Chain, Height: unit.Snapshot.Reference.Block.Number, Hash: rawDigest(payload), ProviderID: RawOwnerUnitCaptureVersion}, payload, reference)
+	block := unit.Snapshot.Reference.Block
+	owner := ingest.Owner{Chain: g.Chain, Height: block.Number, Hash: rawDigest(payload), ProviderID: RawOwnerUnitCaptureVersion}
+	if ownerKind == rawSettlementOwnerKind {
+		owner.Hash, owner.ProviderID = block.Hash, rawSettlementProvider
+	}
+	ref, e := m.putEvidencePinned(ctx, g.Chain, owner, payload, reference)
 	if e != nil {
 		return nil, e
 	}
@@ -87,7 +97,7 @@ func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit
 	if e != nil {
 		return nil, e
 	}
-	p := rawOwnerProof{Kind: RawReorgOwnerKind, CommitID: id, Reference: unit.Snapshot.Reference, Groups: []rawPinGroup{root}, Raw: ref, DecoderVersion: RawReorgDecoderVersion}
+	p := rawOwnerProof{Kind: ownerKind, CommitID: id, Reference: unit.Snapshot.Reference, Groups: []rawPinGroup{root}, Raw: ref, DecoderVersion: decoder}
 	encoded, e := json.Marshal(p)
 	if e != nil || len(encoded) > 65536 {
 		return nil, ingest.ErrBudget

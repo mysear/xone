@@ -634,8 +634,14 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if head.Number == current.Reference.Block.Number {
 		return nil
 	}
-	if s.rawSources[ch.Key] != nil {
-		if err := s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection); err != nil {
+	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
+	if settlement || s.rawSources[ch.Key] != nil {
+		if settlement {
+			err = s.syncAvalancheSettlement(ctx, ch, current, head, a, selection)
+		} else {
+			err = s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection)
+		}
+		if err != nil {
 			applied, ok := store.Current()
 			if ok {
 				current = applied

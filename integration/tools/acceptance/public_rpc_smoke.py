@@ -25,6 +25,8 @@ SOL_BLOCK = {"commitment": "finalized", "transactionDetails": "none", "rewards":
 V3_MULTICALL = {
     "evm:8453": ("0xca11bde05977b3631167028862be2a173976ca11",
                  "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
+    "evm:43114": ("0xca11bde05977b3631167028862be2a173976ca11",
+                  "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
     # Arbitrum Multicall2 returns the L2 height through ArbSys.
     "evm:42161": ("0x842ec2c7d803033edf55e478f461fc547bc54eb2",
                   "4bd978d40dd68b2ed2d952952ba438f6182afc914ea29c2a2c79d7fa41642152"),

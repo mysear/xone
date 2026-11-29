@@ -190,6 +190,38 @@ func TestNativeBNBPancakeV2FactsRoundTripAndRequireNewDecoder(t *testing.T) {
 	}
 }
 
+func TestAvalancheSettlementJournalBindsIntermediateBlocks(t *testing.T) {
+	s := fixture(t)
+	s.Reference.Block.ChainKey = "evm:43114"
+	for i := range s.Pools {
+		s.Pools[i].ChainKey = "evm:43114"
+	}
+	old := s.Reference.Block
+	first := old
+	first.Number++
+	first.ParentHash, first.Hash = old.Hash, "0x"+strings.Repeat("b", 64)
+	tip := first
+	tip.Number++
+	tip.ParentHash, tip.Hash = first.Hash, "0x"+strings.Repeat("c", 64)
+	s.Reference.Block = tip
+	u := Unit{Kind: "BLOCK_COMMIT", Snapshot: s, NormalizedFacts: &domain.FactBatch{
+		SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
+		Blocks: []domain.FactBlock{{Block: first}, {Block: tip}},
+	}}
+	raw, err := EncodeUnit(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeUnit(raw)
+	if err != nil || !got.Extends(old) || len(got.NormalizedFacts.Blocks) != 2 {
+		t.Fatal(got, err)
+	}
+	u.NormalizedFacts.Blocks[0].Block.Hash = "0x" + strings.Repeat("d", 64)
+	if _, err = EncodeUnit(u); err == nil || err.Error() != "FACT_BLOCK_SEQUENCE" {
+		t.Fatal("accepted a disconnected intermediate block", err)
+	}
+}
+
 func TestProtocNormalizedFactsGolden(t *testing.T) {
 	raw, e := os.ReadFile("../../test/contracts/normalized-facts.json")
 	if e != nil {

@@ -288,6 +288,19 @@ func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 	if err != nil || ref.Number != 99642061 {
 		t.Fatal("named head failed to select the directly settled window end", ref, err)
 	}
+	readsBefore := f.fullReads.Load()
+	settled, _, window, err := a.ReadSettlement(ctx, 99642060, ref)
+	if err != nil || settled != ref || len(window.Blocks) != 2 || window.Blocks[0].Block.Number != 99642060 ||
+		window.Blocks[1].Block != ref || window.Blocks[1].Block.ParentHash != window.Blocks[0].Block.Hash {
+		t.Fatal(settled, window, err)
+	}
+	if reads := f.fullReads.Load() - readsBefore; reads != 3 {
+		t.Fatalf("expected two execution bodies and one final state anchor recheck, got %d reads", reads)
+	}
+	intermediate := window.Blocks[0].Block
+	if _, _, _, err = a.ReadSettlement(ctx, intermediate.Number, intermediate); err == nil || err.Error() != "SAE_SETTLEMENT_WINDOW_BOUNDARY" {
+		t.Fatal("accepted partial execution window", err)
+	}
 }
 
 func TestNormalNativeFinalAnchorRechecksSettlingAuthority(t *testing.T) {

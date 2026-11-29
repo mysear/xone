@@ -1,0 +1,99 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"xone/chain-parser-go/internal/bootstrap"
+	"xone/chain-parser-go/internal/chain/evm"
+	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/journal"
+)
+
+const rawSettlementProvider = "settlement-state-from-recorded-rpc/v1"
+
+func (s *Service) syncAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter *evm.Adapter, selection *RuntimeScopeSelection) error {
+	for current.Reference.Block.Number < head.Number {
+		next, err := s.publishAvalancheSettlement(ctx, chain, current, head, adapter, selection)
+		if err != nil {
+			return err
+		}
+		current = next
+	}
+	return ctx.Err()
+}
+
+func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter *evm.Adapter, selection *RuntimeScopeSelection) (domain.Snapshot, error) {
+	writer := s.session(chain.Key)
+	source := ctx
+	if writer != nil {
+		if err := writer.heartbeat(ctx); err != nil {
+			return current, err
+		}
+		reserve := time.Duration(writer.cfg.Config.Control.LeaseTTLMS-writer.cfg.Config.Control.MinCommitMS) * time.Millisecond
+		var cancel context.CancelFunc
+		source, cancel = context.WithDeadline(ctx, writer.renewed.Add(reserve))
+		defer cancel()
+	}
+	capture, finish, err := s.rawMaintenance.BeginOwnerCapture(source, chain.Key, "settlement")
+	if err != nil {
+		return current, err
+	}
+	defer finish()
+	block, pools, facts, err := adapter.ReadSettlement(capture, current.Reference.Block.Number+1, head)
+	if err != nil {
+		return current, err
+	}
+	next := current
+	next.Reference.Block = block
+	next.Reference.JournalSeq++
+	next.Pools = pools
+	unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next, NormalizedFacts: facts}
+	if !unit.Extends(current.Reference.Block) {
+		return current, errors.New("INGEST_PARENT_HASH_MISMATCH")
+	}
+	if err = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); err != nil {
+		return current, err
+	}
+	if err = next.Validate(chain.Owner, chain.Assignment); err != nil {
+		return current, err
+	}
+	if err = unit.ValidateFacts(); err != nil {
+		return current, err
+	}
+	if tracker := s.rawSources[chain.Key]; s.rawMaintenance == nil && tracker != nil {
+		data, err := json.Marshal(unit)
+		if err != nil {
+			return current, err
+		}
+		if len(data) > s.cfg.Config.Journal.MaxBytes {
+			return current, ingest.ErrBudget
+		}
+		if _, err = tracker.archive.Put(ingest.Owner{Chain: chain.Key, Height: block.Number, Hash: block.Hash, ProviderID: rawSettlementProvider}, data); err != nil {
+			return current, err
+		}
+	}
+	records, err := s.rawMaintenance.OwnerUnitRecords(capture, unit)
+	if err != nil {
+		return current, err
+	}
+	gate := s.runtimeScopeGate(ctx, selection, next)
+	if writer != nil {
+		err = writer.publishOwnerRecords(ctx, unit, records, gate)
+	} else if len(records) > 0 {
+		err = s.stores[chain.Key].ApplyLocalOwnerRecords(unit, records, gate)
+	} else {
+		err = s.stores[chain.Key].ApplyLocalGuard(unit, gate)
+	}
+	if err != nil {
+		return current, err
+	}
+	if len(records) != 0 {
+		err = s.rawMaintenance.AcknowledgeOwnerRecords(unit, records)
+	}
+	return next, err
+}

@@ -186,6 +186,11 @@ func decodeOwnerProof(record reducer.OwnerRecord, key string) (rawOwnerProof, er
 			if record.Kind != "REORG_COMMIT" || p.DecoderVersion != RawReorgDecoderVersion || p.Raw.Owner.ProviderID != RawOwnerUnitCaptureVersion {
 				return p, ingest.ErrOwnership
 			}
+		case rawSettlementOwnerKind:
+			if record.Kind != "BLOCK_COMMIT" || record.Reference.Block.ChainKey != "evm:43114" || p.DecoderVersion != rawSettlementDecoderVersion ||
+				p.Raw.Owner.ProviderID != rawSettlementProvider || p.Raw.Owner.Hash != record.Reference.Block.Hash || p.Raw.Owner.Height != record.Reference.Block.Number {
+				return p, ingest.ErrOwnership
+			}
 		case RawBaselineOwnerKind:
 			if record.Kind != "ONLINE_BASELINE_COMMIT" || p.DecoderVersion != RawBaselineDecoderVersion || p.Raw.Owner.ProviderID != RawBaselineStateVersion || p.ScopeJob == "" || len(p.ScopeFenceDigest) != 64 {
 				return p, ingest.ErrOwnership

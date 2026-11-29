@@ -44,14 +44,20 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
         && b.timestamp_ms > 0
 }
 impl FactBatch {
+    pub fn is_avalanche_settlement(&self) -> bool {
+        self.decoder_version == "avalanche-settled-swaps/1"
+    }
     pub fn validate(&self, kind: &str, snapshot: &Snapshot) -> Result<()> {
         self.validate_scope(kind, &snapshot.reference.block, &snapshot.pools)
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let native_bnb = self.decoder_version == "evm-v2-swap/2" && tip.chain_key == "evm:56";
+        let settlement = self.is_avalanche_settlement()
+            && tip.chain_key == "evm:43114"
+            && kind == "BLOCK_COMMIT";
         if self.schema_version != 1
-            || (self.decoder_version != "uniswap-v2/1" && !native_bnb)
+            || (self.decoder_version != "uniswap-v2/1" && !native_bnb && !settlement)
             || self.blocks.len() + self.reverted_blocks.len() > 100000
         {
             return Err(err("FACT_SCHEMA_OR_LIMIT"));
@@ -59,7 +65,12 @@ impl FactBatch {
         if !["BLOCK_COMMIT", "REORG_COMMIT"].contains(&kind) {
             return Err(err("FACT_KIND"));
         }
-        if kind == "BLOCK_COMMIT" && (self.blocks.len() != 1 || !self.reverted_blocks.is_empty()) {
+        let valid_count = if settlement {
+            (1..=128).contains(&self.blocks.len())
+        } else {
+            self.blocks.len() == 1
+        };
+        if kind == "BLOCK_COMMIT" && (!valid_count || !self.reverted_blocks.is_empty()) {
             return Err(err("FACT_BLOCK_REQUIRED"));
         }
         let pancake_scope = |pool: &Pool| {
@@ -106,7 +117,13 @@ impl FactBatch {
                     .iter()
                     .find(|p| p.pool_id == s.pool_id)
                     .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
-                if (pool.protocol != "uniswap-v2" && !(native_bnb && pancake_scope(pool)))
+                let settlement_pool = settlement
+                    && pool.protocol == "uniswap-v3"
+                    && pool.chain_key == "evm:43114"
+                    && pool.v3.is_some();
+                if (pool.protocol != "uniswap-v2"
+                    && !(native_bnb && pancake_scope(pool))
+                    && !settlement_pool)
                     || pool.token0 != s.token0
                     || pool.token1 != s.token1
                 {

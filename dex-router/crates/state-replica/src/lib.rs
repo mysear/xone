@@ -337,9 +337,18 @@ impl Replica {
                 reorgs.insert(r.reference.block.chain_key.clone(), r);
                 return Ok(());
             }
+            let first = r
+                .normalized_facts
+                .as_ref()
+                .filter(|facts| facts.is_avalanche_settlement())
+                .and_then(|facts| facts.blocks.first())
+                .map_or(&r.reference.block, |facts| &facts.block);
             if r.reference.canonical_epoch != old.reference.canonical_epoch
-                || r.reference.block.parent_hash != old.reference.block.hash
-                || r.reference.block.number_or_slot != old.reference.block.number_or_slot + 1
+                || first.parent_hash != old.reference.block.hash
+                || first
+                    .number_or_slot
+                    .checked_sub(old.reference.block.number_or_slot)
+                    != Some(1)
                 || r.reference.scope_hash != old.reference.scope_hash
                 || r.reference.adapter_set_hash != old.reference.adapter_set_hash
             {

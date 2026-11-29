@@ -215,7 +215,7 @@ func (m *RawMaintenance) AcknowledgeOwnerRecords(unit journal.Unit, records map[
 			return errors.New("RAW_OWNER_PROOF_INVALID")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(m.cfg.TimeoutMS)*time.Millisecond)
-		if p.Kind == RawReorgOwnerKind {
+		if p.Kind == RawReorgOwnerKind || p.Kind == rawSettlementOwnerKind {
 			data, err := m.readEvidence(ctx, key, p.Raw)
 			expected, encodeErr := json.Marshal(unit)
 			if err != nil || encodeErr != nil || !bytes.Equal(data, expected) {
