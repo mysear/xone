@@ -17,10 +17,10 @@ function original(name) {
   assert.equal(hash(bytes), pins.find(p => p.path === file).sha256);
   return JSON.parse(bytes);
 }
-async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix) {
+async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag) {
   assert.equal(solc.version(), '0.8.26+commit.8a97fa7a.Emscripten.clang');
   const sources = {'OrderedV2Split.sol': {content: src}};
-  const contract = sharedPrefix ? 'SharedV2Prefix' : shared ? 'SharedV2Suffix' : 'OrderedV2Split';
+  const contract = sharedDag ? 'SharedV2Dag' : sharedPrefix ? 'SharedV2Prefix' : shared ? 'SharedV2Suffix' : 'OrderedV2Split';
   if (contract !== 'OrderedV2Split') {
     sources[`${contract}.sol`] = {content: fs.readFileSync(path.join(root, `dex-router/evm/${contract}.sol`), 'utf8')};
   }
@@ -46,14 +46,16 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
     await mined(weth.deposit({value: unit('20500')}));
     tokens.push(weth);
   }
-  for (let i=tokens.length; i<4; i++) tokens.push(await deploy(token, unit('10000000')));
-  for (const [i,j] of [[0,1],[1,2],[0,2],[2,3]]) {
+  const tokenCount = sharedDag ? 5 : 4;
+  for (let i=tokens.length; i<tokenCount; i++) tokens.push(await deploy(token, unit('10000000')));
+  const pairsToDeploy = sharedDag ? [[0,1],[1,2],[2,3],[1,3],[3,4]] : [[0,1],[1,2],[0,2],[2,3]];
+  for (const [i,j] of pairsToDeploy) {
     await mined(factory.createPair(tokens[i].address,tokens[j].address));
     const p = new ethers.Contract(await factory.getPair(tokens[i].address,tokens[j].address),pair.abi,signer);
     for (const t of [tokens[i],tokens[j]]) await mined(t.transfer(p.address,unit('10000')));
     await mined(p.mint(caller)); pairs.push(p);
   }
-  const [sell, buy] = sharedPrefix ? [tokens[3], tokens[0]] : [tokens[0], tokens[3]];
+  const [sell, buy] = sharedPrefix ? [tokens[3], tokens[0]] : [tokens[0], tokens.at(-1)];
   await mined(sell.approve(router.address,max));
   const approval=await mined(sell.approve(batch.address,max));
   if (ordered) await mined(sell.approve(ordered.address, max));
@@ -61,6 +63,12 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
     await mined(tokens[2].approve(router.address, max));
     await mined(tokens[2].transfer(batch.address, 23));
     await mined(sell.transfer(batch.address, 17));
+  }
+  if (sharedDag) {
+    for (const [i, token] of tokens.entries()) {
+      await mined(token.approve(router.address, max));
+      await mined(token.transfer(batch.address, 17 + i));
+    }
   }
   const state = async () => ({balances:await Promise.all([sell.balanceOf(caller),buy.balanceOf(recipient),
     sell.balanceOf(batch.address),sell.allowance(batch.address,router.address)].map(async n => String(await n))),
@@ -85,8 +93,90 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
   if (ordered) binding.orderedExecutor = {...binding.executor,
     target:lower(ordered.address), code_sha256:await runtime(ordered.address)};
   const bank = captureBank ? await splitBank(provider,base,{
-    caller,recipient,batch,router,factory,weth,tokens,pairs,shared:shared || sharedPrefix,ordered
+    caller,recipient,batch,router,factory,weth,tokens,pairs,shared:shared || sharedPrefix || sharedDag,ordered
   }) : null;
+  if (sharedDag) {
+    const address = i => tokens[i].address;
+    const callerBalances = () => Promise.all(tokens.map(async token => String(await token.balanceOf(caller))));
+    const executorBalances = () => Promise.all(tokens.map(async token => String(await token.balanceOf(batch.address))));
+    const gas = {gasLimit: 3000000, maxFeePerGas: 2000000000, maxPriorityFeePerGas: 100000000};
+    for (const exactOut of [false, true]) {
+      const opening = await state();
+      const callerOpening = await callerBalances();
+      const executorOpening = await executorBalances();
+      const requested = unit('180');
+      const legs = [
+        {amount: unit('110'), tokens: [0, 1, 2, 3, 4].map(address)},
+        {amount: unit('70'), tokens: [0, 1, 3, 4].map(address)}
+      ];
+      const steps = [];
+      async function swap(edge, amount, terminal = false) {
+        const route = pairsToDeploy[edge].map(address);
+        const to = terminal ? recipient : caller;
+        const [input, output] = exactOut
+          ? [(await router.getAmountsIn(amount, route))[0], amount]
+          : [amount, (await router.getAmountsOut(amount, route))[1]];
+        await mined(exactOut ? router.swapTokensForExactTokens(output, input, route, to, deadline, gas)
+          : router.swapExactTokensForTokens(input, output, route, to, deadline, gas));
+        steps.push({edge, route, input, output});
+        return output;
+      }
+      const required = async (edge, output) => (await router.getAmountsIn(output, pairsToDeploy[edge].map(address)))[0];
+      if (exactOut) {
+        const join = await required(4, requested);
+        const long = join.mul(legs[0].amount).div(requested);
+        const direct = join.sub(long);
+        const middle = await required(2, long);
+        const fork = (await required(1, middle)).add(await required(3, direct));
+        await swap(0, fork);
+        await swap(1, middle);
+        await swap(3, direct);
+        await swap(2, long);
+        await swap(4, requested, true);
+      } else {
+        const fork = await swap(0, requested);
+        const long = fork.mul(legs[0].amount).div(requested);
+        const middle = await swap(1, long);
+        const direct = await swap(3, fork.sub(long));
+        const joined = (await swap(2, middle)).add(direct);
+        await swap(4, joined, true);
+      }
+      const expected = await state();
+      assert.deepEqual((await callerBalances()).slice(1), callerOpening.slice(1));
+      const input = steps[0].input;
+      const output = steps.at(-1).output;
+      const cap = exactOut ? input.mul(10050).add(9999).div(10000) : input;
+      await restore();
+      const entries = steps.map(({route, input, output, edge}) => [...route, input, !exactOut && edge === 4 ? 0 : output]);
+      const execute = (budget, limit, orderedSteps) =>
+        batch.execute(exactOut, recipient, sell.address, buy.address, budget, limit, deadline, orderedSteps, gas);
+      const receipt = await mined(execute(cap, output, entries));
+      assert.deepEqual(await state(), expected);
+      assert.deepEqual(await executorBalances(), executorOpening);
+      const swaps = receipt.logs.filter(log => log.topics[0] === pairs[0].interface.getEventTopic('Swap'));
+      assert.deepEqual(swaps.map(log => log.address), steps.map(({edge}) => pairs[edge].address));
+      if (bank) await bank.record(receipt);
+      binding.cases.push({exactOut, input: String(input), output: String(output), budget: String(cap), dag:true,
+        legs: legs.map(leg => ({amount: String(leg.amount), tokens: leg.tokens.map(lower)})),
+        poolOrder: swaps.map(log => lower(log.address)), gasUsed: String(receipt.gasUsed),
+        data: (await provider.getTransaction(receipt.transactionHash)).data});
+      await restore();
+      for (const [budget, limit, orderedSteps] of [
+        [input.sub(1), output, entries],
+        [cap, output.add(1), entries],
+        [cap, output, [entries[1], entries[0], ...entries.slice(2)]],
+        [cap, output, [...entries, entries[4]]]
+      ]) {
+        const failure = await execute(budget, limit, orderedSteps);
+        await assert.rejects(failure.wait(), error => error.receipt?.status === 0 && error.receipt.logs.length === 0);
+        if (bank) await bank.record(await provider.getTransactionReceipt(failure.hash));
+        assert.deepEqual(await state(), opening);
+        assert.deepEqual(await executorBalances(), executorOpening);
+        await restore();
+      }
+    }
+    return {authority: 'LOCAL_ORIGINAL_ROUTER_DIFFERENTIAL', compiler: solc.version(), binding, executionBank: bank?.result};
+  }
   if (sharedPrefix) {
     const fork = tokens[2];
     const prefix = [sell.address, fork.address];
@@ -436,11 +526,12 @@ async function main() {
   const shared = compareSuffix || sharedExactOut || ['--shared-suffix', '--shared-suffix-bank'].includes(process.argv[3]);
   const sharedPrefixBank = ['--shared-prefix-bank', '--compare-prefix'].includes(process.argv[3]);
   const sharedPrefix = sharedPrefixBank || process.argv[3] === '--shared-prefix';
+  const sharedDag = process.argv[3] === '--shared-dag-bank';
   const transport=ganache.provider({logging:{quiet:true},wallet:wrapped ? {deterministic:true,defaultBalance:100000} : {deterministic:true},chain:{hardfork:'shanghai',time:new Date('2026-11-17Z')},miner:{timestampIncrement:1}});
   try {
-    const captureBank=wrapped || sharedExactOut || compareShared || sharedPrefixBank || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
-    const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix);
-    if (!wrapped && !shared && !sharedPrefix) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
+    const captureBank=wrapped || sharedExactOut || compareShared || sharedPrefixBank || sharedDag || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
+    const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix,sharedDag);
+    if (!wrapped && !shared && !sharedPrefix && !sharedDag) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
     report.passed = true;
     if (process.argv[2]) fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2)+'\n',{flag:'wx'});
     console.log(JSON.stringify(process.argv[2]?{...report,binding:undefined,executionBank:undefined}:report));

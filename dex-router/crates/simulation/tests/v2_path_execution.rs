@@ -193,6 +193,12 @@ fn shared_prefix_receipts_match_all_logs_and_declared_poststate() {
     replay_split_bank("XONE_SHARED_PREFIX_REPORT", 16, |i| i % 4 == 0);
 }
 
+#[test]
+#[ignore = "requires independently mined original shared DAG bank"]
+fn shared_dag_receipts_match_all_logs_and_declared_poststate() {
+    replay_split_bank("XONE_SHARED_DAG_REPORT", 10, |i| i % 5 == 0);
+}
+
 fn replay_split_bank(env: &str, expected_runs: usize, succeeds: impl Fn(usize) -> bool) {
     let bytes = std::fs::read(std::env::var(env).unwrap()).unwrap();
     let report: Value = serde_json::from_slice(&bytes).unwrap();
