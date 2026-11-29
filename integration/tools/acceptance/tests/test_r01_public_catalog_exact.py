@@ -17,11 +17,13 @@ ROOT=TOOLS.parents[2]
 BASE=ROOT/'integration/test/source/deployment-catalog'
 EXACT_CASES = (
     ('base-aerodrome-v2', 'base-aerodrome-v2-exact-source-63280446.tar.gz',
-     'af6521be684b7705341ebde54ac1d12087d38512f3c14bfc753d30d00b3c38b8',
-     '0.8.19+commit.7dd6d404'),
+     'af6521be684b7705341ebde54ac1d12087d38512f3c14bfc753d30d00b3c38b8'),
     ('base-aerodrome-slipstream', 'base-slipstream-exact-source-63280446.tar.gz',
-     'b5200de8cb062fb13e27b2e217aca61d723e186240e3144250683fca04f4007b',
-     '0.7.6+commit.7338295f'),
+     'b5200de8cb062fb13e27b2e217aca61d723e186240e3144250683fca04f4007b'),
+    ('optimism-velodrome-v2', 'optimism-velodrome-v2-exact-source-160123776.tar.gz',
+     '40236c6eaa898f0444e19e214d2ad1fac9a09161d1de4fc523ee7bcc57a6d389'),
+    ('bsc-pancake-v2', 'bsc-pancake-v2-exact-source-136183024.tar.gz',
+     '4cbdc30a1e26065d6182d10a361421272fbf96f5d245d793da15c9a4a15418a4'),
 )
 
 class ExactSourceBindingTests(unittest.TestCase):
@@ -31,34 +33,36 @@ class ExactSourceBindingTests(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.root = Path(directory.name)
         cls.fixtures = {}
-        for deployment_id, archive_name, digest, compiler in EXACT_CASES:
+        for deployment_id, archive_name, digest in EXACT_CASES:
             prefix = BASE.relative_to(ROOT) / 'metadata-exact' / deployment_id
-            names = ('exact-standard-input.json', 'compiled-artifact.json',
-                     f'soljson-v{compiler}.js', 'solc-official-list.json',
-                     'factory-code.json', 'implementation-getter.json', 'implementation-code.json',
-                     'deployment.json', 'manifest.json', 'report.json')
             (cls.root / prefix).mkdir(parents=True)
             with open_archive(archive_name, digest) as archive:
-                for name in names:
-                    path = prefix / name
-                    member = archive.getmember(path.as_posix())
-                    if not member.isfile() or member.size > 32 << 20:
+                for member in archive:
+                    path = Path(member.name)
+                    if path.parent != prefix or path.name == '..' or not member.isfile() or member.size > 32 << 20:
                         raise ValueError(f'Invalid exact source fixture member {path}')
-                    with archive.extractfile(member) as source:
-                        (cls.root / path).write_bytes(source.read())
+                    with archive.extractfile(member) as source, (cls.root / path).open('xb') as target:
+                        target.write(source.read())
             cls.fixtures[deployment_id] = cls.root / prefix
         (cls.root / 'integration/artifacts/local').mkdir(parents=True)
 
-    def test_exact_source_manifest_is_bound_to_catalog_runtime_and_full_input(self):
-        directory = self.fixtures['base-aerodrome-v2']
-        row=catalog.load_json(directory / 'deployment.json')
+    def deployment(self, deployment_id):
+        directory = self.fixtures[deployment_id]
+        row = catalog.load_json(directory / 'deployment.json')
+
         def ref(path):
-            return {'path':path.relative_to(self.root).as_posix(),'sha256':catalog.sha256(path.read_bytes())}
-        row['exact_source_compilation']={'entry_id':row['id'],'input_manifest':ref(directory/'manifest.json'),'report':ref(directory/'report.json')}
-        entry,result=catalog.preflight_exact_source(self.root,row)
-        self.assertTrue(result['metadata_exact'])
-        self.assertTrue(result['implementation_targets'][0]['immutable_target'])
-        self.assertEqual(catalog.replay_exact_sources(self.root,[entry]),{row['id']:result})
+            return {'path': path.relative_to(self.root).as_posix(), 'sha256': catalog.sha256(path.read_bytes())}
+
+        row['exact_source_compilation'] = {
+            'entry_id': deployment_id,
+            'input_manifest': ref(directory / 'manifest.json'),
+            'report': ref(directory / 'report.json'),
+        }
+        return row
+
+    def test_exact_source_manifest_is_bound_to_catalog_runtime_and_full_input(self):
+        row = self.deployment('base-aerodrome-v2')
+        _, result = catalog.preflight_exact_source(self.root, row)
         for field in ['runtime','anchor','address','id']:
             bad=copy.deepcopy(row)
             if field=='runtime':bad[field]['sha256']='00'*32
@@ -75,16 +79,28 @@ class ExactSourceBindingTests(unittest.TestCase):
             return value
         with patch.object(catalog,'json_blob',side_effect=changed),self.assertRaises(catalog.CatalogError):catalog.preflight_exact_source(self.root,row)
 
-    def test_slipstream_exact_rebuild_binds_pool_implementation(self):
-        directory = self.fixtures['base-aerodrome-slipstream']
-        [entry] = catalog.load_json(directory / 'manifest.json')['entries']
-        [recorded] = catalog.load_json(directory / 'report.json')['entries']
-        [target] = recorded['implementation_targets']
-        self.assertEqual(target['getter'], '0xcefa7799')
-        self.assertEqual(target['address'], '0xec8e5342b19977b4ef8892e02d8daecfa1315831')
-        self.assertTrue(target['immutable_target'])
-        self.assertTrue(recorded['metadata_exact'])
-        self.assertEqual(catalog.replay_exact_sources(self.root, [entry]), {entry['id']: recorded})
+    def test_exact_rebuild_matches_runtime_metadata_and_factory_implementation(self):
+        targets = {
+            'base-aerodrome-v2': ('0x5c60da1b', '0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7'),
+            'base-aerodrome-slipstream': ('0xcefa7799', '0xec8e5342b19977b4ef8892e02d8daecfa1315831'),
+            'optimism-velodrome-v2': ('0x5c60da1b', '0x95885af5492195f0754be71ad1545fe81364e531'),
+            'bsc-pancake-v2': None,
+        }
+        entries, records = [], {}
+        for deployment_id, expectation in targets.items():
+            with self.subTest(deployment=deployment_id):
+                row = self.deployment(deployment_id)
+                entry, recorded = catalog.preflight_exact_source(self.root, row)
+                self.assertTrue(recorded['metadata_exact'])
+                if expectation is None:
+                    self.assertEqual(recorded['implementation_targets'], [])
+                else:
+                    [target] = recorded['implementation_targets']
+                    self.assertEqual((target['getter'], target['address']), expectation)
+                    self.assertTrue(target['immutable_target'])
+                entries.append(entry)
+                records[deployment_id] = recorded
+        self.assertEqual(catalog.replay_exact_sources(self.root, entries), records)
 
     def test_exact_compiler_rebuild_rejects_rehashed_source_settings_and_getter_substitution(self):
         script=r"""

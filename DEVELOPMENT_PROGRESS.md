@@ -6433,3 +6433,13 @@ Solidity 编译器对应源码为 `ethereum/solidity` 的 `v0.8.19` 标签。归
 两款工厂的三项精确源码测试均在 Python 3.11 普通与优化模式通过。联合验收仍缺原始历史目录和封存输入。Solidity 编译器对应源码为 `ethereum/solidity` 的 `v0.7.6` 标签。
 
 [固定归档](integration/test/source/deployment-catalog/evidence/base-slipstream-exact-source-63280446.tar.gz) · [复验回归](integration/tools/acceptance/tests/test_r01_public_catalog_exact.py)
+
+## Velodrome V2 与 PancakeSwap V2 工厂精确源码复验（2026-11-30，R01）
+
+OP Mainnet 高度 160,123,776 的 Velodrome V2 工厂用 Solidity `0.8.19+commit.7dd6d404` 重编译。移除与目标无关的全局库地址后，4,358 字节连同 metadata 完全匹配。`implementation()` 的同高度返回值、样本池实现代码和工厂不可变量一致。归档共用 Aerodrome V2 固定版本编译器。
+
+BSC 高度 136,183,024 的 PancakeSwap V2 工厂使用公开包中的源文件布局、BSC 已验证的 V2 合约正文、CRLF 和 Solidity `0.5.16+commit.9c3226ce`。重编译的 19,084 字节完整匹配，包含工厂及内嵌 Pair 的 metadata。对应编译器源码为 `ethereum/solidity` 的 `v0.5.16` 标签。
+
+四款工厂的三项精确源码测试在 Python 3.11 普通与优化模式通过。两份新归档覆盖工厂源码和运行时代码复验。其他历史范围和封存输入按原门禁验收。
+
+[Velodrome V2 归档](integration/test/source/deployment-catalog/evidence/optimism-velodrome-v2-exact-source-160123776.tar.gz) · [PancakeSwap V2 归档](integration/test/source/deployment-catalog/evidence/bsc-pancake-v2-exact-source-136183024.tar.gz)
