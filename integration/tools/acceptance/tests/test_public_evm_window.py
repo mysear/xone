@@ -13,11 +13,11 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
-from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, OP_STATE_WITNESS,
-                               PANCAKE_SWAP_TOPIC, FinalizedObservations,
+from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, ETHEREUM_SWAP_WITNESS,
+                               OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
                                NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key,
-                               main, state_witness, verify_journal,
-                               verify_replay, witness_bsc_swaps)
+                               main, replay_report, state_witness, verify_journal,
+                               verify_replay, witness_v2_swaps)
 
 
 def encoded(value):
@@ -549,47 +549,73 @@ class PublicWindow(unittest.TestCase):
         self.assertIn('start_height=10 height=14 generation=1 commits=4 minimum_commits=8', str(raised.exception))
         self.assertIn('highest_finalized_height=24 current_finalized_witness=False', str(raised.exception))
 
-    def test_bsc_swap_witness_compares_all_event_amounts_and_rejects_foreign_logs(self):
+    def test_v2_swap_witness_compares_all_event_amounts_and_rejects_foreign_logs(self):
+        for chain, protocol, endpoint, decoder in (
+            ('evm:56', 'pancake-v2', BSC_SWAP_WITNESS, 'evm-v2-swap/2'),
+            ('evm:1', 'uniswap-v2-complete', ETHEREUM_SWAP_WITNESS, 'ethereum-uniswap-v2-swap/1'),
+        ):
+            with self.subTest(chain=chain):
+                self.check_v2_swap_witness(chain, protocol, endpoint, decoder)
+
+    def check_v2_swap_witness(self, chain, protocol, endpoint, decoder):
         pool, token0, token1 = ('0x' + value * 40 for value in ('a', 'b', 'c'))
-        probe = dict(pool=pool, token0=token0, token1=token1, protocol='pancake-v2')
-        target = dict(chain_key='evm:56', public_pool_probe=probe)
-        first, traded, last = (block(h) for h in range(10, 13))
-        swap = dict(event_id=f"evm:56/{traded['hash']}/2/3", tx_hash='0x' + 'e' * 64,
+        probe = dict(pool=pool, token0=token0, token1=token1, protocol=protocol)
+        target = dict(chain_key=chain, public_pool_probe=probe)
+        first, traded, last = (block(h, chain) for h in range(10, 13))
+        swap = dict(event_id=f"{chain}/{traded['hash']}/2/3", tx_hash='0x' + 'e' * 64,
                     tx_index=2, log_index=3, pool_id=pool, token0=token0, token1=token1,
                     amount0_in=str(2**128), amount1_in='0', amount0_out='0', amount1_out='17')
         records = [dict(reference=dict(block=first))]
         for ref, swaps in ((traded, [swap]), (last, [])):
             records.append(dict(reference=dict(block=ref), normalized_facts=dict(
-                schema_version=1, decoder_version='evm-v2-swap/2', blocks=[dict(block=ref, swaps=swaps)])))
-        reply = dict(address=pool, removed=False, topics=[PANCAKE_SWAP_TOPIC, '0x' + '0' * 64, '0x' + '0' * 64],
+                schema_version=1, decoder_version=decoder, blocks=[dict(block=ref, swaps=swaps)])))
+        reply = dict(address=pool, removed=False, topics=[V2_SWAP_TOPIC, '0x' + '0' * 64, '0x' + '0' * 64],
                      transactionHash=swap['tx_hash'], blockHash=traded['hash'], blockNumber='0xb',
                      transactionIndex='0x2', logIndex='0x3',
                      data='0x' + ''.join(f'{value:064x}' for value in (2**128, 0, 0, 17)))
         replies = [reply]
 
         def read_witness(url, method, params):
-            self.assertEqual(url, BSC_SWAP_WITNESS)
+            self.assertEqual(url, endpoint)
             if method == 'eth_getLogs':
-                self.assertEqual(params, [dict(address=pool, topics=[PANCAKE_SWAP_TOPIC], fromBlock='0xb', toBlock='0xc')])
+                self.assertEqual(params, [dict(address=pool, topics=[V2_SWAP_TOPIC], fromBlock='0xb', toBlock='0xc')])
                 return replies
             if method == 'eth_chainId':
-                return '0x38'
+                return hex(int(chain.split(':')[1]))
             self.assertEqual(method, 'eth_getBlockByNumber')
-            ref = block(int(params[0], 16))
+            ref = block(int(params[0], 16), chain)
             return dict(number=params[0], hash=ref['hash'], parentHash=ref['parent_hash'],
                         timestamp=hex(ref['timestamp_ms']//1000))
 
         with patch('public_evm_window.rpc', side_effect=read_witness):
-            observed = witness_bsc_swaps(target, records)
+            observed = witness_v2_swaps(target, records)
             self.assertEqual((observed['count'], observed['first_swap']), (1, swap))
             replies[:] = [dict(reply, blockHash=last['hash'])]
             with self.assertRaisesRegex(ValueError, 'WITNESS_LOG_IDENTITY'):
-                witness_bsc_swaps(target, records)
+                witness_v2_swaps(target, records)
             replies[:] = [reply, reply]
             with self.assertRaisesRegex(ValueError, 'WITNESS_LOG_IDENTITY'):
-                witness_bsc_swaps(target, records)
+                witness_v2_swaps(target, records)
             replies[:] = [reply]
             broken = copy.deepcopy(records)
             broken[1]['normalized_facts']['blocks'][0]['swaps'][0]['amount1_out'] = '18'
             with self.assertRaisesRegex(ValueError, 'WITNESS_FACTS'):
-                witness_bsc_swaps(target, broken)
+                witness_v2_swaps(target, broken)
+            broken = copy.deepcopy(records)
+            broken[1]['normalized_facts']['decoder_version'] = 'uniswap-v2/1'
+            with self.assertRaisesRegex(ValueError, 'WITNESS_FACTS'):
+                witness_v2_swaps(target, broken)
+
+        online = dict(first=records[0], last=records[-1], records=records, pool_checks=[],
+                      swap_witness=observed)
+        config = dict(startup=dict(max_baseline_age_ms=60000, max_tail_blocks=8),
+                      journal=dict(poll_interval_ms=2000, raw_evidence=dict(max_bytes=1024)))
+        owner_chain = dict(key=chain, pools=[probe])
+        with patch('public_evm_window.replay', return_value=dict(history={'passed': True})) as replay:
+            result = replay_report(Path('replay'), Path('/private'), config, owner_chain, online)
+            self.assertEqual(result['swap_witness'], observed)
+            replay.reset_mock()
+            online['swap_witness'] = dict(observed, swaps_sha256='0' * 64)
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS'):
+                replay_report(Path('replay'), Path('/private'), config, owner_chain, online)
+            replay.assert_not_called()

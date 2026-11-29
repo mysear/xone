@@ -19,14 +19,19 @@ from current_v2_evidence import canonical, pairs, provider_id, require, rpc_obse
 from public_rpc_smoke import ROOT, V3_MULTICALL, check_snapshot, owner_process, probe_owner_chain, rpc
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
 
-PANCAKE_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
+V2_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
 BSC_SWAP_WITNESS = 'https://bsc-rpc.publicnode.com'
+ETHEREUM_SWAP_WITNESS = 'https://ethereum-rpc.publicnode.com'
+V2_SWAP_WITNESSES = {
+    ('evm:1', 'uniswap-v2-complete'): (ETHEREUM_SWAP_WITNESS, 'ethereum-uniswap-v2-swap/1'),
+    ('evm:56', 'pancake-v2'): (BSC_SWAP_WITNESS, 'evm-v2-swap/2'),
+}
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 MAX_WINDOW_SECONDS = 1800
 MAX_FINALIZED_ANCESTRY_HEADERS = 128
-MAX_BSC_SWAP_WINDOW_BLOCKS = 128
+MAX_V2_SWAP_WINDOW_BLOCKS = 128
 
 
 def capture_time_key(value):
@@ -301,7 +306,7 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                 )
             last_sequence = current['reference']['journal_seq']
             if require_swaps:
-                last_sequence = min(last_sequence, MAX_BSC_SWAP_WINDOW_BLOCKS + 1)
+                last_sequence = min(last_sequence, MAX_V2_SWAP_WINDOW_BLOCKS + 1)
             if last_sequence > max(minimum, checked_sequence):
                 heads.scan()
                 records = read_journal(read, path, current)
@@ -353,40 +358,44 @@ def verify_replay(decoded, first, last, records, staged):
     return rows
 
 
-def witness_bsc_swaps(target, records):
+def witness_v2_swaps(target, records):
     probe = target['public_pool_probe']
+    chain = target['chain_key']
+    witness = V2_SWAP_WITNESSES.get((chain, probe['protocol']))
+    require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
+    endpoint, decoder_version = witness
     first, last = (records[index]['reference']['block'] for index in (0, -1))
     blocks = {record['reference']['block']['number_or_slot']: record['reference']['block'] for record in records[1:]}
-    require(target['chain_key'] == 'evm:56' and probe['protocol'] == 'pancake-v2'
-            and 2 <= len(blocks) <= MAX_BSC_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
-            and last['number_or_slot'] - first['number_or_slot'] == len(blocks), 'BSC_SWAP_WITNESS_RANGE')
-    logs = rpc(BSC_SWAP_WITNESS, 'eth_getLogs', [dict(
-        address=probe['pool'], topics=[PANCAKE_SWAP_TOPIC],
+    require(2 <= len(blocks) <= MAX_V2_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
+            and first['chain_key'] == chain and all(block['chain_key'] == chain for block in blocks.values())
+            and last['number_or_slot'] - first['number_or_slot'] == len(blocks), 'V2_SWAP_WITNESS_RANGE')
+    logs = rpc(endpoint, 'eth_getLogs', [dict(
+        address=probe['pool'], topics=[V2_SWAP_TOPIC],
         fromBlock=hex(first['number_or_slot'] + 1), toBlock=hex(last['number_or_slot']))])
-    require(isinstance(logs, list) and logs, 'BSC_SWAP_WITNESS_EMPTY')
+    require(isinstance(logs, list) and logs, 'V2_SWAP_WITNESS_EMPTY')
     # The two owner RPCs already bind genesis and the native commitments.
     # Bind this log observation to that window by chain ID and both numbered
     # anchors. The public log endpoint need only serve the recent window.
-    require(rpc(BSC_SWAP_WITNESS, 'eth_chainId', []) == '0x38', 'BSC_SWAP_WITNESS_CHAIN')
+    require(rpc(endpoint, 'eth_chainId', []) == hex(int(chain.split(':')[1])), 'V2_SWAP_WITNESS_CHAIN')
     for anchor in (first, last):
         number = hex(anchor['number_or_slot'])
-        raw = rpc(BSC_SWAP_WITNESS, 'eth_getBlockByNumber', [number, False])
+        raw = rpc(endpoint, 'eth_getBlockByNumber', [number, False])
         require((raw['number'], raw['hash'], raw['parentHash'], int(raw['timestamp'], 16) * 1000)
-                == (number, anchor['hash'], anchor['parent_hash'], anchor['timestamp_ms']), 'BSC_SWAP_WITNESS_BLOCK')
+                == (number, anchor['hash'], anchor['parent_hash'], anchor['timestamp_ms']), 'V2_SWAP_WITNESS_BLOCK')
     expected = defaultdict(list)
     events = set()
     for log in logs:
         require(log['address'] == probe['pool'] and log['removed'] is False and len(log['topics']) == 3
-                and log['topics'][0] == PANCAKE_SWAP_TOPIC
+                and log['topics'][0] == V2_SWAP_TOPIC
                 and all(re.fullmatch(r'0x0{24}[0-9a-f]{40}', topic) for topic in log['topics'][1:])
                 and re.fullmatch(r'0x[0-9a-f]{64}', log['transactionHash'])
                 and re.fullmatch(r'0x[0-9a-f]{256}', log['data'])
                 and all(re.fullmatch(r'0x(?:0|[1-9a-f][0-9a-f]*)', log[key])
-                        for key in ('blockNumber', 'transactionIndex', 'logIndex')), 'BSC_SWAP_WITNESS_LOG')
+                        for key in ('blockNumber', 'transactionIndex', 'logIndex')), 'V2_SWAP_WITNESS_LOG')
         height, tx, index = (int(log[key], 16) for key in ('blockNumber', 'transactionIndex', 'logIndex'))
         block = blocks.get(height)
         require(block and block['hash'] == log['blockHash'] and (height, index) not in events,
-                'BSC_SWAP_WITNESS_LOG_IDENTITY')
+                'V2_SWAP_WITNESS_LOG_IDENTITY')
         events.add((height, index))
         amounts = [str(int(log['data'][offset:offset+64], 16)) for offset in range(2, 258, 64)]
         expected[height].append(dict(
@@ -399,12 +408,17 @@ def witness_bsc_swaps(target, records):
         block = record['reference']['block']
         swaps = sorted(expected[block['number_or_slot']], key=lambda event: event['log_index'])
         batch = record.get('normalized_facts') or {}
-        require(batch.get('schema_version') == 1 and batch.get('decoder_version') == 'evm-v2-swap/2'
+        require(batch.get('schema_version') == 1 and batch.get('decoder_version') == decoder_version
                 and not batch.get('reverted_blocks') and batch.get('blocks') == [dict(block=block, swaps=swaps)],
-                'BSC_SWAP_WITNESS_FACTS')
+                'V2_SWAP_WITNESS_FACTS')
         verified.extend(swaps)
-    return dict(rpc=BSC_SWAP_WITNESS, count=len(verified), first_swap=verified[0],
-                swaps_sha256=sha(canonical(verified).encode()))
+    return v2_swap_witness_report(endpoint, verified)
+
+
+def v2_swap_witness_report(endpoint, swaps):
+    require(swaps, 'V2_SWAP_WITNESS_EMPTY')
+    return dict(rpc=endpoint, count=len(swaps), first_swap=swaps[0],
+                swaps_sha256=sha(canonical(swaps).encode()))
 
 
 def capture_finalized_ancestry(directory, config, chain, last, successor):
@@ -523,6 +537,18 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
 
 
 def replay_report(binary, directory, config, chain, online, *, ancestry=None):
+    if 'swap_witness' in online:
+        pool, = chain['pools']
+        scope = V2_SWAP_WITNESSES.get((chain['key'], pool['protocol']))
+        require(scope is not None, 'V2_SWAP_WITNESS_SCOPE')
+        swaps = [
+            swap
+            for record in online['records'][1:]
+            for block in (record.get('normalized_facts') or {}).get('blocks', [])
+            for swap in block['swaps']
+        ]
+        require(online['swap_witness'] == v2_swap_witness_report(scope[0], swaps),
+                'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS')
     args = (binary, directory, config, chain, online['first'], online['last'], online['records'])
     result = replay(*args, ancestry=ancestry)
     result['pool_checks'] = online['pool_checks']
@@ -573,7 +599,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--chain', choices=eligible, default='bsc')
     parser.add_argument('--commits', type=int, default=3, help='minimum consecutive commits after the baseline')
-    parser.add_argument('--require-swaps', action='store_true', help='require independently witnessed Pancake V2 swaps on BSC')
+    parser.add_argument('--require-swaps', action='store_true',
+                        help='require public RPC logs matching the pinned Ethereum or BSC V2 pool')
     parser.add_argument('--window-timeout', type=int, default=120, help='seconds to observe the owner after startup')
     parser.add_argument('--max-finalized-age-seconds', type=int,
                         help='override the development baseline age limit for this finalized capture and replay')
@@ -594,11 +621,12 @@ def main(argv=None):
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     args = parser.parse_args(argv)
-    if args.require_swaps and args.chain != 'bsc':
-        parser.error('--require-swaps requires the pinned BSC Pancake V2 scope')
-    if args.require_swaps and args.commits > MAX_BSC_SWAP_WINDOW_BLOCKS:
-        parser.error(f'--require-swaps supports at most {MAX_BSC_SWAP_WINDOW_BLOCKS} commits')
     target = targets[args.chain]
+    if args.require_swaps:
+        if (target['chain_key'], target['public_pool_probe']['protocol']) not in V2_SWAP_WITNESSES:
+            parser.error('--require-swaps requires the pinned Ethereum or BSC V2 pool')
+        if args.commits > MAX_V2_SWAP_WINDOW_BLOCKS:
+            parser.error(f'--require-swaps supports at most {MAX_V2_SWAP_WINDOW_BLOCKS} commits')
     try:
         if args.replay_directory is not None:
             if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
@@ -648,7 +676,7 @@ def main(argv=None):
                                         verify_v3_ticks=True)
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
             if args.require_swaps:
-                online['swap_witness'] = witness_bsc_swaps(target, records)
+                online['swap_witness'] = witness_v2_swaps(target, records)
             ancestry = None
             try:
                 if successor is not None:
