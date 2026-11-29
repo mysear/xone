@@ -135,68 +135,51 @@ pub fn quote_full_exact_out(
         return Err(err("CURVE_EXACT_OUT_ZERO"));
     }
     ensure(output)?;
-    let mut high = BigUint::from(1u8);
+    let one = BigUint::from(1u8);
+    let mut low = one.clone();
+    let mut high = one.clone();
     let mut upper = None;
-    for _ in 0..=256 {
-        match quote_full_exact_in(
+    let trial = |input: &BigUint| {
+        quote_full_exact_in(
             balances,
             amp,
             rates,
             fee,
             admin_fee,
             offpeg_fee_multiplier,
-            &high,
+            input,
             i,
             j,
             state,
-        ) {
+        )
+    };
+    for _ in 0..=256 {
+        match trial(&high) {
             Ok(quote) if quote.amount_out >= *output => {
                 upper = Some(high);
                 break;
             }
-            Ok(_) => high <<= 1usize,
+            Ok(_) => {}
+            Err(error) if error.0 == "CURVE_INPUT_DUST" => {}
             Err(_) => {
                 upper = Some(high);
                 break;
             }
         }
+        low = &high + &one;
+        high <<= 1usize;
     }
     let mut high = upper.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    let mut low = BigUint::zero();
     while low < high {
         let mid = (&low + &high) >> 1usize;
-        match quote_full_exact_in(
-            balances,
-            amp,
-            rates,
-            fee,
-            admin_fee,
-            offpeg_fee_multiplier,
-            &mid,
-            i,
-            j,
-            state,
-        ) {
+        match trial(&mid) {
             Ok(quote) if quote.amount_out >= *output => high = mid,
-            Ok(_) => low = mid + BigUint::from(1u8),
+            Ok(_) => low = mid + &one,
+            Err(error) if error.0 == "CURVE_INPUT_DUST" => low = mid + &one,
             Err(_) => high = mid,
         }
     }
-    let quote = match quote_full_exact_in(
-        balances,
-        amp,
-        rates,
-        fee,
-        admin_fee,
-        offpeg_fee_multiplier,
-        &low,
-        i,
-        j,
-        state,
-    ) {
-        Ok(quote) => quote,
-        Err(_) => return Err(err("CURVE_EXACT_OUT_UNREACHABLE")),
-    };
+    let quote = trial(&low).map_err(|_| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
     if quote.amount_out != *output {
         return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
     }
@@ -245,6 +228,9 @@ pub fn quote_exact_in(
     let x = add(&xp[i], &div(&mul(input, &rates[i])?, &p)?)?;
     let invariant = invariant(&xp, amp)?;
     let y = solve_y(i, j, &x, &xp, amp, &invariant)?;
+    if xp[j] <= y {
+        return Err(err("CURVE_INPUT_DUST"));
+    }
     let dy = sub(&sub(&xp[j], &y)?, &u(1))?;
     let fee_rate = dynamic_fee(
         &div(&add(&xp[i], &x)?, &u(2))?,
