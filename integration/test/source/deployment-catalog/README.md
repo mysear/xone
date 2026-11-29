@@ -24,7 +24,7 @@ python3 integration/tools/acceptance/r01_fixed_evm_replay.py \
     --out integration/artifacts/local/r01-public-fixed-suite
 ```
 
-每次运行使用一个尚未创建的 `r01-public-` 输出目录。`fixed-replay-report.json` 记录状态证明、Go 回执核验日志和 14 项常规服务报价的路径与摘要。固定块回放关闭后台历史补洞。回放要求 HTTP 200、逐项匹配原池实际收款，且没有未归档的 RPC 请求或回放期间的公网请求。此复验覆盖池级毛额。链费和生产执行资格另有独立验收。
+每次运行使用一个尚未创建的 `r01-public-` 输出目录。`fixed-replay-report.json` 记录状态证明、Go 回执核验日志和 14 项常规服务报价的路径与摘要。Ethereum Uniswap V3 另报反向数量和 QuoterV2 归档摘要。双向报价逐笔核对两个来源的同块调用与结果，反向报价省略调用方和收款方。固定块回放关闭后台历史补洞。回放要求 HTTP 200、逐项匹配原池实际收款，且没有未归档的 RPC 请求或回放期间的公网请求。此复验覆盖池级毛额。链费和生产执行资格另有独立验收。
 
 ### Ethereum Current V2 原高度回采
 

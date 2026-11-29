@@ -21,6 +21,10 @@ TOOLS = Path(__file__).resolve().parent
 HISTORY = BASE / 'evm-continuation-v2'
 NORMAL = BASE / 'evm-normal-v4'
 ETHEREUM_ARCHIVE = 'ethereum-uniswap-26511767.tar.gz'
+ETHEREUM_V3_QUOTER = {
+    'path': 'integration/test/source/deployment-catalog/evidence/ethereum-uniswap-v3-quoter-26511767.json',
+    'sha256': 'e46c57a9592600c24338a5e21a8e5e9e242a8a931947433c6800560041c2f856',
+}
 ACCOUNT_ABSENCE_ARCHIVE = (
     'polygon-bsc-account-absence-2026-11-30.tar.gz',
     '8c17ebab782156d8cb4cbcd752f88e85954b64da04f37c6dae95683c2cf409a3',
@@ -149,8 +153,43 @@ def replay_blocks(out):
     return proofs, original_cases, reference(receipt_log)
 
 
+def verify_ethereum_v3_quoter(quoter, report):
+    forward = report['quote']
+    reverse = report['reverse_quote']
+    anchor = quoter['anchor']
+    block = forward['body']['snapshotRef']['block']
+    require(block['hash'] == anchor['hash'] and block['number_or_slot'] == anchor['height'] and
+            forward['body']['quality']['candidateScope'] == [quoter['pool']],
+            'FIXED_QUOTER_ANCHOR')
+    directions = (
+        ('WETH to USDC', report['quote_request'], forward['body']['grossBuyAmount']),
+        ('USDC to WETH', reverse['request'], reverse['reply']['body']['grossBuyAmount']),
+    )
+    canonical = {'blockHash': anchor['hash'], 'requireCanonical': True}
+    for direction, request, amount_out in directions:
+        require(request['chainKey'] == anchor['chain_key'] and
+                request['sellAmount'] == quoter['inputs'][direction] and
+                amount_out == quoter['output_atomic_units'][direction], 'FIXED_QUOTER_AMOUNT')
+        calldata = ('0xc6a5026a' + request['sellToken'][2:].zfill(64) +
+                    request['buyToken'][2:].zfill(64) + f"{int(request['sellAmount']):064x}" +
+                    f'{500:064x}{0:064x}')
+        sources = set()
+        for observation in quoter['observations']:
+            if observation['direction'] != direction:
+                continue
+            call, response = observation['request'], observation['response']
+            require(call['method'] == 'eth_call' and call['params'] == [
+                {'to': '0x61ffe014ba17989e743c5f6cb21bf9697530b21e', 'data': calldata}, canonical,
+            ], 'FIXED_QUOTER_REQUEST')
+            require(response['id'] == call['id'] and len(response['result']) == 258 and
+                    int(response['result'][:66], 16) == int(amount_out), 'FIXED_QUOTER_RESPONSE')
+            sources.add(observation['endpoint'])
+        require(len(sources) == 2, 'FIXED_QUOTER_TWO_SOURCES')
+
+
 def replay_deployment(entry, replay_paths, out, parser, router):
     result_dir = out / entry.name
+    quoter = None
     if not entry.normal:
         rebuilt = replay_paths / 'slipstream-archive'
         responses = NORMAL / 'base-slipstream-dependencies.hoknqrom'
@@ -174,7 +213,11 @@ def replay_deployment(entry, replay_paths, out, parser, router):
             case.mkdir()
         else:
             probe = (case if (case / entry.probe).is_file() else HISTORY / entry.block) / entry.probe
-        bound = execute_normal(case, probe, result_dir, parser, router, timeout_seconds=150)
+        if entry.name == 'ethereum-uniswap-v3':
+            quoter = json.loads(read_blob(ROOT, ETHEREUM_V3_QUOTER))
+        reverse_expected = quoter['output_atomic_units']['USDC to WETH'] if quoter else None
+        bound = execute_normal(case, probe, result_dir, parser, router, timeout_seconds=150,
+                               reverse_expected_amount=reverse_expected)
         require(bound['id'] == entry.name and bound['anchor']['height'] == entry.height and
                 bound['status'] == 'QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' and
                 bound['quantities']['router_pool_gross'] == entry.amount,
@@ -183,7 +226,12 @@ def replay_deployment(entry, replay_paths, out, parser, router):
     require(report['id'] == entry.name and report['quote']['status'] == 200 and
             report['unrecorded_rpc_requests'] == [] and report['network_requests_during_process_replay'] == 0,
             'FIXED_NORMAL_RPC_INVENTORY:' + entry.name)
-    return reference(result_dir / 'report.json')
+    result = {'normal_report': reference(result_dir / 'report.json')}
+    if quoter:
+        verify_ethereum_v3_quoter(quoter, report)
+        result['reverse_amount_atomic'] = reverse_expected
+        result['quoter_observations'] = ETHEREUM_V3_QUOTER
+    return result
 
 
 def main():
@@ -213,10 +261,9 @@ def main():
         original = original_cases[entry.block][entry.name]
         require(original['passed'] and original['actual_net_recipient'] == entry.amount,
                 'FIXED_REFERENCE_DELTA:' + entry.name)
-        report = replay_deployment(entry, replay_paths, out, parser, router)
         entries.append({'id': entry.name, 'chain': entry.chain, 'height': entry.height,
                         'amount_atomic': entry.amount, 'state_proof': proofs[entry.block],
-                        'normal_report': report})
+                        **replay_deployment(entry, replay_paths, out, parser, router)})
     report = {'passed': True, 'scope': 'fixed_block_gross_recipient_differential',
               'receipts': receipts, 'deployments': entries}
     write_new(out / 'fixed-replay-report.json', (json.dumps(report, indent=2) + '\n').encode())

@@ -16,6 +16,37 @@ AVALANCHE = 'avalanche-getter-anchor.43nmhr50'
 BSC = 'bsc-lm-proof.CnFonFFC'
 
 
+class QuoterObservationTests(unittest.TestCase):
+    def test_bidirectional_observations_require_both_matching_rpc_calls(self):
+        quoter = json.loads(fixed.read_blob(fixed.ROOT, fixed.ETHEREUM_V3_QUOTER))
+        weth = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+        usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+        report = {
+            'quote_request': {'chainKey': 'evm:1', 'sellToken': weth,
+                              'buyToken': usdc, 'sellAmount': '100000000000000'},
+            'quote': {'body': {
+                'snapshotRef': {'block': {'hash': quoter['anchor']['hash'],
+                                          'number_or_slot': 26511767}},
+                'quality': {'candidateScope': [quoter['pool']]},
+                'grossBuyAmount': '165469',
+            }},
+            'reverse_quote': {
+                'request': {'chainKey': 'evm:1', 'sellToken': usdc,
+                            'buyToken': weth, 'sellAmount': '165469'},
+                'reply': {'body': {'grossBuyAmount': '99899734307169'}},
+            },
+        }
+        fixed.verify_ethereum_v3_quoter(quoter, report)
+        reverse = report['reverse_quote']['request']
+        with patch.dict(reverse, sellToken=weth), self.assertRaisesRegex(ValueError, 'FIXED_QUOTER_REQUEST'):
+            fixed.verify_ethereum_v3_quoter(quoter, report)
+        with patch.dict(quoter, observations=quoter['observations'][:2]), self.assertRaisesRegex(ValueError, 'FIXED_QUOTER_TWO_SOURCES'):
+            fixed.verify_ethereum_v3_quoter(quoter, report)
+        response = quoter['observations'][1]['response']
+        with patch.dict(response, result='0x' + '00' * 128), self.assertRaisesRegex(ValueError, 'FIXED_QUOTER_RESPONSE'):
+            fixed.verify_ethereum_v3_quoter(quoter, report)
+
+
 class PublicProcessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

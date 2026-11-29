@@ -534,6 +534,7 @@
 
 #### 当前迭代目标（R01 七链历史部署，2026-11-28）
 
+- 2026-11-30，已把 Ethereum Uniswap V3 双向报价并入固定块复验入口。隔离检出重建 Go Parser 与 Rust Router 后，七链的 9 个固定块和 14 个池全部通过。14 项报价对应的回放均无未归档 RPC 或公网请求。双向报价绑定 QuoterV2 归档的摘要、币序、金额、费率、块哈希及两路调用结果。[统一复验](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验)
 - 2026-11-30，以太坊区块 26,511,767 的 Uniswap V3 WETH/USDC 池通过双向报价复验。常规 Go Parser 从同区块的原合约证明恢复状态，Rust Router 在同一快照返回 165,469 个 USDC 最小单位和 99,899,734,307,169 个 WETH 最小单位，与两个公开 RPC 的 QuoterV2 结果一致。反向请求省略调用方和收款方，预期输出改变一个最小单位时退出失败。[复验命令](integration/test/source/deployment-catalog/README.md#ethereum-uniswap-v3-reverse)
 - 2026-11-30，同一区块的首笔交易包含该池的 USDC → WETH 成交。离线 Go 测试复算 226 笔交易和回执的 trie 根，并核对 PublicNode 提供的原始签名。用 BlastAPI 与 MEV Blocker 提供的 1,551 个 trie 节点打开父区块状态根，核对 dRPC trace 中的 51 个账户和 277 个槽。Geth 执行区块系统调用后重放原交易，回执逐字节一致，匹配 78 条日志、2,096,125 Gas，以及付款人与区块受益人的费用变化。普通与 race 测试均通过，复用该回放逻辑的三笔 Curve NG 主网成交也均通过。新构建交易的主网广播验收仍待完成。[回放测试](chain-parser-go/internal/chain/evm/uniswap_v3_mined_execution_test.go)
 - 2026-11-30，跨协议差分回归发现 Orca 手写边界测试的共享夹具已改用较深流动性和非零全局手续费增长。测试保留生成夹具中的池身份与 TickArray PDA，并显式设置其固定交易金额所需的流动性和手续费初值。7 项边界测试、原程序 ExactIn 差分和 3 项 ExactOut 测试均通过。[边界测试](dex-router/crates/protocol-math/tests/orca_quotes.rs)
