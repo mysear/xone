@@ -15,14 +15,16 @@ use xone_domain::{err, Result};
 mod oracle;
 pub use oracle::{get_p, wad_exp};
 
-/// Complete mutable exchange state for standard fixed-rate (asset_type=0) coins.
-/// Effective balances must equal stored_balances - admin_balances. Packed words
+/// Complete mutable exchange state at the quoted block. An empty live_balances
+/// vector selects stored balances. Otherwise all effective balances come from
+/// live balances less admin balances. Packed words
 /// use low128=spot/time_price, high128=EMA/time_D. Timestamp is the execution
 /// block timestamp, and remains unchanged in next_state. Window/timestamp u64
 /// bounds are an explicit supported profile; on-chain fields are uint256.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NgOracleState {
     pub stored_balances: Vec<BigUint>,
+    pub live_balances: Vec<BigUint>,
     pub admin_balances: Vec<BigUint>,
     pub last_prices_packed: Vec<BigUint>,
     pub last_d_packed: BigUint,
@@ -43,10 +45,9 @@ pub struct NgFullQuote {
     pub invariant: BigUint,
 }
 
-/// Original full exchange for exact, non-rebasing ERC20 transfers and evaluated
-/// fixed rates. Caller proves asset types/rates at the snapshot block. Rebasing,
-/// fee-on-transfer, optimistic exchange_received, and external rate providers
-/// are outside this API. No partially mutated state escapes on any error.
+/// Full exchange with exact ERC20 transfer deltas and pre-evaluated rates.
+/// Fee-on-transfer, rebase share rounding and optimistic exchange_received
+/// require separate execution models.
 #[allow(clippy::too_many_arguments)]
 pub fn quote_full_exact_in(
     balances: &[BigUint],
@@ -63,6 +64,7 @@ pub fn quote_full_exact_in(
     let n = balances.len();
     if state.stored_balances.len() != n
         || state.admin_balances.len() != n
+        || (!state.live_balances.is_empty() && state.live_balances.len() != n)
         || n < 2
         || state.last_prices_packed.len() != n - 1
     {
@@ -71,14 +73,20 @@ pub fn quote_full_exact_in(
     for value in state
         .stored_balances
         .iter()
+        .chain(&state.live_balances)
         .chain(&state.admin_balances)
         .chain(&state.last_prices_packed)
         .chain([&state.last_d_packed, &state.ma_last_time])
     {
         ensure(value)?;
     }
+    let raw = if state.live_balances.is_empty() {
+        &state.stored_balances
+    } else {
+        &state.live_balances
+    };
     for (k, balance) in balances.iter().enumerate() {
-        if sub(&state.stored_balances[k], &state.admin_balances[k])? != *balance {
+        if sub(&raw[k], &state.admin_balances[k])? != *balance {
             return Err(err("CURVE_NG_INCONSISTENT_EFFECTIVE_BALANCE"));
         }
     }
@@ -95,7 +103,11 @@ pub fn quote_full_exact_in(
     )?;
     let mut next_state = state.clone();
     next_state.stored_balances[i] = add(&state.stored_balances[i], input)?;
-    next_state.stored_balances[j] = sub(&state.stored_balances[j], &q.amount_out)?;
+    next_state.stored_balances[j] = sub(&raw[j], &q.amount_out)?;
+    if !state.live_balances.is_empty() {
+        next_state.live_balances[i] = add(&raw[i], input)?;
+        next_state.live_balances[j] = next_state.stored_balances[j].clone();
+    }
     next_state.admin_balances[j] = add(&state.admin_balances[j], &q.admin_fee_amount)?;
     // __exchange uses solved xp WITHOUT fees and the original invariant.
     // Re-normalizing next_balances instead introduces both fee and dust errors.

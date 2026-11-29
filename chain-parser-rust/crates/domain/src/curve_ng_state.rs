@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const ERC4626_ADAPTER: &str = "curve-stableswap-ng/3332cd44-erc4626-1";
 pub const ORACLE_ADAPTER: &str = "curve-stableswap-ng/3332cd44-oracle-1";
+pub const REBASING_ADAPTER: &str = "curve-stableswap-ng/3332cd44-rebasing-1";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +87,10 @@ pub struct CurveNGState {
     pub erc4626_rates: Vec<Erc4626Rate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oracle_rates: Vec<OracleRate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebasing_token_indices: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_balances: Vec<Amount>,
 }
 impl Pool {
     pub(crate) fn validate_curve_ng(&self) -> Result<()> {
@@ -118,18 +123,34 @@ impl Pool {
         {
             return Err(err("CURVE_NG_PARAMETERS"));
         }
-        if (self.adapter_version == ORACLE_ADAPTER) == g.oracle_rates.is_empty()
-            || g.oracle_rates.len() + g.erc4626_rates.len() > n
+        let rebasing = self.adapter_version == REBASING_ADAPTER;
+        if rebasing == g.rebasing_token_indices.is_empty()
+            || (rebasing && g.live_balances.len() != n)
+            || (!rebasing && !g.live_balances.is_empty())
+        {
+            return Err(err("CURVE_NG_REBASE_PROFILE"));
+        }
+        if (!rebasing && (self.adapter_version == ORACLE_ADAPTER) == g.oracle_rates.is_empty())
+            || g.oracle_rates.len() + g.erc4626_rates.len() + g.rebasing_token_indices.len() > n
         {
             return Err(err("CURVE_NG_ORACLE_PROFILE"));
         }
-        if self.adapter_version != ORACLE_ADAPTER
+        if !rebasing
+            && self.adapter_version != ORACLE_ADAPTER
             && (self.adapter_version == ERC4626_ADAPTER) == g.erc4626_rates.is_empty()
         {
             return Err(err("CURVE_NG_ERC4626_PROFILE"));
         }
         let mut previous = None;
         let mut dynamic = [false; 8];
+        for &index in &g.rebasing_token_indices {
+            if index as usize >= n || previous.is_some_and(|prior| prior >= index) {
+                return Err(err("CURVE_NG_REBASE_INDEX"));
+            }
+            dynamic[index as usize] = true;
+            previous = Some(index);
+        }
+        previous = None;
         for rate in &g.erc4626_rates {
             let asset = s
                 .assets
@@ -140,6 +161,7 @@ impl Pool {
                 &rate.underlying_code_sha256,
             )?;
             if previous.is_some_and(|index| index >= rate.token_index)
+                || dynamic[rate.token_index as usize]
                 || rate.underlying_token[2..].bytes().all(|b| b == b'0')
                 || rate.underlying_token == self.pool_id
                 || rate.underlying_token == asset.token
@@ -187,12 +209,17 @@ impl Pool {
         {
             return Err(err("CURVE_NG_OFFPEG_FEE"));
         }
-        for i in 0..n {
+        let raw = if rebasing {
+            &g.live_balances
+        } else {
+            &g.stored_balances
+        };
+        for (i, balance) in raw.iter().enumerate() {
             let expected = &s.assets[i].balance.0 + &g.admin_balances[i].0;
             if expected.bits() > 256
                 || g.stored_balances[i].0.bits() > 256
                 || g.admin_balances[i].0.bits() > 256
-                || g.stored_balances[i].0 != expected
+                || balance.0 != expected
             {
                 return Err(err("CURVE_NG_BALANCE_ACCOUNTING"));
             }
@@ -288,6 +315,8 @@ impl CurveNGState {
             offpeg_fee_multiplier: amount(&self.offpeg_fee_multiplier)?,
             erc4626_rates,
             oracle_rates,
+            rebasing_token_indices: self.rebasing_token_indices.clone(),
+            live_balances: values(&self.live_balances)?,
         })
     }
     pub fn from_proto(s: wire::CurveNgState) -> Result<Self> {
@@ -352,6 +381,8 @@ impl CurveNGState {
             offpeg_fee_multiplier: amount(s.offpeg_fee_multiplier)?,
             erc4626_rates,
             oracle_rates,
+            rebasing_token_indices: s.rebasing_token_indices,
+            live_balances: values(s.live_balances)?,
         })
     }
 }

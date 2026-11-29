@@ -924,6 +924,10 @@ pub struct CurveNgState {
     pub erc4626_rates: ::prost::alloc::vec::Vec<CurveNgErc4626Rate>,
     #[prost(message, repeated, tag = "13")]
     pub oracle_rates: ::prost::alloc::vec::Vec<CurveNgOracleRate>,
+    #[prost(uint32, repeated, tag = "14")]
+    pub rebasing_token_indices: ::prost::alloc::vec::Vec<u32>,
+    #[prost(message, repeated, tag = "15")]
+    pub live_balances: ::prost::alloc::vec::Vec<Amount>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CurveNgErc4626Rate {

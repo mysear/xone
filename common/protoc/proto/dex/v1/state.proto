@@ -330,6 +330,8 @@ message CurveNGState {
  Amount offpeg_fee_multiplier = 11;
  repeated CurveNGErc4626Rate erc4626_rates = 12;
  repeated CurveNGOracleRate oracle_rates = 13;
+ repeated uint32 rebasing_token_indices = 14;
+ repeated Amount live_balances = 15;
 }
 
 message CurveNGErc4626Rate {

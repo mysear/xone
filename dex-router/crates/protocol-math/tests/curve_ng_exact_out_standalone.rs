@@ -14,6 +14,7 @@ fn ng_exact_out_replays_complete_oracle_poststate() {
     let rates = vec![n("1000000000000000000"); 2];
     let state = NgOracleState {
         stored_balances: balances.clone(),
+        live_balances: Vec::new(),
         admin_balances: vec![n("0"), n("0")],
         last_prices_packed: vec![n("0")],
         last_d_packed: n("0"),
@@ -63,6 +64,7 @@ fn ng_exact_out_rejects_zero_and_unreachable_targets() {
     ];
     let state = NgOracleState {
         stored_balances: balances.clone(),
+        live_balances: Vec::new(),
         admin_balances: vec![n("0"), n("0")],
         last_prices_packed: vec![n("0")],
         last_d_packed: n("0"),
@@ -117,6 +119,7 @@ fn ng_exact_out_skips_input_that_rounds_to_zero_at_the_pool_rate() {
     let rates = vec![n("500000000000000000"), n("1000000000000000000")];
     let state = NgOracleState {
         stored_balances: balances.clone(),
+        live_balances: Vec::new(),
         admin_balances: vec![n("0"), n("0")],
         last_prices_packed: vec![n("0")],
         last_d_packed: n("0"),

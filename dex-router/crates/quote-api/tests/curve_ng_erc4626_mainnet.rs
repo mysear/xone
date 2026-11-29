@@ -118,6 +118,18 @@ async fn go_mainnet_curve_ng_oracle_snapshot_quotes_both_directions() {
     }
 }
 
+#[tokio::test]
+async fn go_mainnet_curve_ng_rebasing_snapshot_quotes_both_directions() {
+    check_mainnet_quotes(
+        include_str!("fixtures/curve_ng_rebasing_link-stlink.json"),
+        "0x7e13876b92f1a62c599c231f783f682e96b91761",
+        xone_domain::curve_ng_state::REBASING_ADAPTER,
+        0,
+        0,
+    )
+    .await;
+}
+
 async fn check_mainnet_quotes(
     raw: &str,
     address: &str,
@@ -145,6 +157,20 @@ async fn check_mainnet_quotes(
         .unwrap();
     assert_eq!(ng.oracle_rates.len(), oracles);
     assert_eq!(ng.erc4626_rates.len(), shares);
+    if adapter == xone_domain::curve_ng_state::REBASING_ADAPTER {
+        assert_eq!(ng.rebasing_token_indices, [1]);
+        assert_eq!(ng.live_balances.len(), 2);
+        let mut invalid = pool.clone();
+        invalid
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .curve_ng
+            .as_mut()
+            .unwrap()
+            .live_balances[1] = Amount::zero();
+        assert!(invalid.validate().is_err());
+    }
     if oracles > 0 {
         let mut invalid = pool.clone();
         let rate = &mut invalid

@@ -209,6 +209,7 @@ type MultiTokenConfig struct {
 	RateProviderContextIndependent bool                  `json:"rate_provider_context_independent,omitempty"`
 	CurveNGErc4626                 *CurveNGErc4626Config `json:"curve_ng_erc4626,omitempty"`
 	CurveNGOracle                  *CurveNGOracleConfig  `json:"curve_ng_oracle,omitempty"`
+	CurveNGRebasing                bool                  `json:"curve_ng_rebasing,omitempty"`
 }
 type CurveNGOracleConfig struct {
 	Provider           string `json:"provider"`
@@ -822,7 +823,7 @@ func (c Config) Validate(expected string) error {
 				}
 				if isManagedV2Protocol(p.Protocol) {
 					for _, token := range v.Tokens {
-						if token.CurveNGErc4626 != nil || token.CurveNGOracle != nil {
+						if token.CurveNGErc4626 != nil || token.CurveNGOracle != nil || token.CurveNGRebasing {
 							return invalid()
 						}
 					}
@@ -938,6 +939,12 @@ func (c Config) Validate(expected string) error {
 					state.CurveNG = &domain.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: "0", MALastTime: "0", MAExpTime: 1, DMaTime: 1, Timestamp: 1, BlockNumber: 1, BlockHash: "0x" + strings.Repeat("1", 64), OffpegFeeMultiplier: "10000000000"}
 				}
 				for i, token := range v.Tokens {
+					if token.CurveNGRebasing {
+						if state.CurveNG == nil || token.CurveNGErc4626 != nil || token.CurveNGOracle != nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+							return invalid()
+						}
+						state.CurveNG.RebasingTokenIndices = append(state.CurveNG.RebasingTokenIndices, uint32(i))
+					}
 					if source := token.CurveNGErc4626; source != nil {
 						if state.CurveNG == nil || token.CurveNGOracle != nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
 							return invalid()
@@ -973,6 +980,10 @@ func (c Config) Validate(expected string) error {
 						TokenIndex: uint32(i), Provider: token.RateProvider, ProviderCodeSHA256: token.RateProviderCodeSHA256,
 						Current: "1000000000000000000", Old: "1000000000000000000", Expires: 1,
 					})
+				}
+				if state.CurveNG != nil && len(state.CurveNG.RebasingTokenIndices) != 0 {
+					adapterVersion = domain.CurveNGRebasingAdapter
+					state.CurveNG.LiveBalances = state.CurveNG.StoredBalances
 				}
 				model := domain.Pool{MultiAsset: state, ChainKey: ch.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: p.FeeNumerator, FeeDenominator: p.FeeDenominator, AdapterVersion: adapterVersion, TokenBehavior: "standard"}
 				if model.Validate() != nil {

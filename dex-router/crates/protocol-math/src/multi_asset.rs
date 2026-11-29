@@ -572,6 +572,7 @@ pub fn quote_exact_in_tokens(
                 .ok_or_else(|| err("CURVE_NG_STATE_REQUIRED"))?;
             let native = crate::curve_ng::NgOracleState {
                 stored_balances: ng.stored_balances.iter().map(|a| a.0.clone()).collect(),
+                live_balances: ng.live_balances.iter().map(|a| a.0.clone()).collect(),
                 admin_balances: ng.admin_balances.iter().map(|a| a.0.clone()).collect(),
                 last_prices_packed: ng.last_prices_packed.iter().map(|a| a.0.clone()).collect(),
                 last_d_packed: ng.last_d_packed.0.clone(),
@@ -613,6 +614,12 @@ pub fn quote_exact_in_tokens(
             state.stored_balances = q
                 .next_state
                 .stored_balances
+                .into_iter()
+                .map(Amount::checked)
+                .collect::<Result<_>>()?;
+            state.live_balances = q
+                .next_state
+                .live_balances
                 .into_iter()
                 .map(Amount::checked)
                 .collect::<Result<_>>()?;
@@ -756,6 +763,7 @@ pub fn quote_exact_out_tokens(
             .ok_or_else(|| err("CURVE_NG_STATE_REQUIRED"))?;
         let native = crate::curve_ng::NgOracleState {
             stored_balances: ng.stored_balances.iter().map(|a| a.0.clone()).collect(),
+            live_balances: ng.live_balances.iter().map(|a| a.0.clone()).collect(),
             admin_balances: ng.admin_balances.iter().map(|a| a.0.clone()).collect(),
             last_prices_packed: ng.last_prices_packed.iter().map(|a| a.0.clone()).collect(),
             last_d_packed: ng.last_d_packed.0.clone(),
@@ -791,6 +799,12 @@ pub fn quote_exact_out_tokens(
         state.stored_balances = q
             .next_state
             .stored_balances
+            .into_iter()
+            .map(Amount::checked)
+            .collect::<Result<_>>()?;
+        state.live_balances = q
+            .next_state
+            .live_balances
             .into_iter()
             .map(Amount::checked)
             .collect::<Result<_>>()?;

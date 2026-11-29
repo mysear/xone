@@ -49,13 +49,24 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 			return fail("CURVE_NG_IMMUTABLE_ARRAY")
 		}
 	}
-	if word(672).Sign() != 0 {
-		return fail("CURVE_NG_REBASING_UNSUPPORTED")
-	}
 	state := &domain.MultiAssetState{CodeSHA256: v.ExpectedCodeSHA256, Assets: make([]domain.MultiAsset, n), Weights: []domain.Amount{}, Amplification: "0", AdminFee: 5000000000}
 	ng := &domain.CurveNGState{StoredBalances: make([]domain.Amount, n), AdminBalances: make([]domain.Amount, n), LastPricesPacked: make([]domain.Amount, n-1), Timestamp: block.TimestampMS / 1000, BlockNumber: block.Number, BlockHash: block.Hash}
 	state.CurveNG = ng
 	adapterVersion := "curve-stableswap-ng/3332cd44-standard-1"
+	for i, token := range v.Tokens {
+		if token.CurveNGRebasing {
+			ng.RebasingTokenIndices = append(ng.RebasingTokenIndices, uint32(i))
+		}
+	}
+	rebasing := len(ng.RebasingTokenIndices) > 0
+	rebaseFlag := int64(0)
+	if rebasing {
+		rebaseFlag = 1
+		ng.LiveBalances = make([]domain.Amount, n)
+	}
+	if word(672).Cmp(big.NewInt(rebaseFlag)) != 0 {
+		return fail("CURVE_NG_REBASE_FLAG")
+	}
 	call := func(to, data string, words int) ([]byte, error) { return a.stableCall(ctx, to, data, anchor, words) }
 	uintCall := func(target, data string) (*big.Int, error) {
 		raw, e := call(target, data, 1)
@@ -128,7 +139,12 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 		source := token.CurveNGErc4626
 		oracle := token.CurveNGOracle
 		expectedType := int64(0)
-		if oracle != nil {
+		if token.CurveNGRebasing {
+			if oracle != nil || source != nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+				return fail("CURVE_NG_REBASE_IDENTITY")
+			}
+			expectedType = 2
+		} else if oracle != nil {
 			expectedType = 1
 		} else if source != nil {
 			expectedType = 3
@@ -266,7 +282,18 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 		if e != nil {
 			return domain.Pool{}, e
 		}
+		if rebasing {
+			data := singletonSelector("balanceOf(address)") + strings.Repeat("0", 24) + p.ID[2:]
+			live, err := uintCall(token.Token, data)
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			ng.LiveBalances[i] = domain.Amount(live.String())
+		}
 		state.Assets[i] = domain.MultiAsset{Token: token.Token, Balance: effective[i], Scaling: rates[i], CodeSHA256: token.ExpectedCodeSHA256}
+	}
+	if rebasing {
+		adapterVersion = domain.CurveNGRebasingAdapter
 	}
 	for _, entry := range []struct {
 		slot  uint64

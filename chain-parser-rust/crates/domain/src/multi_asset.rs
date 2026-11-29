@@ -185,7 +185,9 @@ impl Pool {
         let curve_rates = (self.protocol == "curve-stableswap-ng"
             && matches!(
                 self.adapter_version.as_str(),
-                crate::curve_ng_state::ERC4626_ADAPTER | crate::curve_ng_state::ORACLE_ADAPTER
+                crate::curve_ng_state::ERC4626_ADAPTER
+                    | crate::curve_ng_state::ORACLE_ADAPTER
+                    | crate::curve_ng_state::REBASING_ADAPTER
             ))
         .then_some(s.curve_ng.as_ref())
         .flatten();

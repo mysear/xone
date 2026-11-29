@@ -290,6 +290,8 @@ pub struct MultiTokenConfig {
     pub curve_ng_erc4626: Option<CurveNGErc4626Config>,
     #[serde(default)]
     pub curve_ng_oracle: Option<CurveNGOracleConfig>,
+    #[serde(default)]
+    pub curve_ng_rebasing: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1391,7 +1393,9 @@ impl Config {
                     }
                     if managed_v2::is_managed_v2_protocol(&p.protocol) {
                         if v.tokens.iter().any(|token| {
-                            token.curve_ng_erc4626.is_some() || token.curve_ng_oracle.is_some()
+                            token.curve_ng_erc4626.is_some()
+                                || token.curve_ng_oracle.is_some()
+                                || token.curve_ng_rebasing
                         }) {
                             return Err(fail());
                         }
@@ -1511,6 +1515,8 @@ impl Config {
                             offpeg_fee_multiplier: "10000000000".parse()?,
                             erc4626_rates: Vec::new(),
                             oracle_rates: Vec::new(),
+                            rebasing_token_indices: Vec::new(),
+                            live_balances: Vec::new(),
                         })
                     } else {
                         None
@@ -1530,6 +1536,18 @@ impl Config {
                     let crypto_gamma: Amount = "10000000000".parse()?;
                     let mut rate_caches = Vec::new();
                     for (index, token) in v.tokens.iter().enumerate() {
+                        if token.curve_ng_rebasing {
+                            let state = ng.as_mut().ok_or_else(fail)?;
+                            if token.curve_ng_erc4626.is_some()
+                                || token.curve_ng_oracle.is_some()
+                                || !token.rate_provider.is_empty()
+                                || !token.rate_provider_code_sha256.is_empty()
+                                || token.rate_provider_context_independent
+                            {
+                                return Err(fail());
+                            }
+                            state.rebasing_token_indices.push(index as u32);
+                        }
                         if let Some(source) = &token.curve_ng_erc4626 {
                             let state = ng.as_mut().ok_or_else(fail)?;
                             if !token.rate_provider.is_empty()
@@ -1589,6 +1607,15 @@ impl Config {
                             observed_refresh_rate: None,
                         });
                     }
+                    if let Some(state) = ng
+                        .as_mut()
+                        .filter(|state| !state.rebasing_token_indices.is_empty())
+                    {
+                        state.live_balances = vec![Amount::zero(); n];
+                    }
+                    let has_rebasing = ng
+                        .as_ref()
+                        .is_some_and(|state| !state.live_balances.is_empty());
                     let has_rates = !rate_caches.is_empty();
                     let has_erc4626 = ng
                         .as_ref()
@@ -1716,6 +1743,8 @@ impl Config {
                         fee_denominator: p.fee_denominator,
                         adapter_version: if has_rates {
                             xone_domain::multi_asset::COMPOSABLE_V6_CACHED_ADAPTER.into()
+                        } else if has_rebasing {
+                            xone_domain::curve_ng_state::REBASING_ADAPTER.into()
                         } else if has_oracle {
                             xone_domain::curve_ng_state::ORACLE_ADAPTER.into()
                         } else if has_erc4626 {

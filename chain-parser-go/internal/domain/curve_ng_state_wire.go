@@ -81,7 +81,11 @@ func CurveNGToProto(s *CurveNGState) (*pb.CurveNGState, error) {
 		oracles = append(oracles, &pb.CurveNGOracleRate{TokenIndex: &rate.TokenIndex, Provider: rate.Provider, ProviderCodeSha256: code,
 			Selector: selector, TokenDecimals: &rate.TokenDecimals, ObservedRate: observed})
 	}
-	return &pb.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MaLastTime: last, MaExpTime: s.MAExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: hash, OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles}, nil
+	live, e := values(s.LiveBalances)
+	if e != nil {
+		return nil, e
+	}
+	return &pb.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MaLastTime: last, MaExpTime: s.MAExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: hash, OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles, RebasingTokenIndices: append([]uint32(nil), s.RebasingTokenIndices...), LiveBalances: live}, nil
 }
 func CurveNGFromProto(s *pb.CurveNGState) (*CurveNGState, error) {
 	if s == nil {
@@ -159,5 +163,12 @@ func CurveNGFromProto(s *pb.CurveNGState) (*CurveNGState, error) {
 		oracles = append(oracles, CurveNGOracleRate{TokenIndex: *rate.TokenIndex, Provider: rate.Provider, ProviderCodeSHA256: hex.EncodeToString(rate.ProviderCodeSha256),
 			Selector: "0x" + hex.EncodeToString(rate.Selector), TokenDecimals: *rate.TokenDecimals, ObservedRate: observed})
 	}
-	return &CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MALastTime: last, MAExpTime: s.MaExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles}, nil
+	var live []Amount
+	if len(s.LiveBalances) > 0 {
+		live, e = values(s.LiveBalances)
+		if e != nil {
+			return nil, e
+		}
+	}
+	return &CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MALastTime: last, MAExpTime: s.MaExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles, RebasingTokenIndices: append([]uint32(nil), s.RebasingTokenIndices...), LiveBalances: live}, nil
 }

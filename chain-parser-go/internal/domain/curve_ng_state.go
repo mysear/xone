@@ -9,6 +9,7 @@ import (
 
 const CurveNGErc4626Adapter = "curve-stableswap-ng/3332cd44-erc4626-1"
 const CurveNGOracleAdapter = "curve-stableswap-ng/3332cd44-oracle-1"
+const CurveNGRebasingAdapter = "curve-stableswap-ng/3332cd44-rebasing-1"
 
 type CurveNGOracleRate struct {
 	TokenIndex         uint32 `json:"token_index"`
@@ -71,19 +72,21 @@ func (r CurveNGErc4626Rate) Scaling() (Amount, error) {
 
 // CurveNGState retains effective-to-storage accounting and both oracle packs.
 type CurveNGState struct {
-	StoredBalances      []Amount             `json:"stored_balances"`
-	AdminBalances       []Amount             `json:"admin_balances"`
-	LastPricesPacked    []Amount             `json:"last_prices_packed"`
-	LastDPacked         Amount               `json:"last_d_packed"`
-	MALastTime          Amount               `json:"ma_last_time"`
-	MAExpTime           uint64               `json:"ma_exp_time"`
-	DMaTime             uint64               `json:"d_ma_time"`
-	Timestamp           uint64               `json:"timestamp"`
-	BlockNumber         uint64               `json:"block_number"`
-	BlockHash           string               `json:"block_hash"`
-	OffpegFeeMultiplier Amount               `json:"offpeg_fee_multiplier"`
-	Erc4626Rates        []CurveNGErc4626Rate `json:"erc4626_rates,omitempty"`
-	OracleRates         []CurveNGOracleRate  `json:"oracle_rates,omitempty"`
+	StoredBalances       []Amount             `json:"stored_balances"`
+	AdminBalances        []Amount             `json:"admin_balances"`
+	LastPricesPacked     []Amount             `json:"last_prices_packed"`
+	LastDPacked          Amount               `json:"last_d_packed"`
+	MALastTime           Amount               `json:"ma_last_time"`
+	MAExpTime            uint64               `json:"ma_exp_time"`
+	DMaTime              uint64               `json:"d_ma_time"`
+	Timestamp            uint64               `json:"timestamp"`
+	BlockNumber          uint64               `json:"block_number"`
+	BlockHash            string               `json:"block_hash"`
+	OffpegFeeMultiplier  Amount               `json:"offpeg_fee_multiplier"`
+	Erc4626Rates         []CurveNGErc4626Rate `json:"erc4626_rates,omitempty"`
+	OracleRates          []CurveNGOracleRate  `json:"oracle_rates,omitempty"`
+	RebasingTokenIndices []uint32             `json:"rebasing_token_indices,omitempty"`
+	LiveBalances         []Amount             `json:"live_balances,omitempty"`
 }
 
 func (p Pool) validateCurveNG() error {
@@ -96,15 +99,25 @@ func (p Pool) validateCurveNG() error {
 	if n < 2 || n > 8 || len(s.Weights) != 0 || s.Vault != "" || s.VaultCodeSHA256 != "" || s.PoolID != "" || len(g.StoredBalances) != n || len(g.AdminBalances) != n || len(g.LastPricesPacked) != n-1 || g.MAExpTime == 0 || g.DMaTime == 0 || g.Timestamp == 0 || g.Timestamp > ^uint64(0)/1000 || !strings.HasPrefix(g.BlockHash, "0x") || len(g.BlockHash) != 66 || !validDigest(g.BlockHash[2:]) || strings.Trim(g.BlockHash[2:], "0") == "" {
 		return errors.New("CURVE_NG_PARAMETERS")
 	}
-	if (p.AdapterVersion == CurveNGOracleAdapter) != (len(g.OracleRates) > 0) || len(g.OracleRates)+len(g.Erc4626Rates) > n {
+	rebasing := p.AdapterVersion == CurveNGRebasingAdapter
+	if rebasing != (len(g.RebasingTokenIndices) > 0) || (rebasing && len(g.LiveBalances) != n) || (!rebasing && len(g.LiveBalances) != 0) {
+		return errors.New("CURVE_NG_REBASE_PROFILE")
+	}
+	if (!rebasing && (p.AdapterVersion == CurveNGOracleAdapter) != (len(g.OracleRates) > 0)) || len(g.OracleRates)+len(g.Erc4626Rates)+len(g.RebasingTokenIndices) > n {
 		return errors.New("CURVE_NG_ORACLE_PROFILE")
 	}
-	if p.AdapterVersion != CurveNGOracleAdapter && (p.AdapterVersion == CurveNGErc4626Adapter) != (len(g.Erc4626Rates) > 0) {
+	if !rebasing && p.AdapterVersion != CurveNGOracleAdapter && (p.AdapterVersion == CurveNGErc4626Adapter) != (len(g.Erc4626Rates) > 0) {
 		return errors.New("CURVE_NG_ERC4626_PROFILE")
 	}
 	var dynamic [8]bool
+	for i, index := range g.RebasingTokenIndices {
+		if index >= uint32(n) || (i > 0 && g.RebasingTokenIndices[i-1] >= index) {
+			return errors.New("CURVE_NG_REBASE_INDEX")
+		}
+		dynamic[index] = true
+	}
 	for i, rate := range g.Erc4626Rates {
-		if rate.TokenIndex >= uint32(n) || (i > 0 && g.Erc4626Rates[i-1].TokenIndex >= rate.TokenIndex) ||
+		if rate.TokenIndex >= uint32(n) || dynamic[rate.TokenIndex] || (i > 0 && g.Erc4626Rates[i-1].TokenIndex >= rate.TokenIndex) ||
 			ValidateEVMIdentity(rate.UnderlyingToken, rate.UnderlyingCodeSHA256) != nil ||
 			rate.UnderlyingToken == "0x"+strings.Repeat("0", 40) || rate.UnderlyingToken == p.PoolID ||
 			rate.UnderlyingToken == s.Assets[rate.TokenIndex].Token {
@@ -147,6 +160,12 @@ func (p Pool) validateCurveNG() error {
 			return e
 		}
 		expected := new(big.Int).Add(s.Assets[i].Balance.Big(), admin.Big())
+		if rebasing {
+			stored, e = ParseAmount(string(g.LiveBalances[i]))
+			if e != nil {
+				return e
+			}
+		}
 		if expected.BitLen() > 256 || stored.Big().Cmp(expected) != 0 {
 			return errors.New("CURVE_NG_BALANCE_ACCOUNTING")
 		}

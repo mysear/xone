@@ -19,6 +19,7 @@ fn amounts(v: &Value) -> Vec<BigUint> {
 fn state(v: &Value) -> NgOracleState {
     NgOracleState {
         stored_balances: amounts(&v["stored_balances"]),
+        live_balances: Vec::new(),
         admin_balances: amounts(&v["admin_balances"]),
         last_prices_packed: amounts(&v["last_prices_packed"]),
         last_d_packed: amount(&v["last_d_packed"]),
@@ -30,6 +31,59 @@ fn state(v: &Value) -> NgOracleState {
 }
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/curve-ng-state.json")).unwrap()
+}
+
+#[test]
+fn rebasing_pool_uses_live_balances_and_preserves_untraded_stored_balances() {
+    let data = fixture();
+    let row = &data["scenarios"][0]["steps"][0];
+    let mut rebasing = state(&row["state"]);
+    let quote = |i, j, s: &NgOracleState| {
+        quote_full_exact_in(
+            &amounts(&row["balances"]),
+            &amount(&row["amp"]),
+            &amounts(&row["rates"]),
+            &amount(&row["fee"]),
+            &amount(&row["admin_fee"]),
+            &amount(&row["offpeg_fee_multiplier"]),
+            &amount(&row["input"]),
+            i,
+            j,
+            s,
+        )
+        .unwrap()
+    };
+    let regular = [quote(0, 1, &rebasing), quote(1, 0, &rebasing)];
+    rebasing.live_balances = rebasing.stored_balances.clone();
+    for stored in &mut rebasing.stored_balances {
+        *stored += n("123456789");
+    }
+    for (i, baseline) in regular.into_iter().enumerate() {
+        let j = 1 - i;
+        let actual = quote(i, j, &rebasing);
+        assert_eq!(actual.amount_out, baseline.amount_out);
+        assert_eq!(actual.next_balances, baseline.next_balances);
+        assert_eq!(
+            actual.next_state.live_balances,
+            baseline.next_state.stored_balances
+        );
+        assert_eq!(
+            actual.next_state.admin_balances,
+            baseline.next_state.admin_balances
+        );
+        assert_eq!(
+            actual.next_state.stored_balances[i],
+            &rebasing.stored_balances[i] + &actual.amount_in
+        );
+        assert_eq!(
+            actual.next_state.stored_balances[j],
+            actual.next_state.live_balances[j]
+        );
+        assert_eq!(
+            actual.next_state.stored_balances[2..],
+            rebasing.stored_balances[2..]
+        );
+    }
 }
 
 #[test]
