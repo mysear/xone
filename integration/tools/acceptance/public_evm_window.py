@@ -145,7 +145,7 @@ class NumberedArchiveRPC(ArchiveRPC):
         return super().response(method, params)
 
 
-def config_for(target):
+def config_for(target, rpc_urls=None):
     config = json.loads((ROOT / target['owner'] / 'config/config-dev.yaml').read_bytes())
     base, = config['chains']
     chain = probe_owner_chain(base, target)
@@ -171,6 +171,8 @@ def config_for(target):
         for pool in chain['pools']:
             if 'v3' in pool:
                 pool['v3']['tick_read_concurrency'] = 2
+    if rpc_urls is not None:
+        chain['rpc_urls'] = rpc_urls
     require(len(set(chain['rpc_urls'])) == 2 and all(url.startswith('https://') for url in chain['rpc_urls'])
             and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     config['chains'] = [chain]
@@ -562,6 +564,8 @@ def main(argv=None):
                         help='override the owner catch-up limit for this capture and replay')
     parser.add_argument('--block-stage-workers', type=int, choices=range(1, 5),
                         help='override the owner staging concurrency for this capture')
+    parser.add_argument('--rpc-urls', nargs=2, metavar=('PRIMARY', 'SECONDARY'),
+                        help='use two public HTTPS RPC endpoints for this capture')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--capture-directory', type=Path,
                       help='retain the online journal and raw evidence in a new private directory')
@@ -576,13 +580,13 @@ def main(argv=None):
     try:
         if args.replay_directory is not None:
             if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
-                                                    args.block_stage_workers)):
+                                                    args.block_stage_workers, args.rpc_urls)):
                 parser.error('--replay-directory uses the retained capture configuration')
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
                                      target, args.commits, args.require_swaps)
             print(json.dumps(result), flush=True)
             return 0
-        config, chain = config_for(target)
+        config, chain = config_for(target, args.rpc_urls)
         if args.max_finalized_age_seconds is not None:
             if not 1 <= args.max_finalized_age_seconds <= 315360000:
                 parser.error('--max-finalized-age-seconds must be between 1 and 315360000')

@@ -93,8 +93,9 @@ class PublicWindow(unittest.TestCase):
             verify_journal(first, last, [baseline, commit], 1)
 
     def test_window_configuration_is_shared_with_replay_and_reported(self):
+        endpoints = ['https://primary.example', 'https://secondary.example']
         args = ['--chain', 'optimism', '--max-finalized-age-seconds', '2400',
-                '--max-tail-blocks', '512', '--block-stage-workers', '4']
+                '--max-tail-blocks', '512', '--block-stage-workers', '4', '--rpc-urls', *endpoints]
         output = StringIO()
         with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
                 patch('public_evm_window.check_snapshot', return_value={}) as check, \
@@ -104,10 +105,25 @@ class PublicWindow(unittest.TestCase):
         self.assertIs(replay.call_args.args[2], config)
         self.assertEqual(config['startup']['max_tail_blocks'], 512)
         self.assertEqual(config['chains'][0]['block_stage_workers'], 4)
+        self.assertEqual(config['chains'][0]['rpc_urls'], endpoints)
         self.assertEqual(check.call_args.args[3], 2400000)
         report = json.loads(output.getvalue())
         self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers']),
                          (2400000, 512, 4))
+
+    def test_rpc_overrides_require_two_distinct_https_sources_and_a_capture(self):
+        https = 'https://public.example'
+        for endpoints in ([https, https], [https, 'http://other.example']):
+            with self.subTest(endpoints=endpoints), patch('public_evm_window.capture') as collect, \
+                    redirect_stderr(StringIO()) as errors:
+                self.assertEqual(main(['--rpc-urls', *endpoints]), 1)
+                self.assertIn('PUBLIC_WINDOW_CONFIG', errors.getvalue())
+                collect.assert_not_called()
+        with patch('public_evm_window.replay_retained') as replay, redirect_stderr(StringIO()), \
+                self.assertRaises(SystemExit) as failure:
+            main(['--replay-directory', '/unused', '--rpc-urls', https, 'https://other.example'])
+        self.assertEqual(failure.exception.code, 2)
+        replay.assert_not_called()
 
     def test_multicall_is_shared_between_capture_and_replay(self):
         for name in ('base', 'arbitrum'):
