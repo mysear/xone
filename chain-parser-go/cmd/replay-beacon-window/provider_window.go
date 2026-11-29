@@ -58,7 +58,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 	if err := checkReplayEndpoints(chain); err != nil {
 		return nil, err
 	}
-	if first == 0 || last <= first || last-first > 128 || last-first > cfg.Config.Startup.MaxTail {
+	if first == 0 || last <= first || last-first > cfg.Config.Startup.MaxTail {
 		return nil, errors.New("REPLAY_WINDOW")
 	}
 	client := rpc.New(chain.RPCURLs, time.Duration(cfg.Config.Journal.TimeoutMS)*time.Millisecond, cfg.Config.Journal.MaxBytes)
