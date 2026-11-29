@@ -3,7 +3,7 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, pancake_bsc_lm, pancake_lm, raydium, slipstream_context, v2_swap,
+    err, infinity_bin, lfj, orca, pancake_bsc_lm, pancake_lm, raydium, slipstream_context, v2_swap,
     Amount, Pool, Result,
 };
 use xone_routing::Edge;
@@ -41,6 +41,7 @@ enum Scope {
     WithLfj,
     WithInfinityBin,
     WithSingletonCl,
+    WithOrcaWhirlpool,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -96,6 +97,9 @@ pub fn evaluate<'a>(
             Scope::WithLfj => "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT",
             Scope::WithInfinityBin => "RETAINED_SUPPORTED_PATHS_INCLUDING_INFINITY_BIN_AT_SNAPSHOT",
             Scope::WithSingletonCl => "RETAINED_SUPPORTED_PATHS_INCLUDING_SINGLETON_CL_AT_SNAPSHOT",
+            Scope::WithOrcaWhirlpool => {
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_ORCA_WHIRLPOOL_AT_SNAPSHOT"
+            }
         },
         objective: kind,
         candidate_paths,
@@ -186,7 +190,7 @@ fn step_rate(
         if fee_factor == 0 {
             return None;
         }
-        let (output, input) = concentrated_rate(&core.sqrt_price_x96, zero_for_one)?;
+        let (output, input) = concentrated_rate(&core.sqrt_price_x96, zero_for_one, 96)?;
         return Some((output * fee_factor, input * fee_denominator, scope));
     }
     let singleton = match pool.protocol.as_str() {
@@ -200,8 +204,14 @@ fn step_rate(
     if let Some(state) = singleton {
         // The supported settlement hook charges both currencies. Ignoring all
         // hook, protocol and LP fees therefore bounds the trader's rate.
-        let (output, input) = concentrated_rate(&state.core.sqrt_price_x96, zero_for_one)?;
+        let (output, input) = concentrated_rate(&state.core.sqrt_price_x96, zero_for_one, 96)?;
         return Some((output, input, Scope::WithSingletonCl));
+    }
+    if orca::supports_swap_profile(&pool.protocol) {
+        let state = pool.orca_whirlpool.as_ref()?;
+        // Static, adaptive and token transfer fees all reduce the trader's rate.
+        let (output, input) = concentrated_rate(&state.sqrt_price_x64, zero_for_one, 64)?;
+        return Some((output, input, Scope::WithOrcaWhirlpool));
     }
     if pool.protocol == lfj::PROFILE {
         let state = pool.lfj.as_ref()?;
@@ -269,7 +279,11 @@ fn step_rate(
     ))
 }
 
-fn concentrated_rate(price: &Amount, zero_for_one: bool) -> Option<(BigUint, BigUint)> {
+fn concentrated_rate(
+    price: &Amount,
+    zero_for_one: bool,
+    fraction_bits: usize,
+) -> Option<(BigUint, BigUint)> {
     if price.0.is_zero() {
         return None;
     }
@@ -277,7 +291,7 @@ fn concentrated_rate(price: &Amount, zero_for_one: bool) -> Option<(BigUint, Big
     // unrounded output/input rate (or the reciprocal in the other direction).
     // Consecutive swaps in one direction move away from the starting rate.
     let price_squared = &price.0 * &price.0;
-    let scale = BigUint::one() << 192usize;
+    let scale = BigUint::one() << (2 * fraction_bits);
     Some(if zero_for_one {
         (price_squared, scale)
     } else {

@@ -8,7 +8,7 @@ use execution_bank::{Bank, AUTH};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 const SENDER: &str = "9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso";
 const RECIPIENT: &str = "4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE";
 async fn call(api: &xone_quote_api::Api, url: &str, body: Value) -> (StatusCode, Value) {
@@ -126,6 +126,48 @@ async fn orca_exact_output_api_quotes_plans_views_and_budget_rejections_match_na
         assert_eq!(q["grossBuyAmount"], c["target"]);
         assert_eq!(q["minBuyAmount"], c["target"]);
         assert_eq!(q["outputSurplus"], "0");
+        let price = &p.orca_whirlpool.as_ref().unwrap().sqrt_price_x64.0;
+        let price_squared = price * price;
+        let one: Amount = "1".parse().unwrap();
+        let scale = one.0 << 128usize;
+        let (output_rate, input_rate) = if c["zeroForOne"] == true {
+            (price_squared, scale)
+        } else {
+            (scale, price_squared)
+        };
+        let target: Amount = serde_json::from_value(c["target"].clone()).unwrap();
+        let required: Amount = serde_json::from_value(c["requiredInput"].clone()).unwrap();
+        let lower = (target.0 * &input_rate + (&output_rate - 1u8)) / &output_rate;
+        let bound = &q["quality"]["objectiveBound"];
+        assert!(lower <= required.0);
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_ORCA_WHIRLPOOL_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        assert_eq!(bound["limitAtoms"], lower.to_string());
+        assert_eq!(bound["gapAtoms"], (&required.0 - lower).to_string());
+        if !seen.contains(&p.protocol) {
+            let (status, estimate) = call(
+                &api,
+                "/v1/quote",
+                json!({
+                    "chainKey": req["chainKey"], "kind": "EXACT_IN", "sellToken": req["sellToken"],
+                    "buyToken": req["buyToken"], "sellAmount": c["requiredInput"],
+                    "slippageBps": 0, "verification": "FAST"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{estimate}");
+            let upper = (&required.0 * output_rate) / input_rate;
+            let output: Amount =
+                serde_json::from_value(estimate["grossBuyAmount"].clone()).unwrap();
+            let bound = &estimate["quality"]["objectiveBound"];
+            assert!(upper >= output.0);
+            assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
+            assert_eq!(bound["limitAtoms"], upper.to_string());
+            assert_eq!(bound["gapAtoms"], (upper - output.0).to_string());
+        }
         let id = q["quoteId"].as_str().unwrap();
         let (status, e) = call(
             &api,

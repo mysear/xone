@@ -584,6 +584,7 @@
 - `--replay-directory` 从留存目录直接核验连续 journal 和首末见证引用，然后按采集配置使用本机回放端点重建。OP Mainnet 的 269 个同代提交已通过该入口复验，两源分别响应 7,292 和 1,892 次，窗口摘要与原验收一致。37 项 Python 窗口测试在普通及优化模式通过。
 - 新一轮 OP Mainnet 在线采集和离线回放均通过。高度 160,158,401 至 160,158,522 连续发布 121 个同代提交，官方 RPC 复核首末区块各 27 个初始化 tick。离线读取 2,083 条归档，两源分别响应 3,296 和 856 次，无缺失请求。窗口 SHA-256 为 `845f405ac4f6ac97159a2e282e9d725afb796d6886e6718be740dbec3b46f3cb`。
 - Base 独立池状态复核使用固定 runtime 摘要的 Multicall3，每次读取最多 64 个初始化 tick，并核对返回的执行高度和 ABI 布局。dRPC 与 Tenderly 在同一高度 63,623,989 返回相同的 211 个 tick 和池状态。27 项公网工具测试通过，新一轮连续窗口采集仍在运行。
+- Base 使用 Multicall3 通过启动状态复核。在线 owner 从 63,631,539 起提交两个增量，之后回执见证不可用，最终在 63,633,614 建立新代次。原始响应已留存，连续窗口仍待验收。
 - OP Mainnet 使用 PublicNode 和 Tenderly，在高度 160,156,954 至 160,157,223 连续发布 269 个同代提交。首末高度的 finalized 响应已封存，在线第二来源的首末池状态核对通过。离线从 4,587 条归档重建快照和 journal，两个端点分别回放 7,292 和 1,892 次请求，未遇到未归档请求。基线与原 Pebble 中的 scope 提交摘要匹配。窗口摘要为 `ff49c96fe7f3955f2df1498e7715bdb294cc3cda774c27ccd809e5e72d495e55`。本窗口的固定池没有成交。Base 的 finalized 跳跃超过 512 块，Arbitrum 遭遇 HTTP 429 后换代，两链仍待连续验收。
 - Go owner 可通过每链的 `block_stage_workers` 将归档 staging 配置为 1–4 个并行读取，默认 2。每块保留原有字节上限，待提交窗口随并行数受限，发布仍按父块顺序。四并发回归等待后三个读取与首块重叠，并核对五次连续提交。公网归档中的空 HTTP 响应计入归档预算，离线读取时保留缺失结果并触发来源切换。Go 定向竞态检查通过。
 - BSC 主网使用 48 Club 与 bloXroute 的公开 RPC、4 个 staging worker、10,300 毫秒轮询间隔，在高度 136,315,854–136,315,886 完成 32 个同代提交。在线首末池状态复核通过，首末均有封存的 finalized 响应。离线复验从原 Pebble 的 undo 基线与 seq 1–33 读取实际快照和 journal，从 350 条归档重建该窗口，两个回放端点分别响应 695、235 次读请求，无未归档请求。两条读请求重放封存的空响应以触发备用来源，成功结果仍优先。窗口 SHA-256 为 `94b1bff8e2444b2d0f2c6b9788795c5693a231a4ef22c36fec20972672271345`。47 项 Python 窗口测试在普通与优化模式通过。生产故障域与历史 LM 迁移的 MPT 证明仍待验收。
@@ -706,6 +707,7 @@
 - Pancake Infinity Bin 复用同方向 bin 价格界，并覆盖脱离树索引但仍可用于成交的 active bin。219 组原合约 ExactOut 成功向量、45 组拒绝向量以及 8 组带结算 hook 的双向 ExactIn/ExactOut 正常 HTTP 回放通过。金额界使用未扣除池费用和 hook 收费的价格。[Bin 验收](dex-router/crates/quote-api/tests/infinity_bin_exact_out.rs)
 - Uniswap V4 和 Pancake Infinity CL 的静态及高级池按固定快照平方价格计算双向金额界。使用未扣除 LP、协议和结算 hook 费用的边际率。424 组原合约成功向量和 4 组高级原生币报价核对 ExactOut 输入下界，16 组原合约结算 hook 向量核对 ExactIn 输出上界与 ExactOut 输入下界。五项既有优化器金额界回归通过。[HTTP 回放](dex-router/crates/quote-api/tests/singleton_exact_out.rs)
 - Raydium CPMM 使用扣除已累积费用的净储备比计算金额界。24 组对照原版原生辅助函数的 ExactOut 报价核对输入下界与差距，对应 24 组无地址 ExactIn 估算核对输出上界与差距。[HTTP 验收](dex-router/crates/quote-api/tests/raydium_exact_out.rs)
+- Orca Whirlpool 按 Q64.64 平方价格计算金额界，费率采用保守的未折费比率。原生向量的成功 ExactOut 报价逐项核对输入下界及差距，五类协议另核对无地址 ExactIn 输出上界。双池原生穷举及旧视图撤销回归通过。[HTTP 验收](dex-router/crates/quote-api/tests/orca_exact_out.rs)
 
 ### I9 上线前基础设施
 
