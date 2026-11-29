@@ -13,6 +13,8 @@ sys.path.insert(0,str(TOOLS))
 import r01_public_catalog as catalog
 import r01_public_catalog_exact_replay as exact
 import r01_public_catalog_history as history
+from r01_fixed_evm_replay import ARCHIVES, ETHEREUM_ARCHIVE, ETHEREUM_BLOCK
+from r01_native_catalog_fixtures import open_archive, read_member
 ROOT=TOOLS.parents[2]
 BASE=ROOT/'integration/test/source/deployment-catalog'
 
@@ -156,15 +158,40 @@ class HistoryIdentityTests(unittest.TestCase):
             else:bad['entries'][0]['proof']['all_accounts']['sha256']='00'*32
             with self.subTest(mutation=mutation):self.assertFalse(history.validate_history_catalog(bad,scope,self.replayed)['qualified'])
 
+
+class HistoryEnvironmentTests(unittest.TestCase):
     def test_unreported_balance_storage_code_override_is_rejected(self):
-        directory=BASE/'history/ethereum-fresh-04'
-        loaded=history.load_json
-        for kind in ['balance_overrides','storage_overrides','code_overrides']:
-            def altered(path):
-                value=loaded(path)
-                if Path(path).name=='fork-execution.json':value['overrides'][kind]=[{'address':'0x'+'11'*20,'value':'0x1'}]
-                return value
-            with self.subTest(kind=kind),patch.object(history,'load_json',side_effect=altered),self.assertRaises(catalog.CatalogError):history.environment_differences(directory,{'TIMESTAMP':4})
-        with self.assertRaises(catalog.CatalogError):history.environment_differences(directory,{'BLOCKHASH':1})
+        member = BASE.relative_to(ROOT) / 'evm-continuation-v2' / ETHEREUM_BLOCK / 'prestate-evidence.json'
+        with open_archive(ETHEREUM_ARCHIVE, ARCHIVES[ETHEREUM_ARCHIVE]) as archive:
+            original = read_member(archive, member.as_posix())['block']
+
+        local = {**original, 'timestamp': hex(int(original['timestamp'], 16) + 1)}
+        override_kinds = ('balance_overrides', 'storage_overrides', 'code_overrides')
+        execution = {
+            'cases': [{'protocol': 'uniswap-v2', 'deposit': {'before_header': local}}],
+            'overrides': {kind: [] for kind in override_kinds},
+        }
+        execution['overrides']['original_chain_hardfork_equivalence_claimed'] = False
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'prestate-evidence.json').write_text(json.dumps({'block': original}))
+            execution_file = root / 'fork-execution.json'
+            execution_file.write_text(json.dumps(execution))
+            report = history.environment_differences(root, {'TIMESTAMP': 4})
+            self.assertEqual(report['cases'][0]['original_H'], 26511767)
+            self.assertEqual(report['cases'][0]['header_differences'], {
+                'timestamp': {'original': original['timestamp'], 'local': local['timestamp']},
+            })
+            with self.assertRaisesRegex(catalog.CatalogError, 'ORIGINAL_BLOCKHASH_SEMANTICS_NOT_BOUND'):
+                history.environment_differences(root, {'BLOCKHASH': 1})
+
+            for kind in override_kinds:
+                altered = copy.deepcopy(execution)
+                altered['overrides'][kind] = [{'address': '0x' + '11' * 20, 'value': '0x1'}]
+                execution_file.write_text(json.dumps(altered))
+                with self.subTest(kind=kind), self.assertRaisesRegex(
+                    catalog.CatalogError, f'HISTORY_UNSUPPORTED_STATE_OVERRIDE:{kind}',
+                ):
+                    history.environment_differences(root, {'TIMESTAMP': 4})
 
 if __name__=='__main__':unittest.main()
