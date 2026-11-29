@@ -1,7 +1,9 @@
 """Exact recovered source binding, including metadata and strict history identity."""
+import base64
 import copy
 import json
 from pathlib import Path
+import runpy
 from shutil import copyfile
 import subprocess
 import sys
@@ -105,33 +107,29 @@ try {
         self.assertEqual(p.returncode,0,p.stderr)
 
 class SBFRecordedBuildTests(unittest.TestCase):
-    def test_actual_builds_are_compared_in_full_and_mismatch_never_qualifies(self):
-        import base64
-        # A CLI execution has its own CatalogError class; imports must not turn
-        # an expected negative build comparison into malformed evidence.
-        import runpy
+    def deployment_payload(self, root, protocol):
+        unpack(BASE / 'evidence/eight-chain-deployments-2026-11-28.tar.gz',
+               'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23',
+               workspace=root)
+        source_catalog = catalog.load_json(root / BASE.relative_to(ROOT) / exact.STAGE / 'catalog.json')
+        row = next(entry for entry in source_catalog['deployments'] if entry['protocol'] == protocol)
+        observation = catalog.json_blob(root, row['runtime']['observation'])
+        programdata = observation['response']['result']['value'][1]['data'][0]
+        return row, base64.b64decode(programdata, validate=True)[45:]
 
+    def comparison_ref(self, root, candidate):
+        path = BASE.relative_to(ROOT) / 'sbf-recapture' / candidate / 'comparison.json'
+        return {'path': path.as_posix(), 'sha256': catalog.sha256((root / path).read_bytes())}
+
+    def test_actual_builds_are_compared_in_full_and_mismatch_never_qualifies(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            fixture = BASE.relative_to(ROOT)
-            unpack(BASE / 'evidence/eight-chain-deployments-2026-11-28.tar.gz',
-                   'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23',
-                   workspace=root)
+            row, payload = self.deployment_payload(root, 'raydium-cpmm')
             unpack(BASE / 'evidence/raydium-cpmm-linux-sbf.tar.gz',
                    '54087c85069ae825230578871f45d3bf3995c903304ce3b80678ced311188d6f',
                    workspace=root)
-            source_catalog = catalog.load_json(root / fixture / exact.STAGE / 'catalog.json')
-            row = next(entry for entry in source_catalog['deployments']
-                       if entry['id'] == 'solana-raydium-cpmm')
-            observation = catalog.json_blob(root, row['runtime']['observation'])
-            programdata = observation['response']['result']['value'][1]['data'][0]
-            payload = base64.b64decode(programdata, validate=True)[45:]
-            def comparison_ref(candidate):
-                path = fixture / f'sbf-recapture/cpmm-linux-{candidate}/comparison.json'
-                return {'path': path.as_posix(), 'sha256': catalog.sha256((root / path).read_bytes())}
-
-            row['sbf_build_attempts'] = [comparison_ref(candidate)
-                                         for candidate in ('unmapped', 'baseline', 'remap')]
+            row['sbf_build_attempts'] = [self.comparison_ref(root, f'cpmm-linux-{candidate}')
+                                        for candidate in ('unmapped', 'baseline', 'remap')]
             results = catalog.validate_sbf_build_attempts(root, row, payload)
             unmapped, baseline, remapped = results
             for result, offset in ((unmapped, 40), (baseline, 24)):
@@ -143,6 +141,7 @@ class SBFRecordedBuildTests(unittest.TestCase):
             self.assertEqual(remapped['comparison']['allocation_padding_bytes'], 43976)
             self.assertTrue(remapped['compiler_reexecution_required_for_source_qualification'])
 
+            # The CLI has its own CatalogError class. Expected mismatches must survive either import path.
             cli = runpy.run_path(str(TOOLS / 'r01_public_catalog.py'), run_name='r01_cli_probe')
             self.assertEqual(cli['validate_sbf_build_attempts'](root, row, payload), results)
             altered = bytearray(payload)
@@ -154,21 +153,39 @@ class SBFRecordedBuildTests(unittest.TestCase):
             report = catalog.json_blob(root, exact_ref)
             report['full_programdata_payload_sha256'] = catalog.sha256(altered)
             (root / exact_ref['path']).write_text(json.dumps(report))
-            row['sbf_build_attempts'] = [comparison_ref('remap')]
+            row['sbf_build_attempts'] = [self.comparison_ref(root, 'cpmm-linux-remap')]
             with self.assertRaisesRegex(catalog.CatalogError, 'SBF_BUILD_RECORDED_MATCH'):
                 catalog.validate_sbf_build_attempts(root, row, bytes(altered))
 
-    def test_clmm_and_orca_actual_builds_remain_explicit_negative_evidence(self):
-        import base64
-        for protocol in ['raydium-clmm','orca-whirlpools']:
-            row=next(r for r in catalog.load_json(BASE/'catalog.json')['deployments'] if r['protocol']==protocol)
-            observation=catalog.json_blob(ROOT,row['runtime']['observation'])
-            payload=base64.b64decode(observation['response']['result']['value'][1]['data'][0])[45:]
-            p=BASE/'solana-verifiable'/(protocol+'-actual-sbf-comparison.json')
-            row['sbf_build_attempts']=[{'path':str(p.relative_to(ROOT)),'sha256':catalog.sha256(p.read_bytes())}]
-            with self.subTest(protocol=protocol):
-                result=catalog.validate_sbf_build_attempts(ROOT,row,payload)
-                self.assertFalse(result[0]['executable_match'])
+    def test_clmm_build_comparison_rechecks_exact_match_and_actual_mismatch(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            row, payload = self.deployment_payload(root, 'raydium-clmm')
+            unpack(BASE / 'evidence/raydium-clmm-linux-sbf.tar.gz',
+                   '69698e538df6449eac5cc363d0bb5fd0a2402120f53b7c1ca693bd7704e015a1',
+                   workspace=root)
+            row['sbf_build_attempts'] = [self.comparison_ref(root, f'clmm-linux-{candidate}')
+                                        for candidate in ('remap', 'unmapped')]
+            remapped, unmapped = catalog.validate_sbf_build_attempts(root, row, payload)
+            self.assertTrue(remapped['executable_match'])
+            self.assertEqual(remapped['comparison']['executable_file_bytes'], 1498416)
+            self.assertEqual(remapped['comparison']['allocation_padding_bytes'], 201744)
+            self.assertFalse(unmapped['executable_match'])
+            self.assertEqual(unmapped['first_byte_difference'], 40)
+            self.assertEqual(unmapped['reason'], 'SBF_BUILD_PREFIX_MISMATCH')
+
+    def test_orca_actual_build_remains_explicit_negative_evidence(self):
+        row = next(entry for entry in catalog.load_json(BASE / 'catalog.json')['deployments']
+                   if entry['protocol'] == 'orca-whirlpools')
+        observation = catalog.json_blob(ROOT, row['runtime']['observation'])
+        programdata = observation['response']['result']['value'][1]['data'][0]
+        payload = base64.b64decode(programdata, validate=True)[45:]
+        report = BASE / 'solana-verifiable/orca-whirlpools-actual-sbf-comparison.json'
+        row['sbf_build_attempts'] = [{
+            'path': str(report.relative_to(ROOT)), 'sha256': catalog.sha256(report.read_bytes()),
+        }]
+        result, = catalog.validate_sbf_build_attempts(ROOT, row, payload)
+        self.assertFalse(result['executable_match'])
 
 class HistoryIdentityTests(unittest.TestCase):
     @classmethod
