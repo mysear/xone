@@ -288,6 +288,22 @@ class PublicWindow(unittest.TestCase):
             self.assertIn('latest-parser-error', message)
             self.assertNotIn('old-event', message)
 
+            newer = snapshot(block(13), 4)
+            records.append(dict(reference=newer['reference'], pools=newer['pools'], payload_hash='a'*64,
+                                kind='BLOCK_COMMIT', record_id='evm:56/1/4'))
+            samples = iter((first, newer))
+
+            def scan(archive):
+                archive.finalized[12] = []
+
+            def witnessed(_archive, snap):
+                return [True] if snap in (first, last) else None
+
+            with patch.object(FinalizedObservations, 'scan', new=scan), \
+                    patch.object(FinalizedObservations, 'find', new=witnessed):
+                self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
+                                 (first, last, records[:3], {'verified': True}))
+
     def test_capture_timeout_reports_committed_progress_and_finalized_target(self):
         first, partial = snapshot(block(10), 1), snapshot(block(14), 5)
         config = dict(chains=[dict(key='evm:56', rpc_urls=['https://one.example', 'https://two.example'],

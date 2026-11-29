@@ -229,14 +229,30 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                 )
             if distance >= minimum and current['reference']['journal_seq'] > checked_sequence:
                 heads.scan()
-                if heads.find(current) is not None:
+                finalized_current = heads.find(current)
+                start_height = first['reference']['block']['number_or_slot']
+                current_height = current['reference']['block']['number_or_slot']
+                candidates = sorted((height for height in heads.finalized
+                                     if max(minimum, checked_sequence) <= height - start_height
+                                     and height < current_height), reverse=True)
+                if finalized_current is not None or candidates:
                     records = read_journal(read, path, current)
                     verify_journal(first, current, records, minimum)
-                    checked_sequence = current['reference']['journal_seq']
-                    if not require_swaps or any(
-                            block['swaps'] for record in records[1:]
-                            for block in (record.get('normalized_facts') or {}).get('blocks', [])):
-                        return first, current, records, first_check
+                    if finalized_current is not None:
+                        candidates.insert(0, current_height)
+                    for height in candidates:
+                        sequence = height - start_height + 1
+                        record = records[sequence - 1]
+                        end = dict(first, reference=record['reference'], pools=record['pools'])
+                        if height != current_height and heads.find(end) is None:
+                            continue
+                        checked_sequence = sequence
+                        prefix = records[:sequence]
+                        if not require_swaps or any(
+                                block['swaps'] for record in prefix[1:]
+                                for block in (record.get('normalized_facts') or {}).get('blocks', [])):
+                            return first, end, prefix, first_check
+                        break
             time.sleep(0.6)
         if current is None:
             raise RuntimeError(f"public EVM startup incomplete (exit {process.poll()}) {parser_log_tail(log)}")
