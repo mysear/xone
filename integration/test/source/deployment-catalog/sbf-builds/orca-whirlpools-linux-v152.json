@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "program": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "anchor": {
+    "height": 474853109,
+    "hash": "7BEP5AmAyvCBedL9fLnzGUhyonTTCGgLjVmrqAqnuUAH",
+    "header": {
+      "path": "integration/test/source/deployment-catalog/recapture-2026-11-28.JK5g7GVQ/solana/012-getBlock.json",
+      "sha256": "9eabf9d00886a07721a99763bb5cf535ffee62b1f0f5a426f26baf5d9c0472b4"
+    },
+    "authority": "finalized-rpc-bank-context-not-historical-bank-proof"
+  },
+  "programdata_binding": {
+    "program": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+    "programdata": "CtXfPzz36dH5Ws4UYKZvrQ1Xqzn42ecDW6y8NKuiN8nD",
+    "upgrade_slot": 457152296,
+    "upgrade_authority": "GwH3Hiv5mACLX3ufTw1pFsrhSPon5tdw252DBs4Rx4PV",
+    "observed_context_slot": 474853109,
+    "payload_sha256": "c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f",
+    "programdata_sha256": "a49ebc534880f4aaf525b5fd1504aed6223928bdbbea6c83d40473eb17abd04e",
+    "program_account_sha256": "5ba0ae1569444542b67322d0f333b289d738efead363c02436c7869cf33c2928",
+    "rpc_context_is_historical_bank_proof": false
+  },
+  "full_programdata_payload_sha256": "c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f",
+  "programdata_payload_bytes": 10485715,
+  "source_commit": "cc683ec92acb5e7606caa3d8e514d9383e9c7c11",
+  "source_archive": {
+    "url": "https://codeload.github.com/orca-so/whirlpools/tar.gz/cc683ec92acb5e7606caa3d8e514d9383e9c7c11",
+    "sha256": "9ddee363a1aec82d4130dd94deb52c78c659dff1e071d0fa7d56a1cbd8e450fb"
+  },
+  "source_files_verified": 1111,
+  "cargo_lock_sha256": "0adefefb603c16ccf939756e118008621d4f3630de5f391a14a318af99fbbbd3",
+  "compiler_toolchain": "official Linux x86_64 platform-tools v1.52 / rustc 1.89.0-dev / cargo 1.89.0 (ca74c32f0 2025-10-17)",
+  "compiler_archive_sha256": "8b3861e93daf085ec12b65c4fac374d9bec4587a3de16871da6b08ab0c1d907e",
+  "container_image": "ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b",
+  "environment": {
+    "CARGO_HOME": "/opt/cargo",
+    "RUSTC": "/opt/platform/rust/bin/rustc",
+    "CARGO_TARGET_DIR": "/opt/targets/orca-modern",
+    "RUSTFLAGS": ""
+  },
+  "working_directory": "/work/orca-source",
+  "build_command": "cargo build --locked --release --target sbpf-solana-solana --manifest-path programs/whirlpool/Cargo.toml --jobs 1",
+  "strip_command": "/opt/platform/llvm/bin/llvm-objcopy --strip-all /opt/targets/orca-modern/sbpf-solana-solana/release/whirlpool.so /work/linux-output/whirlpool_modern.so",
+  "build_log": {
+    "sha256": "9c4aa5cda32b3adbc92ba9ecd45d999cfa820b5b3a87d5b2e80563ebef94539b"
+  },
+  "artifact": {
+    "path": "whirlpool_modern.so",
+    "sha256": "617b7c34cc832305067a241558b8acbbd1270b7b9fa4451cce5cfe51374854cf"
+  },
+  "artifact_bytes": 1586264,
+  "compiler_stack_frame_diagnostics": 39,
+  "first_byte_difference": 24,
+  "deployed_rebuild_verified": false,
+  "comparison_error": "SBF_BUILD_PREFIX_MISMATCH",
+  "historical_bank_verified": false
+}

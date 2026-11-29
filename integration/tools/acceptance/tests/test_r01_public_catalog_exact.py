@@ -2,6 +2,7 @@
 import base64
 import copy
 import json
+import os
 from pathlib import Path
 import runpy
 from shutil import copyfile
@@ -175,17 +176,24 @@ class SBFRecordedBuildTests(unittest.TestCase):
             self.assertEqual(unmapped['reason'], 'SBF_BUILD_PREFIX_MISMATCH')
 
     def test_orca_actual_build_remains_explicit_negative_evidence(self):
-        row = next(entry for entry in catalog.load_json(BASE / 'catalog.json')['deployments']
-                   if entry['protocol'] == 'orca-whirlpools')
-        observation = catalog.json_blob(ROOT, row['runtime']['observation'])
-        programdata = observation['response']['result']['value'][1]['data'][0]
-        payload = base64.b64decode(programdata, validate=True)[45:]
-        report = BASE / 'solana-verifiable/orca-whirlpools-actual-sbf-comparison.json'
-        row['sbf_build_attempts'] = [{
-            'path': str(report.relative_to(ROOT)), 'sha256': catalog.sha256(report.read_bytes()),
-        }]
-        result, = catalog.validate_sbf_build_attempts(ROOT, row, payload)
-        self.assertFalse(result['executable_match'])
+        default_artifact = ROOT / 'integration/artifacts/local/r01-orca-linux/whirlpool_modern.so'
+        artifact = Path(os.environ.get('XONE_R01_ORCA_V152_ARTIFACT', default_artifact))
+        self.assertTrue(artifact.is_file(), f'Missing pinned Linux v1.52 Whirlpool build: {artifact}')
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            row, payload = self.deployment_payload(root, 'orca-whirlpools')
+            report = catalog.load_json(BASE / 'sbf-builds/orca-whirlpools-linux-v152.json')
+            report_path = root / 'comparison.json'
+            report_path.write_text(json.dumps(report))
+            self.assertEqual(report['artifact']['path'], 'whirlpool_modern.so')
+            copyfile(artifact, root / 'whirlpool_modern.so')
+            row['sbf_build_attempts'] = [{
+                'path': report_path.name, 'sha256': catalog.sha256(report_path.read_bytes()),
+            }]
+            result, = catalog.validate_sbf_build_attempts(root, row, payload)
+            self.assertFalse(result['executable_match'])
+            self.assertEqual(result['first_byte_difference'], 24)
+            self.assertEqual(result['reason'], 'SBF_BUILD_PREFIX_MISMATCH')
 
 class HistoryIdentityTests(unittest.TestCase):
     @classmethod
