@@ -47,6 +47,7 @@ enum Scope {
     WithPumpSwap,
     WithPumpCurve,
     WithWeightedTwoToken,
+    WithWeightedMulti,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -112,6 +113,9 @@ pub fn evaluate<'a>(
             Scope::WithWeightedTwoToken => {
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_WEIGHTED_TWO_TOKEN_AT_SNAPSHOT"
             }
+            Scope::WithWeightedMulti => {
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_WEIGHTED_MULTI_AT_SNAPSHOT"
+            }
         },
         objective: kind,
         candidate_paths,
@@ -146,15 +150,12 @@ fn max_path_rate<'a>(
             {
                 return None;
             }
-            let (direction, (numerator, denominator, edge_scope)) =
+            let (prior_edge, (numerator, denominator, edge_scope)) =
                 match rates.entry(edge.pool_id.as_str()) {
                     Entry::Occupied(rate) => rate.into_mut(),
-                    Entry::Vacant(rate) => rate.insert((
-                        edge.zero_for_one,
-                        step_rate(pool, edge.zero_for_one, exact_out)?,
-                    )),
+                    Entry::Vacant(rate) => rate.insert((edge, step_rate(pool, edge, exact_out)?)),
                 };
-            if *direction != edge.zero_for_one {
+            if *prior_edge != edge {
                 return None;
             }
             output_rate *= &*numerator;
@@ -171,11 +172,8 @@ fn max_path_rate<'a>(
     best.map(|(out, input)| (out, input, scope))
 }
 
-fn step_rate(
-    pool: &Pool,
-    zero_for_one: bool,
-    exact_out: bool,
-) -> Option<(BigUint, BigUint, Scope)> {
+fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigUint, Scope)> {
+    let zero_for_one = edge.zero_for_one;
     let concentrated = match pool.protocol.as_str() {
         "uniswap-v3" | "pancake-v3" => Some((pool.v3.as_ref()?, Scope::WithConcentratedPools)),
         pancake_lm::PROFILE => Some((&pool.pancake_lm.as_ref()?.core, Scope::WithPancakeLm)),
@@ -274,6 +272,28 @@ fn step_rate(
         };
         return Some((output.into(), input.into(), Scope::WithPumpCurve));
     }
+    if pool.protocol == "balancer-v2-weighted-multi" {
+        pool.validate().ok()?;
+        let state = pool.multi_asset.as_ref()?;
+        let input = edge.from_token.as_ref()?;
+        let source = state
+            .assets
+            .iter()
+            .position(|asset| &asset.token == input)?;
+        let target = state
+            .assets
+            .iter()
+            .position(|asset| asset.token == edge.to)?;
+        if source == target {
+            return None;
+        }
+        let (output, input) = weighted_rate(
+            pool,
+            (&state.assets[source].balance, &state.weights[source]),
+            (&state.assets[target].balance, &state.weights[target]),
+        )?;
+        return Some((output, input, Scope::WithWeightedMulti));
+    }
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
         return None;
@@ -298,29 +318,19 @@ fn step_rate(
     ) {
         pool.validate().ok()?;
         let state = pool.weighted.as_ref()?;
-        let (balance_in, weight_in, balance_out, weight_out) = if zero_for_one {
+        let (input, output) = if zero_for_one {
             (
-                &pool.reserve0,
-                &state.weight0,
-                &pool.reserve1,
-                &state.weight1,
+                (&pool.reserve0, &state.weight0),
+                (&pool.reserve1, &state.weight1),
             )
         } else {
             (
-                &pool.reserve1,
-                &state.weight1,
-                &pool.reserve0,
-                &state.weight0,
+                (&pool.reserve1, &state.weight1),
+                (&pool.reserve0, &state.weight0),
             )
         };
-        // In raw units the scaling factors cancel. The weighted invariant's
-        // slope decreases in the swap direction, and callback rounding and
-        // the input fee can only make that rate worse for the trader.
-        return Some((
-            &balance_out.0 * &weight_in.0 * (pool.fee_denominator - pool.fee_numerator),
-            &balance_in.0 * &weight_out.0 * pool.fee_denominator,
-            Scope::WithWeightedTwoToken,
-        ));
+        let (output, input) = weighted_rate(pool, input, output)?;
+        return Some((output, input, Scope::WithWeightedTwoToken));
     }
     let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
         v2_swap::PROFILE => {
@@ -361,6 +371,22 @@ fn step_rate(
         &reserve_out.0 * fee_factor,
         &reserve_in.0 * fee_denominator,
         scope,
+    ))
+}
+
+fn weighted_rate(
+    pool: &Pool,
+    (balance_in, weight_in): (&Amount, &Amount),
+    (balance_out, weight_out): (&Amount, &Amount),
+) -> Option<(BigUint, BigUint)> {
+    if balance_in.0.is_zero() || balance_out.0.is_zero() {
+        return None;
+    }
+    // Scaling factors cancel in raw units. The weighted invariant's slope
+    // decreases in the swap direction. Rounding and input fees reduce the fill.
+    Some((
+        &balance_out.0 * &weight_in.0 * (pool.fee_denominator - pool.fee_numerator),
+        &balance_in.0 * &weight_out.0 * pool.fee_denominator,
     ))
 }
 

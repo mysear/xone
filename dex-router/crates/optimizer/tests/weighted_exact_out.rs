@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use xone_domain::{Amount, Pool};
 use xone_optimizer::{
+    constant_product_bound::{evaluate, Objective},
     exact_out::{evaluate_allocation, optimize, ExactOutProposal},
     OptimizationLimits,
 };
@@ -125,6 +126,29 @@ fn repeated_physical_weighted_pool_recomputes_each_ordered_target() {
         for (r, step) in q.routes.iter().zip(c["steps"].as_array().unwrap()) {
             assert_eq!(r.amount_in.to_string(), step["expected"]["amount_in"]);
         }
+        let edge = &proposals[0].edges;
+        let objective = || Objective::ExactOut {
+            output: &output,
+            selected_input: &budget,
+        };
+        let bound = evaluate(std::slice::from_ref(&p), [edge.as_slice()], objective())
+            .unwrap()
+            .unwrap();
+        let bound = serde_json::to_value(bound).unwrap();
+        let limit: Amount = bound["limitAtoms"].as_str().unwrap().parse().unwrap();
+        assert_eq!(bound["gapAtoms"], (&budget.0 - limit.0).to_string());
+
+        // These directed pairs both use zero_for_one=false. Reusing the rate
+        // would confuse distinct pairs that can change each other's balances.
+        let mut other = edge[0].clone();
+        other.to = s.assets[0].token.clone();
+        assert!(evaluate(
+            std::slice::from_ref(&p),
+            [edge.as_slice(), std::slice::from_ref(&other)],
+            objective(),
+        )
+        .unwrap()
+        .is_none());
         let low = Amount::checked(&budget.0 - 1u8).unwrap();
         assert!(evaluate_allocation(&[p], &proposals, &output, &low, funds).is_err());
     }
