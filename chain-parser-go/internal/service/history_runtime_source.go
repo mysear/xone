@@ -86,7 +86,8 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 	if timeout <= 0 || timeout > 10*time.Second {
 		timeout = 10 * time.Second
 	}
-	queue, e := store.OpenHistoryQueue(reducer.HistoryQueueOptions{Chain: key, DatasetID: datasetID, ExpectedOwner: expectedOwner, ClaimTTL: timeout + 5*time.Second})
+	queue, e := store.OpenHistoryQueue(reducer.HistoryQueueOptions{Chain: key, DatasetID: datasetID,
+		DecoderVersion: evm.HistorySwapDecoderVersion(chain), ExpectedOwner: expectedOwner, ClaimTTL: timeout + 5*time.Second})
 	if e != nil {
 		return nil, e
 	}
@@ -321,7 +322,7 @@ func historyScopeUpdater(queue *reducer.HistoryQueue, source *historyPublicSourc
 		if e != nil {
 			return e
 		}
-		if e = queue.BindDataset(ctx, id, expected); e != nil {
+		if e = queue.BindDataset(ctx, id, evm.HistorySwapDecoderVersion(frozen), expected); e != nil {
 			return e
 		}
 		if source != nil {

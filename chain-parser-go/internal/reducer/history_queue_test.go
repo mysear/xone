@@ -653,7 +653,7 @@ func TestHistoryReviewDatasetRebindRevokesClaimAndPreservesOldOwnership(t *testi
 	}
 	before, _ := q.Status(ctx)
 	nextDataset, _ := domain.Hash("pool A+B; factory deployment v2")
-	if e = q.BindDataset(ctx, nextDataset, s.DurableRef()); e != nil {
+	if e = q.BindDataset(ctx, nextDataset, domain.LegacyV2SwapDecoder, s.DurableRef()); e != nil {
 		t.Fatal(e)
 	}
 	if e = q.Complete(ctx, old, historyBatch(2), nil); !errors.Is(e, ErrHistoryClaim) {
@@ -704,7 +704,7 @@ func TestHistoryQueueRepeatedDatasetBindingRetainsOneCopy(t *testing.T) {
 	var settledBytes int
 	for cycle := 0; cycle < 8; cycle++ {
 		for _, dataset := range []string{other, current.DatasetID} {
-			if err := q.BindDataset(ctx, dataset, s.DurableRef()); err != nil {
+			if err := q.BindDataset(ctx, dataset, domain.LegacyV2SwapDecoder, s.DurableRef()); err != nil {
 				t.Fatal(err)
 			}
 		}

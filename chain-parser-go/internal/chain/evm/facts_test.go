@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"testing"
@@ -22,5 +23,71 @@ func TestSwapFactsUseFullReceiptPositionAndRawIntegerAmounts(t *testing.T) {
 	log.Data = "0x01"
 	if _, e = DecodeSwapFacts(b, []Receipt{{Logs: []Log{log}}}, []config.PoolConfig{pool}); e == nil {
 		t.Fatal("malformed swap silently skipped")
+	}
+}
+
+func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
+	const (
+		poolID = "0xfae3f424a0a47706811521e3ee268f00cfb5c45e"
+		// Public Avalanche block 101672460, transaction 2, log 5.
+		payload = "0000000000000000000000000000000000000000000000045803232b8df225bd" +
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffe14c4976" +
+			"00000000000000000000000000000000000000002a8b7335d307ae0000000000" +
+			"000000000000000000000000000000000000000000000000137d9666551dfdbe" +
+			"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc114f"
+		// Public Avalanche block 101672190, transaction 4, log 11.
+		reversePayload = "fffffffffffffffffffffffffffffffffffffffffffffffd807611f3706e9790" +
+			"0000000000000000000000000000000000000000000000000000000011aeeb31" +
+			"000000000000000000000000000000000000000000002a8f40cbcc709ea4340b" +
+			"000000000000000000000000000000000000000000000000137d9666551dfdbe" +
+			"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc1156"
+	)
+	chain := config.Chain{Key: "evm:43114", BlockIntegrity: ChainNativeCommitmentsV2}
+	chain.Genesis, _ = knownBodyGenesis(chain.Key)
+	legacyID, err := HistoryDatasetID(chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain.Pools = []config.PoolConfig{{ID: poolID, Protocol: "uniswap-v3", Token0: "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7", Token1: "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e",
+		V3: &config.V3PoolConfig{ExpectedFactory: "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad", ExpectedCodeSHA256: "c1df88e5f52f9cec10ef7881b4d75c8bce5cebc06d528cc2aa9d91eadbf38eaa"}}}
+	version := HistorySwapDecoderVersion(chain)
+	newID, err := HistoryDatasetID(chain)
+	if err != nil || newID == legacyID || version != domain.NativeAvalancheV3HistoryDecoder {
+		t.Fatalf("unexpected version or scope %s %s %v", version, newID, err)
+	}
+	if oldID, err := historyDatasetID(chain, domain.LegacyV2SwapDecoder); err != nil || oldID != legacyID {
+		t.Fatalf("legacy scope changed to %s: %v", oldID, err)
+	}
+	block := domain.BlockRef{ChainKey: chain.Key, Number: 101672460, Hash: "0x73435f55360cdfe891cdd72e2fea5a7c7ec02af85dc7a63c2c03bccf9e612898"}
+	log := Log{Address: poolID, TxHash: "0x9bfa3fb6a454a7a9484735ad91425f0d4e76363134696a66ddec73e49fcbb9c6",
+		TxIndex: "0x2", Index: "0x5", Data: "0x" + payload, Topics: []string{v3SwapTopic,
+			"0x000000000000000000000000518396844a57e0bf3e6eb6f13f05de96644c8ad9", "0x00000000000000000000000051c72848c68a965f66fa7a88855f9f7784502a7f"}}
+	receipts := []Receipt{{Logs: []Log{log}}}
+	if old, err := DecodeSwapFacts(block, receipts, chain.Pools); err != nil || len(old) != 0 {
+		t.Fatal(old, err)
+	}
+	facts, err := decodeSwapFacts(block, receipts, chain.Pools, version)
+	if err != nil || len(facts) != 1 {
+		t.Fatal(facts, err)
+	}
+	if swap := facts[0]; swap.EventID != domain.SwapEventID(block, 2, 5) || swap.Amount0In != "80128927665078019517" ||
+		swap.Amount1Out != "515094154" || swap.Amount1In != "0" || swap.Amount0Out != "0" {
+		t.Fatal(swap)
+	}
+	reverse, err := hex.DecodeString(reversePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	amounts, err := decodeSwapAmounts(reverse, v3SwapTopic)
+	if err != nil || amounts != ([4]domain.Amount{"0", "296676145", "46083626399761000560", "0"}) {
+		t.Fatal(amounts, err)
+	}
+	raw, err := hex.DecodeString(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[128] = 0
+	if _, err = decodeSwapAmounts(raw, v3SwapTopic); err == nil {
+		t.Fatal("accepted a noncanonical tick word")
 	}
 }

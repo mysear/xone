@@ -9,6 +9,7 @@ import (
 
 const LegacyV2SwapDecoder = "uniswap-v2/1"
 const NativeBNBV2SwapDecoder = "evm-v2-swap/2"
+const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 
 type SwapFact struct {
 	EventID    string `json:"event_id"`
@@ -45,8 +46,9 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder &&
-		(f.DecoderVersion != NativeBNBV2SwapDecoder || tip.ChainKey != "evm:56")) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
+	nativeBNB := f.DecoderVersion == NativeBNBV2SwapDecoder && tip.ChainKey == "evm:56"
+	nativeAvalanche := f.DecoderVersion == NativeAvalancheV3HistoryDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
+	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeAvalanche) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if kind != "BLOCK_COMMIT" && kind != "REORG_COMMIT" {

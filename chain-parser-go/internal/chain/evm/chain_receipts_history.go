@@ -26,7 +26,7 @@ type NativeHistoryEvidence struct {
 // closed, order-independent pool/factory/decoder scope. The queue scope ID
 // remains distinct so crossing a fork does not silently change claim scope.
 func NativeHistoryDatasetID(chain config.Chain, coverage VerifiedReceiptCoverage) (string, error) {
-	return nativeHistoryDatasetID(chain, coverage, swapDecoderVersion(chain))
+	return nativeHistoryDatasetID(chain, coverage, HistorySwapDecoderVersion(chain))
 }
 
 func nativeHistoryDatasetID(chain config.Chain, coverage VerifiedReceiptCoverage, version string) (string, error) {
@@ -44,7 +44,7 @@ func buildNativeHistoryEvidence(chain config.Chain, b RawBlock, batch domain.Fac
 	if b.NativeCoverage == nil || b.NativeCoverage.Evidence == nil {
 		return out, errors.New("HISTORY_NATIVE_EVIDENCE_REQUIRED")
 	}
-	if batch.DecoderVersion != swapDecoderVersion(chain) {
+	if batch.DecoderVersion != HistorySwapDecoderVersion(chain) {
 		return out, errors.New("HISTORY_SWAP_DECODER_SCOPE")
 	}
 	scope, err := HistoryDatasetID(chain)
@@ -64,8 +64,7 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 		return empty, nil, err
 	}
 	version := e.Facts.DecoderVersion
-	// Legacy evidence remains verifiable against its own frozen scope. It does
-	// not acquire the coverage of the current Pancake-aware dataset.
+	// Legacy evidence keeps its original decoder and pool scope.
 	scope, err := historyDatasetID(chain, version)
 	if err != nil || e.SchemaVersion != 1 || scope != e.ScopeDatasetID {
 		return empty, nil, errors.New("HISTORY_NATIVE_SCOPE_MISMATCH")

@@ -33,7 +33,7 @@ const HistoryBaselineFactsGap = "BASELINE_BLOCK_FACTS_NOT_COLLECTED"
 
 type HistoryQueueOptions struct {
 	ExpectedOwner                    *domain.SnapshotRef
-	Chain, DatasetID                 string
+	Chain, DatasetID, DecoderVersion string
 	MaxJobs, MaxBytes, MaxBlockBytes int
 	ClaimTTL                         time.Duration
 }
@@ -341,7 +341,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 
 // BindDataset CASes against the exact owner reference supplied with a frozen
 // pool/factory scope. It does no network work and revokes in-flight old claims.
-func (q *HistoryQueue) BindDataset(ctx context.Context, id string, expected domain.SnapshotRef) error {
+func (q *HistoryQueue) BindDataset(ctx context.Context, id, decoderVersion string, expected domain.SnapshotRef) error {
 	if !validHistoryID(id) {
 		return ErrHistoryDataset
 	}
@@ -354,8 +354,15 @@ func (q *HistoryQueue) BindDataset(ctx context.Context, id string, expected doma
 	if q.store.durable != expected {
 		return ErrHistoryDataset
 	}
+	if d.DatasetID == id && q.options.DecoderVersion != "" && q.options.DecoderVersion != decoderVersion {
+		return ErrHistoryDataset
+	}
 	if d.DatasetID == id && d.Revision == q.revision() && d.OwnerScope == expected.ScopeHash {
-		return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		q.options.DecoderVersion = decoderVersion
+		return nil
 	}
 	b := q.store.db.NewBatch()
 	defer b.Close()
@@ -366,6 +373,7 @@ func (q *HistoryQueue) BindDataset(ctx context.Context, id string, expected doma
 		return e
 	}
 	q.options.DatasetID = id
+	q.options.DecoderVersion = decoderVersion
 	return nil
 }
 func (q *HistoryQueue) save(ctx context.Context, d historyQueueDisk, b *pebble.Batch) error {
@@ -672,6 +680,9 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	if e != nil {
 		return e
 	}
+	if q.options.DecoderVersion != "" && f.DecoderVersion != q.options.DecoderVersion {
+		return ErrHistoryDataset
+	}
 	for _, parent := range proof.Parents {
 		p, e := q.rawReceiptLocked(parent)
 		if e != nil {
@@ -761,7 +772,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	if e != nil {
 		return HistoryQueueStatus{}, e
 	}
-	st := HistoryQueueStatus{Chain: d.Chain, Dataset: "explicit-v2-pool-and-factory-scope; not entire market", DatasetID: d.DatasetID, Revision: d.Revision, CurrentRevision: q.revision(), CanonicalEpoch: d.CanonicalEpoch, DecoderVersion: "uniswap-v2/1", Authority: "public-block-complete-receipts-root-and-configured-witnesses", Canonicality: "RPC-observed; finality and independent consensus not established", Jobs: d.Jobs, FactBlocks: d.FactBlocks, Bytes: d.Bytes}
+	st := HistoryQueueStatus{Chain: d.Chain, Dataset: "configured swap pools and factory deployments", DatasetID: d.DatasetID, Revision: d.Revision, CurrentRevision: q.revision(), CanonicalEpoch: d.CanonicalEpoch, DecoderVersion: q.options.DecoderVersion, Authority: "public-block-complete-receipts-root-and-configured-witnesses", Canonicality: "RPC-observed; finality and independent consensus not established", Jobs: d.Jobs, FactBlocks: d.FactBlocks, Bytes: d.Bytes}
 	st.ScopeStale = d.Revision != st.CurrentRevision || d.OwnerScope != q.store.durable.ScopeHash
 	for i, j := range d.Jobs {
 		if st.ScopeStale {

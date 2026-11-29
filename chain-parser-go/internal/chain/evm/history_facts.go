@@ -15,7 +15,7 @@ import (
 
 // ReadFacts reads public execution facts for an explicit historical height.
 // It never calls eth_call, getStorageAt or historical account APIs. Coverage is
-// the configured V2 pool scope, not all protocols or arbitrary account state.
+// the configured swap decoder and pool scope.
 // The outer deadline includes all receipts, witnesses and the final anchor read.
 func (a *Adapter) ReadFacts(ctx context.Context, tag string) (domain.FactBatch, error) {
 	facts, _, err := a.ReadFactsAndCatalog(ctx, tag)
@@ -50,7 +50,7 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	if e != nil {
 		return empty, nil, e
 	}
-	version := swapDecoderVersion(a.Chain)
+	version := HistorySwapDecoderVersion(a.Chain)
 	facts, e := decodeSwapFacts(ref, receipts, a.Chain.Pools, version)
 	if e != nil {
 		return empty, nil, e
@@ -192,26 +192,25 @@ func historyWordAddress(word string) (string, error) {
 	return "0x" + hex.EncodeToString(b[12:]), nil
 }
 
-// HistoryDatasetID names the exact configured V2 facts/factory candidate scope.
+// HistoryDatasetID names the exact configured swap facts and factory candidate scope.
 // It includes decoder and integrity semantics, deployment intervals/provenance,
 // tokens and pool identity. Reordering does not change it. It is not a market-
 // completeness claim; pools discovered later require an explicit scope update.
 func HistoryDatasetID(chain config.Chain) (string, error) {
-	return historyDatasetID(chain, swapDecoderVersion(chain))
+	return historyDatasetID(chain, HistorySwapDecoderVersion(chain))
 }
 
 func historyDatasetID(chain config.Chain, version string) (string, error) {
 	if domain.ValidateChain(chain.Key) != nil || len(chain.Pools) > 100000 {
 		return "", errors.New("HISTORY_SCOPE_LIMIT")
 	}
-	if version != domain.LegacyV2SwapDecoder && version != swapDecoderVersion(chain) {
+	if version != domain.LegacyV2SwapDecoder && version != HistorySwapDecoderVersion(chain) {
 		return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
 	}
 	pools := []config.PoolConfig{}
 	seen := map[string]bool{}
 	for _, p := range chain.Pools {
-		if p.Protocol != "uniswap-v2" && p.Protocol != domain.V2CompleteProtocol &&
-			!(version == domain.NativeBNBV2SwapDecoder && pancakeV2FactPool(p)) {
+		if !swapFactPool(p, version) {
 			continue
 		}
 		key := strings.ToLower(p.ID)

@@ -105,6 +105,9 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
+	if u.NormalizedFacts.DecoderVersion == domain.NativeAvalancheV3HistoryDecoder {
+		return errors.New("FACT_POOL_SCOPE")
+	}
 	if e := u.NormalizedFacts.Validate(u.Kind, u.Snapshot.Reference.Block); e != nil {
 		return e
 	}
