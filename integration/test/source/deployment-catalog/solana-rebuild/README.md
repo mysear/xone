@@ -27,6 +27,8 @@ for label in cpmm clmm orca; do
   python3.11 "$tool" verify-recorded --catalog "$catalog" \
     --bank-directory "$bank_directory" --result "$output/$label/result.json"
 done
+XONE_SOLANA_PROCESS_RESULTS="$output" python3.11 -m unittest discover \
+  -s integration/tools/acceptance/tests -p test_r01_public_catalog_solana_process.py
 ```
 
 `solana-bank-recapture-2026-11-28.tar.gz` 的 SHA-256 为 `22f4bc4c5f749078a3e47276b8237bcef3761385406066c226408bebb2f6d4aa`。这次采集证明上述三个池在受控回放中的 Parser、Router 和原程序一致性。历史共识证明和原有执行银行夹具仍独立验收。

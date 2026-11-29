@@ -1,6 +1,7 @@
 """Fixed public-bank input and normal-process differential counterexamples."""
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -266,52 +267,70 @@ class RouterPlanTests(RecapturedProcessTests):
         q,e,n=self.specimen();p=e['execution_plan'];p['context']['recipient']=n['payer'];p['plan_hash']=process.plan_hash(p);q['planHash']=p['plan_hash'];e['quote']=copy.deepcopy(q)
         with self.assertRaises(VerificationError):process.selected_plan_quantities(q,e,self.fixture,n)
 
-class RecordedNormalPlanTests(unittest.TestCase):
+class RecordedProcessTests(RecapturedProcessTests):
+    @classmethod
+    def load_record(cls, label, original_path):
+        output = os.environ.get('XONE_SOLANA_PROCESS_RESULTS')
+        cls.bank_inputs = {}
+        if output:
+            super().setUpClass()
+            member = f'{label}-native-execution.json'
+            (cls.bank_directory / member).write_bytes(cls.snapshot_bytes(RECAPTURE / member))
+            cls.bank_inputs = {'bank_directory': cls.bank_directory, 'catalog': cls.catalog}
+            path = Path(output) / label / 'result.json'
+        else:
+            path = process.ROOT / 'integration/artifacts/local' / original_path / label / 'result.json'
+            if not path.is_file():
+                raise unittest.SkipTest(f'actual normal {label} process observation required')
+        cls.record = json.loads(path.read_text())
+
+    def verify_record(self, record):
+        return process.verify_recorded_case(record, **self.bank_inputs)
+
+
+class RecordedNormalPlanTests(RecordedProcessTests):
     @classmethod
     def setUpClass(cls):
-        path=process.ROOT/'integration/artifacts/local/r01-solana-process-token-upgrade-v2/cpmm/result.json'
-        if not path.exists():raise unittest.SkipTest('actual normal CPMM process observation required')
-        cls.record=json.loads(path.read_text())
+        cls.load_record('cpmm', 'r01-solana-process-token-upgrade-v2')
 
     def test_actual_cached_plan_and_native_quantity_replay_are_independently_rechecked(self):
-        result=process.verify_recorded_case(self.record)
+        result=self.verify_record(self.record)
         self.assertTrue(result['r01_pool_gross_verified']);self.assertTrue(result['selected_plan_recipient_token_delta_verified'])
         self.assertIsNone(result['after_chain_fees']['value']);self.assertFalse(result['normal_process_reexecuted'])
 
     def test_success_flags_cannot_replace_missing_real_quote(self):
         record=copy.deepcopy(self.record);record['normal_quote_response']['http_status']=503
         record['r01_pool_gross_verified']=True;record['selected_plan_recipient_token_delta_verified']=True
-        with self.assertRaises(VerificationError):process.verify_recorded_case(record)
+        with self.assertRaises(VerificationError):self.verify_record(record)
 
     def test_tampered_selected_instruction_is_rejected(self):
         record=copy.deepcopy(self.record)
         record['selected_plan_quantity_replay']['execution']['cases'][1]['instruction_data_base64']='AA=='
-        with self.assertRaises(VerificationError):process.verify_recorded_case(record)
+        with self.assertRaises(VerificationError):self.verify_record(record)
 
-class RecordedWindowTests(unittest.TestCase):
+class RecordedWindowTests(RecordedProcessTests):
     @classmethod
     def setUpClass(cls):
-        path=process.ROOT/'integration/artifacts/local/r01-solana-process-bounded-window-v4/clmm/result.json'
-        if not path.exists():raise unittest.SkipTest('actual v4 normal CLMM window observation required')
-        cls.record=json.loads(path.read_text())
+        cls.load_record('clmm', 'r01-solana-process-bounded-window-v4')
 
     def test_actual_bounded_plan_and_all_original_bytes_replay(self):
-        result=process.verify_recorded_case(self.record)
+        result=self.verify_record(self.record)
         self.assertTrue(result['r01_pool_gross_verified']);self.assertTrue(result['selected_plan_recipient_token_delta_verified'])
-        self.assertEqual(result['tick_window']['declared_starts'],[-24180,-24120,-24060])
+        expected = [-26640, -26580, -26520] if self.bank_inputs else [-24180, -24120, -24060]
+        self.assertEqual(result['tick_window']['declared_starts'], expected)
         self.assertFalse(result['normal_process_reexecuted'])
 
     def test_bounded_quote_cannot_be_relabelled_as_full_scope(self):
         record=copy.deepcopy(self.record);record['tick_window']['requested_clmm_window']='full-captured'
-        with self.assertRaises(VerificationError):process.verify_recorded_case(record)
+        with self.assertRaises(VerificationError):self.verify_record(record)
 
     def test_rehashed_full_declaration_cannot_replace_actual_decoded_three(self):
-        record=copy.deepcopy(self.record);record['tick_window']=process.tick_window_declaration(process.FixedBankRPC('clmm'))
-        with self.assertRaises(VerificationError):process.verify_recorded_case(record)
+        record=copy.deepcopy(self.record);record['tick_window']=process.tick_window_declaration(process.FixedBankRPC('clmm', **self.bank_inputs))
+        with self.assertRaises(VerificationError):self.verify_record(record)
 
     def test_window_hash_cannot_replace_observed_production_scope_hash(self):
         record=copy.deepcopy(self.record)
         record['window_scope_observation']['parser_scope_hash']=record['tick_window']['declaration_sha256']
-        with self.assertRaises(VerificationError):process.verify_recorded_case(record)
+        with self.assertRaises(VerificationError):self.verify_record(record)
 
 if __name__=='__main__':unittest.main()
