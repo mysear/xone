@@ -3,7 +3,8 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, meteora, orca, pancake_bsc_lm, pancake_lm, pump, pump_amm, raydium,
+    err, infinity_bin, lfj, managed_v2_bpt_state, managed_v2_circuit_state, managed_v2_schedule,
+    managed_v2_state, meteora, orca, pancake_bsc_lm, pancake_lm, pump, pump_amm, raydium,
     raydium_clmm, slipstream_context, v2_swap, Amount, Pool, Result,
 };
 use xone_routing::Edge;
@@ -49,6 +50,7 @@ enum Scope {
     WithWeightedTwoToken,
     WithWeightedMulti,
     WithManagedSnapshot,
+    WithManagedV2Regular,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -119,6 +121,9 @@ pub fn evaluate<'a>(
             }
             Scope::WithManagedSnapshot => {
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_SNAPSHOT_AT_SNAPSHOT"
+            }
+            Scope::WithManagedV2Regular => {
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_REGULAR_AT_SNAPSHOT"
             }
         },
         objective: kind,
@@ -279,6 +284,10 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
     let weighted_multi_scope = match pool.protocol.as_str() {
         "balancer-v2-weighted-multi" => Some(Scope::WithWeightedMulti),
         "balancer-v2-managed-snapshot" => Some(Scope::WithManagedSnapshot),
+        managed_v2_state::PROTOCOL
+        | managed_v2_schedule::PROTOCOL
+        | managed_v2_bpt_state::PROTOCOL
+        | managed_v2_circuit_state::PROTOCOL => Some(Scope::WithManagedV2Regular),
         _ => None,
     };
     if let Some(scope) = weighted_multi_scope {

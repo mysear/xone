@@ -6,8 +6,8 @@ use prost::Message;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use xone_domain::{
-    hash, scope_hash, wire::OnlineSnapshot, wire_conversion::snapshot_from_proto, BlockRef, Pool,
-    Record, Snapshot, SnapshotRef, SCHEMA_VERSION,
+    hash, scope_hash, wire::OnlineSnapshot, wire_conversion::snapshot_from_proto, Amount, BlockRef,
+    Pool, Record, Snapshot, SnapshotRef, SCHEMA_VERSION,
 };
 use xone_execution_plan::exact_out::{verify, ExactOutPlan};
 use xone_quote_api::Api;
@@ -110,6 +110,7 @@ async fn managed_v2_bpt_exact_out_quotes_include_the_pool_token() {
             assert_eq!(status, StatusCode::OK, "{} {quote}", case["name"]);
             assert_eq!(quote["requiredSellAmount"], case["raw_in"]);
             assert_eq!(quote["grossBuyAmount"], case["target"]);
+            assert!(quote["quality"]["objectiveBound"].is_null());
             let edge = &quote["routes"][0]["edges"][0];
             assert_eq!(edge["from_token"], sell);
             assert_eq!(edge["to"], buy);
@@ -166,6 +167,32 @@ async fn managed_v2_go_snapshots_drive_continuous_exact_out_quotes() {
         assert_eq!(quote["requiredSellAmount"], required);
         assert_eq!(quote["grossBuyAmount"], target);
         assert_eq!(quote["snapshotRef"], json!(previous.reference));
+        let bound = &quote["quality"]["objectiveBound"];
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_REGULAR_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        let cost: Amount = required.parse().unwrap();
+        let limit: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+        assert_eq!(bound["gapAtoms"], (cost.0 - limit.0).to_string());
+
+        let mut estimate = body;
+        let fields = estimate.as_object_mut().unwrap();
+        fields.remove("caller");
+        fields.remove("recipient");
+        let request = Request::post("/v1/quote-exact-out")
+            .header("authorization", format!("Bearer {}", api.config.token))
+            .header("content-type", "application/json")
+            .body(Body::from(estimate.to_string()))
+            .unwrap();
+        let response = api.handler().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let estimate: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(estimate["estimateOnly"], true);
+        assert_eq!(estimate["quality"]["objectiveBound"], *bound);
 
         let id = quote["quoteId"].as_str().unwrap();
         let request = Request::get(format!("/internal/quotes/{id}/evidence"))
