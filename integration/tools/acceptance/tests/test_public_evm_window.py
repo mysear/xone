@@ -234,15 +234,46 @@ class PublicWindow(unittest.TestCase):
                       timestamp=hex(ref['timestamp_ms'] // 1000), **fields)
         params = [tag or hex(height), False]
         reply = encoded(dict(jsonrpc='2.0', id=1, result=header))
-        raw = encoded(dict(source_kind='raw-json-rpc-response', method='eth_getBlockByNumber', params=params,
+        path = self.write_rpc(directory, ref['chain_key'], url, 'eth_getBlockByNumber', params, reply,
+                              captured_at=captured_at, empty=empty)
+        return path, params, reply
+
+    def write_rpc(self, directory, chain, url, method, params, reply,
+                  *, captured_at='2026-11-23T05:00:00.1Z', empty=False):
+        raw = encoded(dict(source_kind='raw-json-rpc-response', method=method, params=params,
                            response=None if empty else base64.b64encode(reply).decode()))
-        owner = dict(Chain=ref['chain_key'], Height=0, Hash=sha(raw), ProviderID=provider_id(url))
+        owner = dict(Chain=chain, Height=0, Hash=sha(raw), ProviderID=provider_id(url))
         identifier = sha(encoded(owner))
         sealed = dict(Ref=dict(ID=identifier, Digest=sha(raw), Owner=owner, Bytes=len(raw)),
                       Data=base64.b64encode(raw).decode(), CapturedAt=captured_at)
         path = directory / f'{identifier}.raw'
         path.write_bytes(encoded(dict(Digest=sha(encoded(sealed)), Payload=sealed)))
-        return path, params, reply
+        return path
+
+    def test_avalanche_reroutes_only_sealed_hash_pinned_state_reads(self):
+        chain = 'evm:43114'
+        primary_url, secondary_url = 'https://one.example', 'https://two.example'
+        primary = NumberedArchiveRPC(provider_id(primary_url), chain)
+        secondary = NumberedArchiveRPC(provider_id(secondary_url), chain)
+        primary.state_peer, secondary.state_peer = secondary, primary
+        params = ['0x' + 'a' * 40, dict(blockHash=block(12, chain)['hash'], requireCanonical=True)]
+        reply = encoded(dict(jsonrpc='2.0', id=1, result='0x01'))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for method, arguments in [('eth_getCode', params), ('eth_getTransactionReceipt', params),
+                                      ('eth_getCode', [params[0], '0xc'])]:
+                path = self.write_rpc(directory, chain, secondary_url, method, arguments, reply)
+                secondary.add(path, method, arguments, reply)
+            self.assertEqual(primary.response('eth_getCode', params), reply)
+            self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (0, 1, 1))
+            for method, arguments in [('eth_getTransactionReceipt', params), ('eth_getCode', [params[0], '0xc']),
+                                      ('eth_getCode', [params[0], dict(params[1], requireCanonical=False)])]:
+                with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+                    primary.response(method, arguments)
+            local = self.write_rpc(directory, chain, primary_url, 'eth_getCode', params, reply)
+            primary.add(local, 'eth_getCode', params, reply)
+            self.assertEqual(primary.response('eth_getCode', params), reply)
+            self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (1, 1, 1))
 
     def test_moving_heads_are_exact_sealed_observations_and_never_served(self):
         first, last = block(10), block(13)

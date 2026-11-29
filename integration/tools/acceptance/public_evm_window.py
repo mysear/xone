@@ -116,11 +116,33 @@ class FinalizedObservations:
 
 
 class NumberedArchiveRPC(ArchiveRPC):
+    def __init__(self, source, expected_chain='evm:1'):
+        super().__init__(source, expected_chain)
+        self.state_peer = None
+        self.rerouted_state_requests = 0
+
     def add(self, path, method, params, body):
         if (method == 'eth_getBlockByNumber' and isinstance(params, list) and params
                 and params[0] in ('latest', 'safe', 'finalized', 'pending')):
             return
         super().add(path, method, params, body)
+
+    def response(self, method, params):
+        # The online owner may select the state provider before issuing a read.
+        # Recover that selection using the exact hash-pinned request in the peer archive.
+        if (self.state_peer is not None and method in ('eth_call', 'eth_getCode')
+                and isinstance(params, list) and len(params) == 2 and isinstance(params[1], dict)
+                and set(params[1]) == {'blockHash', 'requireCanonical'}
+                and params[1]['requireCanonical'] is True
+                and isinstance(params[1]['blockHash'], str)
+                and re.fullmatch(r'0x[0-9a-f]{64}', params[1]['blockHash'])):
+            key = method, canonical(params)
+            if key not in self.index and key not in self.fallbacks and key in self.state_peer.index:
+                response = ArchiveRPC.response(self.state_peer, method, params)
+                with self.lock:
+                    self.rerouted_state_requests += 1
+                return response
+        return super().response(method, params)
 
 
 def config_for(target):
@@ -430,6 +452,9 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
     staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if pancake else STAGED_V1
     sources, staged = read_window(archive, chain['rpc_urls'], chain['key'], rpc_type=NumberedArchiveRPC,
                                   staged_provider=staged_provider)
+    if chain['key'] == 'evm:43114':
+        primary, secondary = sources.values()
+        primary.state_peer, secondary.state_peer = secondary, primary
     loopback = copy.deepcopy(config)
     loopback['state']['path'] = str(directory / 'reconstruction')
     start = first['reference']['block']['number_or_slot']
@@ -458,7 +483,9 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
                   window_sha256=sha(canonical(observed_window).encode()), finalized=dict(first=begin, last=end),
                   archive=dict(records=len(heads.files), bytes=heads.bytes),
                   providers=[dict(rpc=url, provider_id=source.source, requests=source.served,
-                                  replayed_batches=source.served_batches) for url, source in zip(chain['rpc_urls'], sources.values())])
+                                  replayed_batches=source.served_batches,
+                                  rerouted_state_requests=source.rerouted_state_requests)
+                             for url, source in zip(chain['rpc_urls'], sources.values())])
     if ancestry_report is not None:
         report['finalized']['last_ancestry'] = ancestry_report
     if history := decoded.get('history'):
