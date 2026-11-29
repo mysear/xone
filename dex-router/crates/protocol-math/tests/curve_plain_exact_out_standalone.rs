@@ -57,3 +57,34 @@ fn plain_exact_out_rejects_unreachable_target() {
     );
     assert_eq!(result.unwrap_err().0, "CURVE_EXACT_OUT_UNREACHABLE");
 }
+
+#[test]
+fn plain_exact_out_skips_dust_trials() {
+    for count in [3, 4] {
+        let mut balances = vec![n("1000000000000000000000000"); count];
+        let mut rates = vec![n("1000000000000000000"); count];
+        balances[0] *= 2u8;
+        rates[0] /= 2u8;
+        let amp = n("10000");
+        let fee = n("4000000");
+        let admin = n("5000000000");
+        let exact_in = |input: &BigUint| {
+            curve_multi::quote_exact_in(&balances, &amp, &rates, &fee, &admin, input, 0, count - 1)
+        };
+        assert_eq!(exact_in(&n("1")).unwrap_err().0, "CURVE_INPUT_DUST");
+        let target = exact_in(&n("10000")).unwrap();
+        let exact_out = curve_multi::quote_exact_out(
+            &balances,
+            &amp,
+            &rates,
+            &fee,
+            &admin,
+            &target.amount_out,
+            0,
+            count - 1,
+        )
+        .unwrap();
+        assert_eq!(exact_out, target);
+        assert!(exact_in(&n("9999")).unwrap().amount_out < target.amount_out);
+    }
+}

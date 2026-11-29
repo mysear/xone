@@ -4,8 +4,8 @@
 //! Effective next balances exclude accrued admin fees. The full-state API also
 //! reproduces original exchange oracle upkeep and raw stored/admin balances.
 use crate::curve_multi::{
-    add, distance, div, ensure, mul, normalize, solve_y, sub, u, validate, FEE_DENOMINATOR,
-    PRECISION,
+    add, distance, div, ensure, mul, normalize, solve_exact_out, solve_y, sub, u, validate,
+    FEE_DENOMINATOR, PRECISION,
 };
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -135,55 +135,24 @@ pub fn quote_full_exact_out(
         return Err(err("CURVE_EXACT_OUT_ZERO"));
     }
     ensure(output)?;
-    let one = BigUint::from(1u8);
-    let mut low = one.clone();
-    let mut high = one.clone();
-    let mut upper = None;
-    let trial = |input: &BigUint| {
-        quote_full_exact_in(
-            balances,
-            amp,
-            rates,
-            fee,
-            admin_fee,
-            offpeg_fee_multiplier,
-            input,
-            i,
-            j,
-            state,
-        )
-    };
-    for _ in 0..=256 {
-        match trial(&high) {
-            Ok(quote) if quote.amount_out >= *output => {
-                upper = Some(high);
-                break;
-            }
-            Ok(_) => {}
-            Err(error) if error.0 == "CURVE_INPUT_DUST" => {}
-            Err(_) => {
-                upper = Some(high);
-                break;
-            }
-        }
-        low = &high + &one;
-        high <<= 1usize;
-    }
-    let mut high = upper.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    while low < high {
-        let mid = (&low + &high) >> 1usize;
-        match trial(&mid) {
-            Ok(quote) if quote.amount_out >= *output => high = mid,
-            Ok(_) => low = mid + &one,
-            Err(error) if error.0 == "CURVE_INPUT_DUST" => low = mid + &one,
-            Err(_) => high = mid,
-        }
-    }
-    let quote = trial(&low).map_err(|_| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    if quote.amount_out != *output {
-        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
-    }
-    Ok(quote)
+    solve_exact_out(
+        output,
+        |input| {
+            quote_full_exact_in(
+                balances,
+                amp,
+                rates,
+                fee,
+                admin_fee,
+                offpeg_fee_multiplier,
+                input,
+                i,
+                j,
+                state,
+            )
+        },
+        |quote| &quote.amount_out,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

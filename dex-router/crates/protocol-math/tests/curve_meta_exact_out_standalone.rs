@@ -86,3 +86,45 @@ fn meta_exact_out_rejects_zero_and_unreachable_targets() {
         "CURVE_EXACT_OUT_UNREACHABLE"
     );
 }
+
+#[test]
+fn meta_exact_out_skips_dust_trials() {
+    let balances = vec![
+        n("1000000000000000000000000"),
+        n("2000000000000000000000000"),
+    ];
+    let amp = n("10000");
+    let meta_rate = n("1000000000000000000");
+    let base_price = n("500000000000000000");
+    let fee = n("4000000");
+    let admin = n("5000000000");
+    let exact_in = |input: &BigUint| {
+        curve_multi::quote_meta_exact_in(
+            &balances,
+            &amp,
+            &meta_rate,
+            &base_price,
+            &fee,
+            &admin,
+            input,
+            1,
+            0,
+        )
+    };
+    assert_eq!(exact_in(&n("1")).unwrap_err().0, "CURVE_INPUT_DUST");
+    let target = exact_in(&n("10000")).unwrap();
+    let exact_out = curve_multi::quote_meta_exact_out(
+        &balances,
+        &amp,
+        &meta_rate,
+        &base_price,
+        &fee,
+        &admin,
+        &target.amount_out,
+        1,
+        0,
+    )
+    .unwrap();
+    assert_eq!(exact_out, target);
+    assert!(exact_in(&n("9999")).unwrap().amount_out < target.amount_out);
+}

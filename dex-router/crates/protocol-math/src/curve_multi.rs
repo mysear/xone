@@ -76,42 +76,46 @@ pub fn quote_exact_out(
         return Err(err("CURVE_MULTI_UNSUPPORTED_COIN_COUNT"));
     }
     ensure(output)?;
+    solve_exact_out(
+        output,
+        |input| {
+            quote_exact_in(
+                balances, amp, rates, fee, admin_fee, input, index_in, index_out,
+            )
+        },
+        |quote| &quote.amount_out,
+    )
+}
+
+pub(crate) fn solve_exact_out<T>(
+    output: &BigUint,
+    trial: impl Fn(&BigUint) -> Result<T>,
+    amount_out: impl Fn(&T) -> &BigUint,
+) -> Result<T> {
+    let mut low = BigUint::one();
     let mut high = BigUint::one();
-    let mut upper = None;
-    for _ in 0..=256 {
-        match quote_exact_in(
-            balances, amp, rates, fee, admin_fee, &high, index_in, index_out,
-        ) {
-            Ok(quote) if quote.amount_out >= *output => {
-                upper = Some(high);
-                break;
-            }
-            Ok(_) => high <<= 1usize,
-            Err(_) => {
-                upper = Some(high);
-                break;
-            }
+    // Dust is below the target. Other errors bound the search from above.
+    let below = |input: &BigUint| match trial(input) {
+        Ok(quote) => amount_out(&quote) < output,
+        Err(error) => error.0 == "CURVE_INPUT_DUST",
+    };
+    while below(&high) {
+        if high.bits() > 256 {
+            return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
         }
+        low = &high + 1u8;
+        high <<= 1usize;
     }
-    let mut high = upper.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    let mut low = BigUint::zero();
     while low < high {
         let mid = (&low + &high) >> 1usize;
-        match quote_exact_in(
-            balances, amp, rates, fee, admin_fee, &mid, index_in, index_out,
-        ) {
-            Ok(quote) if quote.amount_out >= *output => high = mid,
-            Ok(_) => low = mid + BigUint::one(),
-            Err(_) => high = mid,
+        if below(&mid) {
+            low = mid + 1u8;
+        } else {
+            high = mid;
         }
     }
-    let quote = match quote_exact_in(
-        balances, amp, rates, fee, admin_fee, &low, index_in, index_out,
-    ) {
-        Ok(quote) => quote,
-        Err(_) => return Err(err("CURVE_EXACT_OUT_UNREACHABLE")),
-    };
-    if quote.amount_out != *output {
+    let quote = trial(&low).map_err(|_| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
+    if amount_out(&quote) != output {
         return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
     }
     Ok(quote)
@@ -177,69 +181,23 @@ pub fn quote_meta_exact_out(
         index_out,
     )?;
     ensure(output)?;
-    let mut high = BigUint::one();
-    let mut upper = None;
-    for _ in 0..=256 {
-        match quote_meta_exact_in(
-            balances,
-            amp,
-            meta_rate,
-            base_virtual_price,
-            fee,
-            admin_fee,
-            &high,
-            index_in,
-            index_out,
-        ) {
-            Ok(quote) if quote.amount_out >= *output => {
-                upper = Some(high);
-                break;
-            }
-            Ok(_) => high <<= 1usize,
-            Err(_) => {
-                upper = Some(high);
-                break;
-            }
-        }
-    }
-    let mut high = upper.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    let mut low = BigUint::zero();
-    while low < high {
-        let mid = (&low + &high) >> 1usize;
-        match quote_meta_exact_in(
-            balances,
-            amp,
-            meta_rate,
-            base_virtual_price,
-            fee,
-            admin_fee,
-            &mid,
-            index_in,
-            index_out,
-        ) {
-            Ok(quote) if quote.amount_out >= *output => high = mid,
-            Ok(_) => low = mid + BigUint::one(),
-            Err(_) => high = mid,
-        }
-    }
-    let quote = match quote_meta_exact_in(
-        balances,
-        amp,
-        meta_rate,
-        base_virtual_price,
-        fee,
-        admin_fee,
-        &low,
-        index_in,
-        index_out,
-    ) {
-        Ok(quote) => quote,
-        Err(_) => return Err(err("CURVE_EXACT_OUT_UNREACHABLE")),
-    };
-    if quote.amount_out != *output {
-        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
-    }
-    Ok(quote)
+    solve_exact_out(
+        output,
+        |input| {
+            quote_meta_exact_in(
+                balances,
+                amp,
+                meta_rate,
+                base_virtual_price,
+                fee,
+                admin_fee,
+                input,
+                index_in,
+                index_out,
+            )
+        },
+        |quote| &quote.amount_out,
+    )
 }
 
 /// The exact external actions needed by MetaUSD `exchange_underlying`.
@@ -462,54 +420,24 @@ pub fn quote_meta_underlying_exact_out(
     if output.is_zero() {
         return Err(err("CURVE_EXACT_OUT_ZERO"));
     }
-    let mut low = BigUint::one();
-    let mut high = low.clone();
-    let mut upper = None;
-    let trial = |input: &BigUint| {
-        quote_meta_underlying_exact_in(
-            meta_balances,
-            meta_admin_balances,
-            meta_rates,
-            meta_amp,
-            meta_fee,
-            meta_admin_fee,
-            base,
-            input,
-            index_in,
-            index_out,
-        )
-    };
-    for _ in 0..=256 {
-        match trial(&high) {
-            Ok(q) if q.amount_out >= *output => {
-                upper = Some(high);
-                break;
-            }
-            Ok(_) => {}
-            Err(e) if e.0 == "CURVE_INPUT_DUST" => {}
-            Err(_) => {
-                upper = Some(high);
-                break;
-            }
-        }
-        low = &high + BigUint::one();
-        high <<= 1usize;
-    }
-    let mut high = upper.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    while low < high {
-        let mid = (&low + &high) >> 1usize;
-        match trial(&mid) {
-            Ok(q) if q.amount_out >= *output => high = mid,
-            Ok(_) => low = mid + BigUint::one(),
-            Err(e) if e.0 == "CURVE_INPUT_DUST" => low = mid + BigUint::one(),
-            Err(_) => high = mid,
-        }
-    }
-    let quote = trial(&low).map_err(|_| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
-    if quote.amount_out != *output {
-        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
-    }
-    Ok(quote)
+    solve_exact_out(
+        output,
+        |input| {
+            quote_meta_underlying_exact_in(
+                meta_balances,
+                meta_admin_balances,
+                meta_rates,
+                meta_amp,
+                meta_fee,
+                meta_admin_fee,
+                base,
+                input,
+                index_in,
+                index_out,
+            )
+        },
+        |quote| &quote.amount_out,
+    )
 }
 
 /// Mirrors the pinned 3pool `add_liquidity` for a one-coin deposit. The returned
