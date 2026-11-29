@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import sys
 import unittest
@@ -104,20 +105,39 @@ class PublicCompilerTests(unittest.TestCase):
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_sources.cjs')],capture_output=True,text=True)
         self.assertEqual(p.returncode,1);self.assertIn('SOURCE_RUNTIME_MISMATCH',p.stderr)
 
-class RetainedDeploymentTests(unittest.TestCase):
+class RecapturedDeploymentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.root=TOOLS.parents[2]
-        cls.catalog=m.load_json(cls.root/'integration/test/source/deployment-catalog/catalog.json')
-        cls.targets=m.load_json(cls.root/'integration/config/chain-targets.json')
-        cls.rows={r['id']:r for r in cls.catalog['deployments']}
+        workspace = TOOLS.parents[2]
+        base = Path('integration/test/source/deployment-catalog')
+        archive_path = workspace / base / 'evidence/eight-chain-deployments-2026-11-28.tar.gz'
+        m.require(m.sha256(archive_path.read_bytes()) == 'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23',
+                  'RECAPTURE_ARCHIVE_HASH')
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.root = Path(directory.name)
+        recapture = base / 'recapture-2026-11-28.JK5g7GVQ'
+        with tarfile.open(archive_path, 'r:gz') as archive:
+            for member in archive:
+                name = Path(member.name)
+                m.require(member.isfile() and name.is_relative_to(recapture) and '..' not in name.parts,
+                          'RECAPTURE_ARCHIVE_PATH')
+                destination = cls.root / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as source, destination.open('xb') as target:
+                    target.write(source.read())
+        cls.catalog = m.load_json(cls.root / recapture / 'catalog.json')
+        cls.scope = m.load_json(cls.root / recapture / 'scope.json')
+        cls.targets = m.load_json(workspace / 'integration/config/chain-targets.json')
+        cls.rows = {row['id']: row for row in cls.catalog['deployments']}
 
     def evm(self,row):return m.validate_evm(self.root,row,self.targets['targets'][row['chain']])
     def solana(self,row):return m.validate_solana(self.root,row,self.targets['targets']['solana'])
 
     def test_all_eight_chains_have_real_nonempty_runtimes(self):
         self.assertEqual(set(r['chain'] for r in self.rows.values()),set(self.targets['targets']))
-        self.assertGreaterEqual(len(self.rows),16)
+        self.assertEqual(len(self.rows), 16)
+        self.assertEqual(sum(len(row.get('sample_pools', [])) for row in self.rows.values()), 15)
         for row in self.rows.values():
             result=self.solana(row) if row['chain']=='solana' else self.evm(row)
             self.assertTrue(result['runtime_observed'],row['id'])
@@ -140,13 +160,6 @@ class RetainedDeploymentTests(unittest.TestCase):
             elif change=='target':sample['implementation']['address']='0x'+'11'*20
             else:sample['implementation']['sha256']='00'*32
             with self.subTest(change=change),self.assertRaises(m.CatalogError):self.evm(row)
-
-    def test_custom_factory_dependency_getter_and_code_are_bound(self):
-        original=self.rows['base-aerodrome-v2']
-        row=copy.deepcopy(original);row['upgrade']['dependencies'][0]['address']='0x'+'11'*20
-        with self.assertRaises(m.CatalogError):self.evm(row)
-        row=copy.deepcopy(original);row['upgrade']['dependencies'][0]['sha256']='00'*32
-        with self.assertRaises(m.CatalogError):self.evm(row)
 
     def test_programdata_upgrade_authority_slot_context_and_runtime_are_bound(self):
         original=self.rows['solana-orca-whirlpools']
@@ -177,6 +190,51 @@ class RetainedDeploymentTests(unittest.TestCase):
             return data
         with patch.object(m,'json_blob',side_effect=changed),self.assertRaises(m.CatalogError):self.evm(row)
 
+    def test_no_report_only_qualification_and_scope_omission(self):
+        report=m.validate_catalog(self.root,self.catalog,self.scope,self.targets,replay=False)
+        self.assertTrue(report['structurally_valid'],report['errors'])
+        self.assertFalse(report['qualified'])
+        self.assertTrue(all(r['status']=='NOT_QUALIFIED' for r in report['deployments']))
+        partial=copy.deepcopy(self.catalog);partial['deployments'].pop()
+        report=m.validate_catalog(self.root,partial,self.scope,self.targets,replay=False)
+        self.assertFalse(report['structurally_valid']);self.assertIn('SCOPE_MISSING',str(report['errors']))
+
+    def test_base_plan_is_finite_and_bound_to_real_catalog_pools(self):
+        from r01_public_catalog_evm_history import chain_plan
+
+        plan = chain_plan(self.catalog, 'base', catalog_path=None)
+        self.assertEqual(plan['chain_id'], 8453)
+        self.assertEqual(len(plan['cases']), 3)
+        self.assertEqual({case['kind'] for case in plan['cases']}, {'v2-solidly', 'v3'})
+        for case in plan['cases']:
+            row = self.rows[case['catalog_deployment_id']]
+            pool = next(pool for pool in row['sample_pools'] if pool['address'] == case['pool'])
+            self.assertEqual(row['chain'], 'base')
+            self.assertEqual(case['pool_runtime_sha256'], pool['runtime']['sha256'])
+
+        bad = copy.deepcopy(self.catalog)
+        row = next(row for row in bad['deployments'] if row['id'] == 'base-uniswap-v3')
+        row['sample_pools'][0]['address'] = '0x' + '00' * 20
+        with self.assertRaisesRegex(m.CatalogError, 'PLAN_NONZERO_POOL'):
+            chain_plan(bad, 'base', catalog_path=None)
+
+
+class RetainedDeploymentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root=TOOLS.parents[2]
+        cls.catalog=m.load_json(cls.root/'integration/test/source/deployment-catalog/catalog.json')
+        cls.targets=m.load_json(cls.root/'integration/config/chain-targets.json')
+        cls.rows={r['id']:r for r in cls.catalog['deployments']}
+
+    def test_custom_factory_dependency_getter_and_code_are_bound(self):
+        original=self.rows['base-aerodrome-v2']
+        target=self.targets['targets']['base']
+        row=copy.deepcopy(original);row['upgrade']['dependencies'][0]['address']='0x'+'11'*20
+        with self.assertRaises(m.CatalogError):m.validate_evm(self.root,row,target)
+        row=copy.deepcopy(original);row['upgrade']['dependencies'][0]['sha256']='00'*32
+        with self.assertRaises(m.CatalogError):m.validate_evm(self.root,row,target)
+
     def test_compiler_source_proof_and_runtime_reports_cannot_be_substituted(self):
         original=self.rows['ethereum-uniswap-v2']
         for field in ['compiler','artifact','evidence']:
@@ -195,16 +253,6 @@ class RetainedDeploymentTests(unittest.TestCase):
         self.assertEqual(p.returncode,1)
         self.assertNotIn("Cannot find module '"+str(TOOLS/'r01_public_catalog_replay.cjs'),p.stderr)
         self.assertIn('Expected values',p.stderr)
-
-    def test_no_report_only_qualification_and_scope_omission(self):
-        scope=m.load_json(self.root/'integration/test/source/deployment-catalog/scope.json')
-        report=m.validate_catalog(self.root,self.catalog,scope,self.targets,replay=False)
-        self.assertTrue(report['structurally_valid'],report['errors'])
-        self.assertFalse(report['qualified'])
-        self.assertTrue(all(r['status']=='NOT_QUALIFIED' for r in report['deployments']))
-        partial=copy.deepcopy(self.catalog);partial['deployments'].pop()
-        report=m.validate_catalog(self.root,partial,scope,self.targets,replay=False)
-        self.assertFalse(report['structurally_valid']);self.assertIn('SCOPE_MISSING',str(report['errors']))
 
 class FailClosedCatalogTests(unittest.TestCase):
     def test_empty_scope_and_catalog_are_not_an_acceptance(self):

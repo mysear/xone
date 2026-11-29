@@ -1,5 +1,4 @@
 """Multi-chain original-state evidence refuses scope, authority and replay shortcuts."""
-import copy
 import json
 from pathlib import Path
 import sys
@@ -159,18 +158,6 @@ class MultiChainEvidenceTests(unittest.TestCase):
         self.assertEqual(root['state_height'],94)
         self.assertFalse(root['proof_for_execution_H_established'])
         with self.assertRaises(ValueError):evm.state_root_semantics('avalanche',ordinary)
-
-    def test_plan_is_finite_and_bound_to_real_catalog_pool_instance(self):
-        import r01_public_catalog_evm_history as evm
-        from r01_public_catalog import ROOT,load_json
-        data=load_json(ROOT/'integration/test/source/deployment-catalog/catalog.json')
-        plan=evm.chain_plan(data,'base')
-        self.assertEqual(len(plan['cases']),3)
-        self.assertEqual({c['kind'] for c in plan['cases']},{'v2-solidly','v3'})
-        self.assertTrue(all(c['catalog_deployment_id'].startswith('base-') for c in plan['cases']))
-        self.assertEqual(plan['chain_id'],8453)
-        bad=copy.deepcopy(data);row=next(r for r in bad['deployments'] if r['id']=='base-uniswap-v3');row['sample_pools'][0]['address']='0x'+'00'*20
-        with self.assertRaises(ValueError):evm.chain_plan(bad,'base')
 
     def test_simulation_header_view_is_explicit_and_cannot_change_commitment(self):
         import r01_public_catalog_evm_history as evm
