@@ -383,7 +383,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
         if mode == 'missing-executor':
             env[f'XONE_SHARED_{flow.upper()}_NO_EXECUTOR'] = '1'
         ttl_ms = 20000
-    env['XONE_QUOTE_TTL_MS'] = str(ttl_ms)
+    env['XONE_QUOTE_TTL_MS'] = str(60_000 if node else ttl_ms)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with (output / 'process.log').open('w') as log:
         process = subprocess.Popen([binary, info_path], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -498,15 +498,28 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             require(replay['authority'] == 'PROVIDED_LOCAL_STATE' and not replay['verified']
                     and replay['costs']['callerApproval']['status'] == 'SUFFICIENT',
                     'candidate evidence scope or allowance')
+            build_path = f"/v1/quotes/{quote['quoteId']}/build"
             if node:
                 selection = quote['quality']['costRanking'].get('executionSelection') if compare else None
                 requests = [{candidate_field: candidate['candidateHash']}]
                 if selection:
                     requests.append({'executionSelectionHash': selection['selectionHash']})
+                status, invalid = post(build_path, {'checkEvmSimulation': True})
+                require(status == 400 and invalid['error'] == 'INVALID_BUILD_REQUEST', str(invalid))
                 for selected in requests:
-                    status, checked = post(path, selected | {'checkEvmSimulation': True})
+                    request = selected | {'checkEvmSimulation': True}
+                    status, checked = post(path, request)
                     require(status == 200, str(checked))
                     observed = checked['nodeSimulation']
+                    base_fee = int(replay['executionBaseFee'])
+                    tx = replay['transactionContext']
+                    gas_price = min(int(tx['gas_price']), base_fee + int(tx['max_priority_fee_per_gas']))
+                    gas_used = observed['gasUsed']
+                    require(observed['executionFee'] == dict(gasPriceWei=str(gas_price),
+                                amountWei=str(gas_used * gas_price), baseFeeBurnedWei=str(gas_used * base_fee),
+                                priorityFeeWei=str(gas_used * (gas_price - base_fee)))
+                            and observed['executionFee']['amountWei'] == replay['fees']['evmFeeWei'],
+                            'Geth execution fee mismatch')
                     require(checked['transaction'] == replay['transaction']
                             and checked['bindingHash'] == observed['bindingHash'] == replay['bindingHash']
                             and observed['authority'] == 'CANONICAL_RPC_SIMULATED'
@@ -519,12 +532,19 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and observed['settlement']['actualBuyAmount'] == outcome['actual_buy_amount']
                             and observed['evidenceHash'] == digest({key: v for key, v in observed.items() if key != 'evidenceHash'}),
                             'Geth candidate evidence mismatch')
+                    status, built_checked = post(build_path, request)
+                    require(status == 200 and all(built_checked[key] == value for key, value in selected.items())
+                            and built_checked['nodeSimulation'] == observed
+                            and built_checked['transaction'] == checked['transaction']
+                            and built_checked['bindingHash'] == checked['bindingHash']
+                            and built_checked['simulationEvidenceHash'] == digest(checked)
+                            and built_checked['buildHash'] == digest({k: v for k, v in built_checked.items() if k != 'buildHash'})
+                            and not built_checked['ready'] and not built_checked['verified'], str(built_checked))
                     filename = 'node-selection.json' if 'executionSelectionHash' in selected else 'node-simulation.json'
                     (output / filename).write_text(json.dumps(checked) + '\n')
             status, invalid = post(path, {candidate_field: '0' * 64})
             require(status == 422 and invalid['error'] == mismatch,
                     str(invalid))
-            build_path = f"/v1/quotes/{quote['quoteId']}/build"
             build_request = {candidate_field: candidate['candidateHash']}
             status, built = post(build_path, build_request)
             require(status == 200, str(built))
@@ -558,10 +578,11 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 status, invalid = post(build_path, {})
                 default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
                 require(status == 422 and invalid['error'] == default_error, str(invalid))
-            expires = quote['validity']['expiresAtMs'] / 1000
-            time.sleep(max(0, expires - time.time()) + .05)
-            status, invalid = post(build_path, build_request)
-            require(status == 409 and invalid['error'] == 'QUOTE_EXPIRED', str(invalid))
+            if not node:
+                expires = quote['validity']['expiresAtMs'] / 1000
+                time.sleep(max(0, expires - time.time()) + .05)
+                status, invalid = post(build_path, build_request)
+                require(status == 409 and invalid['error'] == 'QUOTE_EXPIRED', str(invalid))
             (output / 'quote.json').write_text(json.dumps(quote) + '\n')
             (output / 'simulation.json').write_text(json.dumps(replay) + '\n')
             (output / 'build.json').write_text(json.dumps(built) + '\n')

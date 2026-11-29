@@ -1477,6 +1477,8 @@ fn shared_dag_evidence(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRequest {
+    #[serde(default, rename = "checkEvmSimulation")]
+    check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
     shared_suffix_candidate_hash: Option<String>,
     #[serde(default, rename = "sharedPrefixCandidateHash")]
@@ -1507,16 +1509,20 @@ async fn build_transaction(
     ]) {
         return Err(failure(err("INVALID_BUILD_REQUEST")));
     }
-    if request.shared_prefix_candidate_hash.is_some()
+    let shared = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some()
-        || request.execution_selection_hash.is_some()
-    {
+        || request.execution_selection_hash.is_some();
+    if request.check_evm_simulation && !shared {
+        return Err(failure(err("INVALID_BUILD_REQUEST")));
+    }
+    if shared {
         let Json(evidence) = run_simulation(
             &api,
             &id,
             deadline,
             SimulationRequest {
+                check_evm_simulation: request.check_evm_simulation,
                 shared_suffix_candidate_hash: request.shared_suffix_candidate_hash,
                 shared_prefix_candidate_hash: request.shared_prefix_candidate_hash,
                 shared_dag_candidate_hash: request.shared_dag_candidate_hash,
@@ -1546,6 +1552,7 @@ async fn build_transaction(
             "sharedPrefixCandidateHash",
             "sharedSuffixCandidateHash",
             "executionSelectionHash",
+            "nodeSimulation",
         ] {
             if let Some(value) = evidence.get(field) {
                 response[field] = value.clone();

@@ -1,5 +1,5 @@
 use super::{
-    balance, balance_call, check_execution_context, err, hash, json, quantity_u64, rpc,
+    balance, balance_call, check_execution_context, err, hash, json, quantity, quantity_u64, rpc,
     source_state, token_balance, verify_execution_header, Api, BalancePoint, Instant, Result,
     Value,
 };
@@ -7,6 +7,7 @@ use crate::local_simulation::Failure;
 use xone_domain::singleton::ZERO_ADDRESS;
 use xone_domain::BlockRef;
 use xone_execution_plan::{Context, Transaction};
+use xone_execution_preparation::evm_native_cost::measured_native_cost;
 use xone_simulation::evm_fixture::{
     EvmStatus, FixtureState, SimulationOutcome, TransactionContext,
 };
@@ -112,8 +113,7 @@ async fn observe(
     if !matches!(
         (env.fork.as_str(), env.parent_beacon_block_root.as_ref()),
         ("shanghai", None) | ("cancun", Some(_))
-    )
-        || source.chain_key != *chain
+    ) || source.chain_key != *chain
         || transaction.chain_key != *chain
         || transaction.from != context.caller
         || tx.chain_id != env.chain_id
@@ -228,6 +228,30 @@ async fn observe(
         "gasUsed":local.execution.gas_used,"logsHash":local.execution.logs_hash,
         "returnData":outcome["returnData"],"localReceiptHash":local.receipt_hash,"settlement":settlement,
     });
+    if env.fork == "shanghai" {
+        let native = local.native_fees.as_ref().ok_or_else(unsupported)?;
+        let gas_price = quantity(&simulated[0]["transactions"][0]["gasPrice"])?;
+        let model = measured_native_cost(
+            quantity_u64(&outcome["gasUsed"])?,
+            tx.gas_limit,
+            &env.base_fee,
+            &tx.gas_price,
+            tx.max_priority_fee_per_gas.as_ref(),
+        )
+        .map_err(|_| bad())?;
+        if gas_price != model.effective_gas_price
+            || gas_price != native.effective_gas_price
+            || model.execution_fee != native.execution_fee
+            || model.base_fee_burned != native.base_fee_burned
+            || model.priority_fee_paid != native.priority_fee_paid
+        {
+            return Err(bad());
+        }
+        evidence["executionFee"] = json!({
+            "gasPriceWei":gas_price,"amountWei":model.execution_fee,
+            "baseFeeBurnedWei":model.base_fee_burned,"priorityFeeWei":model.priority_fee_paid,
+        });
+    }
     evidence["evidenceHash"] = hash(&evidence)?.into();
     Ok(evidence)
 }
