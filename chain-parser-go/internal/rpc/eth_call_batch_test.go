@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,6 +86,34 @@ func TestEthCallBatchRejectsPartialOrAmbiguousReplies(t *testing.T) {
 	} {
 		if values, err := decodeEthCallBatch([]byte(raw), 2); err == nil || values != nil {
 			t.Fatalf("accepted %s: %v", raw, values)
+		}
+	}
+}
+
+func TestEthCallBatchRetriesWholeBatchRateLimit(t *testing.T) {
+	const limited = `{"id":1,"jsonrpc":"2.0","error":{"code":-32005,"message":"rate limit exceeded"}}`
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			io.WriteString(w, limited)
+			return
+		}
+		io.WriteString(w, `[{"jsonrpc":"2.0","id":1,"result":"0xaa"},{"jsonrpc":"2.0","id":2,"result":"0xbb"}]`)
+	}))
+	defer server.Close()
+	c := New([]string{server.URL}, time.Second, 1<<16)
+	if err := c.SetPolicy(Policy{MaxAttempts: 2, BaseBackoff: time.Millisecond, MaxBackoff: time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	values, err := c.BatchEthCall(context.Background(), [][]any{{"a"}, {"b"}})
+	if err != nil || attempts.Load() != 2 || !slices.Equal(values, []string{"0xaa", "0xbb"}) {
+		t.Fatal(values, attempts.Load(), err)
+	}
+	for _, raw := range []string{limited + "{}", `{"id":1,"id":1,"jsonrpc":"2.0","error":{"code":-32005}}`,
+		`{"id":1,"jsonrpc":"2.0","error":{"code":-32005},"result":"0xaa"}`,
+		`{"id":2,"jsonrpc":"2.0","error":{"code":-32005}}`} {
+		if values, err := decodeEthCallBatch([]byte(raw), 2); values != nil || Classify(err) != InvalidResponse {
+			t.Fatalf("accepted %s: %v, %v", raw, values, err)
 		}
 	}
 }

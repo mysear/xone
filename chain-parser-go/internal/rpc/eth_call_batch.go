@@ -42,7 +42,19 @@ func encodeRequest(method string, params any) ([]byte, error) {
 func decodeEthCallBatch(raw []byte, count int) ([]string, error) {
 	invalid := errors.New("RPC_INVALID_BATCH_ENVELOPE")
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+	tok, err := dec.Token()
+	// Some providers reject the entire batch with one rate-limit response.
+	// Preserve its class so the ordinary endpoint retry policy applies.
+	if err == nil && tok == json.Delim('{') {
+		member, fields, err := decodeBatchMember(dec)
+		if err == nil && member.JSONRPC == "2.0" && member.ID == 1 && !fields["result"] &&
+			member.Error != nil && member.Error.Code == -32005 {
+			if _, err := dec.Token(); err == io.EOF {
+				return nil, errors.New("RPC_ERROR_-32005")
+			}
+		}
+	}
+	if err != nil || tok != json.Delim('[') {
 		return nil, invalid
 	}
 	results := make([]string, count)
@@ -51,36 +63,8 @@ func decodeEthCallBatch(raw []byte, count int) ([]string, error) {
 		if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 			return nil, invalid
 		}
-		var member rpcResponse
-		fields := make(map[string]bool)
-		for dec.More() {
-			tok, err := dec.Token()
-			key, ok := tok.(string)
-			if err != nil || !ok || fields[strings.ToLower(key)] {
-				return nil, invalid
-			}
-			fields[strings.ToLower(key)] = true
-			switch key {
-			case "jsonrpc":
-				err = dec.Decode(&member.JSONRPC)
-			case "id":
-				err = dec.Decode(&member.ID)
-			case "result":
-				err = dec.Decode(&member.Result)
-			case "error":
-				err = dec.Decode(&member.Error)
-			default:
-				var ignored json.RawMessage
-				err = dec.Decode(&ignored)
-			}
-			if err != nil {
-				return nil, invalid
-			}
-		}
-		if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
-			return nil, invalid
-		}
-		if member.JSONRPC != "2.0" || member.ID < 1 || member.ID > count || seen[member.ID-1] || fields["result"] == fields["error"] {
+		member, fields, err := decodeBatchMember(dec)
+		if err != nil || member.JSONRPC != "2.0" || member.ID < 1 || member.ID > count || seen[member.ID-1] || fields["result"] == fields["error"] {
 			return nil, invalid
 		}
 		if fields["error"] {
@@ -101,4 +85,37 @@ func decodeEthCallBatch(raw []byte, count int) ([]string, error) {
 		return nil, invalid
 	}
 	return results, nil
+}
+
+// The caller has already consumed the opening object token.
+func decodeBatchMember(dec *json.Decoder) (member rpcResponse, fields map[string]bool, err error) {
+	fields = make(map[string]bool)
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok || fields[strings.ToLower(key)] {
+			return member, nil, errors.New("RPC_INVALID_BATCH_ENVELOPE")
+		}
+		fields[strings.ToLower(key)] = true
+		switch key {
+		case "jsonrpc":
+			err = dec.Decode(&member.JSONRPC)
+		case "id":
+			err = dec.Decode(&member.ID)
+		case "result":
+			err = dec.Decode(&member.Result)
+		case "error":
+			err = dec.Decode(&member.Error)
+		default:
+			var ignored json.RawMessage
+			err = dec.Decode(&ignored)
+		}
+		if err != nil {
+			return member, nil, err
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return member, nil, errors.New("RPC_INVALID_BATCH_ENVELOPE")
+	}
+	return member, fields, nil
 }

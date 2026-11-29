@@ -111,6 +111,20 @@ class HistoricalWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
             source.response(method, ['0x2', False])
 
+    def test_replay_preserves_whole_batch_rate_limit(self):
+        source = ArchiveRPC('source')
+        calls = [dict(id=i, jsonrpc='2.0', method='eth_call', params=[{'data': '0x01'}, '0x50']) for i in (1, 2)]
+        raw = b'{"id":1,"jsonrpc":"2.0","error":{"code":-32005,"message":"rate limit exceeded"}}'
+        bad = raw[:-1] + b',"result":"0x01"}'
+        source.add(Path('invalid.raw'), BATCH_METHOD, calls, bad)
+        with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+            source.dispatch(calls)
+        source.add(Path('limited.raw'), BATCH_METHOD, calls, raw)
+        with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
+                patch('replay_beacon_window.rpc_observation', return_value=(BATCH_METHOD, calls, raw)):
+            self.assertEqual(source.dispatch(calls), raw)
+        self.assertEqual((source.errors, source.served_batches), (2, 1))
+
     def test_checks_stage_digest_and_original_journal_lineage(self):
         start = dict(block=dict(number_or_slot=7, hash='a'), online_generation=1, journal_seq=1)
         end = dict(start, journal_seq=2, block=dict(number_or_slot=8, hash='b', parent_hash='a'))

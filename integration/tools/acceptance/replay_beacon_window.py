@@ -47,6 +47,12 @@ class ArchiveRPC(RecordedRPC):
             reply = None
         if method == BATCH_METHOD:
             require(valid_call_batch(params), 'REPLAY_INVALID_CALL_BATCH')
+            if (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and type(reply.get('id')) is int
+                    and reply['id'] == 1 and 'result' not in reply and isinstance(reply.get('error'), dict)
+                    and type(reply['error'].get('code')) is int and reply['error']['code'] == -32005
+                    and len({key.lower() for key in reply}) == len(reply)):
+                self.add_rate_limited_batch(path, method, params, body)
+                return
             if (not isinstance(reply, list) or len(reply) != len(params)
                     or any(not isinstance(r, dict) or r.get('jsonrpc') != '2.0' or type(r.get('id')) is not int
                            for r in reply)
@@ -55,15 +61,12 @@ class ArchiveRPC(RecordedRPC):
                 return
             successes = [r for r in reply if 'error' not in r and isinstance(r.get('result'), str)]
             if len(successes) != len(reply):
-                self.errors += 1
                 rate_limited = [r for r in reply if 'result' not in r and isinstance(r.get('error'), dict)
                                 and r['error'].get('code') == -32005]
                 if len(successes) + len(rate_limited) == len(reply):
-                    key = (method, canonical(params))
-                    digest = sha(body)
-                    previous = self.rate_limited_batches.get(key)
-                    if previous is None or digest < previous[2]:
-                        self.rate_limited_batches[key] = path, None, digest
+                    self.add_rate_limited_batch(path, method, params, body)
+                else:
+                    self.errors += 1
                 return
             # IDs associate results even when a server returns them out of order.
             reply.sort(key=lambda r: r['id'])
@@ -82,6 +85,14 @@ class ArchiveRPC(RecordedRPC):
             require(self.index[key][1] == digest, 'AMBIGUOUS_CAPTURE_RESULT')
         else:
             self.index[key] = path, digest, sha(body)
+
+    def add_rate_limited_batch(self, path, method, params, body):
+        self.errors += 1
+        key = (method, canonical(params))
+        digest = sha(body)
+        previous = self.rate_limited_batches.get(key)
+        if previous is None or digest < previous[2]:
+            self.rate_limited_batches[key] = path, None, digest
 
     def dispatch(self, request):
         if isinstance(request, list):
