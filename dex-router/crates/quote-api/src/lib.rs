@@ -1830,9 +1830,6 @@ async fn run_simulation(
     let receipt_backend = simulation_request
         .check_evm_receipt
         .then(|| backend.clone());
-    let native_backend = simulation_request
-        .check_evm_simulation
-        .then(|| backend.clone());
     let mut shared_candidate = simulation_request
         .shared_dag_candidate_hash
         .map(local_simulation::SharedCandidate::Dag)
@@ -1864,6 +1861,49 @@ async fn run_simulation(
         } else {
             None
         };
+    let backend = if simulation_request.check_evm_simulation
+        && shared_candidate.is_some()
+        && api.config.config.simulation.evm_cancun_verified_rpc_state
+        && api.config.config.simulation.evm_cancun_verified_chain == cached.context().chain_key
+        && backend.fixture().execution_environment.fork == "cancun"
+        && backend.fixture().state_anchor.chain_key == cached.context().chain_key
+    {
+        let fixture = evm_receipt::refresh_simulation_fixture(
+            api,
+            backend.fixture(),
+            &cached.view().reference.block,
+            deadline,
+        )
+        .await
+        .map_err(simulation_failure)?;
+        if execution_selection.is_some()
+            && fixture.execution_environment.block_hash
+                != backend.fixture().execution_environment.block_hash
+        {
+            return Err(simulation_failure(local_simulation::Failure::new(
+                "EVM_NODE_SIMULATION_REORGED",
+                "rpc_state",
+            )));
+        }
+        let caller = cached.context().caller.clone();
+        let prepare =
+            tokio::task::spawn_blocking(move || backend.with_verified_fixture(fixture, &caller));
+        tokio::time::timeout_at(deadline.into(), prepare)
+            .await
+            .map_err(|_| {
+                simulation_failure(local_simulation::Failure::new(
+                    "SIMULATION_TIMEOUT",
+                    "rpc_state",
+                ))
+            })?
+            .map_err(|_| failure(err("SIMULATION_FAILED")))?
+            .map_err(failure)?
+    } else {
+        backend
+    };
+    let native_backend = simulation_request
+        .check_evm_simulation
+        .then(|| backend.clone());
     let executed = if let Some(candidate) = shared_candidate {
         let field = candidate.response_field();
         let digest = candidate.hash().to_owned();

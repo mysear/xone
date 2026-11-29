@@ -293,7 +293,7 @@ def audit_approval(rows, bank, mode, exact, quote, selected):
 
 
 @contextmanager
-def shared_geth_bank(node, report, output, cancun=False):
+def shared_geth_bank(node, report, output, cancun=False, refresh=False):
     output.mkdir(parents=True)
     bank = report['executionBank']
     environment = bank['runs'][0]['execution_environment']
@@ -367,6 +367,9 @@ def shared_geth_bank(node, report, output, cancun=False):
                     code=beacon_code, storage=[dict(slot=slot, value=rpc('eth_getStorageAt',
                         [beacon_address, slot, {'blockHash': source['hash'], 'requireCanonical': True}]))
                         for slot in slots]))
+            if refresh:
+                caller = next(a for a in bank['accounts'] if a['address'] == report['binding']['caller'])
+                caller['balance'] = str(int(caller['balance']) + 1)
             report['binding']['block'].update(number_or_slot=1, hash=source['hash'],
                                               parent_hash=source['parentHash'], timestamp_ms=anchor['timestamp'] * 1000)
             for pool in report['binding']['pools']:
@@ -381,13 +384,15 @@ def shared_geth_bank(node, report, output, cancun=False):
 
 
 def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None,
-                         node=None, rewind=None):
+                         node=None, rewind=None, refresh=False):
     output.mkdir(parents=True)
     info_path = output / 'ready.json'
     env = {key: value for key, value in os.environ.items() if not key.startswith('XONE_')}
     env[f'XONE_SHARED_{flow.upper()}_BANK'] = str(bank)
     if node:
         env['XONE_SHARED_NODE_RPC'] = node[0]
+    if refresh:
+        env['XONE_SHARED_RPC_REFRESH'] = '1'
     quality_field = 'shared' + flow.title()
     candidate_field = quality_field + 'CandidateHash'
     mismatch = f'EXECUTION_SHARED_{flow.upper()}_HASH_MISMATCH'
@@ -531,6 +536,10 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     status, checked = post(path, request)
                     require(status == 200, str(checked))
                     observed = checked['nodeSimulation']
+                    if refresh:
+                        require(checked['bundleHash'] != replay['bundleHash']
+                                and int(checked['outcome']['native_fees']['caller_before']) + 1
+                                == int(outcome['native_fees']['caller_before']), 'Geth caller proof was not used')
                     base_fee = int(replay['executionBaseFee'])
                     tx = replay['transactionContext']
                     gas_price = min(int(tx['gas_price']), base_fee + int(tx['max_priority_fee_per_gas']))
@@ -625,12 +634,14 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             process.wait(timeout=10)
 
 
-if __name__ == '__main__' and sys.argv[1:2] in (['--shared-geth'], ['--shared-geth-cancun']):
+if __name__ == '__main__' and sys.argv[1:2] in (['--shared-geth'], ['--shared-geth-cancun'], ['--shared-geth-refresh']):
     flow = sys.argv[2]
     require(flow in ('prefix', 'suffix', 'dag'), 'Unsupported shared flow')
     binary, bank, output, node = (Path(arg).resolve() for arg in sys.argv[3:])
     report = json.loads(bank.read_bytes())
-    with shared_geth_bank(node, report, output, sys.argv[1].endswith('-cancun')) as (bank, endpoint, state_root, rpc):
+    refresh = sys.argv[1] == '--shared-geth-refresh'
+    cancun = sys.argv[1] != '--shared-geth'
+    with shared_geth_bank(node, report, output, cancun, refresh) as (bank, endpoint, state_root, rpc):
         def rewind():
             rpc('debug_setHead', ['0x1'])
             require(rpc('eth_getBlockByNumber', ['0x2', False]) is None, 'Geth execution block rewind')
@@ -638,7 +649,8 @@ if __name__ == '__main__' and sys.argv[1:2] in (['--shared-geth'], ['--shared-ge
         for exact_out in (False, True):
             key = 'exact-out' if exact_out else 'exact-in'
             shared_flow_scenario(binary, bank, report, output / key, flow=flow, exact_out=exact_out,
-                                 node=(endpoint, state_root), rewind=rewind if exact_out else None)
+                                 node=(endpoint, state_root), rewind=rewind if exact_out else None,
+                                 refresh=refresh)
     (output / 'report.json').write_text(json.dumps(dict(passed=True, amount_modes=2)) + '\n')
 elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])

@@ -50,6 +50,9 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
     if source["hash"] != block.hash || source["parentHash"] != block.parent_hash {
         return Err(err("EVM_NODE_SIMULATION_REORGED"));
     }
+    if execution.is_null() && template.state_anchor.block_hash == block.hash {
+        return Err(err("EVM_NODE_SIMULATION_REORGED"));
+    }
     if execution.is_null() || header_fork(&execution) != "cancun" {
         return Err(unsupported());
     }

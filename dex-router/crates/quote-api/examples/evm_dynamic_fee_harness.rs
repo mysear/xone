@@ -317,6 +317,10 @@ async fn main() {
     if let Ok(endpoint) = std::env::var("XONE_SHARED_NODE_RPC") {
         config.config.chains[0].rpc_urls = vec![endpoint];
     }
+    if std::env::var_os("XONE_SHARED_RPC_REFRESH").is_some() {
+        config.config.simulation.evm_cancun_verified_rpc_state = true;
+        config.config.simulation.evm_cancun_verified_chain = config.config.chains[0].key.clone();
+    }
     if prepared_http.is_some() {
         config.config.chains[0].rpc_urls = vec![rpc.url.clone()];
         config.config.api.evm_preparation.insert(
