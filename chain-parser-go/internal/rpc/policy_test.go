@@ -502,6 +502,69 @@ func TestIdentityMismatchIsObservableAndClassified(t *testing.T) {
 	}
 }
 
+func TestVerifyEVMGenesisByHashAfterForbiddenHeight(t *testing.T) {
+	genesis := "0x" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, hash, height string
+		numberStatus       int
+		wantHashRead       bool
+		wantClass          ErrorClass
+	}{
+		{"forbidden height", genesis, "0x0", http.StatusForbidden, true, ""},
+		{"wrong hash", "0x" + strings.Repeat("b", 64), "0x0", http.StatusForbidden, true, IdentityMismatch},
+		{"wrong height", genesis, "0x1", http.StatusForbidden, true, IdentityMismatch},
+		{"missing height", genesis, "", http.StatusForbidden, true, IdentityMismatch},
+		{"unauthorized", genesis, "0x0", http.StatusUnauthorized, false, AccessDenied},
+		{"numbered genesis mismatch", "0x" + strings.Repeat("b", 64), "0x0", http.StatusOK, false, IdentityMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hashReads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Method string
+					Params []any
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch request.Method {
+				case "eth_chainId":
+					fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x38"}`)
+					return
+				case "eth_getBlockByNumber":
+					if tc.numberStatus != http.StatusOK {
+						w.WriteHeader(tc.numberStatus)
+						return
+					}
+				case "eth_getBlockByHash":
+					hashReads.Add(1)
+					if len(request.Params) != 2 || request.Params[0] != genesis || request.Params[1] != false {
+						t.Errorf("unexpected genesis request: %+v", request)
+					}
+				default:
+					t.Errorf("unexpected method: %s", request.Method)
+				}
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"hash":%q,"number":%q}}`, tc.hash, tc.height)
+			}))
+			defer server.Close()
+			client := New([]string{server.URL}, time.Second, 4096)
+			err := client.VerifyEVM(context.Background(), "evm:56", genesis)
+			if Classify(err) != tc.wantClass || client.Providers()[0].Quarantined != (tc.wantClass != "") {
+				t.Fatal(err, client.Providers())
+			}
+			wantHashReads := int32(0)
+			if tc.wantHashRead {
+				wantHashReads = 1
+			}
+			if got := hashReads.Load(); got != wantHashReads {
+				t.Fatalf("hash reads: got %d, want %d", got, wantHashReads)
+			}
+		})
+	}
+}
+
 func TestNonTransientProviderIsNotRetriedInLaterRounds(t *testing.T) {
 	var invalidCalls atomic.Int32
 	invalid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

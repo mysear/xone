@@ -12,6 +12,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/trie"
+
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // ChainBodyCommitmentsV1 is opt-in; the default Adapter path remains legacy.
@@ -110,13 +112,11 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 	if err != nil || a.Chain.Key != "evm:"+strconv.FormatUint(id, 10) {
 		return empty, errors.New("BLOCK_BODY_FINGERPRINT")
 	}
-	origin, err := call("eth_getBlockByNumber", []any{"0x0", false})
-	if err != nil {
+	if err := rpc.VerifyEVMGenesis(genesis, call); err != nil {
+		if errors.Is(err, rpc.ErrWrongGenesis) {
+			return empty, errors.New("BLOCK_BODY_FINGERPRINT")
+		}
 		return empty, err
-	}
-	var originHash struct{ Hash string }
-	if json.Unmarshal(origin, &originHash) != nil || !strings.EqualFold(originHash.Hash, genesis) {
-		return empty, errors.New("BLOCK_BODY_FINGERPRINT")
 	}
 	raw, err := call("eth_getBlockByNumber", []any{tag, false})
 	if err != nil {

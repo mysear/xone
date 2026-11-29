@@ -16,7 +16,7 @@ BATCH_METHOD = 'jsonrpc_batch'
 STAGED_V1 = 'derived-state-from-recorded-rpc'
 STAGED_SETTLEMENT = 'settlement-state-from-recorded-rpc/v1'
 STAGED_V2 = 'derived-state-from-recorded-rpc/v2'
-REPLAY_METHODS = METHODS | {'eth_getRawTransactionByHash', BATCH_METHOD}
+REPLAY_METHODS = METHODS | {'eth_getBlockByHash', 'eth_getRawTransactionByHash', BATCH_METHOD}
 FILE_LIMIT = LIMITS['max_record_bytes'] * 2 + (256 << 10)
 
 

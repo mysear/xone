@@ -44,6 +44,10 @@ func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *
 	}
 	cfg.Config.State.Path = t.TempDir()
 	cfg.Config.Journal.MaxBytes = 256 << 10
+	// The local RPC recorder synchronously persists each response and pin.
+	// Allow for filesystem latency under -race.
+	const archiveTimeoutMS = 15000
+	cfg.Config.Journal.TimeoutMS = archiveTimeoutMS
 	cfg.Token = "raw-maintenance-auth-token-for-tests"
 	cfg.Config.Journal.RawEvidence = &config.RawEvidenceConfig{MaxBytes: 64 << 20, MaxRecords: 10000, MaxRecordBytes: 4 << 20}
 	mk := func(n int64, parent common.Hash) *types.Header {
@@ -175,7 +179,7 @@ func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *
 		// fixtures use two endpoints and synchronous archive persistence.
 		cfg.Config.Journal.TimeoutMS = ch.ProviderProbe.TimeoutMS
 	}
-	c := config.RawMaintenanceConfig{SinkPath: t.TempDir(), SinkMaxBytes: 64 << 20, SinkMaxRecords: 10000, IntervalMS: 60000, TimeoutMS: 5000, ReplayTimeoutMS: 5000, KeepMS: 0, TargetBytes: 32 << 20, MaxScan: 32, MaxArchive: 4, MaxReclaims: 4, MaxRawBytes: 4 << 20, MaxDecodedBytes: 4 << 20, MaxPageRecords: 100, MaxRequestBytes: 8192, MaxPinsPerCapture: 64, DecoderVersion: RawStagedDecoderVersion}
+	c := config.RawMaintenanceConfig{SinkPath: t.TempDir(), SinkMaxBytes: 64 << 20, SinkMaxRecords: 10000, IntervalMS: 60000, TimeoutMS: archiveTimeoutMS, ReplayTimeoutMS: archiveTimeoutMS, KeepMS: 0, TargetBytes: 32 << 20, MaxScan: 32, MaxArchive: 4, MaxReclaims: 4, MaxRawBytes: 4 << 20, MaxDecodedBytes: 4 << 20, MaxPageRecords: 100, MaxRequestBytes: 8192, MaxPinsPerCapture: 64, DecoderVersion: RawStagedDecoderVersion}
 	for _, change := range changes {
 		change(&c)
 	}
@@ -518,7 +522,11 @@ func TestRawMaintenanceCloseCancelsInFlightReplay(t *testing.T) {
 	})
 	finished := make(chan error, 1)
 	go func() { _, err := m.Replay(context.Background(), key, request); finished <- err }()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-finished:
+		t.Fatalf("replay exited before reaching the blocking RPC: %v", err)
+	}
 	start := time.Now()
 	if err := m.Close(); err != nil {
 		t.Fatal(err)

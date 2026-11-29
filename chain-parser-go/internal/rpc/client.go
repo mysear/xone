@@ -313,13 +313,11 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 			}
 		}
 		if e == nil {
-			var block struct {
-				Hash string `json:"hash"`
-			}
-			e = c.readIdentity(endpointCtx, url, "eth_getBlockByNumber", []any{"0x0", false}, &block)
-			if e == nil && !strings.EqualFold(block.Hash, genesis) {
-				e = errors.New("RPC_WRONG_GENESIS")
-			}
+			e = VerifyEVMGenesis(genesis, func(method string, params []any) (json.RawMessage, error) {
+				var raw json.RawMessage
+				err := c.readIdentity(endpointCtx, url, method, params, &raw)
+				return raw, err
+			})
 		}
 		endpointCancel()
 		if errors.Is(e, ErrRecordingFailed) {
@@ -359,19 +357,44 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 	return verified, nil
 }
 
+var ErrWrongGenesis = errors.New("RPC_WRONG_GENESIS")
+
+// VerifyEVMGenesis checks the configured genesis on an already selected
+// endpoint. Some public gateways forbid height zero but serve the fixed hash.
+func VerifyEVMGenesis(genesis string, read func(string, []any) (json.RawMessage, error)) error {
+	raw, err := read("eth_getBlockByNumber", []any{"0x0", false})
+	byHash := err != nil && err.Error() == "RPC_HTTP_403" && isEVMHash(genesis)
+	if byHash {
+		raw, err = read("eth_getBlockByHash", []any{genesis, false})
+	}
+	if err != nil {
+		return err
+	}
+	var block struct {
+		Hash   string `json:"hash"`
+		Number string `json:"number"`
+	}
+	if json.Unmarshal(raw, &block) != nil || !strings.EqualFold(block.Hash, genesis) || (byHash && block.Number != "0x0") {
+		return ErrWrongGenesis
+	}
+	return nil
+}
+
 // SameEVMHash treats valid 32-byte hex hashes as bytes. Non-hash aliases used
 // by explicit debug fixtures remain case-sensitive strings.
 func SameEVMHash(a, b string) bool {
-	if len(a) != 66 || len(b) != 66 || !strings.HasPrefix(a, "0x") || !strings.HasPrefix(b, "0x") {
-		return a == b
-	}
-	if _, err := hex.DecodeString(a[2:]); err != nil {
-		return a == b
-	}
-	if _, err := hex.DecodeString(b[2:]); err != nil {
+	if !isEVMHash(a) || !isEVMHash(b) {
 		return a == b
 	}
 	return strings.EqualFold(a, b)
+}
+
+func isEVMHash(hash string) bool {
+	if len(hash) != 66 || !strings.HasPrefix(hash, "0x") {
+		return false
+	}
+	_, err := hex.DecodeString(hash[2:])
+	return err == nil
 }
 
 // ConfirmEVMBlock requires agreement from at least two distinct, non-quarantined

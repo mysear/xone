@@ -108,24 +108,22 @@ func (r *nativeProofReader) checkProviderIdentity() error {
 		return err
 	}
 	var id string
-	json.Unmarshal(identity, &id)
+	if json.Unmarshal(identity, &id) != nil {
+		return errors.New("BLOCK_BODY_FINGERPRINT")
+	}
 	number, e := canonicalIndex(id)
 	if e != nil || "evm:"+strconv.FormatUint(number, 10) != r.chainKey {
 		return errors.New("BLOCK_BODY_FINGERPRINT")
 	}
-	origin, err := r.call("eth_getBlockByNumber", []any{"0x0", false})
-	if err != nil {
-		return err
-	}
-	var hash struct{ Hash string }
-	if json.Unmarshal(origin, &hash) != nil || !strings.EqualFold(hash.Hash, r.genesis) {
+	err = rpc.VerifyEVMGenesis(r.genesis, r.call)
+	if errors.Is(err, rpc.ErrWrongGenesis) {
 		return errors.New("BLOCK_BODY_FINGERPRINT")
 	}
-	return nil
+	return err
 }
 func (r *nativeProofReader) call(method string, params []any) (json.RawMessage, error) {
 	switch method {
-	case "eth_chainId", "eth_getBlockByNumber", "eth_getBlockReceipts", "eth_getTransactionReceipt", "eth_getRawTransactionByHash", "eth_getProof":
+	case "eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionReceipt", "eth_getRawTransactionByHash", "eth_getProof":
 	default:
 		return nil, errors.New("NATIVE_PROOF_RPC_METHOD_FORBIDDEN")
 	}
