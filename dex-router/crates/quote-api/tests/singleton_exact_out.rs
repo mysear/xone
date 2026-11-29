@@ -5,9 +5,50 @@ use axum::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, BlockRef, Pool, Snapshot, SnapshotRef, SCHEMA_VERSION};
+use xone_domain::{
+    hash, scope_hash, Amount, BlockRef, Pool, Snapshot, SnapshotRef, SCHEMA_VERSION,
+};
 use xone_quote_api::Api;
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+fn assert_amount_bound(quote: &Value, pool: &Pool, zero_for_one: bool, exact_in: bool) {
+    let bound = &quote["quality"]["objectiveBound"];
+    assert_eq!(
+        bound["scope"],
+        "RETAINED_SUPPORTED_PATHS_INCLUDING_SINGLETON_CL_AT_SNAPSHOT"
+    );
+    assert_eq!(bound["candidatePaths"], 1);
+    let state = pool
+        .singleton_cl
+        .as_ref()
+        .unwrap_or_else(|| &pool.singleton_advanced.as_ref().unwrap().snapshot);
+    let price = &state.core.sqrt_price_x96.0;
+    let price_squared = price * price;
+    let one: Amount = "1".parse().unwrap();
+    let scale = one.0 << 192usize;
+    let (output_rate, input_rate) = if zero_for_one {
+        (price_squared, scale)
+    } else {
+        (scale, price_squared)
+    };
+    let output: Amount = serde_json::from_value(quote["grossBuyAmount"].clone()).unwrap();
+    if exact_in {
+        assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
+        let input: Amount = serde_json::from_value(quote["consumedIn"].clone()).unwrap();
+        let upper = (&input.0 * output_rate) / input_rate;
+        assert!(upper >= output.0);
+        assert_eq!(bound["limitAtoms"], upper.to_string());
+        assert_eq!(bound["gapAtoms"], (upper - &output.0).to_string());
+        return;
+    }
+    assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+    let input: Amount = serde_json::from_value(quote["requiredSellAmount"].clone()).unwrap();
+    let lower = (&output.0 * input_rate + (&output_rate - 1u8)) / output_rate;
+    assert!(lower <= input.0);
+    assert_eq!(bound["limitAtoms"], lower.to_string());
+    assert_eq!(bound["gapAtoms"], (&input.0 - lower).to_string());
+}
+
 fn corpus() -> Value {
     serde_json::from_slice(
         &std::fs::read(concat!(
@@ -162,6 +203,7 @@ async fn singleton_http_full_targets_plans_views_and_limits_match_original_core(
         assert_eq!(q["requiredSellAmount"], c["requiredInput"]);
         assert_eq!(q["grossBuyAmount"], c["target"]);
         assert_eq!(q["outputSurplus"], "0");
+        assert_amount_bound(&q, &p, i == 0, false);
         let id = q["quoteId"].as_str().unwrap();
         let (_, e) = call(
             &api,
@@ -285,6 +327,7 @@ async fn singleton_http_advanced_native_output_in_both_directions() {
             assert_eq!(status, StatusCode::OK, "{protocol} {zero}: {quote}");
             assert_eq!(quote["requiredSellAmount"], case["requiredInput"]);
             assert_eq!(quote["grossBuyAmount"], case["target"]);
+            assert_amount_bound(&quote, &pool, zero, false);
         }
     }
 }
@@ -418,6 +461,7 @@ async fn v4_settlement_hook_http_matches_original_pool_manager() {
         };
         assert_eq!(status, StatusCode::OK, "{case}: {quote}");
         assert_eq!(quote["grossBuyAmount"], case["output"]);
+        assert_amount_bound(&quote, &snapshot.pools[0], zero, exact_in);
         let sell_field = if exact_in {
             "consumedIn"
         } else {
@@ -727,6 +771,7 @@ async fn infinity_cl_settlement_hook_http_matches_original_manager() {
         };
         assert_eq!(status, StatusCode::OK, "{case}: {quote}");
         assert_eq!(quote["grossBuyAmount"], case["output"]);
+        assert_amount_bound(&quote, &snapshot.pools[0], zero, exact_in);
         let sell_field = if exact_in {
             "consumedIn"
         } else {

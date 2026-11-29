@@ -39,6 +39,7 @@ enum Scope {
     WithSlipstream,
     WithLfj,
     WithInfinityBin,
+    WithSingletonCl,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -92,6 +93,7 @@ pub fn evaluate<'a>(
             Scope::WithSlipstream => "RETAINED_SUPPORTED_PATHS_INCLUDING_SLIPSTREAM_AT_SNAPSHOT",
             Scope::WithLfj => "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT",
             Scope::WithInfinityBin => "RETAINED_SUPPORTED_PATHS_INCLUDING_INFINITY_BIN_AT_SNAPSHOT",
+            Scope::WithSingletonCl => "RETAINED_SUPPORTED_PATHS_INCLUDING_SINGLETON_CL_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -170,7 +172,6 @@ fn step_rate(
         _ => None,
     };
     if let Some((core, scope)) = concentrated {
-        let price = &core.sqrt_price_x96.0;
         let (fee_factor, fee_denominator) = if scope == Scope::WithSlipstream {
             // The undiscounted rate bounds every nonnegative dynamic fee.
             (1, 1)
@@ -180,20 +181,25 @@ fn step_rate(
             }
             (1_000_000u64.checked_sub(pool.fee_numerator)?, 1_000_000u64)
         };
-        if price.is_zero() || fee_factor == 0 {
+        if fee_factor == 0 {
             return None;
         }
-        // For each price interval, the unrounded output/input ratio is the
-        // product of its two sqrt prices (or its reciprocal). Each interval
-        // moves away from the starting rate, and fees/rounding lower output.
-        let price_squared = price * price;
-        let scale = BigUint::one() << 192usize;
-        let (output, input) = if zero_for_one {
-            (price_squared, scale)
-        } else {
-            (scale, price_squared)
-        };
+        let (output, input) = concentrated_rate(&core.sqrt_price_x96, zero_for_one)?;
         return Some((output * fee_factor, input * fee_denominator, scope));
+    }
+    let singleton = match pool.protocol.as_str() {
+        "uniswap-v4" | "pancake-infinity-cl" => pool.singleton_cl.as_ref(),
+        "uniswap-v4-advanced" | "pancake-infinity-cl-advanced" => pool
+            .singleton_advanced
+            .as_ref()
+            .map(|state| &state.snapshot),
+        _ => None,
+    };
+    if let Some(state) = singleton {
+        // The supported settlement hook charges both currencies. Ignoring all
+        // hook, protocol and LP fees therefore bounds the trader's rate.
+        let (output, input) = concentrated_rate(&state.core.sqrt_price_x96, zero_for_one)?;
+        return Some((output, input, Scope::WithSingletonCl));
     }
     if pool.protocol == lfj::PROFILE {
         let state = pool.lfj.as_ref()?;
@@ -253,6 +259,22 @@ fn step_rate(
         &reserve_in.0 * fee_denominator,
         scope,
     ))
+}
+
+fn concentrated_rate(price: &Amount, zero_for_one: bool) -> Option<(BigUint, BigUint)> {
+    if price.0.is_zero() {
+        return None;
+    }
+    // Each price interval has the product of its two sqrt prices as its
+    // unrounded output/input rate (or the reciprocal in the other direction).
+    // Consecutive swaps in one direction move away from the starting rate.
+    let price_squared = &price.0 * &price.0;
+    let scale = BigUint::one() << 192usize;
+    Some(if zero_for_one {
+        (price_squared, scale)
+    } else {
+        (scale, price_squared)
+    })
 }
 
 fn bin_rate<'a>(

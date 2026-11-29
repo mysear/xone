@@ -703,6 +703,7 @@
 - LFJ Liquidity Book V2.1 接入双向金额界。按快照中同方向可达且有输出储备的 bin 选取最优未扣费价格，同一物理池的比率在候选路径间复用。216 组原合约 ExactOut 向量核对输入下界和差距，其中 72 组另核对无地址 ExactIn 的输出上界和合约实际收款。[HTTP 验收](dex-router/crates/quote-api/tests/lfj_exact_out.rs)
 - Pancake V3 LM 与 BSC V4 LM 使用各自快照的 V3 曲线和池固定费率计算路径金额界。36 组双向原合约 ExactOut 向量独立核对输入下界和差距，标准 V3 与 Slipstream 报价也通过回归。[LM 验收](dex-router/crates/quote-api/tests/pancake_lm_exact_out.rs) · [BSC V4 验收](dex-router/crates/quote-api/tests/pancake_bsc_exact_out.rs)
 - Pancake Infinity Bin 复用同方向 bin 价格界，并覆盖脱离树索引但仍可用于成交的 active bin。219 组原合约 ExactOut 成功向量、45 组拒绝向量以及 8 组带结算 hook 的双向 ExactIn/ExactOut 正常 HTTP 回放通过。金额界使用未扣除池费用和 hook 收费的价格。[Bin 验收](dex-router/crates/quote-api/tests/infinity_bin_exact_out.rs)
+- Uniswap V4 和 Pancake Infinity CL 的静态及高级池按固定快照平方价格计算双向金额界。使用未扣除 LP、协议和结算 hook 费用的边际率。424 组原合约成功向量和 4 组高级原生币报价核对 ExactOut 输入下界，16 组原合约结算 hook 向量核对 ExactIn 输出上界与 ExactOut 输入下界。五项既有优化器金额界回归通过。[HTTP 回放](dex-router/crates/quote-api/tests/singleton_exact_out.rs)
 
 ### I9 上线前基础设施
 
