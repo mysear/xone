@@ -118,6 +118,12 @@ def config_for(target):
             and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
+    if chain['key'] == 'evm:8453':
+        # Both configured Base sources accept two fixed-hash calls per batch.
+        # Keep the long-window limit within the smaller source's batch budget.
+        for pool in chain['pools']:
+            if 'v3' in pool:
+                pool['v3']['tick_read_batch_size'] = 2
     config['chains'] = [chain]
     # Sample short finalized tails even on chains whose blocks arrive sub-second.
     config['journal']['poll_interval_ms'] = 2000
