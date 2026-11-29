@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|Uniswap V3 三服务报价复验（2026-11-30）|§7.3、§12.4、§12.10；WP05、WP11、WP12、WP13|LOCAL_SCOPE_VERIFIED|固定 RPC 夹具与本地 PostgreSQL、Kafka 和双 Router 通过 12 项检查，含双向跨 tick 报价、重组拒绝旧报价构建、owner 重启后按当前代次扩容、双池 50/50 拆单。通过 283 次固定区块 RPC 依赖读取。|真实链成交收款与生产执行待验收。[三服务复验脚本](integration/tools/acceptance/v3_smoke.py)|
 |EVM 本地重组复验（2026-11-30）|§7.9、§16；WP06、WP07、WP09、WP21|LOCAL_SCOPE_VERIFIED|Kafka 测试在启动基础设施前编译读取器回归，现场执行仍保留原期限。真实本地 PostgreSQL、Kafka 和双 Router 通过 13 项检查，HTTP 开发传输通过 6 项。|真实链历史分叉和独立故障域待验收。[Kafka 报告](integration/artifacts/local/reorg-smoke.json) · [HTTP 报告](integration/artifacts/local/reorg-http-smoke.json)|
 |可信 peer 并行恢复（2026-11-29，I7 R04.2）|§8、§18；WP08、WP09、WP24|LOCAL_SCOPE_VERIFIED|Router 并行执行 peer 下载、Kafka 认证和检查点对齐，由首个通过的候选发布状态。隔离 Kafka 四项回归通过，包含挂起和 Kafka 证明不符的 peer。正常 Go owner、PostgreSQL、Kafka 和两个 Router 的接力复验在 354 毫秒发现合格范围，356 毫秒返回首笔报价。正常撤销和来源全离线均返回 503。|实际长停机和生产故障域验收继续计时。|
 |检查点保留计划读取预算（2026-11-29，I7 R04.2）|§8、§18；WP08、WP24|LOCAL_SCOPE_VERIFIED|Go 和两套 Rust 读取同一份已核验的清单字节来解析和计算摘要。六对象场景实际读入 20,691 字节，预算等于该值时通过，少一个字节时拒绝。Go 检查点包 race 测试与两套 Rust 逐字段计划对照通过。|实际长停机和生产故障域验收继续计时。|

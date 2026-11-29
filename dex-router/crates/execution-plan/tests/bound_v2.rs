@@ -250,7 +250,7 @@ fn bound_plan_changes_with_new_economic_commitments_cannot_reuse_old_transaction
             "direction" => changed.plan.allocation.routes[0].path.edges[0].zero_for_one = false,
             "refund" => changed.plan.allocation.refund = "1".parse().unwrap(),
             "scope" => changed.plan.snapshot.scope_hash = "aa".repeat(32),
-            "block" => changed.plan.snapshot.block.hash = format!("0x{}", "aa".repeat(32)),
+            "block" => changed.plan.snapshot.block.hash = format!("0x{}", "bb".repeat(32)),
             "min_out" => changed.plan.min_buy_amount = "1".parse().unwrap(),
             "policy" => changed.plan.economic_policy_hash = "new policy".into(),
             _ => unreachable!(),

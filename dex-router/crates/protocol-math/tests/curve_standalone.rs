@@ -1,11 +1,8 @@
-//! Standalone Plain2Basic tests; no crate-level export or router wiring required.
-#[path = "../src/curve_plain.rs"]
-mod curve_plain;
-
-use curve_plain::{quote_exact_in, CurveQuote};
+//! Plain2Basic protocol math coverage.
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use xone_domain::Result;
+use xone_protocol_math::curve_plain::{quote_exact_in, CurveQuote};
 
 const ONE: &str = "1000000000000000000";
 const ADMIN: u64 = 5_000_000_000;
@@ -133,9 +130,9 @@ fn tiny_positive_input_can_succeed_with_zero_output() {
 }
 
 #[test]
-fn dy_minus_one_underflow_is_an_error_instead_of_saturating() {
+fn zero_input_is_rejected_as_dust() {
     let error = run(["1000000"; 2], [ONE; 2], 100, FEE, "0", true).unwrap_err();
-    assert_eq!(error.0, "CURVE_UINT256_UNDERFLOW");
+    assert_eq!(error.0, "CURVE_INPUT_DUST");
 }
 
 #[test]

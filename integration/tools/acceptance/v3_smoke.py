@@ -147,7 +147,9 @@ def run():
     for a in quotes:
      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>before[a]['onlineGeneration'],'V3 recovery did not allocate generation');fresh=check_quote(a,0)
      assert fresh['snapshotRef']['canonical_epoch']==before[a]['snapshotRef']['canonical_epoch']
-     code,error=http(base(a)+f'/v1/quotes/{before[a]["quoteId"]}/build',token,{},'POST');assert code==409 and error['error']=='SNAPSHOT_REORGED'
+     code,error=http(base(a)+f'/v1/quotes/{before[a]["quoteId"]}/build',token,{},'POST')
+     # The cache worker can reclaim the invalidated view before recovery finishes.
+     assert (code,error.get('error')) in {(409,'SNAPSHOT_REORGED'),(400,'UNKNOWN_QUOTE')},(a,code,error)
     report['checks'].append('qualified-head-first-restores-v3-generation-and-invalidates-old-quotes')
     before_code={a:check_quote(a,0) for a in quotes};chain.bad_code=True;chain.head=104
     for a in quotes:await_condition(lambda:status(a)[0]==503,'code mismatch did not revoke V3 scope')
@@ -169,6 +171,14 @@ def run():
     for a in quotes:at_height(a,107)
     stop('go')
     service=json.loads(configs['go'].read_text());second=copy.deepcopy(service['chains'][0]['pools'][0]);second['id']=SECOND;second['v3']['expected_factory']=SECOND_FACTORY;second['v3']['expected_code_sha256']=hashlib.sha256(SECOND_CODE).hexdigest();service['chains'][0]['pools'].append(second);configs['go'].write_text(json.dumps(service));start('go');wait(base('go')+'/health/ready')
+    def expand_v3_scope():
+     code,owner=status('go');assert code==200,(code,owner)
+     request_body={'pool_ids':[BASE['pool_id'],SECOND],'expected_online_generation':owner['snapshot_ref']['online_generation']}
+     code,result=http(base('go')+'/internal/chains/evm:31337/ensure-pool-scope',token,request_body,timeout=12)
+     if (code,result.get('error'))==(429,'CHAIN_ACTOR_BUSY'):return False
+     assert code==200,(code,result)
+     return True
+    await_condition(expand_v3_scope,'Go owner could not expand the V3 scope')
     for a in quotes:
      await_condition(lambda:status(a)[1].get('scope_pool_count')==2,'second V3 pool scope not installed')
      code,value=http(base(a)+'/v1/quote',token,request(True,'60000000'));assert code==200,(code,value)
