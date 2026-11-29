@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|以太坊 Curve StableSwap NG sDAI/sUSDe 双向报价（2026-11-29，P0-1/P0-2）|§7、§12.2、§12.14；WP05、WP11、WP16、WP20|LOCAL_SCOPE_VERIFIED|固定已最终确定块 26,520,230，Go 正常解析入口从 PublicNode 和 dRPC 独立读取同一池，两边输出的 Protobuf 快照和原合约 `get_dy` 向量逐字节一致。Rust 通过 Go 快照复验六档正输出及两个零输出边界，HTTP 双向金额逐项匹配。|真实签名交换、链费、独立执行及历史续接仍待验收。|
 |Curve StableSwap NG ERC-4626 费率快照及报价（2026-11-29，P0-2）|§7、§12.2、§12.11、§12.14；WP05、WP11、WP16|LOCAL_SCOPE_VERIFIED|Go 在同一块核对精确池模板、底层资产、两个 decimals、immutable 缩放参数以及 `stored_rates()` 和 `convertToAssets()` 的结果。新适配器快照保留费率来源与计算输入。Go 三个包、两套 Rust 领域与配置、生成物检查和 6 项 HTTP 回归通过。HTTP 逐笔匹配 8 笔原合约实收。|Go 解析使用锚定 RPC 回放，HTTP 使用原合约生成快照。真实部署身份、跨进程来源发布及交易执行仍待验收。|
 |Curve StableSwap NG 连续 ERC-4626 费率差分（2026-11-29，P0-2）|§12.2、§12.11、§12.14；WP05、WP11|LOCAL_SCOPE_VERIFIED|原 Vyper 池使用 18 位份额与 6 位底层资产，跨区块更新兑换比例并连续执行 8 笔双向兑换。Rust 逐笔核对存储费率、实扣实收、D、余额及完整预言机后状态。11 项数学和 4 项生成器失败回归通过。|使用受控份额合约。真实费率来源准入及 Go→Protobuf→Rust→HTTP 仍待验收。|
 |Curve Plain3、Plain4 与 StableSwap NG 固定买入量报价（2026-11-29，P0-2）|§12.2、§12.11、§15；WP11、WP13、WP16|LOCAL_SCOPE_VERIFIED|接通三类池的单池 ExactOut 报价计划，复用协议准入判断并绑定物理池及输入币。5 项 HTTP 回归通过，覆盖第三枚币作为输入、按指定买入量报价、池身份篡改拒绝及 Meta underlying 恢复。|链上交易构建与独立执行待验收。|
