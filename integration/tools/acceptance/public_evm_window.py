@@ -21,6 +21,8 @@ from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_
 PANCAKE_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
 BSC_SWAP_WITNESS = 'https://bsc-rpc.publicnode.com'
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
+OP_STATE_WITNESS = 'https://mainnet.optimism.io'
+BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 
 
 def capture_time_key(value):
@@ -135,6 +137,13 @@ def config_for(target):
 def state_witness(chain):
     primary, secondary = chain['rpc_urls']
     # check_snapshot tries the URLs in reverse order and reports the one used.
+    v3_witness = {'evm:10': (OP_STATE_WITNESS, 4), 'evm:8453': (BASE_STATE_WITNESS, 1)}.get(chain['key'])
+    if v3_witness is not None:
+        witness, batch_size = v3_witness
+        scope = copy.deepcopy(chain)
+        scope['rpc_urls'] = [secondary] if witness in (primary, secondary) else [secondary, witness]
+        scope['pools'][0]['v3']['tick_read_batch_size'] = batch_size
+        return scope
     urls = [BSC_STATE_WITNESS, secondary] if chain['key'] == 'evm:56' and BSC_STATE_WITNESS != primary else [secondary]
     return dict(chain, rpc_urls=urls)
 
@@ -199,7 +208,8 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                 heads.scan()
                 require(heads.find(first) is not None, 'PUBLIC_WINDOW_INITIAL_FINALIZED_OBSERVATION')
                 deadline = time.monotonic() + timeout
-                first_check = check_snapshot(target, witness, first, config['startup']['max_baseline_age_ms'])
+                first_check = check_snapshot(target, witness, first, config['startup']['max_baseline_age_ms'],
+                                             verify_v3_ticks=True)
             distance = current['reference']['journal_seq'] - first['reference']['journal_seq']
             require(0 <= distance <= config['startup']['max_tail_blocks'], 'PUBLIC_WINDOW_TAIL_BOUND')
             if current['reference'] != dict(first['reference'], block=current['reference']['block'],
@@ -402,7 +412,8 @@ def main(argv=None):
             first, last, records, first_check = capture(args.go_binary.resolve(), config, target, directory,
                                                         args.commits, args.window_timeout, args.require_swaps)
             witness = state_witness(chain)
-            last_check = check_snapshot(target, witness, last, config['startup']['max_baseline_age_ms'])
+            last_check = check_snapshot(target, witness, last, config['startup']['max_baseline_age_ms'],
+                                        verify_v3_ticks=True)
             swaps = witness_bsc_swaps(target, records) if args.require_swaps else None
             if retained is not None:
                 online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])

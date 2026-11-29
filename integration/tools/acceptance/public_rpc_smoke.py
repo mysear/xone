@@ -17,25 +17,30 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from current_v2_evidence import pairs
+
 ROOT = Path(__file__).resolve().parents[3]
 SOL_BLOCK = {"commitment": "finalized", "transactionDetails": "none", "rewards": False,
              "maxSupportedTransactionVersion": 0}
 
 
 def rpc(url, method, params):
-    request = json.dumps({"id": 1, "jsonrpc": "2.0", "method": method, "params": params})
-    result = subprocess.run(
-        ["curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https",
-         "--max-time", "15", "--max-filesize", "4194304", "--compressed",
-         "-H", "Content-Type: application/json", "--data-binary", "@-", url],
-        input=request, capture_output=True, text=True, timeout=18)
-    if result.returncode:
-        raise ValueError(f"{method} {result.stderr.strip()}")
-    reply = json.loads(result.stdout)
+    reply = rpc_reply(url, {"id": 1, "jsonrpc": "2.0", "method": method, "params": params}, method)
     if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or type(reply.get("id")) is not int
             or reply["id"] != 1 or reply.get("result") is None or "error" in reply):
         raise ValueError(f"{method} invalid RPC reply {reply.get('error') if isinstance(reply, dict) else 'envelope'}")
     return reply["result"]
+
+
+def rpc_reply(url, request, method):
+    result = subprocess.run(
+        ["curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https",
+         "--max-time", "15", "--max-filesize", "4194304", "--compressed",
+         "-H", "Content-Type: application/json", "--data-binary", "@-", url],
+        input=json.dumps(request), capture_output=True, text=True, timeout=18)
+    if result.returncode:
+        raise ValueError(f"{method} {result.stderr.strip()}")
+    return json.loads(result.stdout, object_pairs_hook=pairs)
 
 
 def block_from_provider(target, url, height):
@@ -80,12 +85,59 @@ def check_block(target, urls, expected=None):
 
 def abi_words(url, pool, selector, height, count):
     raw = rpc(url, "eth_call", [{"to": pool, "data": selector}, height])
+    return decode_abi_words(raw, selector, count)
+
+
+def decode_abi_words(raw, selector, count):
     if not isinstance(raw, str) or not re.fullmatch("0x[0-9a-fA-F]{" + str(count * 64) + "}", raw):
         raise RuntimeError("invalid ABI response for " + selector)
     return [int(raw[i:i+64], 16) for i in range(2, len(raw), 64)]
 
 
-def check_public_pool(target, expected=None, urls=None):
+def v3_tick_state(url, pool, height, tick, config):
+    spacing, = abi_words(url, pool, "0xd0c93a7c", height, 1)
+    if not 0 < spacing < 16384:
+        raise RuntimeError("invalid V3 tick spacing")
+    center = (tick // spacing) // 256
+    radius = config["tick_word_radius"]
+    batch_size = max(1, config["tick_read_batch_size"])
+    if not 0 <= radius <= 16 or batch_size > 16:
+        raise RuntimeError("V3 witness scope exceeds configured limits")
+    words, indices, ticks = [], [], []
+    for pos in range(center - radius, center + radius + 1):
+        selector = "0x5339c296" + f"{pos % (1 << 256):064x}"
+        bitmap, = abi_words(url, pool, selector, height, 1)
+        words.append(dict(word_pos=pos, bitmap=str(bitmap)))
+        indices.extend((pos * 256 + bit) * spacing for bit in range(256) if bitmap & (1 << bit))
+    if len(indices) > config["max_initialized_ticks"] or any(not -887272 <= index <= 887272 for index in indices):
+        raise RuntimeError("invalid V3 initialized tick coverage")
+    for offset in range(0, len(indices), batch_size):
+        group = indices[offset:offset+batch_size]
+        selectors = ["0xf30dba93" + f"{index % (1 << 256):064x}" for index in group]
+        if len(group) == 1:
+            answers = [abi_words(url, pool, selectors[0], height, 8)]
+        else:
+            requests = [dict(id=i, jsonrpc="2.0", method="eth_call", params=[dict(to=pool, data=selector), height])
+                        for i, selector in enumerate(selectors, 1)]
+            reply = rpc_reply(url, requests, "V3 tick batch")
+            if (not isinstance(reply, list) or len(reply) != len(requests)
+                    or any(not isinstance(row, dict) or row.get("jsonrpc") != "2.0" or type(row.get("id")) is not int
+                           or "error" in row for row in reply)
+                    or sorted(row["id"] for row in reply) != list(range(1, len(requests) + 1))):
+                raise ValueError("invalid V3 tick batch reply")
+            answers = [decode_abi_words(row.get("result"), selector, 8)
+                       for row, selector in zip(sorted(reply, key=lambda row: row["id"]), selectors)]
+        for index, values in zip(group, answers):
+            gross, net = values[:2]
+            if net >= 1 << 255:
+                net -= 1 << 256
+            if not 0 < gross < 1 << 128 or not -(1 << 127) <= net < 1 << 127 or abs(net) > gross or values[7] != 1:
+                raise RuntimeError("invalid V3 initialized tick")
+            ticks.append(dict(tick=index, liquidity_gross=str(gross), liquidity_net=str(net)))
+    return dict(tick_spacing=spacing, tick_words=words, ticks=ticks)
+
+
+def check_public_pool(target, expected=None, urls=None, v3_config=None):
     """Pin the deployed contracts and read their state on one finalized block."""
     probe = target["public_pool_probe"]
     pool = probe["pool"]
@@ -117,6 +169,8 @@ def check_public_pool(target, expected=None, urls=None):
                 if not 0 < slot[0] < 1 << 160 or not -887272 <= tick < 887272 or liquidity >= 1 << 128:
                     raise RuntimeError("invalid V3 price, tick or liquidity")
                 state = dict(sqrt_price_x96=str(slot[0]), tick=tick, liquidity=str(liquidity))
+                if v3_config is not None:
+                    state.update(v3_tick_state(url, pool, height, tick, v3_config))
             else:
                 raise RuntimeError("unsupported public pool probe")
             closing = rpc(url, "eth_getBlockByNumber", [height, False])
@@ -285,7 +339,7 @@ def check_owners(targets, binary, evm_replay=False):
         return rows
 
 
-def check_snapshot(target, chain, snapshot, max_age_ms):
+def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False):
     project = target["owner"]
     expected = {(p["id"], p["protocol"], p["token0"], p["token1"]) for p in chain["pools"]}
     observed = {(p["pool_id"], p["protocol"], p["token0"], p["token1"]) for p in snapshot["pools"]}
@@ -308,7 +362,8 @@ def check_snapshot(target, chain, snapshot, max_age_ms):
             pool=pool["id"], protocol=pool["protocol"], token0=pool["token0"], token1=pool["token1"],
             factory=pool["v2"]["expected_factory"], runtime_sha256=pool["v2"]["expected_code_sha256"]))
     if "public_pool_probe" in target:
-        row = check_public_pool(target, ref, urls)
+        v3_config = chain["pools"][0].get("v3") if verify_v3_ticks else None
+        row = check_public_pool(target, ref, urls, v3_config=v3_config)
         pool, = snapshot["pools"]
         values = pool["v3"] if pool["protocol"] == "uniswap-v3" else pool
         if any(values[key] != observed for key, observed in row["contract_state"].items()):

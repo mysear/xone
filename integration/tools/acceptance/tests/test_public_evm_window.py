@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
-from public_evm_window import (BSC_STATE_WITNESS, BSC_SWAP_WITNESS, PANCAKE_SWAP_TOPIC, FinalizedObservations,
+from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, OP_STATE_WITNESS,
+                               PANCAKE_SWAP_TOPIC, FinalizedObservations,
                                NumberedArchiveRPC, capture, capture_time_key, main, state_witness, verify_journal,
                                verify_replay, witness_bsc_swaps)
 
@@ -89,6 +90,17 @@ class PublicWindow(unittest.TestCase):
         self.assertEqual(state_witness(chain)['rpc_urls'], [BSC_STATE_WITNESS, secondary])
         self.assertEqual(state_witness(dict(chain, rpc_urls=[BSC_STATE_WITNESS, secondary]))['rpc_urls'], [secondary])
         self.assertEqual(state_witness(dict(chain, key='evm:137'))['rpc_urls'], [secondary])
+
+    def test_v3_witness_limits_preserve_the_owner_configuration(self):
+        primary, secondary = 'https://one.example', 'https://two.example'
+        for key, url, batch in (('evm:10', OP_STATE_WITNESS, 4), ('evm:8453', BASE_STATE_WITNESS, 1)):
+            with self.subTest(chain=key):
+                chain = dict(key=key, rpc_urls=[primary, secondary], pools=[dict(v3=dict(tick_read_batch_size=8))])
+                scope = state_witness(chain)
+                self.assertEqual(scope['rpc_urls'], [secondary, url])
+                self.assertEqual(scope['pools'][0]['v3']['tick_read_batch_size'], batch)
+                self.assertEqual(chain['pools'][0]['v3']['tick_read_batch_size'], 8)
+                self.assertEqual(state_witness(dict(chain, rpc_urls=[url, secondary]))['rpc_urls'], [secondary])
 
     def write_header(self, directory, ref, url, *, tag=None, captured_at='2026-11-23T05:00:00.1Z',
                      empty=False, **fields):
@@ -209,7 +221,8 @@ class PublicWindow(unittest.TestCase):
             process.poll.return_value = None
             yield process, read, BytesIO(b'old-event\n' + b' ' * 2048 + b'latest-parser-error\n')
 
-        def check(_target, _chain, snap, _age):
+        def check(_target, _chain, snap, _age, *, verify_v3_ticks):
+            self.assertTrue(verify_v3_ticks)
             self.assertEqual(_chain['rpc_urls'], [BSC_STATE_WITNESS, chain['rpc_urls'][1]])
             events.append(('check', snap['reference']['journal_seq']))
             return {'verified': True}

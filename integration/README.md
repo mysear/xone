@@ -62,6 +62,8 @@ make -C integration test
 
 用 `--capture-directory` 指定一个新目录可留存原始响应、Pebble 和 `online-window.json`。在线首末池状态核对完成后，工具先写入快照和连续 journal，再执行离线回放。该目录在回放失败后仍可用于复验。
 
+V3 连续窗口在首末固定高度逐项复核 tick spacing、bitmap 和初始化 tick 的流动性。OP Mainnet 与 Base 优先用独立的官方 RPC 和 Tenderly 查询各自的池状态。报告记录实际响应的来源及核验后的池数据。
+
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。

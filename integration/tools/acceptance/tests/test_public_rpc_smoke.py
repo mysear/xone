@@ -49,6 +49,8 @@ class PublicPoolProbe(unittest.TestCase):
             "0xc45a0155": [0 if self.change == "factory" else int(self.pool["factory"], 16)],
             "0x0902f1ac": self.balance, "0x3850c7bd": [1 << 96, (1 << 256)-3, 0, 1, 1, 0, 1],
             "0x1a686502": [60],
+            "0xd0c93a7c": [3],
+            "0x5339c296" + "f" * 64: [(1 << 254) | (1 << 255)],
         }[call["data"]]
         return "0x" + "".join(f"{v:064x}" for v in words)
 
@@ -58,6 +60,38 @@ class PublicPoolProbe(unittest.TestCase):
             self.assertEqual(row["contract_state"], dict(sqrt_price_x96=str(1 << 96), tick=-3, liquidity="60"))
             self.pool["protocol"] = "pancake-v2"
             self.assertEqual(smoke.check_public_pool(self.target)["contract_state"], dict(reserve0="37", reserve1="55"))
+
+    def test_checks_v3_quote_ticks_and_rejects_a_changed_published_tick(self):
+        config = dict(tick_word_radius=0, tick_read_batch_size=2, max_initialized_ticks=256)
+        chain = dict(rpc_urls=[self.target['rpc_urls'][1]], pools=[dict(
+            id=self.pool['pool'], protocol=self.pool['protocol'], token0=self.pool['token0'],
+            token1=self.pool['token1'], v3=config)])
+        self.target['owner'] = 'chain-parser-go'
+        ref = dict(chain_key='evm:10', number_or_slot=100, timestamp_ms=10000,
+                   hash=self.block['hash'], parent_hash=self.block['parentHash'])
+        tick_data = [dict(tick=-6, liquidity_gross='60', liquidity_net='3'),
+                     dict(tick=-3, liquidity_gross='70', liquidity_net='-7')]
+        v3 = dict(sqrt_price_x96=str(1 << 96), tick=-3, liquidity='60', tick_spacing=3, ticks=tick_data,
+                  tick_words=[dict(word_pos=-1, bitmap=str((1 << 254) | (1 << 255)))])
+        snapshot = dict(reference=dict(block=ref, owner_service=self.target['owner']), pools=[dict(
+            pool_id=self.pool['pool'], protocol=self.pool['protocol'], token0=self.pool['token0'],
+            token1=self.pool['token1'], chain_key='evm:10', v3=v3)])
+
+        def reply(url, requests, method):
+            self.assertEqual((url, method), (chain['rpc_urls'][0], 'V3 tick batch'))
+            self.assertEqual([row['params'] for row in requests], [[dict(
+                to=self.pool['pool'], data='0xf30dba93' + f'{index % (1 << 256):064x}'), '0x64'] for index in (-6, -3)])
+            values = [[60, 3, 0, 0, 0, 0, 0, 1], [70, (1 << 256) - 7, 0, 0, 0, 0, 0, 1]]
+            return [dict(jsonrpc='2.0', id=i, result='0x' + ''.join(f'{value:064x}' for value in values[i-1]))
+                    for i in (2, 1)]
+
+        with patch.object(smoke, 'rpc', self.rpc), patch.object(smoke, 'rpc_reply', reply), \
+                patch.object(smoke.time, 'time', return_value=10):
+            result = smoke.check_snapshot(self.target, chain, snapshot, 10000, verify_v3_ticks=True)
+            self.assertEqual(result['contract_state'], v3)
+            tick_data[1]['liquidity_net'] = '-8'
+            with self.assertRaisesRegex(ValueError, 'parser pool state differs'):
+                smoke.check_snapshot(self.target, chain, snapshot, 10000, verify_v3_ticks=True)
 
     def test_conflicting_runtime_factory_or_header_cannot_be_masked_by_fallback(self):
         for self.change in ("chain", "genesis", "code", "factory", "reorg"):
