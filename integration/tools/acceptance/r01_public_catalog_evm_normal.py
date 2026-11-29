@@ -7,6 +7,7 @@ normal binaries. Original sealed v2/v3 inputs remain unchanged.
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -141,8 +142,13 @@ class StageFixedRPC(FixedRPC):
         if method=='eth_getTransactionReceipt' and params[0] in self.extra_receipts:return self.extra_receipts[params[0]]
         return super().dispatch(method,params)
 
-def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35):
+def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
+            *, reverse_expected_amount=None):
     require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 180,'NORMAL_PROCESS_TIMEOUT_BUDGET')
+    if reverse_expected_amount is not None:
+        require(isinstance(reverse_expected_amount, str) and re.fullmatch(r'[1-9][0-9]{0,77}', reverse_expected_amount)
+                and int(reverse_expected_amount) < 2**256, 'NORMAL_REVERSE_EXPECTED_AMOUNT')
+        require(not permit_getter_rejection, 'NORMAL_REVERSE_REQUIRES_GETTER_PROOF')
     require(directory.resolve().is_relative_to(BASE.resolve()),'OWNED_NORMAL_CASE')
     capture=prepare(directory,probe_path,permit_getter_rejection) if not (directory/'capture.json').exists() else load_json(directory/'capture.json');probe=load_json(probe_path);(validate_rejection if permit_getter_rejection else validate_probe)(probe);require(capture['getter_execution']==reference(probe_path),'NORMAL_GETTER_CACHE_BINDING')
     # Re-execute getters into a new local artifact before trusting the normal cache.
@@ -150,7 +156,12 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     storage = actual.get('storage_reads', [])
     require(actual['calls']==probe['calls'] and actual['anchor']==probe['anchor'] and storage==probe.get('storage_reads', []),'NORMAL_GETTER_REPLAY_BYTES_CHANGED');validate_cache(capture,actual)
     row=capture['catalog_row'];original=json.loads(read_blob(ROOT,capture['original_execution']));case=next(c for c in original['cases'] if c['catalog_deployment_id']==row['id']);wall_ms=int(time.time()*1000);header_ms=original['anchor']['timestamp']*1000;require(header_ms<=wall_ms+30000,'NORMAL_FUTURE_ORIGINAL_HEADER');freshness=max(60000,wall_ms-header_ms+120000)
-    result=normal_run(directory,output,timeout_seconds,parser_bin,router_bin,rpc_factory=lambda source,calls,refs:StageFixedRPC(source,calls,refs,directory,storage),freshness_ms=freshness);q=result.get('quote',{}).get('body',{})
+    result = normal_run(
+        directory, output, timeout_seconds, parser_bin, router_bin,
+        rpc_factory=lambda source, calls, refs: StageFixedRPC(source, calls, refs, directory, storage),
+        freshness_ms=freshness, reverse_expected_amount=reverse_expected_amount,
+    )
+    q = result.get('quote', {}).get('body', {})
     gross=q.get('grossBuyAmount');quoted=result['normal_parser_router_quote_observed'];delta=int(case['recipient_after'])-int(case['recipient_before']);exact=not permit_getter_rejection and quoted and int(gross)==delta==int(case['actual_net_recipient'])
     request=result.get('quote_request',{});require(not quoted or (request['sellAmount']==case['amount_in'] and request['sellToken']==case['token_in'] and request['buyToken']==case['token_out']),'NORMAL_EXACT_INPUT_REFERENCE_BINDING')
     rejection = probe.get('normal_admission_rejection')
@@ -169,5 +180,22 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     write_new(output/'bound-report.json',(json.dumps(bound,indent=2)+'\n').encode());print(json.dumps(bound,indent=2));return bound
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--case-directory',type=Path,required=True);p.add_argument('--probe',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--parser-bin',type=Path);p.add_argument('--router-bin',type=Path);p.add_argument('--record-getter-rejection',action='store_true');p.add_argument('--timeout-seconds',type=int,default=35);a=p.parse_args();require(a.out.resolve().is_relative_to((ROOT/'integration/artifacts/local').resolve()) and a.out.name.startswith('r01-public-'),'OWNED_NORMAL_OUTPUT');execute(a.case_directory.resolve(),a.probe.resolve(),a.out.resolve(),a.parser_bin,a.router_bin,a.record_getter_rejection,a.timeout_seconds)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--case-directory', type=Path, required=True)
+    parser.add_argument('--probe', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--parser-bin', type=Path)
+    parser.add_argument('--router-bin', type=Path)
+    parser.add_argument('--record-getter-rejection', action='store_true')
+    parser.add_argument('--timeout-seconds', type=int, default=35)
+    parser.add_argument('--reverse-expected-amount', help='Expected reverse output in atomic units, for the forward output as input')
+    args = parser.parse_args()
+    output = args.out.resolve()
+    require(output.is_relative_to((ROOT/'integration/artifacts/local').resolve()) and output.name.startswith('r01-public-'),
+            'OWNED_NORMAL_OUTPUT')
+    report = execute(args.case_directory.resolve(), args.probe.resolve(), output, args.parser_bin,
+                     args.router_bin, args.record_getter_rejection, args.timeout_seconds,
+                     reverse_expected_amount=args.reverse_expected_amount)
+    if args.reverse_expected_amount is not None and report['remaining']:
+        raise SystemExit(1)
 if __name__=='__main__':main()

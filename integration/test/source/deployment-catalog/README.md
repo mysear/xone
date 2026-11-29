@@ -145,6 +145,18 @@ for pool in ethereum-uniswap-v2 ethereum-uniswap-v3; do
 done
 ```
 
+<a id="ethereum-uniswap-v3-reverse"></a>
+
+同一历史快照上的 V3 双向报价可用以下命令复验。卖出 100,000,000,000,000 个 WETH 最小单位得到 165,469 个 USDC 最小单位。用这笔 USDC 数量从同一快照反向估算得到 99,899,734,307,169 个 WETH 最小单位。两项数值均与 dRPC 和 Tenderly 的 QuoterV2 `eth_call` 返回一致。反向请求省略调用方和收款方，校验同一个快照、池地址和币序。 [固定区块调用记录](evidence/ethereum-uniswap-v3-quoter-26511767.json)
+
+```sh
+getter_case="$getter_root/ethereum-uniswap-v3"
+python3 integration/tools/acceptance/r01_public_catalog_evm_normal.py \
+    --case-directory "$getter_case" --probe "$getter_case/probe-01.json" \
+    --out integration/artifacts/local/r01-public-eth-v3-reverse \
+    --reverse-expected-amount 99899734307169
+```
+
 同一固定块的源码归档 `evidence/ethereum-uniswap-source-26511767.tar.gz` 包含 10 份文件，SHA-256 为 `91e030d5ab89ac7838b6db0c96c1170c8fe34e72e6cb4236c48ad707429ecbc7`。V2 用 1.0.1 发布包的多文件编译输入，其中 Factory 使用 11 个源文件，Pair 使用 10 个。V3 用公开标准编译输入，Factory 和 Pool 分别绑定 1 个和 7 个编译器声明的 immutable。四个合约均对照原块状态根验证代码并逐字节匹配完整 runtime。
 
 ```sh
