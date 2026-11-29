@@ -151,15 +151,17 @@ orca-reference-refresh:
 	python3 tools/ci/orca-golden.py
 	python3 tools/ci/orca-wire-golden.py
 
+rayclmm_reference_python ?= python3.11
+
 .PHONY: rayclmm-differential-test rayclmm-quote-test rayclmm-reference-refresh
 rayclmm-differential-test:
 	python3 tools/acceptance/rayclmm_differential.py
 rayclmm-quote-test: build debug-build rayclmm-differential-test
 	python3 tools/acceptance/rayclmm_smoke.py
 rayclmm-reference-refresh:
-	python3 tools/ci/rayclmm-golden.py
-	python3 tools/ci/rayclmm-state-golden.py
-	python3 tools/ci/rayclmm-wire-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-state-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-wire-golden.py
 
 .PHONY: rayclmm-evidence-check
 rayclmm-evidence-check:
@@ -172,8 +174,8 @@ rayclmm-token-fee-differential-test:
 rayclmm-token-fee-quote-test: build debug-build rayclmm-token-fee-differential-test
 	python3 tools/acceptance/rayclmm_token_fee_smoke.py
 rayclmm-token-fee-reference-refresh:
-	python3 tools/ci/rayclmm-token-fee-golden.py
-	python3 tools/ci/rayclmm-token-fee-wire.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-token-fee-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-token-fee-wire.py
 
 .PHONY: rayclmm-token-fee-evidence-check
 rayclmm-token-fee-evidence-check:
@@ -186,8 +188,8 @@ rayclmm-bitmap-differential-test:
 rayclmm-bitmap-quote-test: build debug-build rayclmm-bitmap-differential-test
 	python3 tools/acceptance/rayclmm_bitmap_smoke.py
 rayclmm-bitmap-reference-refresh:
-	python3 tools/ci/rayclmm-bitmap-golden.py
-	python3 tools/ci/rayclmm-bitmap-wire.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-bitmap-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-bitmap-wire.py
 
 .PHONY: rayclmm-bitmap-evidence-check
 rayclmm-bitmap-evidence-check:
@@ -200,8 +202,8 @@ rayclmm-seed-differential-test:
 rayclmm-seed-quote-test: build debug-build rayclmm-seed-audit-test rayclmm-seed-differential-test
 	python3 tools/acceptance/rayclmm_seed_smoke.py
 rayclmm-seed-reference-refresh:
-	python3 tools/ci/rayclmm-seed-golden.py
-	python3 tools/ci/rayclmm-seed-wire.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-seed-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-seed-wire.py
 
 .PHONY: rayclmm-seed-evidence-check
 rayclmm-seed-evidence-check:
@@ -219,8 +221,8 @@ rayclmm-dynamic-differential-test:
 rayclmm-dynamic-quote-test: build debug-build rayclmm-dynamic-audit-test rayclmm-dynamic-differential-test
 	python3 tools/acceptance/rayclmm_dynamic_smoke.py
 rayclmm-dynamic-reference-refresh:
-	python3 tools/ci/rayclmm-dynamic-golden.py
-	python3 tools/ci/rayclmm-dynamic-wire.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-dynamic-golden.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-dynamic-wire.py
 
 .PHONY: rayclmm-dynamic-evidence-check rayclmm-dynamic-audit-test
 rayclmm-dynamic-evidence-check:
