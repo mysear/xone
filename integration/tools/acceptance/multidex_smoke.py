@@ -129,7 +129,9 @@ def run():
      chain.bad=None
      for a in old:
       await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>old[a]['onlineGeneration'],'multiDEX HEAD_FIRST did not recover');check(a,protocol)
-      code,error=http(base(a)+f'/v1/quotes/{old[a]["quoteId"]}/build',token,{},'POST');assert code==409 and error['error']=='SNAPSHOT_REORGED'
+      code,error=http(base(a)+f'/v1/quotes/{old[a]["quoteId"]}/build',token,{},'POST')
+      # The cache collector may remove the revoked view before the build arrives.
+      assert (code,error.get('error')) in {(409,'SNAPSHOT_REORGED'),(400,'UNKNOWN_QUOTE')},(fault,a,code,error)
      report['checks'].append('version-'+fault+'-mismatch-fails-closed-and-other-chain-stays-ready')
     old=check('router1','pancake-v1');stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'evm:31337')
     for name in NAMES:check('router1',name)
