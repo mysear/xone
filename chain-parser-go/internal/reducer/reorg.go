@@ -3,6 +3,9 @@ package reducer
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+
 	"github.com/cockroachdb/pebble"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
@@ -13,33 +16,126 @@ func (s *Store) ReorgPending() bool { s.mu.RLock(); defer s.mu.RUnlock(); return
 // UndoParent only returns the exact parent block's state. Callers walk this
 // backwards before staging replacement blocks; it never changes the read view.
 func (s *Store) UndoParent(child domain.Snapshot) (domain.Snapshot, error) {
+	parent, _, err := s.undo(child, false)
+	return parent, err
+}
+
+// UndoSettlement returns the preceding pool state and the execution blocks to
+// revoke, ordered from newest to oldest.
+func (s *Store) UndoSettlement(child domain.Snapshot) (domain.Snapshot, []domain.BlockRef, error) {
+	return s.undo(child, true)
+}
+
+func (s *Store) undo(child domain.Snapshot, settlement bool) (domain.Snapshot, []domain.BlockRef, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed || s.failed {
-		return domain.Snapshot{}, ErrOwnerReopenRequired
+		return domain.Snapshot{}, nil, ErrOwnerReopenRequired
 	}
-	b, c, e := s.db.Get([]byte("undo/" + child.Reference.Block.ParentHash))
+	return s.readUndo(child.Reference, settlement)
+}
+
+func (s *Store) readUndo(child domain.SnapshotRef, settlement bool) (domain.Snapshot, []domain.BlockRef, error) {
+	blocks := []domain.BlockRef{child.Block}
+	if settlement {
+		var err error
+		blocks, err = s.settlementBlocks(child)
+		if err != nil {
+			return domain.Snapshot{}, nil, err
+		}
+	}
+	first := blocks[0]
+	b, c, e := s.db.Get([]byte("undo/" + first.ParentHash))
 	if e != nil {
-		return domain.Snapshot{}, errors.New("REORG_UNDO_UNAVAILABLE")
+		return domain.Snapshot{}, nil, errors.New("REORG_UNDO_UNAVAILABLE")
 	}
 	defer c.Close()
 	var parent domain.Snapshot
 	if e = json.Unmarshal(b, &parent); e != nil {
-		return parent, e
+		return parent, nil, e
 	}
 	if e = parent.Validate(s.owner, s.assignment); e != nil {
-		return parent, e
+		return parent, nil, e
 	}
-	p, r := parent.Reference, child.Reference
-	if p.Block.ChainKey != r.Block.ChainKey || p.Block.Hash != r.Block.ParentHash || p.Block.Number >= r.Block.Number || r.Block.Number-p.Block.Number != 1 || p.ScopeHash != r.ScopeHash || p.AdapterSetHash != r.AdapterSetHash {
-		return domain.Snapshot{}, errors.New("REORG_UNDO_IDENTITY")
+	p := parent.Reference
+	if p.Block.ChainKey != first.ChainKey || p.Block.Hash != first.ParentHash || p.Block.Number >= first.Number || first.Number-p.Block.Number != 1 || p.ScopeHash != child.ScopeHash || p.AdapterSetHash != child.AdapterSetHash {
+		return domain.Snapshot{}, nil, errors.New("REORG_UNDO_IDENTITY")
 	}
-	return clone(parent), nil
+	slices.Reverse(blocks)
+	return clone(parent), blocks, nil
+}
+
+const settlementUndoPrefix = "settlement-undo/"
+
+func (s *Store) settlementBlocks(child domain.SnapshotRef) ([]domain.BlockRef, error) {
+	encoded, closer, err := s.db.Get([]byte(settlementUndoPrefix + child.Block.Hash))
+	var blocks []domain.BlockRef
+	if err == nil {
+		err = json.Unmarshal(encoded, &blocks)
+		closer.Close()
+		if err != nil {
+			return nil, err
+		}
+	} else if errors.Is(err, pebble.ErrNotFound) {
+		// Earlier owners retained the full execution window in the journal.
+		for skip := uint64(0); skip <= 2 && skip < child.JournalSeq; skip++ {
+			data, closeRecord, readErr := s.db.Get([]byte(fmt.Sprintf("journal/%020d", child.JournalSeq-skip)))
+			if errors.Is(readErr, pebble.ErrNotFound) {
+				continue
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+			var record domain.Record
+			readErr = json.Unmarshal(data, &record)
+			closeRecord.Close()
+			if readErr != nil {
+				return nil, readErr
+			}
+			if record.Reference.Block != child.Block || record.Reference.OnlineGeneration != child.OnlineGeneration || record.Reference.ScopeHash != child.ScopeHash {
+				break
+			}
+			if record.Kind == "BLOCK_COMMIT" && record.NormalizedFacts != nil && record.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+				for _, fact := range record.NormalizedFacts.Blocks {
+					blocks = append(blocks, fact.Block)
+				}
+				break
+			}
+			if record.Kind != "REORG_BEGIN" && record.Kind != "ONLINE_SCOPE_REVOKED" {
+				break
+			}
+		}
+		if len(blocks) == 0 {
+			return []domain.BlockRef{child.Block}, nil
+		}
+	} else {
+		return nil, err
+	}
+	if len(blocks) == 0 || len(blocks) > 128 || blocks[len(blocks)-1] != child.Block {
+		return nil, errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+	}
+	for i, block := range blocks {
+		if block.ChainKey != child.Block.ChainKey || i > 0 && (block.Number <= blocks[i-1].Number || block.Number-blocks[i-1].Number != 1 || block.ParentHash != blocks[i-1].Hash) {
+			return nil, errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+		}
+	}
+	return blocks, nil
 }
 
 // StageReorg persists a bounded, complete replacement branch without publishing
 // any intermediate state. The final KV commit retains these states as undo.
 func (s *Store) StageReorg(branch []domain.Snapshot, maxBytes int) error {
+	return s.stageReorg(branch, nil, maxBytes)
+}
+
+func (s *Store) StageSettlementReorg(branch []domain.Snapshot, facts *domain.FactBatch, maxBytes int) error {
+	if facts == nil || facts.DecoderVersion != domain.AvalancheSettlementDecoder {
+		return errors.New("REORG_STAGE_SETTLEMENT_FACTS")
+	}
+	return s.stageReorg(branch, facts, maxBytes)
+}
+
+func (s *Store) stageReorg(branch []domain.Snapshot, facts *domain.FactBatch, maxBytes int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.failed {
@@ -52,6 +148,17 @@ func (s *Store) StageReorg(branch []domain.Snapshot, maxBytes int) error {
 		return errors.New("REORG_STAGE_LIMIT")
 	}
 	begin := s.reorg.Reference
+	if facts != nil {
+		if err := facts.Validate("REORG_COMMIT", branch[len(branch)-1].Reference.Block); err != nil {
+			return err
+		}
+		if _, err := settlementBranchSpans(branch, facts, s.window); err != nil {
+			return err
+		}
+		if _, err := s.settlementReorgOldTips(begin, branch[0].Reference.Block, facts.RevertedBlocks); err != nil {
+			return err
+		}
+	}
 	for i, snapshot := range branch {
 		if e := snapshot.Validate(s.owner, s.assignment); e != nil {
 			return e
@@ -67,7 +174,7 @@ func (s *Store) StageReorg(branch []domain.Snapshot, maxBytes int) error {
 			if r.Block.Number > begin.Block.Number || begin.Block.Number-r.Block.Number > s.window {
 				return errors.New("REORG_STAGE_WINDOW")
 			}
-		} else {
+		} else if facts == nil {
 			p := branch[i-1].Reference.Block
 			if r.Block.Number != p.Number+1 || r.Block.ParentHash != p.Hash {
 				return errors.New("REORG_STAGE_CONTINUITY")
@@ -92,6 +199,69 @@ func (s *Store) StageReorg(branch []domain.Snapshot, maxBytes int) error {
 		return e
 	}
 	return s.setOwnerValue([]byte("online/reorg-stage"), b)
+}
+
+func settlementBranchSpans(branch []domain.Snapshot, facts *domain.FactBatch, window uint64) ([][]domain.BlockRef, error) {
+	base := branch[0].Reference.Block
+	tip := branch[len(branch)-1].Reference.Block
+	if tip.Number < base.Number || tip.Number-base.Number > window || tip.Number-base.Number != uint64(len(facts.Blocks)) ||
+		len(facts.Blocks) != 0 && facts.Blocks[0].Block.ParentHash != base.Hash {
+		return nil, errors.New("REORG_STAGE_SETTLEMENT_CONTINUITY")
+	}
+	spans := make([][]domain.BlockRef, 0, len(branch)-1)
+	start := 0
+	for _, state := range branch[1:] {
+		block := state.Reference.Block
+		if block.Number <= base.Number || block.Number > tip.Number {
+			return nil, errors.New("REORG_STAGE_SETTLEMENT_CONTINUITY")
+		}
+		end := int(block.Number - base.Number)
+		if end <= start || end-start > 128 || facts.Blocks[end-1].Block != block {
+			return nil, errors.New("REORG_STAGE_SETTLEMENT_CONTINUITY")
+		}
+		span := make([]domain.BlockRef, 0, end-start)
+		for _, fact := range facts.Blocks[start:end] {
+			span = append(span, fact.Block)
+		}
+		spans = append(spans, span)
+		start = end
+	}
+	return spans, nil
+}
+
+func saveSettlementUndo(batch *pebble.Batch, blocks []domain.BlockRef) error {
+	if len(blocks) == 0 {
+		return errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+	}
+	key := []byte(settlementUndoPrefix + blocks[len(blocks)-1].Hash)
+	if len(blocks) == 1 {
+		return batch.Delete(key, nil)
+	}
+	encoded, err := json.Marshal(blocks)
+	if err != nil {
+		return err
+	}
+	return batch.Set(key, encoded, nil)
+}
+
+func (s *Store) settlementReorgOldTips(child domain.SnapshotRef, anchor domain.BlockRef, expected []domain.BlockRef) ([]string, error) {
+	var tips []string
+	for child.Block.Number > anchor.Number {
+		parent, blocks, err := s.readUndo(child, true)
+		if err != nil {
+			return nil, err
+		}
+		if len(blocks) > len(expected) || !slices.Equal(blocks, expected[:len(blocks)]) {
+			return nil, errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+		}
+		tips = append(tips, child.Block.Hash)
+		expected = expected[len(blocks):]
+		child = parent.Reference
+	}
+	if child.Block != anchor || len(expected) != 0 {
+		return nil, errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+	}
+	return tips, nil
 }
 
 // ApplyLocal is restricted to the explicit HTTP development transport. Kafka

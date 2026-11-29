@@ -19,6 +19,11 @@ type forkReader interface {
 	ConfirmBlock(context.Context, domain.BlockRef) error
 }
 
+type settlementForkReader interface {
+	Header(context.Context, string) (domain.BlockRef, error)
+	ReadSettlement(context.Context, uint64, domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error)
+}
+
 // recoverFork publishes a revocation barrier before doing bounded rollback and
 // replacement reads. Intermediate branch states never become Current/Bootstrap.
 func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader) error {
@@ -29,6 +34,14 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	cleanupErr := s.revokeRuntimeSources(ctx, ch, []string{old.Reference.Block.Hash})
 	if err := errors.Join(barrierErr, cleanupErr); err != nil {
 		return err
+	}
+	var settlement settlementForkReader
+	if ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && ch.Confirmation == "finalized" {
+		var ok bool
+		settlement, ok = a.(settlementForkReader)
+		if !ok {
+			return errors.New("REORG_SETTLEMENT_READER_REQUIRED")
+		}
 	}
 	store := s.stores[ch.Key]
 	revoked := old
@@ -73,7 +86,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	}
 	ancestor := old
 	reverted := []domain.BlockRef{}
-	for depth := uint64(0); ; depth++ {
+	for {
 		if ctx.Err() != nil {
 			return errors.New("REORG_DEADLINE")
 		}
@@ -83,26 +96,30 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 			}
 		}
 		if ancestor.Reference.Block.Number <= head.Number {
-			block, pools, err := a.ReadState(ctx, fmt.Sprintf("0x%x", ancestor.Reference.Block.Number), false)
+			matched, err := matchReorgAncestor(ctx, a, settlement, ancestor)
 			if err != nil {
 				return err
 			}
-			if block.Hash == ancestor.Reference.Block.Hash {
-				before, _ := domain.Hash(ancestor.Pools)
-				after, _ := domain.Hash(pools)
-				if block != ancestor.Reference.Block || before != after {
-					return errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
-				}
+			if matched {
 				break
 			}
 		}
-		if depth >= ch.ReorgWindow || ancestor.Reference.Block.Number == 0 {
+		if old.Reference.Block.Number-ancestor.Reference.Block.Number >= ch.ReorgWindow || ancestor.Reference.Block.Number == 0 {
 			return errors.New("DEEP_REORG_REQUIRES_CURRENT_BASELINE")
 		}
-		reverted = append(reverted, ancestor.Reference.Block)
-		ancestor, e = store.UndoParent(ancestor)
+		if settlement != nil {
+			var blocks []domain.BlockRef
+			ancestor, blocks, e = store.UndoSettlement(ancestor)
+			reverted = append(reverted, blocks...)
+		} else {
+			reverted = append(reverted, ancestor.Reference.Block)
+			ancestor, e = store.UndoParent(ancestor)
+		}
 		if e != nil {
 			return e
+		}
+		if old.Reference.Block.Number-ancestor.Reference.Block.Number > ch.ReorgWindow {
+			return errors.New("DEEP_REORG_REQUIRES_CURRENT_BASELINE")
 		}
 	}
 	if head.Number-ancestor.Reference.Block.Number > ch.ReorgWindow || head.Number-ancestor.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
@@ -129,16 +146,17 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		return e
 	}
 	size := len(raw) + 2
-	for h := block.Number + 1; h <= head.Number; h++ {
+	for branch[len(branch)-1].Reference.Block.Number < head.Number {
 		if ctx.Err() != nil {
 			return errors.New("REORG_DEADLINE")
 		}
-		nextBlock, pools, swaps, err := readCompleteWithLease(ctx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
+		previous := branch[len(branch)-1]
+		nextBlock, pools, facts, err := s.readReorgReplacement(ctx, ch.Key, a, settlement, previous.Reference.Block.Number+1, head)
 		if err != nil {
 			return err
 		}
-		previous := branch[len(branch)-1]
-		if nextBlock.Number != h || nextBlock.ParentHash != previous.Reference.Block.Hash {
+		first := facts[0].Block
+		if first.Number != previous.Reference.Block.Number+1 || first.ParentHash != previous.Reference.Block.Hash {
 			return errors.New("REORG_BRANCH_CONTINUITY")
 		}
 		next := previous
@@ -155,7 +173,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		if size > s.cfg.Config.Journal.MaxBytes {
 			return errors.New("REORG_STAGE_LIMIT")
 		}
-		factBlocks = append(factBlocks, domain.FactBlock{Block: nextBlock, Swaps: swaps})
+		factBlocks = append(factBlocks, facts...)
 		branch = append(branch, next)
 	}
 	next := branch[len(branch)-1]
@@ -168,11 +186,17 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
 		return e
 	}
-	if e = store.StageReorg(branch, s.cfg.Config.Journal.MaxBytes); e != nil {
+	facts := evm.V2JournalFacts(selected, next.Pools, factBlocks, reverted)
+	if settlement != nil {
+		facts = &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder, Blocks: factBlocks, RevertedBlocks: reverted}
+		e = store.StageSettlementReorg(branch, facts, s.cfg.Config.Journal.MaxBytes)
+	} else {
+		e = store.StageReorg(branch, s.cfg.Config.Journal.MaxBytes)
+	}
+	if e != nil {
 		return e
 	}
-	unit := journal.Unit{Kind: "REORG_COMMIT", Snapshot: next,
-		NormalizedFacts: evm.V2JournalFacts(selected, next.Pools, factBlocks, reverted)}
+	unit := journal.Unit{Kind: "REORG_COMMIT", Snapshot: next, NormalizedFacts: facts}
 	gate := s.runtimeScopeGate(ctx, selection, next)
 	var records map[string]json.RawMessage
 	if s.rawMaintenance != nil {
@@ -204,6 +228,58 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	s.recordHistoryBaseline(sidecarContext, ch, next)
 	s.log.Event("info", "reorg_committed", map[string]any{"chain_key": ch.Key, "canonical_epoch": next.Reference.CanonicalEpoch, "journal_seq": next.Reference.JournalSeq, "ancestor_height": block.Number, "replacement_block_count": len(branch) - 1})
 	return nil
+}
+
+func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settlementForkReader, ancestor domain.Snapshot) (bool, error) {
+	previous := ancestor.Reference.Block
+	tag := fmt.Sprintf("0x%x", previous.Number)
+	if settlement != nil {
+		observed, err := settlement.Header(ctx, tag)
+		if err != nil || observed.Hash != previous.Hash {
+			return false, err
+		}
+	}
+	block, pools, err := reader.ReadState(ctx, tag, false)
+	if settlement != nil && errors.Is(err, evm.ErrExecutionStateNotDirectlySettled) {
+		return false, nil
+	}
+	if err != nil || block.Hash != previous.Hash {
+		return false, err
+	}
+	before, _ := domain.Hash(ancestor.Pools)
+	after, _ := domain.Hash(pools)
+	if block != previous || before != after {
+		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
+	}
+	return true, nil
+}
+
+func (s *Service) readReorgReplacement(ctx context.Context, key string, reader forkReader, settlement settlementForkReader, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, []domain.FactBlock, error) {
+	writer := s.session(key)
+	if settlement == nil {
+		block, pools, swaps, err := readCompleteWithLease(ctx, reader, writer, fmt.Sprintf("0x%x", first))
+		return block, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, err
+	}
+	if writer != nil {
+		if err := writer.heartbeat(ctx); err != nil {
+			return domain.BlockRef{}, nil, nil, err
+		}
+		deadline := writer.renewed.Add(time.Duration(writer.cfg.Config.Control.LeaseTTLMS-writer.cfg.Config.Control.MinCommitMS) * time.Millisecond)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	block, pools, batch, err := settlement.ReadSettlement(ctx, first, head)
+	if err != nil {
+		return domain.BlockRef{}, nil, nil, err
+	}
+	if batch == nil || batch.DecoderVersion != domain.AvalancheSettlementDecoder || block.Number > head.Number {
+		return domain.BlockRef{}, nil, nil, errors.New("REORG_SETTLEMENT_FACTS_REQUIRED")
+	}
+	if err = batch.Validate("BLOCK_COMMIT", block); err != nil {
+		return domain.BlockRef{}, nil, nil, err
+	}
+	return block, pools, batch.Blocks, nil
 }
 
 func (s *Service) revokeScope(ctx context.Context, ch config.Chain, old domain.Snapshot) error {

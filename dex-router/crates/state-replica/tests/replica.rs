@@ -143,7 +143,40 @@ fn avalanche_settlement_preserves_every_parent_and_advances_once() {
         replica.apply(disconnected).unwrap_err().0,
         "BLOCK_CONTINUITY"
     );
+    let previous_facts = commit.normalized_facts.clone().unwrap();
     replica.apply(commit).unwrap();
+    let old = replica.view(chain).unwrap();
+    assert_eq!(old.reference, next.reference);
+
+    next.reference.journal_seq += 1;
+    replica
+        .apply(record(&next, "ONLINE_SCOPE_REVOKED"))
+        .unwrap();
+    assert!(!old.is_valid());
+    next.reference.journal_seq += 1;
+    next.reference.canonical_epoch += 1;
+    replica.apply(record(&next, "REORG_BEGIN")).unwrap();
+    next.reference.journal_seq += 1;
+    next.reference.block = baseline.reference.block;
+    let mut replacement = record(&next, "REORG_COMMIT");
+    replacement.normalized_facts = Some(facts::FactBatch {
+        schema_version: 1,
+        decoder_version: previous_facts.decoder_version,
+        blocks: vec![],
+        reverted_blocks: previous_facts
+            .blocks
+            .into_iter()
+            .rev()
+            .map(|b| b.block)
+            .collect(),
+    });
+    let mut unrelated = replacement.clone();
+    unrelated.normalized_facts.as_mut().unwrap().reverted_blocks[0].hash = format!("0x{:064x}", 9);
+    assert_eq!(
+        replica.apply(unrelated).unwrap_err().0,
+        "REORG_COMMIT_MISMATCH"
+    );
+    replica.apply(replacement).unwrap();
     assert_eq!(replica.view(chain).unwrap().reference, next.reference);
 }
 #[test]

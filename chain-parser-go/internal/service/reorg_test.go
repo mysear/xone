@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/journal"
 )
 
 type forkFixture struct {
@@ -102,6 +105,117 @@ func TestBoundedForkPublishesOnlyBeginAndCompleteBranch(t *testing.T) {
 	parent, e := s.stores[ch.Key].UndoParent(got)
 	if e != nil || parent.Reference.Block.Hash != fmt.Sprintf("0x%064x", 2102) {
 		t.Fatal("replacement undo lost", e)
+	}
+}
+
+type settlementForkFixture struct {
+	*forkFixture
+	ends map[uint64]bool
+}
+
+func (f settlementForkFixture) Header(ctx context.Context, tag string) (domain.BlockRef, error) {
+	block, _, err := f.forkFixture.ReadState(ctx, tag, false)
+	return block, err
+}
+
+func (f settlementForkFixture) ReadState(ctx context.Context, tag string, complete bool) (domain.BlockRef, []domain.Pool, error) {
+	block, pools, err := f.forkFixture.ReadState(ctx, tag, complete)
+	if err == nil && !f.ends[block.Number] {
+		return block, nil, evm.ErrExecutionStateNotDirectlySettled
+	}
+	return block, pools, err
+}
+
+func (f settlementForkFixture) ReadSettlement(_ context.Context, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error) {
+	facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder}
+	for height := first; height <= head.Number; height++ {
+		state := f.blocks[height]
+		facts.Blocks = append(facts.Blocks, domain.FactBlock{Block: state.Reference.Block})
+		if f.ends[height] {
+			f.reads = append(f.reads, height)
+			return state.Reference.Block, state.Pools, facts, nil
+		}
+	}
+	return domain.BlockRef{}, nil, nil, errors.New("MISSING_SETTLEMENT_FIXTURE")
+}
+
+func TestAvalancheBoundedForkRestoresSettledWindows(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := cfg.Config.Chains[0]
+	chain.Key, chain.BlockIntegrity, chain.Confirmation, chain.ReorgWindow = "evm:43114", evm.ChainNativeCommitmentsV2, "finalized", 8
+	chain.NativeProof = &config.NativeProofConfig{MaxBytes: 64 << 20, MaxHeaders: 64, MaxTransactions: 4096, MaxLookahead: 32, MaxWindowBlocks: 16}
+	cfg.Config.Chains[0] = chain
+	cfg.Config.State.Path = t.TempDir()
+	s, err := NewWithSource(cfg, historySnapshotSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := s.stores[chain.Key]
+	base, ready := store.Current()
+	if !ready {
+		t.Fatal("missing baseline")
+	}
+	old := base
+	oldBlocks := make([]domain.BlockRef, 0, 4)
+	for height := uint64(101); height <= 104; height++ {
+		block := old.Reference.Block
+		if len(oldBlocks) > 0 {
+			block = oldBlocks[len(oldBlocks)-1]
+		}
+		block.Number, block.ParentHash, block.Hash = height, block.Hash, fmt.Sprintf("0x%064x", height+1000)
+		oldBlocks = append(oldBlocks, block)
+		if height%2 == 0 {
+			old.Reference.Block = block
+			old.Reference.JournalSeq++
+			facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
+				Blocks: []domain.FactBlock{{Block: oldBlocks[len(oldBlocks)-2]}, {Block: block}}}
+			if err = store.ApplyLocal(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: old, NormalizedFacts: facts}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	alt := settlementForkFixture{forkFixture: &forkFixture{blocks: map[uint64]domain.Snapshot{100: base}, head: 105}, ends: map[uint64]bool{100: true, 103: true, 105: true}}
+	for height := uint64(101); height <= alt.head; height++ {
+		state := base
+		block := &state.Reference.Block
+		block.Number, block.ParentHash, block.Hash = height, alt.blocks[height-1].Reference.Block.Hash, fmt.Sprintf("0x%064x", height+2000)
+		if height <= 102 {
+			*block = oldBlocks[height-101]
+		}
+		alt.blocks[height] = state
+	}
+	if err = s.recoverFork(ctx, chain, old, alt); err != nil {
+		t.Fatal(err)
+	}
+	current, ready := store.Current()
+	if !ready || current.Reference.Block != alt.blocks[105].Reference.Block || current.Reference.CanonicalEpoch != old.Reference.CanonicalEpoch+1 || !slices.Equal(alt.reads, []uint64{103, 105}) {
+		t.Fatal(current.Reference, ready, alt.reads)
+	}
+	records, err := store.Records(old.Reference.JournalSeq, 3)
+	if err != nil || len(records) != 3 || records[2].Kind != "REORG_COMMIT" {
+		t.Fatal(records, err)
+	}
+	reverted := append([]domain.BlockRef(nil), oldBlocks...)
+	slices.Reverse(reverted)
+	facts := records[2].NormalizedFacts
+	if facts == nil || !slices.Equal(facts.RevertedBlocks, reverted) || len(facts.Blocks) != 5 {
+		t.Fatal(facts)
+	}
+	parent, removed, err := store.UndoSettlement(current)
+	if err != nil || parent.Reference.Block != alt.blocks[103].Reference.Block || len(removed) != 2 {
+		t.Fatal(parent.Reference, removed, err)
+	}
+	parent, removed, err = store.UndoSettlement(parent)
+	if err != nil || parent.Reference.Block != base.Reference.Block || len(removed) != 3 {
+		t.Fatal(parent.Reference, removed, err)
 	}
 }
 func TestDeepOrUnconfirmedForkCannotPublishReady(t *testing.T) {

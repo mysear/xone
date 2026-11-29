@@ -53,9 +53,7 @@ impl FactBatch {
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let native_bnb = self.decoder_version == "evm-v2-swap/2" && tip.chain_key == "evm:56";
-        let settlement = self.is_avalanche_settlement()
-            && tip.chain_key == "evm:43114"
-            && kind == "BLOCK_COMMIT";
+        let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
         if self.schema_version != 1
             || (self.decoder_version != "uniswap-v2/1" && !native_bnb && !settlement)
             || self.blocks.len() + self.reverted_blocks.len() > 100000

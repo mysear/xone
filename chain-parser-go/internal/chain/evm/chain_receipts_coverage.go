@@ -88,10 +88,13 @@ func (c VerifiedReceiptCoverage) RequireWholeBlockEvents() error {
 	}
 	return nil
 }
+
+var ErrExecutionStateNotDirectlySettled = errors.New("EXECUTION_STATE_TARGET_NOT_DIRECTLY_SETTLED")
+
 func (c VerifiedReceiptCoverage) TargetStateAnchor() (*ExecutionStateAnchor, error) {
 	height, err := canonicalIndex(c.Block.Number)
 	if err != nil || c.StateAnchor == nil || c.StateAnchor.Height != height || !strings.EqualFold(c.StateAnchor.BlockHash, c.Block.Hash) {
-		return nil, errors.New("EXECUTION_STATE_TARGET_NOT_DIRECTLY_SETTLED")
+		return nil, ErrExecutionStateNotDirectlySettled
 	}
 	copy := *c.StateAnchor
 	return &copy, nil

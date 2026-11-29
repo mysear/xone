@@ -227,6 +227,15 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 		if e = batch.Set([]byte("undo/"+undo.Reference.Block.Hash), u, nil); e != nil {
 			return e
 		}
+		if unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+			blocks := make([]domain.BlockRef, 0, len(unit.NormalizedFacts.Blocks))
+			for _, fact := range unit.NormalizedFacts.Blocks {
+				blocks = append(blocks, fact.Block)
+			}
+			if e = saveSettlementUndo(batch, blocks); e != nil {
+				return e
+			}
+		}
 	}
 	if undo != nil || kind == "REORG_COMMIT" {
 		if snapshot.Reference.Block.Number > s.window { // Bound undo retention by the configured number of blocks.
@@ -240,6 +249,12 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 					if e = batch.Delete(append([]byte(nil), iter.Key()...), nil); e != nil {
 						iter.Close()
 						return e
+					}
+					if old.Reference.Block.ChainKey == "evm:43114" {
+						if e = batch.Delete([]byte(settlementUndoPrefix+old.Reference.Block.Hash), nil); e != nil {
+							iter.Close()
+							return e
+						}
 					}
 				}
 			}
@@ -280,23 +295,44 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 			if old == nil {
 				return errors.New("REORG_BEGIN_REQUIRED")
 			}
-			// Remove only the replaced branch's exact hashes. Orphaned states
-			// at the same height must not accumulate through repeated forks.
-			for block := old.Reference.Block; block.Number > branch[0].Reference.Block.Number; {
-				if e = batch.Delete([]byte("undo/"+block.Hash), nil); e != nil {
-					return e
-				}
-				parent, closer, err := s.db.Get([]byte("undo/" + block.ParentHash))
+			settlement := unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
+			var spans [][]domain.BlockRef
+			if settlement {
+				spans, err = settlementBranchSpans(branch, unit.NormalizedFacts, s.window)
 				if err != nil {
-					return errors.New("REORG_UNDO_UNAVAILABLE")
+					return err
 				}
-				var previous domain.Snapshot
-				err = json.Unmarshal(parent, &previous)
-				closer.Close()
-				if err != nil || previous.Reference.Block.Hash != block.ParentHash || previous.Reference.Block.Number >= block.Number || block.Number-previous.Reference.Block.Number != 1 {
-					return errors.New("REORG_UNDO_IDENTITY")
+			}
+			if settlement {
+				tips, err := s.settlementReorgOldTips(old.Reference, branch[0].Reference.Block, unit.NormalizedFacts.RevertedBlocks)
+				if err != nil {
+					return err
 				}
-				block = previous.Reference.Block
+				for _, hash := range tips {
+					if e = batch.Delete([]byte("undo/"+hash), nil); e != nil {
+						return e
+					}
+					if e = batch.Delete([]byte(settlementUndoPrefix+hash), nil); e != nil {
+						return e
+					}
+				}
+			} else {
+				// Remove only the replaced branch's exact hashes.
+				for child := old.Reference; child.Block.Number > branch[0].Reference.Block.Number; {
+					if e = batch.Delete([]byte("undo/"+child.Block.Hash), nil); e != nil {
+						return e
+					}
+					previous, _, err := s.readUndo(child, false)
+					if err != nil {
+						return err
+					}
+					child = previous.Reference
+				}
+			}
+			for _, span := range spans {
+				if err = saveSettlementUndo(batch, span); err != nil {
+					return err
+				}
 			}
 			for _, state := range branch {
 				encoded, err := json.Marshal(state)
@@ -314,6 +350,11 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 	if kind == "ONLINE_BASELINE_COMMIT" {
 		if e = batch.DeleteRange([]byte("undo/"), []byte("undo0"), nil); e != nil {
 			return e
+		}
+		if snapshot.Reference.Block.ChainKey == "evm:43114" {
+			if e = batch.DeleteRange([]byte(settlementUndoPrefix), []byte("settlement-undo0"), nil); e != nil {
+				return e
+			}
 		}
 	}
 	if kind == "REORG_BEGIN" || kind == "ONLINE_SCOPE_REVOKED" || kind == "REORG_COMMIT" || kind == "ONLINE_BASELINE_COMMIT" {
@@ -491,6 +532,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 		if s.reorg == nil || s.reorgKind != "REORG_BEGIN" {
 			return errors.New("REORG_BEGIN_REQUIRED")
 		}
+		settlement := u.NormalizedFacts != nil && u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
 		if raw, closer, err := s.db.Get([]byte("online/reorg-stage")); err == nil {
 			var branch []domain.Snapshot
 			err = json.Unmarshal(raw, &branch)
@@ -503,8 +545,18 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 			if expected != actual {
 				return errors.New("REORG_STAGE_COMMIT_CONFLICT")
 			}
+			if settlement {
+				if _, err = settlementBranchSpans(branch, u.NormalizedFacts, s.window); err != nil {
+					return err
+				}
+				if _, err = s.settlementReorgOldTips(s.reorg.Reference, branch[0].Reference.Block, u.NormalizedFacts.RevertedBlocks); err != nil {
+					return err
+				}
+			}
 		} else if !errors.Is(err, pebble.ErrNotFound) {
 			return err
+		} else if settlement {
+			return errors.New("REORG_STAGE_SETTLEMENT_REQUIRED")
 		}
 		old := s.reorg.Reference
 		if r.JournalSeq != old.JournalSeq+1 || r.CanonicalEpoch != old.CanonicalEpoch || r.OnlineGeneration != old.OnlineGeneration || r.WriterEpoch != old.WriterEpoch || r.ScopeHash != old.ScopeHash || r.AdapterSetHash != old.AdapterSetHash {

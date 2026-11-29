@@ -284,6 +284,13 @@ impl Replica {
             {
                 return Err(err("REORG_COMMIT_MISMATCH"));
             }
+            if let Some(facts) = &r.normalized_facts {
+                if facts.is_avalanche_settlement()
+                    && facts.reverted_blocks.first() != Some(&begin.reference.block)
+                {
+                    return Err(err("REORG_COMMIT_MISMATCH"));
+                }
+            }
         } else {
             if r.reference == old.reference
                 && r.pools == old.pools

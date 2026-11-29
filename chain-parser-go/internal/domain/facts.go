@@ -49,15 +49,15 @@ func validFactBlock(b BlockRef) bool {
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeBNB := f.DecoderVersion == NativeBNBV2SwapDecoder && tip.ChainKey == "evm:56"
 	nativeAvalanche := f.DecoderVersion == NativeAvalancheV3HistoryDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
-	settlement := f.DecoderVersion == AvalancheSettlementDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
+	settlement := f.DecoderVersion == AvalancheSettlementDecoder && tip.ChainKey == "evm:43114"
 	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if kind != "BLOCK_COMMIT" && kind != "REORG_COMMIT" {
 		return errors.New("FACT_KIND")
 	}
-	if (settlement && (len(f.Blocks) < 1 || len(f.Blocks) > 128)) ||
-		(kind == "BLOCK_COMMIT" && (!settlement && len(f.Blocks) != 1 || len(f.RevertedBlocks) != 0)) {
+	if kind == "BLOCK_COMMIT" && (settlement && (len(f.Blocks) < 1 || len(f.Blocks) > 128) ||
+		!settlement && len(f.Blocks) != 1 || len(f.RevertedBlocks) != 0) {
 		return errors.New("FACT_BLOCK_REQUIRED")
 	}
 	seen := map[string]bool{}
