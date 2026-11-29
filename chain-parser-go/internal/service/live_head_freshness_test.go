@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 	"xone/chain-parser-go/internal/chain/evm"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -33,7 +34,7 @@ func TestLaggingFinalizedHeadPreservesConfirmedOwner(t *testing.T) {
 		t.Fatal("missing baseline")
 	}
 	stateReads := node.stateReads.Load()
-	node.lagFinalized.Store(true)
+	node.nextFinalized.Store(before.Reference.Block.Number - 1)
 	s.Tick(ctx)
 	after, ready := s.stores[ch.Key].Current()
 	if !ready || before.Reference != after.Reference || node.stateReads.Load() != stateReads {
@@ -42,6 +43,43 @@ func TestLaggingFinalizedHeadPreservesConfirmedOwner(t *testing.T) {
 	records, err := s.stores[ch.Key].Records(before.Reference.JournalSeq, 10)
 	if err != nil || len(records) != 0 {
 		t.Fatal("lagging finalized tag published records", records, err)
+	}
+}
+
+func TestFinalizedCatchupReanchorsAtObservedHeight(t *testing.T) {
+	cfg := startupIsolationConfig(t)
+	ch, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")
+	witness, _ := startupRPCChain(t, ch, 31337, "")
+	ch.RPCURLs = append(ch.RPCURLs, witness.RPCURLs...)
+	ch.Confirmation = "finalized"
+	cfg.Config.Chains[0] = ch
+	cfg.Config.Startup.MaxTail = 5
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if err = s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, ready := s.stores[ch.Key].Current()
+	if !ready {
+		t.Fatal("missing baseline")
+	}
+	// A single newer finalized observation is followed by an older tag reply.
+	observed := before.Reference.Block.Number + cfg.Config.Startup.MaxTail + 1
+	node.nextFinalized.Store(observed)
+	if err := s.syncChain(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	after, ready := s.stores[ch.Key].Current()
+	if !ready || after.Reference.Block.Number != observed || after.Reference.OnlineGeneration != before.Reference.OnlineGeneration+1 || after.Reference.CanonicalEpoch != before.Reference.CanonicalEpoch {
+		t.Fatalf("reanchor missed the observed finalized block: ready=%v reference=%+v", ready, after.Reference)
+	}
+	gap := domain.Gap{From: before.Reference.Block.Number + 1, To: observed - 1, Reason: "HEAD_FIRST_HISTORY_DECOUPLED"}
+	if len(after.HistoryGaps) != len(before.HistoryGaps)+1 || after.HistoryGaps[len(after.HistoryGaps)-1] != gap {
+		t.Fatal("reanchor lost skipped history range", after.HistoryGaps)
 	}
 }
 

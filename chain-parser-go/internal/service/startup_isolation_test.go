@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +19,7 @@ import (
 
 type startupRPC struct {
 	broken        atomic.Bool
-	lagFinalized  atomic.Bool
+	nextFinalized atomic.Uint64
 	identityReads atomic.Int64
 	stateReads    atomic.Int64
 	onIdentity    func()
@@ -76,14 +77,22 @@ func startupRPCChain(t *testing.T, base config.Chain, id uint64, fault string) (
 				return
 			}
 			height := uint64(100)
-			hash := fmt.Sprintf("0x%064x", id+1000)
-			parent := fmt.Sprintf("0x%064x", id+999)
-			if tag == "0x0" {
-				height, hash = 0, chain.Genesis
+			if tag == "finalized" {
+				if next := node.nextFinalized.Swap(0); next != 0 {
+					height = next
+				}
+			} else if strings.HasPrefix(tag, "0x") {
+				var err error
+				height, err = strconv.ParseUint(tag[2:], 16, 64)
+				if err != nil {
+					t.Errorf("invalid block tag %q", tag)
+					return
+				}
 			}
-			if tag == "finalized" && node.lagFinalized.Load() {
-				height, hash = 99, parent
-				parent = fmt.Sprintf("0x%064x", id+998)
+			hash := fmt.Sprintf("0x%064x", id+900+height)
+			parent := fmt.Sprintf("0x%064x", id+899+height)
+			if tag == "0x0" {
+				hash, parent = chain.Genesis, fmt.Sprintf("0x%064x", id+999)
 			}
 			result = map[string]any{"number": fmt.Sprintf("0x%x", height), "hash": hash, "parentHash": parent, "timestamp": fmt.Sprintf("0x%x", timestamp), "transactions": []string{}}
 		case "eth_call":

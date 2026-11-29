@@ -608,6 +608,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if e := s.revokeScope(ctx, ch, current); e != nil {
 			return e
 		}
+		if tag == "finalized" {
+			return s.reanchorScopeAt(ctx, ch, false, nil, &head)
+		}
 		return s.reanchor(ctx, ch, false)
 	}
 	if beaconView != nil {
