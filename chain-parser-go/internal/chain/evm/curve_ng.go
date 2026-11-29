@@ -55,6 +55,7 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 	state := &domain.MultiAssetState{CodeSHA256: v.ExpectedCodeSHA256, Assets: make([]domain.MultiAsset, n), Weights: []domain.Amount{}, Amplification: "0", AdminFee: 5000000000}
 	ng := &domain.CurveNGState{StoredBalances: make([]domain.Amount, n), AdminBalances: make([]domain.Amount, n), LastPricesPacked: make([]domain.Amount, n-1), Timestamp: block.TimestampMS / 1000, BlockNumber: block.Number, BlockHash: block.Hash}
 	state.CurveNG = ng
+	adapterVersion := "curve-stableswap-ng/3332cd44-standard-1"
 	call := func(to, data string, words int) ([]byte, error) { return a.stableCall(ctx, to, data, anchor, words) }
 	uintCall := func(target, data string) (*big.Int, error) {
 		raw, e := call(target, data, 1)
@@ -124,23 +125,21 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 		return domain.Pool{}, e
 	}
 	for i, token := range v.Tokens {
-		// Admit standard tokens only. Unknown oracle/4626/rebasing semantics do not
-		// become standard merely because a current rate happens to equal one.
-		if word(416+i*32).Sign() != 0 {
+		source := token.CurveNGErc4626
+		expectedType := int64(0)
+		if source != nil {
+			expectedType = 3
+		}
+		if word(416+i*32).Cmp(big.NewInt(expectedType)) != 0 {
 			return fail("CURVE_NG_ASSET_TYPE_UNSUPPORTED")
 		}
-		for _, offset := range []int{1024, 1312, 1600} {
-			if word(offset+i*32).Sign() != 0 {
-				return fail("CURVE_NG_RATE_DEPENDENCY_UNSUPPORTED")
-			}
+		callAmount, scaleFactor := word(1312+i*32), word(1600+i*32)
+		if word(1024+i*32).Sign() != 0 || (source == nil && (callAmount.Sign() != 0 || scaleFactor.Sign() != 0)) {
+			return fail("CURVE_NG_RATE_DEPENDENCY_UNSUPPORTED")
 		}
 		got, e := address(immutable[128+i*32 : 160+i*32])
 		if e != nil || got != token.Token {
 			return fail("CURVE_NG_IMMUTABLE_TOKEN")
-		}
-		rate := domain.Amount(word(736 + i*32).String())
-		if rate != rates[i] {
-			return fail("CURVE_NG_RATE_MISMATCH")
 		}
 		raw, e := call(p.ID, selectorCoins+fmt.Sprintf("%064x", i), 1)
 		if e != nil {
@@ -161,8 +160,59 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		if !decimals.IsUint64() || decimals.Uint64() > 18 || rates[i].Big().Cmp(new(big.Int).Exp(big.NewInt(10), big.NewInt(36-int64(decimals.Uint64())), nil)) != 0 {
+		multiplier := word(736 + i*32)
+		if !decimals.IsUint64() || decimals.Uint64() > 18 || multiplier.Cmp(curveNGPower10(36-int64(decimals.Uint64()))) != 0 {
 			return fail("CURVE_NG_DECIMAL_RATE")
+		}
+		if source == nil {
+			if multiplier.String() != string(rates[i]) {
+				return fail("CURVE_NG_RATE_MISMATCH")
+			}
+		} else {
+			if domain.ValidateEVMIdentity(source.UnderlyingToken, source.UnderlyingCodeSHA256) != nil ||
+				source.UnderlyingToken == token.Token || source.UnderlyingToken == p.ID ||
+				token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+				return fail("CURVE_NG_ERC4626_IDENTITY")
+			}
+			raw, err := call(token.Token, singletonSelector("asset()"), 1)
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			underlying, err := address(raw)
+			if err != nil || underlying != source.UnderlyingToken {
+				return fail("CURVE_NG_ERC4626_IDENTITY")
+			}
+			code, err := a.verifyCode(ctx, underlying, source.UnderlyingCodeSHA256, anchor)
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			if isStandardClone(code) {
+				return fail("CURVE_NG_TOKEN_PROXY_UNSUPPORTED")
+			}
+			underlyingDecimals, err := uintCall(underlying, selectorDecimalsWeighted)
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			if !underlyingDecimals.IsUint64() || underlyingDecimals.Uint64() > 18 ||
+				callAmount.Cmp(curveNGPower10(int64(decimals.Uint64()))) != 0 ||
+				scaleFactor.Cmp(curveNGPower10(18-int64(underlyingDecimals.Uint64()))) != 0 {
+				return fail("CURVE_NG_ERC4626_DECIMALS")
+			}
+			converted, err := uintCall(token.Token, singletonSelector("convertToAssets(uint256)")+fmt.Sprintf("%064x", callAmount))
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			rate := domain.CurveNGErc4626Rate{
+				TokenIndex: uint32(i), UnderlyingToken: underlying, UnderlyingCodeSHA256: source.UnderlyingCodeSHA256,
+				ShareDecimals: uint32(decimals.Uint64()), UnderlyingDecimals: uint32(underlyingDecimals.Uint64()),
+				ConvertedAssets: domain.Amount(converted.String()),
+			}
+			expected, err := rate.Scaling()
+			if err != nil || expected != rates[i] {
+				return fail("CURVE_NG_ERC4626_RATE")
+			}
+			ng.Erc4626Rates = append(ng.Erc4626Rates, rate)
+			adapterVersion = domain.CurveNGErc4626Adapter
 		}
 		admin, e := uintCall(p.ID, "0xe2e7d264"+fmt.Sprintf("%064x", i))
 		if e != nil {
@@ -235,8 +285,12 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 		return domain.Pool{}, e
 	}
 	ng.OffpegFeeMultiplier = domain.Amount(offpeg.String())
-	pool := domain.Pool{MultiAsset: state, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: state.Assets[0].Balance, Reserve1: state.Assets[1].Balance, FeeNumerator: fee.Uint64(), FeeDenominator: 10000000000, AdapterVersion: "curve-stableswap-ng/3332cd44-standard-1", TokenBehavior: "standard"}
+	pool := domain.Pool{MultiAsset: state, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: state.Assets[0].Balance, Reserve1: state.Assets[1].Balance, FeeNumerator: fee.Uint64(), FeeDenominator: 10000000000, AdapterVersion: adapterVersion, TokenBehavior: "standard"}
 	return pool, pool.Validate()
+}
+
+func curveNGPower10(exponent int64) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(exponent), nil)
 }
 
 const curveNGSelectorMAExpTime = "0x1be913a5"

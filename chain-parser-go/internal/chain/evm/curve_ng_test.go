@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -34,10 +35,12 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 	}
 
 	for _, n := range []int{2, 3, 8} {
-		for _, bad := range []string{"", "asset-type", "oracle-provider", "rebasing", "coin-order", "coin-count", "rate", "decimals", "storage-length", "stored-admin", "future-ma", "time-width", "bad-price", "fee-domain", "proxy", "template", "after-anchor", "receipt-root"} {
+		for _, bad := range []string{"", "erc4626", "erc4626-rate", "erc4626-underlying", "erc4626-scale", "asset-type", "oracle-provider", "rebasing", "coin-order", "coin-count", "rate", "decimals", "storage-length", "stored-admin", "future-ma", "time-width", "bad-price", "fee-domain", "proxy", "template", "after-anchor", "receipt-root"} {
 			t.Run(fmt.Sprint(n)+"/"+bad, func(t *testing.T) {
 				addr := func(i int) string { return fmt.Sprintf("0x%040x", i) }
 				one := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+				withShares := strings.HasPrefix(bad, "erc4626")
+				shareRate := new(big.Int).Mul(big.NewInt(1_234_567), curveNGPower10(12))
 				balance := new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)
 				pack := func(a, b *big.Int) *big.Int {
 					return new(big.Int).Or(new(big.Int).Set(a), new(big.Int).Lsh(new(big.Int).Set(b), 128))
@@ -55,6 +58,15 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 				}
 				if bad == "asset-type" {
 					set(416, big.NewInt(3))
+				}
+				if withShares {
+					set(416, big.NewInt(3))
+					set(1312, one)
+					scale := curveNGPower10(12)
+					if bad == "erc4626-scale" {
+						scale = curveNGPower10(13)
+					}
+					set(1600, scale)
 				}
 				if bad == "oracle-provider" {
 					set(1024, big.NewInt(1))
@@ -86,6 +98,9 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 					v.Tokens = append(v.Tokens, config.MultiTokenConfig{Token: addr(i + 1), ExpectedCodeSHA256: hex.EncodeToString(tokenHash[:])})
 				}
 				p := config.PoolConfig{ID: addr(50), Protocol: "curve-stableswap-ng", Token0: addr(1), Token1: addr(2), FeeNumerator: 4000000, FeeDenominator: 10000000000, MultiAsset: v}
+				if withShares {
+					v.Tokens[0].CurveNGErc4626 = &config.CurveNGErc4626Config{UnderlyingToken: addr(60), UnderlyingCodeSHA256: hex.EncodeToString(tokenHash[:])}
+				}
 				slots := map[uint64]*big.Int{1: big.NewInt(int64(n)), 16: big.NewInt(int64(n)), 25: big.NewInt(int64(n - 1)), 34: pack(new(big.Int).Mul(balance, big.NewInt(int64(n))), new(big.Int).Mul(balance, big.NewInt(int64(n)))), 37: pack(big.NewInt(90), big.NewInt(90))}
 				for i := 0; i < n; i++ {
 					slots[uint64(2+i)] = new(big.Int).Add(balance, big.NewInt(int64(100+i)))
@@ -167,7 +182,11 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 								out = "0x" + word(big.NewInt(32)) + word(big.NewInt(int64(n)))
 								for i := 0; i < n; i++ {
 									if sel == "0xfd0684b1" {
-										out = out.(string) + word(one)
+										rate := one
+										if withShares && i == 0 && bad != "erc4626-rate" {
+											rate = shareRate
+										}
+										out = out.(string) + word(rate)
 									} else {
 										out = out.(string) + word(balance)
 									}
@@ -178,10 +197,24 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 								out = "0x" + word(big.NewInt(int64(index+1)))
 							case selectorDecimalsWeighted:
 								d := int64(18)
+								if call["to"] == addr(60) {
+									d = 6
+								}
 								if bad == "decimals" {
 									d = 19
 								}
 								out = "0x" + word(big.NewInt(d))
+							case singletonSelector("asset()"):
+								underlying := int64(60)
+								if bad == "erc4626-underlying" {
+									underlying = 61
+								}
+								out = "0x" + word(big.NewInt(underlying))
+							case singletonSelector("convertToAssets(uint256)"):
+								if call["to"] != addr(1) || call["data"][10:] != word(one) {
+									t.Error("ERC4626 call must convert one full share", call)
+								}
+								out = "0x" + word(big.NewInt(1_234_567))
 							case "0xe2e7d264":
 								var index int
 								fmt.Sscanf(call["data"][10:], "%x", &index)
@@ -217,7 +250,7 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 				defer server.Close()
 				a := Adapter{Client: rpc.New([]string{server.URL}, time.Second*3, 1<<20), Chain: config.Chain{Key: "evm:31337", Pools: []config.PoolConfig{p}}}
 				block, pools, e := a.ReadState(context.Background(), "latest", true)
-				if bad != "" {
+				if bad != "" && bad != "erc4626" {
 					if e == nil {
 						t.Fatal("unsupported NG state admitted", bad, pools)
 					}
@@ -227,6 +260,24 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 					t.Fatal(pools, e)
 				}
 				s := pools[0].MultiAsset
+				if withShares {
+					if pools[0].AdapterVersion != domain.CurveNGErc4626Adapter || len(s.CurveNG.Erc4626Rates) != 1 ||
+						s.CurveNG.Erc4626Rates[0].ConvertedAssets != "1234567" || string(s.Assets[0].Scaling) != shareRate.String() {
+						t.Fatal("anchored share rate was lost", s)
+					}
+					wire, err := domain.CurveNGToProto(s.CurveNG)
+					if err != nil {
+						t.Fatal(err)
+					}
+					state, err := domain.CurveNGFromProto(wire)
+					if err != nil || len(state.Erc4626Rates) != 1 || state.Erc4626Rates[0] != s.CurveNG.Erc4626Rates[0] {
+						t.Fatal("share rate protobuf round trip", state, err)
+					}
+					wire.Erc4626Rates[0].TokenIndex = nil
+					if _, err := domain.CurveNGFromProto(wire); err == nil {
+						t.Fatal("missing share index accepted")
+					}
+				}
 				if s.CurveNG == nil || len(s.Assets) != n || s.CurveNG.BlockHash != block.Hash || s.CurveNG.Timestamp*1000 != block.TimestampMS || s.CurveNG.AdminBalances[n-1].String() != fmt.Sprint(99+n) || reads < 20 || heads != 2 {
 					t.Fatal("incomplete NG snapshot", s, reads, heads)
 				}

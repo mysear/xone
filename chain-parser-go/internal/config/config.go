@@ -202,11 +202,16 @@ type RaydiumCLMMConfig struct {
 	MaxSteps                       uint32  `json:"max_steps"`
 }
 type MultiTokenConfig struct {
-	Token                          string `json:"token"`
-	ExpectedCodeSHA256             string `json:"expected_code_sha256"`
-	RateProvider                   string `json:"rate_provider,omitempty"`
-	RateProviderCodeSHA256         string `json:"rate_provider_code_sha256,omitempty"`
-	RateProviderContextIndependent bool   `json:"rate_provider_context_independent,omitempty"`
+	Token                          string                `json:"token"`
+	ExpectedCodeSHA256             string                `json:"expected_code_sha256"`
+	RateProvider                   string                `json:"rate_provider,omitempty"`
+	RateProviderCodeSHA256         string                `json:"rate_provider_code_sha256,omitempty"`
+	RateProviderContextIndependent bool                  `json:"rate_provider_context_independent,omitempty"`
+	CurveNGErc4626                 *CurveNGErc4626Config `json:"curve_ng_erc4626,omitempty"`
+}
+type CurveNGErc4626Config struct {
+	UnderlyingToken      string `json:"underlying_token"`
+	UnderlyingCodeSHA256 string `json:"underlying_code_sha256"`
 }
 type MultiAssetConfig struct {
 	ManagedV2                        *ManagedV2PoolConfig `json:"managed_v2,omitempty"`
@@ -810,6 +815,11 @@ func (c Config) Validate(expected string) error {
 					return invalid()
 				}
 				if isManagedV2Protocol(p.Protocol) {
+					for _, token := range v.Tokens {
+						if token.CurveNGErc4626 != nil {
+							return invalid()
+						}
+					}
 					if !p.validateManagedV2(ch.Key) {
 						return invalid()
 					}
@@ -922,6 +932,16 @@ func (c Config) Validate(expected string) error {
 					state.CurveNG = &domain.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: "0", MALastTime: "0", MAExpTime: 1, DMaTime: 1, Timestamp: 1, BlockNumber: 1, BlockHash: "0x" + strings.Repeat("1", 64), OffpegFeeMultiplier: "10000000000"}
 				}
 				for i, token := range v.Tokens {
+					if source := token.CurveNGErc4626; source != nil {
+						if state.CurveNG == nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+							return invalid()
+						}
+						adapterVersion = domain.CurveNGErc4626Adapter
+						state.CurveNG.Erc4626Rates = append(state.CurveNG.Erc4626Rates, domain.CurveNGErc4626Rate{
+							TokenIndex: uint32(i), UnderlyingToken: source.UnderlyingToken, UnderlyingCodeSHA256: source.UnderlyingCodeSHA256,
+							ShareDecimals: 18, UnderlyingDecimals: 18, ConvertedAssets: "1000000000000000000",
+						})
+					}
 					if token.RateProvider == "" && token.RateProviderCodeSHA256 == "" && !token.RateProviderContextIndependent {
 						continue
 					}

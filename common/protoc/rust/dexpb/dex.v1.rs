@@ -895,7 +895,7 @@ pub struct SingletonAdvancedState {
     #[prost(string, tag = "7")]
     pub hook_model: ::prost::alloc::string::String,
 }
-/// Original StableSwapNG 3332cd44 standard-token exchange bookkeeping.
+/// Original StableSwapNG 3332cd44 non-rebasing exchange bookkeeping.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CurveNgState {
     #[prost(message, repeated, tag = "1")]
@@ -920,6 +920,23 @@ pub struct CurveNgState {
     pub block_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "11")]
     pub offpeg_fee_multiplier: ::core::option::Option<Amount>,
+    #[prost(message, repeated, tag = "12")]
+    pub erc4626_rates: ::prost::alloc::vec::Vec<CurveNgErc4626Rate>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CurveNgErc4626Rate {
+    #[prost(uint32, optional, tag = "1")]
+    pub token_index: ::core::option::Option<u32>,
+    #[prost(string, tag = "2")]
+    pub underlying_token: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub underlying_code_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, optional, tag = "4")]
+    pub share_decimals: ::core::option::Option<u32>,
+    #[prost(uint32, optional, tag = "5")]
+    pub underlying_decimals: ::core::option::Option<u32>,
+    #[prost(message, optional, tag = "6")]
+    pub converted_assets: ::core::option::Option<Amount>,
 }
 /// Pinned ManagedPool e281ff40 regular swap BPT fee bookkeeping.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -321,13 +321,23 @@ message RaydiumCLMMRewardInfo {
 
 message SingletonAdvancedState {string protocol=1;string currency0=2;string currency1=3;uint32 key_fee=4;bytes snapshot_block_hash=5;SingletonCLState snapshot=6;string hook_model=7;}
 
-// Original StableSwapNG 3332cd44 standard-token exchange bookkeeping.
+// Original StableSwapNG 3332cd44 non-rebasing exchange bookkeeping.
 message CurveNGState {
  repeated Amount stored_balances = 1; repeated Amount admin_balances = 2;
  repeated Amount last_prices_packed = 3; Amount last_d_packed = 4;
  Amount ma_last_time = 5; uint64 ma_exp_time = 6; uint64 d_ma_time = 7;
  uint64 timestamp = 8; uint64 block_number = 9; bytes block_hash = 10;
  Amount offpeg_fee_multiplier = 11;
+ repeated CurveNGErc4626Rate erc4626_rates = 12;
+}
+
+message CurveNGErc4626Rate {
+ optional uint32 token_index = 1;
+ string underlying_token = 2;
+ bytes underlying_code_sha256 = 3;
+ optional uint32 share_decimals = 4;
+ optional uint32 underlying_decimals = 5;
+ Amount converted_assets = 6;
 }
 
 // Pinned ManagedPool e281ff40 regular swap BPT fee bookkeeping.

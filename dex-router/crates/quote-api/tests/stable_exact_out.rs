@@ -88,6 +88,94 @@ fn tokens(p: &Pool, i: usize, j: usize) -> Vec<String> {
         vec![t[i].clone(), t[j].clone()]
     }
 }
+
+#[tokio::test]
+async fn curve_ng_erc4626_wire_snapshots_quote_original_token_deltas() {
+    use xone_domain::{
+        curve_ng_state::{Erc4626Rate, ERC4626_ADAPTER},
+        wire_conversion::{snapshot_from_proto, snapshot_to_proto},
+    };
+
+    let (api, mut snapshot) = setup();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/curve-ng-erc4626-state.json"
+    ))
+    .unwrap();
+    let coins = fixture["pool"]["coins"].as_array().unwrap();
+    let steps = fixture["steps"].as_array().unwrap();
+    let digest = "6".repeat(64);
+    let addresses: Vec<_> = coins
+        .iter()
+        .map(|coin| coin.as_str().unwrap().to_ascii_lowercase())
+        .collect();
+    for step in steps {
+        let block = &step["snapshot"];
+        let timestamp = block["timestamp"].as_u64().unwrap();
+        snapshot.reference.block.number_or_slot = block["number"].as_u64().unwrap();
+        snapshot.reference.block.hash = block["hash"].as_str().unwrap().to_ascii_lowercase();
+        snapshot.reference.block.timestamp_ms = timestamp * 1000;
+        let mut ng = step["state"].clone();
+        ng["block_number"] = block["number"].clone();
+        ng["block_hash"] = json!(snapshot.reference.block.hash);
+        ng["offpeg_fee_multiplier"] = step["offpeg_fee_multiplier"].clone();
+        for field in ["ma_exp_time", "d_ma_time"] {
+            ng[field] = json!(ng[field].as_str().unwrap().parse::<u64>().unwrap());
+        }
+        let assets: Vec<_> = addresses.iter().enumerate().map(|(index, coin)| json!({
+            "token":coin,
+            "balance":step["balances"][index],"scaling":step["rates"][index],"code_sha256":digest
+        })).collect();
+        let rate = Erc4626Rate {
+            token_index: 2,
+            underlying_token: addresses[1].clone(),
+            underlying_code_sha256: digest.clone(),
+            share_decimals: 18,
+            underlying_decimals: 6,
+            converted_assets: step["converted_assets"].as_str().unwrap().parse().unwrap(),
+        };
+        ng["erc4626_rates"] = json!([rate]);
+        let pool: Pool = serde_json::from_value(json!({
+            "chain_key":"evm:31337","pool_id":"0x000000000000000000000000000000000000000f",
+            "protocol":"curve-stableswap-ng","adapter_version":ERC4626_ADAPTER,"token_behavior":"standard",
+            "token0":assets[0]["token"],"token1":assets[1]["token"],"reserve0":assets[0]["balance"],"reserve1":assets[1]["balance"],
+            "fee_numerator":step["fee"].as_str().unwrap().parse::<u64>().unwrap(),"fee_denominator":10_000_000_000u64,
+            "multi_asset":{"assets":assets,"code_sha256":digest,"vault":"","vault_code_sha256":"","pool_id":"","weights":[],
+                "amplification":step["amp"],"admin_fee":5_000_000_000u64,"curve_ng":ng}
+        })).unwrap();
+        let pair = tokens(
+            &pool,
+            step["index_in"].as_u64().unwrap() as usize,
+            step["index_out"].as_u64().unwrap() as usize,
+        );
+        install(&api, &mut snapshot, vec![pool]);
+        let mut wire = snapshot_to_proto(&snapshot).unwrap();
+        assert_eq!(snapshot_from_proto(wire.clone()).unwrap(), snapshot);
+        let rate_wire = &mut wire.pools[0]
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .curve_ng
+            .as_mut()
+            .unwrap()
+            .erc4626_rates[0];
+        assert_eq!(rate_wire.token_index, Some(2));
+        rate_wire.underlying_decimals = None;
+        assert!(snapshot_from_proto(wire).is_err());
+        let (status, quote) = call(
+            &api,
+            "/v1/quote",
+            json!({
+                "chainKey":"evm:31337","kind":"EXACT_IN","sellToken":pair[0],"buyToken":pair[1],
+                "sellAmount":step["input"],"slippageBps":0,"verification":"FAST",
+                "constraints":{"maxHops":1}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["grossBuyAmount"], step["token_deltas"]["received"]);
+    }
+}
+
 fn request(pair: &[String], target: &Value, budget: Value) -> Value {
     json!({"chainKey":"evm:31337","kind":"EXACT_OUT","sellToken":pair[0],"buyToken":pair[1],"buyAmount":target,"maxSellAmount":budget,"caller":"0x000000000000000000000000000000000000dead","recipient":"0x000000000000000000000000000000000000beef","slippageBps":0,"verification":"FAST"})
 }

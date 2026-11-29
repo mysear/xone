@@ -49,12 +49,18 @@ func (p Pool) validateMultiAsset() error {
 	if s.Weights == nil || s.Assets == nil {
 		return errors.New("MULTI_ASSET_ARRAY_REQUIRED")
 	}
-	if ValidateChain(p.ChainKey) != nil || !strings.HasPrefix(p.ChainKey, "evm:") || ValidateEVMAddress(p.PoolID) != nil || (p.AdapterVersion != profile.AdapterVersion && !(v6 && p.AdapterVersion == ComposableV6CachedRatesAdapter)) || p.TokenBehavior != "standard" || !validDigest(s.CodeSHA256) || len(s.Assets) < 2 || len(s.Assets) > 38 || p.FeeDenominator != profile.FeeDenominator || p.FeeNumerator >= p.FeeDenominator {
+	erc4626 := p.Protocol == "curve-stableswap-ng" && p.AdapterVersion == CurveNGErc4626Adapter && s.CurveNG != nil
+	if ValidateChain(p.ChainKey) != nil || !strings.HasPrefix(p.ChainKey, "evm:") || ValidateEVMAddress(p.PoolID) != nil || (p.AdapterVersion != profile.AdapterVersion && !(v6 && p.AdapterVersion == ComposableV6CachedRatesAdapter) && !erc4626) || p.TokenBehavior != "standard" || !validDigest(s.CodeSHA256) || len(s.Assets) < 2 || len(s.Assets) > 38 || p.FeeDenominator != profile.FeeDenominator || p.FeeNumerator >= p.FeeDenominator {
 		return errors.New("MULTI_ASSET_IDENTITY")
 	}
 	seen := map[string]bool{}
 	for i, a := range s.Assets {
 		hasProvider := v6 && s.ComposableV6.hasRate(i)
+		if erc4626 {
+			for _, rate := range s.CurveNG.Erc4626Rates {
+				hasProvider = hasProvider || rate.TokenIndex == uint32(i)
+			}
+		}
 		if ValidateEVMAddress(a.Token) != nil || seen[a.Token] || (a.Token == p.PoolID && !composable) || !validDigest(a.CodeSHA256) || (!hasProvider && !power10Between(a.Scaling, 18, 36)) {
 			return errors.New("MULTI_ASSET_TOKEN")
 		}

@@ -182,9 +182,14 @@ impl Pool {
         }
         crate::validate_chain(&self.chain_key)?;
         validate_address(&self.pool_id)?;
+        let erc4626 = (self.protocol == "curve-stableswap-ng"
+            && self.adapter_version == crate::curve_ng_state::ERC4626_ADAPTER)
+            .then_some(s.curve_ng.as_ref())
+            .flatten();
         if !self.chain_key.starts_with("evm:")
             || (self.adapter_version != profile.adapter
-                && !(v6 && self.adapter_version == COMPOSABLE_V6_CACHED_ADAPTER))
+                && !(v6 && self.adapter_version == COMPOSABLE_V6_CACHED_ADAPTER)
+                && erc4626.is_none())
             || self.token_behavior != "standard"
             || !digest(&s.code_sha256)
             || !(2..=38).contains(&s.assets.len())
@@ -197,6 +202,10 @@ impl Pool {
         for (index, a) in s.assets.iter().enumerate() {
             let has_provider = s.composable_v6.as_ref().is_some_and(|v6| {
                 v6.rate_caches
+                    .iter()
+                    .any(|rate| rate.token_index as usize == index)
+            }) || erc4626.is_some_and(|ng| {
+                ng.erc4626_rates
                     .iter()
                     .any(|rate| rate.token_index as usize == index)
             });

@@ -286,6 +286,14 @@ pub struct MultiTokenConfig {
     pub rate_provider_code_sha256: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rate_provider_context_independent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_ng_erc4626: Option<CurveNGErc4626Config>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurveNGErc4626Config {
+    pub underlying_token: String,
+    pub underlying_code_sha256: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1372,6 +1380,9 @@ impl Config {
                         return Err(fail());
                     }
                     if managed_v2::is_managed_v2_protocol(&p.protocol) {
+                        if v.tokens.iter().any(|token| token.curve_ng_erc4626.is_some()) {
+                            return Err(fail());
+                        }
                         p.validate_managed_v2(&c.key)?;
                         continue;
                     }
@@ -1468,7 +1479,7 @@ impl Config {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let ng = if p.protocol == "curve-stableswap-ng" {
+                    let mut ng = if p.protocol == "curve-stableswap-ng" {
                         if !v.expected_implementation.is_empty()
                             || !v.expected_implementation_code_sha256.is_empty()
                         {
@@ -1486,6 +1497,7 @@ impl Config {
                             block_number: 1,
                             block_hash: format!("0x{}", "1".repeat(64)),
                             offpeg_fee_multiplier: "10000000000".parse()?,
+                            erc4626_rates: Vec::new(),
                         })
                     } else {
                         None
@@ -1505,6 +1517,25 @@ impl Config {
                     let crypto_gamma: Amount = "10000000000".parse()?;
                     let mut rate_caches = Vec::new();
                     for (index, token) in v.tokens.iter().enumerate() {
+                        if let Some(source) = &token.curve_ng_erc4626 {
+                            let state = ng.as_mut().ok_or_else(fail)?;
+                            if !token.rate_provider.is_empty()
+                                || !token.rate_provider_code_sha256.is_empty()
+                                || token.rate_provider_context_independent
+                            {
+                                return Err(fail());
+                            }
+                            state
+                                .erc4626_rates
+                                .push(xone_domain::curve_ng_state::Erc4626Rate {
+                                    token_index: index as u32,
+                                    underlying_token: source.underlying_token.clone(),
+                                    underlying_code_sha256: source.underlying_code_sha256.clone(),
+                                    share_decimals: 18,
+                                    underlying_decimals: 18,
+                                    converted_assets: "1000000000000000000".parse()?,
+                                });
+                        }
                         if token.rate_provider.is_empty()
                             && token.rate_provider_code_sha256.is_empty()
                             && !token.rate_provider_context_independent
@@ -1526,6 +1557,9 @@ impl Config {
                         });
                     }
                     let has_rates = !rate_caches.is_empty();
+                    let has_erc4626 = ng
+                        .as_ref()
+                        .is_some_and(|state| !state.erc4626_rates.is_empty());
                     let state = xone_domain::multi_asset::MultiAssetState {
                         composable_v6: if v6 {
                             Some(xone_domain::multi_asset::BalancerComposableV6State {
@@ -1646,6 +1680,8 @@ impl Config {
                         fee_denominator: p.fee_denominator,
                         adapter_version: if has_rates {
                             xone_domain::multi_asset::COMPOSABLE_V6_CACHED_ADAPTER.into()
+                        } else if has_erc4626 {
+                            xone_domain::curve_ng_state::ERC4626_ADAPTER.into()
                         } else {
                             profile.adapter.into()
                         },

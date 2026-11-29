@@ -2,6 +2,34 @@ use crate::{err, wire, Amount, Pool, Result};
 use num_bigint::BigUint;
 use num_traits::One;
 use serde::{Deserialize, Serialize};
+
+pub const ERC4626_ADAPTER: &str = "curve-stableswap-ng/3332cd44-erc4626-1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Erc4626Rate {
+    pub token_index: u32,
+    pub underlying_token: String,
+    pub underlying_code_sha256: String,
+    pub share_decimals: u32,
+    pub underlying_decimals: u32,
+    pub converted_assets: Amount,
+}
+
+impl Erc4626Rate {
+    fn scaling(&self) -> Result<BigUint> {
+        if self.share_decimals > 18 || self.underlying_decimals > 18 {
+            return Err(err("CURVE_NG_ERC4626_DECIMALS"));
+        }
+        let exponent = 54 - self.share_decimals - self.underlying_decimals;
+        let product = BigUint::from(10u8).pow(exponent) * &self.converted_assets.0;
+        if product.bits() == 0 || product.bits() > 256 {
+            return Err(err("CURVE_NG_ERC4626_RATE"));
+        }
+        Ok(product / BigUint::from(10u8).pow(18))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CurveNGState {
@@ -16,6 +44,8 @@ pub struct CurveNGState {
     pub block_number: u64,
     pub block_hash: String,
     pub offpeg_fee_multiplier: Amount,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erc4626_rates: Vec<Erc4626Rate>,
 }
 impl Pool {
     pub(crate) fn validate_curve_ng(&self) -> Result<()> {
@@ -47,6 +77,33 @@ impl Pool {
             || g.block_hash[2..].bytes().all(|b| b == b'0')
         {
             return Err(err("CURVE_NG_PARAMETERS"));
+        }
+        if (self.adapter_version == ERC4626_ADAPTER) == g.erc4626_rates.is_empty()
+            || g.erc4626_rates.len() > n
+        {
+            return Err(err("CURVE_NG_ERC4626_PROFILE"));
+        }
+        let mut previous = None;
+        for rate in &g.erc4626_rates {
+            let asset = s
+                .assets
+                .get(rate.token_index as usize)
+                .ok_or_else(|| err("CURVE_NG_ERC4626_IDENTITY"))?;
+            crate::protocols::validate_identity(
+                &rate.underlying_token,
+                &rate.underlying_code_sha256,
+            )?;
+            if previous.is_some_and(|index| index >= rate.token_index)
+                || rate.underlying_token[2..].bytes().all(|b| b == b'0')
+                || rate.underlying_token == self.pool_id
+                || rate.underlying_token == asset.token
+            {
+                return Err(err("CURVE_NG_ERC4626_IDENTITY"));
+            }
+            if rate.scaling()? != asset.scaling.0 {
+                return Err(err("CURVE_NG_ERC4626_RATE"));
+            }
+            previous = Some(rate.token_index);
         }
         if s.amplification.0 < BigUint::from(100u32)
             || s.amplification.0 >= BigUint::from(100_000_000u32)
@@ -114,6 +171,25 @@ impl CurveNGState {
         if hash.len() != 32 {
             return Err(err("CURVE_NG_BLOCK_HASH"));
         }
+        let erc4626_rates = self
+            .erc4626_rates
+            .iter()
+            .map(|rate| {
+                let code = hex::decode(&rate.underlying_code_sha256)
+                    .map_err(|_| err("CURVE_NG_ERC4626_IDENTITY"))?;
+                if code.len() != 32 {
+                    return Err(err("CURVE_NG_ERC4626_IDENTITY"));
+                }
+                Ok(wire::CurveNgErc4626Rate {
+                    token_index: Some(rate.token_index),
+                    underlying_token: rate.underlying_token.clone(),
+                    underlying_code_sha256: code,
+                    share_decimals: Some(rate.share_decimals),
+                    underlying_decimals: Some(rate.underlying_decimals),
+                    converted_assets: amount(&rate.converted_assets)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(wire::CurveNgState {
             stored_balances: values(&self.stored_balances)?,
             admin_balances: values(&self.admin_balances)?,
@@ -126,6 +202,7 @@ impl CurveNGState {
             block_number: self.block_number,
             block_hash: hash,
             offpeg_fee_multiplier: amount(&self.offpeg_fee_multiplier)?,
+            erc4626_rates,
         })
     }
     pub fn from_proto(s: wire::CurveNgState) -> Result<Self> {
@@ -138,6 +215,25 @@ impl CurveNGState {
         if s.block_hash.len() != 32 {
             return Err(err("CURVE_NG_BLOCK_HASH"));
         }
+        let erc4626_rates = s
+            .erc4626_rates
+            .into_iter()
+            .map(|rate| {
+                let required =
+                    |value: Option<u32>| value.ok_or_else(|| err("CURVE_NG_ERC4626_WIRE"));
+                if rate.underlying_code_sha256.len() != 32 {
+                    return Err(err("CURVE_NG_ERC4626_WIRE"));
+                }
+                Ok(Erc4626Rate {
+                    token_index: required(rate.token_index)?,
+                    underlying_token: rate.underlying_token,
+                    underlying_code_sha256: hex::encode(rate.underlying_code_sha256),
+                    share_decimals: required(rate.share_decimals)?,
+                    underlying_decimals: required(rate.underlying_decimals)?,
+                    converted_assets: amount(rate.converted_assets)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             stored_balances: values(s.stored_balances)?,
             admin_balances: values(s.admin_balances)?,
@@ -150,6 +246,7 @@ impl CurveNGState {
             block_number: s.block_number,
             block_hash: format!("0x{}", hex::encode(s.block_hash)),
             offpeg_fee_multiplier: amount(s.offpeg_fee_multiplier)?,
+            erc4626_rates,
         })
     }
 }

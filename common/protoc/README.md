@@ -41,3 +41,9 @@ optional protobuf presence; missing fields fail instead of becoming defaults.
 A math-carried `derived=true` state is accepted only as an internal execution
 state and is rejected as a canonical source snapshot. Legacy Slipstream admission
 and its nonzero-module rejection remain separate.
+
+The Curve StableSwap NG ERC-4626 adapter carries per-coin observations in
+`CurveNGState.erc4626_rates`. Go and Rust require explicit presence for token
+index and both decimal counts, including zero. The observations inherit the
+pool snapshot block and timestamp. Consumers recompute each share's effective
+scaling from the recorded conversion and verify it against the pool asset.

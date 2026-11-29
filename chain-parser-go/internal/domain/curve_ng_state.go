@@ -6,20 +6,48 @@ import (
 	"strings"
 )
 
+const CurveNGErc4626Adapter = "curve-stableswap-ng/3332cd44-erc4626-1"
+
+type CurveNGErc4626Rate struct {
+	TokenIndex           uint32 `json:"token_index"`
+	UnderlyingToken      string `json:"underlying_token"`
+	UnderlyingCodeSHA256 string `json:"underlying_code_sha256"`
+	ShareDecimals        uint32 `json:"share_decimals"`
+	UnderlyingDecimals   uint32 `json:"underlying_decimals"`
+	ConvertedAssets      Amount `json:"converted_assets"`
+}
+
+func (r CurveNGErc4626Rate) Scaling() (Amount, error) {
+	if r.ShareDecimals > 18 || r.UnderlyingDecimals > 18 {
+		return "", errors.New("CURVE_NG_ERC4626_DECIMALS")
+	}
+	assets, err := ParseAmount(string(r.ConvertedAssets))
+	if err != nil {
+		return "", err
+	}
+	scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(54-r.ShareDecimals-r.UnderlyingDecimals)), nil)
+	scale.Mul(scale, assets.Big())
+	if scale.BitLen() > 256 || scale.Sign() == 0 {
+		return "", errors.New("CURVE_NG_ERC4626_RATE")
+	}
+	scale.Quo(scale, big.NewInt(1_000_000_000_000_000_000))
+	return Amount(scale.String()), nil
+}
+
 // CurveNGState retains effective-to-storage accounting and both oracle packs.
-// The versioned standard-token profile has fixed decimal rates and no callbacks.
 type CurveNGState struct {
-	StoredBalances      []Amount `json:"stored_balances"`
-	AdminBalances       []Amount `json:"admin_balances"`
-	LastPricesPacked    []Amount `json:"last_prices_packed"`
-	LastDPacked         Amount   `json:"last_d_packed"`
-	MALastTime          Amount   `json:"ma_last_time"`
-	MAExpTime           uint64   `json:"ma_exp_time"`
-	DMaTime             uint64   `json:"d_ma_time"`
-	Timestamp           uint64   `json:"timestamp"`
-	BlockNumber         uint64   `json:"block_number"`
-	BlockHash           string   `json:"block_hash"`
-	OffpegFeeMultiplier Amount   `json:"offpeg_fee_multiplier"`
+	StoredBalances      []Amount             `json:"stored_balances"`
+	AdminBalances       []Amount             `json:"admin_balances"`
+	LastPricesPacked    []Amount             `json:"last_prices_packed"`
+	LastDPacked         Amount               `json:"last_d_packed"`
+	MALastTime          Amount               `json:"ma_last_time"`
+	MAExpTime           uint64               `json:"ma_exp_time"`
+	DMaTime             uint64               `json:"d_ma_time"`
+	Timestamp           uint64               `json:"timestamp"`
+	BlockNumber         uint64               `json:"block_number"`
+	BlockHash           string               `json:"block_hash"`
+	OffpegFeeMultiplier Amount               `json:"offpeg_fee_multiplier"`
+	Erc4626Rates        []CurveNGErc4626Rate `json:"erc4626_rates,omitempty"`
 }
 
 func (p Pool) validateCurveNG() error {
@@ -31,6 +59,21 @@ func (p Pool) validateCurveNG() error {
 	n := len(s.Assets)
 	if n < 2 || n > 8 || len(s.Weights) != 0 || s.Vault != "" || s.VaultCodeSHA256 != "" || s.PoolID != "" || len(g.StoredBalances) != n || len(g.AdminBalances) != n || len(g.LastPricesPacked) != n-1 || g.MAExpTime == 0 || g.DMaTime == 0 || g.Timestamp == 0 || g.Timestamp > ^uint64(0)/1000 || !strings.HasPrefix(g.BlockHash, "0x") || len(g.BlockHash) != 66 || !validDigest(g.BlockHash[2:]) || strings.Trim(g.BlockHash[2:], "0") == "" {
 		return errors.New("CURVE_NG_PARAMETERS")
+	}
+	if (p.AdapterVersion == CurveNGErc4626Adapter) != (len(g.Erc4626Rates) > 0) || len(g.Erc4626Rates) > n {
+		return errors.New("CURVE_NG_ERC4626_PROFILE")
+	}
+	for i, rate := range g.Erc4626Rates {
+		if rate.TokenIndex >= uint32(n) || (i > 0 && g.Erc4626Rates[i-1].TokenIndex >= rate.TokenIndex) ||
+			ValidateEVMIdentity(rate.UnderlyingToken, rate.UnderlyingCodeSHA256) != nil ||
+			rate.UnderlyingToken == "0x"+strings.Repeat("0", 40) || rate.UnderlyingToken == p.PoolID ||
+			rate.UnderlyingToken == s.Assets[rate.TokenIndex].Token {
+			return errors.New("CURVE_NG_ERC4626_IDENTITY")
+		}
+		expected, err := rate.Scaling()
+		if err != nil || expected != s.Assets[rate.TokenIndex].Scaling {
+			return errors.New("CURVE_NG_ERC4626_RATE")
+		}
 	}
 	amp, e := ParseAmount(string(s.Amplification))
 	if e != nil || amp.Big().Cmp(big.NewInt(100)) < 0 || amp.Big().Cmp(big.NewInt(100000000)) >= 0 || p.FeeNumerator > 5000000000 || s.AdminFee != 5000000000 {
