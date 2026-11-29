@@ -1,8 +1,8 @@
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
-use xone_domain::{err, slipstream_context, v2_swap, Amount, Pool, Result};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use xone_domain::{err, lfj, slipstream_context, v2_swap, Amount, Pool, Result};
 use xone_routing::Edge;
 
 pub enum Objective<'a> {
@@ -33,11 +33,12 @@ enum Scope {
     WithVolatilePools,
     WithConcentratedPools,
     WithSlipstream,
+    WithLfj,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
-/// admitted spot rate bounds execution from above and can only decrease after
-/// a same-direction swap.
+/// admitted rate bounds execution from above, including after prior swaps in
+/// the same direction.
 pub fn evaluate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
@@ -83,6 +84,7 @@ pub fn evaluate<'a>(
             Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
             Scope::WithConcentratedPools => "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT",
             Scope::WithSlipstream => "RETAINED_SUPPORTED_PATHS_INCLUDING_SLIPSTREAM_AT_SNAPSHOT",
+            Scope::WithLfj => "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -100,7 +102,7 @@ fn max_path_rate<'a>(
     if by_id.len() != pools.len() {
         return None;
     }
-    let mut directions = BTreeMap::new();
+    let mut rates = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
     let mut scope = Scope::StandardUniswapV2;
     for path in paths {
@@ -117,17 +119,20 @@ fn max_path_rate<'a>(
             {
                 return None;
             }
-            if directions
-                .insert(edge.pool_id.as_str(), edge.zero_for_one)
-                .is_some_and(|prior| prior != edge.zero_for_one)
-            {
+            let (direction, (numerator, denominator, edge_scope)) =
+                match rates.entry(edge.pool_id.as_str()) {
+                    Entry::Occupied(rate) => rate.into_mut(),
+                    Entry::Vacant(rate) => rate.insert((
+                        edge.zero_for_one,
+                        step_rate(pool, edge.zero_for_one, exact_out)?,
+                    )),
+                };
+            if *direction != edge.zero_for_one {
                 return None;
             }
-            let (numerator, denominator, edge_scope) =
-                step_rate(pool, edge.zero_for_one, exact_out)?;
-            output_rate *= numerator;
-            input_rate *= denominator;
-            scope = scope.max(edge_scope);
+            output_rate *= &*numerator;
+            input_rate *= &*denominator;
+            scope = scope.max(*edge_scope);
         }
         if best
             .as_ref()
@@ -177,6 +182,9 @@ fn step_rate(
         };
         return Some((output * fee_factor, input * fee_denominator, scope));
     }
+    if pool.protocol == lfj::PROFILE {
+        return lfj_rate(pool.lfj.as_ref()?, zero_for_one);
+    }
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
         return None;
@@ -215,6 +223,37 @@ fn step_rate(
         &reserve_in.0 * fee_denominator,
         scope,
     ))
+}
+
+fn lfj_rate(state: &lfj::LfjState, zero_for_one: bool) -> Option<(BigUint, BigUint, Scope)> {
+    let active = lfj::field(&state.parameters, 232, 24) as u32;
+    let step = u16::try_from(state.bin_step).ok()?;
+    let mut best: Option<BigUint> = None;
+    // A same-direction swap can only move the active bin farther along this
+    // range, and it only removes output-side reserves. Take the best rounded
+    // price over the reachable bins and omit the nonnegative swap fees.
+    for bin in &state.bins {
+        let usable = if zero_for_one {
+            bin.id <= active && !bin.reserve1.0.is_zero()
+        } else {
+            bin.id >= active && !bin.reserve0.0.is_zero()
+        };
+        if usable {
+            let price = xone_protocol_math::infinity_bin::price_from_id(bin.id, step).ok()?;
+            best = Some(match best {
+                Some(previous) if zero_for_one => previous.max(price),
+                Some(previous) => previous.min(price),
+                None => price,
+            });
+        }
+    }
+    let price = best?;
+    let scale = BigUint::one() << 128usize;
+    Some(if zero_for_one {
+        (price, scale, Scope::WithLfj)
+    } else {
+        (scale, price, Scope::WithLfj)
+    })
 }
 
 #[cfg(test)]

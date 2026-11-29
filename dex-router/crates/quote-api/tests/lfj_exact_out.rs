@@ -4,7 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, lfj, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 fn data() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/lfj-exact-out.json")).unwrap()
@@ -90,6 +90,47 @@ async fn lfj_http_reports_original_minimum_input_actual_output_and_surplus() {
         assert_eq!(q["grossBuyAmount"], c["actual_output"]);
         assert_eq!(q["minBuyAmount"], request["buyAmount"]);
         assert_eq!(q["outputSurplus"], c["output_surplus"]);
+        let bound = &q["quality"]["objectiveBound"];
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        assert_eq!(bound["candidatePaths"], 1);
+        let lower: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+        let required: Amount = serde_json::from_value(c["required_input"].clone()).unwrap();
+        assert!(lower <= required);
+        assert_eq!(bound["gapAtoms"], (&required.0 - &lower.0).to_string());
+        let pool = s.pools[0].lfj.as_ref().unwrap();
+        if lfj::field(&pool.parameters, 232, 24) == 1 << 23 {
+            // Both directions have output liquidity at the unit-price bin.
+            assert_eq!(bound["limitAtoms"], request["buyAmount"]);
+            let (code, estimate) = call(
+                &api,
+                "/v1/quote",
+                json!({
+                    "chainKey": request["chainKey"], "kind": "EXACT_IN",
+                    "sellToken": request["sellToken"], "buyToken": request["buyToken"],
+                    "sellAmount": c["required_input"], "slippageBps": 50,
+                    "verification": "FAST", "constraints": request["constraints"],
+                }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "case {index}: {estimate}");
+            assert_eq!(estimate["estimateOnly"], true);
+            assert_eq!(estimate["grossBuyAmount"], c["actual_output"]);
+            let output: Amount = serde_json::from_value(c["actual_output"].clone()).unwrap();
+            assert_eq!(
+                estimate["quality"]["objectiveBound"],
+                json!({
+                    "scope": "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT",
+                    "objective": "GROSS_OUTPUT_UPPER_BOUND",
+                    "candidatePaths": 1,
+                    "limitAtoms": c["required_input"],
+                    "gapAtoms": (&required.0 - &output.0).to_string(),
+                })
+            );
+        }
         assert_eq!(q["refund"], "0");
         assert_eq!(q["verification"]["level"], "INDICATIVE");
         assert!(q["netSellAmountEstimate"].is_null());
