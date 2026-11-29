@@ -129,7 +129,7 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       assert.equal(String(exactOut ? output : input), String(requested));
       await restore();
 
-      const cap = exactOut ? input.add(123) : input;
+      const cap = exactOut ? input.mul(10050).add(9999).div(10000) : input;
       const execute = (budget, minimum, legs = branches) =>
         batch.execute(exactOut, recipient, budget, minimum, deadline, legs, prefix, gas);
       const receipt = await mined(execute(cap, output));
@@ -140,6 +140,7 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       assert.deepEqual(swaps.map(log => log.address), order.map(i => pairs[i].address));
       binding.cases.push({exactOut, reverse, input: String(input), output: String(output),
         budget: String(cap), intermediate: String(intermediate), prefix: prefix.map(lower),
+        legs: paths.map((route, i) => ({amount: String(amounts[i]), tokens: [sell.address, ...route].map(lower)})),
         branches: branches.map(([n, out, route]) => ({input: String(n), output: String(out), tokens: route.map(lower)})),
         poolOrder: swaps.map(log => lower(log.address)), gasUsed: String(receipt.gasUsed),
         data: (await provider.getTransaction(receipt.transactionHash)).data});

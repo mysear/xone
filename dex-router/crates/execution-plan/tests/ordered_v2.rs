@@ -94,8 +94,9 @@ fn fixture_from_bank(bank: &Value, i: usize) -> (SplitPlan, Vec<Pool>, SplitExec
         owner_service: "chain-parser-go".into(),
         owner_assignment_version: 1,
     };
+    let shared = c.get("joined").is_some() || c.get("intermediate").is_some();
     let plan = if exact_out {
-        let budget = if c.get("joined").is_some() {
+        let budget = if shared {
             "100000000000000000000000".parse().unwrap()
         } else {
             serde_json::from_value(c["budget"].clone()).unwrap()
@@ -111,13 +112,13 @@ fn fixture_from_bank(bank: &Value, i: usize) -> (SplitPlan, Vec<Pool>, SplitExec
             },
         )
         .unwrap();
-        if c.get("joined").is_none() {
+        if !shared {
             assert_eq!(a.required_input.to_string(), c["input"]);
         }
         SplitPlan::ExactOut(exact_out::build(&ctx, &a, &snapshot, "split-policy").unwrap())
     } else {
         let a = evaluate_allocation(&pools, &inputs, &Amount::zero()).unwrap();
-        if c.get("joined").is_none() {
+        if !shared {
             assert_eq!(a.gross_buy_amount.to_string(), c["output"]);
         }
         SplitPlan::ExactIn(build(&ctx, &a, &snapshot, "split-policy").unwrap())
@@ -151,31 +152,7 @@ fn split_plans_match_mined_calldata_balances_and_pool_order() {
 
 #[test]
 fn shared_suffix_binding_matches_mined_calldata_balances_and_pool_order() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let report = std::env::temp_dir().join(format!(
-        "xone-shared-suffix-{}-{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let run = Command::new("node")
-        .current_dir(root)
-        .arg("integration/tools/ci/ordered-v2-split-replay.cjs")
-        .arg(&report)
-        .arg("--shared-suffix")
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let bytes = std::fs::read(&report).unwrap();
-    std::fs::remove_file(&report).unwrap();
-    let report: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(report["passed"], true);
+    let report = shared_replay_report("suffix");
     let bank = &report["binding"];
     for i in 0..2 {
         let (plan, pools, executor, c) = fixture_from_bank(bank, i);
@@ -199,6 +176,72 @@ fn shared_suffix_binding_matches_mined_calldata_balances_and_pool_order() {
         let swap = stale[0].v2.as_mut().unwrap().swap.as_mut().unwrap();
         swap.bank_block_number += 1;
         assert!(shared_suffix::validate(&binding, &stale, &executor, &allowed).is_err());
+    }
+}
+
+fn shared_replay_report(flow: &str) -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let report = std::env::temp_dir().join(format!(
+        "xone-shared-{flow}-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let run = Command::new("node")
+        .current_dir(root)
+        .arg("integration/tools/ci/ordered-v2-split-replay.cjs")
+        .arg(&report)
+        .arg(format!("--shared-{flow}"))
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let bytes = std::fs::read(&report).unwrap();
+    std::fs::remove_file(&report).unwrap();
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report["passed"], true);
+    report
+}
+
+#[test]
+fn shared_prefix_binding_matches_mined_calldata_balances_and_pool_order() {
+    let report = shared_replay_report("prefix");
+    let bank = &report["binding"];
+    for i in 0..4 {
+        let (plan, pools, executor, c) = fixture_from_bank(bank, i);
+        let allowed = [executor.target.clone(), executor.router.target.clone()];
+        let binding = shared_prefix::bind(&plan, &pools, &executor, &allowed).unwrap();
+        assert_eq!(binding.transaction.data, c["data"]);
+        assert_eq!(binding.intermediate_amount.to_string(), c["intermediate"]);
+        assert_eq!(binding.sell_amount.to_string(), c["input"]);
+        assert_eq!(binding.buy_amount.to_string(), c["output"]);
+        assert_eq!(binding.max_sell_amount.to_string(), c["budget"]);
+        assert_eq!(binding.min_buy_amount, binding.buy_amount);
+        assert_eq!(
+            serde_json::json!(binding.step_pools.concat()),
+            c["poolOrder"]
+        );
+        let mut reordered = pools.clone();
+        reordered.reverse();
+        shared_prefix::validate(&binding, &reordered, &executor, &allowed).unwrap();
+        let mut tampered = binding.clone();
+        tampered.step_pools.reverse();
+        assert!(shared_prefix::validate(&tampered, &pools, &executor, &allowed).is_err());
+        tampered = binding.clone();
+        tampered.transaction.data = "0x".into();
+        assert!(shared_prefix::validate(&tampered, &pools, &executor, &allowed).is_err());
+        let mut different_executor = executor.clone();
+        different_executor.code_sha256 = "0".repeat(64);
+        assert!(shared_prefix::validate(&binding, &pools, &different_executor, &allowed).is_err());
+        let mut stale = pools.clone();
+        let swap = stale[0].v2.as_mut().unwrap().swap.as_mut().unwrap();
+        swap.bank_block_number += 1;
+        assert!(shared_prefix::validate(&binding, &stale, &executor, &allowed).is_err());
     }
 }
 
