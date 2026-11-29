@@ -3,6 +3,7 @@
 import argparse
 import copy
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from datetime import datetime
 import json
@@ -32,6 +33,10 @@ OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 MAX_WINDOW_SECONDS = 1800
 MAX_FINALIZED_ANCESTRY_HEADERS = 128
+L2_FINALIZED_ANCESTRY_CHAINS = {'evm:8453', 'evm:42161'}
+MAX_L2_FINALIZED_ANCESTRY_HEADERS = 4096
+MAX_FINALIZED_ANCESTRY_BYTES = 128 << 20
+FINALIZED_ANCESTRY_TIMEOUT = 240
 MAX_V2_SWAP_WINDOW_BLOCKS = 128
 MAX_POOL_WITNESS_CALLS = 4096
 MAX_POOL_WITNESS_BYTES = 16 << 20
@@ -116,11 +121,15 @@ class FinalizedObservations:
         return None
 
     def successor(self, snapshot):
-        if self.chain not in ('evm:56', 'evm:43114'):
+        if self.chain in L2_FINALIZED_ANCESTRY_CHAINS:
+            limit = MAX_L2_FINALIZED_ANCESTRY_HEADERS
+        elif self.chain in ('evm:56', 'evm:43114'):
+            limit = MAX_FINALIZED_ANCESTRY_HEADERS
+        else:
             return None
         height = snapshot['reference']['block']['number_or_slot']
         return min((row for settled, rows in self.finalized.items() if settled >= height for row in rows
-                    if 0 < row['block']['number_or_slot'] - height < MAX_FINALIZED_ANCESTRY_HEADERS),
+                    if 0 < row['block']['number_or_slot'] - height < limit),
                    key=lambda row: (row['block']['number_or_slot'], capture_time_key(row['captured_at']),
                                     row['provider_id'], row['record_sha256']), default=None)
 
@@ -525,33 +534,63 @@ def capture_finalized_ancestry(directory, config, chain, last, successor):
     target = last['reference']['block']
     terminal = successor['block']
     height = terminal['number_or_slot']
-    require(0 < height - target['number_or_slot'] < MAX_FINALIZED_ANCESTRY_HEADERS,
+    numbered = chain['key'] in L2_FINALIZED_ANCESTRY_CHAINS
+    limit = MAX_L2_FINALIZED_ANCESTRY_HEADERS if numbered else MAX_FINALIZED_ANCESTRY_HEADERS
+    require(0 < height - target['number_or_slot'] < limit,
             'PUBLIC_WINDOW_FINALIZED_ANCESTRY_RANGE')
     urls = sorted(chain['rpc_urls'], key=lambda url: provider_id(url) != successor['provider_id'])
-    expected = terminal['hash']
-    headers = []
-    for number in range(height, target['number_or_slot'] - 1, -1):
+    deadline = time.monotonic() + FINALIZED_ANCESTRY_TIMEOUT
+
+    def fetch_header(number, expected=None):
+        method = 'eth_getBlockByNumber' if expected is None else 'eth_getBlockByHash'
+        selector = hex(number) if expected is None else expected
         for url in urls:
+            require(time.monotonic() < deadline, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_TIMEOUT')
             try:
-                header = rpc(url, 'eth_getBlockByHash', [expected, False])
+                header = rpc(url, method, [selector, False])
             except (ValueError, subprocess.TimeoutExpired):
                 continue
             if not isinstance(header, dict):
                 continue
-            parent = header.get('parentHash')
-            if (header.get('hash') == expected and header.get('number') == hex(number)
-                    and isinstance(parent, str) and re.fullmatch(r'0x[0-9a-f]{64}', parent)):
-                break
-        else:
-            raise ValueError(f'PUBLIC_WINDOW_FINALIZED_ANCESTRY_HEADER height={number}')
-        headers.append(header)
-        expected = header['parentHash']
-    require(headers[-1]['hash'] == target['hash'] and expected == target['parent_hash'],
-            'PUBLIC_WINDOW_FINALIZED_ANCESTRY_ENDPOINT')
+            if (header.get('number') == hex(number)
+                    and (expected is None or header.get('hash') == expected)
+                    and all(isinstance(header.get(field), str)
+                            and re.fullmatch(r'0x[0-9a-f]{64}', header[field])
+                            for field in ('hash', 'parentHash'))):
+                return header
+        raise ValueError(f'PUBLIC_WINDOW_FINALIZED_ANCESTRY_HEADER height={number}')
+
+    def numbered_headers():
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            for start in range(target['number_or_slot'], height + 1, 32):
+                yield from workers.map(fetch_header, range(start, min(start + 32, height + 1)))
+
+    def linked_headers():
+        expected = terminal['hash']
+        for number in range(height, target['number_or_slot'] - 1, -1):
+            header = fetch_header(number, expected)
+            yield header
+            expected = header['parentHash']
+
+    lines = []
+    size = 0
+    previous = None
+    for header in (numbered_headers() if numbered else linked_headers()):
+        if header['number'] == hex(target['number_or_slot']):
+            require(header['hash'] == target['hash'] and header['parentHash'] == target['parent_hash'],
+                    'PUBLIC_WINDOW_FINALIZED_ANCESTRY_ENDPOINT')
+        if header['number'] == hex(height):
+            require(header['hash'] == terminal['hash'], 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_ENDPOINT')
+        if numbered and previous is not None:
+            require(header['parentHash'] == previous, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_LINK')
+        previous = header['hash']
+        line = canonical(header).encode() + b'\n'
+        size += len(line)
+        require(size <= MAX_FINALIZED_ANCESTRY_BYTES, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_BUDGET')
+        lines.append(line)
     path = directory / 'finalized-ancestry.ndjson'
-    with path.open('x') as output:
-        for header in reversed(headers):
-            output.write(canonical(header) + '\n')
+    with path.open('xb') as output:
+        output.writelines(lines if numbered else reversed(lines))
     return path, successor['record_sha256']
 
 

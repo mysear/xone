@@ -78,6 +78,8 @@ printf '%s  %s\n' 676c6c362d60f99355ff605a923f5d40f9ecaeeb1412d3bf407d7ad559cf4f
 
 V3 连续窗口在首末固定高度逐项复核 tick spacing、bitmap 和初始化 tick 的流动性。OP Mainnet 与 Base 优先用独立的官方 RPC 和 Tenderly 查询各自的池状态。报告记录实际响应的来源及核验后的池数据。
 
+Base 与 Arbitrum 的 finalized 高度越过末次提交时，可用后继 finalized 头作为结算锚点。采集并行读取最多 4,096 个编号头并核对父哈希，Go 离线阶段逐个重算原生区块哈希。
+
 Arbitrum 高度 528,430,660–528,430,724 的归档包含 64 个连续提交、1,243 条 owner 原始记录和 34 条首末池状态核对响应。Tenderly 在首末高度各核对 239 个初始化 tick。复验报告 SHA-256 为 `1d5a2a4815e3f243d9bd1ae740c67358c3056f72dfaf27bcefa4cc57c575edb5`。
 
 ```sh

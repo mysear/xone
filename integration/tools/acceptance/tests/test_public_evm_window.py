@@ -35,6 +35,41 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_l2_successor_and_numbered_headers_for_skipped_finalized_height(self):
+        chain = dict(key='evm:8453', rpc_urls=['https://one.example'],
+                     native_proof=dict(max_lookahead=0))
+        config = dict(state=dict(path='/unused'), journal=dict(raw_evidence={}))
+        target = snapshot(block(12, chain['key']), 3)
+        terminal = block(142, chain['key'])
+        witness = dict(block=terminal, provider_id=provider_id(chain['rpc_urls'][0]),
+                       record_sha256='a' * 64, captured_at='2026-11-29T00:00:00Z')
+        heads = FinalizedObservations(Path('/unused'), chain, {})
+        heads.finalized[142].append(witness)
+        self.assertEqual(heads.successor(target), witness)
+
+        def read_header(url, method, params):
+            self.assertEqual((url, method, params[1]), (chain['rpc_urls'][0], 'eth_getBlockByNumber', False))
+            ref = block(int(params[0], 16), chain['key'])
+            return dict(hash=ref['hash'], parentHash=ref['parent_hash'], number=params[0])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(FinalizedObservations, 'scan'), \
+                patch('public_evm_window.rpc', side_effect=read_header):
+            path, _ = capture_finalized_ancestry(Path(tmp), config, chain, target, witness)
+            self.assertEqual([int(json.loads(line)['number'], 16) for line in path.read_bytes().splitlines()],
+                             list(range(12, 143)))
+
+        def wrong_parent(url, method, params):
+            header = read_header(url, method, params)
+            if params[0] == hex(21):
+                header['parentHash'] = block(18)['hash']
+            return header
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(FinalizedObservations, 'scan'), \
+                patch('public_evm_window.rpc', side_effect=wrong_parent):
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_LINK'):
+                capture_finalized_ancestry(Path(tmp), config, chain, target, witness)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_avalanche_successor_must_have_settled_the_window_end(self):
         chain = dict(key='evm:43114', rpc_urls=[], native_proof=dict(max_lookahead=8))
         heads = FinalizedObservations(Path('/unused'), chain, {})
