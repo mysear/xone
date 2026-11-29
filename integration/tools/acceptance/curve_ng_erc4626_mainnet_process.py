@@ -17,6 +17,7 @@ from r01_public_catalog_evm_process import free_port, read_http
 CHAIN = "evm:1"
 GENESIS = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
 GET_DY = "0x5e0d443f"
+STLINK = "0xb8b295df2cd735b15be5eb419517aa626fc43cd5"
 
 
 def stop(process):
@@ -29,7 +30,38 @@ def stop(process):
         process.wait()
 
 
-def check_block_quotes(router, token, pool, oracle_rpc):
+def call_uint(endpoint, target, data, block):
+    query = {
+        "jsonrpc": "2.0", "id": 1, "method": "eth_call",
+        "params": [
+            {"to": target, "data": data},
+            {"blockHash": block["hash"], "requireCanonical": True},
+        ],
+    }
+    raw = subprocess.check_output(
+        ["curl", "-fsS", "--max-time", "15", "--max-filesize", "65536",
+         "-H", "Content-Type: application/json", "--data-binary", json.dumps(query), endpoint]
+    )
+    response = json.loads(raw)
+    result = response.get("result")
+    if not isinstance(result, str) or len(result) != 66 or not result.startswith("0x"):
+        raise RuntimeError(f"Invalid uint256 response for {data[:10]}: {response.get('error')}")
+    return int(result, 16)
+
+
+def stlink_pool_credit(endpoint, pool_id, amount, block):
+    pool_word = pool_id[2:].zfill(64)
+    pool_shares = call_uint(endpoint, STLINK, f"0xf5eb42dc{pool_word}", block)  # sharesOf
+    incoming = call_uint(endpoint, STLINK, f"0x8ce09bb8{amount:064x}", block)  # getSharesByStake
+    before = call_uint(endpoint, STLINK, f"0x70a08231{pool_word}", block)  # balanceOf
+    after_shares = pool_shares + incoming
+    after = call_uint(endpoint, STLINK, f"0xd7379028{after_shares:064x}", block)  # getStakeByShares
+    if incoming == 0 or after <= before or after < 100:
+        raise RuntimeError("stLINK transfer has no usable pool credit")
+    return after - before
+
+
+def check_block_quotes(router, token, pool, oracle_rpc, stlink_share_oracle):
     views = []
     amount = 10**18
     coins = [pool["token0"], pool["token1"]]
@@ -47,27 +79,17 @@ def check_block_quotes(router, token, pool, oracle_rpc):
         if not quote["estimateOnly"]:
             raise RuntimeError("Expected an estimate that needs no addresses")
         block = quote["snapshotRef"]["block"]
-        data = f"{GET_DY}{sell:064x}{buy:064x}{amount:064x}"
-        query = {
-            "jsonrpc": "2.0", "id": 1, "method": "eth_call",
-            "params": [
-                {"to": pool["id"], "data": data},
-                {"blockHash": block["hash"], "requireCanonical": True},
-            ],
-        }
-        raw = subprocess.check_output(
-            ["curl", "-fsS", "--max-time", "15", "--max-filesize", "65536",
-             "-H", "Content-Type: application/json", "--data-binary", json.dumps(query), oracle_rpc]
+        pool_input = (
+            stlink_pool_credit(oracle_rpc, pool["id"], amount, block)
+            if stlink_share_oracle and coins[sell] == STLINK else amount
         )
-        original = json.loads(raw)
-        if "result" not in original:
-            raise RuntimeError(f"Original pool call failed: {original.get('error')}")
-        expected = str(int(original["result"], 16))
+        data = f"{GET_DY}{sell:064x}{buy:064x}{pool_input:064x}"
+        expected = str(call_uint(oracle_rpc, pool["id"], data, block))
         if quote["grossBuyAmount"] != expected:
             raise RuntimeError(f"Quote at {block['hash']} differs from original pool")
         views.append({
             "block": block, "sell_token": coins[sell], "buy_token": coins[buy],
-            "amount_in": str(amount), "amount_out": expected,
+            "amount_in": str(amount), "pool_input": str(pool_input), "amount_out": expected,
         })
     return views if views[0]["block"] == views[1]["block"] else None
 
@@ -120,7 +142,7 @@ def run(args):
             status = read_http(f"{router}/internal/chains/{CHAIN}/status", token)
             body = status.get("body", {})
             if body.get("ready") and body["snapshot_ref"]["block"]["hash"] != checked_hash:
-                views = check_block_quotes(router, token, pool, args.oracle_rpc)
+                views = check_block_quotes(router, token, pool, args.oracle_rpc, args.stlink_share_oracle)
                 if views:
                     block = views[0]["block"]
                     if previous and block["parent_hash"] == previous[0]["block"]["hash"]:
@@ -139,6 +161,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--owner-rpc", default="https://ethereum-rpc.publicnode.com")
     parser.add_argument("--oracle-rpc", default="https://eth.drpc.org")
+    parser.add_argument("--stlink-share-oracle", action="store_true")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     report = run(args)
