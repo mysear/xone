@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,9 +13,9 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import r01_getter_proofs as m
+from r01_fixed_evm_replay import ARCHIVES, BASE_BLOCK, unpack
 
 CATALOG = m.ROOT / 'integration/test/source/deployment-catalog'
-BASE = CATALOG / 'evm-normal-v4/base-uniswap-v3-02/getter-execution.json'
 POLYGON = m.FRESH_ROOT / 'polygon-refresh-03'
 ARBITRUM = m.FRESH_ROOT / 'arbitrum-refresh-03'
 PREVIOUS = CATALOG / 'evm-normal-v4/polygon-uniswap-v3-02/input.json'
@@ -23,7 +24,26 @@ PREVIOUS = CATALOG / 'evm-normal-v4/polygon-uniswap-v3-02/input.json'
 class GetterPlanTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original = m.load_json(BASE)
+        m.OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+        workspace = tempfile.TemporaryDirectory(prefix='xone-base-getter-plan-', dir=m.OUTPUT_ROOT)
+        cls.addClassCleanup(workspace.cleanup)
+        cls.root = Path(workspace.name).resolve()
+        for filename in ('fixed-evm-2026-11-28.tar.gz', 'base-v3-aerodrome-v2-63180533.tar.gz'):
+            unpack(CATALOG / 'evidence' / filename, ARCHIVES[filename], workspace=cls.root)
+        data = cls.root / CATALOG.relative_to(m.ROOT)
+        cls.bank = data / 'evm-continuation-v2' / BASE_BLOCK
+        deployment = data / 'evm-normal-v4/base-uniswap-v3-fixed-h.ustwe78e'
+        cls.probe = deployment / 'probe-01.json'
+        cls.probe_input = deployment / 'input-01.json'
+        cls.original = m.load_json(cls.probe)
+        cls.row = m.load_json(cls.probe_input)['row']
+        cls.tool_dir = cls.root / TOOLS.relative_to(m.ROOT)
+        cls.tool_dir.mkdir(parents=True)
+        for filename in ('r01_public_catalog_evm_readonly.cjs', 'r01_public_catalog_evm_trie.cjs',
+                         'r01_public_catalog_fork.cjs', 'r01_public_catalog_evm_commitments.cjs',
+                         'r01_public_catalog_proof.cjs'):
+            shutil.copyfile(TOOLS / filename, cls.tool_dir / filename)
+        (cls.root / 'integration/.runtime').symlink_to(m.ROOT / 'integration/.runtime', target_is_directory=True)
         cls.values = {c['data']: c['value'] for c in cls.original['calls']}
         cls.slot0 = cls.values['0x3850c7bd']
         cls.spacing_word = cls.values['0xd0c93a7c']
@@ -38,27 +58,27 @@ class GetterPlanTests(unittest.TestCase):
         # of Solidity mapping arithmetic. Every observed key must be present.
         self.assertTrue(self.original['passed'])
         self.assertEqual(self.original['missing'], [])
-        self.assertEqual(len(self.original['calls']), 264)
+        self.assertEqual(len(self.original['calls']), 263)
         sloads = [s for c in self.original['calls'] for s in c['sloads']]
         self.assertTrue(all({'address', 'key', 'code_address', 'value'} <= set(s)
                             for s in sloads))
         self.assertTrue(all(c['all_code_and_storage_MPT_bound'] for c in self.original['calls']))
-        pool = m.load_json(m.ROOT / self.original['input']['path'])['row']['pool']
+        pool = self.row['pool']
         self.assertEqual({s['address'] for s in sloads}, {pool})
         self.assertEqual({s['code_address'] for s in sloads}, {pool})
         actual = {s['key'] for s in sloads}
-        self.assertEqual(len(actual), 1027)
+        self.assertEqual(len(actual), 1023)
         self.assertEqual(set(self.plan['keys']), actual)
         self.assertEqual(len(self.plan['keys']), len(actual))
         tick_calls = [c for c in self.original['calls'] if c['data'].startswith('0xf30dba93')]
-        self.assertEqual(len(tick_calls), 256)
+        self.assertEqual(len(tick_calls), 255)
         self.assertEqual(self.plan['ticks'], [m.signed_word(c['data'][10:]) for c in tick_calls])
         # Each four-word Tick.Info group is checked against its own VM call.
         for index, call in enumerate(tick_calls):
             self.assertEqual(set(self.plan['keys'][3 + index * 4:7 + index * 4]),
                              {s['key'] for s in call['sloads']})
-        print('retained original VM: 264 calls / 1027 exact keys; source sha256=' +
-              hashlib.sha256(BASE.read_bytes()).hexdigest())
+        print('retained original VM: 263 calls / 1023 exact keys; source sha256=' +
+              hashlib.sha256(self.probe.read_bytes()).hexdigest())
 
     def test_negative_tick_floor_and_word_edges(self):
         for tick, spacing, word in [(-1, 10, -1), (-10, 10, -1), (-2559, 10, -1),
@@ -79,6 +99,9 @@ class GetterPlanTests(unittest.TestCase):
         self.assertEqual(m.slot_plan(887272, 1, hex(1 << (887272 % 256)))['ticks'], [887272])
         self.assertEqual(m.slot_plan(-887272, 1, hex(1 << (-887272 % 256)))['ticks'], [-887272])
         self.assertEqual(len(m.slot_plan(0, 32767, '0x1')['keys']), 7)
+        full_word = m.slot_plan(0, 1, '0x' + 'f' * 64)
+        self.assertEqual(full_word['ticks'], list(range(256)))
+        self.assertEqual(len(full_word['keys']), 1027)
 
     def test_malformed_and_out_of_bounds_plans(self):
         cases = [(True, 10, '0x0'), (1.5, 10, '0x0'), ('1', 10, '0x0'),
@@ -111,7 +134,7 @@ class GetterPlanTests(unittest.TestCase):
                 m.signed_word(word)
 
     def test_closure_accepts_actual_vm_and_rejects_tampering(self):
-        row = m.load_json(m.ROOT / self.original['input']['path'])['row']
+        row = self.row
         m.verify_closure(self.original, row, self.plan, self.slot0, self.spacing_word, self.bitmap)
         changes = [({'anchor': {'height': 1, 'hash': '0x00'}}, 'GETTER_REPLAY_ANCHOR'),
                    ({'passed': False}, 'GETTER_PROOF_CLOSURE_INCOMPLETE'),
@@ -134,7 +157,7 @@ class GetterPlanTests(unittest.TestCase):
                              self.spacing_word, '0x0')
 
     def test_complete_replay_plan_matches_authenticated_read_set(self):
-        row = m.load_json(m.ROOT / self.original['input']['path'])['row']
+        row = self.row
         self.assertEqual(m.replay_slot_plan(self.original, row), self.plan)
         broken = copy.deepcopy(self.original)
         broken['calls'][-1]['sloads'].pop()
@@ -143,28 +166,29 @@ class GetterPlanTests(unittest.TestCase):
             m.replay_slot_plan(broken, row)
 
     def test_complete_new_replay_never_reacquires_public_state(self):
-        row = m.load_json(m.ROOT / self.original['input']['path'])['row']
+        row = self.row
         with tempfile.TemporaryDirectory(prefix='r01-getter-fastpath-', dir=m.OUTPUT_ROOT) as tmp:
             folder = Path(tmp)
             log = folder / 'worker.log'
             log.write_text('mocked worker boundary; real VM execution has a separate test\n')
             def worker(input_path, output, stem, report):
-                report[stem + '_probe'] = m.reference(BASE)
+                report[stem + '_probe'] = m.reference(self.probe)
                 report[stem + '_replay_log'] = m.reference(log)
                 return self.original
             with patch.object(m, 'OUTPUT_ROOT', folder), \
+                    patch.object(m, 'FRESH_ROOT', self.bank.parent), \
                     patch.object(m, 'fresh_row', return_value=(row, {})), \
                     patch.object(m, 'replay', side_effect=worker) as run, \
                     patch.object(m, 'fetch_rpc', side_effect=AssertionError('unexpected public read')):
-                result = m.capture(PREVIOUS, POLYGON, folder / 'r01-getter-complete')
+                result = m.capture(self.probe_input, self.bank, folder / 'r01-getter-complete')
             run.assert_called_once()
             self.assertTrue(result['passed'])
             self.assertFalse(result['full_R01_qualified'])
             self.assertEqual(result['rpc_attempts'], 0)
-            self.assertEqual(result['proof_slots'], 1027)
-            self.assertEqual(result['getter_probe_copy_of'], m.reference(BASE))
+            self.assertEqual(result['proof_slots'], 1023)
+            self.assertEqual(result['getter_probe_copy_of'], m.reference(self.probe))
             copied = m.ROOT / result['getter_probe']['path']
-            self.assertEqual(copied.read_bytes(), BASE.read_bytes())
+            self.assertEqual(copied.read_bytes(), self.probe.read_bytes())
 
     def test_rerun_original_vm_against_retained_mpt(self):
         # Reexecute a real ticks getter; retain no modified runtime/state fixtures.
@@ -180,8 +204,8 @@ class GetterPlanTests(unittest.TestCase):
           assert.deepEqual(actual.sloads,expected.sloads);
           console.log('original VM/MPT ticks rerun: '+actual.sloads.length+' exact SLOAD entries');
         }finally{await vm.close();}})().catch(e=>{console.error(e.stack);process.exitCode=1;});"""
-        run = subprocess.run(['node', '-e', script, str(TOOLS / 'r01_public_catalog_evm_readonly.cjs'),
-                              str(BASE)], cwd=m.ROOT, capture_output=True, text=True, timeout=60)
+        run = subprocess.run(['node', '-e', script, str(self.tool_dir / 'r01_public_catalog_evm_readonly.cjs'),
+                              str(self.probe)], cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         print(run.stdout.strip())
 
