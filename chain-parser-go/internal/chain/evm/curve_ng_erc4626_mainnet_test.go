@@ -90,6 +90,15 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if destination := os.Getenv("XONE_CURVE_NG_POOL_CONFIG_OUTPUT"); destination != "" {
+		encoded, err := json.MarshalIndent(pool, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destination, append(encoded, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Logf("block %d, %d checked quotes", block.Number, len(quotes))
 }
 
