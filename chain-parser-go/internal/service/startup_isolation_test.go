@@ -18,6 +18,7 @@ import (
 
 type startupRPC struct {
 	broken        atomic.Bool
+	lagFinalized  atomic.Bool
 	identityReads atomic.Int64
 	stateReads    atomic.Int64
 	onIdentity    func()
@@ -76,10 +77,15 @@ func startupRPCChain(t *testing.T, base config.Chain, id uint64, fault string) (
 			}
 			height := uint64(100)
 			hash := fmt.Sprintf("0x%064x", id+1000)
+			parent := fmt.Sprintf("0x%064x", id+999)
 			if tag == "0x0" {
 				height, hash = 0, chain.Genesis
 			}
-			result = map[string]any{"number": fmt.Sprintf("0x%x", height), "hash": hash, "parentHash": fmt.Sprintf("0x%064x", id+999), "timestamp": fmt.Sprintf("0x%x", timestamp), "transactions": []string{}}
+			if tag == "finalized" && node.lagFinalized.Load() {
+				height, hash = 99, parent
+				parent = fmt.Sprintf("0x%064x", id+998)
+			}
+			result = map[string]any{"number": fmt.Sprintf("0x%x", height), "hash": hash, "parentHash": parent, "timestamp": fmt.Sprintf("0x%x", timestamp), "transactions": []string{}}
 		case "eth_call":
 			node.stateReads.Add(1)
 			if node.broken.Load() && fault == "pool-state" {

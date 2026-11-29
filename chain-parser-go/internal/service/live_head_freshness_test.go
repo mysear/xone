@@ -14,6 +14,37 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+func TestLaggingFinalizedHeadPreservesConfirmedOwner(t *testing.T) {
+	cfg := startupIsolationConfig(t)
+	ch, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")
+	ch.Confirmation = "finalized"
+	cfg.Config.Chains[0] = ch
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if err = s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, ready := s.stores[ch.Key].Current()
+	if !ready {
+		t.Fatal("missing baseline")
+	}
+	stateReads := node.stateReads.Load()
+	node.lagFinalized.Store(true)
+	s.Tick(ctx)
+	after, ready := s.stores[ch.Key].Current()
+	if !ready || before.Reference != after.Reference || node.stateReads.Load() != stateReads {
+		t.Fatalf("lagging finalized tag changed scope, reference or pool reads: ready=%v reference=%+v reads=%d", ready, after.Reference, node.stateReads.Load()-stateReads)
+	}
+	records, err := s.stores[ch.Key].Records(before.Reference.JournalSeq, 10)
+	if err != nil || len(records) != 0 {
+		t.Fatal("lagging finalized tag published records", records, err)
+	}
+}
+
 func TestLiveHeadFreshnessRejectsBeforePoolReadsAndRevokesScope(t *testing.T) {
 	for _, mode := range []string{"future", "stale"} {
 		t.Run(mode, func(t *testing.T) {

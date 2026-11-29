@@ -587,6 +587,21 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
 		return e
 	}
+	if tag == "finalized" && head.Number < current.Reference.Block.Number {
+		// Providers may advance their finalized tags at different rates.
+		// Check the published block at its fixed height before entering fork recovery.
+		published := current.Reference.Block
+		confirmed, err := s.readObservedHeader(ctx, ch, reader, fmt.Sprintf("0x%x", published.Number))
+		if err != nil {
+			return err
+		}
+		if confirmed.Number != published.Number || (confirmed.Hash == published.Hash && confirmed != published) {
+			return errors.New("FINALIZED_CURRENT_BLOCK_IDENTITY")
+		}
+		if confirmed == published {
+			return nil
+		}
+	}
 	if head.Number > current.Reference.Block.Number && head.Number-current.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
 		// Publish the old barrier before replacing a bank that is beyond the
 		// bounded tail. The new baseline selects its own admitted pool identities.
