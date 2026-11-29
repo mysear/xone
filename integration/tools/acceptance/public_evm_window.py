@@ -24,7 +24,8 @@ BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 MAX_WINDOW_SECONDS = 1800
-MAX_AVALANCHE_ANCESTRY_HEADERS = 128
+MAX_FINALIZED_ANCESTRY_HEADERS = 128
+MAX_BSC_SWAP_WINDOW_BLOCKS = 128
 
 
 def capture_time_key(value):
@@ -105,12 +106,12 @@ class FinalizedObservations:
                 return path
         return None
 
-    def avalanche_successor(self, snapshot):
-        if self.chain != 'evm:43114':
+    def successor(self, snapshot):
+        if self.chain not in ('evm:56', 'evm:43114'):
             return None
         height = snapshot['reference']['block']['number_or_slot']
         return min((row for settled, rows in self.finalized.items() if settled >= height for row in rows
-                    if 0 < row['block']['number_or_slot'] - height < MAX_AVALANCHE_ANCESTRY_HEADERS),
+                    if 0 < row['block']['number_or_slot'] - height < MAX_FINALIZED_ANCESTRY_HEADERS),
                    key=lambda row: (row['block']['number_or_slot'], capture_time_key(row['captured_at']),
                                     row['provider_id'], row['record_sha256']), default=None)
 
@@ -126,6 +127,13 @@ class NumberedArchiveRPC(ArchiveRPC):
                 and params[0] in ('latest', 'safe', 'finalized', 'pending')):
             return
         super().add(path, method, params, body)
+
+    def result_digest(self, method, reply):
+        if self.expected_chain == 'evm:56' and method == 'eth_getBlockByNumber' and isinstance(reply['result'], dict):
+            # BSC upstreams vary the reported encoded size for identical blocks.
+            # Replay verifies the native header, transaction and receipt commitments.
+            reply = dict(reply, result={key: value for key, value in reply['result'].items() if key != 'size'})
+        return super().result_digest(method, reply)
 
     def response(self, method, params):
         # The online owner may select the state provider before issuing a read.
@@ -286,25 +294,27 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                     f"height={actual['block']['number_or_slot']} generation={actual['online_generation']} "
                     f"journal_seq={actual['journal_seq']} {parser_log_tail(log)}"
                 )
-            if current['reference']['journal_seq'] >= minimum + 1 and current['reference']['journal_seq'] > checked_sequence:
+            last_sequence = current['reference']['journal_seq']
+            if require_swaps:
+                last_sequence = min(last_sequence, MAX_BSC_SWAP_WINDOW_BLOCKS + 1)
+            if last_sequence > max(minimum, checked_sequence):
                 heads.scan()
-                if heads.finalized or heads.find(current) is not None:
-                    records = read_journal(read, path, current)
-                    verify_journal(first, current, records, minimum)
-                    for sequence in range(len(records), max(minimum, checked_sequence), -1):
-                        record = records[sequence - 1]
-                        end = dict(first, reference=record['reference'], pools=record['pools'])
-                        exact_witness = heads.find(end)
-                        successor = None if exact_witness else heads.avalanche_successor(end)
-                        if not (exact_witness or successor):
-                            continue
-                        checked_sequence = sequence
-                        prefix = records[:sequence]
-                        if not require_swaps or any(
-                                block['swaps'] for record in prefix[1:]
-                                for block in (record.get('normalized_facts') or {}).get('blocks', [])):
-                            return first, end, prefix, first_check, successor
-                        break
+                records = read_journal(read, path, current)
+                verify_journal(first, current, records, minimum)
+                for sequence in range(last_sequence, max(minimum, checked_sequence), -1):
+                    record = records[sequence - 1]
+                    end = dict(first, reference=record['reference'], pools=record['pools'])
+                    exact_witness = heads.find(end)
+                    successor = None if exact_witness else heads.successor(end)
+                    if not (exact_witness or successor):
+                        continue
+                    checked_sequence = sequence
+                    prefix = records[:sequence]
+                    if not require_swaps or any(
+                            block['swaps'] for record in prefix[1:]
+                            for block in (record.get('normalized_facts') or {}).get('blocks', [])):
+                        return first, end, prefix, first_check, successor
+                    break
             time.sleep(0.6)
         if current is None:
             raise RuntimeError(f"public EVM startup incomplete (exit {process.poll()}) {parser_log_tail(log)}")
@@ -343,7 +353,7 @@ def witness_bsc_swaps(target, records):
     first, last = (records[index]['reference']['block'] for index in (0, -1))
     blocks = {record['reference']['block']['number_or_slot']: record['reference']['block'] for record in records[1:]}
     require(target['chain_key'] == 'evm:56' and probe['protocol'] == 'pancake-v2'
-            and 2 <= len(blocks) <= 128 and len(blocks) == len(records) - 1
+            and 2 <= len(blocks) <= MAX_BSC_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
             and last['number_or_slot'] - first['number_or_slot'] == len(blocks), 'BSC_SWAP_WITNESS_RANGE')
     logs = rpc(BSC_SWAP_WITNESS, 'eth_getLogs', [dict(
         address=probe['pool'], topics=[PANCAKE_SWAP_TOPIC],
@@ -392,8 +402,8 @@ def witness_bsc_swaps(target, records):
                 swaps_sha256=sha(canonical(verified).encode()))
 
 
-def capture_avalanche_ancestry(directory, config, chain, last, successor):
-    archive = Path(config['state']['path']) / 'raw-evidence' / 'evm-43114'
+def capture_finalized_ancestry(directory, config, chain, last, successor):
+    archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
     heads = FinalizedObservations(archive, chain, config['journal']['raw_evidence'])
     heads.scan()
     # The owner may have sealed another observation during shutdown.
@@ -402,8 +412,8 @@ def capture_avalanche_ancestry(directory, config, chain, last, successor):
     target = last['reference']['block']
     terminal = successor['block']
     height = terminal['number_or_slot']
-    require(0 < height - target['number_or_slot'] < MAX_AVALANCHE_ANCESTRY_HEADERS,
-            'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_RANGE')
+    require(0 < height - target['number_or_slot'] < MAX_FINALIZED_ANCESTRY_HEADERS,
+            'PUBLIC_WINDOW_FINALIZED_ANCESTRY_RANGE')
     urls = sorted(chain['rpc_urls'], key=lambda url: provider_id(url) != successor['provider_id'])
     expected = terminal['hash']
     headers = []
@@ -420,11 +430,11 @@ def capture_avalanche_ancestry(directory, config, chain, last, successor):
                     and isinstance(parent, str) and re.fullmatch(r'0x[0-9a-f]{64}', parent)):
                 break
         else:
-            raise ValueError(f'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_HEADER height={number}')
+            raise ValueError(f'PUBLIC_WINDOW_FINALIZED_ANCESTRY_HEADER height={number}')
         headers.append(header)
         expected = header['parentHash']
     require(headers[-1]['hash'] == target['hash'] and expected == target['parent_hash'],
-            'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_ENDPOINT')
+            'PUBLIC_WINDOW_FINALIZED_ANCESTRY_ENDPOINT')
     path = directory / 'finalized-ancestry.ndjson'
     with path.open('x') as output:
         for header in reversed(headers):
@@ -576,6 +586,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.require_swaps and args.chain != 'bsc':
         parser.error('--require-swaps requires the pinned BSC Pancake V2 scope')
+    if args.require_swaps and args.commits > MAX_BSC_SWAP_WINDOW_BLOCKS:
+        parser.error(f'--require-swaps supports at most {MAX_BSC_SWAP_WINDOW_BLOCKS} commits')
     target = targets[args.chain]
     try:
         if args.replay_directory is not None:
@@ -618,7 +630,7 @@ def main(argv=None):
             ancestry = None
             try:
                 if successor is not None:
-                    ancestry = capture_avalanche_ancestry(directory, config, chain, last, successor)
+                    ancestry = capture_finalized_ancestry(directory, config, chain, last, successor)
                     if ancestry is not None:
                         online['finalized_ancestry_head'] = ancestry[1]
             finally:

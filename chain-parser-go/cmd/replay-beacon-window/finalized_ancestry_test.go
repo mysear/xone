@@ -92,7 +92,7 @@ func TestFinalizedAncestryRequiresEveryNativeHeaderAndBothAnchors(t *testing.T) 
 		raw[i] = string(encoded)
 	}
 	reference := func(h *types.Header) domain.BlockRef {
-		return domain.BlockRef{ChainKey: "evm:8453", Number: h.Number.Uint64(), Hash: h.Hash().Hex(),
+		return domain.BlockRef{ChainKey: "evm:56", Number: h.Number.Uint64(), Hash: h.Hash().Hex(),
 			ParentHash: h.ParentHash.Hex(), TimestampMS: h.Time * 1000}
 	}
 	bounds := finalizedAncestryBounds{First: reference(headers[0]), Last: reference(headers[2])}

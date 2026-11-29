@@ -31,7 +31,12 @@ type finalizedAncestryReport struct {
 func verifyFinalizedAncestry(ctx context.Context, path string, bounds finalizedAncestryBounds) (finalizedAncestryReport, error) {
 	var report finalizedAncestryReport
 	first, last := bounds.First, bounds.Last
-	if first.ChainKey != last.ChainKey || (first.ChainKey != "evm:8453" && first.ChainKey != "evm:42161" && first.ChainKey != "evm:43114") ||
+	switch first.ChainKey {
+	case "evm:56", "evm:8453", "evm:42161", "evm:43114":
+	default:
+		return report, errors.New("FINALIZED_ANCESTRY_BOUNDS")
+	}
+	if first.ChainKey != last.ChainKey ||
 		first.Number == 0 || last.Number <= first.Number || last.Number-first.Number >= finalizedAncestryMaxHeaders ||
 		first.TimestampMS == 0 || last.TimestampMS < first.TimestampMS || first.TimestampMS%1000 != 0 || last.TimestampMS%1000 != 0 {
 		return report, errors.New("FINALIZED_ANCESTRY_BOUNDS")

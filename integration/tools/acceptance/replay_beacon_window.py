@@ -86,11 +86,14 @@ class ArchiveRPC(RecordedRPC):
                 self.errors += 1
             return
         key = (method, canonical(params))
-        digest = sha(canonical(reply).encode())
+        digest = self.result_digest(method, reply)
         if key in self.index:
             require(self.index[key][1] == digest, 'AMBIGUOUS_CAPTURE_RESULT')
         else:
             self.index[key] = path, digest, sha(body)
+
+    def result_digest(self, method, reply):
+        return sha(canonical(reply).encode())
 
     def add_fallback(self, path, method, params, body):
         self.errors += 1

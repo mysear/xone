@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, OP_STATE_WITNESS,
                                PANCAKE_SWAP_TOPIC, FinalizedObservations,
-                               NumberedArchiveRPC, capture, capture_avalanche_ancestry, capture_time_key,
+                               NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key,
                                main, state_witness, verify_journal,
                                verify_replay, witness_bsc_swaps)
 
@@ -44,10 +44,10 @@ class PublicWindow(unittest.TestCase):
 
         heads.finalized[11].append(observation(13))
         heads.finalized[139].append(observation(140))
-        self.assertIsNone(heads.avalanche_successor(target))
+        self.assertIsNone(heads.successor(target))
         eligible = observation(15)
         heads.finalized[13].extend([observation(16), eligible])
-        self.assertEqual(heads.avalanche_successor(target), eligible)
+        self.assertEqual(heads.successor(target), eligible)
 
     def test_avalanche_successor_headers_are_fetched_by_parent_hash(self):
         chain = dict(key='evm:43114', rpc_urls=['https://one.example', 'https://two.example'],
@@ -62,7 +62,7 @@ class PublicWindow(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(FinalizedObservations, 'scan'), \
                 patch('public_evm_window.rpc', side_effect=[ValueError('throttle'), *reversed(raw)]) as fetch:
-            path, witness = capture_avalanche_ancestry(Path(tmp), config, chain, target, successor)
+            path, witness = capture_finalized_ancestry(Path(tmp), config, chain, target, successor)
             self.assertEqual(witness, digest)
             self.assertEqual([json.loads(line) for line in path.read_text().splitlines()], raw)
             self.assertEqual([call.args for call in fetch.call_args_list], [
@@ -73,8 +73,8 @@ class PublicWindow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(FinalizedObservations, 'scan'), \
                 patch('public_evm_window.rpc', side_effect=reversed(raw)):
             target['reference']['block']['hash'] = block(170, chain['key'])['hash']
-            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_AVALANCHE_ANCESTRY_ENDPOINT'):
-                capture_avalanche_ancestry(Path(tmp), config, chain, target, successor)
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_ENDPOINT'):
+                capture_finalized_ancestry(Path(tmp), config, chain, target, successor)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_avalanche_journal_requires_each_execution_block_in_settlement(self):
@@ -180,7 +180,7 @@ class PublicWindow(unittest.TestCase):
             ancestry = retained / 'finalized-ancestry.ndjson', successor['record_sha256']
             with patch('public_evm_window.capture', return_value=({}, {}, [], {}, successor)), \
                     patch('public_evm_window.check_snapshot', return_value={}), \
-                    patch('public_evm_window.capture_avalanche_ancestry', return_value=ancestry) as collect, \
+                    patch('public_evm_window.capture_finalized_ancestry', return_value=ancestry) as collect, \
                     patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
                 self.assertEqual(main(args), 0)
             self.assertEqual(collect.call_args.args[-1], successor)
@@ -306,6 +306,21 @@ class PublicWindow(unittest.TestCase):
             primary.add(local, 'eth_getCode', params, reply)
             self.assertEqual(primary.response('eth_getCode', params), reply)
             self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (1, 1, 1))
+
+    def test_bsc_numbered_replay_tolerates_only_reported_size_changes(self):
+        chain, url, method, params = 'evm:56', 'https://one.example', 'eth_getBlockByNumber', ['0xc', True]
+        archive = NumberedArchiveRPC(provider_id(url), chain)
+        result = dict(hash=block(12)['hash'], size='0x123', transactions=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            for variant in (result, dict(result, size='0x124')):
+                body = encoded(dict(jsonrpc='2.0', id=1, result=variant))
+                path = self.write_rpc(Path(tmp), chain, url, method, params, body)
+                archive.add(path, method, params, body)
+            self.assertEqual(archive.response(method, params), encoded(dict(jsonrpc='2.0', id=1, result=result)))
+            conflict = encoded(dict(jsonrpc='2.0', id=1, result=dict(result, transactions=[{}])))
+            path = self.write_rpc(Path(tmp), chain, url, method, params, conflict)
+            with self.assertRaisesRegex(ValueError, 'AMBIGUOUS_CAPTURE_RESULT'):
+                archive.add(path, method, params, conflict)
 
     def test_moving_heads_are_exact_sealed_observations_and_never_served(self):
         first, last = block(10), block(13)
@@ -447,6 +462,21 @@ class PublicWindow(unittest.TestCase):
                     patch.object(FinalizedObservations, 'find', new=witnessed):
                 self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
                                  (first, last, records[:3], {'verified': True}, None))
+
+            samples = iter((first, newer))
+            successor = dict(block=block(16), provider_id=provider_id(chain['rpc_urls'][0]),
+                             record_sha256='d' * 64, captured_at='2026-11-29T00:00:00Z')
+
+            def scan_successor(archive):
+                archive.finalized[16] = [successor]
+
+            def witnessed_baseline(_archive, snap):
+                return [True] if snap == first else None
+
+            with patch.object(FinalizedObservations, 'scan', new=scan_successor), \
+                    patch.object(FinalizedObservations, 'find', new=witnessed_baseline):
+                self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
+                                 (first, newer, records, {'verified': True}, successor))
 
     def test_capture_timeout_reports_committed_progress_and_finalized_target(self):
         first, partial = snapshot(block(10), 1), snapshot(block(14), 5)
