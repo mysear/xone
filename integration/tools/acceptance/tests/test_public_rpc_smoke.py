@@ -157,6 +157,24 @@ class PublicPoolProbe(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "parser block differs"):
                 smoke.check_public_pool(self.target, expected=dict(expected, parent_hash="0x" + "e" * 64))
 
+    def test_fixed_pool_witness_can_lookup_the_genesis_by_hash(self):
+        url, = self.target["rpc_urls"][:1]
+        with patch.object(smoke, "rpc", self.rpc):
+            expected = smoke.block_from_provider(self.target, url, None)
+
+        def rpc_without_numbered_genesis(endpoint, method, params):
+            if method == "eth_getBlockByNumber" and params == ["0x0", False]:
+                raise ValueError("numbered genesis unavailable")
+            if method == "eth_getBlockByHash":
+                self.assertEqual(params, [self.target["genesis_hash"], False])
+                return dict(number="0x0", hash=self.target["genesis_hash"])
+            return self.rpc(endpoint, method, params)
+
+        with patch.object(smoke, "rpc", rpc_without_numbered_genesis):
+            self.assertEqual(smoke.check_public_pool(self.target, expected=expected, urls=[url])["block"], expected)
+            with self.assertRaisesRegex(RuntimeError, "numbered genesis unavailable"):
+                smoke.check_public_pool(self.target, urls=[url])
+
     def test_ethereum_owner_reserves_must_match_finalized_contract(self):
         self.chain_id = 1
         target = dict(self.target, chain_key="evm:1", chain_id=1, owner="chain-parser-go",

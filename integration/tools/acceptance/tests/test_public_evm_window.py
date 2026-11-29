@@ -95,7 +95,8 @@ class PublicWindow(unittest.TestCase):
     def test_window_configuration_is_shared_with_replay_and_reported(self):
         endpoints = ['https://primary.example', 'https://secondary.example']
         args = ['--chain', 'optimism', '--max-finalized-age-seconds', '2400',
-                '--max-tail-blocks', '512', '--block-stage-workers', '4', '--rpc-urls', *endpoints]
+                '--max-tail-blocks', '512', '--block-stage-workers', '4', '--poll-interval-ms', '10300',
+                '--rpc-urls', *endpoints]
         output = StringIO()
         with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
                 patch('public_evm_window.check_snapshot', return_value={}) as check, \
@@ -104,12 +105,13 @@ class PublicWindow(unittest.TestCase):
         config = collect.call_args.args[1]
         self.assertIs(replay.call_args.args[2], config)
         self.assertEqual(config['startup']['max_tail_blocks'], 512)
+        self.assertEqual(config['journal']['poll_interval_ms'], 10300)
         self.assertEqual(config['chains'][0]['block_stage_workers'], 4)
         self.assertEqual(config['chains'][0]['rpc_urls'], endpoints)
         self.assertEqual(check.call_args.args[3], 2400000)
         report = json.loads(output.getvalue())
-        self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers']),
-                         (2400000, 512, 4))
+        self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers'],
+                          report['poll_interval_ms']), (2400000, 512, 4, 10300))
 
     def test_rpc_overrides_require_two_distinct_https_sources_and_a_capture(self):
         https = 'https://public.example'
@@ -119,11 +121,12 @@ class PublicWindow(unittest.TestCase):
                 self.assertEqual(main(['--rpc-urls', *endpoints]), 1)
                 self.assertIn('PUBLIC_WINDOW_CONFIG', errors.getvalue())
                 collect.assert_not_called()
-        with patch('public_evm_window.replay_retained') as replay, redirect_stderr(StringIO()), \
-                self.assertRaises(SystemExit) as failure:
-            main(['--replay-directory', '/unused', '--rpc-urls', https, 'https://other.example'])
-        self.assertEqual(failure.exception.code, 2)
-        replay.assert_not_called()
+        for override in (['--rpc-urls', https, 'https://other.example'], ['--poll-interval-ms', '10300']):
+            with self.subTest(override=override), patch('public_evm_window.replay_retained') as replay, \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit) as failure:
+                main(['--replay-directory', '/unused', *override])
+            self.assertEqual(failure.exception.code, 2)
+            replay.assert_not_called()
 
     def test_multicall_is_shared_between_capture_and_replay(self):
         for name in ('base', 'arbitrum'):
@@ -197,7 +200,8 @@ class PublicWindow(unittest.TestCase):
         checks = [dict(block=snap['reference']['block']) for snap in (first, last)]
         online = dict(first=first, last=last, records=records, pool_checks=checks)
         old_config = dict(chains=[dict(key='evm:56', rpc_urls=['https://one.example', 'https://two.example'])],
-                          state=dict(path='/old/state'), startup=dict(max_tail_blocks=8, max_baseline_age_ms=2400000))
+                          state=dict(path='/old/state'), startup=dict(max_tail_blocks=8, max_baseline_age_ms=2400000),
+                          journal=dict(poll_interval_ms=2000))
         with tempfile.TemporaryDirectory() as tmp:
             retained = Path(tmp).resolve()
             (retained / 'config-dev.yaml').write_text(json.dumps(old_config))
@@ -215,6 +219,7 @@ class PublicWindow(unittest.TestCase):
                 self.assertEqual(chain, old_config['chains'][0])
                 self.assertEqual(window, [first, last, records])
                 self.assertEqual(json.loads(output.getvalue())['pool_checks'], checks)
+                self.assertEqual(json.loads(output.getvalue())['poll_interval_ms'], 2000)
                 self.assertEqual((retained / 'offline-config.yaml').read_text(), 'existing replay output')
                 checks[1]['block'] = checks[0]['block']
                 (retained / 'online-window.json').write_text(json.dumps(online))
@@ -239,8 +244,11 @@ class PublicWindow(unittest.TestCase):
     def test_bsc_state_check_can_use_distinct_fallback_without_primary(self):
         primary, secondary = 'https://one.example', 'https://two.example'
         chain = dict(key='evm:56', rpc_urls=[primary, secondary])
-        self.assertEqual(state_witness(chain)['rpc_urls'], [BSC_STATE_WITNESS, secondary])
-        self.assertEqual(state_witness(dict(chain, rpc_urls=[BSC_STATE_WITNESS, secondary]))['rpc_urls'], [secondary])
+        self.assertEqual(state_witness(chain)['rpc_urls'], [BSC_SWAP_WITNESS, BSC_STATE_WITNESS, secondary])
+        self.assertEqual(state_witness(dict(chain, rpc_urls=[BSC_STATE_WITNESS, secondary]))['rpc_urls'],
+                         [BSC_SWAP_WITNESS, secondary])
+        self.assertEqual(state_witness(dict(chain, rpc_urls=[primary, BSC_STATE_WITNESS]))['rpc_urls'],
+                         [BSC_SWAP_WITNESS, BSC_STATE_WITNESS])
         self.assertEqual(state_witness(dict(chain, key='evm:137'))['rpc_urls'], [secondary])
 
     def test_v3_witness_limits_preserve_the_owner_configuration(self):
@@ -426,7 +434,7 @@ class PublicWindow(unittest.TestCase):
 
         def check(_target, _chain, snap, _age, *, verify_v3_ticks):
             self.assertTrue(verify_v3_ticks)
-            self.assertEqual(_chain['rpc_urls'], [BSC_STATE_WITNESS, chain['rpc_urls'][1]])
+            self.assertEqual(_chain['rpc_urls'], [BSC_SWAP_WITNESS, BSC_STATE_WITNESS, chain['rpc_urls'][1]])
             events.append(('check', snap['reference']['journal_seq']))
             return {'verified': True}
 

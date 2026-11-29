@@ -53,12 +53,17 @@ def rpc_reply(url, request, method):
     return json.loads(result.stdout, object_pairs_hook=pairs)
 
 
-def block_from_provider(target, url, height):
+def block_from_provider(target, url, height, *, genesis_by_hash_fallback=False):
     """Always check genesis on the same endpoint that supplies the block."""
     if target["family"] == "evm":
         if rpc(url, "eth_chainId", []) != hex(target["chain_id"]):
             raise RuntimeError("wrong EVM chain ID")
-        genesis = rpc(url, "eth_getBlockByNumber", ["0x0", False])
+        try:
+            genesis = rpc(url, "eth_getBlockByNumber", ["0x0", False])
+        except (ValueError, subprocess.TimeoutExpired):
+            if not genesis_by_hash_fallback:
+                raise
+            genesis = rpc(url, "eth_getBlockByHash", [target["genesis_hash"], False])
         if genesis["number"] != "0x0" or genesis["hash"] != target["genesis_hash"]:
             raise RuntimeError("wrong EVM genesis")
         block = rpc(url, "eth_getBlockByNumber", ["finalized" if height is None else hex(height), False])
@@ -185,7 +190,8 @@ def check_public_pool(target, expected=None, urls=None, v3_config=None):
     failures = []
     for url in (urls if urls is not None else target["rpc_urls"]):
         try:
-            ref = block_from_provider(target, url, expected["number_or_slot"] if expected else None)
+            ref = block_from_provider(target, url, expected["number_or_slot"] if expected else None,
+                                      genesis_by_hash_fallback=expected is not None)
             if expected is not None and ref != expected:
                 raise RuntimeError(f"parser block differs from {url} at {expected['number_or_slot']}")
             height = hex(ref["number_or_slot"])

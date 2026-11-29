@@ -207,7 +207,11 @@ def state_witness(chain):
         if chain['key'] in V3_MULTICALL:
             config['multicall_witness'] = chain['key']
         return scope
-    urls = [BSC_STATE_WITNESS, secondary] if chain['key'] == 'evm:56' and BSC_STATE_WITNESS != primary else [secondary]
+    urls = [secondary]
+    if chain['key'] == 'evm:56':
+        for fallback in (BSC_STATE_WITNESS, BSC_SWAP_WITNESS):
+            if fallback not in (primary, secondary):
+                urls.insert(0, fallback)
     return dict(chain, rpc_urls=urls)
 
 
@@ -524,6 +528,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None):
     result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']
     result['max_tail_blocks'] = config['startup']['max_tail_blocks']
     result['block_stage_workers'] = chain.get('block_stage_workers', 2)
+    result['poll_interval_ms'] = config['journal']['poll_interval_ms']
     if 'swap_witness' in online:
         require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
         result['swap_witness'] = online['swap_witness']
@@ -574,6 +579,7 @@ def main(argv=None):
                         help='override the owner catch-up limit for this capture and replay')
     parser.add_argument('--block-stage-workers', type=int, choices=range(1, 5),
                         help='override the owner staging concurrency for this capture')
+    parser.add_argument('--poll-interval-ms', type=int, help='override the owner polling interval for this capture')
     parser.add_argument('--rpc-urls', nargs=2, metavar=('PRIMARY', 'SECONDARY'),
                         help='use two public HTTPS RPC endpoints for this capture')
     mode = parser.add_mutually_exclusive_group()
@@ -592,7 +598,7 @@ def main(argv=None):
     try:
         if args.replay_directory is not None:
             if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
-                                                    args.block_stage_workers, args.rpc_urls)):
+                                                    args.block_stage_workers, args.poll_interval_ms, args.rpc_urls)):
                 parser.error('--replay-directory uses the retained capture configuration')
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
                                      target, args.commits, args.require_swaps)
@@ -609,6 +615,10 @@ def main(argv=None):
             config['startup']['max_tail_blocks'] = args.max_tail_blocks
         if args.block_stage_workers is not None:
             chain['block_stage_workers'] = args.block_stage_workers
+        if args.poll_interval_ms is not None:
+            if not 1 <= args.poll_interval_ms <= 60000:
+                parser.error('--poll-interval-ms must be between 1 and 60000')
+            config['journal']['poll_interval_ms'] = args.poll_interval_ms
         if not (2 <= args.commits <= config['startup']['max_tail_blocks']
                 and 1 <= args.window_timeout <= MAX_WINDOW_SECONDS):
             parser.error(f'--commits must fit a multi-block tail and --window-timeout must be 1 to {MAX_WINDOW_SECONDS} seconds')
