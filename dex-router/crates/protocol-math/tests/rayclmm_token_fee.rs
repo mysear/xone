@@ -1,14 +1,14 @@
 //! Direction-specific token fees from the pinned original program.
+#[path = "support/rayclmm.rs"]
+mod fixture;
+
+use fixture::amount;
 use num_bigint::BigUint;
 use xone_domain::{rayclmm_math::sqrt_price_from_tick, Amount, Pool};
 use xone_protocol_math::raydium_clmm;
 
-fn amount(n: u64) -> Amount {
-    Amount(BigUint::from(n))
-}
 fn pool(mode: u32) -> Pool {
-    let mut p: Pool =
-        serde_json::from_str(include_str!("../../../test/contracts/rayclmm-state.json")).unwrap();
+    let mut p = fixture::pool(128);
     if mode != 0 {
         p.protocol = "raydium-clmm-token-fee".into();
         p.adapter_version = "raydium-clmm/6d7a0f82-spl-token-fee-1".into();
