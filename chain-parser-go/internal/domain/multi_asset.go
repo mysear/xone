@@ -49,7 +49,7 @@ func (p Pool) validateMultiAsset() error {
 	if s.Weights == nil || s.Assets == nil {
 		return errors.New("MULTI_ASSET_ARRAY_REQUIRED")
 	}
-	curveRates := p.Protocol == "curve-stableswap-ng" && (p.AdapterVersion == CurveNGErc4626Adapter || p.AdapterVersion == CurveNGOracleAdapter || p.AdapterVersion == CurveNGRebasingAdapter) && s.CurveNG != nil
+	curveRates := p.Protocol == "curve-stableswap-ng" && (p.AdapterVersion == CurveNGErc4626Adapter || p.AdapterVersion == CurveNGOracleAdapter || p.AdapterVersion == CurveNGRebasingAdapter || p.AdapterVersion == CurveNGStLinkAdapter) && s.CurveNG != nil
 	if ValidateChain(p.ChainKey) != nil || !strings.HasPrefix(p.ChainKey, "evm:") || ValidateEVMAddress(p.PoolID) != nil || (p.AdapterVersion != profile.AdapterVersion && !(v6 && p.AdapterVersion == ComposableV6CachedRatesAdapter) && !curveRates) || p.TokenBehavior != "standard" || !validDigest(s.CodeSHA256) || len(s.Assets) < 2 || len(s.Assets) > 38 || p.FeeDenominator != profile.FeeDenominator || p.FeeNumerator >= p.FeeDenominator {
 		return errors.New("MULTI_ASSET_IDENTITY")
 	}

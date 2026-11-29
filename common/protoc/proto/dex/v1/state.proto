@@ -321,7 +321,7 @@ message RaydiumCLMMRewardInfo {
 
 message SingletonAdvancedState {string protocol=1;string currency0=2;string currency1=3;uint32 key_fee=4;bytes snapshot_block_hash=5;SingletonCLState snapshot=6;string hook_model=7;}
 
-// Original StableSwapNG 3332cd44 non-rebasing exchange bookkeeping.
+// Original StableSwapNG 3332cd44 exchange bookkeeping.
 message CurveNGState {
  repeated Amount stored_balances = 1; repeated Amount admin_balances = 2;
  repeated Amount last_prices_packed = 3; Amount last_d_packed = 4;
@@ -332,6 +332,14 @@ message CurveNGState {
  repeated CurveNGOracleRate oracle_rates = 13;
  repeated uint32 rebasing_token_indices = 14;
  repeated Amount live_balances = 15;
+ CurveNGStlinkShares stlink_shares = 16;
+}
+
+message CurveNGStlinkShares {
+ optional uint32 token_index = 1;
+ Amount pool_shares = 2;
+ Amount total_shares = 3;
+ Amount total_staked = 4;
 }
 
 message CurveNGErc4626Rate {

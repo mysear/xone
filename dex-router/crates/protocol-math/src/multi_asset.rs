@@ -573,6 +573,7 @@ pub fn quote_exact_in_tokens(
             let native = crate::curve_ng::NgOracleState {
                 stored_balances: ng.stored_balances.iter().map(|a| a.0.clone()).collect(),
                 live_balances: ng.live_balances.iter().map(|a| a.0.clone()).collect(),
+                stlink_shares: ng.stlink_shares.clone(),
                 admin_balances: ng.admin_balances.iter().map(|a| a.0.clone()).collect(),
                 last_prices_packed: ng.last_prices_packed.iter().map(|a| a.0.clone()).collect(),
                 last_d_packed: ng.last_d_packed.0.clone(),
@@ -623,6 +624,7 @@ pub fn quote_exact_in_tokens(
                 .into_iter()
                 .map(Amount::checked)
                 .collect::<Result<_>>()?;
+            state.stlink_shares = q.next_state.stlink_shares;
             state.admin_balances = q
                 .next_state
                 .admin_balances
@@ -764,6 +766,7 @@ pub fn quote_exact_out_tokens(
         let native = crate::curve_ng::NgOracleState {
             stored_balances: ng.stored_balances.iter().map(|a| a.0.clone()).collect(),
             live_balances: ng.live_balances.iter().map(|a| a.0.clone()).collect(),
+            stlink_shares: ng.stlink_shares.clone(),
             admin_balances: ng.admin_balances.iter().map(|a| a.0.clone()).collect(),
             last_prices_packed: ng.last_prices_packed.iter().map(|a| a.0.clone()).collect(),
             last_d_packed: ng.last_d_packed.0.clone(),
@@ -808,6 +811,7 @@ pub fn quote_exact_out_tokens(
             .into_iter()
             .map(Amount::checked)
             .collect::<Result<_>>()?;
+        state.stlink_shares = q.next_state.stlink_shares;
         state.admin_balances = q
             .next_state
             .admin_balances

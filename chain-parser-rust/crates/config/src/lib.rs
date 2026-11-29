@@ -1517,6 +1517,7 @@ impl Config {
                             oracle_rates: Vec::new(),
                             rebasing_token_indices: Vec::new(),
                             live_balances: Vec::new(),
+                            stlink_shares: None,
                         })
                     } else {
                         None

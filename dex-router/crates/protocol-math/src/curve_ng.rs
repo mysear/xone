@@ -9,7 +9,7 @@ use crate::curve_multi::{
 };
 use num_bigint::BigUint;
 use num_traits::Zero;
-use xone_domain::{err, Result};
+use xone_domain::{curve_ng_state::StlinkShares, err, Amount, Result};
 
 #[path = "curve_ng_oracle.rs"]
 mod oracle;
@@ -25,6 +25,7 @@ pub use oracle::{get_p, wad_exp};
 pub struct NgOracleState {
     pub stored_balances: Vec<BigUint>,
     pub live_balances: Vec<BigUint>,
+    pub stlink_shares: Option<StlinkShares>,
     pub admin_balances: Vec<BigUint>,
     pub last_prices_packed: Vec<BigUint>,
     pub last_d_packed: BigUint,
@@ -46,8 +47,9 @@ pub struct NgFullQuote {
 }
 
 /// Full exchange with exact ERC20 transfer deltas and pre-evaluated rates.
-/// Fee-on-transfer, rebase share rounding and optimistic exchange_received
-/// require separate execution models.
+/// The pinned stLINK share model accounts for pool-side transfer rounding.
+/// Recipient balance observations and optimistic exchange_received require
+/// separate execution models.
 #[allow(clippy::too_many_arguments)]
 pub fn quote_full_exact_in(
     balances: &[BigUint],
@@ -90,29 +92,57 @@ pub fn quote_full_exact_in(
             return Err(err("CURVE_NG_INCONSISTENT_EFFECTIVE_BALANCE"));
         }
     }
-    let q = quote_exact_in(
+    let mut next_state = state.clone();
+    let mut credited = input.clone();
+    let mut stlink_output_balance = None;
+    if let Some(shares) = next_state.stlink_shares.as_mut() {
+        let index = shares.token_index as usize;
+        let balance = shares.balance()?;
+        if state.live_balances.get(index) != Some(&balance.0) {
+            return Err(err("CURVE_NG_STLINK_BALANCE"));
+        }
+        if index == i {
+            move_stlink_shares(shares, input, true)?;
+            credited = sub(&shares.balance()?.0, &balance.0)?;
+            if credited.is_zero() {
+                return Err(err("CURVE_INPUT_DUST"));
+            }
+        }
+    }
+    let mut q = quote_exact_in(
         balances,
         amp,
         rates,
         fee,
         admin_fee,
         offpeg_fee_multiplier,
-        input,
+        &credited,
         i,
         j,
     )?;
-    let mut next_state = state.clone();
-    next_state.stored_balances[i] = add(&state.stored_balances[i], input)?;
+    if let Some(shares) = next_state.stlink_shares.as_mut() {
+        if shares.token_index as usize == j {
+            move_stlink_shares(shares, &q.amount_out, false)?;
+            let balance = shares.balance()?.0;
+            q.next_balances[j] = sub(
+                &sub(&balance, &state.admin_balances[j])?,
+                &q.admin_fee_amount,
+            )?;
+            stlink_output_balance = Some(balance);
+        }
+    }
+    next_state.stored_balances[i] = add(&state.stored_balances[i], &credited)?;
     next_state.stored_balances[j] = sub(&raw[j], &q.amount_out)?;
     if !state.live_balances.is_empty() {
-        next_state.live_balances[i] = add(&raw[i], input)?;
-        next_state.live_balances[j] = next_state.stored_balances[j].clone();
+        next_state.live_balances[i] = add(&raw[i], &credited)?;
+        next_state.live_balances[j] =
+            stlink_output_balance.unwrap_or_else(|| next_state.stored_balances[j].clone());
     }
     next_state.admin_balances[j] = add(&state.admin_balances[j], &q.admin_fee_amount)?;
     // __exchange uses solved xp WITHOUT fees and the original invariant.
     // Re-normalizing next_balances instead introduces both fee and dust errors.
     let mut xp = normalize(balances, rates)?;
-    let x = add(&xp[i], &div(&mul(input, &rates[i])?, &u(PRECISION))?)?;
+    let x = add(&xp[i], &div(&mul(&credited, &rates[i])?, &u(PRECISION))?)?;
     let y = solve_y(i, j, &x, &xp, amp, &q.invariant)?;
     xp[i] = x;
     xp[j] = y;
@@ -126,6 +156,23 @@ pub fn quote_full_exact_in(
         fee_rate: q.fee_rate,
         invariant: q.invariant,
     })
+}
+
+fn move_stlink_shares(shares: &mut StlinkShares, amount: &BigUint, incoming: bool) -> Result<()> {
+    let transferred = div(
+        &mul(amount, &shares.total_shares.0)?,
+        &shares.total_staked.0,
+    )?;
+    if transferred.is_zero() {
+        return Err(err("CURVE_INPUT_DUST"));
+    }
+    let pool_shares = if incoming {
+        add(&shares.pool_shares.0, &transferred)?
+    } else {
+        sub(&shares.pool_shares.0, &transferred)?
+    };
+    shares.pool_shares = Amount::checked(pool_shares)?;
+    Ok(())
 }
 
 /// Invert the complete fixed-rate exchange while retaining the original

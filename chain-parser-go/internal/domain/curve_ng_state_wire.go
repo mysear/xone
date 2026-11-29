@@ -85,7 +85,16 @@ func CurveNGToProto(s *CurveNGState) (*pb.CurveNGState, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &pb.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MaLastTime: last, MaExpTime: s.MAExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: hash, OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles, RebasingTokenIndices: append([]uint32(nil), s.RebasingTokenIndices...), LiveBalances: live}, nil
+	var shares *pb.CurveNGStlinkShares
+	if source := s.StLinkShares; source != nil {
+		fields, err := values([]Amount{source.PoolShares, source.TotalShares, source.TotalStaked})
+		if err != nil {
+			return nil, err
+		}
+		index := source.TokenIndex
+		shares = &pb.CurveNGStlinkShares{TokenIndex: &index, PoolShares: fields[0], TotalShares: fields[1], TotalStaked: fields[2]}
+	}
+	return &pb.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MaLastTime: last, MaExpTime: s.MAExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: hash, OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles, RebasingTokenIndices: append([]uint32(nil), s.RebasingTokenIndices...), LiveBalances: live, StlinkShares: shares}, nil
 }
 func CurveNGFromProto(s *pb.CurveNGState) (*CurveNGState, error) {
 	if s == nil {
@@ -170,5 +179,16 @@ func CurveNGFromProto(s *pb.CurveNGState) (*CurveNGState, error) {
 			return nil, e
 		}
 	}
-	return &CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MALastTime: last, MAExpTime: s.MaExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles, RebasingTokenIndices: append([]uint32(nil), s.RebasingTokenIndices...), LiveBalances: live}, nil
+	var shares *CurveNGStLinkShares
+	if source := s.StlinkShares; source != nil {
+		if source.TokenIndex == nil {
+			return nil, errors.New("CURVE_NG_STLINK_WIRE")
+		}
+		fields, err := values([]*pb.Amount{source.PoolShares, source.TotalShares, source.TotalStaked})
+		if err != nil {
+			return nil, err
+		}
+		shares = &CurveNGStLinkShares{TokenIndex: *source.TokenIndex, PoolShares: fields[0], TotalShares: fields[1], TotalStaked: fields[2]}
+	}
+	return &CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MALastTime: last, MAExpTime: s.MaExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles, RebasingTokenIndices: append([]uint32(nil), s.RebasingTokenIndices...), LiveBalances: live, StLinkShares: shares}, nil
 }

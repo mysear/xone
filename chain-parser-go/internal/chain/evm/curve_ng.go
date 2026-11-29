@@ -294,6 +294,44 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 	}
 	if rebasing {
 		adapterVersion = domain.CurveNGRebasingAdapter
+		if a.Chain.Key == "evm:1" {
+			for _, i := range ng.RebasingTokenIndices {
+				token := v.Tokens[i]
+				if token.Token != domain.CurveNGStLinkToken || token.ExpectedCodeSHA256 != domain.CurveNGStLinkProxySHA256 {
+					continue
+				}
+				const slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+				const implementation = "0x431ddda3b9262d6503f86f61ae2b199086bdfe4c"
+				const digest = "5c90ef359d3d53b0e134b70906345bd65a2abe8adc659608925c2f7df38e2636"
+				var observed string
+				if err := a.Client.Call(ctx, "eth_getStorageAt", []any{token.Token, slot, anchor}, &observed); err != nil {
+					return domain.Pool{}, err
+				}
+				if observed != "0x"+strings.Repeat("0", 24)+implementation[2:] {
+					continue
+				}
+				if _, err := a.verifyCode(ctx, implementation, digest, anchor); err != nil {
+					return domain.Pool{}, err
+				}
+				shares := &domain.CurveNGStLinkShares{TokenIndex: i}
+				for _, field := range []struct {
+					data string
+					dst  *domain.Amount
+				}{
+					{singletonSelector("sharesOf(address)") + strings.Repeat("0", 24) + p.ID[2:], &shares.PoolShares},
+					{singletonSelector("totalShares()"), &shares.TotalShares},
+					{singletonSelector("totalStaked()"), &shares.TotalStaked},
+				} {
+					value, err := uintCall(token.Token, field.data)
+					if err != nil {
+						return domain.Pool{}, err
+					}
+					*field.dst = domain.Amount(value.String())
+				}
+				ng.StLinkShares = shares
+				adapterVersion = domain.CurveNGStLinkAdapter
+			}
+		}
 	}
 	for _, entry := range []struct {
 		slot  uint64

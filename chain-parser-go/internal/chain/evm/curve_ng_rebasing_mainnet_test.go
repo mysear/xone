@@ -32,8 +32,8 @@ func TestCurveNGMainnetRebasingSnapshot(t *testing.T) {
 	}
 	pool, evidence := curveNGMainnetQuotes(t, endpoint, curveNGMainnetLinkPool())
 	ng := pool.MultiAsset.CurveNG
-	if pool.AdapterVersion != domain.CurveNGRebasingAdapter || len(ng.RebasingTokenIndices) != 1 || ng.RebasingTokenIndices[0] != 1 ||
-		len(ng.LiveBalances) != 2 {
+	if pool.AdapterVersion != domain.CurveNGStLinkAdapter || len(ng.RebasingTokenIndices) != 1 || ng.RebasingTokenIndices[0] != 1 ||
+		len(ng.LiveBalances) != 2 || ng.StLinkShares == nil {
 		t.Fatalf("unexpected rebasing balance evidence: %+v", ng)
 	}
 	if directory := os.Getenv("XONE_CURVE_NG_REBASING_EVIDENCE_DIR"); directory != "" {

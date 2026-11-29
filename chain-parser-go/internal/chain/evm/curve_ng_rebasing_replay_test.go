@@ -71,9 +71,7 @@ func TestCurveNGMainnetRebasingMinedExchanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			input, output, mined := curveNGRebasingExchangeAmounts(t, receipts, pool, sample.txHash, sample.sell, sample.requested)
-			beforeShares := curveNGMainnetStLinkShares(t, ctx, &a, pool, parent.Hash)
-			afterShares := curveNGMainnetStLinkShares(t, ctx, &a, pool, block.Hash)
-			checkCurveNGStLinkShareTransfer(t, beforeShares, afterShares, before[0], after[0], sample.sell, sample.requested, input, output)
+			checkCurveNGStLinkShareTransfer(t, before[0], after[0], sample.sell, sample.requested, input, output)
 			if traceEndpoint != "" {
 				tracer := rpc.New([]string{traceEndpoint}, 30*time.Second, 8<<20)
 				replayCurveNGMinedEVM(t, ctx, a.Client, tracer, body, receipts, mined)
@@ -101,73 +99,31 @@ func TestCurveNGMainnetRebasingMinedExchanges(t *testing.T) {
 	}
 }
 
-type curveNGStLinkShares struct {
-	pool, total, staked *big.Int
-}
-
-func curveNGMainnetStLinkShares(t *testing.T, ctx context.Context, a *Adapter, pool config.PoolConfig, hash string) curveNGStLinkShares {
+func checkCurveNGStLinkShareTransfer(t *testing.T, beforePool, afterPool domain.Pool, sell int, requested, input, output domain.Amount) {
 	t.Helper()
-	const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
-	const implementation = "0x431ddda3b9262d6503f86f61ae2b199086bdfe4c"
-	const codeSHA256 = "5c90ef359d3d53b0e134b70906345bd65a2abe8adc659608925c2f7df38e2636"
-	anchor := map[string]any{"blockHash": hash, "requireCanonical": true}
-	var word string
-	if err := a.Client.Call(ctx, "eth_getStorageAt", []any{pool.Token1, implementationSlot, anchor}, &word); err != nil {
-		t.Fatal(err)
-	}
-	if word != "0x"+strings.Repeat("0", 24)+implementation[2:] {
-		t.Fatalf("unexpected stLINK implementation slot %s", word)
-	}
-	if _, err := a.verifyCode(ctx, implementation, codeSHA256, anchor); err != nil {
-		t.Fatal(err)
-	}
-	uintCall := func(data string) *big.Int {
-		raw, err := a.stableCall(ctx, pool.Token1, data, anchor, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		value, err := wordUint(raw, 256)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return value
-	}
-	return curveNGStLinkShares{
-		pool:   uintCall(singletonSelector("sharesOf(address)") + strings.Repeat("0", 24) + pool.ID[2:]),
-		total:  uintCall(singletonSelector("totalShares()")),
-		staked: uintCall(singletonSelector("totalStaked()")),
-	}
-}
-
-func checkCurveNGStLinkShareTransfer(t *testing.T, before, after curveNGStLinkShares, beforePool, afterPool domain.Pool, sell int, requested, input, output domain.Amount) {
-	t.Helper()
-	if before.total.Sign() <= 0 || before.staked.Sign() <= 0 || before.total.Cmp(after.total) != 0 || before.staked.Cmp(after.staked) != 0 {
+	before := beforePool.MultiAsset.CurveNG.StLinkShares
+	after := afterPool.MultiAsset.CurveNG.StLinkShares
+	if before == nil || after == nil || before.TotalShares != after.TotalShares || before.TotalStaked != after.TotalStaked {
 		t.Fatal("stLINK exchange requires the same nonzero share ratio across both blocks")
 	}
 	nominal := output.Big()
 	if sell == 1 {
 		nominal = requested.Big()
 	}
-	shares := new(big.Int).Mul(nominal, before.total)
-	shares.Quo(shares, before.staked)
+	shares := new(big.Int).Mul(nominal, before.TotalShares.Big())
+	shares.Quo(shares, before.TotalStaked.Big())
 	if shares.Sign() == 0 {
 		t.Fatal("stLINK transfer rounded to zero shares")
 	}
-	wantShares := new(big.Int).Sub(before.pool, shares)
+	wantShares := new(big.Int).Sub(before.PoolShares.Big(), shares)
 	if sell == 1 {
-		wantShares.Add(before.pool, shares)
+		wantShares.Add(before.PoolShares.Big(), shares)
 	}
-	if wantShares.Cmp(after.pool) != 0 {
-		t.Fatalf("stLINK pool shares %s, want %s", after.pool, wantShares)
+	if wantShares.Cmp(after.PoolShares.Big()) != 0 {
+		t.Fatalf("stLINK pool shares %s, want %s", after.PoolShares, wantShares)
 	}
-	balance := func(state curveNGStLinkShares) *big.Int {
-		return new(big.Int).Quo(new(big.Int).Mul(state.pool, state.staked), state.total)
-	}
-	beforeBalance, afterBalance := balance(before), balance(after)
-	if beforeBalance.Cmp(beforePool.MultiAsset.CurveNG.LiveBalances[1].Big()) != 0 ||
-		afterBalance.Cmp(afterPool.MultiAsset.CurveNG.LiveBalances[1].Big()) != 0 {
-		t.Fatal("stLINK balanceOf differs from share conversion")
-	}
+	beforeBalance := beforePool.MultiAsset.CurveNG.LiveBalances[1].Big()
+	afterBalance := afterPool.MultiAsset.CurveNG.LiveBalances[1].Big()
 	if sell == 1 && new(big.Int).Sub(afterBalance, beforeBalance).Cmp(input.Big()) != 0 {
 		t.Fatal("stLINK pool credit differs from exchange event")
 	}

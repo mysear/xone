@@ -335,6 +335,10 @@ func (p Pool) Clone() Pool {
 			ng.OracleRates = append([]CurveNGOracleRate(nil), ng.OracleRates...)
 			ng.RebasingTokenIndices = append([]uint32(nil), ng.RebasingTokenIndices...)
 			ng.LiveBalances = append([]Amount(nil), ng.LiveBalances...)
+			if ng.StLinkShares != nil {
+				shares := *ng.StLinkShares
+				ng.StLinkShares = &shares
+			}
 			c.CurveNG = &ng
 		}
 		c.Assets = append([]MultiAsset(nil), c.Assets...)

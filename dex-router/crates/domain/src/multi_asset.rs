@@ -188,6 +188,7 @@ impl Pool {
                 crate::curve_ng_state::ERC4626_ADAPTER
                     | crate::curve_ng_state::ORACLE_ADAPTER
                     | crate::curve_ng_state::REBASING_ADAPTER
+                    | crate::curve_ng_state::STLINK_ADAPTER
             ))
         .then_some(s.curve_ng.as_ref())
         .flatten();

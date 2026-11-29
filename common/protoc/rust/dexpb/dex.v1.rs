@@ -895,7 +895,7 @@ pub struct SingletonAdvancedState {
     #[prost(string, tag = "7")]
     pub hook_model: ::prost::alloc::string::String,
 }
-/// Original StableSwapNG 3332cd44 non-rebasing exchange bookkeeping.
+/// Original StableSwapNG 3332cd44 exchange bookkeeping.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CurveNgState {
     #[prost(message, repeated, tag = "1")]
@@ -928,6 +928,19 @@ pub struct CurveNgState {
     pub rebasing_token_indices: ::prost::alloc::vec::Vec<u32>,
     #[prost(message, repeated, tag = "15")]
     pub live_balances: ::prost::alloc::vec::Vec<Amount>,
+    #[prost(message, optional, tag = "16")]
+    pub stlink_shares: ::core::option::Option<CurveNgStlinkShares>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CurveNgStlinkShares {
+    #[prost(uint32, optional, tag = "1")]
+    pub token_index: ::core::option::Option<u32>,
+    #[prost(message, optional, tag = "2")]
+    pub pool_shares: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "3")]
+    pub total_shares: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "4")]
+    pub total_staked: ::core::option::Option<Amount>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CurveNgErc4626Rate {

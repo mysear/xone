@@ -130,8 +130,8 @@ async fn go_mainnet_curve_ng_rebasing_snapshot_quotes_both_directions() {
     .await;
 }
 
-#[test]
-fn go_mainnet_curve_ng_rebasing_mined_exchanges_match_pool_state() {
+#[tokio::test]
+async fn go_mainnet_curve_ng_rebasing_mined_exchanges_match_pool_state() {
     #[derive(Deserialize)]
     struct RebasingExchange {
         #[serde(flatten)]
@@ -174,8 +174,13 @@ fn go_mainnet_curve_ng_rebasing_mined_exchanges_match_pool_state() {
             parent.reference.block.hash,
             after.reference.block.parent_hash
         );
+        let api = mainnet_api(parent.clone());
         let mut pool = parent.pools.into_iter().next().unwrap();
         let observed = &after.pools[0];
+        assert_eq!(
+            pool.adapter_version,
+            xone_domain::curve_ng_state::STLINK_ADAPTER
+        );
         let state = pool.multi_asset.as_mut().unwrap();
         let sell_token = state.assets[sell].token.clone();
         let buy_token = state.assets[1 - sell].token.clone();
@@ -192,13 +197,33 @@ fn go_mainnet_curve_ng_rebasing_mined_exchanges_match_pool_state() {
         ng.block_hash.clone_from(&after_ng.block_hash);
         let outcome = xone_protocol_math::multi_asset::quote_exact_in_tokens(
             &pool,
-            &trade.amount_in,
+            &evidence.requested_input,
             &sell_token,
             &buy_token,
         )
         .unwrap();
         assert_eq!(outcome.amount_out, trade.amount_out);
+        assert_eq!(outcome.consumed_in, evidence.requested_input);
         assert_eq!(outcome.next_pool, *observed);
+        let inverse = xone_protocol_math::multi_asset::quote_exact_out_tokens(
+            &pool,
+            &trade.amount_out,
+            &sell_token,
+            &buy_token,
+        )
+        .unwrap();
+        assert!(inverse.consumed_in <= evidence.requested_input);
+        assert_eq!(inverse.next_pool, *observed);
+        check_http(
+            &api,
+            Quote {
+                sell: sell_token,
+                buy: buy_token,
+                amount_in: evidence.requested_input,
+                amount_out: trade.amount_out,
+            },
+        )
+        .await;
     }
 }
 
@@ -256,6 +281,14 @@ async fn check_mainnet_quotes(
         rate.observed_rate = Amount::zero();
         assert!(invalid.validate().is_err());
     }
+    let api = mainnet_api(snapshot);
+    assert_eq!(evidence.quotes.len(), 8);
+    for quote in evidence.quotes {
+        check_http(&api, quote).await;
+    }
+}
+
+fn mainnet_api(snapshot: xone_domain::Snapshot) -> Api {
     let mut config = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
         "dex-router",
@@ -274,34 +307,35 @@ async fn check_mainnet_quotes(
     config.config.routing.max_splits = 1;
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
-    assert_eq!(evidence.quotes.len(), 8);
-    for quote in evidence.quotes {
-        let request = json!({
-            "chainKey": "evm:1", "kind": "EXACT_IN", "sellToken": quote.sell,
-            "buyToken": quote.buy, "sellAmount": quote.amount_in,
-            "slippageBps": 0, "verification": "FAST", "constraints": {"maxHops": 1}
-        });
-        let response = api
-            .handler()
-            .oneshot(
-                Request::post("/v1/quote")
-                    .header("authorization", format!("Bearer {}", api.config.token))
-                    .header("content-type", "application/json")
-                    .body(Body::from(request.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 8 << 20).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        if quote.amount_out == Amount::zero() {
-            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-            assert_eq!(body["error"], "NO_ROUTE");
-        } else {
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["estimateOnly"], true);
-            assert_eq!(body["grossBuyAmount"], json!(quote.amount_out));
-        }
+    api
+}
+
+async fn check_http(api: &Api, quote: Quote) {
+    let request = json!({
+        "chainKey": "evm:1", "kind": "EXACT_IN", "sellToken": quote.sell,
+        "buyToken": quote.buy, "sellAmount": quote.amount_in,
+        "slippageBps": 0, "verification": "FAST", "constraints": {"maxHops": 1}
+    });
+    let response = api
+        .handler()
+        .oneshot(
+            Request::post("/v1/quote")
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .header("content-type", "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    if quote.amount_out == Amount::zero() {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "NO_ROUTE");
+    } else {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["estimateOnly"], true);
+        assert_eq!(body["grossBuyAmount"], json!(quote.amount_out));
     }
 }

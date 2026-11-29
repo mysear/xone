@@ -20,6 +20,7 @@ fn state(v: &Value) -> NgOracleState {
     NgOracleState {
         stored_balances: amounts(&v["stored_balances"]),
         live_balances: Vec::new(),
+        stlink_shares: None,
         admin_balances: amounts(&v["admin_balances"]),
         last_prices_packed: amounts(&v["last_prices_packed"]),
         last_d_packed: amount(&v["last_d_packed"]),

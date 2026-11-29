@@ -10,6 +10,16 @@ import (
 const CurveNGErc4626Adapter = "curve-stableswap-ng/3332cd44-erc4626-1"
 const CurveNGOracleAdapter = "curve-stableswap-ng/3332cd44-oracle-1"
 const CurveNGRebasingAdapter = "curve-stableswap-ng/3332cd44-rebasing-1"
+const CurveNGStLinkAdapter = "curve-stableswap-ng/3332cd44-stlink-1"
+const CurveNGStLinkToken = "0xb8b295df2cd735b15be5eb419517aa626fc43cd5"
+const CurveNGStLinkProxySHA256 = "3cc5e539eb61133fec38655ae3f55d8e1f944fce2cbc02e151972cf9c9880545"
+
+type CurveNGStLinkShares struct {
+	TokenIndex  uint32 `json:"token_index"`
+	PoolShares  Amount `json:"pool_shares"`
+	TotalShares Amount `json:"total_shares"`
+	TotalStaked Amount `json:"total_staked"`
+}
 
 type CurveNGOracleRate struct {
 	TokenIndex         uint32 `json:"token_index"`
@@ -87,6 +97,7 @@ type CurveNGState struct {
 	OracleRates          []CurveNGOracleRate  `json:"oracle_rates,omitempty"`
 	RebasingTokenIndices []uint32             `json:"rebasing_token_indices,omitempty"`
 	LiveBalances         []Amount             `json:"live_balances,omitempty"`
+	StLinkShares         *CurveNGStLinkShares `json:"stlink_shares,omitempty"`
 }
 
 func (p Pool) validateCurveNG() error {
@@ -99,7 +110,11 @@ func (p Pool) validateCurveNG() error {
 	if n < 2 || n > 8 || len(s.Weights) != 0 || s.Vault != "" || s.VaultCodeSHA256 != "" || s.PoolID != "" || len(g.StoredBalances) != n || len(g.AdminBalances) != n || len(g.LastPricesPacked) != n-1 || g.MAExpTime == 0 || g.DMaTime == 0 || g.Timestamp == 0 || g.Timestamp > ^uint64(0)/1000 || !strings.HasPrefix(g.BlockHash, "0x") || len(g.BlockHash) != 66 || !validDigest(g.BlockHash[2:]) || strings.Trim(g.BlockHash[2:], "0") == "" {
 		return errors.New("CURVE_NG_PARAMETERS")
 	}
-	rebasing := p.AdapterVersion == CurveNGRebasingAdapter
+	stlink := p.AdapterVersion == CurveNGStLinkAdapter
+	rebasing := p.AdapterVersion == CurveNGRebasingAdapter || stlink
+	if stlink != (g.StLinkShares != nil) {
+		return errors.New("CURVE_NG_STLINK_PROFILE")
+	}
 	if rebasing != (len(g.RebasingTokenIndices) > 0) || (rebasing && len(g.LiveBalances) != n) || (!rebasing && len(g.LiveBalances) != 0) {
 		return errors.New("CURVE_NG_REBASE_PROFILE")
 	}
@@ -115,6 +130,30 @@ func (p Pool) validateCurveNG() error {
 			return errors.New("CURVE_NG_REBASE_INDEX")
 		}
 		dynamic[index] = true
+	}
+	if stlink {
+		shares := g.StLinkShares
+		i := shares.TokenIndex
+		if p.ChainKey != "evm:1" || i >= uint32(n) || !dynamic[i] || s.Assets[i].Token != CurveNGStLinkToken || s.Assets[i].CodeSHA256 != CurveNGStLinkProxySHA256 {
+			return errors.New("CURVE_NG_STLINK_IDENTITY")
+		}
+		poolShares, poolErr := ParseAmount(string(shares.PoolShares))
+		totalShares, totalErr := ParseAmount(string(shares.TotalShares))
+		staked, stakeErr := ParseAmount(string(shares.TotalStaked))
+		if poolErr != nil || totalErr != nil || stakeErr != nil || totalShares == "0" || staked == "0" || poolShares.Big().Cmp(totalShares.Big()) > 0 {
+			return errors.New("CURVE_NG_STLINK_SHARES")
+		}
+		balance := new(big.Int).Mul(poolShares.Big(), staked.Big())
+		if balance.BitLen() > 256 {
+			return errors.New("CURVE_NG_STLINK_SHARES")
+		}
+		balance.Quo(balance, totalShares.Big())
+		if balance.Cmp(big.NewInt(100)) < 0 {
+			balance.SetUint64(0)
+		}
+		if Amount(balance.String()) != g.LiveBalances[i] {
+			return errors.New("CURVE_NG_STLINK_BALANCE")
+		}
 	}
 	for i, rate := range g.Erc4626Rates {
 		if rate.TokenIndex >= uint32(n) || dynamic[rate.TokenIndex] || (i > 0 && g.Erc4626Rates[i-1].TokenIndex >= rate.TokenIndex) ||

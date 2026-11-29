@@ -6,6 +6,38 @@ use serde::{Deserialize, Serialize};
 pub const ERC4626_ADAPTER: &str = "curve-stableswap-ng/3332cd44-erc4626-1";
 pub const ORACLE_ADAPTER: &str = "curve-stableswap-ng/3332cd44-oracle-1";
 pub const REBASING_ADAPTER: &str = "curve-stableswap-ng/3332cd44-rebasing-1";
+pub const STLINK_ADAPTER: &str = "curve-stableswap-ng/3332cd44-stlink-1";
+const STLINK_TOKEN: &str = "0xb8b295df2cd735b15be5eb419517aa626fc43cd5";
+const STLINK_PROXY_SHA256: &str =
+    "3cc5e539eb61133fec38655ae3f55d8e1f944fce2cbc02e151972cf9c9880545";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StlinkShares {
+    pub token_index: u32,
+    pub pool_shares: Amount,
+    pub total_shares: Amount,
+    pub total_staked: Amount,
+}
+
+impl StlinkShares {
+    pub fn balance(&self) -> Result<Amount> {
+        if self.total_shares.0.bits() == 0
+            || self.total_shares.0.bits() > 256
+            || self.total_staked.0.bits() == 0
+            || self.total_staked.0.bits() > 256
+            || self.pool_shares > self.total_shares
+        {
+            return Err(err("CURVE_NG_STLINK_SHARES"));
+        }
+        let product = Amount::checked(&self.pool_shares.0 * &self.total_staked.0)?;
+        let balance = product.0 / &self.total_shares.0;
+        if balance < BigUint::from(100u8) {
+            return Ok(Amount::zero());
+        }
+        Amount::checked(balance)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +123,8 @@ pub struct CurveNGState {
     pub rebasing_token_indices: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_balances: Vec<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stlink_shares: Option<StlinkShares>,
 }
 impl Pool {
     pub(crate) fn validate_curve_ng(&self) -> Result<()> {
@@ -123,7 +157,11 @@ impl Pool {
         {
             return Err(err("CURVE_NG_PARAMETERS"));
         }
-        let rebasing = self.adapter_version == REBASING_ADAPTER;
+        let stlink = self.adapter_version == STLINK_ADAPTER;
+        let rebasing = self.adapter_version == REBASING_ADAPTER || stlink;
+        if stlink != g.stlink_shares.is_some() {
+            return Err(err("CURVE_NG_STLINK_PROFILE"));
+        }
         if rebasing == g.rebasing_token_indices.is_empty()
             || (rebasing && g.live_balances.len() != n)
             || (!rebasing && !g.live_balances.is_empty())
@@ -149,6 +187,20 @@ impl Pool {
             }
             dynamic[index as usize] = true;
             previous = Some(index);
+        }
+        if let Some(shares) = &g.stlink_shares {
+            let i = shares.token_index as usize;
+            if self.chain_key != "evm:1"
+                || i >= n
+                || !dynamic[i]
+                || s.assets[i].token != STLINK_TOKEN
+                || s.assets[i].code_sha256 != STLINK_PROXY_SHA256
+            {
+                return Err(err("CURVE_NG_STLINK_IDENTITY"));
+            }
+            if shares.balance()? != g.live_balances[i] {
+                return Err(err("CURVE_NG_STLINK_BALANCE"));
+            }
         }
         previous = None;
         for rate in &g.erc4626_rates {
@@ -317,6 +369,18 @@ impl CurveNGState {
             oracle_rates,
             rebasing_token_indices: self.rebasing_token_indices.clone(),
             live_balances: values(&self.live_balances)?,
+            stlink_shares: self
+                .stlink_shares
+                .as_ref()
+                .map(|shares| {
+                    Ok(wire::CurveNgStlinkShares {
+                        token_index: Some(shares.token_index),
+                        pool_shares: amount(&shares.pool_shares)?,
+                        total_shares: amount(&shares.total_shares)?,
+                        total_staked: amount(&shares.total_staked)?,
+                    })
+                })
+                .transpose()?,
         })
     }
     pub fn from_proto(s: wire::CurveNgState) -> Result<Self> {
@@ -383,6 +447,19 @@ impl CurveNGState {
             oracle_rates,
             rebasing_token_indices: s.rebasing_token_indices,
             live_balances: values(s.live_balances)?,
+            stlink_shares: s
+                .stlink_shares
+                .map(|shares| {
+                    Ok(StlinkShares {
+                        token_index: shares
+                            .token_index
+                            .ok_or_else(|| err("CURVE_NG_STLINK_WIRE"))?,
+                        pool_shares: amount(shares.pool_shares)?,
+                        total_shares: amount(shares.total_shares)?,
+                        total_staked: amount(shares.total_staked)?,
+                    })
+                })
+                .transpose()?,
         })
     }
 }
