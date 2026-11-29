@@ -621,7 +621,12 @@ managed-v2-breaker-final-check:
 managed-v2-breaker-acceptance:
 	PATH="$(HOME)/.cargo/bin:/usr/local/bin:$$PATH" python3 tools/acceptance/managed_v2_breaker_acceptance.py
 
-.PHONY: r01-r04-foundation-test r01-r04-traceability-check
+.PHONY: r01-r04-foundation-test r01-r04-traceability-check r01-solana-bank-test
+r01_solana_bank_python ?= python3.11
+r01-solana-bank-test:
+	cd .. && $(r01_solana_bank_python) -B -m unittest discover -s integration/tools/acceptance/tests -p test_r01_public_catalog_solana_bank.py
+	cd .. && $(r01_solana_bank_python) -OO -B -m unittest discover -s integration/tools/acceptance/tests -p test_r01_public_catalog_solana_bank.py
+
 r01-r04-foundation-test:
 	cd ../chain-parser-go && go build -trimpath -o bin/source-evidence ./cmd/source-evidence
 	cd ../chain-parser-go && go test -race ./internal/provenance ./internal/bootstrap ./internal/rpc ./internal/ingest ./internal/service ./internal/reducer ./internal/config

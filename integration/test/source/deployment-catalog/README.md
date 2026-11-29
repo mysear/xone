@@ -403,8 +403,8 @@ python3.11 integration/tools/acceptance/r01_public_catalog_exact_replay.py
 从仓库根执行。Python 3、Node、原 provenance CLI 和本项目既有公共 reference 依赖是本地工具前提；所有网络采集与运行验收分开。Node 库为原 reference 已使用的 `ethers@5.8.0`、`ganache@7.9.2`、`solc@0.8.19` wrapper，不要求外部服务。编译器 cache 丢失时，`sources.py restore` 仅从固定官方 solc URL 下载并核对独立保留的官方 build list／SHA-256，不改变服务配置。
 
 ```sh
-python3 -m unittest discover -s integration/tools/acceptance/tests -p 'test_r01_public_catalog*.py'
-python3 -OO -m unittest discover -s integration/tools/acceptance/tests -p 'test_r01_public_catalog*.py'
+python3.11 -m unittest discover -s integration/tools/acceptance/tests -p 'test_r01_public_catalog*.py'
+python3.11 -OO -m unittest discover -s integration/tools/acceptance/tests -p 'test_r01_public_catalog*.py'
 
 # 仅目录／原始绑定校验，exit 0 不声明资格。
 python3 integration/tools/acceptance/r01_public_catalog.py

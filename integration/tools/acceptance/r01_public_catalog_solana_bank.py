@@ -41,6 +41,8 @@ def verify_runtime_lock(lock):
 
 @lru_cache(maxsize=1)
 def native_imports():
+    require(sys.implementation.name == 'cpython' and sys.version_info >= (3, 10),
+            'native-runtime-requires-cpython-3.10-or-newer')
     verify_runtime_lock(json.loads((BASE/'solana-rebuild/runtime-lock.json').read_text()))
     if DEPS.is_dir():sys.path.insert(0,str(DEPS))
     from solders.litesvm import LiteSVM
