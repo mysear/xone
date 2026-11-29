@@ -222,6 +222,33 @@ class PublicWindow(unittest.TestCase):
             self.assertIn('latest-parser-error', message)
             self.assertNotIn('old-event', message)
 
+    def test_capture_timeout_reports_committed_progress_and_finalized_target(self):
+        first, partial = snapshot(block(10), 1), snapshot(block(14), 5)
+        config = dict(chains=[dict(key='evm:56', rpc_urls=['https://one.example', 'https://two.example'],
+                                   native_proof=dict(max_lookahead=8))],
+                      state=dict(path='/private/state'), journal=dict(raw_evidence={}),
+                      startup=dict(max_tail_blocks=64, max_baseline_age_ms=1000))
+
+        @contextmanager
+        def owner(*_):
+            process = Mock()
+            process.poll.return_value = None
+            read = Mock(side_effect=[first, partial])
+            yield process, read, BytesIO(b'parser-log\n')
+
+        def scan(heads):
+            heads.finalized[24] = []
+
+        with patch('public_evm_window.owner_process', owner), patch('public_evm_window.check_snapshot'), \
+                patch.object(FinalizedObservations, 'scan', new=scan), \
+                patch.object(FinalizedObservations, 'find', side_effect=[[True], None]), \
+                patch('public_evm_window.time.monotonic', side_effect=[0, 1, 1, 2, 32]), \
+                patch('public_evm_window.time.sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'continuous journal incomplete') as raised:
+                capture(Path('parser'), config, {}, Path('/private'), 8, 30)
+        self.assertIn('start_height=10 height=14 generation=1 commits=4 minimum_commits=8', str(raised.exception))
+        self.assertIn('highest_finalized_height=24 current_finalized_witness=False', str(raised.exception))
+
     def test_bsc_swap_witness_compares_all_event_amounts_and_rejects_foreign_logs(self):
         pool, token0, token1 = ('0x' + value * 40 for value in ('a', 'b', 'c'))
         probe = dict(pool=pool, token0=token0, token1=token1, protocol='pancake-v2')

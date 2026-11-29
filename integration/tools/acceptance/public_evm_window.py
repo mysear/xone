@@ -175,6 +175,7 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
     witness = state_witness(chain)
     path = f"/internal/chains/{chain['key']}"
     first = None
+    current = None
     checked_sequence = 0
     with owner_process(binary, config, directory) as (process, read, log):
         archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
@@ -216,8 +217,20 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                             for block in (record.get('normalized_facts') or {}).get('blocks', [])):
                         return first, current, records, first_check
             time.sleep(0.6)
-        phase = 'startup' if first is None else 'continuous journal'
-        raise RuntimeError(f"public EVM {phase} incomplete (exit {process.poll()}) {parser_log_tail(log)}")
+        if current is None:
+            raise RuntimeError(f"public EVM startup incomplete (exit {process.poll()}) {parser_log_tail(log)}")
+        heads.scan()
+        start, observed = first['reference'], current['reference']
+        height = observed['block']['number_or_slot']
+        commits = observed['journal_seq'] - start['journal_seq']
+        newest_finalized = max(heads.finalized, default=None)
+        raise RuntimeError(
+            f"public EVM continuous journal incomplete (exit {process.poll()}) "
+            f"start_height={start['block']['number_or_slot']} height={height} "
+            f"generation={observed['online_generation']} commits={commits} minimum_commits={minimum} "
+            f"highest_finalized_height={newest_finalized} current_finalized_witness={heads.find(current) is not None} "
+            f"{parser_log_tail(log)}"
+        )
 
 
 def verify_replay(decoded, first, last, records, staged):
