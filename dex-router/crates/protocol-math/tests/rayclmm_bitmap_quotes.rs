@@ -47,6 +47,8 @@ fn boundary_pool(index: i32, mode: u32) -> Pool {
     let key = bs58::decode(&pool.pool_id).into_vec().unwrap();
     let state = pool.raydium_clmm.as_mut().unwrap();
     state.collect_fee_on = mode;
+    // The fixed input is sized to cross an array at some of these prices.
+    state.liquidity = amount(1_000_000_000);
     state.tick_spacing = 1;
     state.tick_current = index * 60 + 30;
     state.sqrt_price_x64 = Amount(sqrt_price_from_tick(state.tick_current).unwrap());
