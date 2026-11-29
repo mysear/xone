@@ -19,31 +19,51 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+type minedEVMAccount struct {
+	Balance *hexutil.Big                `json:"balance"`
+	Nonce   uint64                      `json:"nonce"`
+	Code    hexutil.Bytes               `json:"code"`
+	Storage map[common.Hash]common.Hash `json:"storage"`
+}
+
 func replayCurveNGMinedEVM(t *testing.T, ctx context.Context, archive, tracer *rpc.Client, block RawBlock, receipts []Receipt, mined Receipt) {
 	t.Helper()
 	var header types.Header
 	if err := archive.Call(ctx, "eth_getBlockByHash", []any{block.Hash, false}, &header); err != nil {
 		t.Fatal(err)
 	}
-	if header.Hash() != common.HexToHash(block.Hash) || header.ExcessBlobGas == nil || header.BaseFee == nil || header.Difficulty.Sign() != 0 {
-		t.Fatal("unexpected execution header")
-	}
 	var wire hexutil.Bytes
 	if err := archive.Call(ctx, "eth_getRawTransactionByHash", []any{mined.TxHash}, &wire); err != nil {
 		t.Fatal(err)
+	}
+	var prestate map[common.Address]minedEVMAccount
+	if err := tracer.Call(ctx, "debug_traceTransaction", []any{mined.TxHash, map[string]string{"tracer": "prestateTracer"}}, &prestate); err != nil {
+		t.Fatal(err)
+	}
+	replayMinedEthereumTransaction(t, &header, wire, prestate, block, receipts, mined)
+}
+
+func replayMinedEthereumTransaction(t *testing.T, header *types.Header, wire []byte, prestate map[common.Address]minedEVMAccount,
+	block RawBlock, receipts []Receipt, mined Receipt) {
+	t.Helper()
+	if header.Hash() != common.HexToHash(block.Hash) || header.ExcessBlobGas == nil || header.BaseFee == nil || header.Difficulty.Sign() != 0 {
+		t.Fatal("unexpected execution header")
 	}
 	var tx types.Transaction
 	if err := tx.UnmarshalBinary(wire); err != nil {
 		t.Fatal(err)
 	}
 	index, err := canonicalIndex(mined.TxIndex)
-	if err != nil || index == 0 || index >= uint64(len(receipts)) || index >= uint64(len(block.Transactions)) ||
+	if err != nil || index >= uint64(len(receipts)) || index >= uint64(len(block.Transactions)) ||
 		block.Transactions[index] != mined.TxHash || tx.Hash() != common.HexToHash(mined.TxHash) || tx.Type() != types.DynamicFeeTxType {
 		t.Fatal("unexpected transaction position or identity")
 	}
-	usedGas, err := canonicalIndex(receipts[index-1].CumulativeGasUsed)
-	if err != nil || usedGas >= header.GasLimit {
-		t.Fatal("invalid gas usage before transaction")
+	var usedGas uint64
+	if index > 0 {
+		usedGas, err = canonicalIndex(receipts[index-1].CumulativeGasUsed)
+		if err != nil || usedGas >= header.GasLimit {
+			t.Fatal("invalid gas usage before transaction")
+		}
 	}
 	gasBefore := usedGas
 	chain := params.MainnetChainConfig
@@ -52,16 +72,6 @@ func replayCurveNGMinedEVM(t *testing.T, ctx context.Context, archive, tracer *r
 		t.Fatal(err)
 	}
 
-	type account struct {
-		Balance *hexutil.Big                `json:"balance"`
-		Nonce   uint64                      `json:"nonce"`
-		Code    hexutil.Bytes               `json:"code"`
-		Storage map[common.Hash]common.Hash `json:"storage"`
-	}
-	var prestate map[common.Address]account
-	if err := tracer.Call(ctx, "debug_traceTransaction", []any{mined.TxHash, map[string]string{"tracer": "prestateTracer"}}, &prestate); err != nil {
-		t.Fatal(err)
-	}
 	if prestate[message.From].Balance == nil || prestate[header.Coinbase].Balance == nil {
 		t.Fatal("missing pre-transaction fee accounts")
 	}
@@ -96,7 +106,7 @@ func replayCurveNGMinedEVM(t *testing.T, ctx context.Context, archive, tracer *r
 		},
 		Coinbase: header.Coinbase, BlockNumber: header.Number, Time: header.Time,
 		Difficulty: header.Difficulty, BaseFee: header.BaseFee, GasLimit: header.GasLimit,
-		BlobBaseFee: eip4844.CalcBlobFee(chain, &header), Random: &header.MixDigest,
+		BlobBaseFee: eip4844.CalcBlobFee(chain, header), Random: &header.MixDigest,
 	}
 	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, opcode byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, err error) {
 		if err != nil || (vm.OpCode(opcode) != vm.SLOAD && vm.OpCode(opcode) != vm.SSTORE) {
