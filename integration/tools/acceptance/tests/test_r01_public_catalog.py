@@ -12,10 +12,7 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-spec = importlib.util.spec_from_file_location('r01_public_catalog', TOOLS / 'r01_public_catalog.py')
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
+import r01_public_catalog as m
 
 class CatalogTests(unittest.TestCase):
     def test_missing_catalog_is_explicit_failure(self):

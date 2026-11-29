@@ -272,7 +272,12 @@ func isolatedRPCWait(t *testing.T, done <-chan struct{}, reason string) {
 
 func isolatedRPCArrival(t *testing.T, gate *isolatedRPCGate) {
 	t.Helper()
-	isolatedRPCWait(t, gate.arrivals, "normal RPC never reached the provider gate")
+	// The request can follow several durable raw writes during startup.
+	select {
+	case <-gate.arrivals:
+	case <-time.After(8 * time.Second):
+		t.Fatal("normal RPC never reached the provider gate")
+	}
 }
 
 func isolatedRPCBaseline(t *testing.T, s *Service, key string) (int, domain.Snapshot) {
