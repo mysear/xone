@@ -366,6 +366,43 @@ def replay(binary, directory, config, chain, first, last, records):
     return report
 
 
+def replay_report(binary, directory, config, chain, online):
+    result = replay(binary, directory, config, chain, online['first'], online['last'], online['records'])
+    result['pool_checks'] = online['pool_checks']
+    result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']
+    result['max_tail_blocks'] = config['startup']['max_tail_blocks']
+    result['block_stage_workers'] = chain.get('block_stage_workers', 2)
+    if 'swap_witness' in online:
+        require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
+        result['swap_witness'] = online['swap_witness']
+    return result
+
+
+def replay_retained(binary, directory, target, minimum, require_swaps):
+    config_path = directory / 'config-dev.yaml'
+    require(config_path.stat().st_size <= 1 << 20, 'PUBLIC_WINDOW_CONFIG_FILE_BUDGET')
+    config = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
+    chain, = config['chains']
+    require(chain['key'] == target['chain_key'] and len(set(chain['rpc_urls'])) == 2
+            and all(url.startswith('https://') for url in chain['rpc_urls']) and not chain.get('proof_rpc_url'),
+            'PUBLIC_WINDOW_RETAINED_SCOPE')
+    config['state']['path'] = str(directory / 'state')
+    online_path = directory / 'online-window.json'
+    require(online_path.stat().st_size <= 512 << 20, 'PUBLIC_WINDOW_JOURNAL_FILE_BUDGET')
+    with online_path.open() as data:
+        online = json.load(data, object_pairs_hook=pairs)
+    first, last, records = online['first'], online['last'], online['records']
+    require(2 <= minimum <= len(records) - 1 <= config['startup']['max_tail_blocks'], 'PUBLIC_WINDOW_TAIL_BOUND')
+    verify_journal(first, last, records, minimum)
+    first_check, last_check = online['pool_checks']
+    for check, snapshot in ((first_check, first), (last_check, last)):
+        require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key'],
+                'PUBLIC_WINDOW_RETAINED_WITNESS')
+    require(not require_swaps or 'swap_witness' in online, 'PUBLIC_WINDOW_SWAP_WITNESS_REQUIRED')
+    with tempfile.TemporaryDirectory(prefix='xone-public-evm-replay-') as workspace:
+        return replay_report(binary, Path(workspace), config, chain, online)
+
+
 def main(argv=None):
     targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']
     eligible = [name for name, target in targets.items() if target['family'] == 'evm' and 'public_pool_probe' in target]
@@ -380,8 +417,11 @@ def main(argv=None):
                         help='override the owner catch-up limit for this capture and replay')
     parser.add_argument('--block-stage-workers', type=int, choices=range(1, 5),
                         help='override the owner staging concurrency for this capture')
-    parser.add_argument('--capture-directory', type=Path,
-                        help='retain the online journal and raw evidence in a new private directory')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--capture-directory', type=Path,
+                      help='retain the online journal and raw evidence in a new private directory')
+    mode.add_argument('--replay-directory', type=Path,
+                      help='replay a retained online window without contacting upstream RPC')
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     args = parser.parse_args(argv)
@@ -389,6 +429,14 @@ def main(argv=None):
         parser.error('--require-swaps requires the pinned BSC Pancake V2 scope')
     target = targets[args.chain]
     try:
+        if args.replay_directory is not None:
+            if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
+                                                    args.block_stage_workers)):
+                parser.error('--replay-directory uses the retained capture configuration')
+            result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
+                                     target, args.commits, args.require_swaps)
+            print(json.dumps(result), flush=True)
+            return 0
         config, chain = config_for(target)
         if args.max_finalized_age_seconds is not None:
             if not 1 <= args.max_finalized_age_seconds <= 315360000:
@@ -414,21 +462,13 @@ def main(argv=None):
             witness = state_witness(chain)
             last_check = check_snapshot(target, witness, last, config['startup']['max_baseline_age_ms'],
                                         verify_v3_ticks=True)
-            swaps = witness_bsc_swaps(target, records) if args.require_swaps else None
+            online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
+            if args.require_swaps:
+                online['swap_witness'] = witness_bsc_swaps(target, records)
             if retained is not None:
-                online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
-                if swaps is not None:
-                    online['swap_witness'] = swaps
                 with (directory / 'online-window.json').open('x') as output:
                     json.dump(online, output)
-            result = replay(args.replay_binary.resolve(), directory, config, chain, first, last, records)
-            result['pool_checks'] = [first_check, last_check]
-            result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']
-            result['max_tail_blocks'] = config['startup']['max_tail_blocks']
-            result['block_stage_workers'] = chain.get('block_stage_workers', 2)
-            if swaps is not None:
-                require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
-                result['swap_witness'] = swaps
+            result = replay_report(args.replay_binary.resolve(), directory, config, chain, online)
             print(json.dumps(result), flush=True)
     except (KeyError, TypeError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'{args.chain} public EVM window FAILED {error}', file=sys.stderr, flush=True)

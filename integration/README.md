@@ -62,6 +62,8 @@ make -C integration test
 
 用 `--capture-directory` 指定一个新目录可留存原始响应、Pebble 和 `online-window.json`。在线首末池状态核对完成后，工具先写入快照和连续 journal，再执行离线回放。该目录在回放失败后仍可用于复验。
 
+对已有采集目录使用 `--replay-directory` 可直接重新执行离线验收。指定与采集一致的 `--chain`，追赶和采集参数沿用留存配置。回放验证首末见证引用和完整 journal，在新临时目录通过两个本机端点读取原始归档。
+
 V3 连续窗口在首末固定高度逐项复核 tick spacing、bitmap 和初始化 tick 的流动性。OP Mainnet 与 Base 优先用独立的官方 RPC 和 Tenderly 查询各自的池状态。报告记录实际响应的来源及核验后的池数据。
 
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。

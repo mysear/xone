@@ -76,6 +76,41 @@ class PublicWindow(unittest.TestCase):
             self.assertEqual(stored, dict(first=first, last=last, records=records, pool_checks=[first_check, last_check]))
             self.assertEqual(retained.stat().st_mode & 0o077, 0)
 
+    def test_replay_retained_window_never_starts_an_owner_or_checks_upstream(self):
+        snapshots = [snapshot(block(height), seq) for seq, height in enumerate(range(10, 14), 1)]
+        first, last = snapshots[0], snapshots[-1]
+        records = [dict(reference=snap['reference'], pools=snap['pools'], payload_hash='a' * 64,
+                        kind='ONLINE_BASELINE_COMMIT' if seq == 1 else 'BLOCK_COMMIT', record_id=f'evm:56/1/{seq}')
+                   for seq, snap in enumerate(snapshots, 1)]
+        checks = [dict(block=snap['reference']['block']) for snap in (first, last)]
+        online = dict(first=first, last=last, records=records, pool_checks=checks)
+        old_config = dict(chains=[dict(key='evm:56', rpc_urls=['https://one.example', 'https://two.example'])],
+                          state=dict(path='/old/state'), startup=dict(max_tail_blocks=8, max_baseline_age_ms=2400000))
+        with tempfile.TemporaryDirectory() as tmp:
+            retained = Path(tmp).resolve()
+            (retained / 'config-dev.yaml').write_text(json.dumps(old_config))
+            (retained / 'online-window.json').write_text(json.dumps(online))
+            (retained / 'offline-config.yaml').write_text('existing replay output')
+            output = StringIO()
+            with patch('public_evm_window.capture') as collect, patch('public_evm_window.check_snapshot') as check, \
+                    patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(output):
+                self.assertEqual(main(['--replay-directory', tmp]), 0)
+                collect.assert_not_called()
+                check.assert_not_called()
+                _, workspace, config, chain, *window = replay.call_args.args
+                self.assertNotEqual(workspace, retained)
+                self.assertEqual(config['state']['path'], str(retained / 'state'))
+                self.assertEqual(chain, old_config['chains'][0])
+                self.assertEqual(window, [first, last, records])
+                self.assertEqual(json.loads(output.getvalue())['pool_checks'], checks)
+                self.assertEqual((retained / 'offline-config.yaml').read_text(), 'existing replay output')
+                checks[1]['block'] = checks[0]['block']
+                (retained / 'online-window.json').write_text(json.dumps(online))
+                with redirect_stderr(StringIO()) as errors:
+                    self.assertEqual(main(['--replay-directory', tmp]), 1)
+                self.assertIn('PUBLIC_WINDOW_RETAINED_WITNESS', errors.getvalue())
+                replay.assert_called_once()
+
     def test_capture_order_retains_nanoseconds_and_requires_utc(self):
         prefix = '2026-11-23T05:00:00'
         times = [capture_time_key(prefix + suffix) for suffix in ('Z', '.000000001Z', '.000000002Z', '.1Z')]
