@@ -157,6 +157,13 @@ python3 integration/tools/acceptance/r01_public_catalog_evm_normal.py \
     --reverse-expected-amount 99899734307169
 ```
 
+同一区块的首笔历史主网交易经过该池成交 USDC → WETH。测试核对交易与回执承诺，从父区块状态根加载归档的 trie 节点，再执行系统调用和原签名交易。回放在进程内完成，消耗的 Gas 与历史回执一致。
+
+```sh
+cd chain-parser-go
+go test -race -count=1 -v ./internal/chain/evm -run '^TestUniswapV3MinedMainnetReverseSwap$'
+```
+
 同一固定块的源码归档 `evidence/ethereum-uniswap-source-26511767.tar.gz` 包含 10 份文件，SHA-256 为 `91e030d5ab89ac7838b6db0c96c1170c8fe34e72e6cb4236c48ad707429ecbc7`。V2 用 1.0.1 发布包的多文件编译输入，其中 Factory 使用 11 个源文件，Pair 使用 10 个。V3 用公开标准编译输入，Factory 和 Pool 分别绑定 1 个和 7 个编译器声明的 immutable。四个合约均对照原块状态根验证代码并逐字节匹配完整 runtime。
 
 ```sh

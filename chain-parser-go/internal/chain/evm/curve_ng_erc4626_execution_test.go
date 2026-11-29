@@ -40,10 +40,48 @@ func replayCurveNGMinedEVM(t *testing.T, ctx context.Context, archive, tracer *r
 	if err := tracer.Call(ctx, "debug_traceTransaction", []any{mined.TxHash, map[string]string{"tracer": "prestateTracer"}}, &prestate); err != nil {
 		t.Fatal(err)
 	}
-	replayMinedEthereumTransaction(t, &header, wire, prestate, block, receipts, mined)
+	if len(prestate) == 0 {
+		t.Fatal("missing pre-transaction trace")
+	}
+	db := newTracedMinedEVMState(t, prestate)
+	replayMinedEthereumTransaction(t, &header, wire, db, prestate, block, receipts, mined)
 }
 
-func replayMinedEthereumTransaction(t *testing.T, header *types.Header, wire []byte, prestate map[common.Address]minedEVMAccount,
+func newTracedMinedEVMState(t *testing.T, prestate map[common.Address]minedEVMAccount) *state.StateDB {
+	t.Helper()
+	db := newMinedEVMState(t, types.EmptyRootHash, state.NewDatabaseForTesting())
+	for address, account := range prestate {
+		if account.Balance == nil {
+			t.Fatalf("missing prestate balance for %s", address)
+		}
+		balance, overflow := uint256.FromBig((*big.Int)(account.Balance))
+		if overflow || account.Balance.ToInt().Sign() < 0 {
+			t.Fatalf("invalid prestate balance for %s", address)
+		}
+		db.SetBalance(address, balance, tracing.BalanceChangeUnspecified)
+		db.SetNonce(address, account.Nonce, tracing.NonceChangeUnspecified)
+		if len(account.Code) != 0 {
+			db.SetCode(address, account.Code, tracing.CodeChangeUnspecified)
+		}
+		for slot, value := range account.Storage {
+			db.SetState(address, slot, value)
+		}
+	}
+	db.IntermediateRoot(true)
+	return db
+}
+
+func newMinedEVMState(t *testing.T, root common.Hash, database state.Database) *state.StateDB {
+	t.Helper()
+	db, err := state.New(root, database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// A nil prestate means db is anchored to the parent and needs the block's system calls.
+func replayMinedEthereumTransaction(t *testing.T, header *types.Header, wire []byte, db *state.StateDB, prestate map[common.Address]minedEVMAccount,
 	block RawBlock, receipts []Receipt, mined Receipt) {
 	t.Helper()
 	if header.Hash() != common.HexToHash(block.Hash) || header.ExcessBlobGas == nil || header.BaseFee == nil || header.Difficulty.Sign() != 0 {
@@ -72,32 +110,9 @@ func replayMinedEthereumTransaction(t *testing.T, header *types.Header, wire []b
 		t.Fatal(err)
 	}
 
-	if prestate[message.From].Balance == nil || prestate[header.Coinbase].Balance == nil {
+	if prestate != nil && (prestate[message.From].Balance == nil || prestate[header.Coinbase].Balance == nil) {
 		t.Fatal("missing pre-transaction fee accounts")
 	}
-	db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for address, account := range prestate {
-		if account.Balance == nil {
-			t.Fatalf("missing prestate balance for %s", address)
-		}
-		balance, overflow := uint256.FromBig((*big.Int)(account.Balance))
-		if overflow || account.Balance.ToInt().Sign() < 0 {
-			t.Fatalf("invalid prestate balance for %s", address)
-		}
-		db.SetBalance(address, balance, tracing.BalanceChangeUnspecified)
-		db.SetNonce(address, account.Nonce, tracing.NonceChangeUnspecified)
-		if len(account.Code) != 0 {
-			db.SetCode(address, account.Code, tracing.CodeChangeUnspecified)
-		}
-		for slot, value := range account.Storage {
-			db.SetState(address, slot, value)
-		}
-	}
-	db.IntermediateRoot(true)
-	db.SetTxContext(tx.Hash(), int(index))
 	environment := vm.BlockContext{
 		CanTransfer: core.CanTransfer, Transfer: core.Transfer,
 		GetHash: func(number uint64) common.Hash {
@@ -108,19 +123,22 @@ func replayMinedEthereumTransaction(t *testing.T, header *types.Header, wire []b
 		Difficulty: header.Difficulty, BaseFee: header.BaseFee, GasLimit: header.GasLimit,
 		BlobBaseFee: eip4844.CalcBlobFee(chain, header), Random: &header.MixDigest,
 	}
-	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, opcode byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, err error) {
-		if err != nil || (vm.OpCode(opcode) != vm.SLOAD && vm.OpCode(opcode) != vm.SSTORE) {
-			return
+	hooks := new(tracing.Hooks)
+	if prestate != nil {
+		hooks.OnOpcode = func(_ uint64, opcode byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, err error) {
+			if err != nil || (vm.OpCode(opcode) != vm.SLOAD && vm.OpCode(opcode) != vm.SSTORE) {
+				return
+			}
+			stack := scope.StackData()
+			if len(stack) == 0 {
+				t.Fatal("missing storage opcode argument")
+			}
+			slot := common.Hash(stack[len(stack)-1].Bytes32())
+			if _, present := prestate[scope.Address()].Storage[slot]; !present {
+				t.Fatalf("missing prestate slot %s for %s", slot, scope.Address())
+			}
 		}
-		stack := scope.StackData()
-		if len(stack) == 0 {
-			t.Fatal("missing storage opcode argument")
-		}
-		slot := common.Hash(stack[len(stack)-1].Bytes32())
-		if _, present := prestate[scope.Address()].Storage[slot]; !present {
-			t.Fatalf("missing prestate slot %s for %s", slot, scope.Address())
-		}
-	}}
+	}
 	payerDebit, beneficiaryCredit := new(big.Int), new(big.Int)
 	hooks.OnBalanceChange = func(address common.Address, before, after *big.Int, reason tracing.BalanceChangeReason) {
 		switch reason {
@@ -137,6 +155,21 @@ func replayMinedEthereumTransaction(t *testing.T, header *types.Header, wire []b
 		}
 	}
 	evm := vm.NewEVM(environment, state.NewHookedState(db, hooks), chain, vm.Config{Tracer: hooks})
+	if prestate == nil {
+		if index != 0 {
+			t.Fatal("parent-state replay requires the first transaction in the block")
+		}
+		if header.ParentBeaconRoot != nil {
+			core.ProcessBeaconBlockRoot(*header.ParentBeaconRoot, evm)
+		}
+		if chain.IsPrague(header.Number, header.Time) || chain.IsVerkle(header.Number, header.Time) {
+			core.ProcessParentBlockHash(header.ParentHash, evm)
+		}
+		if db.Error() != nil {
+			t.Fatalf("system-call state: %v", db.Error())
+		}
+	}
+	db.SetTxContext(tx.Hash(), int(index))
 	gasPool := new(core.GasPool).AddGas(header.GasLimit - gasBefore)
 	replayed, err := core.ApplyTransactionWithEVM(message, gasPool, db, header.Number, header.Hash(), header.Time, &tx, &usedGas, evm)
 	if err != nil || db.Error() != nil {
