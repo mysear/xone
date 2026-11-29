@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -130,13 +131,30 @@ func run() error {
 	base := flag.Uint64("first", 0, "first height")
 	last := flag.Uint64("last", 0, "last height")
 	providerFinalized := flag.Bool("provider-finalized", false, "decode a numbered window from a provider-finalized capture on loopback")
+	ancestry := flag.String("verify-finalized-ancestry", "", "verify an NDJSON header path between the two block references supplied on stdin")
 	flag.Parse()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if *ancestry != "" {
+		var bounds finalizedAncestryBounds
+		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 4097))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&bounds); err != nil {
+			return err
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			return errors.New("FINALIZED_ANCESTRY_BOUNDS")
+		}
+		report, err := verifyFinalizedAncestry(ctx, *ancestry, bounds)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(report)
+	}
 	cfg, err := config.Load(*path, "chain-parser-go")
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
 	if *providerFinalized {
 		window, err := replayProviderWindow(ctx, cfg, *base, *last)
 		if err != nil {

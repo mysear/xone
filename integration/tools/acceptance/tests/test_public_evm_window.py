@@ -114,6 +114,11 @@ class PublicWindow(unittest.TestCase):
                     self.assertEqual(main(['--replay-directory', tmp]), 1)
                 self.assertIn('PUBLIC_WINDOW_RETAINED_WITNESS', errors.getvalue())
                 replay.assert_called_once()
+                checks[1]['block'] = last['reference']['block']
+                online['finalized_ancestry_head'] = 'a' * 64
+                (retained / 'online-window.json').write_text(json.dumps(online))
+                self.assertEqual(main(['--replay-directory', tmp]), 0)
+                self.assertEqual(replay.call_args.kwargs['ancestry'], (retained / 'finalized-ancestry.ndjson', 'a' * 64))
 
     def test_capture_order_retains_nanoseconds_and_requires_utc(self):
         prefix = '2026-11-23T05:00:00'

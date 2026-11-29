@@ -340,11 +340,27 @@ def witness_bsc_swaps(target, records):
                 swaps_sha256=sha(canonical(verified).encode()))
 
 
-def replay(binary, directory, config, chain, first, last, records):
+def replay(binary, directory, config, chain, first, last, records, *, ancestry=None):
     archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
     heads = FinalizedObservations(archive, chain, config['journal']['raw_evidence'])
     heads.scan()
     begin, end = heads.find(first), heads.find(last)
+    ancestry_report = None
+    if ancestry is not None:
+        path, head_digest = ancestry
+        terminal = next((row for candidates in heads.finalized.values() for row in candidates
+                         if row['record_sha256'] == head_digest), None)
+        require(terminal is not None and end is None, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_WITNESS')
+        bounds = dict(first=last['reference']['block'], last=terminal['block'])
+        output = subprocess.run([str(binary), '--verify-finalized-ancestry', str(path)],
+                                input=json.dumps(bounds), capture_output=True, text=True, timeout=90)
+        if output.returncode:
+            raise ValueError(f'PUBLIC_WINDOW_FINALIZED_ANCESTRY {output.stderr[:240]}')
+        ancestry_report = json.loads(output.stdout, object_pairs_hook=pairs)
+        require(all(ancestry_report[key] == value for key, value in bounds.items())
+                and ancestry_report['headers'] == bounds['last']['number_or_slot'] - bounds['first']['number_or_slot'] + 1
+                and re.fullmatch('[0-9a-f]{64}', ancestry_report['sha256']), 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_RESULT')
+        end = [terminal]
     require(begin and end and capture_time_key(begin[0]['captured_at']) < capture_time_key(end[0]['captured_at']),
             'PUBLIC_WINDOW_FINALIZED_ORDER')
     pancake = chain['key'] == 'evm:56' and any(pool['protocol'] == 'pancake-v2' for pool in chain['pools'])
@@ -379,6 +395,8 @@ def replay(binary, directory, config, chain, first, last, records):
                   archive=dict(records=len(heads.files), bytes=heads.bytes),
                   providers=[dict(rpc=url, provider_id=source.source, requests=source.served,
                                   replayed_batches=source.served_batches) for url, source in zip(chain['rpc_urls'], sources.values())])
+    if ancestry_report is not None:
+        report['finalized']['last_ancestry'] = ancestry_report
     if history := decoded.get('history'):
         require(any(row['block'] == history['block'] and row['swap_count'] == history['swap_count'] > 0 for row in rows)
                 and all(re.fullmatch(r'[0-9a-f]{64}', history[key])
@@ -387,8 +405,9 @@ def replay(binary, directory, config, chain, first, last, records):
     return report
 
 
-def replay_report(binary, directory, config, chain, online):
-    result = replay(binary, directory, config, chain, online['first'], online['last'], online['records'])
+def replay_report(binary, directory, config, chain, online, *, ancestry=None):
+    args = (binary, directory, config, chain, online['first'], online['last'], online['records'])
+    result = replay(*args, ancestry=ancestry)
     result['pool_checks'] = online['pool_checks']
     result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']
     result['max_tail_blocks'] = config['startup']['max_tail_blocks']
@@ -420,8 +439,13 @@ def replay_retained(binary, directory, target, minimum, require_swaps):
         require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key'],
                 'PUBLIC_WINDOW_RETAINED_WITNESS')
     require(not require_swaps or 'swap_witness' in online, 'PUBLIC_WINDOW_SWAP_WITNESS_REQUIRED')
+    ancestry = None
+    if 'finalized_ancestry_head' in online:
+        digest = online['finalized_ancestry_head']
+        require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest), 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_WITNESS')
+        ancestry = directory / 'finalized-ancestry.ndjson', digest
     with tempfile.TemporaryDirectory(prefix='xone-public-evm-replay-') as workspace:
-        return replay_report(binary, Path(workspace), config, chain, online)
+        return replay_report(binary, Path(workspace), config, chain, online, ancestry=ancestry)
 
 
 def main(argv=None):
