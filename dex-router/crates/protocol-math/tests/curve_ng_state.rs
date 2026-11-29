@@ -91,10 +91,15 @@ fn rebasing_pool_uses_live_balances_and_preserves_untraded_stored_balances() {
 fn original_erc4626_sequential_exchanges_use_the_rate_at_each_snapshot() {
     use curve_ng::{stored_rates, RateSnapshot};
 
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../test/contracts/curve-ng-erc4626-state.json"
-    ))
-    .unwrap();
+    let fixture: Value = if let Some(path) = std::env::var_os("XONE_CURVE_NG_SIGNED_LOCAL_REPORT") {
+        serde_json::from_slice(&std::fs::read(path).expect("read signed local execution report"))
+            .expect("decode signed local execution report")
+    } else {
+        serde_json::from_str(include_str!(
+            "../../../test/contracts/curve-ng-erc4626-state.json"
+        ))
+        .unwrap()
+    };
     let pool = &fixture["pool"];
     let multipliers = amounts(&pool["rate_multipliers"]);
     let mut previous_state: Option<NgOracleState> = None;

@@ -14,7 +14,7 @@ const solc = require(path.join(modules, 'solc'));
 const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const unit = 10n ** 18n;
 
-async function generate(provider) {
+async function generate(provider, localSigner) {
   const pin = JSON.parse(fs.readFileSync(path.join(models, 'sources.json')))
     .find(entry => entry.local === 'ng/CurveStableSwapNG.vy');
   const source = path.join(models, pin.local);
@@ -111,6 +111,7 @@ async function generate(provider) {
     };
   }
   const steps = [];
+  const localExecutions = [];
   const exchange = 'exchange(int128,int128,uint256,uint256,address)';
   for (const [step, elapsed] of [0, 0, 1, 866, 866, 90000, 90001, 90001].entries()) {
     const i = step % tokens.length, j = (i + 1) % tokens.length;
@@ -129,7 +130,34 @@ async function generate(provider) {
     const sellerBefore = await tokens[i].balanceOf(owner);
     const buyerBefore = await tokens[j].balanceOf(owner);
     const output = String(await pool.callStatic[exchange](i, j, input, 0, owner));
-    const receipt = await (await pool[exchange](i, j, input, 0, owner)).wait();
+    let receipt;
+    if (localSigner) {
+      const data = pool.interface.encodeFunctionData(exchange, [i, j, input, 0, owner]);
+      const tx = await localSigner.populateTransaction({to: pool.address, data, type: 2});
+      const wire = await localSigner.signTransaction(tx);
+      const signed = ethers.utils.parseTransaction(wire);
+      if (signed.chainId !== 31337 || signed.from !== owner || signed.to !== pool.address ||
+          signed.data !== data || signed.nonce !== await provider.getTransactionCount(owner)) {
+        throw Error('Curve NG signed transaction does not bind local chain, sender and call');
+      }
+      const nativeBefore = await provider.getBalance(owner);
+      receipt = await (await provider.sendTransaction(wire)).wait();
+      const gasPaid = receipt.gasUsed.mul(receipt.effectiveGasPrice);
+      if (receipt.status !== 1 || receipt.transactionHash !== ethers.utils.keccak256(wire) ||
+          receipt.from !== owner || receipt.to !== pool.address ||
+          !nativeBefore.sub(await provider.getBalance(owner)).eq(gasPaid)) {
+        throw Error('Curve NG signed transaction receipt or gas charge differs');
+      }
+      localExecutions.push({
+        transaction_hash: receipt.transactionHash,
+        nonce: signed.nonce,
+        gas_used: receipt.gasUsed.toString(),
+        effective_gas_price: receipt.effectiveGasPrice.toString(),
+        gas_paid: gasPaid.toString(),
+      });
+    } else {
+      receipt = await (await pool[exchange](i, j, input, 0, owner)).wait();
+    }
     const mined = await provider.getBlock(receipt.blockNumber);
     const received = (await tokens[j].balanceOf(owner)).sub(buyerBefore).toString();
     const sent = sellerBefore.sub(await tokens[i].balanceOf(owner)).toString();
@@ -149,19 +177,28 @@ async function generate(provider) {
     schema_version: 1, source_pin: pin, compiler,
     pool: {coins: coinAddresses, rate_multipliers: multipliers.map(String), scale_factor: ['0', '0', '1000000000000']},
     steps,
+    ...(localSigner ? {local_execution: {chain_id: 31337, transactions: localExecutions}} : {}),
   };
 }
 
 async function main() {
+  const signedReport = process.env.XONE_CURVE_NG_SIGNED_LOCAL_REPORT;
+  const golden = path.join(root, 'dex-router/test/contracts/curve-ng-erc4626-state.json');
+  const output = signedReport ? path.resolve(signedReport) : golden;
+  if (signedReport && output === golden) throw Error('Use a separate output for local signed execution');
   const backend = ganache.provider({
     logging: {quiet: true},
-    chain: {hardfork: 'shanghai', time: new Date('2026-01-01T00:00:00Z')},
+    chain: {hardfork: 'shanghai', time: new Date('2026-01-01T00:00:00Z'),
+      ...(signedReport ? {chainId: 31337} : {})},
     miner: {timestampIncrement: 0},
     wallet: {deterministic: true},
   });
   try {
-    const fixture = await generate(new ethers.providers.Web3Provider(backend));
-    const output = path.join(root, 'dex-router/test/contracts/curve-ng-erc4626-state.json');
+    const provider = new ethers.providers.Web3Provider(backend);
+    const localSigner = signedReport
+      ? new ethers.Wallet(Object.values(backend.getInitialAccounts())[0].secretKey, provider)
+      : null;
+    const fixture = await generate(provider, localSigner);
     const temporary = output + '.tmp-' + process.pid;
     fs.writeFileSync(temporary, JSON.stringify(fixture, null, 2) + '\n');
     fs.renameSync(temporary, output);
