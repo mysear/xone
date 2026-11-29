@@ -532,6 +532,7 @@
 
 #### 当前迭代目标（R01 七链历史部署，2026-11-28）
 
+- 2026-11-29，从固定 SBF 证据重新生成 Meteora MM、订单 ExactIn、订单 ExactOut 和 Token-2022 四组验收向量，分别覆盖 70、96、192、120 组场景。三套工程的副本均与重新生成的字节一致，Rust Parser 6 项、Router 数学 5 项通过。干净检出的契约检查越过 Rust Parser 向量清单，继续报告 Router 另 16 组缺失向量。
 - 2026-11-29，在原 Avalanche 高度 99,661,976 回采 14 条公开 RPC 响应。Go 按原生格式重算到 99,661,982 的七个区块头，PublicNode 复核目标与结算区块头。常规 Go 读取使用结算状态根验证一笔回执，以及 USDC、WAVAX 两个账户、两份代码和六个存储槽。两个逻辑槽均在正常读取中映射到 Coreth 物理槽零。原始字节已入库并通过竞态回归。历史证据仍缺原 13 账户、32 槽的 `avalanche-07` 封存输入及聚合清单。
 - 入库七链联调启动脚本和额外 23 份回放输入。从独立检出展开留存归档，正常 Go Parser 和 Rust Router 发布 12 个可报价池。HTTP 正反例验证 Ethereum 跳数上限设为 1、2、3 时分别返回无路由、两跳、两跳。 [启动方式](frontend/README.md#七链固定区块联调)
 - Ethereum 在固定高度 26,511,767 加入 DAI/WETH Uniswap V2。独立证明、同块 Go 回执根与常规 Parser/Router 复演通过，原池与 Router 报价均为 165,074,215,811,127,810 个 DAI 最小单位。七链联调发布 12 个池。浏览器与 HTTP 实测留空地址时，100 USDC 经 WETH 两跳兑换 DAI，最大跳数为 1 时返回 `NO_ROUTE`。 [复验证据](integration/test/source/deployment-catalog/README.md#ethereum-daiweth-uniswap-v2-固定块报价)
