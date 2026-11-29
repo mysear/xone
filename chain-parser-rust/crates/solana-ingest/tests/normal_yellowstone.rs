@@ -535,11 +535,13 @@ async fn normal_public_grpc_publishes_only_complete_bank_then_revokes_and_restar
     h.send_block(&c3, 120, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
     let second: Value = baseline(&url).await.json().await.unwrap();
-    assert!(second["history_gaps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|g| g["reason"] == "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"));
+    assert_eq!(
+        second["history_gaps"],
+        json!([
+            {"from": 1, "to": 99, "reason": "HEAD_FIRST_CURRENT_BANK_BASELINE"},
+            {"from": 101, "to": 119, "reason": "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"}
+        ])
+    );
     let generation = second["reference"]["online_generation"].as_u64().unwrap();
     parser.close().await;
     http.close().await;
@@ -558,7 +560,14 @@ async fn normal_public_grpc_publishes_only_complete_bank_then_revokes_and_restar
     wait(&parser, |s| s.phase == "LIVE").await;
     let third: Value = baseline(&url).await.json().await.unwrap();
     assert!(third["reference"]["online_generation"].as_u64().unwrap() > generation);
-    assert!(third["history_gaps"].as_array().unwrap().len() >= 2);
+    assert_eq!(
+        third["history_gaps"],
+        json!([
+            {"from": 1, "to": 99, "reason": "HEAD_FIRST_CURRENT_BANK_BASELINE"},
+            {"from": 101, "to": 119, "reason": "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"},
+            {"from": 121, "to": 129, "reason": "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"}
+        ])
+    );
     parser.close().await;
     http.close().await;
     drop(parser);

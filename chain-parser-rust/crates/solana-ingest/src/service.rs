@@ -397,7 +397,12 @@ impl Parser {
                 {
                     snapshot.reference.canonical_epoch += 1;
                 }
-                if snapshot.reference.block.number_or_slot > old.block.number_or_slot + 1 {
+                // The stream assembler has already classified gaps in a
+                // certified scope snapshot against the source's bank proofs.
+                if scope.is_none()
+                    && snapshot.reference.block.number_or_slot
+                        > old.block.number_or_slot.saturating_add(1)
+                {
                     snapshot.history_gaps.push(Gap {
                         from: old.block.number_or_slot + 1,
                         to: snapshot.reference.block.number_or_slot - 1,
