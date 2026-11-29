@@ -138,3 +138,10 @@ historical replay evidence and does not claim live snapshot freshness.
 These are controlled local original-code executions, not evidence of an
 arbitrary live pool's deployment identity. A real pool still needs independently
 anchored code/source identity and original runtime/layout compatibility.
+
+Run `node integration/tools/ci/curve-ng-erc4626-golden.cjs` to regenerate
+`dex-router/test/contracts/curve-ng-erc4626-state.json`. The original pool
+exchanges 18-decimal shares of a controlled vault backed by a 6-decimal asset.
+Each of eight sequential swaps reads the rate after a change to
+`convertToAssets`, measures the actual token deltas, and captures the stored
+balances, admin balances, and oracle state for the Rust differential test.

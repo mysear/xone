@@ -31,6 +31,74 @@ fn state(v: &Value) -> NgOracleState {
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/curve-ng-state.json")).unwrap()
 }
+
+#[test]
+fn original_erc4626_sequential_exchanges_use_the_rate_at_each_snapshot() {
+    use curve_ng::{stored_rates, RateSnapshot};
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/curve-ng-erc4626-state.json"
+    ))
+    .unwrap();
+    let pool = &fixture["pool"];
+    let multipliers = amounts(&pool["rate_multipliers"]);
+    let mut previous_state: Option<NgOracleState> = None;
+    let mut previous_rate = None;
+    let mut share_input = false;
+    let mut share_output = false;
+    for row in fixture["steps"].as_array().unwrap() {
+        let rates = stored_rates(
+            &multipliers,
+            &[
+                RateSnapshot::Standard,
+                RateSnapshot::Standard,
+                RateSnapshot::Erc4626 {
+                    converted_assets: amount(&row["converted_assets"]),
+                    scale_factor: amount(&pool["scale_factor"][2]),
+                },
+            ],
+        )
+        .unwrap();
+        let current = state(&row["state"]);
+        if let Some(mut previous) = previous_state.take() {
+            previous.timestamp = current.timestamp;
+            assert_eq!(previous, current);
+        }
+        assert_eq!(rates, amounts(&row["rates"]));
+        assert_ne!(
+            previous_rate.replace(rates[2].clone()),
+            Some(rates[2].clone())
+        );
+        let index_in = row["index_in"].as_u64().unwrap() as usize;
+        let index_out = row["index_out"].as_u64().unwrap() as usize;
+        share_input |= index_in == 2;
+        share_output |= index_out == 2;
+        let quote = quote_full_exact_in(
+            &amounts(&row["balances"]),
+            &amount(&row["amp"]),
+            &rates,
+            &amount(&row["fee"]),
+            &amount(&row["admin_fee"]),
+            &amount(&row["offpeg_fee_multiplier"]),
+            &amount(&row["input"]),
+            index_in,
+            index_out,
+            &current,
+        )
+        .unwrap();
+        assert_eq!(quote.amount_in, amount(&row["token_deltas"]["sent"]));
+        assert_eq!(quote.amount_out, amount(&row["token_deltas"]["received"]));
+        assert_eq!(quote.invariant, amount(&row["original_invariant"]));
+        assert_eq!(
+            quote.next_balances,
+            amounts(&row["expected"]["next_balances"])
+        );
+        assert_eq!(quote.next_state, state(&row["expected"]["next_state"]));
+        previous_state = Some(quote.next_state);
+    }
+    assert!(share_input && share_output);
+}
+
 #[test]
 fn original_full_exchange_every_step_including_ema_raw_and_admin() {
     let data = fixture();

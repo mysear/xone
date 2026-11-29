@@ -1,0 +1,177 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const {execFileSync} = require('child_process');
+const root = path.resolve(__dirname, '../../..');
+const reference = path.join(root, 'integration/tools/reference/curve-ng-state');
+const models = path.join(reference, '../curve-models');
+const modules = path.join(root, 'integration/.runtime/stable-reference/node_modules');
+const {ethers} = require(path.join(modules, 'ethers'));
+const ganache = require(path.join(modules, 'ganache'));
+const solc = require(path.join(modules, 'solc'));
+const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const unit = 10n ** 18n;
+
+async function generate(provider) {
+  const pin = JSON.parse(fs.readFileSync(path.join(models, 'sources.json')))
+    .find(entry => entry.local === 'ng/CurveStableSwapNG.vy');
+  const source = path.join(models, pin.local);
+  if (sha256(fs.readFileSync(source)) !== pin.sha256) throw Error('Curve NG source hash mismatch');
+  const vyper = path.join(models, '.runtime/vyper-0.3.10-py313/bin/vyper');
+  const compiler = execFileSync(vyper, ['--version'], {encoding: 'utf8'}).trim();
+  if (!/^0\.3\.10(?:\+|$)/.test(compiler)) throw Error('Expected Vyper 0.3.10');
+  const compile = (file, formats) =>
+    execFileSync(vyper, ['-f', formats, file], {
+      encoding: 'utf8', maxBuffer: 2 ** 23, env: {...process.env, PYTHONWARNINGS: 'ignore::DeprecationWarning'},
+    }).trim().split('\n');
+  const [poolBytecode, poolABI, layout] = compile(source, 'bytecode,abi,layout');
+  const [mathBytecode, mathABI] = compile(path.join(reference, 'original-helpers.vy'), 'bytecode,abi');
+  const storage = JSON.parse(layout).storage_layout;
+
+  const mock = `
+    pragma solidity 0.8.19;
+    contract Token {
+      uint8 public immutable decimals;
+      mapping(address => uint256) public balanceOf;
+      constructor(uint8 precision) { decimals = precision; }
+      function set(address account, uint256 value) external { balanceOf[account] = value; }
+      function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+      }
+      function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+      }
+    }
+    contract Shares is Token {
+      address public immutable asset;
+      uint256 public assetsPerShare = 1000000;
+      constructor(address underlying) Token(18) { asset = underlying; }
+      function setAssetsPerShare(uint256 value) external { assetsPerShare = value; }
+      function convertToAssets(uint256 shares) external view returns (uint256) {
+        return shares * assetsPerShare / 1e18;
+      }
+    }
+  `;
+  const compilation = JSON.parse(solc.compile(JSON.stringify({
+    language: 'Solidity',
+    sources: {'Tokens.sol': {content: mock}},
+    settings: {outputSelection: {'*': {'*': ['abi', 'evm.bytecode.object']}}},
+  })));
+  const errors = (compilation.errors ?? []).filter(entry => entry.severity === 'error');
+  if (errors.length) throw Error(errors.map(entry => entry.formattedMessage).join('\n'));
+  const {Token, Shares} = compilation.contracts['Tokens.sol'];
+  const signer = provider.getSigner(0);
+  const owner = await signer.getAddress();
+  async function deploy(abi, bytecode, args) {
+    const contract = await new ethers.ContractFactory(abi, bytecode, signer).deploy(...args);
+    return contract.deployed();
+  }
+  const standard = await deploy(Token.abi, Token.evm.bytecode.object, [18]);
+  const underlying = await deploy(Token.abi, Token.evm.bytecode.object, [6]);
+  const shares = await deploy(Shares.abi, Shares.evm.bytecode.object, [underlying.address]);
+  const tokens = [standard, underlying, shares];
+  const coinAddresses = tokens.map(token => token.address);
+  const multipliers = [unit, 10n ** 30n, unit];
+  const amp = '10000', fee = '4000000', offpeg = '20000000000';
+  const pool = await deploy(JSON.parse(poolABI), poolBytecode, [
+    'ERC4626 reference', 'RATE', 100, fee, offpeg, 866, coinAddresses, multipliers.map(String),
+    [0, 0, 3], Array(3).fill('0x00000000'), Array(3).fill(ethers.constants.AddressZero),
+  ]);
+  const math = await deploy(JSON.parse(mathABI), mathBytecode, [tokens.length]);
+  const word = value => ethers.utils.hexZeroPad(ethers.BigNumber.from(String(value)).toHexString(), 32);
+  const slot = (key, index) => storage[key].slot + (index === undefined ? 0 : index + 1);
+  const write = (key, value, index) =>
+    provider.send('evm_setAccountStorageAt', [pool.address, word(slot(key, index)), word(value)]);
+  const read = async (key, index) => {
+    const value = await provider.getStorageAt(pool.address, slot(key, index));
+    return value === '0x' ? '0' : BigInt(value).toString();
+  };
+  const balances = multipliers.map(rate => 1_000_000n * unit * unit / rate);
+  for (const [index, token] of tokens.entries()) {
+    await write('stored_balances', balances[index], index);
+    await (await token.set(pool.address, String(balances[index]))).wait();
+    await (await token.set(owner, String(balances[index]))).wait();
+  }
+  async function state(timestamp) {
+    return {
+      stored_balances: await Promise.all(tokens.map((_, index) => read('stored_balances', index))),
+      admin_balances: await Promise.all(tokens.map(async (_, index) => String(await pool.admin_balances(index)))),
+      last_prices_packed: await Promise.all([0, 1].map(index => read('last_prices_packed', index))),
+      last_d_packed: await read('last_D_packed'),
+      ma_last_time: String(await pool.ma_last_time()),
+      ma_exp_time: String(await pool.ma_exp_time()),
+      d_ma_time: String(await pool.D_ma_time()),
+      timestamp,
+    };
+  }
+  const steps = [];
+  const exchange = 'exchange(int128,int128,uint256,uint256,address)';
+  for (const [step, elapsed] of [0, 0, 1, 866, 866, 90000, 90001, 90001].entries()) {
+    const i = step % tokens.length, j = (i + 1) % tokens.length;
+    const timestamp = 1767225600 + elapsed;
+    await (await shares.setAssetsPerShare(1_000_000 + step * 75_431)).wait();
+    await provider.send('evm_setTime', [timestamp * 1000]);
+    await provider.send('evm_mine', []);
+    const block = await provider.getBlock('latest');
+    const rates = (await pool.stored_rates({blockTag: block.number})).map(String);
+    const convertedAssets = String(await shares.convertToAssets(String(unit), {blockTag: block.number}));
+    const before = await state(timestamp);
+    const input = String(1000n * unit * unit / multipliers[i]);
+    const effective = (await pool.get_balances()).map(String);
+    const xp = effective.map((balance, index) => String(BigInt(balance) * BigInt(rates[index]) / unit));
+    const invariant = String(await math.get_D(xp, amp));
+    const sellerBefore = await tokens[i].balanceOf(owner);
+    const buyerBefore = await tokens[j].balanceOf(owner);
+    const output = String(await pool.callStatic[exchange](i, j, input, 0, owner));
+    const receipt = await (await pool[exchange](i, j, input, 0, owner)).wait();
+    const mined = await provider.getBlock(receipt.blockNumber);
+    const received = (await tokens[j].balanceOf(owner)).sub(buyerBefore).toString();
+    const sent = sellerBefore.sub(await tokens[i].balanceOf(owner)).toString();
+    if (received !== output || sent !== input || mined.timestamp !== timestamp || block.timestamp !== timestamp) {
+      throw Error('Curve NG exchange amount or block mismatch');
+    }
+    steps.push({
+      snapshot: {number: block.number, hash: block.hash, timestamp},
+      execution: {transaction_hash: receipt.transactionHash, block_number: mined.number, block_hash: mined.hash},
+      balances: effective, rates, amp, fee, admin_fee: '5000000000', offpeg_fee_multiplier: offpeg,
+      input, index_in: i, index_out: j, original_invariant: invariant, converted_assets: convertedAssets,
+      state: before, token_deltas: {sent, received},
+      expected: {next_balances: (await pool.get_balances()).map(String), next_state: await state(timestamp)},
+    });
+  }
+  return {
+    schema_version: 1, source_pin: pin, compiler,
+    pool: {coins: coinAddresses, rate_multipliers: multipliers.map(String), scale_factor: ['0', '0', '1000000000000']},
+    steps,
+  };
+}
+
+async function main() {
+  const backend = ganache.provider({
+    logging: {quiet: true},
+    chain: {hardfork: 'shanghai', time: new Date('2026-01-01T00:00:00Z')},
+    miner: {timestampIncrement: 0},
+    wallet: {deterministic: true},
+  });
+  try {
+    const fixture = await generate(new ethers.providers.Web3Provider(backend));
+    const output = path.join(root, 'dex-router/test/contracts/curve-ng-erc4626-state.json');
+    const temporary = output + '.tmp-' + process.pid;
+    fs.writeFileSync(temporary, JSON.stringify(fixture, null, 2) + '\n');
+    fs.renameSync(temporary, output);
+    console.log('Original Curve NG ERC4626 swaps:', fixture.steps.length);
+  } finally {
+    await backend.disconnect();
+  }
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
