@@ -306,7 +306,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
         env.update(XONE_NATIVE_VALUATION_CONFIG=str(config),
                    XONE_CANDIDATE_COST_MAX_PLANS='4' if mode == 'budget' else '16')
         if mode == 'missing-executor':
-            env['XONE_SHARED_SUFFIX_NO_EXECUTOR'] = '1'
+            env[f'XONE_SHARED_{flow.upper()}_NO_EXECUTOR'] = '1'
         ttl_ms = 20000
     env['XONE_QUOTE_TTL_MS'] = str(ttl_ms)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -337,7 +337,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             if flow == 'suffix':
                 audit_shared_suffix(quote, report['binding']['pools'], exact_out)
             else:
-                require(candidate['executionSupported']
+                require(candidate['executionSupported'] == (mode != 'missing-executor')
                         and candidate['basisPlanHash'] == quote['planHash']
                         and candidate['candidateHash'] == digest([
                             'xone-shared-v2-prefix/1', quote['planHash'], candidate['candidate']
@@ -353,12 +353,12 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     require(status == 400 and invalid['error'] == expected_error, str(invalid))
             if compare:
                 ranking = quote['quality']['costRanking']
-                comparison = ranking['sharedSuffixComparison']
+                comparison = ranking[quality_field + 'Comparison']
                 if mode != 'priced':
                     expected = {
                         'budget': 'SIMULATION_BUDGET_EXHAUSTED',
                         'stale': 'ORDERED_VALUATION_UNAVAILABLE',
-                        'missing-executor': 'SHARED_SUFFIX_EXECUTOR_UNAVAILABLE',
+                        'missing-executor': f'SHARED_{flow.upper()}_EXECUTOR_UNAVAILABLE',
                     }[mode]
                     require(comparison == dict(status=expected, candidateHash=candidate['candidateHash'], attempts=0),
                             str(comparison))
@@ -385,7 +385,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             'candidate comparison fee or amount mismatch')
                     objectives.append(objective)
                 ordered_objective, shared_objective = objectives
-                preferred = ('TIED' if ordered_objective == shared_objective else 'SHARED_SUFFIX'
+                preferred = ('TIED' if ordered_objective == shared_objective else f'SHARED_{flow.upper()}'
                              if (shared_objective < ordered_objective) == exact_out else 'ORDERED_SPLIT')
                 require(comparison['preferred'] == preferred, 'candidate comparison did not select the best objective')
             path = f"/v1/quotes/{quote['quoteId']}/simulate"
@@ -423,9 +423,10 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     'build or simulation evidence hash mismatch')
             status, invalid = post(build_path, {candidate_field: '0' * 64})
             require(status == 422 and invalid['error'] == mismatch, str(invalid))
-            status, invalid = post(build_path, {})
-            default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
-            require(status == 422 and invalid['error'] == default_error, str(invalid))
+            if not compare or flow == 'suffix':
+                status, invalid = post(build_path, {})
+                default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
+                require(status == 422 and invalid['error'] == default_error, str(invalid))
             expires = quote['validity']['expiresAtMs'] / 1000
             time.sleep(max(0, expires - time.time()) + .05)
             status, invalid = post(build_path, build_request)
@@ -453,7 +454,12 @@ elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-prefix']:
     for exact_out in (False, True):
         key = 'exact-out' if exact_out else 'exact-in'
         shared_flow_scenario(binary, bank, report, output / key, flow='prefix', exact_out=exact_out)
-    (output / 'report.json').write_text(json.dumps(dict(passed=True, amount_modes=2)) + '\n')
+    if 'orderedExecutor' in report['binding']:
+        for mode in ['budget', 'stale', 'missing-executor']:
+            shared_flow_scenario(binary, bank, report, output / mode, mode, flow='prefix', exact_out=True)
+    (output / 'report.json').write_text(json.dumps(dict(
+        passed=True, amount_modes=2, fee_comparison='orderedExecutor' in report['binding']
+    )) + '\n')
 elif __name__ == '__main__':
     wrapping = sys.argv[1:2] == ['--wrap']
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:] if wrapping else sys.argv[1:])

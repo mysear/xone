@@ -125,10 +125,12 @@ async fn main() {
         let ex: xone_execution_plan::ordered_v2::SplitExecutor =
             serde_json::from_value(binding["executor"].clone()).unwrap();
         rpc.executor = ex.router.clone();
-        if prefix.is_some() {
-            shared_prefix_executor = Some(ex);
-        } else if shared.is_some() {
-            shared_suffix_executor = Some(ex);
+        if prefix.is_some() || shared.is_some() {
+            if prefix.is_some() {
+                shared_prefix_executor = Some(ex);
+            } else {
+                shared_suffix_executor = Some(ex);
+            }
             if let Some(ordered) = binding.get("orderedExecutor") {
                 split_executor = Some(serde_json::from_value(ordered.clone()).unwrap());
             }
@@ -269,6 +271,9 @@ async fn main() {
     }
     if std::env::var_os("XONE_SHARED_SUFFIX_NO_EXECUTOR").is_some() {
         bundle.shared_suffix_executor = None;
+    }
+    if std::env::var_os("XONE_SHARED_PREFIX_NO_EXECUTOR").is_some() {
+        bundle.shared_prefix_executor = None;
     }
     std::fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     let mut config = xone_config::load(

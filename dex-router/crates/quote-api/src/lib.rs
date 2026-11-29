@@ -791,17 +791,14 @@ impl Api {
             cached.quote_verification_evidence = Some(evidence);
         }
         if let Some(backend) = &cost_backend {
-            if let Some(comparison) = candidate_costs::compare_shared_suffix(
+            candidate_costs::disclose_shared_comparisons(
                 &self.config,
                 backend,
                 cached.clone().into(),
                 deadline,
+                &mut cached.response,
             )
-            .await?
-            {
-                cached.response["quality"]["costRanking"]["sharedSuffixComparison"] = comparison;
-            }
-            backend.check_current_prices()?;
+            .await?;
         }
         self.apply_state_policy(
             &view,

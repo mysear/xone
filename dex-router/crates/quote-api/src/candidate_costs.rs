@@ -2,7 +2,7 @@
 //! local state and configured oracle authorization confer no production trust.
 use crate::{
     exact_out::ExactOutCached,
-    local_simulation::{LocalSimulation, Selection},
+    local_simulation::{LocalSimulation, Selection, SharedCandidate},
     Cached,
 };
 use serde_json::{json, Value};
@@ -211,14 +211,65 @@ async fn await_execution(
     }
 }
 
-pub(crate) async fn compare_shared_suffix(
+pub(crate) async fn disclose_shared_comparisons(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
     selected: Selection,
     deadline: Instant,
+    response: &mut Value,
+) -> Result<()> {
+    let mut additional_attempts = 0;
+    for prefix in [false, true] {
+        if let Some(comparison) = compare_shared(
+            config,
+            backend,
+            &selected,
+            deadline,
+            prefix,
+            additional_attempts,
+        )
+        .await?
+        {
+            additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
+            let field = if prefix {
+                "sharedPrefixComparison"
+            } else {
+                "sharedSuffixComparison"
+            };
+            response["quality"]["costRanking"][field] = comparison;
+        }
+    }
+    backend.check_current_prices()
+}
+
+async fn compare_shared(
+    config: &Arc<ConfigSnapshot>,
+    backend: &Arc<LocalSimulation>,
+    selected: &Selection,
+    deadline: Instant,
+    prefix: bool,
+    additional_attempts: u64,
 ) -> Result<Option<Value>> {
     let quote = selected.response();
-    let candidate = &quote["quality"]["sharedSuffix"];
+    let (field, preferred_shared, missing, execution_unavailable, valuation_unavailable) = if prefix
+    {
+        (
+            "sharedPrefix",
+            "SHARED_PREFIX",
+            "SHARED_PREFIX_EXECUTOR_UNAVAILABLE",
+            "SHARED_PREFIX_EXECUTION_UNAVAILABLE",
+            "SHARED_PREFIX_VALUATION_UNAVAILABLE",
+        )
+    } else {
+        (
+            "sharedSuffix",
+            "SHARED_SUFFIX",
+            "SHARED_SUFFIX_EXECUTOR_UNAVAILABLE",
+            "SHARED_SUFFIX_EXECUTION_UNAVAILABLE",
+            "SHARED_SUFFIX_VALUATION_UNAVAILABLE",
+        )
+    };
+    let candidate = &quote["quality"][field];
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
         return Ok(None);
     };
@@ -228,17 +279,45 @@ pub(crate) async fn compare_shared_suffix(
     if ordered["verification"]["success"] != true {
         return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
     }
-    if ranking["simulationAttempts"].as_u64().unwrap_or(u64::MAX)
+    if ranking["simulationAttempts"]
+        .as_u64()
+        .unwrap_or(u64::MAX)
+        .saturating_add(additional_attempts)
         >= config.config.simulation.candidate_cost_max_plans as u64
         || Instant::now() >= deadline
     {
         return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
     }
-    let binding = match backend.shared_suffix_binding(config, &selected, candidate_hash) {
+    let binding = if prefix {
+        backend
+            .shared_prefix_binding(config, selected, candidate_hash)
+            .map(|v| {
+                v.map(|v| {
+                    (
+                        v.bound.binding_hash,
+                        v.bound.sell_amount,
+                        v.bound.buy_amount,
+                    )
+                })
+            })
+    } else {
+        backend
+            .shared_suffix_binding(config, selected, candidate_hash)
+            .map(|v| {
+                v.map(|v| {
+                    (
+                        v.bound.binding_hash,
+                        v.bound.sell_amount,
+                        v.bound.buy_amount,
+                    )
+                })
+            })
+    };
+    let (shared_hash, shared_input, shared_output) = match binding {
         Ok(Some(binding)) => binding,
-        Ok(None) => return Ok(Some(status("SHARED_SUFFIX_EXECUTOR_UNAVAILABLE"))),
+        Ok(None) => return Ok(Some(status(missing))),
         Err(e) if e.0 == "EXECUTION_ADAPTER_UNSUPPORTED" => {
-            return Ok(Some(status("SHARED_SUFFIX_EXECUTOR_UNAVAILABLE")));
+            return Ok(Some(status(missing)));
         }
         Err(e) => return Err(e),
     };
@@ -246,7 +325,7 @@ pub(crate) async fn compare_shared_suffix(
         return Ok(Some(status("ORDERED_FEE_SCOPE_UNSUPPORTED")));
     }
     let context = selected.context();
-    let (ordered_input, ordered_output, exact_out) = match &selected {
+    let (ordered_input, ordered_output, exact_out) = match selected {
         Selection::ExactIn(q) => (
             &q.plan.allocation.sell_amount,
             &q.plan.allocation.gross_buy_amount,
@@ -258,7 +337,7 @@ pub(crate) async fn compare_shared_suffix(
             true,
         ),
     };
-    let hash = backend.candidate_binding(config, &selected)?;
+    let hash = backend.candidate_binding(config, selected)?;
     let Some(ordered_fee) = audited_cost(
         ordered,
         &hash,
@@ -273,35 +352,39 @@ pub(crate) async fn compare_shared_suffix(
     let execution_deadline = deadline.min(
         Instant::now() + Duration::from_millis(config.config.simulation.timeout_ms.min(60_000)),
     );
+    let candidate = if prefix {
+        SharedCandidate::Prefix(candidate_hash.into())
+    } else {
+        SharedCandidate::Suffix(candidate_hash.into())
+    };
     let shared = match backend
         .clone()
         .execute_shared(
             config.clone(),
             selected.clone(),
             execution_deadline,
-            crate::local_simulation::SharedCandidate::Suffix(candidate_hash.into()),
+            candidate,
         )
         .await
     {
         Ok(shared) => shared,
         Err(failure) => {
             return Ok(Some(
-                json!({"status":"SHARED_SUFFIX_EXECUTION_UNAVAILABLE","reason":failure.code,"candidateHash":candidate_hash,"attempts":1}),
+                json!({"status":execution_unavailable,"reason":failure.code,"candidateHash":candidate_hash,"attempts":1}),
             ))
         }
     };
-    let bound = &binding.bound;
     let Some(shared_fee) = audited_cost(
         &shared,
-        &bound.binding_hash,
+        &shared_hash,
         context,
-        &bound.sell_amount,
-        &bound.buy_amount,
+        &shared_input,
+        &shared_output,
         exact_out,
     )?
     else {
         return Ok(Some(
-            json!({"status":"SHARED_SUFFIX_VALUATION_UNAVAILABLE","candidateHash":candidate_hash,"attempts":1}),
+            json!({"status":valuation_unavailable,"candidateHash":candidate_hash,"attempts":1}),
         ));
     };
     let economics = &shared["costs"]["transactionEconomics"];
@@ -323,9 +406,9 @@ pub(crate) async fn compare_shared_suffix(
     );
     let shared_objective = fee_adjusted_objective(
         if exact_out {
-            &bound.sell_amount
+            &shared_input
         } else {
-            &bound.buy_amount
+            &shared_output
         },
         &shared_fee,
         exact_out,
@@ -333,7 +416,7 @@ pub(crate) async fn compare_shared_suffix(
     let preferred = if shared_objective == ordered_objective {
         "TIED"
     } else if (shared_objective < ordered_objective) == exact_out {
-        "SHARED_SUFFIX"
+        preferred_shared
     } else {
         "ORDERED_SPLIT"
     };
@@ -344,7 +427,7 @@ pub(crate) async fn compare_shared_suffix(
         "publicationRevision":ranking["publicationRevision"],
         "ordered":{"bindingHash":hash,"input":ordered_input,"output":ordered_output,
             "feeAtoms":ordered_fee,"objectiveAtoms":ordered_objective.to_string()},
-        "shared":{"bindingHash":bound.binding_hash,"input":bound.sell_amount,"output":bound.buy_amount,
+        "shared":{"bindingHash":shared_hash,"input":shared_input,"output":shared_output,
             "feeAtoms":shared_fee,"objectiveAtoms":shared_objective.to_string(),"execution":shared},
     })))
 }

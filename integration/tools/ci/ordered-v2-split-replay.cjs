@@ -430,10 +430,11 @@ async function splitBank(provider,base,{caller,recipient,batch,router,factory,we
 }
 async function main() {
   const wrapped = process.argv[3] === '--wrap-bank';
-  const compareShared = ['--compare-shared-exact-in', '--compare-shared-exact-out'].includes(process.argv[3]);
+  const compareSuffix = ['--compare-shared-exact-in', '--compare-shared-exact-out'].includes(process.argv[3]);
+  const compareShared = compareSuffix || process.argv[3] === '--compare-prefix';
   const sharedExactOut = ['--shared-suffix-exact-out-bank', '--compare-shared-exact-out'].includes(process.argv[3]);
-  const shared = compareShared || sharedExactOut || ['--shared-suffix', '--shared-suffix-bank'].includes(process.argv[3]);
-  const sharedPrefixBank = process.argv[3] === '--shared-prefix-bank';
+  const shared = compareSuffix || sharedExactOut || ['--shared-suffix', '--shared-suffix-bank'].includes(process.argv[3]);
+  const sharedPrefixBank = ['--shared-prefix-bank', '--compare-prefix'].includes(process.argv[3]);
   const sharedPrefix = sharedPrefixBank || process.argv[3] === '--shared-prefix';
   const transport=ganache.provider({logging:{quiet:true},wallet:wrapped ? {deterministic:true,defaultBalance:100000} : {deterministic:true},chain:{hardfork:'shanghai',time:new Date('2026-11-17Z')},miner:{timestampIncrement:1}});
   try {
