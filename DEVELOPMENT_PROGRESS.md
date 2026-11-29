@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I8 标准 V2 共享执行块失效（2026-11-29）|§14.2–14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|在独立 Geth 回退规范执行块后，节点检查拒绝使用原块的共享仿真与交易构建，返回 HTTP 409。三类候选以及费用优先选择在正常执行与块回退场景通过 HTTP 对照。|实时准备和完整链费待验收。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 标准 V2 共享构建节点证据（2026-11-29）|§14.3、§15.3、§17；WP14、WP15、WP16、WP17|LOCAL_SCOPE_VERIFIED|共享候选的 `/build` 可要求在同一快照重新运行节点仿真，并将证据及执行费绑定到 unsigned build。用节点 Gas、有效单价和规范执行块基础费复算 Gas 费、燃烧量及小费。前缀、后缀、DAG 的六组 ExactIn 与 ExactOut 构建通过 Geth 对照，另通过费用优先选择哈希和 69 项报价库回归。|构建仍需实时状态与完整链费验证才能标记为就绪。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 标准 V2 共享执行节点仿真（2026-11-29）|§14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|常规 `/simulate` 可将共享前缀、后缀、DAG 候选哈希或费用优先选择哈希与 `checkEvmSimulation` 一同提交。Shanghai 固定块用独立 Geth 校验源块账户和存储证明、交易字段、Gas、日志与两端余额。三类候选各通过 ExactIn、ExactOut，ExactOut 前缀另通过费用优先选择哈希。|实时构建准入和完整链费待验收。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I7-R02 以太坊 Uniswap V2 完整池在线成交（2026-11-29）|§7.3、§7.9；WP04、WP05、WP07|LOCAL_SCOPE_VERIFIED|开发配置开启 `uniswap_v2_complete_journal`，使用原生回执解码发布完整池 Swap，Go 与 Rust 核对同链池型与代币。以太坊高度 26,518,100 的 DAI/WETH 成交在普通 Adapter 双源验证后经 Go Journal 和 Rust Kafka 解码，独立回执核对 250 DAI 输入及 151,772,781,724,654,039 wei WETH 输出。旧 32 块窗口用新二进制回放，报告逐字节一致。|真实区块已验证，生产 Kafka 故障域待验收。|

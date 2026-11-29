@@ -133,11 +133,13 @@ async fn observe(
         request("eth_getBlockByNumber", json!(["0x0", false])),
         request("eth_getBlockByNumber", json!([height, false])),
     )?;
-    if observed_chain != chain_id
-        || genesis["hash"] != source.genesis_hash
-        || execution["hash"] != env.block_hash
-        || execution["parentBeaconBlockRoot"] != json!(env.parent_beacon_block_root)
-    {
+    if observed_chain != chain_id || genesis["hash"] != source.genesis_hash {
+        return Err(bad());
+    }
+    if execution["hash"] != env.block_hash {
+        return Err(err("EVM_NODE_SIMULATION_REORGED"));
+    }
+    if execution["parentBeaconBlockRoot"] != json!(env.parent_beacon_block_root) {
         return Err(bad());
     }
     check_execution_context(&execution, fixture).map_err(|_| bad())?;

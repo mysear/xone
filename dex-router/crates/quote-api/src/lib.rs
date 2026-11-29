@@ -1670,7 +1670,10 @@ async fn build_transaction(
 fn simulation_failure(error: local_simulation::Failure) -> HttpError {
     let status = if error.code == "SIMULATION_BUSY" {
         StatusCode::TOO_MANY_REQUESTS
-    } else if error.code == "NATIVE_VALUATION_QUOTE_PRICE_CHANGED" {
+    } else if matches!(
+        error.code.as_str(),
+        "NATIVE_VALUATION_QUOTE_PRICE_CHANGED" | "EVM_NODE_SIMULATION_REORGED"
+    ) {
         StatusCode::CONFLICT
     } else if error.code == "NATIVE_VALUATION_DURABLE_UNAVAILABLE" {
         StatusCode::SERVICE_UNAVAILABLE

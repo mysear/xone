@@ -356,13 +356,14 @@ def shared_geth_bank(node, report, output):
                                           bank_unix_timestamp=anchor['timestamp'])
             path = output / 'bank.json'
             path.write_text(json.dumps(report))
-            yield path, endpoint, source['stateRoot']
+            yield path, endpoint, source['stateRoot'], rpc
         finally:
             geth.terminate()
             geth.wait(timeout=10)
 
 
-def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None, node=None):
+def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None,
+                         node=None, rewind=None):
     output.mkdir(parents=True)
     info_path = output / 'ready.json'
     env = {key: value for key, value in os.environ.items() if not key.startswith('XONE_')}
@@ -583,6 +584,12 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 time.sleep(max(0, expires - time.time()) + .05)
                 status, invalid = post(build_path, build_request)
                 require(status == 409 and invalid['error'] == 'QUOTE_EXPIRED', str(invalid))
+            if rewind:
+                rewind()
+                for destination in (path, build_path):
+                    for selected in requests:
+                        status, invalid = post(destination, selected | {'checkEvmSimulation': True})
+                        require(status == 409 and invalid['error'] == 'EVM_NODE_SIMULATION_REORGED', str(invalid))
             (output / 'quote.json').write_text(json.dumps(quote) + '\n')
             (output / 'simulation.json').write_text(json.dumps(replay) + '\n')
             (output / 'build.json').write_text(json.dumps(built) + '\n')
@@ -597,11 +604,15 @@ if __name__ == '__main__' and sys.argv[1:2] == ['--shared-geth']:
     require(flow in ('prefix', 'suffix', 'dag'), 'Unsupported shared flow')
     binary, bank, output, node = (Path(arg).resolve() for arg in sys.argv[3:])
     report = json.loads(bank.read_bytes())
-    with shared_geth_bank(node, report, output) as (bank, endpoint, state_root):
+    with shared_geth_bank(node, report, output) as (bank, endpoint, state_root, rpc):
+        def rewind():
+            rpc('debug_setHead', ['0x1'])
+            require(rpc('eth_getBlockByNumber', ['0x2', False]) is None, 'Geth execution block rewind')
+
         for exact_out in (False, True):
             key = 'exact-out' if exact_out else 'exact-in'
             shared_flow_scenario(binary, bank, report, output / key, flow=flow, exact_out=exact_out,
-                                 node=(endpoint, state_root))
+                                 node=(endpoint, state_root), rewind=rewind if exact_out else None)
     (output / 'report.json').write_text(json.dumps(dict(passed=True, amount_modes=2)) + '\n')
 elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])
