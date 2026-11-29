@@ -65,9 +65,15 @@ async function generate(provider, localSigner) {
       }
     }
   `;
+  const sources = {'Tokens.sol': {content: mock}};
+  if (localSigner) {
+    sources['CurveNGSingleSwap.sol'] = {
+      content: fs.readFileSync(path.join(root, 'dex-router/evm/CurveNGSingleSwap.sol'), 'utf8'),
+    };
+  }
   const compilation = JSON.parse(solc.compile(JSON.stringify({
     language: 'Solidity',
-    sources: {'Tokens.sol': {content: mock}},
+    sources,
     settings: {outputSelection: {'*': {'*': ['abi', 'evm.bytecode.object']}}},
   })));
   const errors = (compilation.errors ?? []).filter(entry => entry.severity === 'error');
@@ -91,6 +97,12 @@ async function generate(provider, localSigner) {
     'ERC4626 reference', 'RATE', 100, fee, offpeg, 866, coinAddresses, multipliers.map(String),
     [0, 0, 3], Array(3).fill('0x00000000'), Array(3).fill(ethers.constants.AddressZero),
   ]);
+  let executor;
+  if (localSigner) {
+    const artifact = compilation.contracts['CurveNGSingleSwap.sol'].CurveNGSingleSwap;
+    executor = await deploy(artifact.abi, artifact.evm.bytecode.object, [pool.address]);
+    if (await executor.pool() !== pool.address) throw Error('Curve NG executor targets a different pool');
+  }
   const math = await deploy(JSON.parse(mathABI), mathBytecode, [tokens.length]);
   const word = value => ethers.utils.hexZeroPad(ethers.BigNumber.from(String(value)).toHexString(), 32);
   const slot = (key, index) => storage[key].slot + (index === undefined ? 0 : index + 1);
@@ -122,11 +134,11 @@ async function generate(provider, localSigner) {
   const localExecutions = [];
   const exchange = 'exchange(int128,int128,uint256,uint256,address)';
   async function submitSignedExchange(args, expectedStatus, gasLimit) {
-    const data = pool.interface.encodeFunctionData(exchange, args);
-    const tx = await localSigner.populateTransaction({to: pool.address, data, type: 2, gasLimit});
+    const data = executor.interface.encodeFunctionData('execute', args);
+    const tx = await localSigner.populateTransaction({to: executor.address, data, type: 2, gasLimit});
     const wire = await localSigner.signTransaction(tx);
     const signed = ethers.utils.parseTransaction(wire);
-    if (signed.chainId !== 31337 || signed.from !== owner || signed.to !== pool.address ||
+    if (signed.chainId !== 31337 || signed.from !== owner || signed.to !== executor.address ||
         signed.data !== data || signed.nonce !== await provider.getTransactionCount(owner)) {
       throw Error('Curve NG signed transaction does not bind local chain, sender and call');
     }
@@ -134,7 +146,7 @@ async function generate(provider, localSigner) {
     const hash = await provider.send('eth_sendRawTransaction', [wire]);
     const receipt = await provider.getTransactionReceipt(hash);
     if (!receipt || receipt.status !== expectedStatus || hash !== ethers.utils.keccak256(wire) ||
-        receipt.transactionHash !== hash || receipt.from !== owner || receipt.to !== pool.address ||
+        receipt.transactionHash !== hash || receipt.from !== owner || receipt.to !== executor.address ||
         (expectedStatus === 0 && receipt.logs.length !== 0)) {
       throw Error('Curve NG signed transaction receipt differs');
     }
@@ -168,9 +180,11 @@ async function generate(provider, localSigner) {
     const invariant = String(await math.get_D(xp, amp));
     const sellerBefore = await tokens[i].balanceOf(owner);
     const buyerBefore = await tokens[j].balanceOf(recipient);
-    async function rejectExchange(minimum, allowance) {
-      await submitSignedExchange([i, j, input, minimum, recipient], 0, 1_000_000);
-      if (!(await tokens[i].allowance(owner, pool.address)).eq(allowance) ||
+    async function rejectExchange(minimum, allowance, deadline) {
+      await submitSignedExchange([i, j, input, minimum, recipient, deadline], 0, 1_000_000);
+      if (!(await tokens[i].allowance(owner, executor.address)).eq(allowance) ||
+          !(await tokens[i].allowance(executor.address, pool.address)).isZero() ||
+          !(await tokens[i].balanceOf(executor.address)).isZero() ||
           !(await tokens[i].balanceOf(owner)).eq(sellerBefore) ||
           !(await tokens[j].balanceOf(recipient)).eq(buyerBefore) ||
           JSON.stringify(await state(timestamp)) !== JSON.stringify(before) ||
@@ -178,16 +192,24 @@ async function generate(provider, localSigner) {
         throw Error('Reverted Curve NG exchange changed balances, allowance or pool state');
       }
     }
+    const deadline = timestamp + 60;
     if (localSigner) {
-      if (step === 0) await rejectExchange(0, 0);
-      await (await tokens[i].approve(pool.address, input)).wait();
+      if (step === 0) await rejectExchange(1, 0, deadline);
+      await (await tokens[i].approve(executor.address, input)).wait();
     }
-    const output = String(await pool.callStatic[exchange](i, j, input, 0, recipient));
+    const output = localSigner
+      ? String(await executor.callStatic.execute(i, j, input, 1, recipient, deadline))
+      : String(await pool.callStatic[exchange](i, j, input, 0, recipient));
     let receipt;
     if (localSigner) {
-      if (step === 0) await rejectExchange(String(BigInt(output) + 1n), input);
-      receipt = await submitSignedExchange([i, j, input, output, recipient], 1);
-      if (!(await tokens[i].allowance(owner, pool.address)).isZero()) {
+      if (step === 0) {
+        await rejectExchange(String(BigInt(output) + 1n), input, deadline);
+        await rejectExchange(output, input, timestamp - 1);
+      }
+      receipt = await submitSignedExchange([i, j, input, output, recipient, deadline], 1);
+      if (!(await tokens[i].allowance(owner, executor.address)).isZero() ||
+          !(await tokens[i].allowance(executor.address, pool.address)).isZero() ||
+          !(await tokens[i].balanceOf(executor.address)).isZero()) {
         throw Error('Curve NG exchange did not consume its exact allowance');
       }
     } else {
@@ -212,7 +234,9 @@ async function generate(provider, localSigner) {
     schema_version: 1, source_pin: pin, compiler,
     pool: {coins: coinAddresses, rate_multipliers: multipliers.map(String), scale_factor: ['0', '0', '1000000000000']},
     steps,
-    ...(localSigner ? {local_execution: {chain_id: 31337, sender: owner, recipient, transactions: localExecutions}} : {}),
+    ...(localSigner ? {local_execution: {
+      chain_id: 31337, executor: executor.address, sender: owner, recipient, transactions: localExecutions,
+    }} : {}),
   };
 }
 
