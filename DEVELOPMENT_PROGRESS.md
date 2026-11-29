@@ -661,7 +661,8 @@
 
 #### 当前迭代目标（R02 公开 EVM 双源，2026-11-28）
 
-- 2026-11-30，`public_evm_window.py --require-swaps` 支持固定的以太坊 DAI/WETH Uniswap V2 池。公网日志按以太坊原生解码版本与 Go owner 的 journal 逐笔对照。离线重放从 journal 重算成交数量、首笔记录和完整摘要。Python 普通与优化模式各通过 23 项测试，BSC 留存窗口的 32 个增量及 7 笔 Swap 通过新版重放。以太坊主网采集已启动。[验收入口](integration/tools/acceptance/public_evm_window.py)
+- 2026-11-30，`public_evm_window.py --require-swaps` 支持固定的以太坊 DAI/WETH Uniswap V2 池。公网日志按以太坊原生解码版本与 Go owner 的 journal 逐笔对照。离线重放从 journal 重算成交数量、首笔记录和完整摘要。Python 普通与优化模式各通过 23 项测试，BSC 留存窗口的 32 个增量及 7 笔 Swap 通过新版重放。[验收入口](integration/tools/acceptance/public_evm_window.py)
+- 2026-11-30，dRPC 与 PublicNode 的真实以太坊窗口从 26,523,230 至 26,523,262 发布 32 个同代增量。PublicNode 日志与 Go owner 在 26,523,238 记录的 WETH → DAI 成交一致。历史适配器从留存回执复算原生承诺及成交事实，并保留原历史数据集身份。普通与优化模式均从 895 条归档重建，双源分别响应 1,371 和 240 次，报告逐字节一致。窗口 SHA-256 为 `ff020b3138f43d656c708d3f287a1b0a3d334d5ad6e198eef2db2c3d8bddf77c`。Go 回放入口竞态测试通过。[原生回执复验](chain-parser-go/cmd/replay-beacon-window/provider_window.go)
 - 2026-11-30，提交 `908d622` 的独立检出通过 Go 全包竞态测试（`go test -race -timeout 25m -p 2 ./...`）。BSC 333 提交留存窗口在独立检出用 Python 优化模式重放，报告与采集后回放逐字节一致。
 - 2026-11-29，Go 在线 HTTP 预算的测试夹具关闭独立历史采集，避免后台 RPC 计入在线调用数。原始夹具在定向竞态重复测试中复现归档满时多出一次请求、取消时仍计入一次请求。修复后保留一次和零次的原断言，七项测试连续通过 16 轮。干净检出的全套竞态测试仅有慢链关闭用例在原始证据维护开启时未于 2 秒内抵达 RPC 闸门。将闸门到达等待调为 8 秒，启动隔离、合并唤醒和关闭隔离三项测试的全部子场景连续通过 4 轮。
 - 2026-11-29，BSC 的 256 提交采集在取得 189 个同代提交后触及原始证据归档上限。采集工具新增 `--raw-evidence-max-mib`，预算不得超出离线回放上限，留存回放读取采集配置并在报告中列出该值。普通及优化模式各通过 23 项工具回归。

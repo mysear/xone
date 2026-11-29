@@ -172,7 +172,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 			Block: block, Reference: record.Reference, Kind: record.Kind, RecordID: record.RecordID,
 			PayloadHash: record.PayloadHash, Digest: digest, SwapCount: swapCount, Facts: record.NormalizedFacts,
 		})
-		if chain.Key == "evm:56" && len(swaps) != 0 && report.History == nil {
+		if (chain.Key == "evm:56" || chain.V2CompleteJournal) && len(swaps) != 0 && report.History == nil {
 			report.History, err = replayHistoricalSwaps(ctx, adapter, block, record.NormalizedFacts)
 			if err != nil {
 				return nil, fmt.Errorf("decode history %d: %w", height, err)
@@ -217,6 +217,13 @@ func replayHistoricalSwaps(ctx context.Context, adapter *evm.Adapter, block doma
 	// acquisition uses nil for its empty list of reverted blocks.
 	normalized := *published
 	normalized.RevertedBlocks = nil
+	// Ethereum uses a versioned journal decoder while its history dataset
+	// keeps the original V2 decoder. Compare their independently decoded facts
+	// under the history version, preserving the verified dataset identity.
+	if history.Chain.V2CompleteJournal && normalized.DecoderVersion == domain.NativeEthereumV2SwapDecoder &&
+		facts.DecoderVersion == domain.LegacyV2SwapDecoder {
+		normalized.DecoderVersion = facts.DecoderVersion
+	}
 	live, err := domain.Hash(normalized)
 	if err != nil {
 		return nil, err
