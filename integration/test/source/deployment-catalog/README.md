@@ -360,6 +360,12 @@ CLMM／Orca 使用同一官方 Agave 3.1.10 / platform-tools v1.52 / rustc 1.89.
 
 ## 离线验收
 
+四款工厂的固定高度源码复验读取已提交的归档，校验原八链目录中的地址、区块高度和区块哈希，再重新编译并核对完整运行时代码。报告覆盖 Base Aerodrome V2、Base Slipstream、OP Mainnet Velodrome V2 和 BSC PancakeSwap V2 的源码、编译器、metadata 及相应工厂实现地址。需要 Python 3.11、Node 和已有的 `solc` wrapper。
+
+```sh
+python3.11 integration/tools/acceptance/r01_public_catalog_exact_replay.py
+```
+
 从仓库根执行。Python 3、Node、原 provenance CLI 和本项目既有公共 reference 依赖是本地工具前提；所有网络采集与运行验收分开。Node 库为原 reference 已使用的 `ethers@5.8.0`、`ganache@7.9.2`、`solc@0.8.19` wrapper，不要求外部服务。编译器 cache 丢失时，`sources.py restore` 仅从固定官方 solc URL 下载并核对独立保留的官方 build list／SHA-256，不改变服务配置。
 
 ```sh
