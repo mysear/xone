@@ -29,6 +29,9 @@ func auditNormalRPCWSConfig(t *testing.T, adjust func(*config.Snapshot)) (*Servi
 	cfg.Config.Journal.PollMS = 1000
 	cfg.Config.Journal.RawEvidence = &config.RawEvidenceConfig{MaxBytes: 128 * 1024 * 1024, MaxRecords: 10000, MaxRecordBytes: int64(cfg.Config.Journal.MaxBytes)*4 + 16384}
 	cfg.Config.Control.AllowPlaintext = true
+	// The HTTP counter measures online collection. History has its own
+	// scheduled RPC reads and is covered by the history runtime tests.
+	cfg.Config.History.Enabled = false
 	height := &atomic.Int64{}
 	height.Store(100)
 	calls := &atomic.Int64{}
