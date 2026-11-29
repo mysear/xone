@@ -1,10 +1,54 @@
 use num_bigint::BigUint;
+use xone_domain::raydium_clmm::{RaydiumCLMMArray, RaydiumCLMMTick};
 use xone_domain::{rayclmm_math::sqrt_price_from_tick, Amount, Pool};
-#[allow(dead_code)]
 use xone_protocol_math::raydium_clmm;
-pub use xone_protocol_math::Swap;
+
 fn pool() -> Pool {
-    serde_json::from_str(include_str!("../../../test/contracts/rayclmm-state.json")).unwrap()
+    let mut pool: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/rayclmm-state.json")).unwrap();
+    let state = pool.raydium_clmm.as_mut().unwrap();
+    // These amounts probe a shallow, zero-fee-balance pool with two initialized ticks.
+    // Keep the generated deployment identity and derive PDAs for this test's arrays.
+    pool.fee_numerator = 3_000;
+    state.trade_fee_rate = 3_000;
+    state.protocol_fee_rate = 120_000;
+    state.fund_fee_rate = 40_000;
+    state.tick_spacing = 8;
+    state.tick_current = 0;
+    state.sqrt_price_x64 = Amount(sqrt_price_from_tick(0).unwrap());
+    state.liquidity = amount(1_000_000_000);
+    state.fee_growth_global0 = Amount::zero();
+    state.fee_growth_global1 = Amount::zero();
+    state.protocol_fees0 = 0;
+    state.protocol_fees1 = 0;
+    state.fund_fees0 = 0;
+    state.fund_fees1 = 0;
+    state.recent_epoch = 4;
+    state.observation_recent_epoch = 4;
+    state.bitmap.fill(0);
+    state.bitmap[7] = 1 << 63;
+    state.bitmap[8] = 1;
+    state.tick_arrays = [(-480, Some(-128)), (0, Some(64)), (480, None)]
+        .into_iter()
+        .map(|(start_tick_index, tick)| RaydiumCLMMArray {
+            address: test_array_pda(&pool.pool_id, start_tick_index),
+            start_tick_index,
+            recent_epoch: 4,
+            ticks: tick
+                .map(|tick| RaydiumCLMMTick {
+                    limit_orders: None,
+                    reward_growths_outside: Vec::new(),
+                    tick,
+                    liquidity_gross: amount(1_000_000_000),
+                    liquidity_net: "0".into(),
+                    fee_growth_outside0: Amount::zero(),
+                    fee_growth_outside1: Amount::zero(),
+                })
+                .into_iter()
+                .collect(),
+        })
+        .collect();
+    pool
 }
 fn amount(n: u64) -> Amount {
     Amount(BigUint::from(n))
