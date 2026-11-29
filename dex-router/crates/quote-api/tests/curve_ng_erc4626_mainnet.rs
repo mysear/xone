@@ -130,6 +130,78 @@ async fn go_mainnet_curve_ng_rebasing_snapshot_quotes_both_directions() {
     .await;
 }
 
+#[test]
+fn go_mainnet_curve_ng_rebasing_mined_exchanges_match_pool_state() {
+    #[derive(Deserialize)]
+    struct RebasingExchange {
+        #[serde(flatten)]
+        exchange: MinedExchange,
+        sell_index: usize,
+        requested_input: Amount,
+    }
+
+    for (raw, number, sell, rounding_loss, tx_hash) in [
+        (
+            include_str!("fixtures/curve_ng_rebasing_link-to-stlink.json"),
+            26_520_118,
+            0,
+            0u8,
+            "0x1b1fbfe6759760d81af0490be8185cffcb0ee49cf6f058a3cb2d22fb75133c53",
+        ),
+        (
+            include_str!("fixtures/curve_ng_rebasing_stlink-to-link.json"),
+            26_520_416,
+            1,
+            1u8,
+            "0x1bce43262b88d1e1ed0b27e0cc6721f46d46ed6deac74ee0be3bbd3f40cd1494",
+        ),
+    ] {
+        let evidence: RebasingExchange = serde_json::from_str(raw).unwrap();
+        let trade = evidence.exchange;
+        assert_eq!(trade.transaction_hash, tx_hash);
+        assert_eq!(evidence.sell_index, sell);
+        assert_eq!(
+            evidence.requested_input.0,
+            &trade.amount_in.0 + rounding_loss
+        );
+        let [parent, after] = [trade.parent_protobuf_hex, trade.after_protobuf_hex].map(|wire| {
+            let bytes = hex::decode(wire).unwrap();
+            snapshot_from_proto(OnlineSnapshot::decode(bytes.as_slice()).unwrap()).unwrap()
+        });
+        assert_eq!(after.reference.block.number_or_slot, number);
+        assert_eq!(parent.reference.block.number_or_slot + 1, number);
+        assert_eq!(
+            parent.reference.block.hash,
+            after.reference.block.parent_hash
+        );
+        let mut pool = parent.pools.into_iter().next().unwrap();
+        let observed = &after.pools[0];
+        let state = pool.multi_asset.as_mut().unwrap();
+        let sell_token = state.assets[sell].token.clone();
+        let buy_token = state.assets[1 - sell].token.clone();
+        let ng = state.curve_ng.as_mut().unwrap();
+        let after_ng = observed
+            .multi_asset
+            .as_ref()
+            .unwrap()
+            .curve_ng
+            .as_ref()
+            .unwrap();
+        ng.timestamp = after_ng.timestamp;
+        ng.block_number = after_ng.block_number;
+        ng.block_hash.clone_from(&after_ng.block_hash);
+        let outcome = xone_protocol_math::multi_asset::quote_exact_in_tokens(
+            &pool,
+            &trade.amount_in,
+            &sell_token,
+            &buy_token,
+        )
+        .unwrap();
+        assert_eq!(outcome.amount_out, trade.amount_out);
+        assert_eq!(outcome.next_pool, *observed);
+    }
+}
+
 async fn check_mainnet_quotes(
     raw: &str,
     address: &str,

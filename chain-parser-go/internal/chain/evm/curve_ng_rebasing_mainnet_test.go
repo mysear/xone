@@ -9,14 +9,10 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
-func TestCurveNGMainnetRebasingSnapshot(t *testing.T) {
-	endpoint := os.Getenv("XONE_CURVE_NG_ARCHIVE_RPC")
-	if endpoint == "" {
-		t.Skip("set XONE_CURVE_NG_ARCHIVE_RPC to query the pinned Ethereum block")
-	}
+func curveNGMainnetLinkPool() config.PoolConfig {
 	const link = "0x514910771af9ca656af840dff83e8264ecf986ca"
 	const stLINK = "0xb8b295df2cd735b15be5eb419517aa626fc43cd5"
-	pool, evidence := curveNGMainnetQuotes(t, endpoint, config.PoolConfig{
+	return config.PoolConfig{
 		ID: "0x7e13876b92f1a62c599c231f783f682e96b91761", Protocol: "curve-stableswap-ng",
 		Token0: link, Token1: stLINK, FeeNumerator: 1_000_000, FeeDenominator: 10_000_000_000,
 		MultiAsset: &config.MultiAssetConfig{
@@ -26,7 +22,15 @@ func TestCurveNGMainnetRebasingSnapshot(t *testing.T) {
 				{Token: stLINK, ExpectedCodeSHA256: "3cc5e539eb61133fec38655ae3f55d8e1f944fce2cbc02e151972cf9c9880545", CurveNGRebasing: true},
 			},
 		},
-	})
+	}
+}
+
+func TestCurveNGMainnetRebasingSnapshot(t *testing.T) {
+	endpoint := os.Getenv("XONE_CURVE_NG_ARCHIVE_RPC")
+	if endpoint == "" {
+		t.Skip("set XONE_CURVE_NG_ARCHIVE_RPC to query the pinned Ethereum block")
+	}
+	pool, evidence := curveNGMainnetQuotes(t, endpoint, curveNGMainnetLinkPool())
 	ng := pool.MultiAsset.CurveNG
 	if pool.AdapterVersion != domain.CurveNGRebasingAdapter || len(ng.RebasingTokenIndices) != 1 || ng.RebasingTokenIndices[0] != 1 ||
 		len(ng.LiveBalances) != 2 {
