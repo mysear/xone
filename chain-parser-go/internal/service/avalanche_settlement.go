@@ -12,6 +12,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 const rawSettlementProvider = "settlement-state-from-recorded-rpc/v1"
@@ -48,11 +49,13 @@ func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.C
 		return current, err
 	}
 	defer finish()
-	block, pools, facts, err := adapter.ReadSettlement(capture, current.Reference.Block.Number+1, head)
-	if errors.Is(err, context.DeadlineExceeded) && capture.Err() == nil {
+	first := current.Reference.Block.Number + 1
+	block, pools, facts, err := adapter.ReadSettlement(capture, first, head)
+	if capture.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrAttemptTimeout)) {
 		// Retry the same unpublished window while the owner still has time to
 		// verify it. A new read checks the native proof and both anchors again.
-		block, pools, facts, err = adapter.ReadSettlement(capture, current.Reference.Block.Number+1, head)
+		s.log.Event("warn", "settlement_read_retry", map[string]any{"chain_key": chain.Key, "first_height": first, "error_code": err.Error()})
+		block, pools, facts, err = adapter.ReadSettlement(capture, first, head)
 	}
 	if err != nil {
 		return current, err

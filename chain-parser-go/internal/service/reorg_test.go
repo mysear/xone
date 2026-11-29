@@ -13,6 +13,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type forkFixture struct {
@@ -224,33 +225,39 @@ func TestAvalancheBoundedForkRestoresSettledWindows(t *testing.T) {
 		t.Fatal(parent.Reference, removed, err)
 	}
 
-	t.Run("timeout retries the same unpublished window", func(t *testing.T) {
-		next := current.Reference.Block
-		next.Number++
-		next.ParentHash, next.Hash = next.Hash, fmt.Sprintf("0x%064x", next.Number+2000)
-		reads := 0
-		reader := settlementReadFunc(func(_ context.Context, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error) {
-			reads++
-			if first != next.Number || head != next {
-				t.Fatalf("retry changed the requested window: %d %v", first, head)
+	for _, timeout := range []error{
+		context.DeadlineExceeded,
+		&rpc.CallError{Class: rpc.Transient, Code: rpc.ErrAttemptTimeout.Error(), Cause: rpc.ErrAttemptTimeout},
+	} {
+		t.Run(timeout.Error()+" retries the same unpublished window", func(t *testing.T) {
+			next := current.Reference.Block
+			next.Number++
+			next.ParentHash, next.Hash = next.Hash, fmt.Sprintf("0x%064x", next.Number+2000)
+			reads := 0
+			reader := settlementReadFunc(func(_ context.Context, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error) {
+				reads++
+				if first != next.Number || head != next {
+					t.Fatalf("retry changed the requested window: %d %v", first, head)
+				}
+				if reads == 1 {
+					return domain.BlockRef{}, nil, nil, timeout
+				}
+				facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
+					Blocks: []domain.FactBlock{{Block: next}}}
+				return next, current.Pools, facts, nil
+			})
+			updated, err := s.publishAvalancheSettlement(ctx, chain, current, next, reader, nil)
+			if err != nil || reads != 2 || updated.Reference.Block != next || updated.Reference.JournalSeq != current.Reference.JournalSeq+1 ||
+				updated.Reference.OnlineGeneration != current.Reference.OnlineGeneration {
+				t.Fatal(updated.Reference, reads, err)
 			}
-			if reads == 1 {
-				return domain.BlockRef{}, nil, nil, context.DeadlineExceeded
+			records, err := store.Records(current.Reference.JournalSeq, 2)
+			if err != nil || len(records) != 1 || records[0].Kind != "BLOCK_COMMIT" || records[0].Reference != updated.Reference {
+				t.Fatal(records, err)
 			}
-			facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
-				Blocks: []domain.FactBlock{{Block: next}}}
-			return next, current.Pools, facts, nil
+			current = updated
 		})
-		updated, err := s.publishAvalancheSettlement(ctx, chain, current, next, reader, nil)
-		if err != nil || reads != 2 || updated.Reference.Block != next || updated.Reference.JournalSeq != current.Reference.JournalSeq+1 ||
-			updated.Reference.OnlineGeneration != current.Reference.OnlineGeneration {
-			t.Fatal(updated.Reference, reads, err)
-		}
-		records, err := store.Records(current.Reference.JournalSeq, 2)
-		if err != nil || len(records) != 1 || records[0].Kind != "BLOCK_COMMIT" || records[0].Reference != updated.Reference {
-			t.Fatal(records, err)
-		}
-	})
+	}
 }
 func TestDeepOrUnconfirmedForkCannotPublishReady(t *testing.T) {
 	for _, mode := range []string{"deep", "disagree", "gap"} {

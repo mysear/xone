@@ -17,6 +17,9 @@ import (
 // ErrorClass is deliberately independent of provider-controlled error messages.
 type ErrorClass string
 
+// ErrAttemptTimeout reports an expired request attempt while its caller is still active.
+var ErrAttemptTimeout = errors.New("RPC_ATTEMPT_TIMEOUT")
+
 const (
 	InvalidRequest   ErrorClass = "invalid_request"
 	Unsupported      ErrorClass = "unsupported"
@@ -65,7 +68,7 @@ func Classify(err error) ErrorClass {
 		return RateLimited
 	case code == "RPC_HTTP_401" || code == "RPC_HTTP_403":
 		return AccessDenied
-	case code == "RPC_NETWORK" || code == "RPC_ERROR_-32603" || code == "RPC_ATTEMPT_TIMEOUT":
+	case code == "RPC_NETWORK" || code == "RPC_ERROR_-32603" || code == ErrAttemptTimeout.Error():
 		return Transient
 	case strings.HasPrefix(code, "RPC_HTTP_"):
 		status, _ := strconv.Atoi(strings.TrimPrefix(code, "RPC_HTTP_"))
@@ -278,7 +281,7 @@ func (c *Client) attempt(ctx context.Context, url, method string, params, out an
 	}
 	err := c.callURL(attemptCtx, url, method, params, out)
 	if p.AttemptTimeout > 0 && err == context.DeadlineExceeded && ctx.Err() == nil && attemptCtx.Err() == context.DeadlineExceeded {
-		err = errors.New("RPC_ATTEMPT_TIMEOUT")
+		err = ErrAttemptTimeout
 	}
 	s.mu.Lock()
 	s.obs.LastLatency = time.Since(start)
