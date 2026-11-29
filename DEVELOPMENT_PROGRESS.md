@@ -532,6 +532,7 @@
 
 #### 当前迭代目标（R01 七链历史部署，2026-11-28）
 
+- 2026-11-29，在原 Avalanche 高度 99,661,976 回采 14 条公开 RPC 响应。Go 按原生格式重算到 99,661,982 的七个区块头，PublicNode 复核目标与结算区块头。常规 Go 读取使用结算状态根验证一笔回执，以及 USDC、WAVAX 两个账户、两份代码和六个存储槽。两个逻辑槽均在正常读取中映射到 Coreth 物理槽零。原始字节已入库并通过竞态回归。历史证据仍缺原 13 账户、32 槽的 `avalanche-07` 封存输入及聚合清单。
 - 入库七链联调启动脚本和额外 23 份回放输入。从独立检出展开留存归档，正常 Go Parser 和 Rust Router 发布 12 个可报价池。HTTP 正反例验证 Ethereum 跳数上限设为 1、2、3 时分别返回无路由、两跳、两跳。 [启动方式](frontend/README.md#七链固定区块联调)
 - Ethereum 在固定高度 26,511,767 加入 DAI/WETH Uniswap V2。独立证明、同块 Go 回执根与常规 Parser/Router 复演通过，原池与 Router 报价均为 165,074,215,811,127,810 个 DAI 最小单位。七链联调发布 12 个池。浏览器与 HTTP 实测留空地址时，100 USDC 经 WETH 两跳兑换 DAI，最大跳数为 1 时返回 `NO_ROUTE`。 [复验证据](integration/test/source/deployment-catalog/README.md#ethereum-daiweth-uniswap-v2-固定块报价)
 - 恢复 Pump Bonding 在 slot 467,957,791 的 Global 和 PumpSwap 在 slot 468,000,909 的 GlobalConfig。两份完整账户均匹配原 SHA-256。固定程序复演重新生成曲线、AMM、迁移、买卖目标及执行银行夹具。Rust Parser 4 项和 Router 14 项专项通过，独立复验通过 AMM 22 步、买入目标 7 步、卖出目标 18 步以及毕业迁移和直接使用新建池的 3 笔交易。原多账户 RPC 响应仍待恢复。
