@@ -6425,3 +6425,11 @@ ExactIn 毛额上界和 ExactOut 所需输入下界覆盖单币加入与单次�
 Solidity 编译器对应源码为 `ethereum/solidity` 的 `v0.8.19` 标签。归档含 Solidity、Aerodrome 和 OpenZeppelin 原许可文本。
 
 [固定归档](integration/test/source/deployment-catalog/evidence/base-aerodrome-v2-exact-source-63280446.tar.gz) · [复验回归](integration/tools/acceptance/tests/test_r01_public_catalog_exact.py)
+
+## Aerodrome Slipstream 工厂精确源码复验（2026-11-30，R01）
+
+用固定 Solidity `0.7.6+commit.7338295f` 和已记录的完整输入重编译 `CLFactory`。Base 高度 63,280,446 的工厂运行时代码 4,958 字节全部匹配，包含原部署 metadata。`poolImplementation()` 在同一高度返回 `0xec8e5342b19977b4ef8892e02d8daecfa1315831`，与工厂不可变量和样本池指向的实现代码一致。
+
+两款工厂的三项精确源码测试均在 Python 3.11 普通与优化模式通过。联合验收仍缺原始历史目录和封存输入。Solidity 编译器对应源码为 `ethereum/solidity` 的 `v0.7.6` 标签。
+
+[固定归档](integration/test/source/deployment-catalog/evidence/base-slipstream-exact-source-63280446.tar.gz) · [复验回归](integration/tools/acceptance/tests/test_r01_public_catalog_exact.py)

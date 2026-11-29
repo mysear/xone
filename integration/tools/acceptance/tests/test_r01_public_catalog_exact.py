@@ -15,6 +15,14 @@ import r01_public_catalog_history as history
 from r01_native_catalog_fixtures import open_archive
 ROOT=TOOLS.parents[2]
 BASE=ROOT/'integration/test/source/deployment-catalog'
+EXACT_CASES = (
+    ('base-aerodrome-v2', 'base-aerodrome-v2-exact-source-63280446.tar.gz',
+     'af6521be684b7705341ebde54ac1d12087d38512f3c14bfc753d30d00b3c38b8',
+     '0.8.19+commit.7dd6d404'),
+    ('base-aerodrome-slipstream', 'base-slipstream-exact-source-63280446.tar.gz',
+     'b5200de8cb062fb13e27b2e217aca61d723e186240e3144250683fca04f4007b',
+     '0.7.6+commit.7338295f'),
+)
 
 class ExactSourceBindingTests(unittest.TestCase):
     @classmethod
@@ -22,31 +30,31 @@ class ExactSourceBindingTests(unittest.TestCase):
         directory = TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.root = Path(directory.name)
-        prefix = BASE.relative_to(ROOT) / 'metadata-exact/base-aerodrome-v2'
-        names = ('exact-standard-input.json', 'compiled-artifact.json',
-                 'soljson-v0.8.19+commit.7dd6d404.js', 'solc-official-list.json',
-                 'factory-code.json', 'implementation-getter.json', 'implementation-code.json',
-                 'deployment.json', 'manifest.json', 'report.json')
-        (cls.root / prefix).mkdir(parents=True)
-        with open_archive('base-aerodrome-v2-exact-source-63280446.tar.gz',
-                          'af6521be684b7705341ebde54ac1d12087d38512f3c14bfc753d30d00b3c38b8') as archive:
-            for name in names:
-                path = prefix / name
-                member = archive.getmember(path.as_posix())
-                if not member.isfile() or member.size > 16 << 20:
-                    raise ValueError(f'Invalid exact source fixture member {path}')
-                with archive.extractfile(member) as source:
-                    (cls.root / path).write_bytes(source.read())
+        cls.fixtures = {}
+        for deployment_id, archive_name, digest, compiler in EXACT_CASES:
+            prefix = BASE.relative_to(ROOT) / 'metadata-exact' / deployment_id
+            names = ('exact-standard-input.json', 'compiled-artifact.json',
+                     f'soljson-v{compiler}.js', 'solc-official-list.json',
+                     'factory-code.json', 'implementation-getter.json', 'implementation-code.json',
+                     'deployment.json', 'manifest.json', 'report.json')
+            (cls.root / prefix).mkdir(parents=True)
+            with open_archive(archive_name, digest) as archive:
+                for name in names:
+                    path = prefix / name
+                    member = archive.getmember(path.as_posix())
+                    if not member.isfile() or member.size > 32 << 20:
+                        raise ValueError(f'Invalid exact source fixture member {path}')
+                    with archive.extractfile(member) as source:
+                        (cls.root / path).write_bytes(source.read())
+            cls.fixtures[deployment_id] = cls.root / prefix
         (cls.root / 'integration/artifacts/local').mkdir(parents=True)
-        cls.manifest = cls.root / prefix / 'manifest.json'
-        cls.report = cls.root / prefix / 'report.json'
-        cls.deployment = cls.root / prefix / 'deployment.json'
 
     def test_exact_source_manifest_is_bound_to_catalog_runtime_and_full_input(self):
-        row=catalog.load_json(self.deployment)
+        directory = self.fixtures['base-aerodrome-v2']
+        row=catalog.load_json(directory / 'deployment.json')
         def ref(path):
             return {'path':path.relative_to(self.root).as_posix(),'sha256':catalog.sha256(path.read_bytes())}
-        row['exact_source_compilation']={'entry_id':row['id'],'input_manifest':ref(self.manifest),'report':ref(self.report)}
+        row['exact_source_compilation']={'entry_id':row['id'],'input_manifest':ref(directory/'manifest.json'),'report':ref(directory/'report.json')}
         entry,result=catalog.preflight_exact_source(self.root,row)
         self.assertTrue(result['metadata_exact'])
         self.assertTrue(result['implementation_targets'][0]['immutable_target'])
@@ -66,6 +74,17 @@ class ExactSourceBindingTests(unittest.TestCase):
                 value['entries']=[altered if e['id']==row['id'] else e for e in value['entries']]
             return value
         with patch.object(catalog,'json_blob',side_effect=changed),self.assertRaises(catalog.CatalogError):catalog.preflight_exact_source(self.root,row)
+
+    def test_slipstream_exact_rebuild_binds_pool_implementation(self):
+        directory = self.fixtures['base-aerodrome-slipstream']
+        [entry] = catalog.load_json(directory / 'manifest.json')['entries']
+        [recorded] = catalog.load_json(directory / 'report.json')['entries']
+        [target] = recorded['implementation_targets']
+        self.assertEqual(target['getter'], '0xcefa7799')
+        self.assertEqual(target['address'], '0xec8e5342b19977b4ef8892e02d8daecfa1315831')
+        self.assertTrue(target['immutable_target'])
+        self.assertTrue(recorded['metadata_exact'])
+        self.assertEqual(catalog.replay_exact_sources(self.root, [entry]), {entry['id']: recorded})
 
     def test_exact_compiler_rebuild_rejects_rehashed_source_settings_and_getter_substitution(self):
         script=r"""
@@ -99,7 +118,8 @@ try {
  }
 }finally{fs.rmSync(tmp,{recursive:true,force:true})}
 """
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_exact_sources.cjs'),str(self.manifest),str(self.root)],capture_output=True,text=True,timeout=120)
+        manifest = self.fixtures['base-aerodrome-v2'] / 'manifest.json'
+        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_exact_sources.cjs'),str(manifest),str(self.root)],capture_output=True,text=True,timeout=120)
         self.assertEqual(p.returncode,0,p.stderr)
 
 class SBFRecordedBuildTests(unittest.TestCase):
