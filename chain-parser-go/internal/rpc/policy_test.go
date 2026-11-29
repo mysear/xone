@@ -114,6 +114,32 @@ func TestRetryClassificationAndRateBudget(t *testing.T) {
 	}
 }
 
+func TestRateBudgetWaitsForSharedEndpointAndHonorsCancellation(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":true}`)
+	}))
+	defer server.Close()
+	client := New([]string{server.URL}, time.Second, 1024)
+	if err := client.SetPolicy(Policy{RequestsPerSecond: 10, Burst: 1, MaxRateWait: 500 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	var out bool
+	if err := client.Call(context.Background(), "test", nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	_, children := client.ProviderClients()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := children[0].Call(ctx, "test", nil, &out); Classify(err) != Deadline || calls.Load() != 1 {
+		t.Fatalf("canceled budget wait reached upstream: %v, %d calls", err, calls.Load())
+	}
+	if err := children[0].Call(context.Background(), "test", nil, &out); err != nil || calls.Load() != 2 {
+		t.Fatalf("shared budget did not replenish: %v, %d calls", err, calls.Load())
+	}
+}
+
 func TestCancellationTotalTimeoutAndSecretFreeProviderObservation(t *testing.T) {
 	var calls atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(429) }))

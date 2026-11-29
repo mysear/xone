@@ -98,6 +98,7 @@ type Policy struct {
 	MaxBackoff        time.Duration
 	RequestsPerSecond float64
 	Burst             int
+	MaxRateWait       time.Duration
 }
 
 type ProviderObservation struct {
@@ -154,13 +155,50 @@ func (c *Client) state(url string) *providerState {
 	return s
 }
 func (c *Client) SetPolicy(p Policy) error {
-	if p.MaxAttempts < 0 || p.MaxAttempts > 1024 || p.BaseBackoff < 0 || p.MaxBackoff < 0 || p.BaseBackoff > p.MaxBackoff || p.RequestsPerSecond < 0 || math.IsNaN(p.RequestsPerSecond) || math.IsInf(p.RequestsPerSecond, 0) || p.Burst < 0 || (p.RequestsPerSecond > 0 && p.Burst == 0) {
+	if p.MaxAttempts < 0 || p.MaxAttempts > 1024 || p.BaseBackoff < 0 || p.MaxBackoff < 0 || p.BaseBackoff > p.MaxBackoff || p.RequestsPerSecond < 0 || math.IsNaN(p.RequestsPerSecond) || math.IsInf(p.RequestsPerSecond, 0) || p.Burst < 0 || (p.RequestsPerSecond > 0 && p.Burst == 0) || p.MaxRateWait < 0 || (p.MaxRateWait > 0 && p.RequestsPerSecond == 0) {
 		return errors.New("RPC_POLICY_INVALID")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.policy = p
 	return nil
+}
+
+func (b *providerRateBudget) take(ctx context.Context, policy Policy, cost float64) (bool, error) {
+	if cost > float64(policy.Burst) {
+		return false, nil
+	}
+	deadline := time.Now().Add(policy.MaxRateWait)
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		b.mu.Lock()
+		now := time.Now()
+		if b.updated.IsZero() {
+			b.tokens = float64(policy.Burst)
+		} else {
+			b.tokens = math.Min(float64(policy.Burst), b.tokens+now.Sub(b.updated).Seconds()*policy.RequestsPerSecond)
+		}
+		b.updated = now
+		if b.tokens >= cost {
+			b.tokens -= cost
+			b.mu.Unlock()
+			return true, nil
+		}
+		seconds := (cost - b.tokens) / policy.RequestsPerSecond
+		b.mu.Unlock()
+		if seconds > deadline.Sub(now).Seconds() {
+			return false, nil
+		}
+		wait := time.NewTimer(time.Duration(math.Ceil(seconds * float64(time.Second))))
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return false, ctx.Err()
+		case <-wait.C:
+		}
+	}
 }
 func (c *Client) getPolicy() Policy { c.mu.Lock(); defer c.mu.Unlock(); return c.policy }
 func (c *Client) isQuarantined(url string) bool {
@@ -213,24 +251,14 @@ func (c *Client) attempt(ctx context.Context, url, method string, params, out an
 	s := c.state(url)
 	p := c.getPolicy()
 	if p.RequestsPerSecond > 0 {
-		budget := s.budget
-		budget.mu.Lock()
-		now := time.Now()
-		if budget.updated.IsZero() {
-			budget.tokens = float64(p.Burst)
-		} else {
-			budget.tokens = math.Min(float64(p.Burst), budget.tokens+now.Sub(budget.updated).Seconds()*p.RequestsPerSecond)
-		}
-		budget.updated = now
 		cost := 1.0
 		if batch, ok := params.(ethCallBatch); ok {
 			cost = float64(len(batch))
 		}
-		allowed := budget.tokens >= cost
-		if allowed {
-			budget.tokens -= cost
+		allowed, err := s.budget.take(ctx, p, cost)
+		if err != nil {
+			return err
 		}
-		budget.mu.Unlock()
 		if !allowed {
 			s.mu.Lock()
 			s.obs.BudgetRejections++

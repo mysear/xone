@@ -98,6 +98,7 @@ func newChainRPC(chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.
 	if rate := chain.RPCRateLimit; rate != nil {
 		policy.RequestsPerSecond = rate.RequestsPerSecond
 		policy.Burst = rate.Burst
+		policy.MaxRateWait = time.Duration(rate.MaxWaitMS) * time.Millisecond
 	}
 	if policy != (rpc.Policy{}) {
 		err := client.SetPolicy(policy)

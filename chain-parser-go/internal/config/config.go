@@ -305,6 +305,7 @@ type RPCRetryConfig struct {
 type RPCRateLimitConfig struct {
 	RequestsPerSecond float64 `json:"requests_per_second"`
 	Burst             int     `json:"burst"`
+	MaxWaitMS         uint64  `json:"max_wait_ms,omitempty"`
 }
 
 type Chain struct {
@@ -670,7 +671,7 @@ func (c Config) Validate(expected string) error {
 		}
 		if rate := ch.RPCRateLimit; rate != nil {
 			if expected != "chain-parser-go" || len(ch.RPCURLs) == 0 || rate.RequestsPerSecond <= 0 ||
-				math.IsNaN(rate.RequestsPerSecond) || math.IsInf(rate.RequestsPerSecond, 0) || rate.Burst < 1 {
+				math.IsNaN(rate.RequestsPerSecond) || math.IsInf(rate.RequestsPerSecond, 0) || rate.Burst < 1 || rate.MaxWaitMS >= c.Journal.TimeoutMS {
 				return errors.New("CONFIG_RPC_RATE_LIMIT")
 			}
 		}
