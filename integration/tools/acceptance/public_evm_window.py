@@ -23,6 +23,7 @@ BSC_SWAP_WITNESS = 'https://bsc-rpc.publicnode.com'
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
+MAX_WINDOW_SECONDS = 1800
 
 
 def capture_time_key(value):
@@ -120,18 +121,23 @@ def config_for(target):
             and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
-    if chain['key'] == 'evm:43114':
-        chain['rpc_urls'] = ['https://avalanche-c-chain-rpc.publicnode.com',
-                             'https://avalanche.api.onfinality.io/public/ext/bc/C/rpc']
     if chain['key'] in V3_MULTICALL:
         chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000)
         for pool in chain['pools']:
             if 'v3' in pool:
                 pool['v3'].pop('tick_read_batch_size', None)
                 pool['v3']['tick_read_multicall'] = True
+    if chain['key'] == 'evm:43114':
+        chain['rpc_urls'] = ['https://avalanche-c-chain-rpc.publicnode.com',
+                             'https://api.avax.network/ext/bc/C/rpc']
+        chain['rpc_rate_limit'] = dict(requests_per_second=6, burst=3, max_wait_ms=3000)
+        chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=250, max_backoff_ms=1200, attempt_timeout_ms=3500)
+        for pool in chain['pools']:
+            if 'v3' in pool:
+                pool['v3']['tick_read_concurrency'] = 2
     config['chains'] = [chain]
     # Sample short finalized tails even on chains whose blocks arrive sub-second.
-    config['journal']['poll_interval_ms'] = 2000
+    config['journal']['poll_interval_ms'] = 1000 if chain['key'] == 'evm:43114' else 2000
     config['journal']['raw_evidence'] = dict(max_bytes=512 << 20, max_records=8192,
                                              max_record_bytes=4 * config['journal']['max_payload_bytes'] + 16384)
     return config, chain
@@ -498,8 +504,9 @@ def main(argv=None):
             config['startup']['max_tail_blocks'] = args.max_tail_blocks
         if args.block_stage_workers is not None:
             chain['block_stage_workers'] = args.block_stage_workers
-        if not (2 <= args.commits <= config['startup']['max_tail_blocks'] and 1 <= args.window_timeout <= 600):
-            parser.error('--commits must fit a multi-block tail and --window-timeout must be 1 to 600 seconds')
+        if not (2 <= args.commits <= config['startup']['max_tail_blocks']
+                and 1 <= args.window_timeout <= MAX_WINDOW_SECONDS):
+            parser.error(f'--commits must fit a multi-block tail and --window-timeout must be 1 to {MAX_WINDOW_SECONDS} seconds')
         retained = args.capture_directory
         if retained is not None:
             retained = retained.resolve()
