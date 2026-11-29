@@ -293,12 +293,12 @@ def audit_approval(rows, bank, mode, exact, quote, selected):
 
 
 @contextmanager
-def shared_geth_bank(node, report, output):
+def shared_geth_bank(node, report, output, cancun=False):
     output.mkdir(parents=True)
     bank = report['executionBank']
     environment = bank['runs'][0]['execution_environment']
     genesis = output / 'genesis.json'
-    genesis.write_text(json.dumps(dict(
+    genesis_config = dict(
         config=dict.fromkeys(('homesteadBlock', 'eip150Block', 'eip155Block', 'eip158Block',
                               'byzantiumBlock', 'constantinopleBlock', 'petersburgBlock',
                               'istanbulBlock', 'berlinBlock', 'londonBlock', 'mergeNetsplitBlock',
@@ -309,7 +309,16 @@ def shared_geth_bank(node, report, output):
                                         code=account['code'], storage={row['slot']: row['value']
                                             for row in account['storage'] if int(row['value'], 16)})
                for account in bank['accounts'] if account['exists']},
-    )))
+    )
+    beacon_address = '0x000f3df6d732807ef1319fb7b8bb8522d0beac02'
+    # Geth v1.16.7 params.BeaconRootsCode.
+    beacon_code = ('0x3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b'
+                   '5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b'
+                   '5f5ffd5b62001fff42064281555f359062001fff015500')
+    if cancun:
+        genesis_config['config']['cancunTime'] = 0
+        genesis_config['alloc'][beacon_address] = dict(balance='0x0', nonce='0x1', code=beacon_code)
+    genesis.write_text(json.dumps(genesis_config))
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -341,7 +350,7 @@ def shared_geth_bank(node, report, output):
                 geth.stdin.flush()
                 require(select.select([geth.stdout], [], [], 10)[0] and geth.stdout.readline(), 'Geth mining')
             source, execution = (rpc('eth_getBlockByNumber', [hex(height), False]) for height in (1, 2))
-            require(source and execution and execution.get('parentBeaconBlockRoot') is None, 'Shanghai headers')
+            require(source and execution and ('parentBeaconBlockRoot' in execution) == cancun, 'EVM fork headers')
             anchor = bank['state_anchor']
             anchor.update(block_number=1, block_hash=source['hash'], parent_hash=source['parentHash'],
                           timestamp=int(source['timestamp'], 16), genesis_hash=first['hash'],
@@ -349,6 +358,15 @@ def shared_geth_bank(node, report, output):
             environment.update(block_number=2, block_hash=execution['hash'], parent_hash=execution['parentHash'],
                                timestamp=int(execution['timestamp'], 16), coinbase=execution['miner'],
                                prevrandao=execution['mixHash'], base_fee=str(int(execution['baseFeePerGas'], 16)))
+            if cancun:
+                environment.update(fork='cancun', parent_beacon_block_root=execution['parentBeaconBlockRoot'],
+                                   excess_blob_gas=int(execution['excessBlobGas'], 16))
+                index = environment['timestamp'] % 8191
+                slots = [f'0x{key:064x}' for key in (index, index + 8191)]
+                bank['accounts'].append(dict(address=beacon_address, exists=True, balance='0', nonce=1,
+                    code=beacon_code, storage=[dict(slot=slot, value=rpc('eth_getStorageAt',
+                        [beacon_address, slot, {'blockHash': source['hash'], 'requireCanonical': True}]))
+                        for slot in slots]))
             report['binding']['block'].update(number_or_slot=1, hash=source['hash'],
                                               parent_hash=source['parentHash'], timestamp_ms=anchor['timestamp'] * 1000)
             for pool in report['binding']['pools']:
@@ -607,12 +625,12 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             process.wait(timeout=10)
 
 
-if __name__ == '__main__' and sys.argv[1:2] == ['--shared-geth']:
+if __name__ == '__main__' and sys.argv[1:2] in (['--shared-geth'], ['--shared-geth-cancun']):
     flow = sys.argv[2]
     require(flow in ('prefix', 'suffix', 'dag'), 'Unsupported shared flow')
     binary, bank, output, node = (Path(arg).resolve() for arg in sys.argv[3:])
     report = json.loads(bank.read_bytes())
-    with shared_geth_bank(node, report, output) as (bank, endpoint, state_root, rpc):
+    with shared_geth_bank(node, report, output, sys.argv[1].endswith('-cancun')) as (bank, endpoint, state_root, rpc):
         def rewind():
             rpc('debug_setHead', ['0x1'])
             require(rpc('eth_getBlockByNumber', ['0x2', False]) is None, 'Geth execution block rewind')

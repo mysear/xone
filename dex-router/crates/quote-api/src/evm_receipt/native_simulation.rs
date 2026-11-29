@@ -10,6 +10,7 @@ use xone_execution_plan::{Context, Transaction};
 use xone_execution_preparation::evm_native_cost::measured_native_cost;
 use xone_simulation::evm_fixture::{
     EvmStatus, FixtureState, SimulationOutcome, TransactionContext,
+    ATOMIC_V2_CANCUN_SIMULATOR_VERSION,
 };
 
 pub(crate) async fn compare(
@@ -230,7 +231,7 @@ async fn observe(
         "gasUsed":local.execution.gas_used,"logsHash":local.execution.logs_hash,
         "returnData":outcome["returnData"],"localReceiptHash":local.receipt_hash,"settlement":settlement,
     });
-    if env.fork == "shanghai" {
+    if env.fork == "shanghai" || local.simulator_version == ATOMIC_V2_CANCUN_SIMULATOR_VERSION {
         let native = local.native_fees.as_ref().ok_or_else(unsupported)?;
         let gas_price = quantity(&simulated[0]["transactions"][0]["gasPrice"])?;
         let model = measured_native_cost(

@@ -30,6 +30,7 @@ use xone_execution_plan::{
     BoundEvmExecution, Context, ExecutorIdentity, Transaction,
 };
 pub const SIMULATOR_VERSION: &str = "provided-local-state/shanghai-v1";
+pub const ATOMIC_V2_CANCUN_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-cancun-v1";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateAnchor {
@@ -1819,8 +1820,33 @@ fn simulate_execution(
         .validate(pools, allowlist)
         .map_err(|e| failure(SimulationBindingMismatch, "binding", e))?;
     fixture.validate_shape(budget)?;
-    fixture
-        .validate_snapshot_environment(bound.snapshot, op.map_or("shanghai", |o| o.fork.label()))?;
+    let shared_flow = source.shared_flow();
+    let atomic_v2_cancun = fixture.execution_environment.fork == "cancun"
+        && op.is_none()
+        && (shared_flow.is_some()
+            || matches!(
+                source,
+                BoundSource::Split(_, _, None, None)
+                    | BoundSource::ExactIn(_, None)
+                    | BoundSource::ExactOut(_, None)
+            ));
+    let fork = if atomic_v2_cancun {
+        if fixture
+            .execution_environment
+            .parent_beacon_block_root
+            .is_none()
+        {
+            return Err(failure(
+                SimulationEnvironmentMismatch,
+                "beacon_root",
+                "missing parent beacon block root",
+            ));
+        }
+        "cancun"
+    } else {
+        op.map_or("shanghai", |o| o.fork.label())
+    };
+    fixture.validate_snapshot_environment(bound.snapshot, fork)?;
     let tx = transaction_context;
     if tx.chain_id != fixture.execution_environment.chain_id
         || tx.gas_limit == 0
@@ -1929,6 +1955,9 @@ fn simulate_execution(
         0
     };
     let mut image = fixture.to_image(budget)?;
+    if atomic_v2_cancun {
+        image = singleton::apply_beacon_root(fixture, image)?;
+    }
     let touched_pools = bound
         .touched_pool_ids
         .into_iter()
@@ -2111,7 +2140,6 @@ fn simulate_execution(
         &context.recipient,
         "recipient_buy_before",
     )?;
-    let shared_flow = source.shared_flow();
     let shared_balances = if let Some((executor, intermediate, _)) = shared_flow {
         let balances = intermediate
             .iter()
@@ -2351,6 +2379,8 @@ fn simulate_execution(
         .transpose()?;
     let simulator_version = if op.is_some() {
         "provided-local-state/op-signed-v1"
+    } else if atomic_v2_cancun {
+        ATOMIC_V2_CANCUN_SIMULATOR_VERSION
     } else {
         SIMULATOR_VERSION
     };
@@ -2363,8 +2393,8 @@ fn simulate_execution(
         authority: DataAuthority::ProvidedLocalState,
         plan_validation: "BOUND_REVALIDATED".into(),
         execution: EvmReceipt {
-            logs_hash: shared_flow
-                .map(|_| execution_logs_hash(&actual.result))
+            logs_hash: (shared_flow.is_some() || atomic_v2_cancun)
+                .then(|| execution_logs_hash(&actual.result))
                 .transpose()?,
             status,
             gas_used: actual.result.gas_used(),

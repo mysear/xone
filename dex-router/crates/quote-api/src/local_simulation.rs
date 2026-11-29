@@ -314,6 +314,14 @@ impl PreparedExecution {
             })
             .unwrap_or(&request.fixture.execution_environment)
             .clone();
+        let atomic_v2_cancun = request.fixture.execution_environment.fork == "cancun"
+            && request.singleton.is_none()
+            && request.op_user.is_none()
+            && wrap_seq.is_none()
+            && request
+                .split
+                .as_ref()
+                .is_none_or(|split| split.approval_sequence.is_none());
         let template_bound = if let Some(shared) = &request.shared_dag {
             Some(json!(shared.bound))
         } else if let Some(shared) = &request.shared_prefix {
@@ -332,6 +340,12 @@ impl PreparedExecution {
                     json!(s.bound)
                 },
             )
+        } else if atomic_v2_cancun {
+            request
+                .bound
+                .as_ref()
+                .map(|bound| json!(bound))
+                .or_else(|| request.exact_out_bound.as_ref().map(|bound| json!(bound)))
         } else {
             wrap_seq.map(|seq| {
                 if let Some(b) = &request.bound {
@@ -342,8 +356,13 @@ impl PreparedExecution {
             })
         };
         let split_receipt = if let Some(bound) = template_bound {
+            let simulator_version = if atomic_v2_cancun {
+                xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
+            } else {
+                xone_simulation::evm_fixture::SIMULATOR_VERSION
+            };
             Some(
-                json!({"bound":bound,"source_fixture_hash":hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING","fixture"))?,"transaction_context":request.transaction_context,"limits":request.budget,"simulator_version":xone_simulation::evm_fixture::SIMULATOR_VERSION}),
+                json!({"bound":bound,"source_fixture_hash":hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING","fixture"))?,"transaction_context":request.transaction_context,"limits":request.budget,"simulator_version":simulator_version}),
             )
         } else {
             None
@@ -597,6 +616,9 @@ impl LocalSimulation {
     pub(crate) fn fixture(&self) -> &xone_simulation::evm_fixture::FixtureState {
         &self.bundle.fixture
     }
+    pub(crate) fn uses_singleton_cancun(&self) -> bool {
+        self.bundle.fixture.execution_environment.fork == "cancun" && self.bundle.executor.is_none()
+    }
     pub(crate) fn matches_snapshot(
         &self,
         reference: &xone_domain::SnapshotRef,
@@ -660,22 +682,18 @@ impl LocalSimulation {
         {
             return Err(err("SIMULATION_STATE_CHAIN_MISMATCH"));
         }
-        if bundle.fixture.execution_environment.fork == "cancun" {
-            if bundle.executor.is_some()
-                || bundle.split_executor.is_some()
-                || bundle.shared_suffix_executor.is_some()
-                || bundle.shared_prefix_executor.is_some()
-                || bundle.shared_dag_executor.is_some()
-                || bundle.wrap_replay.is_some()
+        if bundle.fixture.execution_environment.fork == "cancun"
+            && (bundle.wrap_replay.is_some()
                 || bundle.approval_replay.is_some()
-                || bundle.op_attributes_calldata.is_some()
-            {
-                return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
-            }
-        } else if !bundle
-            .executor
-            .as_ref()
-            .is_some_and(|executor| sim.allowed_targets.contains(&executor.target))
+                || bundle.op_attributes_calldata.is_some())
+        {
+            return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+        }
+        if (bundle.fixture.execution_environment.fork != "cancun" || bundle.executor.is_some())
+            && !bundle
+                .executor
+                .as_ref()
+                .is_some_and(|executor| sim.allowed_targets.contains(&executor.target))
         {
             return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
         }
@@ -815,7 +833,7 @@ impl LocalSimulation {
         cached: &Selection,
     ) -> Result<String> {
         let allowed = &config.config.simulation.allowed_targets;
-        if self.bundle.fixture.execution_environment.fork == "cancun" {
+        if self.uses_singleton_cancun() {
             return Ok(singleton_order(config, cached)?
                 .bind(&cached.view().pools)?
                 .binding_hash);
@@ -1175,11 +1193,7 @@ impl LocalSimulation {
         }
         let allowed = &config.config.simulation.allowed_targets;
         let singleton = self
-            .bundle
-            .fixture
-            .execution_environment
-            .fork
-            .eq("cancun")
+            .uses_singleton_cancun()
             .then(|| singleton_order(config, cached))
             .transpose()
             .map_err(|e| Failure::new(&e.0, "binding"))?;

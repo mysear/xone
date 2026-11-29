@@ -6,7 +6,7 @@ pub const SINGLETON_SIMULATOR_VERSION: &str = "provided-local-state/singleton-ca
 pub const BEACON_ROOTS_ADDRESS: &str = "0x000f3df6d732807ef1319fb7b8bb8522d0beac02";
 const BEACON_ROOTS_CODE: &str = "0x3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b5f5ffd5b62001fff42064281555f359062001fff015500";
 
-fn apply_beacon_root(
+pub(super) fn apply_beacon_root(
     fixture: &FixtureState,
     mut image: Arc<core::StateImage>,
 ) -> Result<Arc<core::StateImage>> {

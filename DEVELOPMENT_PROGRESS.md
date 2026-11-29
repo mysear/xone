@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I8 Cancun 标准 V2 原子执行（2026-11-29）|§14.2–14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|标准 V2 单路径、顺序拆单及共享计划绑定 Cancun 环境和仿真版本。REVM 在用户交易前重放 EIP-4788 环形缓冲区写入。共享前缀、后缀和 DAG 在独立 Geth 上通过六组两种金额模式的仿真、构建、费用和执行块失效对照。报价和仿真共 111 项回归通过。|扩大到实时状态及后续硬分叉，继续复验完整链费。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 标准 V2 共享候选证据缓存（2026-11-29）|§14.5；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|内部报价证据按共享候选哈希返回最近一次节点对照、仿真摘要及待签名交易摘要。ExactIn、ExactOut 的三类候选通过 HTTP 回读，后续本地仿真和执行块回退后仍可读取原证据。报价库 69 项通过。|证据跟随报价缓存回收，跨进程留存待验收。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 标准 V2 共享执行块失效（2026-11-29）|§14.2–14.3、§15.3；WP14、WP15、WP16|LOCAL_SCOPE_VERIFIED|在独立 Geth 回退规范执行块后，节点检查拒绝使用原块的共享仿真与交易构建，返回 HTTP 409。三类候选以及费用优先选择在正常执行与块回退场景通过 HTTP 对照。|实时准备和完整链费待验收。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|
 |I8 标准 V2 共享构建节点证据（2026-11-29）|§14.3、§15.3、§17；WP14、WP15、WP16、WP17|LOCAL_SCOPE_VERIFIED|共享候选的 `/build` 可要求在同一快照重新运行节点仿真，并将证据及执行费绑定到 unsigned build。用节点 Gas、有效单价和规范执行块基础费复算 Gas 费、燃烧量及小费。前缀、后缀、DAG 的六组 ExactIn 与 ExactOut 构建通过 Geth 对照，另通过费用优先选择哈希和 69 项报价库回归。|构建仍需实时状态与完整链费验证才能标记为就绪。 [HTTP 复验](integration/tools/acceptance/ordered_split_http.py)|

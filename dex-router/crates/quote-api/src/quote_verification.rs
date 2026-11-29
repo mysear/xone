@@ -20,7 +20,7 @@ impl Api {
                 && sell != ZERO_ADDRESS
                 && buy != ZERO_ADDRESS
                 && !backend.has_op_source()
-                && backend.fixture().execution_environment.fork == "cancun"
+                && backend.uses_singleton_cancun()
                 && backend
                     .fixture()
                     .execution_environment
