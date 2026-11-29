@@ -159,8 +159,8 @@ class PublicPoolProbe(unittest.TestCase):
 
     def test_ethereum_owner_reserves_must_match_finalized_contract(self):
         self.chain_id = 1
-        target = dict(self.target, chain_key="evm:1", chain_id=1, owner="chain-parser-go")
-        target.pop("public_pool_probe")
+        target = dict(self.target, chain_key="evm:1", chain_id=1, owner="chain-parser-go",
+                      public_pool_probe=dict(self.pool, protocol="uniswap-v2-complete"))
         chain = dict(rpc_urls=target["rpc_urls"], pools=[dict(
             id=self.pool["pool"], protocol="uniswap-v2-complete", token0=self.pool["token0"], token1=self.pool["token1"],
             v2=dict(expected_factory=self.pool["factory"], expected_code_sha256=self.pool["runtime_sha256"]))])
@@ -172,6 +172,9 @@ class PublicPoolProbe(unittest.TestCase):
             row = smoke.check_snapshot(target, chain, snapshot, 10000)
             self.assertEqual(row["contract_state"], dict(reserve0="37", reserve1="55"))
             self.assertEqual(row["rpc"], chain["rpc_urls"][1])
+            different_pool = dict(target, public_pool_probe=dict(target["public_pool_probe"], pool="0x" + "9" * 40))
+            with self.assertRaisesRegex(ValueError, "differs from the public pool probe"):
+                smoke.check_snapshot(different_pool, chain, snapshot, 10000)
             pool["reserve1"] = "56"
             with self.assertRaisesRegex(ValueError, "same-block contract"):
                 smoke.check_snapshot(target, chain, snapshot, 10000)
@@ -209,6 +212,8 @@ class PublicPoolProbe(unittest.TestCase):
                     self.assertEqual(pool["v3"]["tick_read_concurrency"], 4)
                     expected_batch = {"evm:8453": 1, "evm:137": 10}.get(chain["key"], 16)
                     self.assertEqual(pool["v3"]["tick_read_batch_size"], expected_batch)
+                if chain["key"] == "evm:1":
+                    self.assertEqual(chain["pools"], base["pools"])
 
     def test_pool_from_different_chain_cannot_match_by_address(self):
         chain = {"pools": [{"id": "pool", "token0": "a", "token1": "b", "protocol": "pancake-v2"}]}

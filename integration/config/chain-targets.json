@@ -24,7 +24,17 @@
       ],
       "documentation": "https://ethereum.org/en/developers/docs/networks/",
       "genesis_evidence": "integration/test/source/chain-genesis-observations.json",
-      "genesis_evidence_sha256": "a8ec21f63d83b92c54fd273ff0fa9062fbe011cc090f23c5754049912038dcc9"
+      "genesis_evidence_sha256": "a8ec21f63d83b92c54fd273ff0fa9062fbe011cc090f23c5754049912038dcc9",
+      "public_pool_probe": {
+        "protocol": "uniswap-v2-complete",
+        "pool": "0xa478c2975ab1ea89e8196811f51a7b7ade33eb11",
+        "factory": "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "token0": "0x6b175474e89094c44da98b954eedeac495271d0f",
+        "token1": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "runtime_sha256": "8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4",
+        "fee_numerator": 3,
+        "fee_denominator": 1000
+      }
     },
     "base": {
       "chain_key": "evm:8453",

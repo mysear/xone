@@ -122,6 +122,21 @@ class PublicWindow(unittest.TestCase):
                 self.assertNotIn('tick_read_batch_size', chain['pools'][0]['v3'])
                 self.assertEqual(chain['rpc_retry']['max_attempts'], 4)
 
+    def test_ethereum_window_prefers_the_proof_capable_source(self):
+        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
+                patch('public_evm_window.check_snapshot', return_value={}) as check, \
+                patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
+            self.assertEqual(main(['--chain', 'ethereum']), 0)
+        config = collect.call_args.args[1]
+        self.assertIs(config, replay.call_args.args[2])
+        chain, = config['chains']
+        primary, secondary = chain['rpc_urls']
+        self.assertEqual(primary, 'https://eth.drpc.org')
+        self.assertEqual(secondary, 'https://ethereum-rpc.publicnode.com')
+        self.assertEqual(check.call_args.args[1]['rpc_urls'], [secondary])
+        self.assertEqual(config['journal']['poll_interval_ms'], 12000)
+        self.assertEqual(chain['pools'][0]['protocol'], 'uniswap-v2-complete')
+
     def test_capture_retains_online_window_on_replay_failure(self):
         first, last = snapshot(block(10), 1), snapshot(block(13), 4)
         records = [dict(kind='ONLINE_BASELINE_COMMIT', reference=first['reference'])]

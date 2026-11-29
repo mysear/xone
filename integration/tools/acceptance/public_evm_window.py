@@ -149,8 +149,12 @@ def config_for(target):
     config = json.loads((ROOT / target['owner'] / 'config/config-dev.yaml').read_bytes())
     base, = config['chains']
     chain = probe_owner_chain(base, target)
-    require(len(set(chain['rpc_urls'])) == 2 and all(url.startswith('https://') for url in chain['rpc_urls'])
-            and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
+    if chain['key'] == 'evm:1':
+        # dRPC serves the finalized account proof. PublicNode's proof window
+        # can exclude finalized heights, but it can witness the body and receipts.
+        chain['rpc_urls'] = ['https://eth.drpc.org', 'https://ethereum-rpc.publicnode.com']
+        chain['rpc_rate_limit'] = dict(requests_per_second=4, burst=2, max_wait_ms=3000)
+        chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000, attempt_timeout_ms=5000)
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
     if chain['key'] in V3_MULTICALL:
@@ -167,9 +171,11 @@ def config_for(target):
         for pool in chain['pools']:
             if 'v3' in pool:
                 pool['v3']['tick_read_concurrency'] = 2
+    require(len(set(chain['rpc_urls'])) == 2 and all(url.startswith('https://') for url in chain['rpc_urls'])
+            and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     config['chains'] = [chain]
     # Sample short finalized tails even on chains whose blocks arrive sub-second.
-    config['journal']['poll_interval_ms'] = 1000 if chain['key'] == 'evm:43114' else 2000
+    config['journal']['poll_interval_ms'] = {'evm:1': 12000, 'evm:43114': 1000}.get(chain['key'], 2000)
     config['journal']['raw_evidence'] = dict(max_bytes=512 << 20, max_records=8192,
                                              max_record_bytes=4 * config['journal']['max_payload_bytes'] + 16384)
     return config, chain

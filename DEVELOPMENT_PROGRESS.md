@@ -68,6 +68,7 @@
 
 |工作项|设计条款 / 工作包|状态|已完成|剩余 / 验证|
 |---|---|---|---|---|
+|I7-R02 以太坊双源连续采集（2026-11-29）|§7.1–7.3、§7.9；WP04、WP05、WP07|LOCAL_SCOPE_VERIFIED|常规 Go owner 使用 dRPC 和 PublicNode 在 26,519,081–26,519,113 完成同一代次的 32 个连续提交。PublicNode 独立复核首末 DAI/WETH Uniswap V2 储备。空库重放从 889 条原始归档重建首末快照和全部提交，两路闭环响应 1,355 和 233 次。33 项公网验收脚本测试在普通与优化模式均通过。窗口 SHA-256 为 `3fa18b9b0c92115d5a904aa379c654dfdcfdcaa26a99e331de5b3d823836b13b`。|该窗口池无 Swap。独立生产故障域待验收。 [采集与回放入口](integration/tools/acceptance/public_evm_window.py)|
 |I7-R03 Yellowstone 原始流采集心跳（2026-11-29）|§7、§18、§28.22；WP04、WP05、WP07、WP20、WP24|LOCAL_SCOPE_VERIFIED|有限采集 CLI 在原始帧写入 WAL 并通过严格投影后回应 Ping。回环 gRPC 验证响应的 protobuf 字节、后续帧的连续游标及两帧的 WAL 原文。10 项传输测试通过，采集 CLI 编译通过。|独立外部 Yellowstone 完整区块、账户流与同源历史 bank 待验收。|
 |I8 Balancer Managed V2 普通兑换金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|用同快照现金与托管余额之和、当前权重及输入费计算普通代币对金额界。Go 快照连续 ExactOut、无地址估算、真实 Vault 差分及 BPT／breaker 回归合计 17 项通过。|BPT 专用兑换继续按自身结算规则处理，待补独立金额界。|
 |I8 Balancer Managed Snapshot 路径金额界（2026-11-29）|§13.1–13.4、WP12、WP13|LOCAL_SCOPE_VERIFIED|使用快照中已按链上时间计算的权重和输入费率。108 个原合约 ExactOut 成功向量通过输入下界、gap 与无地址估算，72 个原合约拒绝向量保持拒绝。数学、路由、优化器和 HTTP 共 9 项回归通过。|金额界覆盖同一快照、共享池使用相同有向币对的保留路径。其他 Managed 版本继续验收。|

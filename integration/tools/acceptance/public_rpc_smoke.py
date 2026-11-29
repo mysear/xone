@@ -291,7 +291,7 @@ def probe_owner_chain(base, target):
         batch_size = {"evm:8453": 1, "evm:137": 10}.get(target["chain_key"], 16)
         pool["v3"] = dict(identity, tick_word_radius=0, tick_read_concurrency=4, tick_read_batch_size=batch_size,
                           max_initialized_ticks=256, max_steps=8192)
-    elif pool["protocol"] == "pancake-v2":
+    elif pool["protocol"] in {"pancake-v2", "uniswap-v2-complete"}:
         pool["v2"] = identity
     else:
         raise ValueError("unsupported public pool protocol")
@@ -358,7 +358,8 @@ def check_owners(targets, binary, evm_replay=False):
         raise ValueError("a shared parser must own every selected chain")
     config = json.loads((ROOT / project / "config/config-dev.yaml").read_bytes())
     base, = config["chains"]
-    chains = [probe_owner_chain(base, t) if "public_pool_probe" in t else base for t in targets]
+    chains = [probe_owner_chain(base, t) if "public_pool_probe" in t and t["chain_key"] != base["key"]
+              else base for t in targets]
     for target, chain in zip(targets, chains):
         if (chain["key"], chain["genesis_hash"], chain["confirmation_tag"]) != (
                 target["chain_key"], target["genesis_hash"], "finalized"):
@@ -395,17 +396,13 @@ def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False
         raise ValueError(f"parser baseline outside configured freshness window ({age} ms)")
     # Prefer the secondary for the cross-check. Report the actual responding URL.
     urls = list(reversed(chain["rpc_urls"]))
-    if target["chain_key"] == "evm:1" and "public_pool_probe" not in target:
-        pool, = chain["pools"]
-        if pool["protocol"] != "uniswap-v2-complete":
-            raise ValueError("unsupported Ethereum development pool")
-        target = dict(target, public_pool_probe=dict(
-            pool=pool["id"], protocol=pool["protocol"], token0=pool["token0"], token1=pool["token1"],
-            factory=pool["v2"]["expected_factory"], runtime_sha256=pool["v2"]["expected_code_sha256"]))
-    if "public_pool_probe" in target:
+    if (probe := target.get("public_pool_probe")) is not None:
+        pool, = snapshot["pools"]
+        if (pool["pool_id"], pool["protocol"], pool["token0"], pool["token1"]) != (
+                probe["pool"], probe["protocol"], probe["token0"], probe["token1"]):
+            raise ValueError("published pool differs from the public pool probe")
         v3_config = chain["pools"][0].get("v3") if verify_v3_ticks else None
         row = check_public_pool(target, ref, urls, v3_config=v3_config)
-        pool, = snapshot["pools"]
         values = pool["v3"] if pool["protocol"] == "uniswap-v3" else pool
         if any(values[key] != observed for key, observed in row["contract_state"].items()):
             raise ValueError("parser pool state differs from the same-block contract reads")
