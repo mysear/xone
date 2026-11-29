@@ -35,9 +35,10 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 		t.Fatal("capture size", len(raw), err)
 	}
 	var capture map[string]struct {
-		Response string `json:"response"`
-		SHA256   string `json:"response_sha256"`
-		Status   int    `json:"http_status"`
+		Response     string   `json:"response"`
+		SHA256       string   `json:"response_sha256"`
+		Status       int      `json:"http_status"`
+		LogicalSlots []string `json:"logical_slots"`
 	}
 	if err := json.Unmarshal(raw, &capture); err != nil {
 		t.Fatal(err)
@@ -61,6 +62,15 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 			t.Fatalf("%s: missing captured result (%v)", name, err)
 		}
 		return response.Result
+	}
+	checkCode := func(name, resultKey, codeHash string) string {
+		t.Helper()
+		var code string
+		if err := json.Unmarshal(read(resultKey), &code); err != nil || len(code) <= 2 ||
+			!receiptHex(code, (len(code)-2)/2) || codeHash != crypto.Keccak256Hash(common.FromHex(code)).Hex() {
+			t.Fatal(name, "runtime code commitment", err)
+		}
+		return code
 	}
 
 	ctx := context.WithValue(context.Background(), nativeDutyKey{}, "contract-storage")
@@ -120,23 +130,65 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 		t.Fatal("native receipt coverage", len(receipts), err)
 	}
 	shifted := "0x01" + strings.Repeat("00", 31)
+	var stateAnchor ExecutionStateAnchor
 	for _, account := range accounts {
 		proof, err := adapter.ReadNativeContractAccountProof(ctx, block, account.address, []string{shifted, "0x1", "0x2"})
 		if err != nil {
 			t.Fatal(account.name, err)
 		}
-		var code string
-		err = json.Unmarshal(read("code-"+account.name), &code)
-		if err != nil || !receiptHex(code, (len(code)-2)/2) || proof.Account.CodeHash != crypto.Keccak256Hash(common.FromHex(code)).Hex() {
-			t.Fatal(account.name, "runtime code commitment", err)
-		}
+		checkCode(account.name, "code-"+account.name, proof.Account.CodeHash)
 		value, err := proof.StorageValue(shifted)
 		if err != nil || value != account.slotZero || len(proof.Bindings) != 3 ||
 			proof.Bindings[0].PhysicalKey != (common.Hash{}).Hex() || proof.Account.StateAnchor.StateRoot != settledRoot {
 			t.Fatal(account.name, "shifted slot at settled root", value, err)
 		}
+		stateAnchor = proof.Account.StateAnchor
 	}
 	if err := adapter.RecheckQualifiedBlock(ctx, block); err != nil {
 		t.Fatal(err)
+	}
+
+	const lfjPool = "0xd446eb1660f766d533beceef890df7a69d26f7d1"
+	const lfjImplementation = "0xee5a90098b270596ec35d637b30d908c862c86df"
+	catalog := []struct {
+		name    string
+		address string
+		slots   int
+	}{
+		{"Uniswap V3 factory", "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad", 2},
+		{"Uniswap V3 pool", "0xfae3f424a0a47706811521e3ee268f00cfb5c45e", 6},
+		{"LFJ V2.1 factory", "0x8e42f2f4101563bf679975178e880fd87d3efd4e", 2},
+		{"LFJ V2.1 pool", lfjPool, 11},
+		{"LFJ V2.1 implementation", lfjImplementation, 2},
+		{"USDC", accounts[0].address, 6},
+		{"USDC implementation", "0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6", 0},
+		{"WAVAX", accounts[1].address, 5},
+	}
+	for _, entry := range catalog {
+		proofKey := entry.address + "-eth_getProof"
+		slots := capture[proofKey].LogicalSlots
+		if len(slots) != entry.slots {
+			t.Fatal(entry.name, "historical slot inventory", len(slots))
+		}
+		proof, err := VerifyContractAccountProof(ctx, f.source, stateAnchor, slots, read(proofKey), 1<<20)
+		if err != nil || !proof.Account.Exists || proof.Account.Address != entry.address || len(proof.Bindings) != entry.slots {
+			t.Fatal(entry.name, "historical deployment proof", err)
+		}
+		code := checkCode(entry.name, entry.address+"-eth_getCode", proof.Account.CodeHash)
+		switch entry.address {
+		case accounts[0].address:
+			const implementationSlot = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3"
+			const implementation = "0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6"
+			value, err := proof.StorageValue(implementationSlot)
+			if err != nil || value != implementation {
+				t.Fatal("historical USDC implementation slot", value, err)
+			}
+		case lfjPool:
+			clone := "0x363d3d373d3d3d3d61002c806035363936013d73" + lfjImplementation[2:] +
+				"5af43d3d93803e603357fd5bf3" + accounts[1].address[2:] + accounts[0].address[2:] + "0014002c"
+			if code != clone {
+				t.Fatal("historical LFJ implementation or immutable arguments changed")
+			}
+		}
 	}
 }
