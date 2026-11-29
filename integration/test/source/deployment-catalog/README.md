@@ -228,6 +228,16 @@ Base Slipstream 按上一节的命令重建。`slipstream_base` 使用 `evm-cont
 
 在 `evm-normal-v4/base-uniswap-v3-fixed-h.ustwe78e` 使用 `probe-01.json`，在 `evm-normal-v4/base-aerodrome-v2-fixed-h.80092axw` 使用 `probe-02.json`。将相应目录与报告传给 `r01_public_catalog_evm_normal.py` 的 `--case-directory` 和 `--probe`。两条报价均返回 HTTP 200，分别匹配原池实际收款 166,255 和 166,299 原子单位。Go 验证 22 笔固定块回执。
 
+已入库的 `evidence/base-complete-prestate-63180533.tar.gz` 补齐该块缺少的 11 份账户证明和同高度代码响应。SHA-256 为 `7cebc5ad5be98ac816a1feede42825351ce84af2e84b4b95e6fa82fbb5a39798`。独立验证器重建原生区块头和 22 笔交易的 trie，核对 19 个账户、92 个存储槽和 142 次留存的预状态读取。
+
+```sh
+evidence_root=integration/test/source/deployment-catalog
+tar -xkf "$evidence_root/evidence/fixed-evm-2026-11-28.tar.gz"
+tar -xkf "$evidence_root/evidence/base-complete-prestate-63180533.tar.gz"
+node integration/tools/acceptance/r01_public_catalog_evm_commitments.cjs \
+    "$evidence_root/evm-continuation-v2/base-complete-proof-63180533.qaf1qfky"
+```
+
 ### OP Mainnet 与 Arbitrum One 固定块报价
 
 从仓库根目录展开 `evidence/op-arbitrum-fixed-2026-11-28.tar.gz`。包内有 462 份文件，SHA-256 为 `d461ed5e2c3e698d247107f3814ff1a3cce562b7957cb3e428d093047ced31f3`。按上一节准备固定编译器。

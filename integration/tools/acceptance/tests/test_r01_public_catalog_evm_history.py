@@ -1,7 +1,10 @@
 """Multi-chain original-state evidence refuses scope, authority and replay shortcuts."""
+import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
+import tarfile
 import unittest
 
 TOOLS=Path(__file__).resolve().parents[1]
@@ -138,7 +141,6 @@ class MultiChainEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):evm.verify_simulation_views(expected,{'unexpected':{}})
 
     def test_slow_public_provider_adapter_never_accepts_a_public_write(self):
-        import subprocess
         script="const h=require(process.argv[1]),seen=[],remote={send:async(m,p)=>{seen.push(m);return '0x1'}};const source=h.forkSource(remote,'http://127.0.0.1:1','avalanche',123);(async()=>{await source.provider.request({method:'eth_getBalance',params:['0x'+'11'.repeat(20),'0x7b']});for(const method of ['eth_sendRawTransaction','eth_sendTransaction']){let bad=false;try{await source.provider.request({method,params:[]})}catch(e){bad=true}if(!bad)throw Error('PUBLIC_WRITE_ALLOWED')}if(seen.join(',')!=='eth_getBalance')throw Error('PUBLIC_FORWARD_SCOPE')})().catch(e=>{console.error(e.stack);process.exit(1)})"
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_fork.cjs')],capture_output=True,text=True,timeout=30)
         self.assertEqual(p.returncode,0,p.stderr)
@@ -172,7 +174,6 @@ class MultiChainEvidenceTests(unittest.TestCase):
 
 class RealMultiChainProofTests(unittest.TestCase):
     def test_explicit_empty_storage_trie_still_requires_an_authenticated_zero(self):
-        import subprocess
 
         script = """
 const assert = require('node:assert/strict');
@@ -209,46 +210,28 @@ async function check(storageHash, proof, value) {
                                 cwd=TOOLS.parents[2], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_required_proof_scalars_and_account_codec_cannot_be_omitted(self):
-        import subprocess
-        root=TOOLS.parents[2]
-        script="const h=require(process.argv[1]),e=require(process.argv[2]);(async()=>{for(const key of ['nonce','balance','codeHash','storageHash']){const x=structuredClone(e);delete x.deployments.find(d=>BigInt(d.proof.nonce)===0n).proof[key];let bad=false;try{await h.verifyPrestate({...x,chain_id:'1'})}catch(e){bad=true}if(!bad)throw Error('MISSING_PROOF_FIELD_ACCEPTED:'+key)}let bad=false;try{await h.verifyPrestate({...e,chain_id:'1'},[],{accountEncoding:'unknown-native-account'})}catch(e){bad=true}if(!bad)throw Error('UNKNOWN_ACCOUNT_CODEC_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_proof.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/base-01/prestate-evidence.json')],capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,0,p.stderr)
-
     def test_coreth_fifth_account_field_is_authenticated_and_never_treated_as_ethereum(self):
-        import subprocess
         root=TOOLS.parents[2]
         script="const fs=require('node:fs'),path=require('node:path'),h=require(process.argv[1]),p=require(process.argv[2]),x=require(process.argv[3]),idx=require(process.argv[4]),root=process.argv[5];const code=idx.records.map(r=>require(path.join(root,r.path))).find(r=>r.method==='eth_getCode'&&r.params[0]==='0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7'&&r.response?.result)?.response.result,a=h.verifySAEStateAnchor(x.headers,x.target_height),header=x.headers.find(b=>parseInt(b.number,16)===x.target_height),e={chain_id:'1',block:{...header,stateRoot:a.state_root},expected_block_hash:header.hash,deployments:[{address:x.state_proof.address,code,proof:x.state_proof}]};(async()=>{await p.verifyPrestate(e,[],{accountEncoding:'coreth-account-held-xchain-rlp/v1'});let bad=false;try{await p.verifyPrestate(e)}catch(e){bad=true}if(!bad)throw Error('CORETH_AS_ETHEREUM_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(TOOLS/'r01_public_catalog_proof.cjs'),str(root/'integration/test/source/chain-receipt-vectors/avalanche-current/settlement-fresh.json'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/avalanche-03/rpc-index.json'),str(root)],capture_output=True,text=True,timeout=45)
         self.assertEqual(p.returncode,0,p.stderr)
 
     def test_coreth_sae_uses_successor_state_root_and_native_parent_chain(self):
-        import subprocess
         root=TOOLS.parents[2]
         script="const h=require(process.argv[1]),x=require(process.argv[2]);const a=h.verifySAEStateAnchor(x.headers,x.target_height),own=x.headers.find(b=>parseInt(b.number,16)===x.target_height);if(a.state_root===own.stateRoot||a.height!==x.target_height)throw Error('STALE_ROOT_ACCEPTED');for(const kind of ['settled','gap']){let headers=structuredClone(x.headers);if(kind==='settled')headers.at(-1).settledHeight='0x1';else headers.splice(1,1);let bad=false;try{h.verifySAEStateAnchor(headers,x.target_height)}catch(e){bad=true}if(!bad)throw Error('SAE_TAMPER_ACCEPTED:'+kind)}"
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/chain-receipt-vectors/avalanche-current/settlement-fresh.json')],capture_output=True,text=True,timeout=30)
         self.assertEqual(p.returncode,0,p.stderr)
 
     def test_proven_absence_covers_any_zero_storage_read_without_fabricating_key_proofs(self):
-        import subprocess
         root=TOOLS.parents[2]
         script="const fs=require('node:fs'),path=require('node:path'),h=require(process.argv[1]),d=process.argv[2],root=process.argv[3],e=require(path.join(d,'prestate-evidence.json')),i=require(path.join(d,'rpc-index.json'));const records=i.records.map(x=>require(path.join(root,x.path)));(async()=>{await h.verifyEvidence(e,records);let r=structuredClone(records);const absent=new Set(e.deployments.filter(x=>x.code==='0x'&&BigInt(x.proof.balance)===0n&&BigInt(x.proof.nonce)===0n).map(x=>x.address));let x=r.find(x=>x.method==='eth_getStorageAt'&&absent.has(x.params[0])&&x.response?.result);if(!x)throw Error('ABSENT_READ_TEST_MISSING');x.response.result='0x1';let failed=false;try{await h.verifyEvidence(e,r)}catch(e){failed=true}if(!failed)throw Error('NONZERO_ABSENT_STORAGE_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/bsc-05'),str(root)],capture_output=True,text=True,timeout=45)
         self.assertEqual(p.returncode,0,p.stderr)
 
     def test_absence_rpc_zero_hash_sentinel_requires_a_real_absence_proof(self):
-        import subprocess
         root=TOOLS.parents[2]
         script="const h=require(process.argv[1]),e=require(process.argv[2]);(async()=>{await h.verifyEvidence(e,[]);let bad=structuredClone(e);let a=bad.deployments.find(d=>d.proof.codeHash==='0x'+'00'.repeat(32));if(!a)throw Error('REAL_ABSENCE_SENTINEL_MISSING');a.code='0x6000';let failed=false;try{await h.verifyEvidence(bad,[])}catch(e){failed=true}if(!failed)throw Error('ABSENCE_CODE_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
         p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/polygon-01/prestate-evidence.json')],capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,0,p.stderr)
-
-    def test_native_base_body_binds_deposit_encoding_order_hash_and_chain(self):
-        import subprocess
-        root=TOOLS.parents[2]
-        script="const h=require(process.argv[1]),a=require(process.argv[2]),fs=require('node:fs'),p=require('node:path');const b=require(p.join(process.argv[3],a.header.path)).response.result;(async()=>{await h.verifyBody('base',b);for(const kind of ['omit','chain','position']){let x=structuredClone(b);if(kind==='omit')x.transactions.pop();if(kind==='chain')x.transactions.find(t=>t.type==='0x2').chainId='0x1';if(kind==='position')x.transactions[0].transactionIndex='0x1';let bad=false;try{await h.verifyBody('base',x)}catch(e){bad=true}if(!bad)throw Error('BODY_TAMPER_ACCEPTED:'+kind)}})().catch(e=>{console.error(e.stack);process.exit(1)})"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/base-01/anchor.json'),str(root)],capture_output=True,text=True,timeout=45)
         self.assertEqual(p.returncode,0,p.stderr)
 
     def test_failed_transport_records_do_not_poison_an_offline_success_cache(self):
@@ -259,11 +242,91 @@ async function check(storageHash, proof, value) {
         result=archive.request('eth_chainId',[])
         self.assertEqual(result['result'],'0x2105')
 
+
+class RecapturedBaseProofTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        base = Path('integration/test/source/deployment-catalog')
+        relative = base / 'evm-continuation-v2/anchor-iteration-ee66n2qk/base'
+
+        def archived_json(filename, digest, member):
+            path = TOOLS.parents[2] / base / 'evidence' / filename
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError(f'Unexpected Base archive digest for {filename}')
+            with tarfile.open(path, 'r:gz') as archive, archive.extractfile((relative / member).as_posix()) as source:
+                return json.load(source)
+
+        cls.header = archived_json('fixed-evm-2026-11-28.tar.gz',
+                                   '4f19190de2bd8da36e0c1b28cfc34544ded0f86f5170a485190b0638fbe61cf4',
+                                   '005-finalized-header.json')['response']['result']
+        cls.evidence = archived_json('base-v3-aerodrome-v2-63180533.tar.gz',
+                                     'a4978ab541680182016564b6ed37dd6758acc49740169611ea7bad2512280493',
+                                     'prestate-evidence.json')
+
+    def verify_with_node(self, body):
+        script = """
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {verifyBody, verifyEvidence} = require(process.argv[1]);
+const {verifyPrestate} = require(process.argv[2]);
+const {header, evidence} = JSON.parse(fs.readFileSync(0, 'utf8'));
+(async () => {
+""" + body + """
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '-e', script, str(TOOLS / 'r01_public_catalog_evm_commitments.cjs'),
+                                 str(TOOLS / 'r01_public_catalog_proof.cjs')],
+                                input=json.dumps({'header': self.header, 'evidence': self.evidence}),
+                                capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_native_base_body_binds_deposit_encoding_order_hash_and_chain(self):
+        self.verify_with_node("""
+    const report = await verifyBody('base', header);
+    assert.equal(report.height, 63180533);
+    assert.equal(report.transactions, 22);
+    assert(report.native_transactions > 0);
+    const omitted = structuredClone(header);
+    omitted.transactions.pop();
+    await assert.rejects(verifyBody('base', omitted), /CHAIN_NATIVE_TRANSACTION_ROOT/);
+    const wrongChain = structuredClone(header);
+    wrongChain.transactions.find(tx => tx.type === '0x2').chainId = '0x1';
+    await assert.rejects(verifyBody('base', wrongChain), /NATIVE_TRANSACTION_CHAIN/);
+    const wrongPosition = structuredClone(header);
+    wrongPosition.transactions[0].transactionIndex = '0x1';
+    await assert.rejects(verifyBody('base', wrongPosition), /NATIVE_TRANSACTION_ORDER/);
+    const wrongDeposit = structuredClone(header);
+    wrongDeposit.transactions.find(tx => tx.type === '0x7e').mint = '0x1';
+    await assert.rejects(verifyBody('base', wrongDeposit), /NATIVE_TRANSACTION_SIGNED_HASH/);
+""")
+
     def test_real_base_prestate_with_proven_empty_storage_trie(self):
-        import subprocess
-        root=TOOLS.parents[2]
-        script="const h=require(process.argv[1]),e=require(process.argv[2]);h.verifyPrestate({...e,chain_id:'1'}).then(x=>console.log(x.accounts)).catch(e=>{console.error(e.stack);process.exit(1)})"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_proof.cjs'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/base-01/prestate-evidence.json')],capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,0,p.stderr)
+        self.verify_with_node("""
+    assert.deepEqual(evidence.block, header);
+    assert.equal(evidence.missing_proofs.length, 11);
+    await assert.rejects(verifyEvidence(evidence, []), /PUBLIC_PRESTATE_PROOFS_INCOMPLETE/);
+    const prestate = {...evidence, chain_id: '1'};
+    const report = await verifyPrestate(prestate);
+    assert.equal(report.accounts, 8);
+    assert.equal(report.storage_slots, 28);
+    const tampered = structuredClone(prestate);
+    const empty = tampered.deployments.find(row => row.address === '0xf7b1bf27dd9d18794821561414d22e807b703990');
+    assert.equal(empty.proof.storageHash, '0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421');
+    assert.equal(empty.proof.storageProof[0].value, '0x0');
+    empty.proof.storageProof[0].value = '0x1';
+    await assert.rejects(verifyPrestate(tampered, []), /PRESTATE_STORAGE_VALUE/);
+""")
+
+    def test_required_proof_scalars_and_account_codec_cannot_be_omitted(self):
+        self.verify_with_node("""
+    const prestate = {...evidence, chain_id: '1'};
+    for (const key of ['nonce', 'balance', 'codeHash', 'storageHash']) {
+        const tampered = structuredClone(prestate);
+        delete tampered.deployments[0].proof[key];
+        await assert.rejects(verifyPrestate(tampered), /REQUIRED_ACCOUNT/);
+    }
+    await assert.rejects(verifyPrestate(prestate, [], {accountEncoding: 'unknown-native-account'}),
+                         /ACCOUNT_ENCODING_UNSUPPORTED/);
+""")
 
 if __name__=='__main__':unittest.main()
