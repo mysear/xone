@@ -60,11 +60,9 @@ type v3ReadContext struct {
 	allowKnownPancakeLm         bool
 	allowKnownSlipstreamModules bool
 	origin                      string
+	height                      uint64
 }
 
-func (a *Adapter) readV3(ctx context.Context, p config.PoolConfig, anchor map[string]any) (domain.Pool, error) {
-	return a.readV3Context(ctx, p, anchor, v3ReadContext{})
-}
 func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor map[string]any, options v3ReadContext) (domain.Pool, error) {
 	if options.allowKnownPancakeLm && (p.Protocol != "pancake-v3" || options.allowKnownSlipstreamModules) {
 		return domain.Pool{}, errors.New("V3_PRIVATE_READ_CONTEXT")
@@ -231,7 +229,21 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 			}
 		}
 	}
-	state.Ticks, e = readV3Ticks(ctx, initialized, v.TickReadConcurrency, v.TickReadBatchSize, p.Protocol == "aerodrome-slipstream", reader.readTicks)
+	read, batchSize := reader.readTicks, v.TickReadBatchSize
+	if v.TickReadMulticall {
+		address, digest := v3MulticallDeployment(a.Chain.Key)
+		if address == "" || p.Protocol != "uniswap-v3" || batchSize != 0 || options.height == 0 {
+			return domain.Pool{}, errors.New("V3_TICK_MULTICALL_CONFIG")
+		}
+		if len(initialized) != 0 {
+			if _, e = a.verifyCode(ctx, address, digest, anchor); e != nil {
+				return domain.Pool{}, fmt.Errorf("V3_TICK_MULTICALL_CODE: %w", e)
+			}
+		}
+		multicall := v3MulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: options.height}
+		read, batchSize = multicall.readTicks, v3MulticallTickLimit
+	}
+	state.Ticks, e = readV3Ticks(ctx, initialized, v.TickReadConcurrency, batchSize, p.Protocol == "aerodrome-slipstream", read)
 	if e != nil {
 		return domain.Pool{}, e
 	}

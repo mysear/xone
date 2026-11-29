@@ -170,6 +170,8 @@ pub struct V3PoolConfig {
     pub tick_read_concurrency: u32,
     #[serde(default, skip_serializing_if = "v3_default_read_option")]
     pub tick_read_batch_size: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tick_read_multicall: bool,
     pub tick_word_radius: u32,
     pub max_initialized_ticks: u32,
     pub max_steps: u32,
@@ -2132,6 +2134,10 @@ impl Config {
                     if v.tick_word_radius > 16
                         || v.tick_read_concurrency > 4
                         || v.tick_read_batch_size > 16
+                        || (v.tick_read_multicall
+                            && (p.protocol != "uniswap-v3"
+                                || !matches!(c.key.as_str(), "evm:8453" | "evm:42161")
+                                || v.tick_read_batch_size != 0))
                         || !(1..=4096).contains(&v.max_initialized_ticks)
                         || !(1..=8192).contains(&v.max_steps)
                         || p.fee_denominator != 1000000

@@ -49,8 +49,8 @@ class PublicWindow(unittest.TestCase):
         self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers']),
                          (2400000, 512, 4))
 
-    def test_v3_batch_limit_is_shared_between_capture_and_replay(self):
-        for name, batch_size in (('base', 2), ('arbitrum', 4)):
+    def test_multicall_is_shared_between_capture_and_replay(self):
+        for name in ('base', 'arbitrum'):
             with self.subTest(chain=name), \
                     patch('public_evm_window.capture', return_value=({}, {}, [], {})) as collect, \
                     patch('public_evm_window.check_snapshot', return_value={}), \
@@ -58,7 +58,8 @@ class PublicWindow(unittest.TestCase):
                 self.assertEqual(main(['--chain', name]), 0)
                 chain = replay.call_args.args[3]
                 self.assertIs(chain, collect.call_args.args[1]['chains'][0])
-                self.assertEqual(chain['pools'][0]['v3']['tick_read_batch_size'], batch_size)
+                self.assertTrue(chain['pools'][0]['v3']['tick_read_multicall'])
+                self.assertNotIn('tick_read_batch_size', chain['pools'][0]['v3'])
                 self.assertEqual(chain['rpc_retry']['max_attempts'], 4)
 
     def test_capture_retains_online_window_on_replay_failure(self):

@@ -134,6 +134,7 @@ type V3PoolConfig struct {
 	MaxSteps                         uint32 `json:"max_steps"`
 	TickReadConcurrency              uint32 `json:"tick_read_concurrency,omitempty"`
 	TickReadBatchSize                uint32 `json:"tick_read_batch_size,omitempty"`
+	TickReadMulticall                bool   `json:"tick_read_multicall,omitempty"`
 }
 type V2PoolConfig struct {
 	ExpectedFactory    string `json:"expected_factory"`
@@ -1175,6 +1176,9 @@ func (c Config) Validate(expected string) error {
 					return invalid()
 				}
 				if v == nil || v.TickWordRadius > 16 || v.TickReadConcurrency > 4 || v.TickReadBatchSize > 16 || v.MaxInitializedTicks == 0 || v.MaxInitializedTicks > 4096 || v.MaxSteps == 0 || v.MaxSteps > 8192 || p.FeeDenominator != 1000000 || p.FeeNumerator >= 1000000 {
+					return invalid()
+				}
+				if v.TickReadMulticall && (p.Protocol != "uniswap-v3" || (ch.Key != "evm:8453" && ch.Key != "evm:42161") || v.TickReadBatchSize != 0) {
 					return invalid()
 				}
 				for _, a := range []string{p.ID, p.Token0, p.Token1, v.ExpectedFactory} {

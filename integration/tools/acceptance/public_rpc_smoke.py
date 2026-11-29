@@ -128,7 +128,7 @@ def v3_tick_state(url, pool, height, tick, config):
         raise RuntimeError("invalid V3 tick spacing")
     center = (tick // spacing) // 256
     radius = config["tick_word_radius"]
-    batch_size = max(1, config["tick_read_batch_size"])
+    batch_size = max(1, config.get("tick_read_batch_size", 0))
     if not 0 <= radius <= 16 or batch_size > 16:
         raise RuntimeError("V3 witness scope exceeds configured limits")
     words, indices, ticks = [], [], []

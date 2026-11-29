@@ -40,6 +40,8 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 V3 池可通过 `v3.tick_read_batch_size` 批量读取初始化 tick。省略或设为 0、1 时逐条发送，2–16 时把固定于同一块哈希的 `eth_call` 合并为 JSON-RPC 批次。端点需支持批量请求，限流按批次内调用数计费。解析器校验每项响应并按 bitmap 顺序发布完整 tick 列表。
 
+Base 和 Arbitrum 的 Uniswap V3 池可启用 `v3.tick_read_multicall`，同时省略 `tick_read_batch_size`。解析器在同一块哈希核对 Multicall 合约代码摘要，再以每组最多 64 项读取初始化 tick，并验证返回的执行高度与结果顺序。
+
 配置结构、重复键、字段取值检查仍保留。运行中使用的配置/报价上下文指纹为派生业务数据，不是配置包 SHA256 校验；公开指纹不包含 API token。
 
 显式离线调试：

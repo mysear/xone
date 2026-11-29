@@ -120,13 +120,12 @@ def config_for(target):
             and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
-    if chain['key'] in ('evm:8453', 'evm:42161'):
+    if chain['key'] in V3_MULTICALL:
         chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000)
-        # Use a fixed-hash batch size accepted by both public endpoints.
-        batch_size = 2 if chain['key'] == 'evm:8453' else 4
         for pool in chain['pools']:
             if 'v3' in pool:
-                pool['v3']['tick_read_batch_size'] = batch_size
+                pool['v3'].pop('tick_read_batch_size', None)
+                pool['v3']['tick_read_multicall'] = True
     config['chains'] = [chain]
     # Sample short finalized tails even on chains whose blocks arrive sub-second.
     config['journal']['poll_interval_ms'] = 2000

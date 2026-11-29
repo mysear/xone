@@ -340,7 +340,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 		} else if profile.Family == "aero" || profile.Family == "curve" || profile.Family == "balancer" {
 			pool, e = stateReader.readStable(ctx, p, anchor)
 		} else if profile.Family == "v3" {
-			pool, e = stateReader.readV3(ctx, p, anchor)
+			pool, e = stateReader.readV3Context(ctx, p, anchor, v3ReadContext{height: ref.Number})
 		} else if p.Protocol == domain.V2CompleteProtocol {
 			pool, e = stateReader.readV2Complete(ctx, p, anchor, ref)
 			if e == nil {
