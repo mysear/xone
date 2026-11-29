@@ -111,10 +111,40 @@ try {
   assert.equal(await page.inputValue('#amount'), '1000000000000000');
   assert.equal(await page.inputValue('#maxSell'), '100000000');
 
+  const fixedOutputResponse = page.waitForResponse(response =>
+    response.url() === api + '/v1/quote-exact-out' && response.request().method() === 'POST');
+  await page.click('#calculateButton');
+  const exactOutResponse = await fixedOutputResponse;
+  const exactOutQuote = await exactOutResponse.json();
+  assert.equal(exactOutResponse.status(), 200, JSON.stringify(exactOutQuote));
+  assert.equal(exactOutQuote.estimateOnly, true);
+  await shownAmount.filter({hasText: exactOutQuote.grossBuyAmount}).waitFor();
+
+  await page.check('#autoQuote');
+  const autoReverseResponse = page.waitForResponse(response => {
+    const request = response.request();
+    return response.url() === api + '/v1/quote' && request.method() === 'POST' &&
+      request.postDataJSON().sellToken === weth;
+  });
+  await page.click('#flipButton');
+  assert.equal(await page.inputValue('#quoteKind'), 'EXACT_IN');
+  assert.equal(await page.inputValue('#amount'), exactOutQuote.grossBuyAmount);
+  assert.equal(await page.inputValue('#maxSell'), '');
+  const autoReverse = await autoReverseResponse;
+  const autoReverseQuote = await autoReverse.json();
+  assert.equal(autoReverse.status(), 200, JSON.stringify(autoReverseQuote));
+  assert.equal(autoReverseQuote.estimateOnly, true);
+  const reverseRequest = autoReverse.request().postDataJSON();
+  assert.equal(reverseRequest.buyToken, usdc);
+  assert.equal(reverseRequest.sellAmount, exactOutQuote.grossBuyAmount);
+  assert.equal(Object.hasOwn(reverseRequest, 'caller'), false);
+  assert.equal(Object.hasOwn(reverseRequest, 'recipient'), false);
+  await shownAmount.filter({hasText: autoReverseQuote.grossBuyAmount}).waitFor();
+
   await page.selectOption('#chainKey', 'evm:8453');
   assert.equal(await page.inputValue('#amount'), '');
   assert.equal(await page.inputValue('#maxSell'), '');
-  console.log('Verified token-specific amounts and limits, two-hop estimates in both directions, and distinct quote failure hints.');
+  console.log('Verified two-hop round trips, automatic reversal from ExactOut, token-specific amounts, and quote failure hints.');
 } finally {
   await browser.close();
 }
