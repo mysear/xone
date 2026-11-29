@@ -33,10 +33,10 @@ type rawMaintenanceRPCState struct {
 
 func maintenanceFixture(t *testing.T, changes ...func(*config.RawMaintenanceConfig)) (*Service, *RawMaintenance, string, *rawMaintenanceRPCState) {
 	t.Helper()
-	return maintenanceFixtureWithChain(t, nil, changes...)
+	return maintenanceFixtureWithConfig(t, nil, changes...)
 }
 
-func maintenanceFixtureWithChain(t *testing.T, chainChange func(*config.Chain, *rawMaintenanceRPCState), changes ...func(*config.RawMaintenanceConfig)) (*Service, *RawMaintenance, string, *rawMaintenanceRPCState) {
+func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *rawMaintenanceRPCState), changes ...func(*config.RawMaintenanceConfig)) (*Service, *RawMaintenance, string, *rawMaintenanceRPCState) {
 	t.Helper()
 	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {
@@ -167,8 +167,8 @@ func maintenanceFixtureWithChain(t *testing.T, chainChange func(*config.Chain, *
 	ch.BlockIntegrity = "ethereum-header-transactions-v1"
 	ch.Confirmation = "finalized"
 	ch.Pools = []config.PoolConfig{{ID: "0x" + strings.Repeat("3", 40), Protocol: "uniswap-v2", Token0: "0x" + strings.Repeat("1", 40), Token1: "0x" + strings.Repeat("2", 40), FeeNumerator: 3, FeeDenominator: 1000}}
-	if chainChange != nil {
-		chainChange(ch, rpcState)
+	if configure != nil {
+		configure(&cfg.Config, rpcState)
 	}
 	if ch.ProviderProbe != nil {
 		// The RPC timeout also bounds the aggregate history probe. These

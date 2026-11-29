@@ -1,7 +1,7 @@
 import base64
 import copy
-from contextlib import contextmanager
-from io import BytesIO
+from contextlib import contextmanager, redirect_stdout
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import sys
@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (BSC_STATE_WITNESS, BSC_SWAP_WITNESS, PANCAKE_SWAP_TOPIC, FinalizedObservations,
-                               NumberedArchiveRPC, capture, capture_time_key, state_witness, verify_journal,
+                               NumberedArchiveRPC, capture, capture_time_key, main, state_witness, verify_journal,
                                verify_replay, witness_bsc_swaps)
 
 
@@ -31,6 +31,23 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_window_configuration_is_shared_with_replay_and_reported(self):
+        args = ['--chain', 'optimism', '--max-finalized-age-seconds', '2400',
+                '--max-tail-blocks', '512', '--block-stage-workers', '4']
+        output = StringIO()
+        with patch('public_evm_window.capture', return_value=({}, {}, [], {})) as collect, \
+                patch('public_evm_window.check_snapshot', return_value={}) as check, \
+                patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(output):
+            self.assertEqual(main(args), 0)
+        config = collect.call_args.args[1]
+        self.assertIs(replay.call_args.args[2], config)
+        self.assertEqual(config['startup']['max_tail_blocks'], 512)
+        self.assertEqual(config['chains'][0]['block_stage_workers'], 4)
+        self.assertEqual(check.call_args.args[3], 2400000)
+        report = json.loads(output.getvalue())
+        self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers']),
+                         (2400000, 512, 4))
+
     def test_capture_order_retains_nanoseconds_and_requires_utc(self):
         prefix = '2026-11-23T05:00:00'
         times = [capture_time_key(prefix + suffix) for suffix in ('Z', '.000000001Z', '.000000002Z', '.1Z')]

@@ -519,14 +519,17 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	defer first.Close()
 	second := httptest.NewServer(handler)
 	defer second.Close()
-	s, maintenance, key, _ := maintenanceFixtureWithChain(t, func(chain *config.Chain, _ *rawMaintenanceRPCState) {
+	s, maintenance, key, _ := maintenanceFixtureWithConfig(t, func(cfg *config.Config, _ *rawMaintenanceRPCState) {
+		chain := &cfg.Chains[0]
 		chain.Genesis = genesis.Hash().Hex()
 		chain.RPCURLs = []string{first.URL, second.URL}
+		// Both sources synchronously persist raw inputs while blocks stage in parallel.
+		cfg.Journal.TimeoutMS = 5000
 	})
 	// This scenario captures dozens of durable RPC inputs across head/ancestor reads,
 	// three complete replacement reads and both endpoint confirmations. Give
 	// the aggregate reorg twice the maintenance timeout for synchronous writes under
-	// race. Each adapter read keeps the original 2s source deadline.
+	// race. Each adapter read keeps the fixture's own source deadline.
 	s.cfg.Config.Journal.TimeoutMS = 2 * maintenance.cfg.TimeoutMS
 	s.adapters[key].Client.SetRecorder(func(ctx context.Context, provider, method string, params json.RawMessage, response []byte) error {
 		err := s.rawSources[key].capture(ctx, provider, method, params, response)

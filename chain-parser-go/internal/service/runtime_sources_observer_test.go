@@ -13,11 +13,11 @@ import (
 )
 
 func TestRuntimeSourcesObserverOwnsStandaloneReadsAndInheritsBaselineCapture(t *testing.T) {
-	s, m, key, state := maintenanceFixtureWithChain(t, func(chain *config.Chain, state *rawMaintenanceRPCState) {
+	s, m, key, state := maintenanceFixtureWithConfig(t, func(cfg *config.Config, state *rawMaintenanceRPCState) {
 		probe := probeConfig()
 		probe.HistoricalHeight, probe.HistoricalHash = 100, state.BaseHash
 		probe.TimeoutMS, probe.IntervalMS, probe.MaxBackoffMS, probe.MaxAgeMS = 8000, 60000, 60000, 120000
-		chain.ProviderProbe = &probe
+		cfg.Chains[0].ProviderProbe = &probe
 	}, func(c *config.RawMaintenanceConfig) {
 		c.TimeoutMS = 10000
 	})

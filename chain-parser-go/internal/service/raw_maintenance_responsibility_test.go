@@ -290,7 +290,8 @@ func TestRawMaintenanceInvalidHTTPObservationDoesNotComplete(t *testing.T) {
 }
 
 func TestRawMaintenanceActualProviderRefreshContinuousSmallSink(t *testing.T) {
-	s, m, key, _ := maintenanceFixtureWithChain(t, func(chain *config.Chain, source *rawMaintenanceRPCState) {
+	s, m, key, _ := maintenanceFixtureWithConfig(t, func(cfg *config.Config, source *rawMaintenanceRPCState) {
+		chain := &cfg.Chains[0]
 		chain.ProviderProbe = &config.ProviderProbeConfig{HistoricalHeight: 100, HistoricalHash: source.BaseHash, Account: chain.Pools[0].ID, TimeoutMS: 8000, IntervalMS: 60000, MaxBackoffMS: 60000, MaxAgeMS: 120000, MaxProviders: 4}
 	}, func(c *config.RawMaintenanceConfig) {
 		c.SinkMaxBytes = 4 << 20
@@ -461,7 +462,7 @@ func drainRawMaintenance(t *testing.T, m *RawMaintenance, condition func([]inges
 }
 
 func TestRawMaintenanceZeroPoolsNormalNewStartNeedsNoFakeScopeJob(t *testing.T) {
-	s, m, key, _ := maintenanceFixtureWithChain(t, func(chain *config.Chain, _ *rawMaintenanceRPCState) { chain.Pools = nil })
+	s, m, key, _ := maintenanceFixtureWithConfig(t, func(cfg *config.Config, _ *rawMaintenanceRPCState) { cfg.Chains[0].Pools = nil })
 	current, ok := s.stores[key].Current()
 	if ok {
 		t.Fatal("D0 observation fabricated a qualified pool snapshot", current)

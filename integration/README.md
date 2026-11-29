@@ -58,6 +58,8 @@ make -C integration test
 
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 
+可用 `--max-tail-blocks` 和 `--block-stage-workers` 调整本次 owner 的追赶上限和并行 staging 数量。报告记录这两个配置值。在线和离线验收应使用同一次源码构建的 Go owner 与回放工具。
+
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。

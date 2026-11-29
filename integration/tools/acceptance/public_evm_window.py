@@ -347,6 +347,10 @@ def main(argv=None):
     parser.add_argument('--window-timeout', type=int, default=120, help='seconds to observe the owner after startup')
     parser.add_argument('--max-finalized-age-seconds', type=int,
                         help='override the development baseline age limit for this finalized capture and replay')
+    parser.add_argument('--max-tail-blocks', type=int,
+                        help='override the owner catch-up limit for this capture and replay')
+    parser.add_argument('--block-stage-workers', type=int, choices=range(1, 5),
+                        help='override the owner staging concurrency for this capture')
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     args = parser.parse_args(argv)
@@ -356,9 +360,15 @@ def main(argv=None):
     try:
         config, chain = config_for(target)
         if args.max_finalized_age_seconds is not None:
-            if args.max_finalized_age_seconds < 1:
-                parser.error('--max-finalized-age-seconds must be positive')
+            if not 1 <= args.max_finalized_age_seconds <= 315360000:
+                parser.error('--max-finalized-age-seconds must be between 1 and 315360000')
             config['startup']['max_baseline_age_ms'] = args.max_finalized_age_seconds * 1000
+        if args.max_tail_blocks is not None:
+            if not 2 <= args.max_tail_blocks <= 100000:
+                parser.error('--max-tail-blocks must be between 2 and 100000')
+            config['startup']['max_tail_blocks'] = args.max_tail_blocks
+        if args.block_stage_workers is not None:
+            chain['block_stage_workers'] = args.block_stage_workers
         if not (2 <= args.commits <= config['startup']['max_tail_blocks'] and 1 <= args.window_timeout <= 600):
             parser.error('--commits must fit a multi-block tail and --window-timeout must be 1 to 600 seconds')
         with tempfile.TemporaryDirectory(prefix='xone-public-evm-window-') as tmp:
@@ -371,6 +381,8 @@ def main(argv=None):
             result = replay(args.replay_binary.resolve(), directory, config, chain, first, last, records)
             result['pool_checks'] = [first_check, last_check]
             result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']
+            result['max_tail_blocks'] = config['startup']['max_tail_blocks']
+            result['block_stage_workers'] = chain.get('block_stage_workers', 2)
             if swaps is not None:
                 require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
                 result['swap_witness'] = swaps
