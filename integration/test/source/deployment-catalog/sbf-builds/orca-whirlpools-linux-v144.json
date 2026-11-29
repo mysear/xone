@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "program": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "anchor": {
+    "height": 474853109,
+    "hash": "7BEP5AmAyvCBedL9fLnzGUhyonTTCGgLjVmrqAqnuUAH",
+    "header": {
+      "path": "integration/test/source/deployment-catalog/recapture-2026-11-28.JK5g7GVQ/solana/012-getBlock.json",
+      "sha256": "9eabf9d00886a07721a99763bb5cf535ffee62b1f0f5a426f26baf5d9c0472b4"
+    },
+    "authority": "finalized-rpc-bank-context-not-historical-bank-proof"
+  },
+  "programdata_binding": {
+    "program": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+    "programdata": "CtXfPzz36dH5Ws4UYKZvrQ1Xqzn42ecDW6y8NKuiN8nD",
+    "upgrade_slot": 457152296,
+    "upgrade_authority": "GwH3Hiv5mACLX3ufTw1pFsrhSPon5tdw252DBs4Rx4PV",
+    "observed_context_slot": 474853109,
+    "payload_sha256": "c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f",
+    "programdata_sha256": "a49ebc534880f4aaf525b5fd1504aed6223928bdbbea6c83d40473eb17abd04e",
+    "program_account_sha256": "5ba0ae1569444542b67322d0f333b289d738efead363c02436c7869cf33c2928",
+    "rpc_context_is_historical_bank_proof": false
+  },
+  "full_programdata_payload_sha256": "c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f",
+  "programdata_payload_bytes": 10485715,
+  "source_commit": "cc683ec92acb5e7606caa3d8e514d9383e9c7c11",
+  "source_archive": {
+    "url": "https://codeload.github.com/orca-so/whirlpools/tar.gz/cc683ec92acb5e7606caa3d8e514d9383e9c7c11",
+    "sha256": "9ddee363a1aec82d4130dd94deb52c78c659dff1e071d0fa7d56a1cbd8e450fb"
+  },
+  "source_files_verified": 1111,
+  "cargo_lock_sha256": "0adefefb603c16ccf939756e118008621d4f3630de5f391a14a318af99fbbbd3",
+  "compiler_toolchain": "official Linux x86_64 platform-tools v1.44 / rustc 1.79.0-dev / cargo 1.79.0",
+  "compiler_archive_sha256": "6719b889d60677a8a2fcf4c82f68441a1afe0ab093edd2efe9f84a67a808b3e9",
+  "compiler_archive": {
+    "url": "https://github.com/anza-xyz/platform-tools/releases/download/v1.44/platform-tools-linux-x86_64.tar.bz2",
+    "release_asset_id": 234589397,
+    "bytes": 490710349,
+    "publisher_sha256": null
+  },
+  "container_base_image": "ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b",
+  "container_image_id": "sha256:3de1c4c3962150d6006d29431a053c6eefc01b2c62b482c0f5c790018c0b4ca2",
+  "network_disabled": true,
+  "environment": {
+    "RUSTC": "/opt/platform-v144/rust/bin/rustc",
+    "CARGO_HOME": "/opt/cargo-v144",
+    "CARGO_TARGET_DIR": "/opt/targets/orca-v144",
+    "RUSTFLAGS": "-Zremap-cwd-prefix="
+  },
+  "working_directory": "/work/orca-source",
+  "vendor": {
+    "preparation": "cargo vendor --locked --versioned-dirs /work/orca-vendored",
+    "crates_io_replacement": "/work/orca-vendored",
+    "manifest_compatibility": {
+      "operation": "Prepend cargo-features = [\"edition2024\"] in isolated vendored manifests and update their file checksums",
+      "receipt_sha256": "9a3005fd064670f76c2a2723f7fd8cb149183ec962d0a0bacc0eab5edb6b7772",
+      "entries": [
+        {
+          "crate": "time-0.3.55",
+          "original_manifest_sha256": "cc10e8f4bdbda88efd94e5df3636c909a12df9780d198e41b75acab3ba25045a",
+          "cargo179_manifest_sha256": "c822a3cd38e05f441ec98e332bded951c40186076820d9af32d3b6bf1a15ebe9",
+          "package_sha256": "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
+        },
+        {
+          "crate": "time-core-0.1.9",
+          "original_manifest_sha256": "e4fcb8945ac8299fa6ece980320f557d1f1b32f9281e4dc9d047c87bc81fb41e",
+          "cargo179_manifest_sha256": "9ea70dc6ae2db2f5082aa467fd0947b23897363f6549db8b6e635fcdf506a426",
+          "package_sha256": "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+        },
+        {
+          "crate": "time-macros-0.2.32",
+          "original_manifest_sha256": "26d08e95ebfc19a4f74668251de04bac0856597126a2db21d153f5962459e856",
+          "cargo179_manifest_sha256": "97985405c0e57389b73edee20e089a89bfbe925a4a176cd3f0bebfbdeab1b324",
+          "package_sha256": "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+        }
+      ],
+      "affected_crates_compiled": false
+    }
+  },
+  "build_command": "cargo build --offline --locked --release --target sbpf-solana-solana --manifest-path programs/whirlpool/Cargo.toml --jobs 2 --features mainnet",
+  "strip_command": "/opt/platform-v144/llvm/bin/llvm-objcopy --strip-all /opt/targets/orca-v144/sbpf-solana-solana/release/whirlpool.so /work/linux-output/whirlpool_v144.so",
+  "build_log": {
+    "sha256": "53b3b5b6630543ade758e09bc87e624f7966b3b6b185066570a51f06f3178ba5"
+  },
+  "artifact": {
+    "path": "whirlpool_v144.so",
+    "sha256": "94da79f11a6c57646c7483cbee37dbb135d91dbe4c2a6200e3ef24f4ca776273"
+  },
+  "artifact_bytes": 1495896,
+  "first_byte_difference": null,
+  "deployed_rebuild_verified": true,
+  "comparison": {
+    "passed": true,
+    "source_rebuild_verified": true,
+    "executable_file_bytes": 1495896,
+    "executable_file_sha256": "94da79f11a6c57646c7483cbee37dbb135d91dbe4c2a6200e3ef24f4ca776273",
+    "full_programdata_payload_sha256": "c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f",
+    "allocation_padding_bytes": 8989819,
+    "padding_authority": "exact compiled artifact file length + every remaining payload byte explicitly zero",
+    "declared_file_extent": 1495896
+  },
+  "historical_bank_verified": false
+}
