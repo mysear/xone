@@ -81,8 +81,9 @@ DEPLOYMENTS = (
 )
 
 
-def unpack(archive, digest):
+def unpack(archive, digest, *, workspace=ROOT):
     prefix = PurePosixPath('integration/test/source/deployment-catalog')
+    workspace = workspace.resolve()
     require(hashlib.sha256(archive.read_bytes()).hexdigest() == digest, 'FIXED_ARCHIVE_DIGEST')
     with tarfile.open(archive, 'r:gz') as bundle:
         for member in bundle:
@@ -95,8 +96,8 @@ def unpack(archive, digest):
             if member.isdir():
                 continue
             require(member.isfile(), 'FIXED_ARCHIVE_MEMBER_TYPE')
-            target = ROOT / entry
-            require(target.resolve().is_relative_to(BASE), 'FIXED_ARCHIVE_SYMLINK')
+            target = workspace / entry
+            require(target.resolve().is_relative_to(workspace / prefix), 'FIXED_ARCHIVE_SYMLINK')
             with bundle.extractfile(member) as reader:
                 data = reader.read()
             if target.exists():
