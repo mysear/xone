@@ -217,3 +217,41 @@ async fn stable_http_two_pool_grid_and_old_view_revocation() {
         assert_eq!(old["error"], "SNAPSHOT_REORGED");
     }
 }
+
+#[tokio::test]
+async fn curve_plain2_http_estimates_exact_out_in_both_directions() {
+    let (api, mut snapshot) = setup();
+    let file: Value =
+        serde_json::from_str(include_str!("../../../test/contracts/stable-quotes.json")).unwrap();
+    for direction in [true, false] {
+        let case = file["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| {
+                case["pool"]["protocol"] == "curve-plain2-basic"
+                    && case["zero_for_one"] == direction
+                    && case["expected"]["amount_out"]
+                        .as_str()
+                        .is_some_and(|amount| amount != "0")
+            })
+            .unwrap();
+        let pool: Pool = serde_json::from_value(case["pool"].clone()).unwrap();
+        let pair = tokens(&pool, usize::from(!direction), usize::from(direction));
+        install(&api, &mut snapshot, vec![pool.clone()]);
+        let target = &case["expected"]["amount_out"];
+        let funded = request(&pair, target, case["input"].clone());
+        let (status, quote) = call(&api, "/v1/quote-exact-out", funded.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["grossBuyAmount"], *target);
+        let mut estimate = funded;
+        estimate.as_object_mut().unwrap().remove("caller");
+        estimate.as_object_mut().unwrap().remove("recipient");
+        let (status, estimate) = call(&api, "/v1/quote-exact-out", estimate).await;
+        assert_eq!(status, StatusCode::OK, "{estimate}");
+        assert_eq!(estimate["estimateOnly"], true);
+        assert_eq!(estimate["grossBuyAmount"], *target);
+        assert_eq!(estimate["requiredSellAmount"], quote["requiredSellAmount"]);
+        assert_eq!(estimate["routes"][0]["edges"][0]["pool_id"], pool.pool_id);
+    }
+}

@@ -166,6 +166,7 @@ pub fn build(
                                 | "balancer-v2-weighted-multi"
                                 | "balancer-v2-composable-regular"
                                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
+                                | "curve-plain2-basic"
                                 | "curve-metausd-direct"
                                 | "uniswap-v3"
                                 | "pancake-v3"
@@ -209,6 +210,7 @@ pub fn build(
                                     | "balancer-v2-weighted-multi"
                                     | "balancer-v2-composable-regular"
                                     | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
+                                    | "curve-plain2-basic"
                                     | "curve-metausd-direct"
                                     | xone_domain::pancake_lm::PROFILE
                                     | xone_domain::slipstream_context::PROFILE
@@ -257,7 +259,11 @@ pub fn build(
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
         for edge in &route.edges {
-            if edge.protocol == "curve-metausd-direct" && edge.pool_id != route.factory {
+            if matches!(
+                edge.protocol.as_str(),
+                "curve-plain2-basic" | "curve-metausd-direct"
+            ) && edge.pool_id != route.factory
+            {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
             if route.tokens.contains(&edge.pool_id) {

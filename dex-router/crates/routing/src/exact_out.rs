@@ -359,6 +359,7 @@ pub fn evaluate_path_context(
                     | "balancer-v2-managed-fees"
                     | "balancer-v2-composable-regular"
                     | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
+                    | "curve-plain2-basic"
                     | "curve-metausd-direct"
             ) || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
@@ -390,6 +391,8 @@ pub fn evaluate_path_context(
                     "uniswap-v4" | "pancake-infinity-cl" | "pancake-infinity-bin"
                 ) {
                     "EXACT_OUT_SINGLETON_SINGLE_POOL_ONLY"
+                } else if pool.protocol == "curve-plain2-basic" {
+                    "EXACT_OUT_CURVE_SINGLE_POOL_ONLY"
                 } else {
                     "EXACT_OUT_BALANCER_SINGLE_POOL_ONLY"
                 }
@@ -451,7 +454,10 @@ pub fn evaluate_path_context(
                 .vault
         } else if let Some(state) = &pool.weighted {
             &state.vault
-        } else if pool.protocol == "curve-metausd-direct" {
+        } else if matches!(
+            pool.protocol.as_str(),
+            "curve-metausd-direct" | "curve-plain2-basic"
+        ) {
             &pool.pool_id
         } else if let Some(state) = &pool.multi_asset {
             &state.vault

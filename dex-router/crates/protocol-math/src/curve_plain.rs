@@ -1,4 +1,4 @@
-//! Exact-in math for Curve Factory Plain2Basic, Vyper 0.3.1, at
+//! Swap math for Curve Factory Plain2Basic, Vyper 0.3.1, at
 //! curvefi/curve-factory commit 5272fd2b1199f185d9cd94822be9262c387dc2c2.
 //!
 //! Mirrors `exchange`, including removal of admin fees from internal balances.
@@ -83,6 +83,9 @@ pub fn quote_exact_in(
     // Normalize dx independently; normalizing (balance + dx) changes rounding.
     let x = add(&xp[i], &div(&mul(input, rates[i])?, &precision)?)?;
     let y = get_y(&x, &xp, amplification)?;
+    if xp[j] <= y {
+        return Err(err("CURVE_INPUT_DUST"));
+    }
     let dy = sub(&sub(&xp[j], &y)?, &BigUint::one())?;
     let dy_fee = div(&mul(&dy, &BigUint::from(fee))?, &fee_denominator)?;
     let amount_out = div(&mul(&sub(&dy, &dy_fee)?, &precision)?, rates[j])?;
@@ -97,6 +100,39 @@ pub fn quote_exact_in(
         amount_out,
         next_balances,
     })
+}
+
+/// Invert the input-oriented exchange and replay its exact integer settlement.
+#[allow(clippy::too_many_arguments)]
+pub fn quote_exact_out(
+    balances: [&BigUint; 2],
+    rates: [&BigUint; 2],
+    amplification: &BigUint,
+    fee: u64,
+    admin_fee: u64,
+    output: &BigUint,
+    zero_for_one: bool,
+) -> Result<(BigUint, CurveQuote)> {
+    if output.is_zero() {
+        return Err(err("CURVE_EXACT_OUT_ZERO"));
+    }
+    ensure_uint256(output)?;
+    crate::curve_multi::solve_exact_out(
+        output,
+        |input| {
+            let quote = quote_exact_in(
+                balances,
+                rates,
+                amplification,
+                fee,
+                admin_fee,
+                input,
+                zero_for_one,
+            )?;
+            Ok((input.clone(), quote))
+        },
+        |(_, quote)| &quote.amount_out,
+    )
 }
 
 fn get_d(xp: &[BigUint; 2], amp: &BigUint) -> Result<BigUint> {

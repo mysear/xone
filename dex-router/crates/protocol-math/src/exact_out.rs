@@ -28,6 +28,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
                 | "balancer-v2-managed-fees"
                 | "balancer-v2-composable-regular"
                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
+                | "curve-plain2-basic"
                 | "curve-plain3-basic"
                 | "curve-plain4-basic"
                 | "curve-metausd-direct"
@@ -130,26 +131,46 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
             next_pool: q.next_pool,
         });
     }
-    if pool.protocol == "balancer-v2-stable2" {
+    if matches!(
+        pool.protocol.as_str(),
+        "balancer-v2-stable2" | "curve-plain2-basic"
+    ) {
         pool.validate()?;
         let s = pool
             .stable
             .as_ref()
             .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
-        let q = crate::balancer_stable::quote_exact_out(
-            [&pool.reserve0.0, &pool.reserve1.0],
-            &s.amplification.0,
-            [&s.rate0.0, &s.rate1.0],
-            &BigUint::from(pool.fee_numerator),
-            &output.0,
-            zero,
-        )?;
+        let balances = [&pool.reserve0.0, &pool.reserve1.0];
+        let rates = [&s.rate0.0, &s.rate1.0];
+        let (input, next) = if pool.protocol == "curve-plain2-basic" {
+            let (input, quote) = crate::curve_plain::quote_exact_out(
+                balances,
+                rates,
+                &s.amplification.0,
+                pool.fee_numerator,
+                s.admin_fee,
+                &output.0,
+                zero,
+            )?;
+            (input, quote.next_balances)
+        } else {
+            let quote = crate::balancer_stable::quote_exact_out(
+                balances,
+                &s.amplification.0,
+                rates,
+                &BigUint::from(pool.fee_numerator),
+                &output.0,
+                zero,
+            )?;
+            (quote.amount_in, quote.next_balances)
+        };
+        let [reserve0, reserve1] = next;
         let mut next_pool = pool.clone();
-        next_pool.reserve0 = Amount::checked(q.next_balances[0].clone())?;
-        next_pool.reserve1 = Amount::checked(q.next_balances[1].clone())?;
+        next_pool.reserve0 = Amount::checked(reserve0)?;
+        next_pool.reserve1 = Amount::checked(reserve1)?;
         next_pool.validate()?;
         return Ok(ExactOutSwap {
-            amount_in: Amount::checked(q.amount_in)?,
+            amount_in: Amount::checked(input)?,
             amount_out: output.clone(),
             next_pool,
         });
