@@ -110,11 +110,14 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_INVALID_ENVELOPE")
 	}
 	if response.Error != nil {
-		// dRPC's public gateway can report throttling in a successful HTTP response.
-		if response.Error.Code == 15 && response.Error.Message == "You reached Public endpoint rate limit, please upgrade to paid plan" {
-			return &CallError{Class: RateLimited, Code: "RPC_ERROR_15"}
+		code := fmt.Sprintf("RPC_ERROR_%d", response.Error.Code)
+		// Public dRPC and OnFinality gateways can report throttling in a
+		// successful HTTP response.
+		if response.Error.Code == 15 && response.Error.Message == "You reached Public endpoint rate limit, please upgrade to paid plan" ||
+			response.Error.Code == -32029 && strings.HasPrefix(response.Error.Message, "Too Many Requests, Please apply an OnFinality API key") {
+			return &CallError{Class: RateLimited, Code: code}
 		}
-		return fmt.Errorf("RPC_ERROR_%d", response.Error.Code)
+		return errors.New(code)
 	}
 	if len(response.Result) == 0 || string(response.Result) == "null" {
 		return errors.New("RPC_NULL_RESULT")
