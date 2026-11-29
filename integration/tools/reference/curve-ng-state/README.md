@@ -145,3 +145,13 @@ exchanges 18-decimal shares of a controlled vault backed by a 6-decimal asset.
 Each of eight sequential swaps reads the rate after a change to
 `convertToAssets`, measures the actual token deltas, and captures the stored
 balances, admin balances, and oracle state for the Rust differential test.
+
+Set `XONE_CURVE_NG_SIGNED_LOCAL_REPORT` to a separate output path to run the
+signed swaps on chain 31337. To exercise Router transaction construction, also
+set `XONE_CURVE_NG_ROUTER_TEST_BIN` to the executable produced by
+`cargo test -p xone-quote-api --test stable_exact_out --no-run` in `dex-router`.
+The generator opens a loopback RPC bridge, feeds each snapshot into the HTTP
+quote and build handlers, and simulates and signs the returned calldata against
+the original pool. Pass the report path in `XONE_CURVE_NG_SIGNED_LOCAL_REPORT`
+when running the `xone-protocol-math` test `curve_ng_state` to compare the mined
+pool states with the Rust model.

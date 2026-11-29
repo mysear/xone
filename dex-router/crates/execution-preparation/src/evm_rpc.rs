@@ -9,9 +9,94 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xone_domain::{err, hash, v2_swap, Amount, Pool, Result, SnapshotRef};
 use xone_execution_plan::{
-    v4_single::BoundV4Swap, BoundEvmExactOutExecution, BoundEvmExecution, Context,
-    ExecutorIdentity, Transaction,
+    curve_ng::BoundSwap, v4_single::BoundV4Swap, BoundEvmExactOutExecution, BoundEvmExecution,
+    Context, ExecutorIdentity, Transaction,
 };
+
+pub async fn verify_curve_ng_executor(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    context: &Context,
+    bound: &BoundSwap,
+    pool: &Pool,
+    deadline: Instant,
+) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| err("EVM_RPC_CONFIG"))?;
+    let mut rpc = Rpc {
+        client,
+        url: url.into(),
+        max_calls: 11,
+        bytes_left: 512 * 1024,
+        anchor: json!({"blockHash":snapshot.block.hash,"requireCanonical":true}),
+        caller: context.caller.clone(),
+        observations: Vec::new(),
+    };
+    let assets = &pool
+        .multi_asset
+        .as_ref()
+        .ok_or_else(|| err("CURVE_NG_EXECUTION_POOL"))?
+        .assets;
+    tokio::time::timeout_at(
+        deadline.min(Instant::now() + Duration::from_secs(5)).into(),
+        async {
+            let chain = uint64(&rpc.call("eth_chainId", json!([])).await?)?;
+            let genesis = rpc
+                .call("eth_getBlockByNumber", json!(["0x0", false]))
+                .await?;
+            if format!("evm:{chain}") != context.chain_key || genesis["hash"] != genesis_hash {
+                return Err(err("EVM_RPC_WRONG_CHAIN"));
+            }
+            rpc.header(snapshot).await?;
+            rpc.code(&bound.pool, &bound.pool_code_sha256, false)
+                .await?;
+            let raw = rpc
+                .call("eth_getCode", json!([bound.transaction.to, rpc.anchor]))
+                .await?;
+            // solc 0.8.19, default settings, source unit CurveNGSingleSwap.sol.
+            let mut runtime = data(&raw, Some(4079))?;
+            let immutable =
+                hex::decode(word_address(&bound.pool)?).map_err(|_| err("EVM_RPC_DATA"))?;
+            normalize_executor(
+                &mut runtime,
+                &immutable,
+                &[375, 548, 706, 1441, 1883, 2070, 2675, 2911],
+            )?;
+            if format!("{:x}", Sha256::digest(&runtime))
+                != "4962f06bad7d9a2000bf6c04de37c958448a1e04079adfb72b64751aa6b89567"
+            {
+                return Err(err("CURVE_NG_EXECUTOR_RUNTIME"));
+            }
+            address_result(
+                &rpc.contract(&bound.transaction.to, "0x16f0115b").await?,
+                &bound.pool,
+            )?;
+            for (index, token) in [
+                (bound.sell_index, &context.sell_token),
+                (bound.buy_index, &context.buy_token),
+            ] {
+                let asset = assets
+                    .get(index)
+                    .filter(|a| &a.token == token)
+                    .ok_or_else(|| err("CURVE_NG_EXECUTION_BINDING"))?;
+                address_result(
+                    &rpc.contract(&bound.pool, &format!("0xc6610657{index:064x}"))
+                        .await?,
+                    token,
+                )?;
+                rpc.code(token, &asset.code_sha256, false).await?;
+            }
+            rpc.header(snapshot).await?;
+            Ok(())
+        },
+    )
+    .await
+    .map_err(|_| err("EVM_RPC_TIMEOUT"))?
+}
 
 pub async fn verify_singleton_executor(
     url: &str,

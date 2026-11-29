@@ -19,6 +19,9 @@ fn corpus() -> Value {
     .unwrap()
 }
 fn setup() -> (Api, Snapshot) {
+    setup_with(|_| {})
+}
+fn setup_with(configure: impl FnOnce(&mut xone_config::Config)) -> (Api, Snapshot) {
     let mut c = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
         "dex-router",
@@ -33,6 +36,7 @@ fn setup() -> (Api, Snapshot) {
     c.config.routing.max_expansions = 10000;
     c.config.api.requests_per_minute = 10000;
     c.config.api.quote_timeout_ms = 30000;
+    configure(&mut c.config);
     let api = Api::new(c).unwrap();
     let snapshot: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
@@ -96,11 +100,34 @@ async fn curve_ng_erc4626_wire_snapshots_quote_original_token_deltas() {
         wire_conversion::{snapshot_from_proto, snapshot_to_proto},
     };
 
-    let (api, mut snapshot) = setup();
-    let fixture: Value = serde_json::from_str(include_str!(
+    let local: Option<Value> = std::env::var("XONE_CURVE_NG_ROUTER_CASE")
+        .ok()
+        .map(|value| serde_json::from_str(&value).unwrap());
+    let (api, mut snapshot) = setup_with(|config| {
+        if let Some(case) = &local {
+            let chain = config
+                .chains
+                .iter_mut()
+                .find(|c| c.key == "evm:31337")
+                .unwrap();
+            chain.genesis_hash = case["genesis"].as_str().unwrap().into();
+            chain.rpc_urls = vec![case["rpc"].as_str().unwrap().into()];
+            config
+                .api
+                .curve_ng_execution
+                .entry(chain.key.clone())
+                .or_default()
+                .insert(
+                    case["pool"]["address"].as_str().unwrap().into(),
+                    case["executor"].as_str().unwrap().into(),
+                );
+        }
+    });
+    let golden: Value = serde_json::from_str(include_str!(
         "../../../test/contracts/curve-ng-erc4626-state.json"
     ))
     .unwrap();
+    let fixture = local.as_ref().unwrap_or(&golden);
     let coins = fixture["pool"]["coins"].as_array().unwrap();
     let steps = fixture["steps"].as_array().unwrap();
     let digest = "6".repeat(64);
@@ -114,6 +141,9 @@ async fn curve_ng_erc4626_wire_snapshots_quote_original_token_deltas() {
         snapshot.reference.block.number_or_slot = block["number"].as_u64().unwrap();
         snapshot.reference.block.hash = block["hash"].as_str().unwrap().to_ascii_lowercase();
         snapshot.reference.block.timestamp_ms = timestamp * 1000;
+        if let Some(parent) = block["parent_hash"].as_str() {
+            snapshot.reference.block.parent_hash = parent.into();
+        }
         let mut ng = step["state"].clone();
         ng["block_number"] = block["number"].clone();
         ng["block_hash"] = json!(snapshot.reference.block.hash);
@@ -123,23 +153,24 @@ async fn curve_ng_erc4626_wire_snapshots_quote_original_token_deltas() {
         }
         let assets: Vec<_> = addresses.iter().enumerate().map(|(index, coin)| json!({
             "token":coin,
-            "balance":step["balances"][index],"scaling":step["rates"][index],"code_sha256":digest
+            "balance":step["balances"][index],"scaling":step["rates"][index],
+            "code_sha256":fixture["pool"]["token_digests"][index].as_str().unwrap_or(&digest)
         })).collect();
         let rate = Erc4626Rate {
             token_index: 2,
             underlying_token: addresses[1].clone(),
-            underlying_code_sha256: digest.clone(),
+            underlying_code_sha256: assets[1]["code_sha256"].as_str().unwrap().into(),
             share_decimals: 18,
             underlying_decimals: 6,
             converted_assets: step["converted_assets"].as_str().unwrap().parse().unwrap(),
         };
         ng["erc4626_rates"] = json!([rate]);
         let pool: Pool = serde_json::from_value(json!({
-            "chain_key":"evm:31337","pool_id":"0x000000000000000000000000000000000000000f",
+            "chain_key":"evm:31337","pool_id":fixture["pool"]["address"].as_str().unwrap_or("0x000000000000000000000000000000000000000f"),
             "protocol":"curve-stableswap-ng","adapter_version":ERC4626_ADAPTER,"token_behavior":"standard",
             "token0":assets[0]["token"],"token1":assets[1]["token"],"reserve0":assets[0]["balance"],"reserve1":assets[1]["balance"],
             "fee_numerator":step["fee"].as_str().unwrap().parse::<u64>().unwrap(),"fee_denominator":10_000_000_000u64,
-            "multi_asset":{"assets":assets,"code_sha256":digest,"vault":"","vault_code_sha256":"","pool_id":"","weights":[],
+            "multi_asset":{"assets":assets,"code_sha256":fixture["pool"]["digest"].as_str().unwrap_or(&digest),"vault":"","vault_code_sha256":"","pool_id":"","weights":[],
                 "amplification":step["amp"],"admin_fee":5_000_000_000u64,"curve_ng":ng}
         })).unwrap();
         let pair = tokens(
@@ -161,18 +192,33 @@ async fn curve_ng_erc4626_wire_snapshots_quote_original_token_deltas() {
         assert_eq!(rate_wire.token_index, Some(2));
         rate_wire.underlying_decimals = None;
         assert!(snapshot_from_proto(wire).is_err());
-        let (status, quote) = call(
-            &api,
-            "/v1/quote",
-            json!({
+        let mut request = json!({
                 "chainKey":"evm:31337","kind":"EXACT_IN","sellToken":pair[0],"buyToken":pair[1],
                 "sellAmount":step["input"],"slippageBps":0,"verification":"FAST",
                 "constraints":{"maxHops":1}
-            }),
-        )
-        .await;
+        });
+        let (status, quote) = call(&api, "/v1/quote", request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{quote}");
         assert_eq!(quote["grossBuyAmount"], step["token_deltas"]["received"]);
+        if let Some(case) = &local {
+            request["caller"] = case["sender"].clone();
+            request["recipient"] = case["recipient"].clone();
+            let (status, quote) = call(&api, "/v1/quote", request).await;
+            assert_eq!(status, StatusCode::OK, "{quote}");
+            let id = quote["quoteId"].as_str().unwrap();
+            let (status, build) = call(&api, &format!("/v1/quotes/{id}/build"), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{build}");
+            assert_eq!(build["transaction"]["from"], case["sender"]);
+            assert_eq!(build["transaction"]["to"], case["executor"]);
+            assert_eq!(build["binding"]["sell_index"], step["index_in"]);
+            assert_eq!(build["binding"]["buy_index"], step["index_out"]);
+            assert_eq!(
+                build["binding"]["minimum_received"],
+                step["token_deltas"]["received"]
+            );
+            assert_eq!(build["productionReady"], false);
+            println!("XONE_CURVE_NG_BUILD={build}");
+        }
     }
 }
 
