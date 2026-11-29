@@ -4,7 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 async fn call(api: &Api, path: &str, value: Value) -> (StatusCode, Value) {
     let response = api
@@ -80,6 +80,35 @@ async fn raydium_output_target_http_plan_and_protocol_view_match_original() {
         assert_eq!(q["grossBuyAmount"], "1000");
         assert_eq!(q["outputSurplus"], "0");
         assert_eq!(q["verification"]["level"], "INDICATIVE");
+        let (reserve_in, reserve_out) = if zero {
+            (&p.reserve0, &p.reserve1)
+        } else {
+            (&p.reserve1, &p.reserve0)
+        };
+        let lower = (&reserve_in.0 * 1000u32 + (&reserve_out.0 - 1u8)) / &reserve_out.0;
+        let required: Amount = serde_json::from_value(q["requiredSellAmount"].clone()).unwrap();
+        assert!(lower <= required.0);
+        let bound = &q["quality"]["objectiveBound"];
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CPMM_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        assert_eq!(bound["limitAtoms"], lower.to_string());
+        assert_eq!(bound["gapAtoms"], (&required.0 - lower).to_string());
+        let (status, estimate) = call(&api, "/v1/quote", json!({
+            "chainKey": request["chainKey"], "kind": "EXACT_IN", "sellToken": request["sellToken"],
+            "buyToken": request["buyToken"], "sellAmount": q["requiredSellAmount"],
+            "slippageBps": 0, "verification": "FAST"
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{estimate}");
+        let upper = (&required.0 * &reserve_out.0) / &reserve_in.0;
+        let output: Amount = serde_json::from_value(estimate["grossBuyAmount"].clone()).unwrap();
+        assert!(upper >= output.0);
+        let bound = &estimate["quality"]["objectiveBound"];
+        assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
+        assert_eq!(bound["limitAtoms"], upper.to_string());
+        assert_eq!(bound["gapAtoms"], (upper - output.0).to_string());
         let (status, options) = call(&api, "/v1/quote-options", Value::Null).await;
         assert_eq!(status, StatusCode::OK);
         let chain = options["chains"]

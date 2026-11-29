@@ -3,8 +3,8 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, pancake_bsc_lm, pancake_lm, slipstream_context, v2_swap, Amount, Pool,
-    Result,
+    err, infinity_bin, lfj, pancake_bsc_lm, pancake_lm, raydium, slipstream_context, v2_swap,
+    Amount, Pool, Result,
 };
 use xone_routing::Edge;
 
@@ -34,6 +34,7 @@ enum Scope {
     StandardUniswapV2,
     WithPancakeV2,
     WithVolatilePools,
+    WithRaydiumCpmm,
     WithConcentratedPools,
     WithPancakeLm,
     WithSlipstream,
@@ -88,6 +89,7 @@ pub fn evaluate<'a>(
             Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
             Scope::WithPancakeV2 => "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
             Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
+            Scope::WithRaydiumCpmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CPMM_AT_SNAPSHOT",
             Scope::WithConcentratedPools => "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT",
             Scope::WithPancakeLm => "RETAINED_SUPPORTED_PATHS_INCLUDING_PANCAKE_LM_AT_SNAPSHOT",
             Scope::WithSlipstream => "RETAINED_SUPPORTED_PATHS_INCLUDING_SLIPSTREAM_AT_SNAPSHOT",
@@ -246,6 +248,12 @@ fn step_rate(
             // The fee is floored in input units, so small swaps can
             // keep all their input. Use the undiscounted spot rate.
             (1, 1, Scope::WithVolatilePools)
+        }
+        raydium::PROFILE => {
+            pool.validate().ok()?;
+            // The published reserves exclude accrued fees. Further swaps
+            // increase the input reserve and reduce the output reserve.
+            (1, 1, Scope::WithRaydiumCpmm)
         }
         _ => return None,
     };
