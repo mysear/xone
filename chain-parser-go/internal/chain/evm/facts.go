@@ -63,8 +63,6 @@ func swapFactPool(pool config.PoolConfig, version string) bool {
 }
 
 // V2JournalDecoder identifies the fact coverage of the admitted snapshot scope.
-// Complete V2 state remains on its existing history decoder and is not part of
-// the V2 online journal feed.
 func V2JournalDecoder(chain config.Chain, pools []domain.Pool) string {
 	var version string
 	for _, p := range pools {
@@ -74,17 +72,22 @@ func V2JournalDecoder(chain config.Chain, pools []domain.Pool) string {
 		if nativeBNBSwapScope(chain) && p.ChainKey == chain.Key && p.Protocol == "pancake-v2" && p.V2 != nil {
 			return domain.NativeBNBV2SwapDecoder
 		}
+		if chain.V2CompleteJournal && chain.Key == "evm:1" && chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.NativeEthereumV2FactPool(p) {
+			return domain.NativeEthereumV2SwapDecoder
+		}
 	}
 	return version
 }
 
 func V2JournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
 	version := V2JournalDecoder(chain, pools)
-	if version == "" {
+	switch version {
+	case "":
 		return nil
+	case domain.NativeEthereumV2SwapDecoder:
+		return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 	}
-	// Keep the history-only complete V2 projection outside the journal feed.
-	// Unrecognized pool IDs still reach the journal's strict pool validation.
+	// Legacy journal decoders exclude the complete V2 projection.
 	historyOnly := map[string]bool{}
 	for _, p := range pools {
 		if p.Protocol == domain.V2CompleteProtocol {

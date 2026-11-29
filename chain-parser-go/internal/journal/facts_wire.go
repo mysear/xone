@@ -113,19 +113,23 @@ func (u Unit) ValidateFacts() error {
 	}
 	pools := map[string]domain.Pool{}
 	pancakeScope := false
+	ethereumScope := false
 	for _, p := range u.Snapshot.Pools {
 		pools[p.PoolID] = p
 		pancakeScope = pancakeScope || p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil
+		ethereumScope = ethereumScope || domain.NativeEthereumV2FactPool(p)
 	}
 	nativeBNB := u.NormalizedFacts.DecoderVersion == domain.NativeBNBV2SwapDecoder
+	nativeEthereum := u.NormalizedFacts.DecoderVersion == domain.NativeEthereumV2SwapDecoder
 	settlement := u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
-	if nativeBNB && !pancakeScope {
+	if nativeBNB && !pancakeScope || nativeEthereum && !ethereumScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
 			if !ok || (p.Protocol != "uniswap-v2" && !(nativeBNB && p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil) &&
+				!(nativeEthereum && domain.NativeEthereumV2FactPool(p)) &&
 				!(settlement && p.Protocol == "uniswap-v3" && p.ChainKey == "evm:43114" && p.V3 != nil)) ||
 				p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")

@@ -454,8 +454,11 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
         end = [terminal]
     require(begin and end and capture_time_key(begin[0]['captured_at']) < capture_time_key(end[0]['captured_at']),
             'PUBLIC_WINDOW_FINALIZED_ORDER')
-    pancake = chain['key'] == 'evm:56' and any(pool['protocol'] == 'pancake-v2' for pool in chain['pools'])
-    staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if pancake else STAGED_V1
+    v2_protocol = {'evm:56': 'pancake-v2'}.get(chain['key'])
+    if chain['key'] == 'evm:1' and chain.get('uniswap_v2_complete_journal'):
+        v2_protocol = 'uniswap-v2-complete'
+    staged_swaps = any(pool['protocol'] == v2_protocol for pool in chain['pools'])
+    staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if staged_swaps else STAGED_V1
     sources, staged = read_window(archive, chain['rpc_urls'], chain['key'], rpc_type=NumberedArchiveRPC,
                                   staged_provider=staged_provider)
     if chain['key'] == 'evm:43114':

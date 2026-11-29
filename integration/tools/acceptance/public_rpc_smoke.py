@@ -301,6 +301,8 @@ def probe_owner_chain(base, target):
                                          "native_proof", "receipts_mode", "auto_reorg_window")}
     chain.update(key=target["chain_key"], genesis_hash=target["genesis_hash"], rpc_urls=target["rpc_urls"][:2],
                  pools=[pool])
+    if chain["key"] == base["key"] and base.get("uniswap_v2_complete_journal"):
+        chain["uniswap_v2_complete_journal"] = True
     return chain
 
 

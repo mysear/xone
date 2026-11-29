@@ -1,6 +1,7 @@
 use prost::Message;
 use serde_json::{json, Value};
 use xone_domain::{
+    facts::FactBatch,
     hash, scope_hash,
     wire_conversion::{snapshot_from_proto, snapshot_to_proto},
     BlockRef, Pool, Snapshot,
@@ -38,6 +39,35 @@ fn complete_v2_state_preserves_unsynced_balances_and_full_wire_widths() {
     let w = snapshot_to_proto(&s).unwrap();
     assert_eq!(snapshot_from_proto(w).unwrap(), s);
 }
+
+#[test]
+fn ethereum_complete_v2_journal_round_trips_swap_facts() {
+    let mut state = value();
+    state["chain_key"] = "evm:1".into();
+    let mut snapshot = snapshot(serde_json::from_value(state).unwrap());
+    snapshot.reference.block.chain_key = "evm:1".into();
+    let block = &snapshot.reference.block;
+    let pool = &snapshot.pools[0];
+    let facts: FactBatch = serde_json::from_value(json!({
+        "schema_version": 1,
+        "decoder_version": "ethereum-uniswap-v2-swap/1",
+        "blocks": [{"block": block, "swaps": [{
+            "event_id": format!("evm:1/{}/1/2", block.hash),
+            "tx_hash": format!("0x{}", "ad".repeat(32)),
+            "tx_index": 1, "log_index": 2, "pool_id": pool.pool_id,
+            "token0": pool.token0, "token1": pool.token1,
+            "amount0_in": "10", "amount1_in": "0", "amount0_out": "0", "amount1_out": "8"
+        }]}],
+        "reverted_blocks": []
+    }))
+    .unwrap();
+    let mut decoded = FactBatch::from_proto(facts.to_proto().unwrap()).unwrap();
+    assert_eq!(decoded, facts);
+    decoded.validate("BLOCK_COMMIT", &snapshot).unwrap();
+    decoded.decoder_version = "uniswap-v2/1".into();
+    assert!(decoded.validate("BLOCK_COMMIT", &snapshot).is_err());
+}
+
 #[test]
 fn complete_v2_rejects_missing_state_unknown_identity_and_legacy_profile_smuggling() {
     for bad in 0..16 {

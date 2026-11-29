@@ -9,8 +9,13 @@ import (
 
 const LegacyV2SwapDecoder = "uniswap-v2/1"
 const NativeBNBV2SwapDecoder = "evm-v2-swap/2"
+const NativeEthereumV2SwapDecoder = "ethereum-uniswap-v2-swap/1"
 const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
+
+func NativeEthereumV2FactPool(pool Pool) bool {
+	return pool.ChainKey == "evm:1" && pool.Protocol == V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
+}
 
 type SwapFact struct {
 	EventID    string `json:"event_id"`
@@ -48,9 +53,10 @@ func validFactBlock(b BlockRef) bool {
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeBNB := f.DecoderVersion == NativeBNBV2SwapDecoder && tip.ChainKey == "evm:56"
+	nativeEthereum := f.DecoderVersion == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
 	nativeAvalanche := f.DecoderVersion == NativeAvalancheV3HistoryDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
 	settlement := f.DecoderVersion == AvalancheSettlementDecoder && tip.ChainKey == "evm:43114"
-	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
+	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if kind != "BLOCK_COMMIT" && kind != "REORG_COMMIT" {

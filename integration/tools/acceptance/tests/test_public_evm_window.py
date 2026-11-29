@@ -136,6 +136,7 @@ class PublicWindow(unittest.TestCase):
         self.assertEqual(check.call_args.args[1]['rpc_urls'], [secondary])
         self.assertEqual(config['journal']['poll_interval_ms'], 12000)
         self.assertEqual(chain['pools'][0]['protocol'], 'uniswap-v2-complete')
+        self.assertTrue(chain['uniswap_v2_complete_journal'])
 
     def test_capture_retains_online_window_on_replay_failure(self):
         first, last = snapshot(block(10), 1), snapshot(block(13), 4)

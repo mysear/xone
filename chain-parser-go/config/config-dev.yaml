@@ -89,6 +89,7 @@
       "confirmation_tag": "finalized",
       "auto_reorg_window": 128,
       "block_integrity": "known-evm-native-commitments-v2",
+      "uniswap_v2_complete_journal": true,
       "receipts_mode": "bulk-auto",
       "native_proof": {
         "max_bytes": 67108864,

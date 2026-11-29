@@ -26,6 +26,33 @@ func TestSwapFactsUseFullReceiptPositionAndRawIntegerAmounts(t *testing.T) {
 	}
 }
 
+func TestEthereumCompleteV2JournalKeepsSwapsWithVersionedCoverage(t *testing.T) {
+	block := domain.BlockRef{ChainKey: "evm:1", Number: 100, Hash: "0x" + strings.Repeat("1", 64), ParentHash: "0x" + strings.Repeat("0", 64), TimestampMS: 1000}
+	pool := config.PoolConfig{ID: "0x" + strings.Repeat("3", 40), Protocol: domain.V2CompleteProtocol, Token0: "A", Token1: "B"}
+	log := Log{Address: pool.ID, BlockHash: block.Hash, TxHash: "0x" + strings.Repeat("a", 64), TxIndex: "0x1", Index: "0x3", Topics: []string{V2SwapTopic, "0x" + strings.Repeat("0", 64), "0x" + strings.Repeat("0", 64)}, Data: "0x" + fmt.Sprintf("%064x%064x%064x%064x", 10, 0, 0, 20)}
+	chain := config.Chain{Key: block.ChainKey, BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{pool}}
+	facts, err := decodeSwapFacts(block, []Receipt{{Logs: []Log{log}}}, chain.Pools, swapDecoderVersion(chain))
+	if err != nil || len(facts) != 1 {
+		t.Fatal(facts, err)
+	}
+	pools := []domain.Pool{{ChainKey: block.ChainKey, PoolID: pool.ID, Protocol: pool.Protocol, V2: &domain.V2State{Swap: &domain.V2SwapState{}}}}
+	blocks := []domain.FactBlock{{Block: block, Swaps: facts}}
+	if got := V2JournalFacts(chain, pools, blocks, nil); got != nil {
+		t.Fatal("legacy archive acquired new journal facts", got)
+	}
+	chain.V2CompleteJournal = true
+	got := V2JournalFacts(chain, pools, blocks, nil)
+	if got == nil || got.DecoderVersion != domain.NativeEthereumV2SwapDecoder || len(got.Blocks[0].Swaps) != 1 || got.Blocks[0].Swaps[0] != facts[0] {
+		t.Fatal(got)
+	}
+	if err := got.Validate("BLOCK_COMMIT", block); err != nil {
+		t.Fatal(err)
+	}
+	if HistorySwapDecoderVersion(chain) != domain.LegacyV2SwapDecoder {
+		t.Fatal("online journal changed history decoder identity")
+	}
+}
+
 func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 	const (
 		poolID = "0xfae3f424a0a47706811521e3ee268f00cfb5c45e"

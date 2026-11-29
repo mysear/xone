@@ -157,8 +157,14 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 			continue
 		}
 		version := stagedDecoderVersion(a.Raw.Owner.ProviderID)
-		if version == "" || version == RawStagedDecoderVersion && unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeBNBV2SwapDecoder {
+		if version == "" {
 			continue
+		}
+		if version == RawStagedDecoderVersion && unit.NormalizedFacts != nil {
+			switch unit.NormalizedFacts.DecoderVersion {
+			case domain.NativeBNBV2SwapDecoder, domain.NativeEthereumV2SwapDecoder:
+				continue
+			}
 		}
 		data, e := state.recorder.archive.Read(a.Raw)
 		if e != nil {
@@ -179,6 +185,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		chain := config.Chain{Key: r.Block.ChainKey}
 		if version == rawStagedSwapDecoderVersion {
 			chain.BlockIntegrity = evm.ChainNativeCommitmentsV2
+			chain.V2CompleteJournal = chain.Key == "evm:1"
 		}
 		expected, _ := domain.Hash(evm.V2JournalFacts(chain, staged.Pools, []domain.FactBlock{{Block: staged.Block, Swaps: staged.Swaps}}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)

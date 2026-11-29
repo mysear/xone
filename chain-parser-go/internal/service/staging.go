@@ -28,10 +28,12 @@ const rawStagedSwapProvider = "derived-state-from-recorded-rpc/v2"
 const rawStagedSwapDecoderVersion = "staged-state/public-adapter-v2"
 
 func stagedProvider(chain config.Chain, pools []domain.Pool) string {
-	if evm.V2JournalDecoder(chain, pools) == domain.NativeBNBV2SwapDecoder {
+	switch evm.V2JournalDecoder(chain, pools) {
+	case domain.NativeBNBV2SwapDecoder, domain.NativeEthereumV2SwapDecoder:
 		return rawStagedSwapProvider
+	default:
+		return rawStagedProvider
 	}
-	return rawStagedProvider
 }
 
 func stagedDecoderVersion(provider string) string {
