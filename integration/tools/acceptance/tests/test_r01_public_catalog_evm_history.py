@@ -1,4 +1,5 @@
 """Multi-chain original-state evidence refuses scope, authority and replay shortcuts."""
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -211,10 +212,57 @@ async function check(storageHash, proof, value) {
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_coreth_fifth_account_field_is_authenticated_and_never_treated_as_ethereum(self):
-        root=TOOLS.parents[2]
-        script="const fs=require('node:fs'),path=require('node:path'),h=require(process.argv[1]),p=require(process.argv[2]),x=require(process.argv[3]),idx=require(process.argv[4]),root=process.argv[5];const code=idx.records.map(r=>require(path.join(root,r.path))).find(r=>r.method==='eth_getCode'&&r.params[0]==='0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7'&&r.response?.result)?.response.result,a=h.verifySAEStateAnchor(x.headers,x.target_height),header=x.headers.find(b=>parseInt(b.number,16)===x.target_height),e={chain_id:'1',block:{...header,stateRoot:a.state_root},expected_block_hash:header.hash,deployments:[{address:x.state_proof.address,code,proof:x.state_proof}]};(async()=>{await p.verifyPrestate(e,[],{accountEncoding:'coreth-account-held-xchain-rlp/v1'});let bad=false;try{await p.verifyPrestate(e)}catch(e){bad=true}if(!bad)throw Error('CORETH_AS_ETHEREUM_ACCEPTED')})().catch(e=>{console.error(e.stack);process.exit(1)})"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_evm_commitments.cjs'),str(TOOLS/'r01_public_catalog_proof.cjs'),str(root/'integration/test/source/chain-receipt-vectors/avalanche-current/settlement-fresh.json'),str(root/'integration/test/source/deployment-catalog/evm-continuation-v2/avalanche-03/rpc-index.json'),str(root)],capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,0,p.stderr)
+        root = TOOLS.parents[2]
+        settlement = root / 'integration/test/source/chain-receipt-vectors/avalanche-current/settlement-fresh.json'
+        archive = root / 'chain-parser-go/test/fixtures/native-contract-storage/testdata/avalanche-99661976.json.gz'
+        compressed = archive.read_bytes()
+        self.assertEqual(hashlib.sha256(compressed).hexdigest(),
+                         '03c8cb51499411eacee842496cfc95471183e703be1d6f8f10035907dec6ecac')
+        capture = json.loads(gzip.decompress(compressed))
+        address = '0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7'
+        code_record = capture[address + '-eth_getCode']
+        self.assertEqual(code_record['request']['params'][0], address)
+        self.assertEqual(hashlib.sha256(code_record['response'].encode()).hexdigest(),
+                         code_record['response_sha256'])
+        code = json.loads(code_record['response'])['result']
+
+        # The code bytes can be recovered independently of the older account
+        # index. The original proof still binds those bytes by their code hash.
+        script = """
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {verifySAEStateAnchor} = require(process.argv[1]);
+const {verifyPrestate} = require(process.argv[2]);
+const {code, source} = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+(async () => {
+    const anchor = verifySAEStateAnchor(source.headers, source.target_height);
+    const header = source.headers.find(row => row.hash === anchor.block_hash);
+    const proof = source.state_proof;
+    const evidence = {
+        chain_id: '1',
+        block: {...header, stateRoot: anchor.state_root},
+        expected_block_hash: header.hash,
+        deployments: [{address: proof.address, code, proof}],
+    };
+    const result = await verifyPrestate(evidence, [], {accountEncoding: anchor.account_encoding});
+    assert.equal(result.accounts, 1);
+    assert.deepEqual(result.native_account_fields[proof.address], {held_x_chain_asset: false});
+    await assert.rejects(verifyPrestate(evidence), /ACCOUNT_RLP_FIELDS/);
+    evidence.deployments[0].code = '0x';
+    await assert.rejects(
+        verifyPrestate(evidence, [], {accountEncoding: anchor.account_encoding}),
+        /PRESTATE_OBSERVED_CODE/,
+    );
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            ['node', '-e', script, str(TOOLS / 'r01_public_catalog_evm_commitments.cjs'),
+             str(TOOLS / 'r01_public_catalog_proof.cjs')],
+            input=json.dumps({'code': code, 'source': json.loads(settlement.read_bytes())}),
+            capture_output=True, text=True, timeout=45,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_coreth_sae_uses_successor_state_root_and_native_parent_chain(self):
         root=TOOLS.parents[2]
@@ -235,12 +283,52 @@ async function check(storageHash, proof, value) {
         self.assertEqual(p.returncode,0,p.stderr)
 
     def test_failed_transport_records_do_not_poison_an_offline_success_cache(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
         import r01_public_catalog_evm_history as evm
-        from r01_public_catalog import ROOT,load_json
-        d=ROOT/'integration/test/source/deployment-catalog/evm-continuation-v2/base-01'
-        a=load_json(d/'anchor.json');archive=evm.EvmArchive(a['anchor'],d,a['endpoints'],replay=True)
-        result=archive.request('eth_chainId',[])
-        self.assertEqual(result['result'],'0x2105')
+        from r01_fixed_evm_replay import ARCHIVES, BASE, BASE_BLOCK
+        from r01_public_catalog import ROOT, CatalogError
+        from r01_public_catalog_history import reference
+
+        filename = 'fixed-evm-2026-11-28.tar.gz'
+        source = BASE / 'evidence' / filename
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), ARCHIVES[filename])
+        prefix = (BASE.relative_to(ROOT) / 'evm-continuation-v2' / BASE_BLOCK).as_posix()
+        with tarfile.open(source, 'r:gz') as bundle:
+            with bundle.extractfile(prefix + '/anchor.json') as record:
+                anchor = json.load(record)
+            with bundle.extractfile(prefix + '/001-chain-id.json') as record:
+                success = record.read()
+
+        with TemporaryDirectory(dir=ROOT) as tmp:
+            directory = Path(tmp)
+            rpc = directory / 'rpc'
+            rpc.mkdir()
+            index = directory / 'rpc-index.json'
+            ok = rpc / '0002-eth_chainId.json'
+            ok.write_bytes(success)
+            failed = {'method': 'eth_chainId', 'params': [], 'error': 'transport interrupted'}
+            failure_paths = [rpc / '0001-eth_chainId.json', rpc / '0003-eth_chainId.json']
+            for path in failure_paths:
+                path.write_text(json.dumps(failed), encoding='utf-8')
+
+            with patch('r01_public_catalog_history.fetch_rpc') as fetch:
+                for paths in ([*failure_paths[:1], ok, *failure_paths[1:]], failure_paths):
+                    index.write_text(json.dumps({
+                        'schema_version': 1, 'anchor': anchor['anchor'],
+                        'records': [reference(path) for path in paths],
+                    }), encoding='utf-8')
+                    if ok not in paths:
+                        ok.unlink()
+                    archive = evm.EvmArchive(anchor['anchor'], directory, anchor['endpoints'], replay=True)
+                    if ok in paths:
+                        self.assertEqual(archive.request('eth_chainId', [])['result'], '0x2105')
+                    else:
+                        with self.assertRaisesRegex(CatalogError, 'OFFLINE_FORK_READ_NOT_RECORDED'):
+                            archive.request('eth_chainId', [])
+                    self.assertEqual(archive.public_attempts, len(paths))
+                fetch.assert_not_called()
 
 
 class RecapturedBaseProofTests(unittest.TestCase):
