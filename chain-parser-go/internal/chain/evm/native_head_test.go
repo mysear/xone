@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/rpc"
@@ -46,6 +47,40 @@ func newNativeHeadEndpoint() *normalNativeFixture {
 		BlockIntegrity: ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto",
 		NativeProof: &config.NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}},
 		headers: map[string]json.RawMessage{}, full: map[string]json.RawMessage{}, receipts: map[string][]Receipt{}}
+}
+
+func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
+	f := newNormalNativeFixture(t, "avalanche-current")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(f.headers[f.observed], &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["parentHash"], _ = json.Marshal(common.Hash{1})
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var header types.Header
+	if err = json.Unmarshal(raw, &header); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := encodeCorethHeader(&header, fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields["hash"], _ = json.Marshal(crypto.Keccak256Hash(encoded))
+	f.headers[f.observed], err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Adapter{Client: rpc.New([]string{f.serve(t).URL}, 5*time.Second, 16<<20), Chain: f.chain}
+	_, err = a.ReadNativeSettledBlockProof(context.Background(), "latest", nativeProofTestLimits())
+	if err == nil || err.Error() != "NATIVE_HEAD_SETTLEMENT_ANCESTRY" {
+		t.Fatalf("expected disconnected settlement rejection, got %v", err)
+	}
+	if f.fullReads.Load() != 0 {
+		t.Fatal("read execution body before verifying its ancestry")
+	}
 }
 
 func TestOnlineNativeHeadSelection(t *testing.T) {

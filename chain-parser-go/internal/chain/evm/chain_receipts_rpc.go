@@ -675,7 +675,7 @@ func (a *Adapter) ReadNativeSettledBlockProof(ctx context.Context, tag string, l
 	if err != nil {
 		return empty, err
 	}
-	if expectedHash != "" && header.Block.Hash != expectedHash {
+	if header.Block.Hash != expectedHash {
 		return empty, errors.New("NATIVE_PROOF_HEAD_REORG")
 	}
 	proof, err := r.proveBody(header, body)

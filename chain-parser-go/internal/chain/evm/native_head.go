@@ -65,6 +65,9 @@ func (p *nativeHeadProbe) observe(tag string) (nativeHeadView, error) {
 		return view, err
 	}
 	check := func(block RawBlock) error {
+		if p.maxAgeMS == 0 {
+			return nil
+		}
 		ms, err := checkedEVMTimestampMS(block.Timestamp)
 		if err != nil {
 			return err
@@ -75,17 +78,35 @@ func (p *nativeHeadProbe) observe(tag string) (nativeHeadView, error) {
 		return view, err
 	}
 	if tip.SettledHeight != nil {
-		number := fmt.Sprintf("0x%x", *tip.SettledHeight)
-		if number != tip.Block.Number {
-			settled, err := p.header(number)
-			if err != nil {
-				return view, err
-			}
-			view.settled = settled.Block
-			return view, check(view.settled)
+		settled, err := p.settledAncestor(tip)
+		if err != nil {
+			return view, err
 		}
+		view.settled = settled
+		return view, check(settled)
 	}
 	return view, nil
+}
+
+func (p *nativeHeadProbe) settledAncestor(tip ChainHeaderCommitment) (RawBlock, error) {
+	height, _ := canonicalIndex(tip.Block.Number)
+	target := *tip.SettledHeight
+	if height-target > p.reader.limits.MaxLookahead {
+		return RawBlock{}, errors.New("NATIVE_HEAD_SETTLEMENT_LOOKAHEAD")
+	}
+	child := tip.Block
+	for height > target {
+		height--
+		parent, err := p.header(fmt.Sprintf("0x%x", height))
+		if err != nil {
+			return RawBlock{}, err
+		}
+		if child.ParentHash != parent.Block.Hash {
+			return RawBlock{}, errors.New("NATIVE_HEAD_SETTLEMENT_ANCESTRY")
+		}
+		child = parent.Block
+	}
+	return child, nil
 }
 
 func (p *nativeHeadProbe) confirm(number, hash string) error {
@@ -106,13 +127,8 @@ func (p *nativeHeadProbe) confirm(number, hash string) error {
 func (a *Adapter) selectNativeHead(r *nativeProofReader, tag string) (ChainHeaderCommitment, string, error) {
 	var empty ChainHeaderCommitment
 	probe := nativeHeadProbe{reader: r, headersLeft: r.limits.MaxHeaders, maxAgeMS: a.OnlineMaxAgeMS}
-	if a.OnlineMaxAgeMS == 0 || !movingHeadTag(tag) {
-		h, err := probe.header(tag)
-		expected := h.Block.Hash
-		if h.SettledHeight != nil {
-			expected = ""
-		}
-		return h, expected, err
+	if !movingHeadTag(tag) {
+		probe.maxAgeMS = 0
 	}
 	view, err := probe.observe(tag)
 	if err == nil {
