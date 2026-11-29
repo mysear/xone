@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -11,10 +12,11 @@ from unittest.mock import patch
 TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 import r01_public_catalog as catalog
+from r01_public_catalog_evm_acceptance import validate_execution
 import r01_public_catalog_exact_replay as exact
 import r01_public_catalog_history as history
-from r01_fixed_evm_replay import ARCHIVES, ETHEREUM_ARCHIVE, ETHEREUM_BLOCK
-from r01_native_catalog_fixtures import open_archive, read_member
+from r01_fixed_evm_replay import ARCHIVES, ETHEREUM_ARCHIVE, ETHEREUM_BLOCK, unpack
+from r01_native_catalog_fixtures import ETH_SOURCE, ETH_SOURCE_DIGEST, open_archive, read_member
 ROOT=TOOLS.parents[2]
 BASE=ROOT/'integration/test/source/deployment-catalog'
 
@@ -134,10 +136,97 @@ class SBFRecordedBuildTests(unittest.TestCase):
                 self.assertFalse(result[0]['executable_match'])
 
 class HistoryIdentityTests(unittest.TestCase):
-    def setUp(self):
-        self.catalog=catalog.load_json(BASE/'history-catalog-qualified.json')
-        self.scope=catalog.load_json(BASE/'history-scope-qualified.json')
-        self.replayed={'source_compiler_binding':catalog.load_json(BASE/'history/ethereum-fresh-04/source-execution-binding-report.json')}
+    @classmethod
+    def setUpClass(cls):
+        directory = TemporaryDirectory(prefix='xone-fixed-history-')
+        cls.addClassCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        cls.enterClassContext(patch.object(history, 'ROOT', root))
+        compiler_cases = {'0.5.16': 'bsc-pancake-v2', '0.7.6': 'base-aerodrome-slipstream'}
+        for name, digest in (
+            (ETHEREUM_ARCHIVE, ARCHIVES[ETHEREUM_ARCHIVE]), (ETH_SOURCE, ETH_SOURCE_DIGEST),
+            *(exact.EXACT_CASES[case] for case in compiler_cases.values()),
+        ):
+            unpack(BASE / 'evidence' / name, digest, workspace=root)
+
+        tools = root / TOOLS.relative_to(ROOT)
+        tools.mkdir(parents=True)
+        for name in ('evm_sources', 'evm_readonly', 'evm_commitments', 'proof', 'evm_trie', 'fork', 'sources'):
+            file = f'r01_public_catalog_{name}.cjs'
+            copyfile(TOOLS / file, tools / file)
+        for name in ('stable-reference', 'receipt-root-reference'):
+            modules = Path('integration/.runtime') / name / 'node_modules'
+            (root / modules).parent.mkdir(parents=True)
+            (root / modules).symlink_to(ROOT / modules, target_is_directory=True)
+
+        base = root / BASE.relative_to(ROOT)
+        capture = base / 'evm-continuation-v2' / ETHEREUM_BLOCK
+        sources = base / 'ethereum-source-26511767.QtMdQkte' / 'bundle.json'
+        bundle = catalog.load_json(sources)
+        for compiler in bundle['compilers']:
+            case = compiler_cases[compiler['version'].split('+')[0]]
+            target = root / compiler['blob']['path']
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copyfile(root / exact.fixture_path(case) / target.name, target)
+        release_pin = Path(bundle['release_pins']['path'])
+        (root / release_pin).parent.mkdir(parents=True)
+        copyfile(ROOT / release_pin, root / release_pin)
+
+        source_report = root / 'source-report.json'
+        result = subprocess.run([
+            'node', str(tools / 'r01_public_catalog_evm_sources.cjs'), str(capture), str(source_report),
+            '--bundle', str(sources),
+        ], capture_output=True, text=True, timeout=120)
+        catalog.require(result.returncode == 0, result.stderr[-2500:])
+        compiled = catalog.load_json(source_report)
+        execution = catalog.load_json(capture / 'fork-execution.json')
+        header_file = capture / 'prestate-evidence.json'
+        prestate = catalog.load_json(header_file)
+        anchor = compiled['anchor']
+        capture_ref = capture.relative_to(root).as_posix()
+        proof = {'all_accounts': {
+            'path': header_file.relative_to(root).as_posix(), 'sha256': catalog.sha256(header_file.read_bytes()),
+        }}
+        binding = {'anchor': anchor, 'cases': [], 'related_v3_pools': []}
+        rows = []
+
+        for index, entry in enumerate(compiled['entries']):
+            runtime = entry['pool_rebuild']['runtime_sha256']
+            validated = validate_execution({
+                **entry, 'chain': 'ethereum', 'chain_id': 1, 'anchor': anchor, 'pool_runtime_sha256': runtime,
+            }, execution)
+            identity = {'address': validated['pool'], 'actual_runtime_sha256': runtime}
+            binding['cases'].append({**validated, 'identity': identity})
+            version = f'runtime-sha256:{runtime}'
+            if entry['protocol'] == 'uniswap-v3':
+                factory_runtime = entry['factory_rebuild']['runtime_sha256']
+                binding['factory'] = {'address': entry['factory'], 'runtime_sha256': factory_runtime}
+                rows.append({
+                    'id': f"{entry['id']}-factory", 'chain': 'ethereum', 'protocol': entry['protocol'],
+                    'role': 'factory', 'address': entry['factory'], 'anchor': anchor,
+                    'runtime_sha256': factory_runtime, 'version': f'runtime-sha256:{factory_runtime}',
+                    'proof': proof, 'execution_case': {'kind': 'source-verified-factory-associated-pool',
+                                                      'directory': capture_ref, 'pool': entry['pool']},
+                })
+                code = next(account['code'] for account in prestate['deployments'] if account['address'] == entry['pool'])
+                template = bytearray.fromhex(code[2:])
+                for immutable in entry['pool_rebuild']['immutable_bindings'].values():
+                    for reference in immutable['references']:
+                        start, length = reference['start'], reference['length']
+                        template[start:start + length] = bytes(length)
+                template_hash = catalog.sha256(template)
+                binding['related_v3_pools'].append({**identity, 'runtime_template_sha256': template_hash})
+                version = f'pool-template-sha256:{template_hash}'
+            rows.append({
+                'id': f"{entry['id']}-pool", 'chain': 'ethereum', 'protocol': entry['protocol'],
+                'role': 'pool', 'address': entry['pool'], 'anchor': anchor, 'proof': proof,
+                'runtime_sha256': runtime, 'version': version,
+                'execution_case': {'kind': 'actual-original-runtime-net-recipient', 'directory': capture_ref,
+                                   'case_index': index},
+            })
+        cls.catalog = {'entries': rows, 'capture_directory': capture_ref}
+        cls.scope = {'required': copy.deepcopy(rows)}
+        cls.replayed = {'source_compiler_binding': binding}
 
     def test_real_scoped_rows_and_omission_duplicate_and_version_tamper(self):
         good=history.validate_history_catalog(self.catalog,self.scope,self.replayed)
@@ -154,7 +243,7 @@ class HistoryIdentityTests(unittest.TestCase):
             elif mutation in ['hash','height']:
                 bad['entries'][1]['anchor'][mutation]='0x'+'11'*32 if mutation=='hash' else 1
                 scope['required'][1]['anchor']=copy.deepcopy(bad['entries'][1]['anchor'])
-            elif mutation=='execution':bad['entries'][1]['execution_case']['case_index']=1
+            elif mutation=='execution':bad['entries'][0]['execution_case']['case_index']=1
             else:bad['entries'][0]['proof']['all_accounts']['sha256']='00'*32
             with self.subTest(mutation=mutation):self.assertFalse(history.validate_history_catalog(bad,scope,self.replayed)['qualified'])
 
