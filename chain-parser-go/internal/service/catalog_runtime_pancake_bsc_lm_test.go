@@ -31,6 +31,10 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 	if probe == "" {
 		t.Skip("requires the proof-bound BSC getter replay")
 	}
+	fixture := os.Getenv("XONE_BSC_LM_EVIDENCE")
+	if !filepath.IsAbs(fixture) {
+		t.Fatal("XONE_BSC_LM_EVIDENCE must be the absolute path to the fixed-block evidence directory")
+	}
 	read := func(path string, target any) {
 		t.Helper()
 		data, err := os.ReadFile(path)
@@ -59,7 +63,6 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 		}
 		calls[[2]string{call.To, call.Data}] = call.Value
 	}
-	fixture := "../../../integration/test/source/deployment-catalog/evm-continuation-v2/bsc-lm-proof.CnFonFFC"
 	var state struct {
 		Deployments []struct{ Address, Code string }
 	}
@@ -494,11 +497,11 @@ func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candi
 			}
 		}
 	}
-	routerDir, err := filepath.Abs("../../../dex-router")
-	if err != nil {
-		t.Fatal(err)
+	routerConfig := os.Getenv("XONE_BSC_LM_ROUTER_CONFIG")
+	if !filepath.IsAbs(routerConfig) {
+		t.Fatal("XONE_BSC_LM_ROUTER_CONFIG must be the absolute path to the Router test config")
 	}
-	raw, err := os.ReadFile(filepath.Join(routerDir, "config", "config-test.yaml"))
+	raw, err := os.ReadFile(routerConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +539,7 @@ func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candi
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(ctx, binary, "--config", configPath)
-	cmd.Dir = routerDir
+	cmd.Dir = dir
 	var log bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
