@@ -400,12 +400,28 @@ class ImmutableCompilerBoundaryTests(unittest.TestCase):
 
 class LargePublicCompilerInputTests(unittest.TestCase):
     def test_heap_transfer_preserves_large_standard_json_input(self):
-        import subprocess
-        compiler=TOOLS.parents[2]/'integration/artifacts/local/r01-public-compilers/soljson-v0.7.6+commit.7338295f.js'
-        if not compiler.exists():self.skipTest('restore the public pinned 0.7.6 compiler cache to run large-input regression')
-        script="const h=require(process.argv[1]),s=require(process.argv[2]);const input=JSON.stringify({language:'Solidity',sources:{'A.sol':{content:'/*'+'x'.repeat(2500000)+'*/ pragma solidity =0.7.6; contract A {}'}},settings:{outputSelection:{'A.sol':{'A':['evm.deployedBytecode.object']}}}});const out=JSON.parse(h.compileStandardHeap(s,input));if(!out.contracts['A.sol'].A.evm.deployedBytecode.object)process.exit(2)"
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_sources.cjs'),str(compiler)],capture_output=True,text=True,timeout=30)
-        self.assertEqual(p.returncode,0,p.stderr)
+        deployment = 'base-aerodrome-slipstream'
+        name, digest = EXACT_CASES[deployment]
+        script = """
+const assert = require('node:assert/strict');
+const { compileStandardHeap } = require(process.argv[1]);
+const compiler = require(process.argv[2]);
+const input = JSON.stringify({
+  language: 'Solidity',
+  sources: { 'A.sol': { content: '/*' + 'x'.repeat(2500000) + '*/ pragma solidity =0.7.6; contract A {}' } },
+  settings: { outputSelection: { 'A.sol': { A: ['evm.deployedBytecode.object'] } } },
+});
+const output = JSON.parse(compileStandardHeap(compiler, input));
+assert(output.contracts['A.sol'].A.evm.deployedBytecode.object);
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unpack(BASE / 'evidence' / name, digest, workspace=root)
+            compiler = root / fixture_path(deployment) / 'soljson-v0.7.6+commit.7338295f.js'
+            result = subprocess.run([
+                'node', '-e', script, str(TOOLS / 'r01_public_catalog_sources.cjs'), str(compiler),
+            ], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 class PublicSourceReportTests(unittest.TestCase):
     @classmethod
