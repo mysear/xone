@@ -126,15 +126,18 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 	}
 	for i, token := range v.Tokens {
 		source := token.CurveNGErc4626
+		oracle := token.CurveNGOracle
 		expectedType := int64(0)
-		if source != nil {
+		if oracle != nil {
+			expectedType = 1
+		} else if source != nil {
 			expectedType = 3
 		}
 		if word(416+i*32).Cmp(big.NewInt(expectedType)) != 0 {
 			return fail("CURVE_NG_ASSET_TYPE_UNSUPPORTED")
 		}
 		callAmount, scaleFactor := word(1312+i*32), word(1600+i*32)
-		if word(1024+i*32).Sign() != 0 || (source == nil && (callAmount.Sign() != 0 || scaleFactor.Sign() != 0)) {
+		if (oracle == nil && word(1024+i*32).Sign() != 0) || (source == nil && (callAmount.Sign() != 0 || scaleFactor.Sign() != 0)) {
 			return fail("CURVE_NG_RATE_DEPENDENCY_UNSUPPORTED")
 		}
 		got, e := address(immutable[128+i*32 : 160+i*32])
@@ -164,7 +167,45 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 		if !decimals.IsUint64() || decimals.Uint64() > 18 || multiplier.Cmp(curveNGPower10(36-int64(decimals.Uint64()))) != 0 {
 			return fail("CURVE_NG_DECIMAL_RATE")
 		}
-		if source == nil {
+		if oracle != nil {
+			if source != nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+				return fail("CURVE_NG_ORACLE_IDENTITY")
+			}
+			packed := immutable[1024+i*32 : 1056+i*32]
+			rate := domain.CurveNGOracleRate{TokenIndex: uint32(i), Provider: oracle.Provider,
+				ProviderCodeSHA256: oracle.ProviderCodeSHA256, Selector: oracle.Selector, TokenDecimals: uint32(decimals.Uint64())}
+			if !rate.ValidSource(p.ID) || oracle.Selector != "0x"+hex.EncodeToString(packed[:4]) ||
+				new(big.Int).SetBytes(packed[4:12]).Sign() != 0 || oracle.Provider != "0x"+hex.EncodeToString(packed[12:]) {
+				return fail("CURVE_NG_ORACLE_IDENTITY")
+			}
+			providerCode, err := a.verifyCode(ctx, oracle.Provider, oracle.ProviderCodeSHA256, anchor)
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			if isStandardClone(providerCode) {
+				return fail("CURVE_NG_ORACLE_PROXY_UNSUPPORTED")
+			}
+			// The original pool static-calls a full ABI word containing the selector.
+			message := map[string]string{"from": p.ID, "to": oracle.Provider, "data": oracle.Selector + strings.Repeat("0", 56)}
+			var reply string
+			if err := a.Client.Call(ctx, "eth_call", []any{message, anchor}, &reply); err != nil {
+				return domain.Pool{}, err
+			}
+			decoded, err := hex.DecodeString(strings.TrimPrefix(reply, "0x"))
+			if err != nil || !strings.HasPrefix(reply, "0x") || len(decoded) < 32 {
+				return fail("CURVE_NG_ORACLE_ABI")
+			}
+			rate.ObservedRate, err = domain.AmountFromBytes(decoded[:32])
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			expected, err := rate.Scaling()
+			if err != nil || expected != rates[i] {
+				return fail("CURVE_NG_ORACLE_RATE")
+			}
+			ng.OracleRates = append(ng.OracleRates, rate)
+			adapterVersion = domain.CurveNGOracleAdapter
+		} else if source == nil {
 			if multiplier.String() != string(rates[i]) {
 				return fail("CURVE_NG_RATE_MISMATCH")
 			}
@@ -212,7 +253,9 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 				return fail("CURVE_NG_ERC4626_RATE")
 			}
 			ng.Erc4626Rates = append(ng.Erc4626Rates, rate)
-			adapterVersion = domain.CurveNGErc4626Adapter
+			if adapterVersion != domain.CurveNGOracleAdapter {
+				adapterVersion = domain.CurveNGErc4626Adapter
+			}
 		}
 		admin, e := uintCall(p.ID, "0xe2e7d264"+fmt.Sprintf("%064x", i))
 		if e != nil {

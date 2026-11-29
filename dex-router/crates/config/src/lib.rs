@@ -288,6 +288,16 @@ pub struct MultiTokenConfig {
     pub rate_provider_context_independent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve_ng_erc4626: Option<CurveNGErc4626Config>,
+    #[serde(default)]
+    pub curve_ng_oracle: Option<CurveNGOracleConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurveNGOracleConfig {
+    pub provider: String,
+    pub provider_code_sha256: String,
+    pub selector: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1380,7 +1390,9 @@ impl Config {
                         return Err(fail());
                     }
                     if managed_v2::is_managed_v2_protocol(&p.protocol) {
-                        if v.tokens.iter().any(|token| token.curve_ng_erc4626.is_some()) {
+                        if v.tokens.iter().any(|token| {
+                            token.curve_ng_erc4626.is_some() || token.curve_ng_oracle.is_some()
+                        }) {
                             return Err(fail());
                         }
                         p.validate_managed_v2(&c.key)?;
@@ -1498,6 +1510,7 @@ impl Config {
                             block_hash: format!("0x{}", "1".repeat(64)),
                             offpeg_fee_multiplier: "10000000000".parse()?,
                             erc4626_rates: Vec::new(),
+                            oracle_rates: Vec::new(),
                         })
                     } else {
                         None
@@ -1522,6 +1535,7 @@ impl Config {
                             if !token.rate_provider.is_empty()
                                 || !token.rate_provider_code_sha256.is_empty()
                                 || token.rate_provider_context_independent
+                                || token.curve_ng_oracle.is_some()
                             {
                                 return Err(fail());
                             }
@@ -1534,6 +1548,25 @@ impl Config {
                                     share_decimals: 18,
                                     underlying_decimals: 18,
                                     converted_assets: "1000000000000000000".parse()?,
+                                });
+                        }
+                        if let Some(source) = &token.curve_ng_oracle {
+                            let state = ng.as_mut().ok_or_else(fail)?;
+                            if !token.rate_provider.is_empty()
+                                || !token.rate_provider_code_sha256.is_empty()
+                                || token.rate_provider_context_independent
+                            {
+                                return Err(fail());
+                            }
+                            state
+                                .oracle_rates
+                                .push(xone_domain::curve_ng_state::OracleRate {
+                                    token_index: index as u32,
+                                    provider: source.provider.clone(),
+                                    provider_code_sha256: source.provider_code_sha256.clone(),
+                                    selector: source.selector.clone(),
+                                    token_decimals: 18,
+                                    observed_rate: "1000000000000000000".parse()?,
                                 });
                         }
                         if token.rate_provider.is_empty()
@@ -1560,6 +1593,9 @@ impl Config {
                     let has_erc4626 = ng
                         .as_ref()
                         .is_some_and(|state| !state.erc4626_rates.is_empty());
+                    let has_oracle = ng
+                        .as_ref()
+                        .is_some_and(|state| !state.oracle_rates.is_empty());
                     let state = xone_domain::multi_asset::MultiAssetState {
                         composable_v6: if v6 {
                             Some(xone_domain::multi_asset::BalancerComposableV6State {
@@ -1680,6 +1716,8 @@ impl Config {
                         fee_denominator: p.fee_denominator,
                         adapter_version: if has_rates {
                             xone_domain::multi_asset::COMPOSABLE_V6_CACHED_ADAPTER.into()
+                        } else if has_oracle {
+                            xone_domain::curve_ng_state::ORACLE_ADAPTER.into()
                         } else if has_erc4626 {
                             xone_domain::curve_ng_state::ERC4626_ADAPTER.into()
                         } else {

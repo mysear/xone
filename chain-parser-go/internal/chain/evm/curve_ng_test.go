@@ -35,11 +35,15 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 	}
 
 	for _, n := range []int{2, 3, 8} {
-		for _, bad := range []string{"", "erc4626", "erc4626-rate", "erc4626-underlying", "erc4626-scale", "asset-type", "oracle-provider", "rebasing", "coin-order", "coin-count", "rate", "decimals", "storage-length", "stored-admin", "future-ma", "time-width", "bad-price", "fee-domain", "proxy", "template", "after-anchor", "receipt-root"} {
+		for _, bad := range []string{"", "erc4626", "erc4626-rate", "erc4626-underlying", "erc4626-scale", "oracle", "oracle-rate", "oracle-selector", "oracle-short-return", "oracle-code", "asset-type", "oracle-provider", "rebasing", "coin-order", "coin-count", "rate", "decimals", "storage-length", "stored-admin", "future-ma", "time-width", "bad-price", "fee-domain", "proxy", "template", "after-anchor", "receipt-root"} {
 			t.Run(fmt.Sprint(n)+"/"+bad, func(t *testing.T) {
 				addr := func(i int) string { return fmt.Sprintf("0x%040x", i) }
 				one := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 				withShares := strings.HasPrefix(bad, "erc4626")
+				withOracle := strings.HasPrefix(bad, "oracle") && bad != "oracle-provider"
+				const oracleSelector = "0xabcdef12"
+				oracleRate := new(big.Int).Add(one, big.NewInt(7))
+				oracleScaling := new(big.Int).Mul(oracleRate, curveNGPower10(12))
 				shareRate := new(big.Int).Mul(big.NewInt(1_234_567), curveNGPower10(12))
 				balance := new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)
 				pack := func(a, b *big.Int) *big.Int {
@@ -71,6 +75,15 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 				if bad == "oracle-provider" {
 					set(1024, big.NewInt(1))
 				}
+				if withOracle {
+					set(416, big.NewInt(1))
+					set(736, curveNGPower10(30))
+					packed, err := hex.DecodeString(oracleSelector[2:] + strings.Repeat("0", 16) + addr(61)[2:])
+					if err != nil {
+						t.Fatal(err)
+					}
+					copy(immutable[1024:1056], packed)
+				}
 				if bad == "rebasing" {
 					set(672, big.NewInt(1))
 				}
@@ -100,6 +113,16 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 				p := config.PoolConfig{ID: addr(50), Protocol: "curve-stableswap-ng", Token0: addr(1), Token1: addr(2), FeeNumerator: 4000000, FeeDenominator: 10000000000, MultiAsset: v}
 				if withShares {
 					v.Tokens[0].CurveNGErc4626 = &config.CurveNGErc4626Config{UnderlyingToken: addr(60), UnderlyingCodeSHA256: hex.EncodeToString(tokenHash[:])}
+				}
+				if withOracle {
+					oracle := &config.CurveNGOracleConfig{Provider: addr(61), ProviderCodeSHA256: hex.EncodeToString(tokenHash[:]), Selector: oracleSelector}
+					if bad == "oracle-selector" {
+						oracle.Selector = "0x12345678"
+					}
+					if bad == "oracle-code" {
+						oracle.ProviderCodeSHA256 = strings.Repeat("f", 64)
+					}
+					v.Tokens[0].CurveNGOracle = oracle
 				}
 				slots := map[uint64]*big.Int{1: big.NewInt(int64(n)), 16: big.NewInt(int64(n)), 25: big.NewInt(int64(n - 1)), 34: pack(new(big.Int).Mul(balance, big.NewInt(int64(n))), new(big.Int).Mul(balance, big.NewInt(int64(n)))), 37: pack(big.NewInt(90), big.NewInt(90))}
 				for i := 0; i < n; i++ {
@@ -186,6 +209,9 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 										if withShares && i == 0 && bad != "erc4626-rate" {
 											rate = shareRate
 										}
+										if withOracle && i == 0 && bad != "oracle-rate" {
+											rate = oracleScaling
+										}
 										out = out.(string) + word(rate)
 									} else {
 										out = out.(string) + word(balance)
@@ -197,13 +223,21 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 								out = "0x" + word(big.NewInt(int64(index+1)))
 							case selectorDecimalsWeighted:
 								d := int64(18)
-								if call["to"] == addr(60) {
+								if call["to"] == addr(60) || (withOracle && call["to"] == addr(1)) {
 									d = 6
 								}
 								if bad == "decimals" {
 									d = 19
 								}
 								out = "0x" + word(big.NewInt(d))
+							case oracleSelector:
+								if call["to"] != addr(61) || call["from"] != p.ID || call["data"] != oracleSelector+strings.Repeat("0", 56) {
+									t.Error("oracle calldata or caller differs from original pool", call)
+								}
+								out = "0x" + word(oracleRate) + "ff"
+								if bad == "oracle-short-return" {
+									out = "0xff"
+								}
 							case singletonSelector("asset()"):
 								underlying := int64(60)
 								if bad == "erc4626-underlying" {
@@ -250,7 +284,7 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 				defer server.Close()
 				a := Adapter{Client: rpc.New([]string{server.URL}, time.Second*3, 1<<20), Chain: config.Chain{Key: "evm:31337", Pools: []config.PoolConfig{p}}}
 				block, pools, e := a.ReadState(context.Background(), "latest", true)
-				if bad != "" && bad != "erc4626" {
+				if bad != "" && bad != "erc4626" && bad != "oracle" {
 					if e == nil {
 						t.Fatal("unsupported NG state admitted", bad, pools)
 					}
@@ -260,6 +294,24 @@ func TestCurveNGAnchoredImmutableTypeBalancesAndOracleState(t *testing.T) {
 					t.Fatal(pools, e)
 				}
 				s := pools[0].MultiAsset
+				if withOracle {
+					if pools[0].AdapterVersion != domain.CurveNGOracleAdapter || len(s.CurveNG.OracleRates) != 1 ||
+						s.CurveNG.OracleRates[0].ObservedRate.String() != oracleRate.String() || s.Assets[0].Scaling.String() != oracleScaling.String() {
+						t.Fatal("anchored oracle rate was lost", s)
+					}
+					wire, err := domain.CurveNGToProto(s.CurveNG)
+					if err != nil {
+						t.Fatal(err)
+					}
+					state, err := domain.CurveNGFromProto(wire)
+					if err != nil || len(state.OracleRates) != 1 || state.OracleRates[0] != s.CurveNG.OracleRates[0] {
+						t.Fatal("oracle rate protobuf round trip", state, err)
+					}
+					wire.OracleRates[0].TokenIndex = nil
+					if _, err := domain.CurveNGFromProto(wire); err == nil {
+						t.Fatal("missing oracle index accepted")
+					}
+				}
 				if withShares {
 					if pools[0].AdapterVersion != domain.CurveNGErc4626Adapter || len(s.CurveNG.Erc4626Rates) != 1 ||
 						s.CurveNG.Erc4626Rates[0].ConvertedAssets != "1234567" || string(s.Assets[0].Scaling) != shareRate.String() {

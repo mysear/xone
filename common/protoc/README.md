@@ -47,3 +47,9 @@ The Curve StableSwap NG ERC-4626 adapter carries per-coin observations in
 index and both decimal counts, including zero. The observations inherit the
 pool snapshot block and timestamp. Consumers recompute each share's effective
 scaling from the recorded conversion and verify it against the pool asset.
+
+The StableSwap NG external-rate adapter uses `CurveNGState.oracle_rates` for
+the external provider identity, four-byte selector, token decimals and observed
+rate. The same snapshot can carry ERC-4626 rates for other coins. Consumers
+require an explicit token index and decimals, reject overlapping rate sources,
+and verify the effective scaling against the observation.

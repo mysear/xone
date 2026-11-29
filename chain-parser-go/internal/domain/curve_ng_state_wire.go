@@ -67,7 +67,21 @@ func CurveNGToProto(s *CurveNGState) (*pb.CurveNGState, error) {
 			UnderlyingDecimals: &rate.UnderlyingDecimals, ConvertedAssets: converted,
 		})
 	}
-	return &pb.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MaLastTime: last, MaExpTime: s.MAExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: hash, OffpegFeeMultiplier: offpeg, Erc4626Rates: rates}, nil
+	oracles := make([]*pb.CurveNGOracleRate, 0, len(s.OracleRates))
+	for _, rate := range s.OracleRates {
+		if !rate.ValidSource("") {
+			return nil, errors.New("CURVE_NG_ORACLE_IDENTITY")
+		}
+		code, _ := hex.DecodeString(rate.ProviderCodeSHA256)
+		selector, _ := hex.DecodeString(rate.Selector[2:])
+		observed, err := amount(rate.ObservedRate)
+		if err != nil {
+			return nil, err
+		}
+		oracles = append(oracles, &pb.CurveNGOracleRate{TokenIndex: &rate.TokenIndex, Provider: rate.Provider, ProviderCodeSha256: code,
+			Selector: selector, TokenDecimals: &rate.TokenDecimals, ObservedRate: observed})
+	}
+	return &pb.CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MaLastTime: last, MaExpTime: s.MAExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: hash, OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles}, nil
 }
 func CurveNGFromProto(s *pb.CurveNGState) (*CurveNGState, error) {
 	if s == nil {
@@ -133,5 +147,17 @@ func CurveNGFromProto(s *pb.CurveNGState) (*CurveNGState, error) {
 			ConvertedAssets: converted,
 		})
 	}
-	return &CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MALastTime: last, MAExpTime: s.MaExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), OffpegFeeMultiplier: offpeg, Erc4626Rates: rates}, nil
+	var oracles []CurveNGOracleRate
+	for _, rate := range s.OracleRates {
+		if rate == nil || rate.TokenIndex == nil || rate.TokenDecimals == nil || len(rate.ProviderCodeSha256) != 32 || len(rate.Selector) != 4 {
+			return nil, errors.New("CURVE_NG_ORACLE_WIRE")
+		}
+		observed, err := amount(rate.ObservedRate)
+		if err != nil {
+			return nil, err
+		}
+		oracles = append(oracles, CurveNGOracleRate{TokenIndex: *rate.TokenIndex, Provider: rate.Provider, ProviderCodeSHA256: hex.EncodeToString(rate.ProviderCodeSha256),
+			Selector: "0x" + hex.EncodeToString(rate.Selector), TokenDecimals: *rate.TokenDecimals, ObservedRate: observed})
+	}
+	return &CurveNGState{StoredBalances: stored, AdminBalances: admin, LastPricesPacked: prices, LastDPacked: d, MALastTime: last, MAExpTime: s.MaExpTime, DMaTime: s.DMaTime, Timestamp: s.Timestamp, BlockNumber: s.BlockNumber, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), OffpegFeeMultiplier: offpeg, Erc4626Rates: rates, OracleRates: oracles}, nil
 }

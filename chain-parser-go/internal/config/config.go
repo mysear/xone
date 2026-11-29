@@ -208,6 +208,12 @@ type MultiTokenConfig struct {
 	RateProviderCodeSHA256         string                `json:"rate_provider_code_sha256,omitempty"`
 	RateProviderContextIndependent bool                  `json:"rate_provider_context_independent,omitempty"`
 	CurveNGErc4626                 *CurveNGErc4626Config `json:"curve_ng_erc4626,omitempty"`
+	CurveNGOracle                  *CurveNGOracleConfig  `json:"curve_ng_oracle,omitempty"`
+}
+type CurveNGOracleConfig struct {
+	Provider           string `json:"provider"`
+	ProviderCodeSHA256 string `json:"provider_code_sha256"`
+	Selector           string `json:"selector"`
 }
 type CurveNGErc4626Config struct {
 	UnderlyingToken      string `json:"underlying_token"`
@@ -816,7 +822,7 @@ func (c Config) Validate(expected string) error {
 				}
 				if isManagedV2Protocol(p.Protocol) {
 					for _, token := range v.Tokens {
-						if token.CurveNGErc4626 != nil {
+						if token.CurveNGErc4626 != nil || token.CurveNGOracle != nil {
 							return invalid()
 						}
 					}
@@ -933,13 +939,25 @@ func (c Config) Validate(expected string) error {
 				}
 				for i, token := range v.Tokens {
 					if source := token.CurveNGErc4626; source != nil {
-						if state.CurveNG == nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+						if state.CurveNG == nil || token.CurveNGOracle != nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
 							return invalid()
 						}
-						adapterVersion = domain.CurveNGErc4626Adapter
+						if adapterVersion != domain.CurveNGOracleAdapter {
+							adapterVersion = domain.CurveNGErc4626Adapter
+						}
 						state.CurveNG.Erc4626Rates = append(state.CurveNG.Erc4626Rates, domain.CurveNGErc4626Rate{
 							TokenIndex: uint32(i), UnderlyingToken: source.UnderlyingToken, UnderlyingCodeSHA256: source.UnderlyingCodeSHA256,
 							ShareDecimals: 18, UnderlyingDecimals: 18, ConvertedAssets: "1000000000000000000",
+						})
+					}
+					if source := token.CurveNGOracle; source != nil {
+						if state.CurveNG == nil || token.RateProvider != "" || token.RateProviderCodeSHA256 != "" || token.RateProviderContextIndependent {
+							return invalid()
+						}
+						adapterVersion = domain.CurveNGOracleAdapter
+						state.CurveNG.OracleRates = append(state.CurveNG.OracleRates, domain.CurveNGOracleRate{
+							TokenIndex: uint32(i), Provider: source.Provider, ProviderCodeSHA256: source.ProviderCodeSHA256, Selector: source.Selector,
+							TokenDecimals: 18, ObservedRate: "1000000000000000000",
 						})
 					}
 					if token.RateProvider == "" && token.RateProviderCodeSHA256 == "" && !token.RateProviderContextIndependent {

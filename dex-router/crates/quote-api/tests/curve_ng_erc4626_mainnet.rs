@@ -83,8 +83,49 @@ fn go_mainnet_curve_ng_erc4626_mined_exchange_matches_full_post_state() {
 
 #[tokio::test]
 async fn go_mainnet_curve_ng_erc4626_snapshot_quotes_both_directions() {
-    let evidence: Evidence =
-        serde_json::from_str(include_str!("fixtures/curve_ng_erc4626_mainnet.json")).unwrap();
+    check_mainnet_quotes(
+        include_str!("fixtures/curve_ng_erc4626_mainnet.json"),
+        "0x167478921b907422f8e88b43c4af2b8bea278d3a",
+        xone_domain::curve_ng_state::ERC4626_ADAPTER,
+        0,
+        2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn go_mainnet_curve_ng_oracle_snapshot_quotes_both_directions() {
+    for (evidence, address, shares) in [
+        (
+            include_str!("fixtures/curve_ng_oracle_apyusd-apxusd.json"),
+            "0xe41be7b340f7c2eda4da1e99b42ee1b228b526b7",
+            0,
+        ),
+        (
+            include_str!("fixtures/curve_ng_oracle_reusd-susde.json"),
+            "0x5c2ab69eb2bf12a2f4572d178687bd4660512972",
+            1,
+        ),
+    ] {
+        check_mainnet_quotes(
+            evidence,
+            address,
+            xone_domain::curve_ng_state::ORACLE_ADAPTER,
+            1,
+            shares,
+        )
+        .await;
+    }
+}
+
+async fn check_mainnet_quotes(
+    raw: &str,
+    address: &str,
+    adapter: &str,
+    oracles: usize,
+    shares: usize,
+) {
+    let evidence: Evidence = serde_json::from_str(raw).unwrap();
     let wire = hex::decode(evidence.protobuf_hex).unwrap();
     let snapshot = snapshot_from_proto(OnlineSnapshot::decode(wire.as_slice()).unwrap()).unwrap();
     assert_eq!(snapshot.reference.block.number_or_slot, 26_520_230);
@@ -92,12 +133,37 @@ async fn go_mainnet_curve_ng_erc4626_snapshot_quotes_both_directions() {
         snapshot.reference.block.hash,
         "0x90baaf64801df21ddbd23ac8181dea6efc92824b9430e200438d15b5e463f28c"
     );
+    let pool = &snapshot.pools[0];
+    assert_eq!(pool.pool_id, address);
+    assert_eq!(pool.adapter_version, adapter);
+    let ng = pool
+        .multi_asset
+        .as_ref()
+        .unwrap()
+        .curve_ng
+        .as_ref()
+        .unwrap();
+    assert_eq!(ng.oracle_rates.len(), oracles);
+    assert_eq!(ng.erc4626_rates.len(), shares);
+    if oracles > 0 {
+        let mut invalid = pool.clone();
+        let rate = &mut invalid
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .curve_ng
+            .as_mut()
+            .unwrap()
+            .oracle_rates[0];
+        rate.observed_rate = Amount::zero();
+        assert!(invalid.validate().is_err());
+    }
     let mut config = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
         "dex-router",
     )
     .unwrap();
-    config.token = "curve-ng-erc4626-mainnet-test".into();
+    config.token = "curve-ng-mainnet-test".into();
     config
         .config
         .chains

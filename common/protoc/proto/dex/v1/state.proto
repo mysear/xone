@@ -329,6 +329,7 @@ message CurveNGState {
  uint64 timestamp = 8; uint64 block_number = 9; bytes block_hash = 10;
  Amount offpeg_fee_multiplier = 11;
  repeated CurveNGErc4626Rate erc4626_rates = 12;
+ repeated CurveNGOracleRate oracle_rates = 13;
 }
 
 message CurveNGErc4626Rate {
@@ -750,4 +751,13 @@ message PumpState {
  bytes token_program_code_sha256=7;uint64 slot=8;uint64 timestamp=9;
  string user=10;string vault=11;string creator_vault=12;string fee_recipient=13;string buyback_recipient=14;
  repeated PumpAccount accounts=15;bool derived=16;reserved 17 to 19;
+}
+
+message CurveNGOracleRate {
+ optional uint32 token_index = 1;
+ string provider = 2;
+ bytes provider_code_sha256 = 3;
+ bytes selector = 4;
+ optional uint32 token_decimals = 5;
+ Amount observed_rate = 6;
 }

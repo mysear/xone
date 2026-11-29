@@ -1,12 +1,47 @@
 package domain
 
 import (
+	"encoding/hex"
 	"errors"
 	"math/big"
 	"strings"
 )
 
 const CurveNGErc4626Adapter = "curve-stableswap-ng/3332cd44-erc4626-1"
+const CurveNGOracleAdapter = "curve-stableswap-ng/3332cd44-oracle-1"
+
+type CurveNGOracleRate struct {
+	TokenIndex         uint32 `json:"token_index"`
+	Provider           string `json:"provider"`
+	ProviderCodeSHA256 string `json:"provider_code_sha256"`
+	Selector           string `json:"selector"`
+	TokenDecimals      uint32 `json:"token_decimals"`
+	ObservedRate       Amount `json:"observed_rate"`
+}
+
+func (r CurveNGOracleRate) ValidSource(pool string) bool {
+	if ValidateEVMIdentity(r.Provider, r.ProviderCodeSHA256) != nil || r.Provider == pool || r.Provider == "0x"+strings.Repeat("0", 40) || len(r.Selector) != 10 || !strings.HasPrefix(r.Selector, "0x") || r.Selector != strings.ToLower(r.Selector) {
+		return false
+	}
+	_, err := hex.DecodeString(r.Selector[2:])
+	return err == nil
+}
+
+func (r CurveNGOracleRate) Scaling() (Amount, error) {
+	if r.TokenDecimals > 18 {
+		return "", errors.New("CURVE_NG_ORACLE_DECIMALS")
+	}
+	observed, err := ParseAmount(string(r.ObservedRate))
+	if err != nil {
+		return "", err
+	}
+	product := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(36-r.TokenDecimals)), nil)
+	product.Mul(product, observed.Big())
+	if product.Sign() == 0 || product.BitLen() > 256 {
+		return "", errors.New("CURVE_NG_ORACLE_RATE")
+	}
+	return Amount(product.Quo(product, big.NewInt(1_000_000_000_000_000_000)).String()), nil
+}
 
 type CurveNGErc4626Rate struct {
 	TokenIndex           uint32 `json:"token_index"`
@@ -48,6 +83,7 @@ type CurveNGState struct {
 	BlockHash           string               `json:"block_hash"`
 	OffpegFeeMultiplier Amount               `json:"offpeg_fee_multiplier"`
 	Erc4626Rates        []CurveNGErc4626Rate `json:"erc4626_rates,omitempty"`
+	OracleRates         []CurveNGOracleRate  `json:"oracle_rates,omitempty"`
 }
 
 func (p Pool) validateCurveNG() error {
@@ -60,9 +96,13 @@ func (p Pool) validateCurveNG() error {
 	if n < 2 || n > 8 || len(s.Weights) != 0 || s.Vault != "" || s.VaultCodeSHA256 != "" || s.PoolID != "" || len(g.StoredBalances) != n || len(g.AdminBalances) != n || len(g.LastPricesPacked) != n-1 || g.MAExpTime == 0 || g.DMaTime == 0 || g.Timestamp == 0 || g.Timestamp > ^uint64(0)/1000 || !strings.HasPrefix(g.BlockHash, "0x") || len(g.BlockHash) != 66 || !validDigest(g.BlockHash[2:]) || strings.Trim(g.BlockHash[2:], "0") == "" {
 		return errors.New("CURVE_NG_PARAMETERS")
 	}
-	if (p.AdapterVersion == CurveNGErc4626Adapter) != (len(g.Erc4626Rates) > 0) || len(g.Erc4626Rates) > n {
+	if (p.AdapterVersion == CurveNGOracleAdapter) != (len(g.OracleRates) > 0) || len(g.OracleRates)+len(g.Erc4626Rates) > n {
+		return errors.New("CURVE_NG_ORACLE_PROFILE")
+	}
+	if p.AdapterVersion != CurveNGOracleAdapter && (p.AdapterVersion == CurveNGErc4626Adapter) != (len(g.Erc4626Rates) > 0) {
 		return errors.New("CURVE_NG_ERC4626_PROFILE")
 	}
+	var dynamic [8]bool
 	for i, rate := range g.Erc4626Rates {
 		if rate.TokenIndex >= uint32(n) || (i > 0 && g.Erc4626Rates[i-1].TokenIndex >= rate.TokenIndex) ||
 			ValidateEVMIdentity(rate.UnderlyingToken, rate.UnderlyingCodeSHA256) != nil ||
@@ -73,6 +113,16 @@ func (p Pool) validateCurveNG() error {
 		expected, err := rate.Scaling()
 		if err != nil || expected != s.Assets[rate.TokenIndex].Scaling {
 			return errors.New("CURVE_NG_ERC4626_RATE")
+		}
+		dynamic[rate.TokenIndex] = true
+	}
+	for i, rate := range g.OracleRates {
+		if rate.TokenIndex >= uint32(n) || dynamic[rate.TokenIndex] || (i > 0 && g.OracleRates[i-1].TokenIndex >= rate.TokenIndex) || !rate.ValidSource(p.PoolID) {
+			return errors.New("CURVE_NG_ORACLE_IDENTITY")
+		}
+		expected, err := rate.Scaling()
+		if err != nil || expected != s.Assets[rate.TokenIndex].Scaling {
+			return errors.New("CURVE_NG_ORACLE_RATE")
 		}
 	}
 	amp, e := ParseAmount(string(s.Amplification))

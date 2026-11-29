@@ -20,8 +20,6 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 	if endpoint == "" {
 		t.Skip("set XONE_CURVE_NG_ARCHIVE_RPC to query the pinned Ethereum block")
 	}
-	const number = 26520230
-	const blockHash = "0x90baaf64801df21ddbd23ac8181dea6efc92824b9430e200438d15b5e463f28c"
 	const sdai = "0x83f20f44975d03b1b09e64809b757c47f942beea"
 	const susde = "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
 	pool := config.PoolConfig{
@@ -42,6 +40,30 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 			},
 		},
 	}
+	snapshot, evidence := curveNGMainnetQuotes(t, endpoint, pool)
+	if snapshot.AdapterVersion != domain.CurveNGErc4626Adapter || len(snapshot.MultiAsset.CurveNG.Erc4626Rates) != 2 {
+		t.Fatalf("expected two ERC4626 share rates, got %s", snapshot.AdapterVersion)
+	}
+	if destination := os.Getenv("XONE_CURVE_NG_EVIDENCE_OUTPUT"); destination != "" {
+		if err := os.WriteFile(destination, append(evidence, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if destination := os.Getenv("XONE_CURVE_NG_POOL_CONFIG_OUTPUT"); destination != "" {
+		encoded, err := json.MarshalIndent(pool, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destination, append(encoded, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func curveNGMainnetQuotes(t *testing.T, endpoint string, pool config.PoolConfig) (domain.Pool, []byte) {
+	t.Helper()
+	const number = 26520230
+	const blockHash = "0x90baaf64801df21ddbd23ac8181dea6efc92824b9430e200438d15b5e463f28c"
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	a := Adapter{Client: rpc.New([]string{endpoint}, 40*time.Second, 16<<20),
@@ -51,9 +73,6 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 		t.Fatalf("mainnet source block %s: %v", block.Hash, err)
 	}
 	got := pools[0]
-	if got.AdapterVersion != domain.CurveNGErc4626Adapter || len(got.MultiAsset.CurveNG.Erc4626Rates) != 2 {
-		t.Fatalf("expected two ERC4626 share rates, got %s", got.AdapterVersion)
-	}
 	wire := curveNGMainnetWire(t, block, pools, 1)
 	type quote struct {
 		Sell string        `json:"sell"`
@@ -85,21 +104,8 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if destination := os.Getenv("XONE_CURVE_NG_EVIDENCE_OUTPUT"); destination != "" {
-		if err := os.WriteFile(destination, append(evidence, '\n'), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if destination := os.Getenv("XONE_CURVE_NG_POOL_CONFIG_OUTPUT"); destination != "" {
-		encoded, err := json.MarshalIndent(pool, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(destination, append(encoded, '\n'), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	t.Logf("block %d, %d checked quotes", block.Number, len(quotes))
+	return got, evidence
 }
 
 func curveNGMainnetWire(t *testing.T, block domain.BlockRef, pools []domain.Pool, sequence uint64) string {

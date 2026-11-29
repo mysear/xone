@@ -922,6 +922,8 @@ pub struct CurveNgState {
     pub offpeg_fee_multiplier: ::core::option::Option<Amount>,
     #[prost(message, repeated, tag = "12")]
     pub erc4626_rates: ::prost::alloc::vec::Vec<CurveNgErc4626Rate>,
+    #[prost(message, repeated, tag = "13")]
+    pub oracle_rates: ::prost::alloc::vec::Vec<CurveNgOracleRate>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CurveNgErc4626Rate {
@@ -1909,4 +1911,19 @@ pub struct PumpState {
     pub accounts: ::prost::alloc::vec::Vec<PumpAccount>,
     #[prost(bool, tag = "16")]
     pub derived: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CurveNgOracleRate {
+    #[prost(uint32, optional, tag = "1")]
+    pub token_index: ::core::option::Option<u32>,
+    #[prost(string, tag = "2")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub provider_code_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub selector: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, optional, tag = "5")]
+    pub token_decimals: ::core::option::Option<u32>,
+    #[prost(message, optional, tag = "6")]
+    pub observed_rate: ::core::option::Option<Amount>,
 }

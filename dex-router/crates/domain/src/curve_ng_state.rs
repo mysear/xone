@@ -4,6 +4,44 @@ use num_traits::One;
 use serde::{Deserialize, Serialize};
 
 pub const ERC4626_ADAPTER: &str = "curve-stableswap-ng/3332cd44-erc4626-1";
+pub const ORACLE_ADAPTER: &str = "curve-stableswap-ng/3332cd44-oracle-1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OracleRate {
+    pub token_index: u32,
+    pub provider: String,
+    pub provider_code_sha256: String,
+    pub selector: String,
+    pub token_decimals: u32,
+    pub observed_rate: Amount,
+}
+
+impl OracleRate {
+    fn scaling(&self) -> Result<BigUint> {
+        if self.token_decimals > 18 {
+            return Err(err("CURVE_NG_ORACLE_DECIMALS"));
+        }
+        let product = BigUint::from(10u8).pow(36 - self.token_decimals) * &self.observed_rate.0;
+        if product.bits() == 0 || product.bits() > 256 {
+            return Err(err("CURVE_NG_ORACLE_RATE"));
+        }
+        Ok(product / BigUint::from(10u8).pow(18))
+    }
+
+    fn selector_bytes(&self) -> Result<[u8; 4]> {
+        let value = self
+            .selector
+            .strip_prefix("0x")
+            .ok_or_else(|| err("CURVE_NG_ORACLE_IDENTITY"))?;
+        if value.len() != 8 || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err(err("CURVE_NG_ORACLE_IDENTITY"));
+        }
+        let mut selector = [0; 4];
+        hex::decode_to_slice(value, &mut selector).map_err(|_| err("CURVE_NG_ORACLE_IDENTITY"))?;
+        Ok(selector)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +84,8 @@ pub struct CurveNGState {
     pub offpeg_fee_multiplier: Amount,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erc4626_rates: Vec<Erc4626Rate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracle_rates: Vec<OracleRate>,
 }
 impl Pool {
     pub(crate) fn validate_curve_ng(&self) -> Result<()> {
@@ -78,12 +118,18 @@ impl Pool {
         {
             return Err(err("CURVE_NG_PARAMETERS"));
         }
-        if (self.adapter_version == ERC4626_ADAPTER) == g.erc4626_rates.is_empty()
-            || g.erc4626_rates.len() > n
+        if (self.adapter_version == ORACLE_ADAPTER) == g.oracle_rates.is_empty()
+            || g.oracle_rates.len() + g.erc4626_rates.len() > n
+        {
+            return Err(err("CURVE_NG_ORACLE_PROFILE"));
+        }
+        if self.adapter_version != ORACLE_ADAPTER
+            && (self.adapter_version == ERC4626_ADAPTER) == g.erc4626_rates.is_empty()
         {
             return Err(err("CURVE_NG_ERC4626_PROFILE"));
         }
         let mut previous = None;
+        let mut dynamic = [false; 8];
         for rate in &g.erc4626_rates {
             let asset = s
                 .assets
@@ -102,6 +148,28 @@ impl Pool {
             }
             if rate.scaling()? != asset.scaling.0 {
                 return Err(err("CURVE_NG_ERC4626_RATE"));
+            }
+            previous = Some(rate.token_index);
+            dynamic[rate.token_index as usize] = true;
+        }
+        previous = None;
+        for rate in &g.oracle_rates {
+            let index = rate.token_index as usize;
+            let asset = s
+                .assets
+                .get(index)
+                .ok_or_else(|| err("CURVE_NG_ORACLE_IDENTITY"))?;
+            crate::protocols::validate_identity(&rate.provider, &rate.provider_code_sha256)?;
+            rate.selector_bytes()?;
+            if previous.is_some_and(|index| index >= rate.token_index)
+                || dynamic[index]
+                || rate.provider == self.pool_id
+                || rate.provider[2..].bytes().all(|b| b == b'0')
+            {
+                return Err(err("CURVE_NG_ORACLE_IDENTITY"));
+            }
+            if rate.scaling()? != asset.scaling.0 {
+                return Err(err("CURVE_NG_ORACLE_RATE"));
             }
             previous = Some(rate.token_index);
         }
@@ -190,6 +258,22 @@ impl CurveNGState {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let oracle_rates = self
+            .oracle_rates
+            .iter()
+            .map(|rate| {
+                crate::protocols::validate_identity(&rate.provider, &rate.provider_code_sha256)?;
+                Ok(wire::CurveNgOracleRate {
+                    token_index: Some(rate.token_index),
+                    provider: rate.provider.clone(),
+                    provider_code_sha256: hex::decode(&rate.provider_code_sha256)
+                        .map_err(|_| err("CURVE_NG_ORACLE_IDENTITY"))?,
+                    selector: rate.selector_bytes()?.to_vec(),
+                    token_decimals: Some(rate.token_decimals),
+                    observed_rate: amount(&rate.observed_rate)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(wire::CurveNgState {
             stored_balances: values(&self.stored_balances)?,
             admin_balances: values(&self.admin_balances)?,
@@ -203,6 +287,7 @@ impl CurveNGState {
             block_hash: hash,
             offpeg_fee_multiplier: amount(&self.offpeg_fee_multiplier)?,
             erc4626_rates,
+            oracle_rates,
         })
     }
     pub fn from_proto(s: wire::CurveNgState) -> Result<Self> {
@@ -234,6 +319,25 @@ impl CurveNGState {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let oracle_rates = s
+            .oracle_rates
+            .into_iter()
+            .map(|rate| {
+                let required =
+                    |value: Option<u32>| value.ok_or_else(|| err("CURVE_NG_ORACLE_WIRE"));
+                if rate.provider_code_sha256.len() != 32 || rate.selector.len() != 4 {
+                    return Err(err("CURVE_NG_ORACLE_WIRE"));
+                }
+                Ok(OracleRate {
+                    token_index: required(rate.token_index)?,
+                    provider: rate.provider,
+                    provider_code_sha256: hex::encode(rate.provider_code_sha256),
+                    selector: format!("0x{}", hex::encode(rate.selector)),
+                    token_decimals: required(rate.token_decimals)?,
+                    observed_rate: amount(rate.observed_rate)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             stored_balances: values(s.stored_balances)?,
             admin_balances: values(s.admin_balances)?,
@@ -247,6 +351,7 @@ impl CurveNGState {
             block_hash: format!("0x{}", hex::encode(s.block_hash)),
             offpeg_fee_multiplier: amount(s.offpeg_fee_multiplier)?,
             erc4626_rates,
+            oracle_rates,
         })
     }
 }
