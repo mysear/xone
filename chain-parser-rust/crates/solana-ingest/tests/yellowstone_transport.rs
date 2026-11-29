@@ -14,7 +14,7 @@ use std::{
 use tonic::codegen::{http, Service};
 use xone_solana_ingest::{
     async_frame_wal::StreamWalWriter,
-    stream::{FrameWal, FrameWalLimits},
+    stream::{project_yellowstone, FrameWal, FrameWalLimits, StreamLimits},
     yellowstone::{BlockFilter, RawCodec, SubscribeRequest, Subscription, TransportConfig},
 };
 
@@ -99,6 +99,7 @@ type Frames = tokio::sync::mpsc::Receiver<Result<Vec<u8>, tonic::Status>>;
 struct Geyser {
     frames: Arc<Mutex<Option<Frames>>>,
     observed: Arc<Mutex<Option<SubscribeRequest>>>,
+    heartbeat: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Vec<u8>>>>>,
     replay_floor: Option<u64>,
 }
 
@@ -148,6 +149,14 @@ impl tonic::server::StreamingService<Vec<u8>> for Subscribe {
             assert_eq!(value.commitment, Some(2));
             *service.observed.lock().unwrap() = Some(value);
             let receiver = service.frames.lock().unwrap().take().unwrap();
+            let heartbeat = service.heartbeat.lock().unwrap().take();
+            if let Some(heartbeat) = heartbeat {
+                tokio::spawn(async move {
+                    if let Ok(Some(reply)) = request.get_mut().message().await {
+                        let _ = heartbeat.send(reply);
+                    }
+                });
+            }
             Ok(tonic::Response::new(
                 tokio_stream::wrappers::ReceiverStream::new(receiver),
             ))
@@ -183,6 +192,7 @@ struct Fixture {
     config: TransportConfig,
     frames: Option<tokio::sync::mpsc::Sender<Result<Vec<u8>, tonic::Status>>>,
     observed: Arc<Mutex<Option<SubscribeRequest>>>,
+    heartbeat: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Vec<u8>>>>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -196,9 +206,11 @@ impl Fixture {
         let address = listener.local_addr().unwrap();
         let (frames, receiver) = tokio::sync::mpsc::channel(1);
         let observed = Arc::new(Mutex::new(None));
+        let heartbeat = Arc::new(Mutex::new(None));
         let service = Geyser {
             frames: Arc::new(Mutex::new(Some(receiver))),
             observed: observed.clone(),
+            heartbeat: heartbeat.clone(),
             replay_floor,
         };
         let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
@@ -221,6 +233,7 @@ impl Fixture {
             },
             frames: Some(frames),
             observed,
+            heartbeat,
             shutdown: Some(stop),
             server,
         }
@@ -330,6 +343,46 @@ async fn real_grpc_subscription_retains_exact_invalid_protobuf_before_decode_and
     assert_eq!(wal.len(), 1);
     assert_eq!(wal.read(1).unwrap().frame.protobuf, vec![0, 255, 170]);
     drop(wal);
+    drop(stream);
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn grpc_heartbeat_reply_keeps_capture_running_after_durable_projection() {
+    let fixture = Fixture::start().await;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    *fixture.heartbeat.lock().unwrap() = Some(reply);
+    let directory = Temp::new();
+    let writer = StreamWalWriter::open(directory.open(), 1000).unwrap();
+    let mut stream = fixture.connect(None).await;
+    let frames = fixture.frames.as_ref().unwrap();
+    let limits = StreamLimits {
+        max_bytes: 1024,
+        max_slots: 32,
+        max_updates: 10,
+    };
+
+    let ping = vec![0x32, 0x00];
+    frames.send(Ok(ping.clone())).await.unwrap();
+    let captured = stream.capture_next(&writer).await.unwrap();
+    assert_eq!(captured.cursor.sequence, 1);
+    project_yellowstone(&captured, limits).unwrap();
+    stream.respond_to_ping(&captured).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), received)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, [0x4a, 0x02, 0x08, 0x01]);
+
+    let pong = vec![0x4a, 0x02, 0x08, 0x01];
+    frames.send(Ok(pong.clone())).await.unwrap();
+    let captured = stream.capture_next(&writer).await.unwrap();
+    assert_eq!(captured.cursor.sequence, 2);
+    project_yellowstone(&captured, limits).unwrap();
+    writer.close().await.unwrap();
+    let wal = directory.open();
+    assert_eq!(wal.read(1).unwrap().frame.protobuf, ping);
+    assert_eq!(wal.read(2).unwrap().frame.protobuf, pong);
     drop(stream);
     fixture.finish().await;
 }

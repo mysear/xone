@@ -183,6 +183,7 @@ async fn run() -> Result<(), String> {
             },
         )
         .map_err(|e| e.0)?;
+        subscription.respond_to_ping(&record).map_err(|e| e.0)?;
         last_cursor = Some(record.cursor);
         captured += 1;
     }
