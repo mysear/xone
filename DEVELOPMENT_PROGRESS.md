@@ -669,6 +669,8 @@
 - 2026-11-30，本机联测 PostgreSQL 使用回环 TCP，关闭未使用的 Unix socket，解决隔离检出路径超过 macOS socket 长度上限的启动失败。PostgreSQL 16.16 与本机 Kafka 上 10 项稳定池双副本联测通过，核对 934 次固定区块读取和 33 次回执读取。 [联测基础设施](integration/tools/acceptance/infrastructure.py)
 - 2026-11-30，Raydium CLMM 静态范围的故障注入改为写入未成交挂单数量。原先写入的 cohort 序号允许在挂单已清空时保留。真实本机 PostgreSQL 和 Kafka 上 19 项联测通过，包含 157 次原子账户批读取与 244 次 finalized 区块读取。 [Raydium CLMM 联测](integration/tools/acceptance/rayclmm_smoke.py)
 - 2026-11-30，Raydium CLMM 双副本联测移除兑换量请求的调用方和收款方，并核对 `estimateOnly`、双向输出、输入消耗及退款。恢复检查从估算响应的 `snapshotRef` 读取代次。清理未触发的 bitmap 故障分支。真实本机 PostgreSQL 和 Kafka 上 19 项通过，包含 146 次原子账户批读取与 217 次 finalized 区块读取。 [Raydium CLMM 联测](integration/tools/acceptance/rayclmm_smoke.py)
+- 2026-11-30，稳定池差分的三个验证命令全部通过，覆盖 180 个固定样本和 16 个共享分配样本。Go 的 5 个包通过，Router 909 项通过、18 项按配置跳过，Rust Parser 的 CPMM 版本回归 12 项通过。 [差分入口](integration/tools/acceptance/stable_differential.py)
+- 2026-11-30，入库 Avalanche 高度 101,689,767–101,689,806 的 840 条封存记录及后继 finalized 证明，归档版配置移除本次采集的临时鉴权值和绝对路径。当前 Go 回放工具在重新解压的目录复验 32 个同代提交和 2 条 Swap，两端点分别提供 1,269 和 886 次归档读取，无未归档请求。普通与优化模式报告逐字节一致。 [复验命令](integration/README.md) · [归档](integration/test/source/deployment-catalog/evidence/avalanche-finalized-window-101689767.tar.gz)
 - 2026-11-30，提交 `908d622` 的独立检出通过 Go 全包竞态测试（`go test -race -timeout 25m -p 2 ./...`）。BSC 333 提交留存窗口在独立检出用 Python 优化模式重放，报告与采集后回放逐字节一致。
 - 2026-11-29，Go 在线 HTTP 预算的测试夹具关闭独立历史采集，避免后台 RPC 计入在线调用数。原始夹具在定向竞态重复测试中复现归档满时多出一次请求、取消时仍计入一次请求。修复后保留一次和零次的原断言，七项测试连续通过 16 轮。干净检出的全套竞态测试仅有慢链关闭用例在原始证据维护开启时未于 2 秒内抵达 RPC 闸门。将闸门到达等待调为 8 秒，启动隔离、合并唤醒和关闭隔离三项测试的全部子场景连续通过 4 轮。
 - 2026-11-29，BSC 的 256 提交采集在取得 189 个同代提交后触及原始证据归档上限。采集工具新增 `--raw-evidence-max-mib`，预算不得超出离线回放上限，留存回放读取采集配置并在报告中列出该值。普通及优化模式各通过 23 项工具回归。

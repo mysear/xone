@@ -64,6 +64,18 @@ make -C integration test
 
 对已有采集目录使用 `--replay-directory` 可直接重新执行离线验收。指定与采集一致的 `--chain`，追赶和采集参数沿用留存配置。回放验证首末见证引用和完整 journal，在新临时目录通过两个本机端点读取原始归档。
 
+Avalanche 高度 101,689,767–101,689,806 的归档保留了 840 条封存记录。复验会重建 32 个同代提交、2 条 Swap 和连接到后继 finalized 头的 60 个区块头。
+
+```sh
+xone_window=$(mktemp -d)
+xone_archive=integration/test/source/deployment-catalog/evidence/avalanche-finalized-window-101689767.tar.gz
+printf '%s  %s\n' 676c6c362d60f99355ff605a923f5d40f9ecaeeb1412d3bf407d7ad559cf4f0c "$xone_archive" | shasum -a 256 -c - &&
+  tar -xzf "$xone_archive" -C "$xone_window" &&
+  (cd chain-parser-go && go build -o "$xone_window/replay-beacon-window" ./cmd/replay-beacon-window) &&
+  python3 -B integration/tools/acceptance/public_evm_window.py --chain avalanche --commits 32 \
+    --replay-directory "$xone_window" --replay-binary "$xone_window/replay-beacon-window"
+```
+
 V3 连续窗口在首末固定高度逐项复核 tick spacing、bitmap 和初始化 tick 的流动性。OP Mainnet 与 Base 优先用独立的官方 RPC 和 Tenderly 查询各自的池状态。报告记录实际响应的来源及核验后的池数据。
 
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
