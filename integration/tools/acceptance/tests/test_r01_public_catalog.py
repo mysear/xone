@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import tarfile
 import tempfile
@@ -244,20 +245,106 @@ class RecapturedDeploymentTests(unittest.TestCase):
 class RetainedDeploymentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.root=TOOLS.parents[2]
-        cls.catalog=m.load_json(cls.root/'integration/test/source/deployment-catalog/catalog.json')
-        cls.targets=m.load_json(cls.root/'integration/config/chain-targets.json')
-        cls.rows={r['id']:r for r in cls.catalog['deployments']}
+        directory = tempfile.TemporaryDirectory(prefix='xone-v2-proof-')
+        cls.addClassCleanup(directory.cleanup)
+        cls.root = Path(directory.name).resolve()
+        compiler_case = 'bsc-pancake-v2'
+        compiler_archive, compiler_digest = EXACT_CASES[compiler_case]
+        for name, digest in ((ETH_SOURCE, ETH_SOURCE_DIGEST), (compiler_archive, compiler_digest)):
+            unpack(BASE / 'evidence' / name, digest, workspace=cls.root)
+
+        def write_json(path, data):
+            path.write_text(json.dumps(data))
+            return path
+
+        def ref(path):
+            return {'path': path.relative_to(cls.root).as_posix(), 'sha256': m.sha256(path.read_bytes())}
+
+        sources = cls.root / BASE.relative_to(m.ROOT) / 'ethereum-source-26511767.QtMdQkte'
+        bundle = m.load_json(sources / 'bundle.json')
+        declaration = next(entry for entry in bundle['entries'] if entry['id'] == 'ethereum-uniswap-v2')
+        runtime_source = m.json_blob(cls.root, declaration['factory']['source'])
+        address = runtime_source['address'].lower()
+        member = BASE.relative_to(m.ROOT) / 'evm-continuation-v2' / ETHEREUM_BLOCK / 'prestate-evidence.json'
+        with open_archive(ETHEREUM_ARCHIVE, ARCHIVES[ETHEREUM_ARCHIVE]) as archive:
+            observed = read_member(archive, member.as_posix())
+        account = next(account for account in observed['deployments'] if account['address'] == address)
+        tx_file = write_json(cls.root / 'transactions.json', observed['block']['transactions'])
+        serializer = "const {serializeTransaction}=require(process.argv[1]); console.log(JSON.stringify(require(process.argv[2]).map(serializeTransaction)));"
+        encoded = subprocess.run([
+            'node', '-e', serializer, str(TOOLS / 'r01_public_catalog_fork.cjs'), str(tx_file),
+        ], check=True, capture_output=True, text=True, timeout=30)
+        evidence = write_json(cls.root / 'evidence.json', {
+            'schema_version': 1, 'chain_id': observed['chain_id'], 'block': observed['block'],
+            'expected_block_hash': observed['expected_block_hash'], 'deployments': [account],
+            'raw_transactions': json.loads(encoded.stdout),
+        })
+
+        artifact = cls.root / 'v2-core/build/UniswapV2Factory.json'
+        artifact.parent.mkdir(parents=True)
+        with tarfile.open(sources / 'uniswap-v2-core.tgz', 'r:gz') as package:
+            artifact.write_bytes(package.extractfile('package/build/UniswapV2Factory.json').read())
+            metadata = json.loads(m.load_json(artifact)['metadata'])
+            for name in metadata['sources']:
+                path = cls.root / 'v2-core' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(package.extractfile(f'package/{name}').read())
+
+        version = metadata['compiler']['version']
+        compiler = next(pin for pin in bundle['compilers'] if pin['version'] == version)
+        compiler_dir = cls.root / 'integration/.runtime/r01-solc'
+        compiler_dir.mkdir(parents=True)
+        compiler_path = compiler_dir / 'soljson-0.5.16.js'
+        copyfile(cls.root / fixture_path(compiler_case) / f'soljson-v{version}.js', compiler_path)
+        compiler_ref = ref(compiler_path)
+        m.require(compiler_ref['sha256'] == compiler['blob']['sha256'], 'ARCHIVED_COMPILER_PIN')
+        compiler_pin = write_json(compiler_dir / 'compiler-pin.json', {'soljson_sha256': compiler_ref['sha256']})
+        node_modules = Path('integration/.runtime/stable-reference/node_modules')
+        (cls.root / node_modules).parent.mkdir(parents=True)
+        (cls.root / node_modules).symlink_to(m.ROOT / node_modules, target_is_directory=True)
+
+        verifier = cls.root / 'chain-parser-go/bin/source-evidence'
+        verifier.parent.mkdir(parents=True)
+        subprocess.run(['go', 'build', '-o', str(verifier), './cmd/source-evidence'],
+                       cwd=m.ROOT / 'chain-parser-go', check=True, capture_output=True, timeout=120)
+        rebuild = cls.root / TOOLS.relative_to(m.ROOT) / 'evm_deployment_rebuild.cjs'
+        rebuild.parent.mkdir(parents=True)
+        copyfile(TOOLS / rebuild.name, rebuild)
+        report_file = cls.root / 'rebuild-report.json'
+        subprocess.run(['node', str(rebuild), str(evidence), str(artifact), str(report_file)],
+                       capture_output=True, check=True, timeout=60)
+        report = m.load_json(report_file)
+        proof = write_json(cls.root / 'proof-report.json', report['provenance_verification'])
+        cls.row = {
+            'address': address, 'chain_key': 'evm:1', 'anchor': bundle['anchor'],
+            'runtime': {'sha256': m.sha256(bytes.fromhex(account['code'][2:]))},
+            'proof': {'report': ref(proof)},
+            'rebuild': {'report': ref(report_file), 'inputs': {
+                'evidence': ref(evidence), 'artifact': ref(artifact), 'compiler': compiler_ref,
+                'compiler_pin': ref(compiler_pin),
+                'compiler_public_url': f'https://binaries.soliditylang.org/bin/soljson-v{version}.js',
+                'compiler_npm_url': 'https://registry.npmjs.org/solc/-/solc-0.5.16.tgz',
+                'source_files': {name: ref(cls.root / 'v2-core' / name) for name in metadata['sources']},
+            }},
+        }
 
     def test_compiler_source_proof_and_runtime_reports_cannot_be_substituted(self):
-        original=self.rows['ethereum-uniswap-v2']
-        for field in ['compiler','artifact','evidence']:
-            row=copy.deepcopy(original);row['rebuild']['inputs'][field]['sha256']='00'*32
-            with self.subTest(field=field),self.assertRaises(m.CatalogError):m.preflight_rebuild(self.root,row)
-        row=copy.deepcopy(original);row['rebuild']['inputs']['source_files'].pop(next(iter(row['rebuild']['inputs']['source_files'])))
-        with self.assertRaisesRegex(m.CatalogError,'SOURCE_INVENTORY'):m.preflight_rebuild(self.root,row)
-        row=copy.deepcopy(original);row['anchor']['hash']='0x'+'11'*32
-        with self.assertRaisesRegex(m.CatalogError,'PROOF_ANCHOR'):m.preflight_rebuild(self.root,row)
+        original = self.row
+        self.assertTrue(m.preflight_rebuild(self.root, original)['source_rebuild_verified'])
+        for field in ('compiler', 'artifact', 'evidence'):
+            row = copy.deepcopy(original)
+            row['rebuild']['inputs'][field]['sha256'] = '00' * 32
+            with self.subTest(field=field), self.assertRaisesRegex(m.CatalogError, 'BLOB_HASH'):
+                m.preflight_rebuild(self.root, row)
+        row = copy.deepcopy(original)
+        files = row['rebuild']['inputs']['source_files']
+        files.pop(next(iter(files)))
+        with self.assertRaisesRegex(m.CatalogError, 'SOURCE_INVENTORY'):
+            m.preflight_rebuild(self.root, row)
+        row = copy.deepcopy(original)
+        row['anchor']['hash'] = '0x' + '11' * 32
+        with self.assertRaisesRegex(m.CatalogError, 'PROOF_ANCHOR'):
+            m.preflight_rebuild(self.root, row)
 
 
 class OriginalRuntimeExecutionTests(unittest.TestCase):
