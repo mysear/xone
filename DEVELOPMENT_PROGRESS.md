@@ -683,6 +683,7 @@
 - 正常构建已接入两种报价的共享后缀交易模板，覆盖构建成功、过期和候选替换。下一轮将资金预算和链费证据接入同快照候选竞争，并验证实时构建准入。
 - 两种报价均披露本地执行费比较结果。20 项 HTTP 场景通过，覆盖独立净额核算、过期估值、模拟预算和共享执行器缺失。继续纳入 L1 数据费和资金约束，验收候选入选后的构建，并用小图穷举验证其他池型的路径金额界、gap 及预算裁剪。
 - V4、Infinity CL 和 Infinity Bin 本地仿真披露原生输入交易的完整预留与扣款。最小开户余额包含绑定交易的 value 和 gas 预留，实际扣款包含成交本金和网络费，两项分别回算。24 组签名和 24 组未签名 HTTP 原合约回放通过，另核对缺状态和 nonce 错误的拒绝。[HTTP 回放](dex-router/crates/quote-api/examples/singleton_replay.rs)
+- 候选参与费用排名和发布选中报价前，复核同一计划及付款人的开盘余额、gas 预留、成交本金和网络费。WETH 包装场景核对已有 WETH 和实际补入额的连续性。7 项定向测试、16 组候选费用、16 组拆单、20 组包装与授权 HTTP 场景通过，候选费用另完成 30 次原版执行对照。[候选资金校验](dex-router/crates/quote-api/src/candidate_costs.rs)
 - Pancake V2 ExactIn 使用固定费率 25/10,000 和同方向储备变化计算保留路径的毛输出上界与差距。两池、双向、输入 1–100 的整数拆分穷举通过。无地址估算复用同一金额界计算，只有覆盖全部保留路径时才披露。定向优化器 3 项及正常 HTTP 测试 12 项通过。Pancake V2 的 ExactOut 尚未开放。[金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs)
 - Aerodrome V2 和 Velodrome V2 波动池接入 ExactIn 路径上界。费用按输入整数向下取整，小额交易可能免扣费用，因此上界使用未折费的储备比。两个协议的双向定向回归覆盖费用舍成零的边界，优化器 4 项和正常 HTTP 12 项通过。稳定池仍保留独立定价模型。[金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs)
 - Uniswap V3 和 Pancake V3 标准池接入 ExactIn 毛输出上界与 ExactOut 输入下界。按固定快照的平方价格和费率聚合多跳边际率，共享池方向相反时省略金额界。两个协议双向验证非零起始 tick、小额及跨初始化 tick。正常 HTTP 核对原合约 ExactOut 向量、两跳和拆单，含 14 项 HTTP 与 5 项金额界回归。[金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs)

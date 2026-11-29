@@ -489,6 +489,7 @@ fn audited_cost(
     {
         return Err(err("CANDIDATE_COST_MEASUREMENT"));
     }
+    audit_native_funding(response, binding, context, input)?;
     let economics = &response["costs"]["transactionEconomics"];
     if economics.is_null() {
         return Ok(None);
@@ -514,6 +515,78 @@ fn audited_cost(
     .transpose()
 }
 
+fn audit_native_funding(
+    response: &Value,
+    binding: &str,
+    context: &Context,
+    input: &Amount,
+) -> Result<()> {
+    let invalid = || err("CANDIDATE_COST_NATIVE_FUNDING");
+    let parse = |value: &Value| -> Result<Amount> {
+        value
+            .as_str()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())
+    };
+    let costs = &response["costs"];
+    let funding = &costs["nativeFunding"];
+    if funding["bindingHash"] != binding
+        || funding["payer"] != context.caller
+        || funding["additionalNativeRequired"] != "0"
+    {
+        return Err(invalid());
+    }
+    let balance = parse(&funding["sourceBalanceNative"])?;
+    let minimum = parse(&funding["minimumOpeningBalanceNative"])?;
+    let total = parse(&funding["totalNetDebitNative"])?;
+    let fee = parse(&costs["payerNetNativeDebit"])?;
+    let reserve = parse(&costs["maxExecutionReserveNative"])?;
+    let value = parse(&response["transaction"]["value"])?;
+    let (principal, value_reserve) = match funding["scope"].as_str() {
+        Some("DECLARED_ZERO_VALUE_EVM_OPERATIONS") if value == Amount::zero() => {
+            (Amount::zero(), value)
+        }
+        Some("DECLARED_NATIVE_VALUE_EVM_OPERATIONS")
+            if value != Amount::zero()
+                && context.sell_token == xone_domain::singleton::ZERO_ADDRESS
+                && funding["transactionValueReservedNative"]
+                    == response["transaction"]["value"]
+                && funding["swapPrincipalNative"] == input.to_string()
+                && funding["networkFeeDebitNative"] == costs["payerNetNativeDebit"]
+                && input <= &value =>
+        {
+            (input.clone(), value)
+        }
+        Some("DECLARED_WRAP_AND_SWAP" | "DECLARED_WRAP_APPROVAL_AND_SWAP")
+            if value == Amount::zero()
+                && funding["networkFeeDebitNative"] == costs["payerNetNativeDebit"] =>
+        {
+            let wrap = &response["outcome"]["wrap"];
+            let principal = parse(&funding["wrappedPrincipalNative"])?;
+            let opening_tokens = parse(&wrap["token_before"])?;
+            if principal == Amount::zero()
+                || &opening_tokens.0 + &principal.0 != input.0
+                || wrap["token_after"] != input.to_string()
+                || wrap["transaction"]["value"] != funding["wrappedPrincipalNative"]
+                || wrap["payer_before"] != funding["sourceBalanceNative"]
+            {
+                return Err(invalid());
+            }
+            (principal.clone(), principal)
+        }
+        _ => return Err(invalid()),
+    };
+    if balance < minimum
+        || minimum < total
+        || minimum.0 < reserve.0 + value_reserve.0
+        || total.0 != fee.0 + principal.0
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,9 +600,10 @@ mod tests {
             slippage_bps: 50,
             deadline_ms: 123,
         };
-        let response = json!({"bindingHash":"binding","transaction":{"from":"caller","chain_key":"evm:31337"},
+        let response = json!({"bindingHash":"binding","transaction":{"from":"caller","chain_key":"evm:31337","value":"0"},
             "verification":{"success":true},"outcome":{"actual_input_consumed":"12","actual_buy_amount":"10"},
-            "costs":{"bindingHash":"binding","chainFeeCompleteness":"LOCAL_EVM_ONLY","balanceReconciliation":{"status":"MATCHED"},"payerNetNativeDebit":"3",
+            "costs":{"bindingHash":"binding","chainFeeCompleteness":"LOCAL_EVM_ONLY","balanceReconciliation":{"status":"MATCHED"},"payerNetNativeDebit":"3","maxExecutionReserveNative":"30",
+                "nativeFunding":{"scope":"DECLARED_ZERO_VALUE_EVM_OPERATIONS","bindingHash":"binding","payer":"caller","sourceBalanceNative":"100","minimumOpeningBalanceNative":"30","totalNetDebitNative":"3","additionalNativeRequired":"0"},
                 "transactionEconomics":{"bindingHash":"binding","recipient":"recipient","payerNetNativeDebit":"3","actualInput":"12","actualOutput":"10","costBasis":"SOURCE_AUDITED_PAYER_NET_NATIVE_DEBIT","buyTokenFee":fee,"sellTokenFee":fee}}});
         (context, response)
     }
@@ -552,6 +626,9 @@ mod tests {
                 "/costs/bindingHash",
                 "/costs/chainFeeCompleteness",
                 "/costs/balanceReconciliation/status",
+                "/costs/nativeFunding/bindingHash",
+                "/costs/nativeFunding/payer",
+                "/costs/nativeFunding/additionalNativeRequired",
                 "/costs/transactionEconomics/bindingHash",
                 "/costs/transactionEconomics/recipient",
                 "/costs/transactionEconomics/payerNetNativeDebit",
@@ -564,6 +641,60 @@ mod tests {
                 assert!(
                     audited_cost(&bad, "binding", &context, &input, &output, exact).is_err(),
                     "{pointer}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn candidate_native_funding_binds_principal_and_rejects_underfunding() {
+        let input = "12".parse().unwrap();
+        let output = "10".parse().unwrap();
+        for wrapped in [false, true] {
+            let (mut context, mut response) = record("4");
+            let funding = &mut response["costs"]["nativeFunding"];
+            funding["minimumOpeningBalanceNative"] = if wrapped { "42" } else { "50" }.into();
+            funding["totalNetDebitNative"] = "15".into();
+            funding["networkFeeDebitNative"] = "3".into();
+            if wrapped {
+                funding["scope"] = "DECLARED_WRAP_AND_SWAP".into();
+                funding["minimumOpeningBalanceNative"] = "41".into();
+                funding["totalNetDebitNative"] = "14".into();
+                funding["wrappedPrincipalNative"] = "11".into();
+                response["outcome"]["wrap"] = json!({"token_before":"1","token_after":"12",
+                    "transaction":{"value":"11"},"payer_before":"100"});
+            } else {
+                funding["scope"] = "DECLARED_NATIVE_VALUE_EVM_OPERATIONS".into();
+                funding["transactionValueReservedNative"] = "20".into();
+                funding["swapPrincipalNative"] = "12".into();
+                response["transaction"]["value"] = "20".into();
+                context.sell_token = xone_domain::singleton::ZERO_ADDRESS.into();
+            }
+            assert_eq!(
+                audited_cost(&response, "binding", &context, &input, &output, true).unwrap(),
+                Some("4".parse().unwrap())
+            );
+            for (field, wrong) in [
+                ("sourceBalanceNative", "1"),
+                ("minimumOpeningBalanceNative", "40"),
+                ("totalNetDebitNative", "3"),
+                ("networkFeeDebitNative", "15"),
+                (
+                    if wrapped {
+                        "wrappedPrincipalNative"
+                    } else {
+                        "swapPrincipalNative"
+                    },
+                    "10",
+                ),
+            ] {
+                let mut changed = response.clone();
+                changed["costs"]["nativeFunding"][field] = wrong.into();
+                assert_eq!(
+                    audited_cost(&changed, "binding", &context, &input, &output, true)
+                        .unwrap_err()
+                        .0,
+                    "CANDIDATE_COST_NATIVE_FUNDING",
+                    "{field}"
                 );
             }
         }
