@@ -54,21 +54,7 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 	if got.AdapterVersion != domain.CurveNGErc4626Adapter || len(got.MultiAsset.CurveNG.Erc4626Rates) != 2 {
 		t.Fatalf("expected two ERC4626 share rates, got %s", got.AdapterVersion)
 	}
-	snapshot, err := domain.NewCurrentStateBaseline(block, pools, "chain-parser-go", 1, number-1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot.Reference.WriterEpoch = 1
-	snapshot.Reference.OnlineGeneration = 1
-	snapshot.Reference.JournalSeq = 1
-	message, err := domain.SnapshotToProto(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wire := curveNGMainnetWire(t, block, pools, 1)
 	type quote struct {
 		Sell string        `json:"sell"`
 		Buy  string        `json:"buy"`
@@ -95,7 +81,7 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 	evidence, err := json.MarshalIndent(struct {
 		ProtobufHex string  `json:"protobuf_hex"`
 		Quotes      []quote `json:"quotes"`
-	}{hex.EncodeToString(wire), quotes}, "", "  ")
+	}{wire, quotes}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,4 +91,24 @@ func TestCurveNGMainnetErc4626Snapshot(t *testing.T) {
 		}
 	}
 	t.Logf("block %d, %d checked quotes", block.Number, len(quotes))
+}
+
+func curveNGMainnetWire(t *testing.T, block domain.BlockRef, pools []domain.Pool, sequence uint64) string {
+	t.Helper()
+	snapshot, err := domain.NewCurrentStateBaseline(block, pools, "chain-parser-go", 1, block.Number-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Reference.WriterEpoch = 1
+	snapshot.Reference.OnlineGeneration = sequence
+	snapshot.Reference.JournalSeq = sequence
+	message, err := domain.SnapshotToProto(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(wire)
 }

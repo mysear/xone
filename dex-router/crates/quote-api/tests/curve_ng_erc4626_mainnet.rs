@@ -23,6 +23,64 @@ struct Quote {
     amount_out: Amount,
 }
 
+#[derive(Deserialize)]
+struct MinedExchange {
+    parent_protobuf_hex: String,
+    after_protobuf_hex: String,
+    transaction_hash: String,
+    amount_in: Amount,
+    amount_out: Amount,
+}
+
+#[test]
+fn go_mainnet_curve_ng_erc4626_mined_exchange_matches_full_post_state() {
+    let evidence: MinedExchange =
+        serde_json::from_str(include_str!("fixtures/curve_ng_erc4626_replay.json")).unwrap();
+    assert_eq!(
+        evidence.transaction_hash,
+        "0xdaa19b8c4910dde5fcc0dee225a020b18659d67f1de0c9a589fd4f9c8bc35b20"
+    );
+    let [parent, after] = [evidence.parent_protobuf_hex, evidence.after_protobuf_hex].map(|wire| {
+        let bytes = hex::decode(wire).unwrap();
+        snapshot_from_proto(OnlineSnapshot::decode(bytes.as_slice()).unwrap()).unwrap()
+    });
+    assert_eq!(after.reference.block.number_or_slot, 26_519_703);
+    assert_eq!(
+        after.reference.block.parent_hash,
+        parent.reference.block.hash
+    );
+    assert_eq!(
+        after.reference.block.number_or_slot,
+        parent.reference.block.number_or_slot + 1
+    );
+
+    let mut pool = parent.pools.into_iter().next().unwrap();
+    let observed = &after.pools[0];
+    let state = pool.multi_asset.as_mut().unwrap();
+    let after_state = observed.multi_asset.as_ref().unwrap();
+    let ng = state.curve_ng.as_mut().unwrap();
+    let after_ng = after_state.curve_ng.as_ref().unwrap();
+    assert_eq!(ng.erc4626_rates.len(), 1);
+    assert_ne!(ng.erc4626_rates, after_ng.erc4626_rates);
+    // Go matched the later snapshot's rate against the actual nested STATICCALL.
+    ng.erc4626_rates.clone_from(&after_ng.erc4626_rates);
+    ng.timestamp = after_ng.timestamp;
+    ng.block_number = after_ng.block_number;
+    ng.block_hash.clone_from(&after_ng.block_hash);
+    state.assets[1]
+        .scaling
+        .clone_from(&after_state.assets[1].scaling);
+    let outcome = xone_protocol_math::multi_asset::quote_exact_in_tokens(
+        &pool,
+        &evidence.amount_in,
+        &pool.token0,
+        &pool.token1,
+    )
+    .unwrap();
+    assert_eq!(outcome.amount_out, evidence.amount_out);
+    assert_eq!(outcome.next_pool, *observed);
+}
+
 #[tokio::test]
 async fn go_mainnet_curve_ng_erc4626_snapshot_quotes_both_directions() {
     let evidence: Evidence =
