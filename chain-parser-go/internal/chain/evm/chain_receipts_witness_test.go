@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -132,6 +133,19 @@ func TestEthereumWitnessReusesOnlyItsOwnBody(t *testing.T) {
 	var detail *NativeWitnessError
 	if !errors.As(err, &detail) || detail.Error() != "RECEIPT_WITNESS_INVALID" || detail.Phase != "receipts" || detail.WitnessIndex != 1 || detail.HeightTag != block.Number || detail.Class != rpc.InvalidResponse && detail.Class != rpc.Unavailable {
 		t.Fatalf("unexpected missing-receipts diagnostic: %#v", err)
+	}
+	right.receipts[right.target.Hash] = []Receipt{}
+	a.Client.SetRecorder(func(_ context.Context, _, method string, _ json.RawMessage, _ []byte) error {
+		if method == "eth_getBlockReceipts" {
+			return ingest.ErrBudget
+		}
+		return nil
+	})
+	err = a.VerifyNativeReceiptWitnesses(ctx, expected, "bulk-auto", limits)
+	if !errors.As(err, &detail) || detail.Error() != "RECEIPT_WITNESS_INVALID" ||
+		detail.Phase != "receipts" || detail.Class != rpc.RecordingFailed ||
+		!errors.Is(err, rpc.ErrRecordingFailed) || !errors.Is(err, ingest.ErrBudget) {
+		t.Fatalf("witness lost the recording budget rejection: %v", err)
 	}
 }
 

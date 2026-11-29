@@ -190,6 +190,7 @@ func sameNativeStateAnchor(a, b *ExecutionStateAnchor) bool {
 // Provider URLs and response bodies never enter the diagnostic fields.
 type NativeWitnessError struct {
 	code         string
+	cause        error
 	Phase        string
 	WitnessIndex int
 	HeightTag    string
@@ -197,11 +198,13 @@ type NativeWitnessError struct {
 }
 
 func (e *NativeWitnessError) Error() string { return e.code }
+func (e *NativeWitnessError) Unwrap() error { return e.cause }
+
 func witnessFailure(code, phase string, index int, height string, cause error) *NativeWitnessError {
 	class := rpc.Classify(cause)
 	switch cause.Error() {
 	case "RECEIPT_PROOF_BUDGET", "RECEIPT_PROOF_TRANSACTION_BUDGET", "NATIVE_WITNESS_BUDGET", "NATIVE_RUNTIME_PROOF_BUDGET":
 		class = rpc.BudgetExceeded
 	}
-	return &NativeWitnessError{code: code, Phase: phase, WitnessIndex: index, HeightTag: height, Class: class}
+	return &NativeWitnessError{code: code, cause: cause, Phase: phase, WitnessIndex: index, HeightTag: height, Class: class}
 }

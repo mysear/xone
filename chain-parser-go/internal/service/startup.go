@@ -7,6 +7,8 @@ import (
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // Shared resources are opened before this call. A failed chain attempt must not
@@ -76,6 +78,9 @@ func (s *Service) failChain(ctx context.Context, chain config.Chain, cause error
 	if errors.As(cause, &witness) {
 		fields["witness_phase"], fields["witness_index"] = witness.Phase, witness.WitnessIndex
 		fields["block_tag"], fields["witness_error_class"] = witness.HeightTag, witness.Class
+	}
+	if errors.Is(cause, rpc.ErrRecordingFailed) && errors.Is(cause, ingest.ErrBudget) {
+		fields["recording_error_code"] = ingest.ErrBudget.Error()
 	}
 	s.log.Event("error", event, fields)
 }
