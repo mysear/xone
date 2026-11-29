@@ -110,7 +110,16 @@ async fn managed_v2_bpt_exact_out_quotes_include_the_pool_token() {
             assert_eq!(status, StatusCode::OK, "{} {quote}", case["name"]);
             assert_eq!(quote["requiredSellAmount"], case["raw_in"]);
             assert_eq!(quote["grossBuyAmount"], case["target"]);
-            assert!(quote["quality"]["objectiveBound"].is_null());
+            let bound = &quote["quality"]["objectiveBound"];
+            assert_eq!(
+                bound["scope"], "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_BPT_AT_SNAPSHOT",
+                "{} {bound}",
+                case["name"]
+            );
+            assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+            let limit: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+            let required: Amount = serde_json::from_value(case["raw_in"].clone()).unwrap();
+            assert_eq!(bound["gapAtoms"], (required.0 - limit.0).to_string());
             let edge = &quote["routes"][0]["edges"][0];
             assert_eq!(edge["from_token"], sell);
             assert_eq!(edge["to"], buy);

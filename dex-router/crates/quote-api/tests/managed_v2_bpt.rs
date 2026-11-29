@@ -72,7 +72,7 @@ async fn quote(api: &Api, c: &Value, caller: &str) -> (StatusCode, Value) {
 #[tokio::test]
 async fn bpt_http_quotes_preserve_native_credit_and_indicative_boundary() {
     for id in ["settled/C0", "settled/C1"] {
-        let (api, _, c) = api_source(id);
+        let (api, source, c) = api_source(id);
         let (status, body) = quote(&api, &c, c["actor"].as_str().unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
@@ -81,6 +81,33 @@ async fn bpt_http_quotes_preserve_native_credit_and_indicative_boundary() {
         );
         assert_eq!(body["verification"]["level"], "INDICATIVE");
         assert_eq!(body["verification"]["success"], false);
+        let bound = &body["quality"]["objectiveBound"];
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_BPT_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
+        let limit: xone_domain::Amount =
+            serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+        let output: xone_domain::Amount =
+            serde_json::from_value(body["grossBuyAmount"].clone()).unwrap();
+        assert_eq!(bound["gapAtoms"], (limit.0 - &output.0).to_string());
+        let path: Vec<xone_routing::Edge> =
+            serde_json::from_value(body["routes"][0]["path"]["edges"].clone()).unwrap();
+        let input = serde_json::from_value(c["amount_in"].clone()).unwrap();
+        let shared_bound = xone_optimizer::constant_product_bound::evaluate(
+            &source.pools,
+            [path.as_slice(), path.as_slice()],
+            xone_optimizer::constant_product_bound::Objective::ExactIn {
+                input: &input,
+                selected_output: &output,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            shared_bound.is_none(),
+            path[0].from_token.as_deref() == Some(path[0].pool_id.as_str())
+        );
     }
 }
 #[tokio::test]

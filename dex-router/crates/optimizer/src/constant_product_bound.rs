@@ -51,6 +51,7 @@ enum Scope {
     WithWeightedMulti,
     WithManagedSnapshot,
     WithManagedV2Regular,
+    WithManagedV2Bpt,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -125,6 +126,9 @@ pub fn evaluate<'a>(
             Scope::WithManagedV2Regular => {
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_REGULAR_AT_SNAPSHOT"
             }
+            Scope::WithManagedV2Bpt => {
+                "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_BPT_AT_SNAPSHOT"
+            }
         },
         objective: kind,
         candidate_paths,
@@ -142,7 +146,7 @@ fn max_path_rate<'a>(
     if by_id.len() != pools.len() {
         return None;
     }
-    let mut rates = BTreeMap::new();
+    let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
     let mut scope = Scope::StandardUniswapV2;
     for path in paths {
@@ -161,7 +165,18 @@ fn max_path_rate<'a>(
             }
             let (prior_edge, (numerator, denominator, edge_scope)) =
                 match rates.entry(edge.pool_id.as_str()) {
-                    Entry::Occupied(rate) => rate.into_mut(),
+                    Entry::Occupied(rate) => {
+                        // Exiting can increase underlying balance per BPT
+                        // when fees or rounding retain assets. Its initial
+                        // slope is valid for a single fill in the allocation.
+                        let (_, (_, _, prior_scope)) = rate.get();
+                        if *prior_scope == Scope::WithManagedV2Bpt
+                            && edge.from_token.as_deref() == Some(pool.pool_id.as_str())
+                        {
+                            return None;
+                        }
+                        rate.into_mut()
+                    }
                     Entry::Vacant(rate) => rate.insert((edge, step_rate(pool, edge, exact_out)?)),
                 };
             if *prior_edge != edge {
@@ -294,6 +309,32 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
         pool.validate().ok()?;
         let state = pool.multi_asset.as_ref()?;
         let input = edge.from_token.as_ref()?;
+        if input == &pool.pool_id || edge.to == pool.pool_id {
+            let managed = state.managed_v2.as_ref()?;
+            managed.bpt.as_ref()?;
+            if input == &edge.to {
+                return None;
+            }
+            let exit = input == &pool.pool_id;
+            let underlying = if exit { &edge.to } else { input };
+            let i = state
+                .assets
+                .iter()
+                .position(|asset| &asset.token == underlying)?;
+            // The source actual supply includes mintable AUM. The join
+            // slope S*w/B decreases after each same-direction fill since
+            // supply grows by at most S*w/B times the balance increase.
+            let bpt = &managed.actual_supply.0 * &state.weights[i].0;
+            let assets = &state.assets[i].balance.0 * pool.fee_denominator;
+            if bpt.is_zero() || assets.is_zero() {
+                return None;
+            }
+            return Some(if exit {
+                (assets, bpt, Scope::WithManagedV2Bpt)
+            } else {
+                (bpt, assets, Scope::WithManagedV2Bpt)
+            });
+        }
         let source = state
             .assets
             .iter()

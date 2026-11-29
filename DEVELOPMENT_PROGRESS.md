@@ -6332,3 +6332,7 @@ EVM 构建、交易准备及仿真从缓存报价读取原状态策略，执行�
 ## 报价预算内等待新快照（2026-11-29，阶段272）
 
 带 `statePolicy` 的 ExactIn、ExactOut 和无地址估算在收到 `STATE_TOO_OLD` 后等待 Router 的快照引用推进。新快照使用剩余时间重新计算，期限内没有变化时保留原错误。专项回归在第一次链头读取期间推进同代 journal，确认第二次计算使用更新后的储备、金额和快照引用。API、ExactOut 及 EVM 准备共 20 项回归通过。
+
+## Balancer Managed V2 BPT 路线金额界（2026-11-29，阶段273，I8）
+
+ExactIn 毛额上界和 ExactOut 所需输入下界覆盖单币加入与单次退出，计算采用当前实际 BPT 供给、底层余额与权重。相同 BPT 退出在多个候选路径间共享时省略全局金额界。原合约样本覆盖两种方向、连续状态、限额和拒绝结果。Managed V2 BPT、ExactOut、circuit breaker 和 scope 共 12 项回归通过，独立证据生成测试保持按需执行。
