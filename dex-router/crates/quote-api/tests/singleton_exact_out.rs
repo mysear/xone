@@ -863,6 +863,21 @@ async fn infinity_bin_settlement_hook_http_matches_original_manager() {
             }],
             case["input"]
         );
+        let (objective, limit) = if exact_in {
+            ("GROSS_OUTPUT_UPPER_BOUND", &case["input"])
+        } else {
+            ("REQUIRED_INPUT_LOWER_BOUND", &case["output"])
+        };
+        assert_eq!(
+            quote["quality"]["objectiveBound"],
+            json!({
+                "scope": "RETAINED_SUPPORTED_PATHS_INCLUDING_INFINITY_BIN_AT_SNAPSHOT",
+                "objective": objective,
+                "candidatePaths": 1,
+                "limitAtoms": limit,
+                "gapAtoms": (&input.0 - &output.0).to_string(),
+            })
+        );
         assert_infinity_build(&api, case, &quote, &input_limit, &pair[0], &corrupt).await;
         checked += 1;
     }

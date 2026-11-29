@@ -3,7 +3,8 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, lfj, pancake_bsc_lm, pancake_lm, slipstream_context, v2_swap, Amount, Pool, Result,
+    err, infinity_bin, lfj, pancake_bsc_lm, pancake_lm, slipstream_context, v2_swap, Amount, Pool,
+    Result,
 };
 use xone_routing::Edge;
 
@@ -37,6 +38,7 @@ enum Scope {
     WithPancakeLm,
     WithSlipstream,
     WithLfj,
+    WithInfinityBin,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -89,6 +91,7 @@ pub fn evaluate<'a>(
             Scope::WithPancakeLm => "RETAINED_SUPPORTED_PATHS_INCLUDING_PANCAKE_LM_AT_SNAPSHOT",
             Scope::WithSlipstream => "RETAINED_SUPPORTED_PATHS_INCLUDING_SLIPSTREAM_AT_SNAPSHOT",
             Scope::WithLfj => "RETAINED_SUPPORTED_PATHS_INCLUDING_LFJ_AT_SNAPSHOT",
+            Scope::WithInfinityBin => "RETAINED_SUPPORTED_PATHS_INCLUDING_INFINITY_BIN_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -193,7 +196,24 @@ fn step_rate(
         return Some((output * fee_factor, input * fee_denominator, scope));
     }
     if pool.protocol == lfj::PROFILE {
-        return lfj_rate(pool.lfj.as_ref()?, zero_for_one);
+        let state = pool.lfj.as_ref()?;
+        let bins = state
+            .bins
+            .iter()
+            .map(|bin| (bin.id, &bin.reserve0, &bin.reserve1));
+        let active = lfj::field(&state.parameters, 232, 24) as u32;
+        let (output, input) = bin_rate(bins, active, state.bin_step, zero_for_one)?;
+        return Some((output, input, Scope::WithLfj));
+    }
+    if pool.protocol == infinity_bin::PROFILE {
+        let state = pool.infinity_bin.as_ref()?;
+        let bins = state
+            .bins
+            .iter()
+            .chain(&state.detached_active)
+            .map(|bin| (bin.id, &bin.reserve0, &bin.reserve1));
+        let (output, input) = bin_rate(bins, state.active_id, state.bin_step, zero_for_one)?;
+        return Some((output, input, Scope::WithInfinityBin));
     }
 
     if pool.reserve0.0.is_zero() || pool.reserve1.0.is_zero() {
@@ -235,21 +255,25 @@ fn step_rate(
     ))
 }
 
-fn lfj_rate(state: &lfj::LfjState, zero_for_one: bool) -> Option<(BigUint, BigUint, Scope)> {
-    let active = lfj::field(&state.parameters, 232, 24) as u32;
-    let step = u16::try_from(state.bin_step).ok()?;
+fn bin_rate<'a>(
+    bins: impl Iterator<Item = (u32, &'a Amount, &'a Amount)>,
+    active: u32,
+    step: u32,
+    zero_for_one: bool,
+) -> Option<(BigUint, BigUint)> {
+    let step = u16::try_from(step).ok()?;
     let mut best: Option<BigUint> = None;
     // A same-direction swap can only move the active bin farther along this
     // range, and it only removes output-side reserves. Take the best rounded
     // price over the reachable bins and omit the nonnegative swap fees.
-    for bin in &state.bins {
+    for (id, reserve0, reserve1) in bins {
         let usable = if zero_for_one {
-            bin.id <= active && !bin.reserve1.0.is_zero()
+            id <= active && !reserve1.0.is_zero()
         } else {
-            bin.id >= active && !bin.reserve0.0.is_zero()
+            id >= active && !reserve0.0.is_zero()
         };
         if usable {
-            let price = xone_protocol_math::infinity_bin::price_from_id(bin.id, step).ok()?;
+            let price = xone_protocol_math::infinity_bin::price_from_id(id, step).ok()?;
             best = Some(match best {
                 Some(previous) if zero_for_one => previous.max(price),
                 Some(previous) => previous.min(price),
@@ -260,9 +284,9 @@ fn lfj_rate(state: &lfj::LfjState, zero_for_one: bool) -> Option<(BigUint, BigUi
     let price = best?;
     let scale = BigUint::one() << 128usize;
     Some(if zero_for_one {
-        (price, scale, Scope::WithLfj)
+        (price, scale)
     } else {
-        (scale, price, Scope::WithLfj)
+        (scale, price)
     })
 }
 

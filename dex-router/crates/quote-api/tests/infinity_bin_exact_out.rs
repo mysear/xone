@@ -5,7 +5,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 fn corpus() -> Value {
@@ -133,6 +133,21 @@ async fn bin_http_full_targets_plans_views_and_limits_match_original_core() {
         assert_eq!(q["requiredSellAmount"], c["requiredInput"]);
         assert_eq!(q["grossBuyAmount"], c["target"]);
         assert_eq!(q["outputSurplus"], "0");
+        let bound = &q["quality"]["objectiveBound"];
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_INFINITY_BIN_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        assert_eq!(bound["candidatePaths"], 1);
+        let lower: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+        let required: Amount = serde_json::from_value(c["requiredInput"].clone()).unwrap();
+        assert!(lower <= required);
+        assert_eq!(bound["gapAtoms"], (&required.0 - &lower.0).to_string());
+        let bin = p.infinity_bin.as_ref().unwrap();
+        if bin.active_id == 1 << 23 && bin.detached_active.is_none() {
+            assert_eq!(bound["limitAtoms"], c["target"]);
+        }
         let id = q["quoteId"].as_str().unwrap();
         let (_, e) = call(
             &api,
