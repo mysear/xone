@@ -6415,3 +6415,13 @@ EVM 构建、交易准备及仿真从缓存报价读取原状态策略，执行�
 ## Balancer Managed V2 BPT 路线金额界（2026-11-29，阶段273，I8）
 
 ExactIn 毛额上界和 ExactOut 所需输入下界覆盖单币加入与单次退出，计算采用当前实际 BPT 供给、底层余额与权重。相同 BPT 退出在多个候选路径间共享时省略全局金额界。原合约样本覆盖两种方向、连续状态、限额和拒绝结果。Managed V2 BPT、ExactOut、circuit breaker 和 scope 共 12 项回归通过，独立证据生成测试保持按需执行。
+
+## Aerodrome V2 工厂精确源码复验（2026-11-30，R01）
+
+从 Aerodrome 部署提交 `bbeb3b10ccb50c612edc242f84a245123d1f014e` 和该提交固定的 OpenZeppelin 子模块恢复完整编译输入。链上 metadata 的 IPFS 摘要匹配 13 项路径映射。使用固定 Solidity `0.8.19+commit.7dd6d404` 重编译后，Base 高度 63,280,446 的工厂运行时代码 3,516 字节全部匹配。`implementation()` 返回地址、同高度实现代码和工厂不可变量完成绑定。
+
+固定归档包含原编译输入、官方 Solidity 编译器及来源清单、实际 RPC 记录和复验报告。两项定向回归在普通及优化模式通过，覆盖重编译及重新计算哈希后的源码、设置、编译器、metadata 和 getter 篡改。原多部署封存验收及历史交易执行仍待核验。
+
+Solidity 编译器对应源码为 `ethereum/solidity` 的 `v0.8.19` 标签。归档含 Solidity、Aerodrome 和 OpenZeppelin 原许可文本。
+
+[固定归档](integration/test/source/deployment-catalog/evidence/base-aerodrome-v2-exact-source-63280446.tar.gz) · [复验回归](integration/tools/acceptance/tests/test_r01_public_catalog_exact.py)

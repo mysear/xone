@@ -429,7 +429,7 @@ def replay_exact_sources(root,entries):
     if not entries:return {}
     with tempfile.TemporaryDirectory(prefix='r01-public-exact-replay-',dir=Path(root)/'integration/artifacts/local') as directory:
         manifest=Path(directory)/'input.json';output=Path(directory)/'output.json';manifest.write_text(json.dumps({'entries':entries}))
-        p=subprocess.run(['node',str(ROOT/'integration/tools/acceptance/r01_public_catalog_exact_sources.cjs'),str(manifest),str(output)],capture_output=True,text=True,timeout=180)
+        p=subprocess.run(['node',str(ROOT/'integration/tools/acceptance/r01_public_catalog_exact_sources.cjs'),str(manifest),str(output),str(root)],capture_output=True,text=True,timeout=180)
         require(p.returncode==0,'EXACT_SOURCE_REPLAY_FAILED:'+p.stderr[-1500:]+p.stdout[-1000:])
         return {r['id']:r for r in load_json(output)['entries']}
 

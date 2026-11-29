@@ -2,7 +2,9 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -10,24 +12,52 @@ TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 import r01_public_catalog as catalog
 import r01_public_catalog_history as history
+from r01_native_catalog_fixtures import open_archive
 ROOT=TOOLS.parents[2]
 BASE=ROOT/'integration/test/source/deployment-catalog'
 
 class ExactSourceBindingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.root = Path(directory.name)
+        prefix = BASE.relative_to(ROOT) / 'metadata-exact/base-aerodrome-v2'
+        names = ('exact-standard-input.json', 'compiled-artifact.json',
+                 'soljson-v0.8.19+commit.7dd6d404.js', 'solc-official-list.json',
+                 'factory-code.json', 'implementation-getter.json', 'implementation-code.json',
+                 'deployment.json', 'manifest.json', 'report.json')
+        (cls.root / prefix).mkdir(parents=True)
+        with open_archive('base-aerodrome-v2-exact-source-63280446.tar.gz',
+                          'af6521be684b7705341ebde54ac1d12087d38512f3c14bfc753d30d00b3c38b8') as archive:
+            for name in names:
+                path = prefix / name
+                member = archive.getmember(path.as_posix())
+                if not member.isfile() or member.size > 16 << 20:
+                    raise ValueError(f'Invalid exact source fixture member {path}')
+                with archive.extractfile(member) as source:
+                    (cls.root / path).write_bytes(source.read())
+        (cls.root / 'integration/artifacts/local').mkdir(parents=True)
+        cls.manifest = cls.root / prefix / 'manifest.json'
+        cls.report = cls.root / prefix / 'report.json'
+        cls.deployment = cls.root / prefix / 'deployment.json'
+
     def test_exact_source_manifest_is_bound_to_catalog_runtime_and_full_input(self):
-        row=next(r for r in catalog.load_json(BASE/'catalog.json')['deployments'] if r['id']=='base-aerodrome-v2')
-        manifest=BASE/'metadata-exact/exact-source-manifest.json'
-        report=BASE/'metadata-exact/exact-source-report-complete.json'
-        row['exact_source_compilation']={'entry_id':row['id'],'input_manifest':{'path':str(manifest.relative_to(ROOT)),'sha256':catalog.sha256(manifest.read_bytes())},'report':{'path':str(report.relative_to(ROOT)),'sha256':catalog.sha256(report.read_bytes())}}
-        entry,result=catalog.preflight_exact_source(ROOT,row)
+        row=catalog.load_json(self.deployment)
+        def ref(path):
+            return {'path':path.relative_to(self.root).as_posix(),'sha256':catalog.sha256(path.read_bytes())}
+        row['exact_source_compilation']={'entry_id':row['id'],'input_manifest':ref(self.manifest),'report':ref(self.report)}
+        entry,result=catalog.preflight_exact_source(self.root,row)
         self.assertTrue(result['metadata_exact'])
+        self.assertTrue(result['implementation_targets'][0]['immutable_target'])
+        self.assertEqual(catalog.replay_exact_sources(self.root,[entry]),{row['id']:result})
         for field in ['runtime','anchor','address','id']:
             bad=copy.deepcopy(row)
             if field=='runtime':bad[field]['sha256']='00'*32
             elif field=='anchor':bad[field]['height']+=1
             elif field=='address':bad[field]='0x'+'11'*20
             else:bad[field]='different-deployment'
-            with self.subTest(field=field),self.assertRaises(catalog.CatalogError):catalog.preflight_exact_source(ROOT,bad)
+            with self.subTest(field=field),self.assertRaises(catalog.CatalogError):catalog.preflight_exact_source(self.root,bad)
         altered=copy.deepcopy(result);altered['metadata_exact']=False
         loaded=catalog.json_blob
         def changed(root,ref):
@@ -35,32 +65,41 @@ class ExactSourceBindingTests(unittest.TestCase):
             if ref==row['exact_source_compilation']['report']:
                 value['entries']=[altered if e['id']==row['id'] else e for e in value['entries']]
             return value
-        with patch.object(catalog,'json_blob',side_effect=changed),self.assertRaises(catalog.CatalogError):catalog.preflight_exact_source(ROOT,row)
+        with patch.object(catalog,'json_blob',side_effect=changed),self.assertRaises(catalog.CatalogError):catalog.preflight_exact_source(self.root,row)
 
     def test_exact_compiler_rebuild_rejects_rehashed_source_settings_and_getter_substitution(self):
-        import subprocess
         script=r"""
-const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),assert=require('node:assert/strict');
 const h=require(process.argv[1]),m=require(process.argv[2]),root=process.argv[3];
 const entry=m.entries.find(e=>e.id==='base-aerodrome-v2');
 const tmp=fs.mkdtempSync(path.join(root,'integration/artifacts/local/r01-public-exact-test-'));
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 function changed(ref,mutate,name){let x=JSON.parse(fs.readFileSync(path.join(root,ref.path)));mutate(x);let b=Buffer.from(JSON.stringify(x));let p=path.join(tmp,name+'.json');fs.writeFileSync(p,b);return {path:path.relative(root,p),sha256:sha(b)}}
+const errors={
+ source:/EXACT_METADATA_BYTES/,
+ settings:/EXACT_METADATA_BYTES/,
+ compiler:/EXACT_OFFICIAL_COMPILER_PIN/,
+ getter:/IMPLEMENTATION_GETTER_SELECTOR/,
+ metadata:/EXACT_METADATA_BYTES/,
+ 'getter-address-word':/IMPLEMENTATION_GETTER_ADDRESS_WORD/,
+ 'code-hex':/IMPLEMENTATION_CODE_HEX/,
+};
 try {
- for(const kind of ['source','settings','compiler','getter','metadata']){
+ for(const [kind,error] of Object.entries(errors)){
   const bad=structuredClone(entry);
+  const dependency=bad.implementation_dependencies[0];
   if(kind==='source')bad.input=changed(bad.input,x=>{Object.values(x.sources)[0].content+='\n// changed exact source bytes\n'},kind);
   if(kind==='settings')bad.input=changed(bad.input,x=>{x.settings.optimizer.runs+=1},kind);
   if(kind==='compiler')bad.compiler.version='0.8.20+commit.a1b79de6';
-  if(kind==='getter')bad.implementation_dependencies[0].getter_selector='0x00000000';
+  if(kind==='getter')dependency.getter_selector='0x00000000';
   if(kind==='metadata')bad.artifact=changed(bad.artifact,x=>{x.metadata+=' '},kind);
-  let failed=false;try{h.verifyEntry(bad)}catch(e){failed=true}
-  if(!failed)throw Error('EXACT_TAMPER_ACCEPTED:'+kind);
+  if(kind==='getter-address-word')dependency.getter_observation=changed(dependency.getter_observation,x=>{x.response.result='0x1'+x.response.result.slice(3)},kind);
+  if(kind==='code-hex')dependency.observation=changed(dependency.observation,x=>{x.response.result+='a'},kind);
+  assert.throws(()=>h.verifyEntry(bad,root),error,kind);
  }
- console.log('5 exact compiler/metadata/source/getter substitutions rejected');
 }finally{fs.rmSync(tmp,{recursive:true,force:true})}
 """
-        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_exact_sources.cjs'),str(BASE/'metadata-exact/exact-source-manifest.json'),str(ROOT)],capture_output=True,text=True,timeout=120)
+        p=subprocess.run(['node','-e',script,str(TOOLS/'r01_public_catalog_exact_sources.cjs'),str(self.manifest),str(self.root)],capture_output=True,text=True,timeout=120)
         self.assertEqual(p.returncode,0,p.stderr)
 
 class SBFRecordedBuildTests(unittest.TestCase):
