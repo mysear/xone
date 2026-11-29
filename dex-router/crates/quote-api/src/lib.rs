@@ -1515,16 +1515,29 @@ async fn build_transaction(
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some()
         || request.execution_selection_hash.is_some();
-    if request.check_evm_simulation && !shared {
+    let verified_v2 = !shared
+        && api.local_simulation.as_ref().is_some_and(|backend| {
+            backend.fixture().execution_environment.fork == "cancun"
+                && !backend.uses_singleton_cancun()
+        })
+        && {
+            let cached = load_simulation_quote(&api, &id)?;
+            let verification = &cached.response()["verification"];
+            verification["level"] == "VERIFIED"
+                && verification["simulatorVersion"]
+                    == xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
+        };
+    if request.check_evm_simulation && !shared && !verified_v2 {
         return Err(failure(err("INVALID_BUILD_REQUEST")));
     }
-    if shared {
+    if shared || verified_v2 {
         let Json(evidence) = run_simulation(
             &api,
             &id,
             deadline,
             SimulationRequest {
-                check_evm_simulation: request.check_evm_simulation,
+                check_evm_simulation: request.check_evm_simulation || verified_v2,
+                verified_v2_build: verified_v2,
                 shared_suffix_candidate_hash: request.shared_suffix_candidate_hash,
                 shared_prefix_candidate_hash: request.shared_prefix_candidate_hash,
                 shared_dag_candidate_hash: request.shared_dag_candidate_hash,
@@ -1555,10 +1568,14 @@ async fn build_transaction(
             "sharedSuffixCandidateHash",
             "executionSelectionHash",
             "nodeSimulation",
+            "quoteVerificationEvidenceId",
         ] {
             if let Some(value) = evidence.get(field) {
                 response[field] = value.clone();
             }
+        }
+        if verified_v2 {
+            response["independentExecutionVerified"] = true.into();
         }
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
         return Ok(Json(response));
@@ -1690,6 +1707,8 @@ fn simulation_failure(error: local_simulation::Failure) -> HttpError {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SimulationRequest {
+    #[serde(skip)]
+    verified_v2_build: bool,
     #[serde(default, rename = "signedOpTransaction")]
     signed_op_transaction: Option<local_simulation::SignedOpRequest>,
     #[serde(default, rename = "signedEvmTransaction")]
@@ -1786,17 +1805,11 @@ async fn simulate_transaction(
     run_simulation(&api, &id, deadline, simulation_request).await
 }
 
-async fn run_simulation(
+fn load_simulation_quote(
     api: &Api,
     id: &str,
-    deadline: Instant,
-    simulation_request: SimulationRequest,
-) -> std::result::Result<Json<Value>, HttpError> {
+) -> std::result::Result<local_simulation::Selection, HttpError> {
     let is_exact_out = api.exact_out_execution(id).map_err(failure)?;
-    let backend = api
-        .local_simulation
-        .clone()
-        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
     let cached = if is_exact_out {
         let cache = api
             .exact_out_cache
@@ -1817,6 +1830,20 @@ async fn run_simulation(
                 .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?,
         )
     };
+    Ok(cached)
+}
+
+async fn run_simulation(
+    api: &Api,
+    id: &str,
+    deadline: Instant,
+    simulation_request: SimulationRequest,
+) -> std::result::Result<Json<Value>, HttpError> {
+    let backend = api
+        .local_simulation
+        .clone()
+        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
+    let cached = load_simulation_quote(api, id)?;
     if cached.expires() <= now_ms() {
         return Err(failure(err("QUOTE_EXPIRED")));
     }
@@ -1824,6 +1851,16 @@ async fn run_simulation(
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
+    if simulation_request.verified_v2_build {
+        api.recheck_verified_quote(
+            cached.quote_verification_evidence(),
+            cached.view(),
+            cached.expires(),
+            deadline,
+        )
+        .await
+        .map_err(failure)?;
+    }
     api.metrics
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);
@@ -1862,7 +1899,7 @@ async fn run_simulation(
             None
         };
     let backend = if simulation_request.check_evm_simulation
-        && shared_candidate.is_some()
+        && (shared_candidate.is_some() || simulation_request.verified_v2_build)
         && api.config.config.simulation.evm_cancun_verified_rpc_state
         && api.config.config.simulation.evm_cancun_verified_chain == cached.context().chain_key
         && backend.fixture().execution_environment.fork == "cancun"
@@ -1966,7 +2003,7 @@ async fn run_simulation(
         }),
         (executed, _) => executed,
     };
-    let response = match executed {
+    let mut response = match executed {
         Ok(response) => response,
         Err(error) => {
             if error.code == "SIMULATION_BUSY" {
@@ -1982,6 +2019,22 @@ async fn run_simulation(
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
+    if simulation_request.verified_v2_build {
+        let verification = &cached.response()["verification"];
+        let stored = cached
+            .quote_verification_evidence()
+            .ok_or_else(|| failure(err("SIMULATION_FAILED")))?;
+        if stored["nodeSimulation"] != response["nodeSimulation"]
+            || stored["bundleHash"] != response["bundleHash"]
+            || verification["evidenceId"] != xone_domain::hash(stored).map_err(failure)?
+        {
+            return Err(failure(err("SIMULATION_FAILED")));
+        }
+        api.recheck_verified_quote(Some(stored), cached.view(), cached.expires(), deadline)
+            .await
+            .map_err(failure)?;
+        response["quoteVerificationEvidenceId"] = verification["evidenceId"].clone();
+    }
     match cached {
         local_simulation::Selection::ExactIn(cached) => {
             publish_simulation(api, id, &cached, response)

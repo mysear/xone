@@ -626,11 +626,22 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         and verified['verification']['evidenceId'] == digest(proof), str(record))
                 status, carried = post('/v1/' + endpoint, verified_request)
                 require(status == 200 and carried == verified, str(carried))
+                verified_build_path = f"/v1/quotes/{verified['quoteId']}/build"
+                status, verified_build = post(verified_build_path, {})
+                require(status == 200 and verified_build['independentExecutionVerified']
+                        and verified_build['quoteVerificationEvidenceId'] == verified['verification']['evidenceId']
+                        and verified_build['nodeSimulation'] == baseline
+                        and verified_build['bindingHash'] == baseline['bindingHash']
+                        and verified_build['planHash'] == verified['planHash']
+                        and verified_build['requiresSignature'] and not verified_build['ready'], str(verified_build))
                 (output / 'verified-quote.json').write_text(json.dumps(verified) + '\n')
+                (output / 'verified-build.json').write_text(json.dumps(verified_build) + '\n')
             if rewind:
                 rewind()
                 if refresh and compare:
                     status, invalid = post('/v1/' + endpoint, verified_request)
+                    require(status == 409 and invalid['error'] == 'SNAPSHOT_REORGED', str(invalid))
+                    status, invalid = post(verified_build_path, {})
                     require(status == 409 and invalid['error'] == 'SNAPSHOT_REORGED', str(invalid))
                 for destination in (path, build_path):
                     for selected in requests:

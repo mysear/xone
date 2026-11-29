@@ -109,6 +109,12 @@ impl Selection {
             Self::ExactOut(c) => &c.response,
         }
     }
+    pub(crate) fn quote_verification_evidence(&self) -> Option<&Value> {
+        match self {
+            Self::ExactIn(c) => c.quote_verification_evidence.as_ref(),
+            Self::ExactOut(c) => c.quote_verification_evidence.as_ref(),
+        }
+    }
     pub(crate) fn view(&self) -> &Arc<crate::QuoteView> {
         match self {
             Self::ExactIn(c) => &c.view,
