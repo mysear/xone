@@ -8,7 +8,7 @@ use execution_bank::{Bank, AUTH};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 const SENDER: &str = "9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso";
 const RECIPIENT: &str = "4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE";
 async fn call(api: &xone_quote_api::Api, url: &str, body: Value) -> (StatusCode, Value) {
@@ -85,6 +85,7 @@ async fn rayclmm_exact_output_api_quotes_plans_views_and_budget_rejections_match
     let (api, mut snapshot) = bank.api(&url);
     let f = corpus();
     let mut seen = BTreeSet::new();
+    let mut exact_in_directions = BTreeSet::new();
     let (mut full, mut rejected) = (0, 0);
     for (i, c) in f["cases"].as_array().unwrap().iter().enumerate() {
         let p: Pool = serde_json::from_value(c["pool"].clone()).unwrap();
@@ -126,6 +127,28 @@ async fn rayclmm_exact_output_api_quotes_plans_views_and_budget_rejections_match
         assert_eq!(q["grossBuyAmount"], c["target"]);
         assert_eq!(q["minBuyAmount"], c["target"]);
         assert_eq!(q["outputSurplus"], "0");
+        let zero_for_one = c["zeroForOne"].as_bool().unwrap();
+        let price = &p.raydium_clmm.as_ref().unwrap().sqrt_price_x64.0;
+        let squared = price * price;
+        let one: Amount = "1".parse().unwrap();
+        let scale = one.0 << 128usize;
+        let (output_rate, input_rate) = if zero_for_one {
+            (squared, scale)
+        } else {
+            (scale, squared)
+        };
+        let target: Amount = serde_json::from_value(c["target"].clone()).unwrap();
+        let required: Amount = serde_json::from_value(c["requiredInput"].clone()).unwrap();
+        let lower = (&target.0 * &input_rate + (&output_rate - 1u8)) / &output_rate;
+        let bound = &q["quality"]["objectiveBound"];
+        assert!(lower <= required.0, "{i} {}", c["name"]);
+        assert_eq!(
+            bound["scope"],
+            "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CLMM_AT_SNAPSHOT"
+        );
+        assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+        assert_eq!(bound["limitAtoms"], lower.to_string());
+        assert_eq!(bound["gapAtoms"], (&required.0 - lower).to_string());
         let id = q["quoteId"].as_str().unwrap();
         let (status, e) = call(
             &api,
@@ -170,13 +193,14 @@ async fn rayclmm_exact_output_api_quotes_plans_views_and_budget_rejections_match
                 call(&api, &format!("/v1/quotes/{id}/prepare"), json!({})).await;
             assert_ne!(status, StatusCode::OK);
             if prepared {
-                assert!(
-                    matches!(
-                        unsupported["error"].as_str(),
-                        Some("PREPARATION_ACCOUNT_INVALID" | "PREPARATION_STALE_RPC")
-                    ),
-                    "{unsupported}"
-                );
+                let quote_slot = p.raydium_clmm.as_ref().unwrap().bank_slot;
+                let rpc_slot = bank.data["pool"]["meteora"]["slot"].as_u64().unwrap();
+                let expected = match rpc_slot.cmp(&quote_slot) {
+                    std::cmp::Ordering::Less => "PREPARATION_STALE_RPC",
+                    std::cmp::Ordering::Greater => "QUOTE_CLOCK_CHANGED",
+                    std::cmp::Ordering::Equal => "PREPARATION_ACCOUNT_INVALID",
+                };
+                assert_eq!(unsupported["error"], expected, "{i} {}", c["name"]);
             } else {
                 assert_eq!(unsupported["error"], "EXECUTION_ADAPTER_UNSUPPORTED");
             }
@@ -189,6 +213,27 @@ async fn rayclmm_exact_output_api_quotes_plans_views_and_budget_rejections_match
             calls.clear();
             assert!(unsupported.get("unsignedTransaction").is_none());
         }
+        if exact_in_directions.insert((p.protocol.clone(), zero_for_one)) {
+            let (status, estimate) = call(
+                &api,
+                "/v1/quote",
+                json!({
+                    "chainKey": req["chainKey"], "kind": "EXACT_IN", "sellToken": req["sellToken"],
+                    "buyToken": req["buyToken"], "sellAmount": c["requiredInput"], "slippageBps": 0,
+                    "verification": "FAST"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{i} {}: {estimate}", c["name"]);
+            let upper = (&required.0 * output_rate) / input_rate;
+            let output: Amount =
+                serde_json::from_value(estimate["grossBuyAmount"].clone()).unwrap();
+            let bound = &estimate["quality"]["objectiveBound"];
+            assert!(upper >= output.0);
+            assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
+            assert_eq!(bound["limitAtoms"], upper.to_string());
+            assert_eq!(bound["gapAtoms"], (upper - output.0).to_string());
+        }
         let mut low = req;
         low["maxSellAmount"] = (c["requiredInput"].as_str().unwrap().parse::<u64>().unwrap() - 1)
             .to_string()
@@ -200,6 +245,7 @@ async fn rayclmm_exact_output_api_quotes_plans_views_and_budget_rejections_match
         full += 1;
     }
     assert_eq!(seen.len(), 6);
+    assert_eq!(exact_in_directions.len(), 12);
     assert!(full >= 900 && rejected >= 300);
     assert!(
         bank.calls.lock().unwrap().is_empty(),

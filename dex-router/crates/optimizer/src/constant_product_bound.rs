@@ -3,8 +3,8 @@ use num_traits::{One, Zero};
 use serde::Serialize;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use xone_domain::{
-    err, infinity_bin, lfj, orca, pancake_bsc_lm, pancake_lm, raydium, slipstream_context, v2_swap,
-    Amount, Pool, Result,
+    err, infinity_bin, lfj, orca, pancake_bsc_lm, pancake_lm, raydium, raydium_clmm,
+    slipstream_context, v2_swap, Amount, Pool, Result,
 };
 use xone_routing::Edge;
 
@@ -42,6 +42,7 @@ enum Scope {
     WithInfinityBin,
     WithSingletonCl,
     WithOrcaWhirlpool,
+    WithRaydiumClmm,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -100,6 +101,7 @@ pub fn evaluate<'a>(
             Scope::WithOrcaWhirlpool => {
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_ORCA_WHIRLPOOL_AT_SNAPSHOT"
             }
+            Scope::WithRaydiumClmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CLMM_AT_SNAPSHOT",
         },
         objective: kind,
         candidate_paths,
@@ -212,6 +214,14 @@ fn step_rate(
         // Static, adaptive and token transfer fees all reduce the trader's rate.
         let (output, input) = concentrated_rate(&state.sqrt_price_x64, zero_for_one, 64)?;
         return Some((output, input, Scope::WithOrcaWhirlpool));
+    }
+    if raydium_clmm::supports_classic_profile(&pool.protocol) {
+        let state = pool.raydium_clmm.as_ref()?;
+        // Orders execute at a reached tick. The fixed-point price rounds down
+        // in the forward direction and up before taking the reverse reciprocal.
+        // Both order and LP fills stay below the starting fee-free rate.
+        let (output, input) = concentrated_rate(&state.sqrt_price_x64, zero_for_one, 64)?;
+        return Some((output, input, Scope::WithRaydiumClmm));
     }
     if pool.protocol == lfj::PROFILE {
         let state = pool.lfj.as_ref()?;
