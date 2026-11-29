@@ -60,12 +60,15 @@ async fn main() {
     let mut split_executor = None;
     let mut shared_suffix_executor = None;
     let mut shared_prefix_executor = None;
+    let mut shared_dag_executor = None;
     let mut approval_replay = None;
     let mut wrap_replay = None;
     let shared = std::env::var("XONE_SHARED_SUFFIX_BANK").ok();
     let prefix = std::env::var("XONE_SHARED_PREFIX_BANK").ok();
-    if let Some(path) = prefix
+    let dag = std::env::var("XONE_SHARED_DAG_BANK").ok();
+    if let Some(path) = dag
         .clone()
+        .or_else(|| prefix.clone())
         .or_else(|| shared.clone())
         .or_else(|| std::env::var("XONE_SPLIT_BANK").ok())
     {
@@ -125,8 +128,10 @@ async fn main() {
         let ex: xone_execution_plan::ordered_v2::SplitExecutor =
             serde_json::from_value(binding["executor"].clone()).unwrap();
         rpc.executor = ex.router.clone();
-        if prefix.is_some() || shared.is_some() {
-            if prefix.is_some() {
+        if dag.is_some() || prefix.is_some() || shared.is_some() {
+            if dag.is_some() {
+                shared_dag_executor = Some(ex);
+            } else if prefix.is_some() {
                 shared_prefix_executor = Some(ex);
             } else {
                 shared_suffix_executor = Some(ex);
@@ -157,7 +162,14 @@ async fn main() {
             .unwrap()
             .parse()
             .unwrap();
-        buy_amount = binding["cases"][if shared.is_some() { 0 } else { 2 }]["output"]
+        let output_case = if dag.is_some() {
+            1
+        } else if shared.is_some() {
+            0
+        } else {
+            2
+        };
+        buy_amount = binding["cases"][output_case]["output"]
             .as_str()
             .unwrap()
             .parse()
@@ -198,13 +210,15 @@ async fn main() {
     let max_fee = original_tx.gas_price.clone();
     let use_split_bank = split_executor.is_some()
         || shared_suffix_executor.is_some()
-        || shared_prefix_executor.is_some();
+        || shared_prefix_executor.is_some()
+        || shared_dag_executor.is_some();
     let mut bundle = LocalSimulationBundle {
         wrap_replay,
         approval_replay,
         split_executor,
         shared_suffix_executor,
         shared_prefix_executor,
+        shared_dag_executor,
         schema_version: 1,
         op_attributes_calldata: None,
         executor: Some(rpc.executor.clone()),
@@ -259,6 +273,7 @@ async fn main() {
             split_executor: None,
             shared_suffix_executor: None,
             shared_prefix_executor: None,
+            shared_dag_executor: None,
             schema_version: 1,
             fixture: source.fixture,
             executor: Some(executor.clone()),
@@ -339,6 +354,7 @@ async fn main() {
         .iter()
         .chain(bundle.shared_suffix_executor.iter())
         .chain(bundle.shared_prefix_executor.iter())
+        .chain(bundle.shared_dag_executor.iter())
     {
         config
             .config
@@ -350,6 +366,9 @@ async fn main() {
         config.config.routing.max_splits = 2;
         config.config.routing.split_parts = 2;
         config.config.api.quote_timeout_ms = 60000;
+    }
+    if dag.is_some() {
+        config.config.routing.max_hops = 4;
     }
     let request = json!({"chainKey":context.chain_key,"kind":"EXACT_IN",
         "sellToken":context.sell_token,"buyToken":context.buy_token,

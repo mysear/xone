@@ -340,12 +340,18 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 require(candidate['executionSupported'] == (mode != 'missing-executor')
                         and candidate['basisPlanHash'] == quote['planHash']
                         and candidate['candidateHash'] == digest([
-                            'xone-shared-v2-prefix/1', quote['planHash'], candidate['candidate']
-                        ]), 'prefix evidence or execution availability mismatch')
+                            f'xone-shared-v2-{flow}/1', quote['planHash'], candidate['candidate']
+                        ]), f'{flow} evidence or execution availability mismatch')
                 steps = candidate['candidate']['steps']
-                require(len(steps) == len(quote['routes']) + 1 and
-                        int(steps[0]['amountOut']) == sum(int(step['amountIn']) for step in steps[1:]),
-                        'shared prefix amount conservation')
+                if flow == 'prefix':
+                    require(len(steps) == len(quote['routes']) + 1 and
+                            int(steps[0]['amountOut']) == sum(int(step['amountIn']) for step in steps[1:]),
+                            'shared prefix amount conservation')
+                else:
+                    final = steps[-1]
+                    require(len(steps) == 5 and len(final['inputFromSteps']) == 2 and
+                            int(final['amountIn']) == sum(int(steps[i]['amountOut']) for i in final['inputFromSteps']),
+                            'shared DAG join amount conservation')
                 for path in (f"/v1/quotes/{quote['quoteId']}/simulate", f"/v1/quotes/{quote['quoteId']}/build"):
                     status, invalid = post(path, {candidate_field: candidate['candidateHash'],
                                                   'sharedSuffixCandidateHash': '0' * 64})
@@ -448,15 +454,16 @@ if __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
         for mode in ['budget', 'stale', 'missing-executor']:
             shared_flow_scenario(binary, bank, report, output / mode, mode)
         (output / 'report.json').write_text(json.dumps(dict(passed=True, scenarios=10)) + '\n')
-elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-prefix']:
+elif __name__ == '__main__' and sys.argv[1:2] in (['--shared-prefix'], ['--shared-dag']):
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])
     report = json.loads(bank.read_bytes())
+    flow = sys.argv[1].removeprefix('--shared-')
     for exact_out in (False, True):
         key = 'exact-out' if exact_out else 'exact-in'
-        shared_flow_scenario(binary, bank, report, output / key, flow='prefix', exact_out=exact_out)
+        shared_flow_scenario(binary, bank, report, output / key, flow=flow, exact_out=exact_out)
     if 'orderedExecutor' in report['binding']:
         for mode in ['budget', 'stale', 'missing-executor']:
-            shared_flow_scenario(binary, bank, report, output / mode, mode, flow='prefix', exact_out=True)
+            shared_flow_scenario(binary, bank, report, output / mode, mode, flow=flow, exact_out=True)
     (output / 'report.json').write_text(json.dumps(dict(
         passed=True, amount_modes=2, fee_comparison='orderedExecutor' in report['binding']
     )) + '\n')

@@ -33,14 +33,15 @@ use xone_simulation::{
     revm_backend::StateImage,
     worker::{
         executable_sha256, LocalSimulationBundle, SignedEvmTransaction, SingletonOrder,
-        WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedPrefix,
-        WorkerSharedSuffix, WorkerSingleton, WorkerSplit, MAX_WORKER_INPUT_BYTES,
-        MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
+        WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
+        WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit,
+        MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
     },
     worker_op::OpReceiptCommitment,
 };
 
 pub(crate) enum SharedCandidate {
+    Dag(String),
     Prefix(String),
     Suffix(String),
 }
@@ -48,6 +49,7 @@ pub(crate) enum SharedCandidate {
 impl SharedCandidate {
     pub(crate) fn response_field(&self) -> &'static str {
         match self {
+            Self::Dag(_) => "sharedDagCandidateHash",
             Self::Prefix(_) => "sharedPrefixCandidateHash",
             Self::Suffix(_) => "sharedSuffixCandidateHash",
         }
@@ -55,7 +57,7 @@ impl SharedCandidate {
 
     pub(crate) fn hash(&self) -> &str {
         match self {
-            Self::Prefix(hash) | Self::Suffix(hash) => hash,
+            Self::Dag(hash) | Self::Prefix(hash) | Self::Suffix(hash) => hash,
         }
     }
 }
@@ -312,7 +314,9 @@ impl PreparedExecution {
             })
             .unwrap_or(&request.fixture.execution_environment)
             .clone();
-        let template_bound = if let Some(shared) = &request.shared_prefix {
+        let template_bound = if let Some(shared) = &request.shared_dag {
+            Some(json!(shared.bound))
+        } else if let Some(shared) = &request.shared_prefix {
             Some(json!(shared.bound))
         } else if let Some(shared) = &request.shared_suffix {
             Some(json!(shared.bound))
@@ -350,30 +354,36 @@ impl PreparedExecution {
             &request.split,
             &request.shared_suffix,
             &request.shared_prefix,
+            &request.shared_dag,
         ) {
-            (Some(b), None, None, None, None) => Some((
+            (Some(b), None, None, None, None, None) => Some((
                 &b.plan.context,
                 &b.plan.allocation.sell_amount,
                 &b.transaction.to,
             )),
-            (None, Some(b), None, None, None) => Some((
+            (None, Some(b), None, None, None, None) => Some((
                 &b.plan.context,
                 &b.plan.allocation.required_input,
                 &b.transaction.to,
             )),
-            (None, None, Some(s), None, None) => {
+            (None, None, Some(s), None, None, None) => {
                 let (ctx, input) = match &s.bound.plan {
                     SplitPlan::ExactIn(p) => (&p.context, &p.allocation.sell_amount),
                     SplitPlan::ExactOut(p) => (&p.context, &p.allocation.required_input),
                 };
                 Some((ctx, input, &s.bound.transaction.to))
             }
-            (None, None, None, Some(shared), None) => Some((
+            (None, None, None, Some(shared), None, None) => Some((
                 shared.bound.context(),
                 &shared.bound.sell_amount,
                 &shared.bound.transaction.to,
             )),
-            (None, None, None, None, Some(shared)) => Some((
+            (None, None, None, None, Some(shared), None) => Some((
+                shared.bound.context(),
+                &shared.bound.sell_amount,
+                &shared.bound.transaction.to,
+            )),
+            (None, None, None, None, None, Some(shared)) => Some((
                 shared.bound.context(),
                 &shared.bound.sell_amount,
                 &shared.bound.transaction.to,
@@ -401,6 +411,12 @@ impl PreparedExecution {
                     .shared_prefix
                     .as_ref()
                     .map(|s| s.expected_executor.clone())
+            })
+            .or_else(|| {
+                request
+                    .shared_dag
+                    .as_ref()
+                    .map(|s| s.expected_executor.clone())
             });
         let mut singleton_commitment = None;
         let (binding_hash, transaction, executor, quote_kind) = if let Some(singleton) =
@@ -412,6 +428,7 @@ impl PreparedExecution {
                 || request.split.is_some()
                 || request.shared_suffix.is_some()
                 || request.shared_prefix.is_some()
+                || request.shared_dag.is_some()
                 || request.prepared.is_some()
                 || request.op_user.is_some()
                 || request.direct_wrap.is_some()
@@ -443,17 +460,20 @@ impl PreparedExecution {
                 request.split,
                 request.shared_suffix,
                 request.shared_prefix,
+                request.shared_dag,
             ) {
-                (Some(b), None, None, None, None) => {
+                (Some(b), None, None, None, None, None) => {
                     (b.binding_hash, b.transaction, json!(b.executor), "EXACT_IN")
                 }
-                (None, Some(b), None, None, None) => (
+                (None, Some(b), None, None, None, None) => (
                     b.binding_hash,
                     b.transaction,
                     json!(b.executor),
                     "EXACT_OUT",
                 ),
-                (None, None, Some(s), None, None) if request.prepared.is_none() && op.is_none() => {
+                (None, None, Some(s), None, None, None)
+                    if request.prepared.is_none() && op.is_none() =>
+                {
                     let kind = match s.bound.plan {
                         SplitPlan::ExactIn(_) => "EXACT_IN",
                         SplitPlan::ExactOut(_) => "EXACT_OUT",
@@ -465,7 +485,7 @@ impl PreparedExecution {
                         kind,
                     )
                 }
-                (None, None, None, Some(shared), None)
+                (None, None, None, Some(shared), None, None)
                     if request.prepared.is_none() && op.is_none() =>
                 {
                     (
@@ -478,7 +498,20 @@ impl PreparedExecution {
                         },
                     )
                 }
-                (None, None, None, None, Some(shared))
+                (None, None, None, None, Some(shared), None)
+                    if request.prepared.is_none() && op.is_none() =>
+                {
+                    (
+                        shared.bound.binding_hash,
+                        shared.bound.transaction,
+                        json!(shared.expected_executor.router),
+                        match &shared.bound.basis_plan {
+                            SplitPlan::ExactIn(_) => "EXACT_IN",
+                            SplitPlan::ExactOut(_) => "EXACT_OUT",
+                        },
+                    )
+                }
+                (None, None, None, None, None, Some(shared))
                     if request.prepared.is_none() && op.is_none() =>
                 {
                     (
@@ -632,6 +665,7 @@ impl LocalSimulation {
                 || bundle.split_executor.is_some()
                 || bundle.shared_suffix_executor.is_some()
                 || bundle.shared_prefix_executor.is_some()
+                || bundle.shared_dag_executor.is_some()
                 || bundle.wrap_replay.is_some()
                 || bundle.approval_replay.is_some()
                 || bundle.op_attributes_calldata.is_some()
@@ -651,6 +685,7 @@ impl LocalSimulation {
             .iter()
             .chain(bundle.shared_suffix_executor.iter())
             .chain(bundle.shared_prefix_executor.iter())
+            .chain(bundle.shared_dag_executor.iter())
         {
             let router = bundle
                 .executor
@@ -901,6 +936,57 @@ impl LocalSimulation {
                 })
     }
 
+    pub(crate) fn shared_dag_binding(
+        &self,
+        config: &ConfigSnapshot,
+        cached: &Selection,
+        candidate_hash: &str,
+    ) -> Result<Option<WorkerSharedDag>> {
+        let Some(executor) = &self.bundle.shared_dag_executor else {
+            return Ok(None);
+        };
+        let plan = match cached {
+            Selection::ExactIn(c) => SplitPlan::ExactIn(c.plan.clone()),
+            Selection::ExactOut(c) => SplitPlan::ExactOut(c.plan.clone()),
+        };
+        let bound = ordered_v2::shared_dag::bind(
+            &plan,
+            &cached.view().pools,
+            executor,
+            &config.config.simulation.allowed_targets,
+        )?;
+        if bound.candidate_hash != candidate_hash
+            || cached.response()["quality"]["sharedDag"]["candidateHash"].as_str()
+                != Some(candidate_hash)
+        {
+            return Err(err("EXECUTION_SHARED_DAG_HASH_MISMATCH"));
+        }
+        Ok(Some(WorkerSharedDag {
+            bound,
+            expected_executor: executor.clone(),
+        }))
+    }
+
+    pub(crate) fn supports_shared_dag(
+        &self,
+        config: &ConfigSnapshot,
+        selected: &Selection,
+    ) -> bool {
+        let anchor = &self.bundle.fixture.state_anchor;
+        let block = &selected.snapshot().block;
+        self.bundle.shared_dag_executor.is_some()
+            && anchor.chain_key == block.chain_key
+            && anchor.block_number == block.number_or_slot
+            && anchor.block_hash == block.hash
+            && anchor.parent_hash == block.parent_hash
+            && anchor.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
+            && selected.response()["quality"]["sharedDag"]["candidateHash"]
+                .as_str()
+                .is_some_and(|hash| {
+                    matches!(self.shared_dag_binding(config, selected, hash), Ok(Some(_)))
+                })
+    }
+
     pub(crate) fn price_identity(&self) -> Option<(&str, u64)> {
         self.valuation
             .as_ref()
@@ -1118,7 +1204,16 @@ impl LocalSimulation {
                         })?,
                 ),
             ),
-            None => (None, None),
+            _ => (None, None),
+        };
+        let shared_dag = if let Some(SharedCandidate::Dag(expected)) = shared_candidate {
+            Some(
+                self.shared_dag_binding(config, cached, expected)
+                    .map_err(|e| Failure::new(&e.0, "binding"))?
+                    .ok_or_else(|| Failure::new("EXECUTION_SHARED_DAG_UNAVAILABLE", "binding"))?,
+            )
+        } else {
+            None
         };
         let split = if shared_candidate.is_none() {
             self.split_binding(cached, allowed)
@@ -1246,7 +1341,7 @@ impl LocalSimulation {
             split,
             shared_suffix,
             shared_prefix,
-            shared_dag: None,
+            shared_dag,
             protocol: WORKER_PROTOCOL.into(),
             bound,
             exact_out_bound,

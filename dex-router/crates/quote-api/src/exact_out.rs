@@ -491,6 +491,13 @@ impl Api {
         {
             cached.response["quality"]["sharedPrefix"]["executionSupported"] = true.into();
         }
+        if cached.response["quality"]["sharedDag"].is_object()
+            && self.local_simulation.as_ref().is_some_and(|backend| {
+                backend.supports_shared_dag(&self.config, &cached.clone().into())
+            })
+        {
+            cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
+        }
         if let Some(backend) = verified_backend {
             let (verification, evidence) = self
                 .verify_quote(backend, cached.clone().into(), deadline)
