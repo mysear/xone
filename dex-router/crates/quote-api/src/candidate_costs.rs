@@ -65,6 +65,7 @@ impl Model {
             response: Value::Null,
             request_hash: String::new(),
             simulation_evidence: None,
+            shared_node_evidence: BTreeMap::new(),
             quote_verification_evidence: None,
             evm_preparation: None,
         });
@@ -80,6 +81,7 @@ impl Model {
             response: Value::Null,
             request_hash: String::new(),
             simulation_evidence: None,
+            shared_node_evidence: BTreeMap::new(),
             quote_verification_evidence: None,
             evm_preparation: None,
         });

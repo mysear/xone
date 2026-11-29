@@ -74,6 +74,7 @@ pub(super) struct ExactOutCached {
     pub(super) expires: u64,
     pub(super) request_hash: String,
     pub(super) simulation_evidence: Option<Value>,
+    pub(super) shared_node_evidence: BTreeMap<String, Value>,
     pub(super) quote_verification_evidence: Option<Value>,
     pub(super) evm_preparation: Option<evm_preparation::Prepared>,
 }
@@ -481,6 +482,7 @@ impl Api {
             expires,
             request_hash,
             simulation_evidence: None,
+            shared_node_evidence: BTreeMap::new(),
             quote_verification_evidence: None,
             evm_preparation: None,
         };
@@ -565,7 +567,7 @@ impl Api {
         let c = cache.get(id).ok_or_else(|| err("UNKNOWN_QUOTE"))?;
         Ok(
             json!({"quote": c.response, "execution_plan": c.plan, "expired": c.expires <= now_ms(),
-            "snapshot_valid": c.view.is_valid(), "price_current":self.check_quote_prices(&c.response).is_ok(), "simulation_evidence": c.simulation_evidence, "quote_verification_evidence": c.quote_verification_evidence}),
+            "snapshot_valid": c.view.is_valid(), "price_current":self.check_quote_prices(&c.response).is_ok(), "simulation_evidence": c.simulation_evidence, "quote_verification_evidence": c.quote_verification_evidence, "shared_node_evidence": c.shared_node_evidence}),
         )
     }
 }

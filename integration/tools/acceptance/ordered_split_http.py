@@ -395,8 +395,9 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 time.sleep(.05)
             info = json.loads(info_path.read_bytes())
 
-            def post(path, body):
-                request = urllib.request.Request(info['api'] + path, data=json.dumps(body).encode(),
+            def post(path, body=None):
+                data = None if body is None else json.dumps(body).encode()
+                request = urllib.request.Request(info['api'] + path, data=data,
                     headers={'Authorization': 'Bearer ' + info['token'], 'Content-Type': 'application/json'})
                 try:
                     with opener.open(request, timeout=65) as response:
@@ -590,6 +591,13 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     for selected in requests:
                         status, invalid = post(destination, selected | {'checkEvmSimulation': True})
                         require(status == 409 and invalid['error'] == 'EVM_NODE_SIMULATION_REORGED', str(invalid))
+            if node:
+                status, evidence = post(f"/internal/quotes/{quote['quoteId']}/evidence")
+                require(status == 200 and evidence['shared_node_evidence'] == {
+                    candidate['candidateHash']: dict(kind=quality_field, simulationEvidenceHash=digest(checked),
+                                                     transactionCommitment=digest(checked['transaction']),
+                                                     nodeSimulation=observed)
+                }, str(evidence))
             (output / 'quote.json').write_text(json.dumps(quote) + '\n')
             (output / 'simulation.json').write_text(json.dumps(replay) + '\n')
             (output / 'build.json').write_text(json.dumps(built) + '\n')

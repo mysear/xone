@@ -234,6 +234,7 @@ struct Cached {
     expires: u64,
     request_hash: String,
     simulation_evidence: Option<Value>,
+    shared_node_evidence: BTreeMap<String, Value>,
     quote_verification_evidence: Option<Value>,
     evm_preparation: Option<evm_preparation::Prepared>,
 }
@@ -784,6 +785,7 @@ impl Api {
             expires,
             request_hash,
             simulation_evidence: None,
+            shared_node_evidence: BTreeMap::new(),
             quote_verification_evidence: None,
             evm_preparation: None,
         };
@@ -1949,25 +1951,50 @@ async fn run_simulation(
         }
     }
 }
-fn is_shared_simulation(response: &Value, quote: &Value) -> std::result::Result<bool, HttpError> {
-    if let Some(candidate) = response.get("sharedDagCandidateHash") {
-        if quote["quality"]["sharedDag"]["candidateHash"] != *candidate {
-            return Err(failure(err("EXECUTION_SHARED_DAG_HASH_MISMATCH")));
+fn record_simulation_evidence(
+    response: &Value,
+    quote: &Value,
+    baseline: &mut Option<Value>,
+    shared: &mut BTreeMap<String, Value>,
+) -> std::result::Result<(), HttpError> {
+    for (field, candidate_kind, mismatch) in [
+        (
+            "sharedDagCandidateHash",
+            "sharedDag",
+            "EXECUTION_SHARED_DAG_HASH_MISMATCH",
+        ),
+        (
+            "sharedPrefixCandidateHash",
+            "sharedPrefix",
+            "EXECUTION_SHARED_PREFIX_HASH_MISMATCH",
+        ),
+        (
+            "sharedSuffixCandidateHash",
+            "sharedSuffix",
+            "EXECUTION_SHARED_SUFFIX_HASH_MISMATCH",
+        ),
+    ] {
+        if let Some(candidate) = response.get(field) {
+            let hash = candidate.as_str().ok_or_else(|| failure(err(mismatch)))?;
+            if quote["quality"][candidate_kind]["candidateHash"] != *candidate {
+                return Err(failure(err(mismatch)));
+            }
+            if let Some(node) = response.get("nodeSimulation") {
+                shared.insert(
+                    hash.to_owned(),
+                    json!({
+                        "kind": candidate_kind,
+                        "simulationEvidenceHash": xone_domain::hash(response).map_err(failure)?,
+                        "transactionCommitment": xone_domain::hash(&response["transaction"]).map_err(failure)?,
+                        "nodeSimulation": node,
+                    }),
+                );
+            }
+            return Ok(());
         }
-        Ok(true)
-    } else if let Some(candidate) = response.get("sharedPrefixCandidateHash") {
-        if quote["quality"]["sharedPrefix"]["candidateHash"] != *candidate {
-            return Err(failure(err("EXECUTION_SHARED_PREFIX_HASH_MISMATCH")));
-        }
-        Ok(true)
-    } else if let Some(candidate) = response.get("sharedSuffixCandidateHash") {
-        if quote["quality"]["sharedSuffix"]["candidateHash"] != *candidate {
-            return Err(failure(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")));
-        }
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    *baseline = Some(response.clone());
+    Ok(())
 }
 
 fn publish_simulation(
@@ -2004,9 +2031,12 @@ fn publish_simulation(
                 return Err(failure(err("EVM_PREPARATION_REPLACED")));
             }
         }
-        if !is_shared_simulation(&response, &current.response)? {
-            current.simulation_evidence = Some(response.clone());
-        }
+        record_simulation_evidence(
+            &response,
+            &current.response,
+            &mut current.simulation_evidence,
+            &mut current.shared_node_evidence,
+        )?;
     }
     if response["verification"]["success"] == true {
         api.metrics
@@ -2056,9 +2086,12 @@ fn publish_exact_out_simulation(
                 return Err(failure(err("EVM_PREPARATION_REPLACED")));
             }
         }
-        if !is_shared_simulation(&response, &current.response)? {
-            current.simulation_evidence = Some(response.clone());
-        }
+        record_simulation_evidence(
+            &response,
+            &current.response,
+            &mut current.simulation_evidence,
+            &mut current.shared_node_evidence,
+        )?;
     }
     if response["verification"]["success"] == true {
         api.metrics
@@ -2082,7 +2115,7 @@ async fn evidence(
         let cache = api.cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
         if let Some(cached) = cache.get(&id) {
             return Ok(Json(
-                json!({"quote":cached.response,"execution_plan":cached.plan,"expired":cached.expires<=now_ms(),"snapshot_valid":cached.view.is_valid(),"price_current":api.check_quote_prices(&cached.response).is_ok(),"simulation_evidence":cached.simulation_evidence,"quote_verification_evidence":cached.quote_verification_evidence}),
+                json!({"quote":cached.response,"execution_plan":cached.plan,"expired":cached.expires<=now_ms(),"snapshot_valid":cached.view.is_valid(),"price_current":api.check_quote_prices(&cached.response).is_ok(),"simulation_evidence":cached.simulation_evidence,"quote_verification_evidence":cached.quote_verification_evidence,"shared_node_evidence":cached.shared_node_evidence}),
             ));
         }
     }
