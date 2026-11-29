@@ -49,7 +49,8 @@ type rpcResponse struct {
 	ID      int             `json:"id"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
-		Code int `json:"code"`
+		Code    int    `json:"code"`
+		Message string `json:"message"`
 	} `json:"error"`
 }
 
@@ -109,6 +110,10 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_INVALID_ENVELOPE")
 	}
 	if response.Error != nil {
+		// dRPC's public gateway can report throttling in a successful HTTP response.
+		if response.Error.Code == 15 && response.Error.Message == "You reached Public endpoint rate limit, please upgrade to paid plan" {
+			return &CallError{Class: RateLimited, Code: "RPC_ERROR_15"}
+		}
 		return fmt.Errorf("RPC_ERROR_%d", response.Error.Code)
 	}
 	if len(response.Result) == 0 || string(response.Result) == "null" {

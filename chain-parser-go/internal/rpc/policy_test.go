@@ -72,6 +72,8 @@ func TestRetryClassificationAndRateBudget(t *testing.T) {
 		{`{"jsonrpc":"2.0","id":1,"error":{"code":-32602}}`, InvalidRequest, 1},
 		{`{"jsonrpc":"2.0","id":1,"error":{"code":-32601}}`, Unsupported, 1},
 		{`{"jsonrpc":"2.0","id":1,"error":{"code":-32005}}`, RateLimited, 3},
+		{`{"jsonrpc":"2.0","id":1,"error":{"code":15,"message":"You reached Public endpoint rate limit, please upgrade to paid plan"}}`, RateLimited, 3},
+		{`{"jsonrpc":"2.0","id":1,"error":{"code":15}}`, Unavailable, 1},
 		{`{"jsonrpc":"2.0","id":1,"result":null}`, Unavailable, 1},
 	} {
 		t.Run(string(tc.class), func(t *testing.T) {
@@ -225,6 +227,10 @@ func TestVerifyIdentityRetriesRateLimitedEndpointWithinPolicy(t *testing.T) {
 			return
 		}
 		if attempt == 1 {
+			if request.Method == "eth_chainId" {
+				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":15,"message":"You reached Public endpoint rate limit, please upgrade to paid plan"}}`)
+				return
+			}
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}

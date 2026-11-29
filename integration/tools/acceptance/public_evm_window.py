@@ -121,6 +121,7 @@ def config_for(target):
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
     if chain['key'] == 'evm:8453':
+        chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000)
         # Both configured Base sources accept two fixed-hash calls per batch.
         # Keep the long-window limit within the smaller source's batch budget.
         for pool in chain['pools']:
