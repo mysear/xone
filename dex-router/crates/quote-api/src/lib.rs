@@ -776,6 +776,13 @@ impl Api {
             quote_verification_evidence: None,
             evm_preparation: None,
         };
+        if cached.response["quality"]["sharedPrefix"].is_object()
+            && self.local_simulation.as_ref().is_some_and(|backend| {
+                backend.supports_shared_prefix(&self.config, &cached.clone().into())
+            })
+        {
+            cached.response["quality"]["sharedPrefix"]["executionSupported"] = true.into();
+        }
         if let Some(backend) = verified_backend {
             let (verification, evidence) = self
                 .verify_quote(backend, cached.clone().into(), deadline)
@@ -1438,6 +1445,8 @@ fn shared_prefix_evidence(
 struct BuildRequest {
     #[serde(default, rename = "sharedSuffixCandidateHash")]
     shared_suffix_candidate_hash: Option<String>,
+    #[serde(default, rename = "sharedPrefixCandidateHash")]
+    shared_prefix_candidate_hash: Option<String>,
 }
 
 async fn build_transaction(
@@ -1452,16 +1461,27 @@ async fn build_transaction(
     api.rate_limit().map_err(failure)?;
     let request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
-    if let Some(candidate) = request.shared_suffix_candidate_hash {
-        if !valid_candidate_hash(&candidate) {
-            return Err(failure(err("INVALID_BUILD_REQUEST")));
-        }
+    if !valid_shared_candidate_request(
+        request.shared_prefix_candidate_hash.as_deref(),
+        request.shared_suffix_candidate_hash.as_deref(),
+    ) {
+        return Err(failure(err("INVALID_BUILD_REQUEST")));
+    }
+    if request.shared_prefix_candidate_hash.is_some()
+        || request.shared_suffix_candidate_hash.is_some()
+    {
+        let field = if request.shared_prefix_candidate_hash.is_some() {
+            "sharedPrefixCandidateHash"
+        } else {
+            "sharedSuffixCandidateHash"
+        };
         let Json(evidence) = run_simulation(
             &api,
             &id,
             deadline,
             SimulationRequest {
-                shared_suffix_candidate_hash: Some(candidate),
+                shared_suffix_candidate_hash: request.shared_suffix_candidate_hash,
+                shared_prefix_candidate_hash: request.shared_prefix_candidate_hash,
                 ..Default::default()
             },
         )
@@ -1474,7 +1494,6 @@ async fn build_transaction(
         let mut response = json!({
             "quoteId": evidence["quoteId"], "quoteViewId": evidence["quoteViewId"],
             "planHash": evidence["planHash"], "snapshotRef": evidence["snapshotRef"],
-            "sharedSuffixCandidateHash": evidence["sharedSuffixCandidateHash"],
             "bindingHash": evidence["bindingHash"], "bundleHash": evidence["bundleHash"],
             "simulationEvidenceHash": xone_domain::hash(&evidence).map_err(failure)?,
             "transaction": evidence["transaction"],
@@ -1483,6 +1502,7 @@ async fn build_transaction(
             "blockers": ["LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED"],
             "requiresSignature": true, "signed": false, "submitted": false,
         });
+        response[field] = evidence[field].clone();
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
         return Ok(Json(response));
     }
@@ -1620,6 +1640,16 @@ struct SimulationRequest {
     check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
     shared_suffix_candidate_hash: Option<String>,
+    #[serde(default, rename = "sharedPrefixCandidateHash")]
+    shared_prefix_candidate_hash: Option<String>,
+}
+
+fn valid_shared_candidate_request(prefix: Option<&str>, suffix: Option<&str>) -> bool {
+    match (prefix, suffix) {
+        (None, None) => true,
+        (Some(hash), None) | (None, Some(hash)) => valid_candidate_hash(hash),
+        (Some(_), Some(_)) => false,
+    }
 }
 
 fn valid_candidate_hash(candidate: &str) -> bool {
@@ -1676,16 +1706,16 @@ async fn simulate_transaction(
             && (simulation_request.check_evm_receipt
                 || simulation_request.signed_evm_transaction.is_some()
                 || simulation_request.signed_op_transaction.is_some())
-        || simulation_request
-            .shared_suffix_candidate_hash
-            .as_ref()
-            .is_some_and(|candidate| {
-                !valid_candidate_hash(candidate)
-                    || simulation_request.check_evm_receipt
-                    || simulation_request.check_evm_simulation
-                    || simulation_request.signed_evm_transaction.is_some()
-                    || simulation_request.signed_op_transaction.is_some()
-            })
+        || !valid_shared_candidate_request(
+            simulation_request.shared_prefix_candidate_hash.as_deref(),
+            simulation_request.shared_suffix_candidate_hash.as_deref(),
+        )
+        || (simulation_request.shared_prefix_candidate_hash.is_some()
+            || simulation_request.shared_suffix_candidate_hash.is_some())
+            && (simulation_request.check_evm_receipt
+                || simulation_request.check_evm_simulation
+                || simulation_request.signed_evm_transaction.is_some()
+                || simulation_request.signed_op_transaction.is_some())
     {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
@@ -1739,17 +1769,22 @@ async fn run_simulation(
     let native_backend = simulation_request
         .check_evm_simulation
         .then(|| backend.clone());
-    let executed = if let Some(candidate) = simulation_request.shared_suffix_candidate_hash {
+    let shared_candidate = simulation_request
+        .shared_prefix_candidate_hash
+        .map(local_simulation::SharedCandidate::Prefix)
+        .or_else(|| {
+            simulation_request
+                .shared_suffix_candidate_hash
+                .map(local_simulation::SharedCandidate::Suffix)
+        });
+    let executed = if let Some(candidate) = shared_candidate {
+        let field = candidate.response_field();
+        let digest = candidate.hash().to_owned();
         backend
-            .execute_shared_suffix(
-                api.config.clone(),
-                cached.clone(),
-                deadline,
-                candidate.clone(),
-            )
+            .execute_shared(api.config.clone(), cached.clone(), deadline, candidate)
             .await
             .map(|mut response| {
-                response["sharedSuffixCandidateHash"] = candidate.into();
+                response[field] = digest.into();
                 response
             })
     } else if let Some(signed) = simulation_request.signed_evm_transaction {
@@ -1820,6 +1855,22 @@ async fn run_simulation(
         }
     }
 }
+fn is_shared_simulation(response: &Value, quote: &Value) -> std::result::Result<bool, HttpError> {
+    if let Some(candidate) = response.get("sharedPrefixCandidateHash") {
+        if quote["quality"]["sharedPrefix"]["candidateHash"] != *candidate {
+            return Err(failure(err("EXECUTION_SHARED_PREFIX_HASH_MISMATCH")));
+        }
+        Ok(true)
+    } else if let Some(candidate) = response.get("sharedSuffixCandidateHash") {
+        if quote["quality"]["sharedSuffix"]["candidateHash"] != *candidate {
+            return Err(failure(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")));
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 fn publish_simulation(
     api: &Api,
     id: &str,
@@ -1854,11 +1905,7 @@ fn publish_simulation(
                 return Err(failure(err("EVM_PREPARATION_REPLACED")));
             }
         }
-        if let Some(candidate) = response.get("sharedSuffixCandidateHash") {
-            if current.response["quality"]["sharedSuffix"]["candidateHash"] != *candidate {
-                return Err(failure(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")));
-            }
-        } else {
+        if !is_shared_simulation(&response, &current.response)? {
             current.simulation_evidence = Some(response.clone());
         }
     }
@@ -1910,11 +1957,7 @@ fn publish_exact_out_simulation(
                 return Err(failure(err("EVM_PREPARATION_REPLACED")));
             }
         }
-        if let Some(candidate) = response.get("sharedSuffixCandidateHash") {
-            if current.response["quality"]["sharedSuffix"]["candidateHash"] != *candidate {
-                return Err(failure(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")));
-            }
-        } else {
+        if !is_shared_simulation(&response, &current.response)? {
             current.simulation_evidence = Some(response.clone());
         }
     }

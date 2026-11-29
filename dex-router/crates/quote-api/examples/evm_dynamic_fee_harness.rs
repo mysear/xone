@@ -59,11 +59,14 @@ async fn main() {
     }
     let mut split_executor = None;
     let mut shared_suffix_executor = None;
+    let mut shared_prefix_executor = None;
     let mut approval_replay = None;
     let mut wrap_replay = None;
     let shared = std::env::var("XONE_SHARED_SUFFIX_BANK").ok();
-    if let Some(path) = shared
+    let prefix = std::env::var("XONE_SHARED_PREFIX_BANK").ok();
+    if let Some(path) = prefix
         .clone()
+        .or_else(|| shared.clone())
         .or_else(|| std::env::var("XONE_SPLIT_BANK").ok())
     {
         let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -122,7 +125,9 @@ async fn main() {
         let ex: xone_execution_plan::ordered_v2::SplitExecutor =
             serde_json::from_value(binding["executor"].clone()).unwrap();
         rpc.executor = ex.router.clone();
-        if shared.is_some() {
+        if prefix.is_some() {
+            shared_prefix_executor = Some(ex);
+        } else if shared.is_some() {
             shared_suffix_executor = Some(ex);
             if let Some(ordered) = binding.get("orderedExecutor") {
                 split_executor = Some(serde_json::from_value(ordered.clone()).unwrap());
@@ -189,12 +194,15 @@ async fn main() {
         rpc_task = Some(task);
     }
     let max_fee = original_tx.gas_price.clone();
-    let use_split_bank = split_executor.is_some() || shared_suffix_executor.is_some();
+    let use_split_bank = split_executor.is_some()
+        || shared_suffix_executor.is_some()
+        || shared_prefix_executor.is_some();
     let mut bundle = LocalSimulationBundle {
         wrap_replay,
         approval_replay,
         split_executor,
         shared_suffix_executor,
+        shared_prefix_executor,
         schema_version: 1,
         op_attributes_calldata: None,
         executor: Some(rpc.executor.clone()),
@@ -248,6 +256,7 @@ async fn main() {
             approval_replay: None,
             split_executor: None,
             shared_suffix_executor: None,
+            shared_prefix_executor: None,
             schema_version: 1,
             fixture: source.fixture,
             executor: Some(executor.clone()),
@@ -324,6 +333,7 @@ async fn main() {
         .split_executor
         .iter()
         .chain(bundle.shared_suffix_executor.iter())
+        .chain(bundle.shared_prefix_executor.iter())
     {
         config
             .config

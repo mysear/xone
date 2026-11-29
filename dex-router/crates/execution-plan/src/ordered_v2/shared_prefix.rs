@@ -1,5 +1,5 @@
 use super::{addr_word, append_path, small, transaction, SplitExecutor, SplitPlan};
-use crate::{exact_out::maximum_input, minimum_output, Transaction};
+use crate::{exact_out::maximum_input, minimum_output, Context, Transaction};
 use serde::{Deserialize, Serialize};
 use xone_domain::{err, hash, Amount, Pool, Result};
 use xone_optimizer::shared_v2::{quote_prefix, quote_prefix_exact_out, PREFIX_CANDIDATE_VERSION};
@@ -21,6 +21,15 @@ pub struct BoundSharedPrefix {
     pub candidate_hash: String,
     pub pool_state_hash: String,
     pub binding_hash: String,
+}
+
+impl BoundSharedPrefix {
+    pub fn context(&self) -> &Context {
+        match &self.basis_plan {
+            SplitPlan::ExactIn(plan) => &plan.context,
+            SplitPlan::ExactOut(plan) => &plan.context,
+        }
+    }
 }
 
 pub fn bind(

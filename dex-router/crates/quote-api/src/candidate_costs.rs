@@ -275,11 +275,11 @@ pub(crate) async fn compare_shared_suffix(
     );
     let shared = match backend
         .clone()
-        .execute_shared_suffix(
+        .execute_shared(
             config.clone(),
             selected.clone(),
             execution_deadline,
-            candidate_hash.into(),
+            crate::local_simulation::SharedCandidate::Suffix(candidate_hash.into()),
         )
         .await
     {

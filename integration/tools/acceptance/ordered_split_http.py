@@ -289,11 +289,14 @@ def audit_approval(rows, bank, mode, exact, quote, selected):
     require(selected is not None and quote['costs']['approvalNative'] == selected['costs']['approvalNative'], 'selected approval disclosure')
 
 
-def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
+def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None):
     output.mkdir(parents=True)
     info_path = output / 'ready.json'
     env = {key: value for key, value in os.environ.items() if not key.startswith('XONE_')}
-    env['XONE_SHARED_SUFFIX_BANK'] = str(bank)
+    env[f'XONE_SHARED_{flow.upper()}_BANK'] = str(bank)
+    quality_field = 'shared' + flow.title()
+    candidate_field = quality_field + 'CandidateHash'
+    mismatch = f'EXECUTION_SHARED_{flow.upper()}_HASH_MISMATCH'
     ttl_ms = 10000
     compare = 'orderedExecutor' in report['binding']
     if compare:
@@ -312,7 +315,7 @@ def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
         try:
             start = time.monotonic()
             while not info_path.is_file():
-                require(process.poll() is None and time.monotonic() - start < 30, 'shared suffix startup')
+                require(process.poll() is None and time.monotonic() - start < 30, f'shared {flow} startup')
                 time.sleep(.05)
             info = json.loads(info_path.read_bytes())
 
@@ -325,12 +328,29 @@ def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
                 except urllib.error.HTTPError as error:
                     return error.code, json.load(error)
 
-            exact_out = report['binding']['cases'][0]['exactOut']
+            if exact_out is None:
+                exact_out = report['binding']['cases'][0]['exactOut']
             endpoint, key = ('quote-exact-out', 'exactOutRequest') if exact_out else ('quote', 'request')
             status, quote = post('/v1/' + endpoint, info[key])
             require(status == 200, str(quote))
-            audit_shared_suffix(quote, report['binding']['pools'], exact_out)
-            candidate = quote['quality']['sharedSuffix']
+            candidate = quote['quality'][quality_field]
+            if flow == 'suffix':
+                audit_shared_suffix(quote, report['binding']['pools'], exact_out)
+            else:
+                require(candidate['executionSupported']
+                        and candidate['basisPlanHash'] == quote['planHash']
+                        and candidate['candidateHash'] == digest([
+                            'xone-shared-v2-prefix/1', quote['planHash'], candidate['candidate']
+                        ]), 'prefix evidence or execution availability mismatch')
+                steps = candidate['candidate']['steps']
+                require(len(steps) == len(quote['routes']) + 1 and
+                        int(steps[0]['amountOut']) == sum(int(step['amountIn']) for step in steps[1:]),
+                        'shared prefix amount conservation')
+                for path in (f"/v1/quotes/{quote['quoteId']}/simulate", f"/v1/quotes/{quote['quoteId']}/build"):
+                    status, invalid = post(path, {candidate_field: candidate['candidateHash'],
+                                                  'sharedSuffixCandidateHash': '0' * 64})
+                    expected_error = 'INVALID_BUILD_REQUEST' if path.endswith('/build') else 'INVALID_SIMULATION_REQUEST'
+                    require(status == 400 and invalid['error'] == expected_error, str(invalid))
             if compare:
                 ranking = quote['quality']['costRanking']
                 comparison = ranking['sharedSuffixComparison']
@@ -369,11 +389,11 @@ def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
                              if (shared_objective < ordered_objective) == exact_out else 'ORDERED_SPLIT')
                 require(comparison['preferred'] == preferred, 'candidate comparison did not select the best objective')
             path = f"/v1/quotes/{quote['quoteId']}/simulate"
-            status, replay = post(path, {'sharedSuffixCandidateHash': candidate['candidateHash']})
+            status, replay = post(path, {candidate_field: candidate['candidateHash']})
             require(status == 200 and replay['verification']['success'], str(replay))
             outcome = replay['outcome']
             require(replay['planHash'] == quote['planHash']
-                    and replay['sharedSuffixCandidateHash'] == candidate['candidateHash']
+                    and replay[candidate_field] == candidate['candidateHash']
                     and replay['transaction']['to'] == report['binding']['executor']['target']
                     and outcome['actual_buy_amount'] == candidate['candidate']['buyAmount']
                     and outcome['actual_input_consumed'] == candidate['candidate']['sellAmount'],
@@ -386,14 +406,14 @@ def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
             require(replay['authority'] == 'PROVIDED_LOCAL_STATE' and not replay['verified']
                     and replay['costs']['callerApproval']['status'] == 'SUFFICIENT',
                     'candidate evidence scope or allowance')
-            status, invalid = post(path, {'sharedSuffixCandidateHash': '0' * 64})
-            require(status == 422 and invalid['error'] == 'EXECUTION_SHARED_SUFFIX_HASH_MISMATCH',
+            status, invalid = post(path, {candidate_field: '0' * 64})
+            require(status == 422 and invalid['error'] == mismatch,
                     str(invalid))
             build_path = f"/v1/quotes/{quote['quoteId']}/build"
-            build_request = {'sharedSuffixCandidateHash': candidate['candidateHash']}
+            build_request = {candidate_field: candidate['candidateHash']}
             status, built = post(build_path, build_request)
             require(status == 200, str(built))
-            for field in ('quoteId', 'quoteViewId', 'planHash', 'snapshotRef', 'sharedSuffixCandidateHash',
+            for field in ('quoteId', 'quoteViewId', 'planHash', 'snapshotRef', candidate_field,
                           'bindingHash', 'bundleHash', 'transaction', 'transactionContext', 'costs', 'authority'):
                 require(built[field] == replay[field], 'build evidence mismatch for ' + field)
             require(built['requiresSignature'] and not any(built[key] for key in ('signed', 'submitted', 'ready', 'verified')),
@@ -401,8 +421,8 @@ def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
             require(built['simulationEvidenceHash'] == digest(replay) and
                     built['buildHash'] == digest({key: value for key, value in built.items() if key != 'buildHash'}),
                     'build or simulation evidence hash mismatch')
-            status, invalid = post(build_path, {'sharedSuffixCandidateHash': '0' * 64})
-            require(status == 422 and invalid['error'] == 'EXECUTION_SHARED_SUFFIX_HASH_MISMATCH', str(invalid))
+            status, invalid = post(build_path, {candidate_field: '0' * 64})
+            require(status == 422 and invalid['error'] == mismatch, str(invalid))
             status, invalid = post(build_path, {})
             default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
             require(status == 422 and invalid['error'] == default_error, str(invalid))
@@ -422,11 +442,18 @@ def shared_suffix_scenario(binary, bank, report, output, mode='priced'):
 if __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])
     report = json.loads(bank.read_bytes())
-    shared_suffix_scenario(binary, bank, report, output)
+    shared_flow_scenario(binary, bank, report, output)
     if 'orderedExecutor' in report['binding']:
         for mode in ['budget', 'stale', 'missing-executor']:
-            shared_suffix_scenario(binary, bank, report, output / mode, mode)
+            shared_flow_scenario(binary, bank, report, output / mode, mode)
         (output / 'report.json').write_text(json.dumps(dict(passed=True, scenarios=10)) + '\n')
+elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-prefix']:
+    binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])
+    report = json.loads(bank.read_bytes())
+    for exact_out in (False, True):
+        key = 'exact-out' if exact_out else 'exact-in'
+        shared_flow_scenario(binary, bank, report, output / key, flow='prefix', exact_out=exact_out)
+    (output / 'report.json').write_text(json.dumps(dict(passed=True, amount_modes=2)) + '\n')
 elif __name__ == '__main__':
     wrapping = sys.argv[1:2] == ['--wrap']
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:] if wrapping else sys.argv[1:])

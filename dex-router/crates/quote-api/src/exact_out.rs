@@ -472,6 +472,13 @@ impl Api {
             quote_verification_evidence: None,
             evm_preparation: None,
         };
+        if cached.response["quality"]["sharedPrefix"].is_object()
+            && self.local_simulation.as_ref().is_some_and(|backend| {
+                backend.supports_shared_prefix(&self.config, &cached.clone().into())
+            })
+        {
+            cached.response["quality"]["sharedPrefix"]["executionSupported"] = true.into();
+        }
         if let Some(backend) = verified_backend {
             let (verification, evidence) = self
                 .verify_quote(backend, cached.clone().into(), deadline)

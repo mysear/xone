@@ -33,12 +33,32 @@ use xone_simulation::{
     revm_backend::StateImage,
     worker::{
         executable_sha256, LocalSimulationBundle, SignedEvmTransaction, SingletonOrder,
-        WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedSuffix,
-        WorkerSingleton, WorkerSplit, MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES,
-        WORKER_PROTOCOL,
+        WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedPrefix,
+        WorkerSharedSuffix, WorkerSingleton, WorkerSplit, MAX_WORKER_INPUT_BYTES,
+        MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
     },
     worker_op::OpReceiptCommitment,
 };
+
+pub(crate) enum SharedCandidate {
+    Prefix(String),
+    Suffix(String),
+}
+
+impl SharedCandidate {
+    pub(crate) fn response_field(&self) -> &'static str {
+        match self {
+            Self::Prefix(_) => "sharedPrefixCandidateHash",
+            Self::Suffix(_) => "sharedSuffixCandidateHash",
+        }
+    }
+
+    pub(crate) fn hash(&self) -> &str {
+        match self {
+            Self::Prefix(hash) | Self::Suffix(hash) => hash,
+        }
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -292,7 +312,9 @@ impl PreparedExecution {
             })
             .unwrap_or(&request.fixture.execution_environment)
             .clone();
-        let template_bound = if let Some(shared) = &request.shared_suffix {
+        let template_bound = if let Some(shared) = &request.shared_prefix {
+            Some(json!(shared.bound))
+        } else if let Some(shared) = &request.shared_suffix {
             Some(json!(shared.bound))
         } else if let Some(s) = &request.split {
             Some(
@@ -327,25 +349,31 @@ impl PreparedExecution {
             &request.exact_out_bound,
             &request.split,
             &request.shared_suffix,
+            &request.shared_prefix,
         ) {
-            (Some(b), None, None, None) => Some((
+            (Some(b), None, None, None, None) => Some((
                 &b.plan.context,
                 &b.plan.allocation.sell_amount,
                 &b.transaction.to,
             )),
-            (None, Some(b), None, None) => Some((
+            (None, Some(b), None, None, None) => Some((
                 &b.plan.context,
                 &b.plan.allocation.required_input,
                 &b.transaction.to,
             )),
-            (None, None, Some(s), None) => {
+            (None, None, Some(s), None, None) => {
                 let (ctx, input) = match &s.bound.plan {
                     SplitPlan::ExactIn(p) => (&p.context, &p.allocation.sell_amount),
                     SplitPlan::ExactOut(p) => (&p.context, &p.allocation.required_input),
                 };
                 Some((ctx, input, &s.bound.transaction.to))
             }
-            (None, None, None, Some(shared)) => Some((
+            (None, None, None, Some(shared), None) => Some((
+                shared.bound.context(),
+                &shared.bound.sell_amount,
+                &shared.bound.transaction.to,
+            )),
+            (None, None, None, None, Some(shared)) => Some((
                 shared.bound.context(),
                 &shared.bound.sell_amount,
                 &shared.bound.transaction.to,
@@ -367,6 +395,12 @@ impl PreparedExecution {
                     .shared_suffix
                     .as_ref()
                     .map(|s| s.expected_executor.clone())
+            })
+            .or_else(|| {
+                request
+                    .shared_prefix
+                    .as_ref()
+                    .map(|s| s.expected_executor.clone())
             });
         let mut singleton_commitment = None;
         let (binding_hash, transaction, executor, quote_kind) = if let Some(singleton) =
@@ -377,6 +411,7 @@ impl PreparedExecution {
                 || request.exact_out_bound.is_some()
                 || request.split.is_some()
                 || request.shared_suffix.is_some()
+                || request.shared_prefix.is_some()
                 || request.prepared.is_some()
                 || request.op_user.is_some()
                 || request.direct_wrap.is_some()
@@ -407,17 +442,18 @@ impl PreparedExecution {
                 request.exact_out_bound,
                 request.split,
                 request.shared_suffix,
+                request.shared_prefix,
             ) {
-                (Some(b), None, None, None) => {
+                (Some(b), None, None, None, None) => {
                     (b.binding_hash, b.transaction, json!(b.executor), "EXACT_IN")
                 }
-                (None, Some(b), None, None) => (
+                (None, Some(b), None, None, None) => (
                     b.binding_hash,
                     b.transaction,
                     json!(b.executor),
                     "EXACT_OUT",
                 ),
-                (None, None, Some(s), None) if request.prepared.is_none() && op.is_none() => {
+                (None, None, Some(s), None, None) if request.prepared.is_none() && op.is_none() => {
                     let kind = match s.bound.plan {
                         SplitPlan::ExactIn(_) => "EXACT_IN",
                         SplitPlan::ExactOut(_) => "EXACT_OUT",
@@ -429,15 +465,32 @@ impl PreparedExecution {
                         kind,
                     )
                 }
-                (None, None, None, Some(shared)) if request.prepared.is_none() && op.is_none() => (
-                    shared.bound.binding_hash,
-                    shared.bound.transaction,
-                    json!(shared.expected_executor.router),
-                    match &shared.bound.basis_plan {
-                        SplitPlan::ExactIn(_) => "EXACT_IN",
-                        SplitPlan::ExactOut(_) => "EXACT_OUT",
-                    },
-                ),
+                (None, None, None, Some(shared), None)
+                    if request.prepared.is_none() && op.is_none() =>
+                {
+                    (
+                        shared.bound.binding_hash,
+                        shared.bound.transaction,
+                        json!(shared.expected_executor.router),
+                        match &shared.bound.basis_plan {
+                            SplitPlan::ExactIn(_) => "EXACT_IN",
+                            SplitPlan::ExactOut(_) => "EXACT_OUT",
+                        },
+                    )
+                }
+                (None, None, None, None, Some(shared))
+                    if request.prepared.is_none() && op.is_none() =>
+                {
+                    (
+                        shared.bound.binding_hash,
+                        shared.bound.transaction,
+                        json!(shared.expected_executor.router),
+                        match &shared.bound.basis_plan {
+                            SplitPlan::ExactIn(_) => "EXACT_IN",
+                            SplitPlan::ExactOut(_) => "EXACT_OUT",
+                        },
+                    )
+                }
                 _ => return Err(Failure::new("SIMULATION_WORKER_BINDING", "prepare")),
             }
         };
@@ -578,6 +631,7 @@ impl LocalSimulation {
             if bundle.executor.is_some()
                 || bundle.split_executor.is_some()
                 || bundle.shared_suffix_executor.is_some()
+                || bundle.shared_prefix_executor.is_some()
                 || bundle.wrap_replay.is_some()
                 || bundle.approval_replay.is_some()
                 || bundle.op_attributes_calldata.is_some()
@@ -591,24 +645,19 @@ impl LocalSimulation {
         {
             return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
         }
-        if bundle
-            .split_executor
-            .as_ref()
-            .zip(bundle.shared_suffix_executor.as_ref())
-            .is_some_and(|(ordered, shared)| ordered.target == shared.target)
-        {
-            return Err(err("SIMULATION_SPLIT_EXECUTOR_MISMATCH"));
-        }
+        let mut split_targets = std::collections::BTreeSet::new();
         for split in bundle
             .split_executor
             .iter()
             .chain(bundle.shared_suffix_executor.iter())
+            .chain(bundle.shared_prefix_executor.iter())
         {
             let router = bundle
                 .executor
                 .as_ref()
                 .ok_or_else(|| err("SIMULATION_SPLIT_EXECUTOR_MISMATCH"))?;
             if bundle.op_attributes_calldata.is_some()
+                || !split_targets.insert(&split.target)
                 || hash(&split.router)? != hash(router)?
                 || !sim.allowed_targets.contains(&split.target)
             {
@@ -798,6 +847,60 @@ impl LocalSimulation {
         self.bundle.op_attributes_calldata.is_some()
     }
 
+    pub(crate) fn shared_prefix_binding(
+        &self,
+        config: &ConfigSnapshot,
+        cached: &Selection,
+        candidate_hash: &str,
+    ) -> Result<Option<WorkerSharedPrefix>> {
+        let Some(executor) = &self.bundle.shared_prefix_executor else {
+            return Ok(None);
+        };
+        let plan = match cached {
+            Selection::ExactIn(c) => SplitPlan::ExactIn(c.plan.clone()),
+            Selection::ExactOut(c) => SplitPlan::ExactOut(c.plan.clone()),
+        };
+        let bound = ordered_v2::shared_prefix::bind(
+            &plan,
+            &cached.view().pools,
+            executor,
+            &config.config.simulation.allowed_targets,
+        )?;
+        if bound.candidate_hash != candidate_hash
+            || cached.response()["quality"]["sharedPrefix"]["candidateHash"].as_str()
+                != Some(candidate_hash)
+        {
+            return Err(err("EXECUTION_SHARED_PREFIX_HASH_MISMATCH"));
+        }
+        Ok(Some(WorkerSharedPrefix {
+            bound,
+            expected_executor: executor.clone(),
+        }))
+    }
+
+    pub(crate) fn supports_shared_prefix(
+        &self,
+        config: &ConfigSnapshot,
+        selected: &Selection,
+    ) -> bool {
+        let anchor = &self.bundle.fixture.state_anchor;
+        let block = &selected.snapshot().block;
+        self.bundle.shared_prefix_executor.is_some()
+            && anchor.chain_key == block.chain_key
+            && anchor.block_number == block.number_or_slot
+            && anchor.block_hash == block.hash
+            && anchor.parent_hash == block.parent_hash
+            && anchor.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
+            && selected.response()["quality"]["sharedPrefix"]["candidateHash"]
+                .as_str()
+                .is_some_and(|hash| {
+                    matches!(
+                        self.shared_prefix_binding(config, selected, hash),
+                        Ok(Some(_))
+                    )
+                })
+    }
+
     pub(crate) fn price_identity(&self) -> Option<(&str, u64)> {
         self.valuation
             .as_ref()
@@ -960,7 +1063,7 @@ impl LocalSimulation {
         cached: &Selection,
         prepared: Option<WorkerPreparation>,
         signed: Option<SignedOpRequest>,
-        shared_candidate_hash: Option<&str>,
+        shared_candidate: Option<&SharedCandidate>,
         timeout_ms: u64,
     ) -> std::result::Result<WorkerRequest, Failure> {
         if let Some(expected) =
@@ -994,21 +1097,37 @@ impl LocalSimulation {
             .then(|| singleton_order(config, cached))
             .transpose()
             .map_err(|e| Failure::new(&e.0, "binding"))?;
-        let shared_suffix = shared_candidate_hash
-            .map(|expected| {
-                self.shared_suffix_binding(config, cached, expected)
-                    .map_err(|e| Failure::new(&e.0, "binding"))?
-                    .ok_or_else(|| Failure::new("EXECUTION_SHARED_SUFFIX_UNAVAILABLE", "binding"))
-            })
-            .transpose()?;
-        let split = if shared_suffix.is_none() {
+        let (shared_suffix, shared_prefix) = match shared_candidate {
+            Some(SharedCandidate::Suffix(expected)) => (
+                Some(
+                    self.shared_suffix_binding(config, cached, expected)
+                        .map_err(|e| Failure::new(&e.0, "binding"))?
+                        .ok_or_else(|| {
+                            Failure::new("EXECUTION_SHARED_SUFFIX_UNAVAILABLE", "binding")
+                        })?,
+                ),
+                None,
+            ),
+            Some(SharedCandidate::Prefix(expected)) => (
+                None,
+                Some(
+                    self.shared_prefix_binding(config, cached, expected)
+                        .map_err(|e| Failure::new(&e.0, "binding"))?
+                        .ok_or_else(|| {
+                            Failure::new("EXECUTION_SHARED_PREFIX_UNAVAILABLE", "binding")
+                        })?,
+                ),
+            ),
+            None => (None, None),
+        };
+        let split = if shared_candidate.is_none() {
             self.split_binding(cached, allowed)
                 .map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
             None
         };
         let (bound, exact_out_bound) =
-            if split.is_some() || singleton.is_some() || shared_suffix.is_some() {
+            if split.is_some() || singleton.is_some() || shared_candidate.is_some() {
                 if prepared.is_some() || signed.is_some() || self.has_op_source() {
                     return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"));
                 }
@@ -1080,7 +1199,7 @@ impl LocalSimulation {
                 ))
             }
         };
-        let wrap_model = if shared_suffix.is_none() {
+        let wrap_model = if shared_candidate.is_none() {
             self.wrap_model(cached, split.is_some())
         } else {
             None
@@ -1126,7 +1245,7 @@ impl LocalSimulation {
             op_user,
             split,
             shared_suffix,
-            shared_prefix: None,
+            shared_prefix,
             protocol: WORKER_PROTOCOL.into(),
             bound,
             exact_out_bound,
@@ -1161,26 +1280,18 @@ impl LocalSimulation {
         self.execute_inner(config, cached, deadline, Some(prepared), None)
             .await
     }
-    pub async fn execute_shared_suffix(
+    pub async fn execute_shared(
         self: Arc<Self>,
         config: Arc<ConfigSnapshot>,
         cached: Selection,
         deadline: Instant,
-        candidate_hash: String,
+        candidate: SharedCandidate,
     ) -> std::result::Result<Value, Failure> {
         let state = self
             .pin_prices()
             .map_err(|e| Failure::new(&e.0, "transaction_economics"))?;
         state
-            .execute_pinned(
-                config,
-                cached,
-                deadline,
-                None,
-                None,
-                None,
-                Some(candidate_hash),
-            )
+            .execute_pinned(config, cached, deadline, None, None, None, Some(candidate))
             .await
     }
     pub async fn execute_signed_op(
@@ -1234,7 +1345,7 @@ impl LocalSimulation {
         prepared: Option<WorkerPreparation>,
         signed: Option<SignedOpRequest>,
         signed_evm: Option<SignedEvmTransaction>,
-        shared_candidate_hash: Option<String>,
+        shared_candidate: Option<SharedCandidate>,
     ) -> std::result::Result<Value, Failure> {
         if self.bundle.op_attributes_calldata.is_some() != signed.is_some()
             || (signed.is_some() && prepared.is_some())
@@ -1266,7 +1377,7 @@ impl LocalSimulation {
                     &cached,
                     prepared,
                     signed,
-                    shared_candidate_hash.as_deref(),
+                    shared_candidate.as_ref(),
                     timeout_ms,
                 )?;
                 if let Some(signed) = signed_evm {
@@ -1776,7 +1887,8 @@ fn diagnostic_response(
             "bindingHash":commitment.binding_hash, "sourceBalanceNative":opening, "minimumOpeningBalanceNative":minimum,
             "totalNetDebitNative":spent, "additionalNativeRequired":"0"});
         if *value != Amount::zero() {
-            costs["maximumFundingAdmission"] = "SOURCE_BALANCE_COVERS_BOUND_VALUE_AND_GAS_RESERVE".into();
+            costs["maximumFundingAdmission"] =
+                "SOURCE_BALANCE_COVERS_BOUND_VALUE_AND_GAS_RESERVE".into();
             let funding = &mut costs["nativeFunding"];
             funding["scope"] = "DECLARED_NATIVE_VALUE_EVM_OPERATIONS".into();
             funding["transactionValueReservedNative"] = json!(value);
