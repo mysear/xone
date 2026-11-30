@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -43,9 +44,10 @@ type numberedWindow struct {
 	Rows          []numberedObservation `json:"rows"`
 	Final         domain.Snapshot       `json:"final_snapshot"`
 	History       *historyObservation   `json:"history,omitempty"`
+	Parlia        *evm.ParliaWindow     `json:"parlia,omitempty"`
 }
 
-func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last uint64) (result *numberedWindow, err error) {
+func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last uint64, parlia *evm.ParliaWindow) (result *numberedWindow, err error) {
 	if len(cfg.Config.Chains) != 1 || cfg.Config.Journal.Transport != "http-development" || cfg.Config.Control.Backend != "disabled" {
 		return nil, errors.New("REPLAY_PROVIDER_PROFILE")
 	}
@@ -75,6 +77,9 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 	}
 	if block.Number != first || block.ChainKey != chain.Key {
 		return nil, errors.New("REPLAY_BLOCK")
+	}
+	if parlia != nil && !parlia.CoversFinalized(block.Number, common.HexToHash(block.Hash)) {
+		return nil, fmt.Errorf("REPLAY_PARLIA_BLOCK_HASH at %d", block.Number)
 	}
 	initial, err := domain.NewCurrentStateBaseline(block, pools, chain.Owner, chain.Assignment, 0)
 	if err != nil {
@@ -107,6 +112,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 		Initial:       initial,
 		InitialRecord: records[0],
 		Rows:          make([]numberedObservation, 0, last-first),
+		Parlia:        parlia,
 	}
 	current := initial
 	var terminal domain.BlockRef
@@ -130,6 +136,9 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode %d: %w", height, err)
+		}
+		if parlia != nil && !parlia.CoversFinalized(block.Number, common.HexToHash(block.Hash)) {
+			return nil, fmt.Errorf("REPLAY_PARLIA_BLOCK_HASH at %d", block.Number)
 		}
 		previous := current.Reference.Block
 		after := current.Reference.JournalSeq

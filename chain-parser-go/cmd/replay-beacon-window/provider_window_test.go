@@ -43,7 +43,7 @@ func TestReplayProviderWindowRejectsMismatchedProfileBeforeReading(t *testing.T)
 			}}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			report, err := replayProviderWindow(ctx, snapshot, tc.first, tc.last)
+			report, err := replayProviderWindow(ctx, snapshot, tc.first, tc.last, nil)
 			if report != nil || err == nil || err.Error() != tc.want {
 				t.Fatalf("report = %v, error = %v, want %s", report, err, tc.want)
 			}

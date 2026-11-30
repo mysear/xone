@@ -57,6 +57,13 @@ type ParliaWindow struct {
 	Finalized ParliaBlock `json:"finalized"`
 	Tip       ParliaBlock `json:"tip"`
 	Votes     int         `json:"verified_votes"`
+	ancestors map[uint64]common.Hash
+}
+
+// CoversFinalized reports whether the verified committee window finalizes the
+// exact BSC block, including ancestors from the pinned anchor forward.
+func (window ParliaWindow) CoversFinalized(height uint64, hash common.Hash) bool {
+	return hash != (common.Hash{}) && height <= window.Finalized.Height && window.ancestors[height] == hash
 }
 
 func readParliaCommittee(extra []byte) (parliaCommittee, []byte, error) {
@@ -197,6 +204,7 @@ func VerifyParliaWindow(ctx context.Context, input io.Reader, anchor common.Hash
 	if report.Finalized.Height <= report.Anchor.Height {
 		return ParliaWindow{}, errors.New("PARLIA_WINDOW_NOT_FINALIZED")
 	}
+	report.ancestors = ancestor
 	return report, nil
 }
 

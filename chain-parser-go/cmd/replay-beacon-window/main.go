@@ -15,6 +15,9 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -132,9 +135,14 @@ func run() error {
 	last := flag.Uint64("last", 0, "last height")
 	providerFinalized := flag.Bool("provider-finalized", false, "decode a numbered window from a provider-finalized capture on loopback")
 	ancestry := flag.String("verify-finalized-ancestry", "", "verify an NDJSON header path between the two block references supplied on stdin")
+	parliaHeaders := flag.String("parlia-headers", "", "require a signed BSC Fermi-era NDJSON window during a provider-finalized replay")
+	parliaAnchor := flag.String("parlia-anchor", "", "independently pinned epoch hash for --parlia-headers")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if (*parliaHeaders == "") != (*parliaAnchor == "") || (*parliaHeaders != "" && (!*providerFinalized || *ancestry != "")) {
+		return errors.New("REPLAY_PARLIA_ARGUMENTS")
+	}
 	if *ancestry != "" {
 		var bounds finalizedAncestryBounds
 		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 4097))
@@ -156,7 +164,11 @@ func run() error {
 		return err
 	}
 	if *providerFinalized {
-		window, err := replayProviderWindow(ctx, cfg, *base, *last)
+		parlia, err := parliaReplayWindow(ctx, cfg, *base, *last, *parliaHeaders, *parliaAnchor)
+		if err != nil {
+			return err
+		}
+		window, err := replayProviderWindow(ctx, cfg, *base, *last, parlia)
 		if err != nil {
 			return err
 		}
@@ -167,6 +179,32 @@ func run() error {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(rows)
+}
+
+func parliaReplayWindow(ctx context.Context, cfg *config.Snapshot, first, last uint64, path, anchor string) (*evm.ParliaWindow, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if len(cfg.Config.Chains) != 1 || cfg.Config.Chains[0].Key != "evm:56" {
+		return nil, errors.New("REPLAY_PARLIA_BSC_REQUIRED")
+	}
+	var hash common.Hash
+	if err := hash.UnmarshalText([]byte(anchor)); err != nil {
+		return nil, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	window, err := evm.VerifyParliaWindow(ctx, file, hash)
+	if err != nil {
+		return nil, err
+	}
+	if first < window.Anchor.Height || last > window.Finalized.Height {
+		return nil, errors.New("REPLAY_PARLIA_FINALIZED_COVERAGE")
+	}
+	return &window, nil
 }
 func main() {
 	if err := run(); err != nil {

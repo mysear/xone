@@ -594,7 +594,7 @@ def capture_finalized_ancestry(directory, config, chain, last, successor):
     return path, successor['record_sha256']
 
 
-def replay(binary, directory, config, chain, first, last, records, *, ancestry=None):
+def replay(binary, directory, config, chain, first, last, records, *, ancestry=None, parlia=None):
     archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
     heads = FinalizedObservations(archive, chain, config['journal']['raw_evidence'])
     heads.scan()
@@ -642,8 +642,12 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
         path = directory / 'offline-config.yaml'
         path.touch(mode=0o600, exist_ok=False)
         path.write_text(json.dumps(loopback))
-        result = subprocess.run([str(binary), '--config', str(path), '--provider-finalized',
-                                 '--first', str(start), '--last', str(finish)], capture_output=True, timeout=625)
+        command = [str(binary), '--config', str(path), '--provider-finalized',
+                   '--first', str(start), '--last', str(finish)]
+        if parlia is not None:
+            headers, anchor = parlia
+            command.extend(['--parlia-headers', str(headers), '--parlia-anchor', anchor])
+        result = subprocess.run(command, capture_output=True, timeout=625)
         misses = [entry for source in sources.values() for entry in source.trace]
         if result.returncode:
             raise RuntimeError(f"public EVM replay failed {result.stderr.decode(errors='replace')[:400]} {misses[:3]}")
@@ -661,6 +665,11 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
                              for url, source in zip(chain['rpc_urls'], sources.values())])
     if ancestry_report is not None:
         report['finalized']['last_ancestry'] = ancestry_report
+    if parlia is not None:
+        signed = decoded.get('parlia')
+        require(signed and signed['anchor']['hash'] == anchor.lower() and signed['anchor']['height'] <= start
+                and signed['finalized']['height'] >= finish, 'PUBLIC_WINDOW_PARLIA_COVERAGE')
+        report['finalized']['parlia'] = signed
     if history := decoded.get('history'):
         require(any(row['block'] == history['block'] and row['swap_count'] == history['swap_count'] > 0 for row in rows)
                 and all(re.fullmatch(r'[0-9a-f]{64}', history[key])
@@ -669,7 +678,7 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
     return report
 
 
-def replay_report(binary, directory, config, chain, online, *, ancestry=None):
+def replay_report(binary, directory, config, chain, online, *, ancestry=None, parlia=None):
     if 'swap_witness_observations' in online:
         pool, = chain['pools']
         probe = dict(pool=pool['id'], protocol=pool['protocol'], token0=pool['token0'], token1=pool['token1'])
@@ -690,7 +699,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None):
         require(online['swap_witness'] == v2_swap_witness_report(scope[0], swaps),
                 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS')
     args = (binary, directory, config, chain, online['first'], online['last'], online['records'])
-    result = replay(*args, ancestry=ancestry)
+    result = replay(*args, ancestry=ancestry, parlia=parlia)
     result['pool_checks'] = online['pool_checks']
     result['max_baseline_age_ms'] = config['startup']['max_baseline_age_ms']
     result['max_tail_blocks'] = config['startup']['max_tail_blocks']
@@ -703,7 +712,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None):
     return result
 
 
-def replay_retained(binary, directory, target, minimum, require_swaps):
+def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia=None):
     config_path = directory / 'config-dev.yaml'
     require(config_path.stat().st_size <= 1 << 20, 'PUBLIC_WINDOW_CONFIG_FILE_BUDGET')
     config = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
@@ -753,7 +762,7 @@ def replay_retained(binary, directory, target, minimum, require_swaps):
         require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest), 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_WITNESS')
         ancestry = directory / 'finalized-ancestry.ndjson', digest
     with tempfile.TemporaryDirectory(prefix='xone-public-evm-replay-') as workspace:
-        return replay_report(binary, Path(workspace), config, chain, online, ancestry=ancestry)
+        return replay_report(binary, Path(workspace), config, chain, online, ancestry=ancestry, parlia=parlia)
 
 
 def main(argv=None):
@@ -783,8 +792,16 @@ def main(argv=None):
                       help='replay a retained online window without contacting upstream RPC')
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
+    parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
+    parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
     target = targets[args.chain]
+    parlia = None
+    if args.parlia_headers is not None or args.parlia_anchor is not None:
+        if (args.chain != 'bsc' or args.replay_directory is None or args.parlia_headers is None
+                or not re.fullmatch(r'0x[0-9a-fA-F]{64}', args.parlia_anchor or '')):
+            parser.error('--parlia-headers and --parlia-anchor require a retained BSC replay and a 32-byte epoch hash')
+        parlia = args.parlia_headers.resolve(), args.parlia_anchor
     if args.require_swaps:
         if (target['chain_key'], target['public_pool_probe']['protocol']) not in V2_SWAP_WITNESSES:
             parser.error('--require-swaps requires the pinned Ethereum or BSC V2 pool')
@@ -797,7 +814,7 @@ def main(argv=None):
                                                     args.raw_evidence_max_mib, args.rpc_urls)):
                 parser.error('--replay-directory uses the retained capture configuration')
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
-                                     target, args.commits, args.require_swaps)
+                                     target, args.commits, args.require_swaps, parlia=parlia)
             print(json.dumps(result), flush=True)
             return 0
         config, chain = config_for(target, args.rpc_urls)
