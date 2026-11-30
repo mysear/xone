@@ -55,10 +55,10 @@ class Chain:
     if self.bad=='dynamic-padding':d[1130]=1
     if self.bad=='not-open':integer(d,1080,self.timestamp)
     if self.bad=='reward':d[397+57]=1
-    if self.bad=='bitmap':integer(d,904,1)
    if address==s['vault0']and self.bad=='vault-authority':d[32:64]=keybytes(p['token0'])
    if address in array_ids:
-    if self.bad=='limit-order':integer(d,44+116,1)
+    # TickState.orders_amount follows the historical order_phase counter.
+    if self.bad=='limit-order':integer(d,44+124,1)
     if self.bad=='tick-net':
      for i in range(60):
       at=44+i*168
@@ -180,9 +180,14 @@ def run():
     report['checks'].append('sequential-finalized-dynamic-control-and-volatility-change-updates-both-replicas-and-native-amounts')
     for fault in ['program-code','program-slot','token-code','clock-slot','pool-pause','invalid-fee-mode','invalid-fourth-mode','unknown-fee-byte','extension-discriminator','extension-pool','extension-truncated','extension-bit-mismatch','extension-owner','missing-extension','seed-zero','seed-endianness','seed-other','seed-padding','pool-bump','dynamic-disabled','dynamic-filter-zero','dynamic-decay','dynamic-reduction','dynamic-control','dynamic-reference','dynamic-accumulator','dynamic-index','dynamic-timestamp','dynamic-padding','not-open','reward','vault-authority','limit-order','tick-net','missing-array','observation-index']:
      refresh_evm_control();old={a:check(a) for a in ['router1','router2']};chain.bad=fault;chain.advance()
-     for a in old:await_condition(lambda:status(a)[0]==503,'invalid CLMM dependency not revoked');quote(base(a),token,'evm:31337','B')
+     for a in old:
+      await_condition(lambda:status(a)[0]==503,f'{a}: invalid CLMM dependency {fault} not revoked')
+      quote(base(a),token,'evm:31337','B')
      chain.bad=None
-     for a in old:await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>old[a]['onlineGeneration'],'CLMM qualified scope not restored');check(a)
+     for a in old:
+      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>old[a]['onlineGeneration'],
+                      f'{a}: CLMM scope did not recover after {fault}')
+      check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
     report['checks'].append('fresh-finalized-bank-clocks-and-independent-evm-control-refresh-preserve-180s-admission')
     refresh_evm_control();stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.next_bank;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
