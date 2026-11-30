@@ -502,14 +502,19 @@ def pancake_cross_dex_amounts(case, endpoint):
         header = rpc(endpoint, 'eth_getBlockByNumber', [tag, False])
         require(header['number'] == tag and header['hash'] == case.quote_hash, 'PANCAKE_CROSS_DEX_BLOCK_CHANGED')
 
-    def v2(amount, sell, buy):
+    def v2(amount, sell, buy, *, exact_out=False):
         args = f'{amount:064x}{64:064x}{2:064x}{sell[2:]:0>64}{buy[2:]:0>64}'
-        result = call(router, '0xd06ca61f' + args)
-        require(len(result) == 258 and result[:194] == f'0x{32:064x}{2:064x}{amount:064x}', 'PANCAKE_V2_ROUTER_RESULT')
-        return int(result[194:], 16)
+        selector = '0x1f00ca74' if exact_out else '0xd06ca61f'
+        result = call(router, selector + args)
+        require(len(result) == 258 and result[:130] == f'0x{32:064x}{2:064x}', 'PANCAKE_V2_ROUTER_RESULT')
+        amount_in, amount_out = int(result[130:194], 16), int(result[194:], 16)
+        require((amount_out if exact_out else amount_in) == amount and min(amount_in, amount_out) > 0,
+                'PANCAKE_V2_ROUTER_AMOUNT')
+        return amount_in if exact_out else amount_out
 
-    def v3(amount, sell, buy):
-        result = call(quoter, f'0xc6a5026a{sell[2:]:0>64}{buy[2:]:0>64}{amount:064x}{fee:064x}{0:064x}')
+    def v3(amount, sell, buy, *, exact_out=False):
+        selector = '0xbd21704a' if exact_out else '0xc6a5026a'
+        result = call(quoter, f'{selector}{sell[2:]:0>64}{buy[2:]:0>64}{amount:064x}{fee:064x}{0:064x}')
         require(len(result) == 258 and int(result[:66], 16) > 0, 'PANCAKE_V3_QUOTER_RESULT')
         return int(result[:66], 16)
 
@@ -526,10 +531,17 @@ def pancake_cross_dex_amounts(case, endpoint):
             'PANCAKE_V3_DIRECT_QUOTE_OUT')
     forward_mid = v2(10**18, stable, case.base_token)
     reverse_mid = v3(int(case.forward_amount), case.new_token, case.base_token)
-    amounts = ((forward_mid, v3(forward_mid, case.base_token, case.new_token)),
-               (reverse_mid, v2(reverse_mid, case.base_token, stable)))
+    forward_target = v3(forward_mid, case.base_token, case.new_token)
+    reverse_target = v2(reverse_mid, case.base_token, stable)
+    forward_required = v3(forward_target, case.base_token, case.new_token, exact_out=True)
+    reverse_required = v2(reverse_target, case.base_token, stable, exact_out=True)
+    forward_in = v2(forward_required, stable, case.base_token, exact_out=True)
+    reverse_in = v3(reverse_required, case.new_token, case.base_token, exact_out=True)
     check_block()
-    return amounts
+    return (
+        ((forward_mid, forward_target), (reverse_mid, reverse_target)),
+        ((forward_target, forward_in, forward_required), (reverse_target, reverse_in, reverse_required)),
+    )
 
 
 def check_cross_dex(router, token, case, direct, amounts, static_token, forward_input):
@@ -616,6 +628,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     pancake = case.factory['version'] == 'pancake-v3'
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
+    mixed_exact_out = None
     if slipstream:
         references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
         require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
@@ -630,7 +643,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         witnesses = [pancake_cross_dex_amounts(case, endpoint) for endpoint in reference_sources]
         require(witnesses and all(result == witnesses[0] for result in witnesses),
                 'PANCAKE_CROSS_DEX_PROVIDER_DISAGREEMENT')
-        mixed = witnesses[0]
+        mixed, mixed_exact_out = witnesses[0]
     else:
         mixed = None
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
@@ -722,18 +735,18 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 (case.base_token, case.new_token, (exact_out[0], forward['grossBuyAmount']), direct_path),
                 (case.new_token, case.base_token, (exact_out[1], reverse['grossBuyAmount']), direct_path),
             ))
-            static = case.static_pool
-            (forward_target, forward_input, forward_mid), (reverse_target, reverse_input, reverse_mid) = mixed_exact_out
-            mixed_path = [static['id'], case.new_pool]
-            report['mixed_exact_out'] = check_exact_out(router, token, case, forward['snapshotRef'], (
-                (static['token1'], case.new_token, (forward_input, forward_mid, forward_target), mixed_path),
-                (case.new_token, static['token1'], (reverse_input, reverse_mid, reverse_target), mixed_path[::-1]),
-            ))
         if mixed is not None:
             static_token = case.static_pool['token0' if pancake else 'token1']
             forward_input = str(10**18 if pancake else 10**6)
             report['cross_dex'] = check_cross_dex(router, token, case, forward, mixed, static_token, forward_input)
             report['cross_dex']['reference_source_count'] = len(quote_sources or case.sources)
+            if mixed_exact_out is not None:
+                (forward_target, required_in, forward_mid), (reverse_target, reverse_in, reverse_mid) = mixed_exact_out
+                mixed_path = [case.static_pool['id'], case.new_pool]
+                report['mixed_exact_out'] = check_exact_out(router, token, case, forward['snapshotRef'], (
+                    (static_token, case.new_token, (required_in, forward_mid, forward_target), mixed_path),
+                    (case.new_token, static_token, (reverse_in, reverse_mid, reverse_target), mixed_path[::-1]),
+                ))
         if restart_owner:
             stop(owner)
             wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)

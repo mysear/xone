@@ -338,6 +338,12 @@ pub fn evaluate_path_context(
                     | xone_domain::slipstream_context::PROFILE
             )
         });
+    let pancake_estimate = funds.is_none()
+        && chain.map(String::as_str) == Some("evm:56")
+        && matches!(edges, [first, last] if matches!(
+            (first.protocol.as_str(), last.protocol.as_str()),
+            ("pancake-v2", "pancake-v3") | ("pancake-v3", "pancake-v2")
+        ));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -443,6 +449,7 @@ pub fn evaluate_path_context(
             }
         }
         if xone_protocol_math::v3::supports_exact_out(&pool.protocol)
+            && !pancake_estimate
             && edges.iter().any(|e| e.protocol != pool.protocol)
         {
             return Err(err("EXACT_OUT_V3_PATH_FAMILY_UNSUPPORTED"));
@@ -510,14 +517,10 @@ pub fn evaluate_path_context(
         } else {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
-        if factory.is_some_and(|f| f != current) {
-            if !aerodrome_estimate {
-                return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
-            }
-            factory = Some("");
-        } else {
-            factory = Some(current);
+        if factory.is_some_and(|f| f != current) && !aerodrome_estimate && !pancake_estimate {
+            return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
         }
+        factory = Some(current);
     }
     let mut amounts = vec![Amount::zero(); edges.len() + 1];
     amounts[edges.len()] = output.clone();
