@@ -20,7 +20,7 @@
 | Arbitrum One、OP Mainnet、Polygon PoS、Avalanche C-Chain | Uniswap V3、Velodrome V2 和 LFJ Liquidity Book v2.1 的固定池样本 | 各链连续数据的信任及恢复、同链各 DEX 实际入图、逐版本双向报价与多跳回归 |
 | Solana | Raydium CPMM/CLMM 和 Orca 的公开账户与原程序样本 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、历史 Bank 复验、常规 Parser 发布与 Router 报价验收 |
 
-八条链均保留连续主网数据到报价的验收缺口。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
+七条 EVM 链各有至少一个代表池通过连续主网区块到常规 Router 的免地址双向 ExactIn 和 ExactOut 验收。逐协议动态发现、多 DEX 入图、多跳和报价恢复仍待逐链验收。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
 本轮统一固定块入口通过 14 个池的报价差分。LFJ Liquidity Book v2.1 重放了 4,848 次 getter，与优化前的证明结果逐字节一致。Ethereum Uniswap V3 的双向固定块报价与历史签名成交回放均通过。浏览器核对七条 EVM 链的 12 个已发布样本池和每链一组免地址双向报价，Ethereum 另测二跳和固定输出。Raydium CLMM 的 Token Fee、Bitmap、Seed、Dynamic 四组在本地 PostgreSQL 和 Kafka 下验证了限价单导致的报价撤销与恢复。 [固定块入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [浏览器回归](frontend/test/evm-quote-playground-browser.mjs)
 
@@ -36,7 +36,7 @@ PancakeSwap V2 支持双向免地址固定输出，按 25/10,000 费率和原合
 
 Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时也检查报价是否因重组失效，失效返回 `409`。三个 HTTP 测试目标共 17 项通过，全目标 Clippy 通过。全量运行在隔离目录缺少 Orca SBF 测试输入处中断，挂载原输入后该目标 7 项通过。 [模拟入口](dex-router/crates/quote-api/src/lib.rs)
 
-五条首发链的 Uniswap V3 公网报价验收调用各链部署的 QuoterV2，核对末块哈希与工厂，再对照普通 Router 的两个方向和两种报价模式。Polygon PoS `98199618–98199624` 的 6 个提交和 Avalanche C-Chain `101767018–101767023` 的 3 个结算提交均通过，优化模式下离线报告逐字节一致。Base、Arbitrum One 和 OP Mainnet 的固定池基线已发布，连续窗口报价仍在复验。 [验收入口](integration/tools/acceptance/public_evm_window.py)
+五条首发链的 Uniswap V3 公网报价验收调用各链部署的 QuoterV2，核对末块哈希与工厂，再对照常规 Router 的两个方向和两种报价模式。Polygon PoS `98199618–98199624` 的 6 个提交、Avalanche C-Chain `101767018–101767023` 的 3 个结算提交、Base `64069571–64069575`、Arbitrum One `528716294–528716298` 和 OP Mainnet `160202759–160202763` 的各 4 个提交均通过。五个窗口的优化模式离线报告均与现场报告逐字节一致。 [验收入口](integration/tools/acceptance/public_evm_window.py)
 
 按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
