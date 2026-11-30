@@ -183,6 +183,7 @@ def run():
     stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.fees_changed;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
     check_exact_out(base('router1'), token, chain, exact_out_cases)
     report['checks'].append('address-free-bidirectional-exact-out-matches-native-before-and-after-fee-change-and-router-restart')
+    report['address_free_bidirectional_exact_in'] = True
     report['address_free_bidirectional_exact_out'] = True
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
    finally:

@@ -60,7 +60,7 @@ Solana HTTP Parser 跨过多个 finalized slot 刷新时，会从同一候选 RP
 
 启用旧区块复核后，Solana 主网 HTTP 从 slot `475859110` 刷新到 `475859269`、`475859433`，在线代次与 journal 游标依次为 1、2、3。停机时四种报价均返回 `503 CHAIN_NOT_READY`，重启在 `475859636` 恢复，在线代次和游标均为 4，writer epoch 从 1 升到 2。四个快照均通过独立区块头核对、三池同图和免地址双向两跳报价。临时构建、测试数据及报告已清理。 [主网验收](integration/tools/acceptance/r01_public_catalog_solana_process.py)
 
-重新构建 Parser 和 Router，以 PostgreSQL、Kafka 和两个 Router 副本复验 Raydium CLMM 静态、方向费、扩展 bitmap、非零 seed 和动态费。五组依次通过 20、21、28、32、41 项，均覆盖免地址双向 ExactOut、账户变更和 Router 重启。静态组报告已补齐与其他四组一致的验收字段。全项目聚合验收仍待执行。 [静态组联验](integration/tools/acceptance/rayclmm_smoke.py)
+重新构建 Parser 和 Router，以 PostgreSQL、Kafka 和两个 Router 副本复验 Raydium CLMM 静态、方向费、扩展 bitmap、非零 seed 和动态费。五组依次通过 20、21、28、32、41 项，均覆盖免地址双向 ExactIn 和 ExactOut、账户变更与 Router 重启。四组脚本移除 ExactIn 请求中的调用方和收款方字段，并改为按照价响应 `snapshotRef.online_generation` 核验故障恢复。五套固定差分输入的 2,624 个用例、108 个序列共 432 步通过摘要核对。聚合命令中 Go Parser 5 个包、Router 964 项和 Rust Parser 758 项通过，后两项分别有 27 和 16 个测试按条件跳过。临时构建、日志和报告已清理，Docker 容器、镜像、卷和网络与运行前基线一致。 [差分入口](integration/tools/acceptance/rayclmm_differential.py) · [服务联验入口](integration/tools/acceptance/rayclmm_smoke.py)
 
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 

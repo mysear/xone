@@ -96,8 +96,16 @@ def run():
     if a in logs:logs.pop(a).close()
    def status(a):return http(base(a)+'/internal/chains/solana:localnet/status',token)
    def check(a,zero=True,amount='1000000'):
-    p=chain.pool();request={'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':p['token0' if zero else 'token1'],'buyToken':p['token1' if zero else 'token0'],'sellAmount':amount,'caller':p['token0'],'recipient':p['token1'],'slippageBps':50,'verification':'FAST'}
-    code,q=http(base(a)+'/v1/quote',token,request);assert code==200,(code,q);assert q['grossBuyAmount']==expected(chain,amount,zero),(q,expected(chain,amount,zero));assert q['consumedIn']==amount and q['refund']=='0' and q['verification']['level']=='INDICATIVE';return q
+    p=chain.pool()
+    request={'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':p['token0' if zero else 'token1'],
+             'buyToken':p['token1' if zero else 'token0'],'sellAmount':amount,'slippageBps':50,'verification':'FAST'}
+    code,q=http(base(a)+'/v1/quote',token,request)
+    assert code==200,(code,q)
+    expected_out=expected(chain,amount,zero)
+    assert q['grossBuyAmount']==expected_out,(q,expected_out)
+    assert q['consumedIn']==amount and q['refund']=='0',q
+    assert q.get('estimateOnly') is True and q['verification']['level']=='INDICATIVE',q
+    return q
    def current(a):return status(a)[1].get('snapshot_ref',{}).get('block',{}).get('number_or_slot')==chain.head
    try:
     for a in ['go','rust']:start(a);wait(base(a)+'/health/ready')
@@ -120,18 +128,20 @@ def run():
      assert decoded['protocol']=='raydium-clmm-token-fee' and decoded['raydium_clmm']['collect_fee_on']==2
     report['checks'].append('sequential-finalized-pool-fee-mode-change-updates-both-replica-state-and-native-matched-amounts')
     for fault in ['program-code','program-slot','token-code','clock-slot','pool-pause','invalid-fee-mode','implicit-input-fee-mode','unknown-fee-byte','custom-seed','dynamic-fee','not-open','reward','vault-authority','limit-order','tick-net','missing-array','observation-index']:
-     old={a:check(a) for a in ['router1','router2']};chain.bad=fault;chain.head+=1
+     old={a:check(a)['snapshotRef']['online_generation'] for a in ['router1','router2']}
+     chain.bad=fault;chain.head+=1
      for a in old:
       await_condition(lambda:status(a)[0]==503,f'{a}: invalid CLMM dependency {fault} not revoked')
       quote(base(a),token,'evm:31337','B')
      chain.bad=None
-     for a in old:
-      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>old[a]['onlineGeneration'],
+     for a,generation in old.items():
+      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>generation,
                       f'{a}: CLMM scope did not recover after {fault}')
       check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
     stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.fee_mode==2;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
     check_exact_out(base('router1'), token, chain, exact_out_cases)
+    report['address_free_bidirectional_exact_in'] = True
     report['address_free_bidirectional_exact_out'] = True
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
    finally:

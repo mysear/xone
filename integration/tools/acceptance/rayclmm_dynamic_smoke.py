@@ -145,10 +145,18 @@ def run():
     if a in logs:logs.pop(a).close()
    def status(a):return http(base(a)+'/internal/chains/solana:localnet/status',token)
    def request_quote(a,zero=True,amount='1000000'):
-    p=chain.pool();request={'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':p['token0' if zero else 'token1'],'buyToken':p['token1' if zero else 'token0'],'sellAmount':amount,'caller':p['token0'],'recipient':p['token1'],'slippageBps':50,'verification':'FAST'}
+    p=chain.pool()
+    request={'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':p['token0' if zero else 'token1'],
+             'buyToken':p['token1' if zero else 'token0'],'sellAmount':amount,'slippageBps':50,'verification':'FAST'}
     return http(base(a)+'/v1/quote',token,request)
    def check(a,zero=True,amount='1000000'):
-    code,q=request_quote(a,zero,amount);assert code==200,(code,q);assert q['grossBuyAmount']==expected(chain,amount,zero),(q,expected(chain,amount,zero));assert q['consumedIn']==amount and q['refund']=='0' and q['verification']['level']=='INDICATIVE';return q
+    code,q=request_quote(a,zero,amount)
+    assert code==200,(code,q)
+    expected_out=expected(chain,amount,zero)
+    assert q['grossBuyAmount']==expected_out,(q,expected_out)
+    assert q['consumedIn']==amount and q['refund']=='0',q
+    assert q.get('estimateOnly') is True and q['verification']['level']=='INDICATIVE',q
+    return q
    def refresh_evm_control():
     directory=root/'go'/'fixtures';current=json.loads((directory/'evm-31337.json').read_text())['reference']['block']
     now=int(time.time()*1000)
@@ -183,19 +191,22 @@ def run():
      assert decoded['raydium_clmm']['tick_arrays']==chain.pool()['raydium_clmm']['tick_arrays']
     report['checks'].append('sequential-finalized-dynamic-control-and-volatility-change-updates-both-replicas-and-native-amounts')
     for fault in ['program-code','program-slot','token-code','clock-slot','pool-pause','invalid-fee-mode','invalid-fourth-mode','unknown-fee-byte','extension-discriminator','extension-pool','extension-truncated','extension-bit-mismatch','extension-owner','missing-extension','seed-zero','seed-endianness','seed-other','seed-padding','pool-bump','dynamic-disabled','dynamic-filter-zero','dynamic-decay','dynamic-reduction','dynamic-control','dynamic-reference','dynamic-accumulator','dynamic-index','dynamic-timestamp','dynamic-padding','not-open','reward','vault-authority','limit-order','tick-net','missing-array','observation-index']:
-     refresh_evm_control();old={a:check(a) for a in ['router1','router2']};chain.bad=fault;chain.advance()
+     refresh_evm_control()
+     old={a:check(a)['snapshotRef']['online_generation'] for a in ['router1','router2']}
+     chain.bad=fault;chain.advance()
      for a in old:
       await_condition(lambda:status(a)[0]==503,f'{a}: invalid CLMM dependency {fault} not revoked')
       quote(base(a),token,'evm:31337','B')
      chain.bad=None
-     for a in old:
-      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>old[a]['onlineGeneration'],
+     for a,generation in old.items():
+      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>generation,
                       f'{a}: CLMM scope did not recover after {fault}')
       check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
     report['checks'].append('fresh-finalized-bank-clocks-and-independent-evm-control-refresh-preserve-180s-admission')
     refresh_evm_control();stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.next_bank;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
     check_exact_out(base('router1'), token, chain, exact_out_cases)
+    report['address_free_bidirectional_exact_in'] = True
     report['address_free_bidirectional_exact_out'] = True
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
    finally:
