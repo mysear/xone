@@ -11,6 +11,8 @@ import (
 	"math/bits"
 	"sort"
 
+	"xone/chain-parser-go/internal/domain"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -19,12 +21,14 @@ import (
 )
 
 const (
-	parliaFermiTime = 1768357800
-	parliaEpoch     = 1000
-	parliaVanity    = 32
-	parliaSeal      = 65
-	parliaValidator = common.AddressLength + 48
-	parliaMaxWindow = 4096
+	parliaFermiTime        = 1768357800
+	parliaEpoch            = 1000
+	parliaVanity           = 32
+	parliaSeal             = 65
+	parliaValidator        = common.AddressLength + 48
+	MaxParliaWindowHeaders = 4096
+	MaxParliaHeaderBytes   = 64 << 10
+	MaxParliaProofBytes    = MaxParliaWindowHeaders * MaxParliaHeaderBytes
 )
 
 type parliaCommittee struct {
@@ -52,18 +56,26 @@ type ParliaBlock struct {
 }
 
 type ParliaWindow struct {
-	Anchor    ParliaBlock `json:"anchor"`
-	Justified ParliaBlock `json:"justified"`
-	Finalized ParliaBlock `json:"finalized"`
-	Tip       ParliaBlock `json:"tip"`
-	Votes     int         `json:"verified_votes"`
-	ancestors map[uint64]common.Hash
+	Anchor     ParliaBlock `json:"anchor"`
+	Justified  ParliaBlock `json:"justified"`
+	Finalized  ParliaBlock `json:"finalized"`
+	Tip        ParliaBlock `json:"tip"`
+	Votes      int         `json:"verified_votes"`
+	references map[uint64]domain.BlockRef
 }
 
 // CoversFinalized reports whether the verified committee window finalizes the
 // exact BSC block, including ancestors from the pinned anchor forward.
 func (window ParliaWindow) CoversFinalized(height uint64, hash common.Hash) bool {
-	return hash != (common.Hash{}) && height <= window.Finalized.Height && window.ancestors[height] == hash
+	return hash != (common.Hash{}) && height <= window.Finalized.Height && window.references[height].Hash == hash.Hex()
+}
+
+func (window ParliaWindow) FinalizedReference() domain.BlockRef {
+	return window.references[window.Finalized.Height]
+}
+
+func (window ParliaWindow) CoversFinalizedReference(block domain.BlockRef) bool {
+	return block.ChainKey == "evm:56" && block.Number <= window.Finalized.Height && window.references[block.Number] == block
 }
 
 func readParliaCommittee(extra []byte) (parliaCommittee, []byte, error) {
@@ -144,10 +156,11 @@ func VerifyParliaWindow(ctx context.Context, input io.Reader, anchor common.Hash
 	var active, pending parliaCommittee
 	var bootstrapUntil, nomination uint64
 	ancestor := make(map[uint64]common.Hash)
+	refs := make(map[uint64]domain.BlockRef)
 	lines := bufio.NewScanner(input)
-	lines.Buffer(make([]byte, 4096), 64<<10)
+	lines.Buffer(make([]byte, 4096), MaxParliaHeaderBytes)
 	for lines.Scan() {
-		if len(ancestor) == parliaMaxWindow {
+		if len(ancestor) == MaxParliaWindowHeaders {
 			return ParliaWindow{}, errors.New("PARLIA_WINDOW_BUDGET")
 		}
 		commitment, err := VerifyChainHeaderJSON(ctx, "evm:56", lines.Bytes())
@@ -160,7 +173,7 @@ func VerifyParliaWindow(ctx context.Context, input io.Reader, anchor common.Hash
 		}
 		height := header.Number.Uint64()
 		hash := common.HexToHash(commitment.Block.Hash)
-		if header.Time < parliaFermiTime || height < parliaEpoch || height > ^uint64(0)-parliaMaxWindow ||
+		if header.Time < parliaFermiTime || height < parliaEpoch || height > ^uint64(0)-MaxParliaWindowHeaders ||
 			len(header.Extra) < parliaVanity+parliaSeal {
 			return ParliaWindow{}, errors.New("PARLIA_FERMI_HEADER_REQUIRED")
 		}
@@ -196,6 +209,11 @@ func VerifyParliaWindow(ctx context.Context, input io.Reader, anchor common.Hash
 			}
 		}
 		ancestor[height] = hash
+		ref, err := blockReference("evm:56", commitment.Block)
+		if err != nil {
+			return ParliaWindow{}, err
+		}
+		refs[height] = ref
 		report.Tip = ParliaBlock{Height: height, Hash: hash}
 	}
 	if err := lines.Err(); err != nil {
@@ -204,7 +222,7 @@ func VerifyParliaWindow(ctx context.Context, input io.Reader, anchor common.Hash
 	if report.Finalized.Height <= report.Anchor.Height {
 		return ParliaWindow{}, errors.New("PARLIA_WINDOW_NOT_FINALIZED")
 	}
-	report.ancestors = ancestor
+	report.references = refs
 	return report, nil
 }
 

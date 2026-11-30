@@ -53,7 +53,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 	}
 	chain := cfg.Config.Chains[0]
 	if chain.Confirmation != "finalized" || chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 ||
-		chain.BeaconFinality != nil || chain.OPOrigin != nil || len(chain.Pools) == 0 ||
+		chain.BeaconFinality != nil || chain.ParliaFinality != nil || chain.OPOrigin != nil || len(chain.Pools) == 0 ||
 		len(chain.RPCURLs) != 2 || chain.RPCURLs[0] == chain.RPCURLs[1] {
 		return nil, errors.New("REPLAY_PROVIDER_PROFILE")
 	}

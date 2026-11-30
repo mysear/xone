@@ -93,8 +93,12 @@ func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain) er
 		var err error
 		tag := chain.Confirmation
 		view, _ := ctx.Value(beaconOwnerKey{}).(*beaconOwnerView)
+		parlia, _ := ctx.Value(parliaOwnerKey{}).(*parliaOwnerView)
 		if view != nil {
 			tag = view.proof.BlockTag()
+		}
+		if parlia != nil {
+			tag = parlia.tag()
 		}
 		head, err = readHeaderWithLease(source, adapter, s.session(chain.Key), tag)
 		if err == nil && view != nil {
@@ -102,6 +106,9 @@ func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain) er
 		}
 		if err != nil {
 			return err
+		}
+		if parlia != nil && head != parlia.proof.FinalizedReference() {
+			return errors.New("PARLIA_FINALITY_HEAD_CONFLICT")
 		}
 		return bootstrap.CheckFresh(domain.Snapshot{Reference: domain.SnapshotRef{Block: head}}, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
 	}

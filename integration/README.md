@@ -58,6 +58,14 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
+<a id="bsc-parlia-finality"></a>
+
+### BSC Parlia 签名最终性
+
+在 BSC 主网 Go Parser 链配置启用 `parlia_finality` 时，`anchor_hash` 填入独立核对的 Fermi 时代 epoch 区块哈希，`proof_file` 指向从该区块开始的连续 RPC header NDJSON。用原子重命名替换文件，最多包含 4,096 个区块头。验证通过后，Parser 用签名最终化头的编号读状态，并检查基线和每次提交的完整区块引用。文件必须覆盖已持久化游标，最终化头必须满足 `startup.max_baseline_age_ms`。替换失败或证据回退会暂停该链发布。
+
+在 `chain-parser-go` 下可用 `go run ./cmd/verify-parlia-window --headers "$proof_file" --anchor "$anchor_hash" --anchor-height "$anchor_height" --refresh-rpc "$rpc_url" --refresh-interval 5s` 从已核对的 epoch 开始续采。命令在替换文件前校验签名和既有最终化头，采集失败时保留上一次有效文件。省略 `--refresh-interval` 执行一次刷新。
+
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 
 可用 `--max-tail-blocks` 和 `--block-stage-workers` 调整本次 owner 的追赶上限和并行 staging 数量。报告记录这两个配置值。在线和离线验收应使用同一次源码构建的 Go owner 与回放工具。

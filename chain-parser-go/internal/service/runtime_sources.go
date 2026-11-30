@@ -544,16 +544,18 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 			capabilityAnchor = runtimeAnchor(view.Ref)
 		}
 	}
-	var requireBeacon bool
+	var requireBeacon, requireParlia bool
 	if s.cfg != nil {
 		for _, ch := range s.cfg.Config.Chains {
 			if ch.Key == target.Reference.Block.ChainKey {
 				requireBeacon = ch.BeaconFinality != nil
+				requireParlia = ch.ParliaFinality != nil
 				break
 			}
 		}
 	}
 	view, _ := ctx.Value(beaconOwnerKey{}).(*beaconOwnerView)
+	parlia, _ := ctx.Value(parliaOwnerKey{}).(*parliaOwnerView)
 	return func() error {
 		if s.closed.Load() {
 			return ingest.ErrClosed
@@ -563,6 +565,14 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 				return errors.New("BEACON_OWNER_PROOF_REQUIRED")
 			}
 			if err := view.check(target.Reference.Block); err != nil {
+				return err
+			}
+		}
+		if requireParlia {
+			if parlia == nil {
+				return errors.New("PARLIA_OWNER_PROOF_REQUIRED")
+			}
+			if err := parlia.check(target.Reference.Block); err != nil {
 				return err
 			}
 		}

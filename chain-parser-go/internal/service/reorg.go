@@ -31,6 +31,9 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if ch.BeaconFinality != nil {
 		return errors.Join(errors.New("BEACON_FINALITY_PARENT_CONFLICT"), barrierErr)
 	}
+	if ch.ParliaFinality != nil {
+		return errors.Join(errors.New("PARLIA_FINALITY_PARENT_CONFLICT"), barrierErr)
+	}
 	cleanupErr := s.revokeRuntimeSources(ctx, ch, []string{old.Reference.Block.Hash})
 	if err := errors.Join(barrierErr, cleanupErr); err != nil {
 		return err

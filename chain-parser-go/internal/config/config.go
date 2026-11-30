@@ -327,6 +327,7 @@ type Chain struct {
 	RPCRetry           *RPCRetryConfig       `json:"rpc_retry,omitempty"`
 	RPCRateLimit       *RPCRateLimitConfig   `json:"rpc_rate_limit,omitempty"`
 	BeaconFinality     *BeaconFinalityConfig `json:"beacon_finality,omitempty"`
+	ParliaFinality     *ParliaFinalityConfig `json:"parlia_finality,omitempty"`
 	NativeProof        *NativeProofConfig    `json:"native_proof,omitempty"`
 	ReceiptsMode       string                `json:"receipts_mode,omitempty"`
 	ProviderProbe      *ProviderProbeConfig  `json:"provider_probe,omitempty"`
@@ -699,6 +700,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.BeaconFinality != nil && !ch.BeaconFinality.valid(ch, expected) {
 			return errors.New("CONFIG_BEACON_FINALITY")
+		}
+		if ch.ParliaFinality != nil && !ch.ParliaFinality.valid(ch, expected) {
+			return errors.New("CONFIG_PARLIA_FINALITY")
 		}
 		if ch.NativeProof != nil && ch.BlockIntegrity != "known-evm-native-commitments-v2" {
 			return invalid()

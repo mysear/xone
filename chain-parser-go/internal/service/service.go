@@ -46,6 +46,7 @@ type Service struct {
 	checkpointActive          atomic.Bool
 
 	rawMaintenance    *RawMaintenance
+	parliaProof       atomic.Pointer[parliaOwnerView]
 	constructedAt     time.Time
 	scopeTimings      map[string]*scopeRestoreStats
 	historyMu         sync.Mutex
@@ -127,6 +128,9 @@ func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error
 			}
 			if ch.BeaconFinality != nil {
 				return nil, errors.New("BEACON_NORMAL_SOURCE_REQUIRED")
+			}
+			if ch.ParliaFinality != nil {
+				return nil, errors.New("PARLIA_NORMAL_SOURCE_REQUIRED")
 			}
 		}
 	}
@@ -340,11 +344,23 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 	if err != nil {
 		return err
 	}
+	ctx, parliaView, err := s.parliaContext(ctx, chain)
+	if err != nil {
+		return err
+	}
 	anchorTag := chain.Confirmation
 	if beaconView != nil {
 		anchorTag = beaconView.proof.BlockTag()
 	}
+	if parliaView != nil {
+		anchorTag = parliaView.tag()
+	}
 	if fixed != nil {
+		if parliaView != nil {
+			if err := parliaView.check(*fixed); err != nil {
+				return err
+			}
+		}
 		anchorTag = fmt.Sprintf("0x%x", fixed.Number)
 	}
 	if len(chain.Pools) == 0 && s.source == nil {
@@ -412,6 +428,14 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 		}
 		if beaconView != nil {
 			if err := beaconView.check(block); err != nil {
+				return err
+			}
+		}
+		if parliaView != nil {
+			if fixed == nil && block != parliaView.proof.FinalizedReference() {
+				return errors.New("PARLIA_FINALITY_HEAD_CONFLICT")
+			}
+			if err := parliaView.check(block); err != nil {
 				return err
 			}
 		}
@@ -564,9 +588,16 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if e != nil {
 		return e
 	}
+	ctx, parliaView, e := s.parliaContext(ctx, ch)
+	if e != nil {
+		return e
+	}
 	tag := ch.Confirmation
 	if beaconView != nil {
 		tag = beaconView.proof.BlockTag()
+	}
+	if parliaView != nil {
+		tag = parliaView.tag()
 	}
 	var reader interface {
 		Header(context.Context, string) (domain.BlockRef, error)
@@ -580,6 +611,14 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	}
 	if beaconView != nil {
 		if err := beaconView.check(head); err != nil {
+			return err
+		}
+	}
+	if parliaView != nil {
+		if head != parliaView.proof.FinalizedReference() {
+			return errors.New("PARLIA_FINALITY_HEAD_CONFLICT")
+		}
+		if err := parliaView.check(current.Reference.Block); err != nil {
 			return err
 		}
 	}
@@ -727,6 +766,8 @@ func (s *Service) Handler() http.Handler {
 				profile, confirmation = chain.BlockIntegrity, chain.Confirmation
 				if chain.BeaconFinality != nil {
 					policy = "PINNED_BEACON_FINALITY"
+				} else if chain.ParliaFinality != nil {
+					policy = "PINNED_PARLIA_FINALITY"
 				} else if chain.OPOrigin != nil {
 					policy = "PROVIDER_TAG_WITH_FINALIZED_L1_ORIGIN"
 				}
