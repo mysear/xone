@@ -332,7 +332,7 @@ CASES['optimism-velodrome-uniswap-follow'] = replace(
 )
 
 CASES['optimism-velodrome-stable-uniswap'] = replace(
-    CASES['optimism-velodrome-uniswap'],
+    CASES['optimism-velodrome-uniswap-follow'],
     static_pool=dict(id='0xa3031d9fd5010496a2baf8afce27ef6f3849fb10', protocol='velodrome-v2-stable',
                      token0='0x1f32b1c2345538c0c6f582fcb022739c4a194ebb', token1=OP_STACK_WETH,
                      fee_numerator=5, fee_denominator=10000, stable=VELODROME_IDENTITY),
@@ -515,8 +515,7 @@ CASES['base-follow'] = replace(
 )
 
 CASES['base-aerodrome-stable-uniswap'] = replace(
-    CASES['base'],
-    prefetch_bulk_receipts=(True, True),
+    CASES['base-follow'],
     static_pool=dict(id='0x9e8bfeb5c73f3f897bebdb49cc4161fece0b0c55', protocol='aerodrome-v2-stable',
                      token0='0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22', token1=OP_STACK_WETH,
                      fee_numerator=5, fee_denominator=10000, stable=AERODROME_IDENTITY),
