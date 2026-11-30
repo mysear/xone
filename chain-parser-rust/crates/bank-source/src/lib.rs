@@ -394,8 +394,7 @@ impl Observer {
             let latest = updates
                 .rows
                 .iter()
-                .filter(|((k, _), _)| k == pubkey)
-                .next_back()
+                .rfind(|((key, _), _)| key == pubkey)
                 .map(|(_, r)| r);
             let observed = latest.or_else(|| parent.as_ref().and_then(|p| p.rows.get(pubkey)));
             let row = if let Some(row) = observed {

@@ -58,6 +58,28 @@ fn digest(value: &str) -> bool {
     value.len() == 64 && value == value.to_ascii_lowercase() && hex::decode(value).is_ok()
 }
 impl LfjState {
+    /// Return whether each swap direction can reach a bin with output reserves.
+    pub fn liquidity_directions(&self) -> [bool; 2] {
+        let active = field(&self.parameters, 232, 24);
+        let middle = self.bins.partition_point(|bin| u64::from(bin.id) < active);
+        let active_present = self
+            .bins
+            .get(middle)
+            .is_some_and(|bin| u64::from(bin.id) == active);
+        let steps = self.max_steps.saturating_sub(u32::from(!active_present)) as usize;
+        [
+            self.bins[..middle + usize::from(active_present)]
+                .iter()
+                .rev()
+                .take(steps)
+                .any(|bin| !bin.reserve1.0.is_zero()),
+            self.bins[middle..]
+                .iter()
+                .take(steps)
+                .any(|bin| !bin.reserve0.0.is_zero()),
+        ]
+    }
+
     pub fn validate(&self, p: &Pool) -> Result<()> {
         if p.protocol != PROFILE
             || p.adapter_version != ADAPTER

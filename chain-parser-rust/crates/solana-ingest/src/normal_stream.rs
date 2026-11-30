@@ -96,35 +96,6 @@ impl Drop for SourceRegistration {
     }
 }
 
-#[cfg(test)]
-mod registration_tests {
-    use super::*;
-
-    #[test]
-    fn failed_request_rename_cleans_temporary_file() {
-        let directory =
-            std::env::temp_dir().join(format!("xone-request-rename-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("session.request");
-        std::fs::create_dir(&path).unwrap();
-        let mut registration = SourceRegistration {
-            path: path.clone(),
-            body: json!({"expires_ms": 0}),
-            ttl: 1000,
-        };
-
-        let result = registration.refresh();
-        let temporary = path.with_extension("request.tmp");
-        let wrote_temporary_file = temporary.is_file();
-        drop(registration);
-        let removed_temporary_file = !temporary.exists();
-        std::fs::remove_dir_all(directory).unwrap();
-
-        assert_eq!(result.unwrap_err().0, "NATIVE_SOURCE_REQUEST_IO");
-        assert!(wrote_temporary_file && removed_temporary_file);
-    }
-}
-
 impl Parser {
     pub fn stream_status(&self, chain: &str) -> Result<StreamStatus> {
         self.stream_statuses
@@ -730,4 +701,33 @@ fn read_optional_token(parser: &Parser, cfg: &YellowstoneConfig) -> Result<Optio
         return Err(err("YELLOWSTONE_TOKEN_FILE"));
     }
     Ok(Some(value.into()))
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn failed_request_rename_cleans_temporary_file() {
+        let directory =
+            std::env::temp_dir().join(format!("xone-request-rename-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("session.request");
+        std::fs::create_dir(&path).unwrap();
+        let mut registration = SourceRegistration {
+            path: path.clone(),
+            body: json!({"expires_ms": 0}),
+            ttl: 1000,
+        };
+
+        let result = registration.refresh();
+        let temporary = path.with_extension("request.tmp");
+        let wrote_temporary_file = temporary.is_file();
+        drop(registration);
+        let removed_temporary_file = !temporary.exists();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert_eq!(result.unwrap_err().0, "NATIVE_SOURCE_REQUEST_IO");
+        assert!(wrote_temporary_file && removed_temporary_file);
+    }
 }
