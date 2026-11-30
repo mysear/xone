@@ -111,6 +111,9 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	}
 	if response.Error != nil {
 		code := fmt.Sprintf("RPC_ERROR_%d", response.Error.Code)
+		if response.Error.Code == -32602 && strings.HasPrefix(response.Error.Message, "Archive requests require a personal token.") {
+			return &CallError{Class: AccessDenied, Code: "RPC_ARCHIVE_ACCESS_DENIED"}
+		}
 		// Public dRPC and OnFinality gateways can report throttling in a
 		// successful HTTP response.
 		if response.Error.Code == 15 && response.Error.Message == "You reached Public endpoint rate limit, please upgrade to paid plan" ||
@@ -363,7 +366,7 @@ var ErrWrongGenesis = errors.New("RPC_WRONG_GENESIS")
 // endpoint. Some public gateways forbid height zero but serve the fixed hash.
 func VerifyEVMGenesis(genesis string, read func(string, []any) (json.RawMessage, error)) error {
 	raw, err := read("eth_getBlockByNumber", []any{"0x0", false})
-	byHash := err != nil && err.Error() == "RPC_HTTP_403" && isEVMHash(genesis)
+	byHash := err != nil && (err.Error() == "RPC_HTTP_403" || err.Error() == "RPC_ARCHIVE_ACCESS_DENIED") && isEVMHash(genesis)
 	if byHash {
 		raw, err = read("eth_getBlockByHash", []any{genesis, false})
 	}
