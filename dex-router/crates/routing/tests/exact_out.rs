@@ -100,6 +100,43 @@ fn pancake_v2_estimates_match_router_at_bsc_136531065() {
 }
 
 #[test]
+fn reserve_only_v2_uses_the_minimum_whole_input_without_funds() {
+    let fixture = data();
+    let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();
+    pool.protocol = "uniswap-v2".into();
+    pool.adapter_version = "uniswap-v2/1".into();
+    pool.v2.as_mut().unwrap().swap = None;
+    pool.reserve0 = "997".parse().unwrap();
+    pool.reserve1 = "1001".parse().unwrap();
+    let path = edges(
+        std::slice::from_ref(&pool),
+        &[
+            serde_json::json!(pool.token0),
+            serde_json::json!(pool.token1),
+        ],
+    );
+    let target = "1".parse().unwrap();
+    let state = BTreeMap::from([(pool.pool_id.clone(), pool)]);
+    let mut trial = state.clone();
+    let quote =
+        xone_routing::exact_out::evaluate_path_context(&mut trial, &path, &target, None).unwrap();
+    assert_eq!(quote.amount_in, target);
+    assert_eq!(quote.amount_out, target);
+    let funds = Funds {
+        sender: fixture["context"]["sender"].as_str().unwrap(),
+        recipient: fixture["context"]["recipient"].as_str().unwrap(),
+    };
+    let mut trial = state.clone();
+    assert_eq!(
+        xone_routing::exact_out::evaluate_path(&mut trial, &path, &target, funds)
+            .unwrap_err()
+            .0,
+        "EXACT_OUT_PROTOCOL_UNSUPPORTED"
+    );
+    assert_eq!(trial, state);
+}
+
+#[test]
 fn reverse_targets_then_forward_state_replay_match_every_original_router_path() {
     let f = data();
     let sender = f["context"]["sender"].as_str().unwrap();

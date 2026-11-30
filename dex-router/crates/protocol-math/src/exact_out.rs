@@ -42,6 +42,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
     matches!(
         protocol,
         v2_swap::PROFILE
+            | "uniswap-v2"
             | "pancake-v2"
             | crate::aerodrome::VOLATILE_PROFILE
             | crate::aerodrome::VELODROME_VOLATILE_PROFILE
@@ -92,11 +93,10 @@ pub fn quote_exact_out_for_origin(
     quote_exact_out(pool, output, zero)
 }
 
-/// Fixed original Router02 execution template with standard external funding.
-/// Other protocols and Token behaviors need their own independent interface.
+/// Quotes a fixed output using the pool's admitted pricing model.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
-    if pool.protocol == "pancake-v2" {
-        return pancake_v2_exact_out(pool, output, zero);
+    if matches!(pool.protocol.as_str(), "uniswap-v2" | "pancake-v2") {
+        return v2_reserve_exact_out(pool, output, zero);
     }
     if crate::aerodrome::is_volatile_profile(&pool.protocol) {
         pool.validate()?;
@@ -314,7 +314,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     })
 }
 
-fn pancake_v2_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
+fn v2_reserve_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
     pool.validate()?;
     if pool.token_behavior != "standard" {
         return Err(err("TOKEN_BEHAVIOR_UNSUPPORTED"));
@@ -335,7 +335,13 @@ fn pancake_v2_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exac
     }
     let numerator = reserve_in * &output.0 * pool.fee_denominator;
     let denominator = (reserve_out - &output.0) * (pool.fee_denominator - pool.fee_numerator);
-    let amount_in = Amount::checked(numerator / denominator + 1u8)?;
+    let amount_in = if pool.protocol == "pancake-v2" {
+        // PancakeSwap Router02 adds one even on exact division.
+        numerator / denominator + 1u8
+    } else {
+        (numerator + &denominator - 1u8) / denominator
+    };
+    let amount_in = Amount::checked(amount_in)?;
     let next_in = reserve_in + &amount_in.0;
     if next_in.bits() > 112 {
         return Err(err("V2_RESERVE_OVERFLOW"));

@@ -350,6 +350,7 @@ pub fn evaluate_path_context(
         matches!(
             (chain.as_str(), other.as_str(), v3.as_str()),
             ("evm:56", "pancake-v2", "pancake-v3")
+                | ("evm:137", "uniswap-v2", "uniswap-v3")
                 | ("evm:8453", VOLATILE_PROFILE, "uniswap-v3")
                 | ("evm:10", VELODROME_VOLATILE_PROFILE, "uniswap-v3")
                 | ("evm:43114", xone_domain::lfj::PROFILE, "uniswap-v3")
@@ -371,7 +372,7 @@ pub fn evaluate_path_context(
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
         if funds.is_some()
-            && (pool.protocol == "pancake-v2"
+            && (matches!(pool.protocol.as_str(), "uniswap-v2" | "pancake-v2")
                 || xone_protocol_math::aerodrome::is_volatile_profile(&pool.protocol))
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
@@ -647,7 +648,7 @@ pub fn search(
     for p in pools {
         if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
             || funds.is_some()
-                && (p.protocol == "pancake-v2"
+                && (matches!(p.protocol.as_str(), "uniswap-v2" | "pancake-v2")
                     || xone_protocol_math::aerodrome::is_volatile_profile(&p.protocol))
         {
             excluded

@@ -60,6 +60,8 @@ Avalanche 主网区块 `33319979–33319980` 的 BTC.b/USDT LFJ 池通过动态�
 
 Avalanche Tenderly 端点对不存在的哈希在余额、代码、调用和存储请求中返回 JSON-RPC 错误码 `3`。Parser 在消息精确匹配请求哈希时才将该结果用于区块哈希探测。实际端点四种请求及 Go RPC、目录、来源探测的定向竞态测试均已验证。普通合约回退、同码的其他区块哈希继续按原错误处理。
 
+Avalanche 主网在 `32617460` 动态发现 LFJ BTC.b/USDC 池后，Go Parser 和 Rust Router 在同一代次依序发布至 `32617508`，共 48 个后续区块。每块核对 Avalanche 官方 RPC 与 Tenderly 的区块哈希和 Router journal 游标。创池时 LFJ 池显示无可达流动性。末块 LFJ 与 Uniswap V3 USDC/USDT 同时可报价，BTC.b ↔ USDT 双向两跳免地址 ExactIn 输出为 `301644` 和 `329`，以它们为目标的 ExactOut 输入为 `1000` 和 `99811`，全部按最小单位计。两家 RPC 同块原合约返回一致，限制一跳的 ExactIn 返回 `NO_ROUTE`。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)
@@ -81,6 +83,8 @@ Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时
 五条首发链的 Uniswap V3 公网报价验收调用各链部署的 QuoterV2，核对末块哈希与工厂，再对照常规 Router 的两个方向和两种报价模式。Polygon PoS `98199618–98199624` 的 6 个提交、Avalanche C-Chain `101767018–101767023` 的 3 个结算提交、Base `64069571–64069575`、Arbitrum One `528716294–528716298` 和 OP Mainnet `160202759–160202763` 的各 4 个提交均通过。五个窗口的优化模式离线报告均与现场报告逐字节一致。 [验收入口](integration/tools/acceptance/public_evm_window.py)
 
 按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
+
+Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
 
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)
 

@@ -2,6 +2,7 @@
 """Follow a fixed public factory event through the Go owner and Router."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +19,7 @@ import urllib.request
 
 from configuration import ROOT, config_for, save_config, service_command
 from public_evm_window import V3_QUOTERS
-from public_rpc_smoke import rpc
+from public_rpc_smoke import rpc, rpc_reply
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port, read_http
 
@@ -47,6 +48,7 @@ class FactoryCase:
     settlement_heads: tuple[int, int] | None = None
     cross_dex_sell_amount: int | None = None
     expect_empty: bool = False
+    lfj_quote_inputs: tuple[int, int] | None = None
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -184,6 +186,7 @@ CASES = {
         new_token='0x8ab091321ab84855236cd3f0b13879ea8203a4a3',
         # Both RPC sources returned the same QuoterV2 amounts at the creation block.
         forward_amount='247377548113', reverse_amount='979135502567008',
+        cross_dex_sell_amount=1000,
     ),
     'optimism': FactoryCase(
         chain='evm:10', genesis='0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b',
@@ -352,6 +355,22 @@ CASES['avalanche-lfj-discovery'] = replace(
     forward_amount=None, reverse_amount=None, sell_amount='1000000', settlement_heads=None, expect_empty=True,
 )
 
+_lfj_discovery = CASES['avalanche-lfj-discovery']
+CASES['avalanche-lfj-funded'] = replace(
+    _lfj_discovery,
+    sources=(CASES['avalanche'].sources[0], _lfj_discovery.sources[0]), receipts_mode='per-tx',
+    creation_height=32617460, creation_hash='0x02a734296e7225eb5e398dd87e884cc2208c860183bd9128b68c7f838d4afd8e',
+    probe_height=32617459, probe_hash='0xf882cf3fc1e9ac10a27a3a47f33a7f8428955ded5439680bbda9624d2ce7b3bb',
+    quote_height=32617508, quote_hash='0x84562260974bf731221c4a6432f39e13fd166c95ea940419a5326926ab17a635',
+    static_pool=dict(AVALANCHE_USDT_USDC, v3=dict(AVALANCHE_USDT_USDC['v3'], tick_read_multicall=True)),
+    factory=dict(_lfj_discovery.factory, since=32617460, lfj=dict(_lfj_discovery.factory['lfj'], token_code_sha256={
+        _lfj_discovery.new_token: _lfj_discovery.factory['lfj']['token_code_sha256'][_lfj_discovery.new_token],
+        LFJ_POOL['token1']: LFJ_POOL['lfj']['expected_token1_code_sha256'],
+    })),
+    base_token=LFJ_POOL['token1'], new_pool='0x2d8c887a9b691f2b185d76cb3f7408163bc6717d',
+    expect_empty=False, lfj_quote_inputs=(1000, 100000),
+)
+
 
 CASES['slipstream'] = replace(
     CASES['base'],
@@ -386,7 +405,71 @@ def rpc_request_key(method, params):
     return json.dumps([method, params], sort_keys=True, separators=(',', ':'))
 
 
-def proxy(stack, source, current_height, recorded=None):
+def lfj_rpc_reply(endpoint, request, method):
+    for delay in (1, 2, 4, 8, None):
+        try:
+            return rpc_reply(endpoint, request, method)
+        except ValueError as exc:
+            if delay is None or not any(error in str(exc) for error in ('curl: (28)', 'URL returned error: 429')):
+                raise
+            time.sleep(delay)
+
+
+def lfj_rpc_batch(endpoint, calls):
+    request = [dict(jsonrpc='2.0', id=i, method=method, params=params)
+               for i, (method, params) in enumerate(calls)]
+    reply = lfj_rpc_reply(endpoint, request, calls[0][0])
+    require(isinstance(reply, list) and len(reply) == len(calls), 'LFJ_RPC_BATCH_SIZE')
+    values = {}
+    for row in reply:
+        require(isinstance(row, dict) and row.get('jsonrpc') == '2.0' and type(row.get('id')) is int
+                and row['id'] not in values and 0 <= row['id'] < len(calls)
+                and 'error' not in row and row.get('result') is not None, 'LFJ_RPC_BATCH_REPLY')
+        values[row['id']] = row['result']
+    return [values[i] for i in range(len(calls))]
+
+
+def prefetch_lfj_receipts(case):
+    def read_block(endpoint, height, bulk_receipts):
+        block_calls = [('eth_getBlockByNumber', [hex(height), full]) for full in (False, True)]
+        block, full = lfj_rpc_batch(endpoint, block_calls)
+        txs = block['transactions']
+        require(block['number'] == full['number'] == hex(height) and block['hash'] == full['hash']
+                and txs == [tx['hash'] for tx in full['transactions']], 'LFJ_BLOCK_CAPTURE_IDENTITY')
+        receipt_calls = [('eth_getTransactionReceipt', [tx]) for tx in txs]
+        if bulk_receipts:
+            method = 'eth_getBlockReceipts'
+            request = dict(jsonrpc='2.0', id=0, method=method, params=[block['hash']])
+            reply = lfj_rpc_reply(endpoint, request, method)
+            require(reply.get('jsonrpc') == '2.0' and reply.get('id') == 0 and 'error' not in reply
+                    and isinstance(reply.get('result'), list), 'LFJ_RPC_BLOCK_RECEIPTS_REPLY')
+            receipts = reply['result']
+        else:
+            receipts = [row for start in range(0, len(receipt_calls), 10)
+                        for row in lfj_rpc_batch(endpoint, receipt_calls[start:start + 10])]
+        require(all(row['blockHash'] == block['hash'] and row['transactionHash'] == tx
+                    for tx, row in zip(txs, receipts, strict=True)), 'LFJ_RECEIPT_CAPTURE_IDENTITY')
+        return {rpc_request_key(method, params): value
+                for (method, params), value in zip(block_calls + receipt_calls, [block, full] + receipts, strict=True)}
+
+    def read_source(endpoint, bulk_receipts):
+        identity_calls = [('eth_chainId', []), ('eth_getBlockByNumber', ['0x0', False])]
+        chain_id, genesis = lfj_rpc_batch(endpoint, identity_calls)
+        require(chain_id == hex(43114) and genesis['hash'] == case.genesis, 'LFJ_RPC_CHAIN_IDENTITY')
+        recorded = {rpc_request_key(method, params): value
+                    for (method, params), value in zip(identity_calls, (chain_id, genesis), strict=True)}
+        for height in range(case.probe_height, case.quote_height + 1):
+            recorded.update(read_block(endpoint, height, bulk_receipts))
+        return recorded
+
+    official, tenderly = case.sources
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        sources = {official: workers.submit(read_source, official, False),
+                   tenderly: workers.submit(read_source, tenderly, True)}
+        return {endpoint: task.result() for endpoint, task in sources.items()}
+
+
+def proxy(stack, source, current_height, recorded=None, *, record_state=False):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -420,11 +503,27 @@ def proxy(stack, source, current_height, recorded=None):
                     self.send_error(502)
                     return
                 payload, status = upstream.stdout[:-3], int(upstream.stdout[-3:])
+                if (record_state and status == 200 and not isinstance(query, list)
+                        and query['method'] in ('eth_call', 'eth_getBalance', 'eth_getCode', 'eth_getStorageAt')
+                        and isinstance(query['params'][-1], dict)
+                        and query['params'][-1].get('requireCanonical') is True
+                        and 'blockHash' in query['params'][-1]):
+                    try:
+                        reply = json.loads(payload)
+                    except ValueError:
+                        reply = None
+                    if (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == query['id']
+                            and 'error' not in reply and isinstance(reply.get('result'), str)
+                            and reply['result'].startswith('0x')):
+                        recorded.setdefault(key, reply['result'])
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Handler))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -550,13 +649,47 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:].zfill(64)}'
                 f'{case.new_token[2:].zfill(64)}{fee:064x}') == '0x' + case.new_pool[2:].zfill(64),
             'CLONE_V3_QUOTER_POOL')
-    forward_mid = pool_amount_out(call, static['id'], case.cross_dex_sell_amount, static_token)
+    if 'v2' in static:
+        pair = static['id']
+        for selector, address in (
+            ('0xc45a0155', static['v2']['expected_factory']),
+            ('0x0dfe1681', static['token0']),
+            ('0xd21220a7', static['token1']),
+        ):
+            require(call(pair, selector) == '0x' + address[2:].zfill(64), 'V2_REFERENCE_PAIR_IDENTITY')
+        reserves = call(pair, '0x0902f1ac')
+        require(len(reserves) == 194, 'V2_REFERENCE_RESERVES')
+        reserve0, reserve1 = int(reserves[2:66], 16), int(reserves[66:130], 16)
+        fee_denominator = static['fee_denominator']
+        fee_multiplier = fee_denominator - static['fee_numerator']
+        require(min(reserve0, reserve1, fee_multiplier) > 0, 'V2_REFERENCE_PARAMETERS')
+
+        def static_out(amount, sell):
+            reserve_in, reserve_out = (reserve0, reserve1) if sell == static['token0'] else (reserve1, reserve0)
+            net = amount * fee_multiplier
+            return net * reserve_out // (reserve_in * fee_denominator + net)
+
+        def static_in(output, sell):
+            reserve_in, reserve_out = (reserve0, reserve1) if sell == static['token0'] else (reserve1, reserve0)
+            require(0 < output < reserve_out, 'V2_REFERENCE_OUTPUT_RANGE')
+            denominator = (reserve_out - output) * fee_multiplier
+            amount = (reserve_in * output * fee_denominator + denominator - 1) // denominator
+            require(static_out(amount - 1, sell) < output <= static_out(amount, sell), 'V2_REFERENCE_INPUT_BOUNDARY')
+            return amount
+    else:
+        def static_out(amount, sell):
+            return pool_amount_out(call, static['id'], amount, sell)
+
+        def static_in(output, sell):
+            return volatile_required_input(call, static, output, sell)
+
+    forward_mid = static_out(case.cross_dex_sell_amount, static_token)
     reverse_mid = uni(int(reverse_input), case.new_token, case.base_token)
     forward_target = uni(forward_mid, case.base_token, case.new_token)
-    reverse_target = pool_amount_out(call, static['id'], reverse_mid, case.base_token)
+    reverse_target = static_out(reverse_mid, case.base_token)
     forward_required = uni(forward_target, case.base_token, case.new_token, exact_out=True)
-    reverse_required = volatile_required_input(call, static, reverse_target, case.base_token)
-    forward_in = volatile_required_input(call, static, forward_required, static_token)
+    reverse_required = static_in(reverse_target, case.base_token)
+    forward_in = static_in(forward_required, static_token)
     reverse_in = uni(reverse_required, case.new_token, case.base_token, exact_out=True)
     check_block()
     return (
@@ -687,8 +820,9 @@ def check_exact_out(router, token, case, snapshot, checks):
         body = dict(chainKey=case.chain, kind='EXACT_OUT', sellToken=sell, buyToken=buy, buyAmount=str(target),
                     maxSellAmount=str(int(required) * 2), slippageBps=50, verification='FAST',
                     constraints=dict(maxHops=len(path)))
-        response = read_http(router + '/v1/quote-exact-out', token, body)
-        require(response['status'] == 200, f'FACTORY_EXACT_OUT_FAILED: {str(response)[:500]}')
+        url = router + '/v1/quote-exact-out'
+        response = read_http(url, token, body)
+        require(response['status'] == 200, f'FACTORY_EXACT_OUT_FAILED {sell} -> {buy}: {str(response)[:500]}')
         result = response['body']
         paths = [[edge['pool_id'] for edge in route['edges']] for route in result['routes']]
         require(result['estimateOnly'] and result['snapshotRef'] == snapshot and paths == [path]
@@ -696,13 +830,17 @@ def check_exact_out(router, token, case, snapshot, checks):
                 and (len(path) == 1 or result['routes'][0]['factory'] == '')
                 and result['buyAmount'] == str(target) and result['requiredSellAmount'] == str(required),
                 'FACTORY_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH')
+        if len(path) > 1:
+            one_hop = read_http(url, token, dict(body, constraints=dict(maxHops=1)))
+            require(one_hop['status'] == 404 and one_hop['body']['error'] == 'NO_ROUTE',
+                    'FACTORY_EXACT_OUT_ONE_HOP_ACCEPTED')
         reports.append(result)
     return reports
 
 
-def lfj_amount(call, amount, swap_for_y, *, exact_out=False):
+def lfj_amount(call, pool, amount, swap_for_y, *, exact_out=False):
     selector = '0xabcd7830' if exact_out else '0xe77366f8'
-    response = call(LFJ_POOL['id'], f'{selector}{amount:064x}{int(swap_for_y):064x}')
+    response = call(pool, f'{selector}{amount:064x}{int(swap_for_y):064x}')
     require(isinstance(response, str) and response.startswith('0x') and len(response) == 194, 'LFJ_REFERENCE_RESULT')
     first, second = int(response[2:66], 16), int(response[66:130], 16)
     amount, remainder = (first, second) if exact_out else (second, first)
@@ -733,7 +871,8 @@ def lfj_reference(endpoint, case, mixed):
     def call(pool, data):
         return read('eth_call', [dict(to=pool, data=data), anchor])
 
-    tokens = (LFJ_POOL['token0'], LFJ_POOL['token1'])
+    tokens = ((case.new_token, case.base_token) if case.lfj_quote_inputs else (LFJ_POOL['token0'], LFJ_POOL['token1']))
+    pool = case.new_pool
     if mixed:
         usdt, usdc = case.static_pool['token0'], case.static_pool['token1']
         require(usdc == tokens[1], 'LFJ_V3_SHARED_TOKEN')
@@ -753,30 +892,30 @@ def lfj_reference(endpoint, case, mixed):
                     and int(result[2:66], 16) > 0, 'LFJ_V3_REFERENCE_AMOUNT')
             return int(result[2:66], 16)
 
-        forward_input, reverse_input = 10**16, 10**5
-        forward_leg = lfj_amount(call, forward_input, True)
+        forward_input, reverse_input = case.lfj_quote_inputs or (10**16, 10**5)
+        forward_leg = lfj_amount(call, pool, forward_input, True)
         reverse_leg = uni(reverse_input, usdt, usdc)
         forward_output = uni(forward_leg, usdc, usdt)
-        reverse_output = lfj_amount(call, reverse_leg, False)
+        reverse_output = lfj_amount(call, pool, reverse_leg, False)
         forward_mid = uni(forward_output, usdc, usdt, exact_out=True)
-        reverse_mid = lfj_amount(call, reverse_output, False, exact_out=True)
-        forward_required = lfj_amount(call, forward_mid, True, exact_out=True)
+        reverse_mid = lfj_amount(call, pool, reverse_output, False, exact_out=True)
+        forward_required = lfj_amount(call, pool, forward_mid, True, exact_out=True)
         reverse_required = uni(reverse_mid, usdt, usdc, exact_out=True)
         # This sample has exact intermediate and final delivery at the targets.
-        require(lfj_amount(call, forward_required, True) == forward_mid
-                and lfj_amount(call, reverse_mid, False) == reverse_output, 'LFJ_V3_REFERENCE_SURPLUS')
+        require(lfj_amount(call, pool, forward_required, True) == forward_mid
+                and lfj_amount(call, pool, reverse_mid, False) == reverse_output, 'LFJ_V3_REFERENCE_SURPLUS')
         check_block()
         return (
             (tokens[0], usdt, (forward_input, forward_leg, forward_output),
-             (forward_required, forward_mid, forward_output), [LFJ_POOL['id'], v3]),
+             (forward_required, forward_mid, forward_output), [pool, v3]),
             (usdt, tokens[0], (reverse_input, reverse_leg, reverse_output),
-             (reverse_required, reverse_mid, reverse_output), [v3, LFJ_POOL['id']]),
+             (reverse_required, reverse_mid, reverse_output), [v3, pool]),
         )
 
     amounts = []
     for (sell, buy), (amount, swap_for_y) in zip((tokens, tokens[::-1]), ((10**17, True), (10**6, False))):
-        output = lfj_amount(call, amount, swap_for_y)
-        required = lfj_amount(call, output, swap_for_y, exact_out=True)
+        output = lfj_amount(call, pool, amount, swap_for_y)
+        required = lfj_amount(call, pool, output, swap_for_y, exact_out=True)
         amounts.append((sell, buy, (amount, output), (required, output), [LFJ_POOL['id']]))
     return amounts
 
@@ -794,6 +933,25 @@ def lfj_recorded_state(path, block_hash):
             key = rpc_request_key(row['method'], row['params'])
             require(recorded.setdefault(key, row['result']) == row['result'], 'LFJ_REPLAY_DISAGREEMENT')
     return recorded
+
+
+def check_lfj_quotes(router, token, case, references, *, mixed):
+    quotes, orders = [], []
+    for sell, buy, exact_in_amounts, exact_out_amounts, path in references:
+        amount, *_, output = map(str, exact_in_amounts)
+        result = quote(router, token, case, sell, buy, amount, output, path)
+        if mixed:
+            first = quote(router, token, case, sell, case.static_pool['token1'], amount,
+                          str(exact_in_amounts[1]), path[:1])
+            require(first['snapshotRef'] == result['snapshotRef'], 'LFJ_V3_EXACT_IN_INTERMEDIATE_SNAPSHOT')
+            rejected = exact_in(router, token, case, sell, buy, amount, 1)
+            require(rejected['status'] == 404 and rejected['body']['error'] == 'NO_ROUTE', 'LFJ_V3_ONE_HOP_ACCEPTED')
+        quotes.append(result)
+        orders.append((sell, buy, exact_out_amounts, path))
+    snapshot = quotes[0]['snapshotRef']
+    require(snapshot == quotes[1]['snapshotRef'] and snapshot['block']['hash'] == case.quote_hash,
+            'LFJ_QUOTE_SNAPSHOT_CHANGED')
+    return dict(exact_in=quotes, exact_out=check_exact_out(router, token, case, snapshot, orders))
 
 
 def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False):
@@ -832,22 +990,8 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         wait(router_process, router + '/v1/quote-options', token, lambda state:
              any(chain.get('ready') and chain['snapshotRef']['block']['hash'] == case.quote_hash
                  for chain in state.get('chains', [])), timeout=180)
-        quotes, orders = [], []
-        for sell, buy, exact_in_amounts, exact_out_amounts, path in witnesses[0]:
-            amount, *_, output = map(str, exact_in_amounts)
-            result = quote(router, token, case, sell, buy, amount, output, path)
-            if mixed:
-                first = quote(router, token, case, sell, LFJ_POOL['token1'], amount, str(exact_in_amounts[1]), path[:1])
-                require(first['snapshotRef'] == result['snapshotRef'], 'LFJ_V3_EXACT_IN_INTERMEDIATE_SNAPSHOT')
-                rejected = exact_in(router, token, case, sell, buy, amount, 1)
-                require(rejected['status'] == 404 and rejected['body']['error'] == 'NO_ROUTE', 'LFJ_V3_ONE_HOP_ACCEPTED')
-            quotes.append(result)
-            orders.append((sell, buy, exact_out_amounts, path))
-        snapshot = quotes[0]['snapshotRef']
-        require(snapshot == quotes[1]['snapshotRef'] and snapshot['block']['hash'] == case.quote_hash,
-                'LFJ_QUOTE_SNAPSHOT_CHANGED')
-        exact_out = check_exact_out(router, token, case, snapshot, orders)
-        report = dict(block=case.quote_height, exact_in=quotes, exact_out=exact_out,
+        quotes = check_lfj_quotes(router, token, case, witnesses[0], mixed=mixed)
+        report = dict(block=case.quote_height, **quotes,
                       quote_reference_source_count=len(witnesses), recorded_state_calls=len(recorded or {}))
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
@@ -863,7 +1007,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         static_token = (pair - {case.base_token}).pop()
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     mixed_exact_out = None
-    if slipstream:
+    if case.lfj_quote_inputs:
+        quote_sources = quote_sources or case.sources
+        lfj_witnesses = [lfj_reference(endpoint, case, True) for endpoint in quote_sources]
+        require(all(values == lfj_witnesses[0] for values in lfj_witnesses), 'LFJ_REFERENCE_DISAGREEMENT')
+    elif slipstream:
         references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
         require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
         forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = references[0]
@@ -889,8 +1037,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
                 genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
     pool_ids = {case.static_pool['id'], case.new_pool}
+    recorded = prefetch_lfj_receipts(case) if case.lfj_quote_inputs else {}
     with ExitStack() as stack:
-        readers = [proxy(stack, endpoint, lambda: height) for endpoint in case.sources]
+        sources = case.sources[::-1] if case.lfj_quote_inputs else case.sources
+        readers = [proxy(stack, endpoint, lambda: height, recorded.get(endpoint), record_state=bool(case.lfj_quote_inputs))
+                   for endpoint in sources]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
         parser_cfg['startup']['max_tail_blocks'] = 8
@@ -908,13 +1059,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 max_backoff_ms=30000, max_age_ms=120000, max_providers=2,
             ),
             dynamic_catalog=dict(
-                timeout_ms=120000 if slipstream else 45000, max_candidates=16, max_pools=16, max_bytes=16 << 20,
+                timeout_ms=120000 if slipstream or case.lfj_quote_inputs else 45000,
+                max_candidates=16, max_pools=16, max_bytes=16 << 20,
                 max_receipts=4096, max_logs=10000,
                 sources=[case.factory],
             ),
             pools=[case.static_pool],
         )]
-        if case.expect_empty:
+        if case.expect_empty or case.lfj_quote_inputs:
             parser_cfg['chains'][0]['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000,
                                                       attempt_timeout_ms=5000)
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
@@ -947,7 +1099,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
         router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
         quote_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
-        height = admission_tip if case.settlement_heads else case.quote_height
+        if not case.lfj_quote_inputs:
+            height = admission_tip if case.settlement_heads else case.quote_height
         def open_scope(state):
             return next((chain for chain in state.get('chains', []) if chain['chainKey'] == case.chain), {})
 
@@ -960,6 +1113,39 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             )
 
         options_url = router + '/v1/quote-options'
+        if case.lfj_quote_inputs:
+            def published(chain, target, block_hash, seq):
+                snapshot = chain.get('snapshotRef') or {}
+                return (chain.get('ready') and snapshot['block']['number_or_slot'] == target
+                        and snapshot['block']['hash'] == block_hash
+                        and snapshot['online_generation'] == ref['online_generation']
+                        and snapshot['journal_seq'] == seq
+                        and {pool['poolId'] for pool in chain['pools']} == pool_ids)
+
+            chain = open_scope(wait(quote_process, options_url, token, lambda state:
+                                    published(open_scope(state), case.creation_height, case.creation_hash,
+                                              ref['journal_seq'])))
+            created = next(pool for pool in chain['pools'] if pool['poolId'] == case.new_pool)
+            require(created['unavailableReason'] == 'LFJ_NO_REACHABLE_LIQUIDITY' and not created['directions'],
+                    'UNFUNDED_LFJ_DIRECTIONS_EXPOSED')
+            for target in range(case.creation_height + 1, case.quote_height + 1):
+                seq = ref['journal_seq'] + target - case.creation_height
+                key = rpc_request_key('eth_getBlockByNumber', [hex(target), False])
+                hashes = {recorded[endpoint][key]['hash'] for endpoint in case.sources}
+                require(len(hashes) == 1, 'LFJ_BLOCK_CAPTURE_DISAGREEMENT')
+                block_hash = hashes.pop()
+                height = target
+                wait(quote_process, options_url, token, lambda state:
+                     published(open_scope(state), target, block_hash, seq))
+            options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
+            quotes = check_lfj_quotes(router, token, case, lfj_witnesses[0], mixed=True)
+            require(quotes['exact_in'][0]['snapshotRef'] == open_scope(options)['snapshotRef'],
+                    'LFJ_QUOTE_SNAPSHOT_CHANGED')
+            report = dict(initial=initial, admission=admitted, scope=scope, quote_options=options, **quotes,
+                          quote_reference_source_count=len(lfj_witnesses),
+                          consecutive_blocks=case.quote_height - case.creation_height)
+            (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            return
         options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
         if case.expect_empty:
             require(open_scope(options)['snapshotRef'] == ref, 'UNFUNDED_LFJ_SCOPE_CHANGED')
@@ -1066,8 +1252,8 @@ if __name__ == '__main__':
             args.error('--restart-owner requires a factory discovery case')
     else:
         case = CASES[opts.case]
-        if case.expect_empty and opts.restart_owner:
-            args.error('--restart-owner requires a funded factory discovery case')
+        if (case.expect_empty or case.lfj_quote_inputs) and opts.restart_owner:
+            args.error('--restart-owner is unavailable for Avalanche LFJ discovery cases')
     if opts.capture_directory is not None:
         output = opts.capture_directory.resolve()
         output.mkdir(mode=0o700)

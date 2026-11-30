@@ -68,7 +68,7 @@ fn exact_out_rejects_zero_reserve_bound_and_unadmitted_protocols() {
         );
     }
     let mut unknown = p.clone();
-    unknown.protocol = "pancake-v2".into();
+    unknown.protocol = "fixture-cpmm".into();
     assert_eq!(
         xone_protocol_math::quote_exact_out(&unknown, &"1".parse().unwrap(), true)
             .unwrap_err()
