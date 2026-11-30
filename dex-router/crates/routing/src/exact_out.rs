@@ -22,6 +22,9 @@ pub struct ExactOutPathQuote {
     /// Minimum target when physical Pair delivery includes explicit surplus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_output: Option<Amount>,
+    /// Output delivered by an intermediate Pair beyond the next hop's input.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermediate_surplus: BTreeMap<String, Amount>,
     pub factory: String,
 }
 impl ExactOutPathQuote {
@@ -340,15 +343,16 @@ pub fn evaluate_path_context(
         });
     let mixed_v3_estimate = if let (None, Some(chain), [first, last]) = (funds, chain, edges) {
         use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
-        let (v2, v3) = match first.protocol.as_str() {
+        let (other, v3) = match first.protocol.as_str() {
             "uniswap-v3" | "pancake-v3" => (&last.protocol, &first.protocol),
             _ => (&first.protocol, &last.protocol),
         };
         matches!(
-            (chain.as_str(), v2.as_str(), v3.as_str()),
+            (chain.as_str(), other.as_str(), v3.as_str()),
             ("evm:56", "pancake-v2", "pancake-v3")
                 | ("evm:8453", VOLATILE_PROFILE, "uniswap-v3")
                 | ("evm:10", VELODROME_VOLATILE_PROFILE, "uniswap-v3")
+                | ("evm:43114", xone_domain::lfj::PROFILE, "uniswap-v3")
         )
     } else {
         false
@@ -403,7 +407,6 @@ pub fn evaluate_path_context(
                 pool.protocol.as_str(),
                 xone_domain::pancake_bsc_lm::PROFILE
                     | xone_domain::pancake_lm::PROFILE
-                    | xone_domain::lfj::PROFILE
                     | xone_domain::meteora::PROFILE
                     | xone_domain::meteora_token2022::PROFILE
                     | xone_domain::meteora::REWARDS_PROFILE
@@ -416,7 +419,8 @@ pub fn evaluate_path_context(
                     | xone_domain::pump_amm::BOOST_PROFILE
                     | xone_domain::raydium::PROFILE
             )
-            || pool.protocol == xone_domain::slipstream_context::PROFILE && !aerodrome_estimate)
+            || pool.protocol == xone_domain::slipstream_context::PROFILE && !aerodrome_estimate
+            || pool.protocol == xone_domain::lfj::PROFILE && !mixed_v3_estimate)
             && edges.len() != 1
         {
             return Err(err(if single_pool_evm {
@@ -542,6 +546,7 @@ pub fn evaluate_path_context(
         amounts[i] = quote_edge(p, &edges[i], &amounts[i + 1], funds)?.amount_in;
     }
     let mut candidate = pools.clone();
+    let mut intermediate_surplus = BTreeMap::new();
     for (i, edge) in edges.iter().enumerate() {
         let p = candidate
             .get(&edge.pool_id)
@@ -555,11 +560,11 @@ pub fn evaluate_path_context(
             },
         });
         let q = quote_edge(p, edge, &amounts[i + 1], hop_funds)?;
-        let surplus_template = (p.protocol == xone_domain::lfj::PROFILE
+        let surplus_template = p.protocol == xone_domain::lfj::PROFILE
             || ((xone_domain::pump::supports_curve_profile(&p.protocol)
                 || xone_domain::pump_amm::supports_profile(&p.protocol))
-                && edge.zero_for_one))
-            && edges.len() == 1;
+                && edge.zero_for_one
+                && edges.len() == 1);
         if q.amount_in != amounts[i]
             || (if surplus_template {
                 q.amount_out.0 < amounts[i + 1].0
@@ -569,8 +574,11 @@ pub fn evaluate_path_context(
         {
             return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
         }
-        if surplus_template {
+        if i + 1 == edges.len() && surplus_template {
             amounts[i + 1] = q.amount_out;
+        } else if q.amount_out > amounts[i + 1] {
+            intermediate_surplus
+                .insert(edge.to.clone(), Amount(q.amount_out.0 - &amounts[i + 1].0));
         }
         crate::propagate_bin_currency(&mut candidate, &q.next_pool);
         crate::shared_vault::propagate(&mut candidate, &q.next_pool)?;
@@ -593,6 +601,7 @@ pub fn evaluate_path_context(
         amount_out: amounts[edges.len()].clone(),
         target_output: (amounts[edges.len()] != *output).then(|| output.clone()),
         amounts,
+        intermediate_surplus,
         factory: factory
             .ok_or_else(|| err("EXACT_OUT_FACTORY_REQUIRED"))?
             .to_owned(),

@@ -18,6 +18,87 @@ fn edge(p: &Pool, zero: bool) -> Edge {
         from_token: None,
     }
 }
+
+#[test]
+fn avalanche_lfj_and_v3_estimates_account_for_surplus_in_both_directions() {
+    let f = data();
+    let sample = f["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["original"]["active_offset"] == 500 && c["zero_for_one"] == true)
+        .unwrap();
+    let mut lfj: Pool = serde_json::from_value(sample["pool"].clone()).unwrap();
+    let mut v3: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    lfj.chain_key = "evm:43114".into();
+    v3.chain_key = lfj.chain_key.clone();
+    v3.token1 = lfj.token1.clone();
+    let pools = vec![lfj.clone(), v3.clone()];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        max_hops: 2,
+        max_candidates: 8,
+        max_expansions: 100,
+        split_parts: 1,
+    };
+    let funds = Funds {
+        sender: f["deployment"]["sender"].as_str().unwrap(),
+        recipient: f["deployment"]["recipient"].as_str().unwrap(),
+    };
+    for (first, second, target) in [(&lfj, &v3, "5"), (&v3, &lfj, "7")] {
+        let first_edge = edge(first, true);
+        let second_edge = edge(second, false);
+        let target: Amount = target.parse().unwrap();
+        let downstream =
+            xone_protocol_math::exact_out::quote_exact_out(second, &target, false).unwrap();
+        let upstream =
+            xone_protocol_math::exact_out::quote_exact_out(first, &downstream.amount_in, true)
+                .unwrap();
+        let result = xone_routing::exact_out::search(
+            &graph,
+            &pools,
+            &first.token0,
+            &second.token0,
+            &target,
+            budget,
+            SearchExecution {
+                control: None,
+                funds: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.candidates.len(), 1);
+        let route = &result.candidates[0];
+        assert_eq!(route.amount_in, upstream.amount_in);
+        assert_eq!(route.amounts[1], downstream.amount_in);
+        assert_eq!(route.amount_out, downstream.amount_out);
+        assert_eq!(route.output_target(), &target);
+        if first.lfj.is_some() {
+            assert!(upstream.amount_out > downstream.amount_in);
+            assert_eq!(
+                route.intermediate_surplus[&first.token1],
+                Amount(&upstream.amount_out.0 - &downstream.amount_in.0)
+            );
+        } else {
+            assert!(route.intermediate_surplus.is_empty());
+        }
+        let initial = BTreeMap::from([
+            (lfj.pool_id.clone(), lfj.clone()),
+            (v3.pool_id.clone(), v3.clone()),
+        ]);
+        let mut state = initial.clone();
+        let edges = [first_edge, second_edge];
+        assert!(
+            xone_routing::exact_out::evaluate_path(&mut state, &edges, &target, funds).is_err()
+        );
+        assert_eq!(state, initial);
+        xone_routing::exact_out::evaluate_path_context(&mut state, &edges, &target, None).unwrap();
+        assert_eq!(state[&first.pool_id], upstream.next_pool);
+        assert_eq!(state[&second.pool_id], downstream.next_pool);
+    }
+}
+
 #[test]
 fn lfj_routes_separate_target_actual_and_surplus_without_clamping_state() {
     let f = data();

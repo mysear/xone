@@ -10,6 +10,10 @@ fn data() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/lfj-exact-out.json")).unwrap()
 }
 fn setup(f: &Value, index: usize) -> (Api, Snapshot) {
+    let p: Pool = serde_json::from_value(f["cases"][index]["pool"].clone()).unwrap();
+    setup_pools(p, None)
+}
+fn setup_pools(p: Pool, other: Option<Pool>) -> (Api, Snapshot) {
     let mut c = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
         "dex-router",
@@ -21,17 +25,25 @@ fn setup(f: &Value, index: usize) -> (Api, Snapshot) {
     c.config.routing.max_hops = 3;
     c.config.routing.max_splits = 1;
     c.config.routing.split_parts = 4;
+    c.config.chains[0].key.clone_from(&p.chain_key);
     let api = Api::new(c).unwrap();
     let mut s: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
-    let p: Pool = serde_json::from_value(f["cases"][index]["pool"].clone()).unwrap();
     let ledger = &p.lfj.as_ref().unwrap();
+    s.reference.block.chain_key.clone_from(&p.chain_key);
     s.reference.block.number_or_slot = ledger.block_number;
     s.reference.block.hash = ledger.block_hash.clone();
     s.reference.block.timestamp_ms = ledger.timestamp * 1000;
     s.pools = vec![p];
+    s.pools.extend(other);
     s.reference.scope_hash = scope_hash(&s.pools).unwrap();
-    s.reference.adapter_set_hash = hash(&vec![s.pools[0].adapter_version.clone()]).unwrap();
+    s.reference.adapter_set_hash = hash(
+        &s.pools
+            .iter()
+            .map(|p| &p.adapter_version)
+            .collect::<std::collections::BTreeSet<_>>(),
+    )
+    .unwrap();
     api.replica.install_baseline(s.clone()).unwrap();
     (api, s)
 }
@@ -64,6 +76,59 @@ async fn call(api: &Api, url: &str, body: Value) -> (StatusCode, Value) {
     let value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
     (status, value)
+}
+#[tokio::test]
+async fn avalanche_lfj_v3_http_estimates_two_hops_without_wallets() {
+    let f = data();
+    let sample = f["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["original"]["active_offset"] == 500 && c["zero_for_one"] == true)
+        .unwrap();
+    let mut lfj: Pool = serde_json::from_value(sample["pool"].clone()).unwrap();
+    let mut v3: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    lfj.chain_key = "evm:43114".into();
+    v3.chain_key = lfj.chain_key.clone();
+    v3.token1 = lfj.token1.clone();
+    let (api, snapshot) = setup_pools(lfj.clone(), Some(v3.clone()));
+
+    for (first, last, target) in [(&lfj, &v3, "5"), (&v3, &lfj, "7")] {
+        let mut request = json!({
+            "chainKey": "evm:43114",
+            "kind": "EXACT_OUT",
+            "sellToken": first.token0,
+            "buyToken": last.token0,
+            "buyAmount": target,
+            "maxSellAmount": "1000",
+            "slippageBps": 50,
+            "verification": "FAST",
+            "constraints": {"maxHops": 2}
+        });
+        let (code, quote) = call(&api, "/v1/quote-exact-out", request.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{quote}");
+        let route = &quote["routes"][0];
+        assert_eq!(quote["estimateOnly"], true);
+        assert_eq!(
+            quote["snapshotRef"]["block"]["hash"],
+            snapshot.reference.block.hash
+        );
+        assert_eq!(quote["buyAmount"], target);
+        assert_eq!(route["edges"][0]["pool_id"], first.pool_id);
+        assert_eq!(route["edges"][1]["pool_id"], last.pool_id);
+        if first.lfj.is_some() {
+            // The original Pair delivers 8 for the 7-unit intermediate target.
+            assert_eq!(route["amounts"][1], "7");
+            assert_eq!(route["intermediate_surplus"][&first.token1], "1");
+            assert_eq!(quote["outputSurplus"], "0");
+        } else {
+            assert!(route.get("intermediate_surplus").is_none());
+        }
+        request["constraints"]["maxHops"] = json!(1);
+        let (_, one_hop) = call(&api, "/v1/quote-exact-out", request).await;
+        assert_eq!(one_hop["error"], "NO_ROUTE");
+    }
 }
 #[tokio::test]
 async fn lfj_http_reports_original_minimum_input_actual_output_and_surplus() {
