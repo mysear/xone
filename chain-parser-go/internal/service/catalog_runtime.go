@@ -129,6 +129,12 @@ func OpenCatalogRuntime(o CatalogRuntimeOptions) (*CatalogRuntime, error) {
 			copy.TokenCodeSHA256 = maps.Clone(policy.TokenCodeSHA256)
 			o.Config.Sources[i].PancakeBscLm = &copy
 		}
+		if policy := o.Config.Sources[i].Slipstream; policy != nil {
+			copy := *policy
+			copy.TokenCodeSHA256 = maps.Clone(policy.TokenCodeSHA256)
+			copy.Origins = append([]string(nil), policy.Origins...)
+			o.Config.Sources[i].Slipstream = &copy
+		}
 	}
 
 	absolute, err := filepath.Abs(o.Path)
@@ -651,6 +657,13 @@ func (r *CatalogRuntime) makeDiscovery(client *rpc.Client, revision uint64, stag
 	},
 		VerifySource: func(ctx context.Context, s ingest.FactorySource, c ingest.Cursor) error {
 			return r.verifyFactoryCode(ctx, client, s.Address, c.Hash)
+		},
+		KeepCandidate: func(c ingest.FactoryCandidate) bool {
+			if c.Version != ingest.SlipstreamFactory {
+				return true
+			}
+			source, err := r.deployment(c.Factory)
+			return err == nil && source.AllowsTokens(c.Token0, c.Token1)
 		},
 		VerifyCurrent: func(ctx context.Context, a ingest.CatalogAnchor) error {
 			if err := r.check(ctx, revision); err != nil {

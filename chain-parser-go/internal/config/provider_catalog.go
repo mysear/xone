@@ -49,6 +49,7 @@ type FactoryDeployment struct {
 	MaxSteps                     uint32                `json:"max_steps,omitempty"`
 
 	PancakeBscLm *PancakeBscLmDiscoveryConfig `json:"pancake_bsc_lm,omitempty"`
+	Slipstream   *SlipstreamDiscoveryConfig   `json:"slipstream,omitempty"`
 }
 
 // Suggested Chain field: DynamicCatalog *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`.
@@ -79,7 +80,10 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 		if s.PancakeBscLm != nil && !s.validatePancakeBscLmDiscovery(chain) {
 			return errors.New("DYNAMIC_CATALOG_PANCAKE_BSC_LM_INVALID")
 		}
-		isClone := s.Version == "aerodrome-v2" || s.Version == "velodrome-v2"
+		if (s.Version == slipstreamFactoryVersion || s.Slipstream != nil) && !s.validSlipstreamDiscovery(chain) {
+			return errors.New("DYNAMIC_CATALOG_SLIPSTREAM_INVALID")
+		}
+		isClone := s.Version == "aerodrome-v2" || s.Version == "velodrome-v2" || s.Version == slipstreamFactoryVersion
 		if isClone {
 			if !catalogHex(s.PoolImplementation, 20, true) || !catalogHex(s.PoolImplementationCodeSHA256, 32, false) {
 				return errors.New("DYNAMIC_CATALOG_POOL_IMPLEMENTATION_REQUIRED")
@@ -92,7 +96,7 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 			if s.TickWordRadius != 0 || s.MaxInitializedTicks != 0 || s.MaxSteps != 0 {
 				return errors.New("DYNAMIC_CATALOG_VERSION_INVALID")
 			}
-		case "uniswap-v3", "pancake-v3":
+		case "uniswap-v3", "pancake-v3", slipstreamFactoryVersion:
 			if s.TickWordRadius > 32 || s.MaxInitializedTicks == 0 || s.MaxInitializedTicks > 65536 || s.MaxSteps == 0 || s.MaxSteps > 100000 {
 				return errors.New("DYNAMIC_CATALOG_V3_BUDGET_INVALID")
 			}

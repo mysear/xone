@@ -26,7 +26,7 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 		data = "0x22afcccb" + fmt.Sprintf("%064x", 3000)
 	case ingest.PancakeV3Factory:
 		data = "0x22afcccb" + fmt.Sprintf("%064x", 2500)
-	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory:
+	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory, ingest.SlipstreamFactory:
 		data = "0xefde4e64" // allPoolsLength()
 	}
 	params := map[string]string{"to": s.Address, "data": data}
@@ -135,6 +135,13 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 			templateBinding = officialV3Binding(*s.PoolTemplate, deployment, poolSHA)
 		}
 		poolConfig.V3 = &config.V3PoolConfig{ExpectedFactory: c.Factory, ExpectedFactoryCodeSHA256: s.FactoryCodeSHA256, ExpectedCodeSHA256: poolSHA, TickWordRadius: s.TickWordRadius, MaxInitializedTicks: s.MaxInitializedTicks, MaxSteps: s.MaxSteps}
+	case ingest.SlipstreamFactory:
+		data = "0x28af8d0b" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:] + fmt.Sprintf("%064x", c.TickSpacing)
+		var valid bool
+		poolConfig, valid = s.SlipstreamPool(c.Pool, c.Token0, c.Token1)
+		if !valid {
+			return fail(ingest.ErrFactoryAdmission)
+		}
 	default:
 		return fail(ingest.ErrFactorySource)
 	}
@@ -173,6 +180,10 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 		if core == nil || pool.FeeNumerator != uint64(c.Fee) || core.TickSpacing != c.TickSpacing {
 			return fail(ingest.ErrFactoryAdmission)
 		}
+	}
+	if c.Version == ingest.SlipstreamFactory &&
+		(pool.SlipstreamContext == nil || pool.SlipstreamContext.Core == nil || pool.SlipstreamContext.Core.TickSpacing != c.TickSpacing) {
+		return fail(ingest.ErrFactoryAdmission)
 	}
 	if err = pool.Validate(); err != nil {
 		return fail(err)

@@ -39,8 +39,8 @@ class FactoryCase:
     new_pool: str
     base_token: str
     new_token: str
-    forward_amount: str
-    reverse_amount: str
+    forward_amount: str | None
+    reverse_amount: str | None
     sell_amount: str = '1000000000000000'
     admitted_pool_count: int = 1
     receipts_mode: str = 'bulk-auto'
@@ -52,6 +52,10 @@ UNISWAP_V2_PAIR_CODE = '8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214
 ETH_WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
 ETH_CREATION = '0x04862a175c97cf287915662452bacdc65635853bceaeb9099ba07038db712ea3'
 BASE_FACTORY = '0x33128a8fc17869897dce68ed026d694621f6fdfd'
+SLIPSTREAM_FACTORY = '0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a'
+SLIPSTREAM_CREATION = '0xd23d6e329b6eda9087d73d0d30c8abd427e4fe552b65bd9d1465eec47867ab92'
+SLIPSTREAM_TOKEN = '0x2bb53d9b7758924a316f71a4585dd75498f84679'
+SLIPSTREAM_ORIGIN = '0x1111111111111111111111111111111111111111'
 OP_STACK_WETH = '0x4200000000000000000000000000000000000006'
 UNISWAP_V3_FACTORY = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
 UNISWAP_V3_FACTORY_CODE = 'fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572'
@@ -288,6 +292,35 @@ CASES['bsc-v3'] = replace(
 )
 
 
+CASES['slipstream'] = replace(
+    CASES['base'],
+    creation_height=48157126, creation_hash=SLIPSTREAM_CREATION,
+    probe_height=48157125, probe_hash='0xd75271fe737c04b572c7f42426e5108221fa31b49cc15097c4387ee41ade0b02',
+    quote_height=48157126, quote_hash=SLIPSTREAM_CREATION,
+    factory=dict(
+        address=SLIPSTREAM_FACTORY, version='aerodrome-slipstream', provenance_id='slipstream-base-original',
+        factory_code_sha256='29a4d3127bb351bd76ca8a358395d1fab8e78e412e2a6bd126b929fe848354b6',
+        pool_code_sha256='7fa75bb1ddfc1d399be748d957471bb8246b0bc09e19dd057b666eecb1dd93c2',
+        pool_implementation='0xec8e5342b19977b4ef8892e02d8daecfa1315831',
+        pool_implementation_code_sha256='32b6a58cda63ff463603ed87921decc25b2be3345e39314005a5c818df3e984a',
+        since=48157126, max_initialized_ticks=128, max_steps=256,
+        slipstream=dict(
+            voter='0x16613524e02ad97edfef371bc883f2f5d6c480a5', origins=[SLIPSTREAM_ORIGIN], max_observations=128,
+            swap_fee_module=dict(kind='dynamic', address='0x090b2a6bb475c00e2256e2095a60887cd710803b',
+                                 expected_code_sha256='a8635209cdb0e4b9732691556d0d3f9b1cb210881272e8495f58a7ebce61661c'),
+            unstaked_fee_module=dict(kind='custom', address='0x0ad08370c76ff426f534bb2affd9b5555338ee68',
+                                     expected_code_sha256='bf863faad2faf3e4d296e50cba560dfecd89544cb5bd905a733381b3e9c52f6f'),
+            token_code_sha256={
+                SLIPSTREAM_TOKEN: 'e55a4217729b259eeca3e24cd8d2a4bc5932a513efa2af3212f6027fb17f4dd4',
+                OP_STACK_WETH: '667c900c2c6da80d452501a9c6332e046384a0c438c3334ce6f71c86dd7b8735',
+            },
+        ),
+    ),
+    new_pool='0x93630ed14c0440de30fbefa9ae1d02fced855862', new_token=SLIPSTREAM_TOKEN,
+    forward_amount=None, reverse_amount=None,
+)
+
+
 def proxy(stack, source, current_height):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -456,8 +489,67 @@ def check_base_cross_dex(router, token, case, direct):
                 contract_intermediate_amounts=[str(forward_mid), str(reverse_mid)])
 
 
+def slipstream_reference(case, endpoint):
+    tag = hex(case.quote_height)
+    quoter = '0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0'
+    spacing = 200
+
+    def call(address, data):
+        return rpc(endpoint, 'eth_call', [dict(to=address, data=data, **{'from': SLIPSTREAM_ORIGIN}), tag])
+
+    def check_block():
+        require(rpc(endpoint, 'eth_getBlockByNumber', [tag, False])['hash'] == case.quote_hash,
+                'SLIPSTREAM_REFERENCE_BLOCK_CHANGED')
+
+    def amount(selector, sell, buy, value):
+        encoded = f'{selector}{sell[2:].zfill(64)}{buy[2:].zfill(64)}{value:064x}{spacing:064x}{0:064x}'
+        result = call(quoter, encoded)
+        require(isinstance(result, str) and len(result) == 258 and int(result[:66], 16) > 0,
+                'SLIPSTREAM_REFERENCE_AMOUNT')
+        return int(result[:66], 16)
+
+    check_block()
+    require(call(quoter, '0xc45a0155') == '0x' + SLIPSTREAM_FACTORY[2:].zfill(64),
+            'SLIPSTREAM_QUOTER_FACTORY')
+    require(call(SLIPSTREAM_FACTORY, f'0x28af8d0b{case.new_token[2:].zfill(64)}'
+                 f'{case.base_token[2:].zfill(64)}{spacing:064x}') == '0x' + case.new_pool[2:].zfill(64),
+            'SLIPSTREAM_QUOTER_POOL')
+    forward = amount('0x9e7defe6', case.base_token, case.new_token, int(case.sell_amount))
+    reverse = amount('0x9e7defe6', case.new_token, case.base_token, forward)
+    exact_out = (amount('0xfa6af908', case.base_token, case.new_token, forward),
+                 amount('0xfa6af908', case.new_token, case.base_token, reverse))
+    check_block()
+    return str(forward), str(reverse), tuple(map(str, exact_out))
+
+
+def check_slipstream_exact_out(router, token, case, forward, reverse, expected):
+    reports = []
+    for sell, buy, target, required in (
+        (case.base_token, case.new_token, forward['grossBuyAmount'], expected[0]),
+        (case.new_token, case.base_token, reverse['grossBuyAmount'], expected[1]),
+    ):
+        body = dict(chainKey=case.chain, kind='EXACT_OUT', sellToken=sell, buyToken=buy, buyAmount=target,
+                    maxSellAmount=str(int(required) * 2), slippageBps=50, verification='FAST',
+                    constraints=dict(maxHops=1))
+        response = read_http(router + '/v1/quote-exact-out', token, body)
+        require(response['status'] == 200, f'SLIPSTREAM_EXACT_OUT_FAILED: {str(response)[:500]}')
+        result = response['body']
+        paths = [[edge['pool_id'] for edge in route['edges']] for route in result['routes']]
+        require(result['estimateOnly'] and result['snapshotRef'] == forward['snapshotRef'] and paths == [[case.new_pool]]
+                and result['buyAmount'] == target and result['requiredSellAmount'] == required,
+                'SLIPSTREAM_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH')
+        reports.append(result)
+    return reports
+
+
 def run(out, parser_binary, router_binary, case=CASES['ethereum']):
     token = secrets.token_urlsafe(32)
+    slipstream = case.factory['version'] == 'aerodrome-slipstream'
+    forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
+    if slipstream:
+        references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
+        require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
+        forward_amount, reverse_amount, exact_out = references[0]
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
     height = baseline_tip
     parser_port, router_port = free_port(), free_port()
@@ -486,7 +578,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
                 max_backoff_ms=30000, max_age_ms=120000, max_providers=2,
             ),
             dynamic_catalog=dict(
-                timeout_ms=45000, max_candidates=16, max_pools=16, max_bytes=16 << 20,
+                timeout_ms=120000 if slipstream else 45000, max_candidates=16, max_pools=16, max_bytes=16 << 20,
                 max_receipts=4096, max_logs=10000,
                 sources=[case.factory],
             ),
@@ -504,7 +596,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         admitted = wait(owner, source_status, token, lambda state:
                         state.get('catalog', {}).get('ready')
                         and state['catalog']['pool_count'] == case.admitted_pool_count
-                        and state.get('discovery', {}).get('covered_height') == case.creation_height)
+                        and state.get('discovery', {}).get('covered_height') == case.creation_height,
+                        timeout=240 if slipstream else 150)
         cursor = admitted['discovery']
         require(admitted['catalog']['anchor']['Hash'] == case.creation_hash
                 and cursor['discovery_journal_seq'] == cursor['online_journal_seq']
@@ -527,8 +620,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
             and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
             for chain in state.get('chains', []) if chain['chainKey'] == case.chain
         ), timeout=150)
-        forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, case.forward_amount)
-        reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], case.reverse_amount)
+        forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
+        reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], reverse_amount)
         require(forward['snapshotRef'] == reverse['snapshotRef']
                 and forward['snapshotRef']['block']['hash'] == case.quote_hash, 'FACTORY_QUOTE_SNAPSHOT_CHANGED')
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
@@ -536,6 +629,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
                       rpc_source_count=len(case.sources))
         if case.chain == 'evm:8453' and case.factory['version'] == 'uniswap-v3':
             report['cross_dex'] = check_base_cross_dex(router, token, case, forward)
+        if slipstream:
+            report['exact_out'] = check_slipstream_exact_out(router, token, case, forward, reverse, exact_out)
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 

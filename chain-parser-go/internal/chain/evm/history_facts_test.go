@@ -164,6 +164,40 @@ func TestHistoryFactsFactoryCandidatesAndSwapArePublicOnly(t *testing.T) {
 	}
 }
 
+func TestHistoryFactsSlipstreamFiltersUnapprovedTokens(t *testing.T) {
+	fixture := newReceiptWitnessRPC()
+	log := &fixture.receipts[2].Logs[0]
+	token0, token1 := fmt.Sprintf("0x%040x", 1), fmt.Sprintf("0x%040x", 2)
+	log.Topics = []string{ingest.SlipstreamPoolCreatedTopic, fmt.Sprintf("0x%064x", 1), fmt.Sprintf("0x%064x", 2), fmt.Sprintf("0x%064x", 200)}
+	log.Data = fmt.Sprintf("0x%064x", 3)
+	server := fixture.serve(t)
+	adapter := witnessAdapter(server.URL)
+	policy := &config.SlipstreamDiscoveryConfig{TokenCodeSHA256: map[string]string{token0: "approved"}}
+	adapter.Chain.DynamicCatalog = &config.DynamicCatalogConfig{
+		MaxCandidates: 8,
+		Sources: []config.FactoryDeployment{{
+			Address: log.Address, Version: ingest.SlipstreamFactory, ProvenanceID: "test", Slipstream: policy,
+		}},
+	}
+	_, candidates, err := adapter.ReadFactsAndCatalog(context.Background(), fixture.block.Number)
+	if err != nil || len(candidates) != 0 {
+		t.Fatal(candidates, err)
+	}
+	policy.TokenCodeSHA256[token1] = "approved"
+	facts, candidates, err := adapter.ReadFactsAndCatalog(context.Background(), fixture.block.Number)
+	if err != nil || len(candidates) != 1 {
+		t.Fatal(candidates, err)
+	}
+	candidate := candidates[0]
+	if candidate.TickSpacing != 200 || candidate.Pool != fmt.Sprintf("0x%040x", 3) ||
+		candidate.ID != domain.SwapEventID(facts.Blocks[0].Block, candidate.TransactionIndex, candidate.LogIndex) {
+		t.Fatal(candidate)
+	}
+	if fixture.stateReads.Load() != 0 {
+		t.Fatal("read historical account state")
+	}
+}
+
 func TestHistoryFactsRejectWitnessDisagreementAndAnchorChange(t *testing.T) {
 	good := newReceiptWitnessRPC()
 	one := good.serve(t)

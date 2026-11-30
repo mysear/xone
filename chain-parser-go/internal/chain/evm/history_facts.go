@@ -2,10 +2,7 @@ package evm
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
-	"math/big"
 	"sort"
 	"strings"
 	"xone/chain-parser-go/internal/config"
@@ -122,60 +119,20 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			if !ingest.IsFactoryCreationTopic(topic) {
 				continue
 			}
-			if topic != ingest.FactoryCreationTopic(s.Version) {
-				return nil, errors.New("HISTORY_FACTORY_VERSION")
-			}
-			count := 3
-			if topic != ingest.V2PairCreatedTopic {
-				count = 4
-			}
-			if len(log.Topics) != count {
-				return nil, errors.New("HISTORY_FACTORY_TOPICS")
-			}
-			token0, e := historyWordAddress(log.Topics[1])
-			if e != nil {
-				return nil, e
-			}
-			token1, e := historyWordAddress(log.Topics[2])
-			if e != nil || token0 >= token1 {
-				return nil, errors.New("HISTORY_FACTORY_TOKENS")
-			}
-			data, e := hex.DecodeString(strings.TrimPrefix(log.Data, "0x"))
-			if e != nil || len(data) != 64 {
-				return nil, errors.New("HISTORY_FACTORY_DATA")
-			}
 			tx, _ := canonicalIndex(log.TxIndex)
 			index, _ := canonicalIndex(log.Index)
-			c := ingest.FactoryCandidate{ID: domain.SwapEventID(ref, tx, index), Chain: ref.ChainKey, Factory: strings.ToLower(s.Address), Version: s.Version, ProvenanceID: s.ProvenanceID, Height: ref.Number, BlockHash: ref.Hash, TransactionHash: log.TxHash, TransactionIndex: tx, LogIndex: index, Token0: token0, Token1: token1}
-			poolWord := data[:32]
-			if topic == ingest.V3PoolCreatedTopic {
-				fee, e := hex.DecodeString(strings.TrimPrefix(log.Topics[3], "0x"))
-				if e != nil || len(fee) != 32 || new(big.Int).SetBytes(fee[:29]).Sign() != 0 || new(big.Int).SetBytes(data[:29]).Sign() != 0 {
-					return nil, errors.New("HISTORY_FACTORY_V3_WORD")
-				}
-				c.Fee = binary.BigEndian.Uint32(fee[28:])
-				c.TickSpacing = int32(binary.BigEndian.Uint32(data[28:32]))
-				if c.Fee == 0 || c.Fee >= 1000000 || c.TickSpacing <= 0 || c.TickSpacing >= 16384 {
-					return nil, errors.New("HISTORY_FACTORY_V3_RANGE")
-				}
-				poolWord = data[32:]
-			} else {
-				if topic == ingest.SolidlyPoolCreatedTopic {
-					c.Stable, e = ingest.FactoryPoolStable(log.Topics[3])
-					if e != nil {
-						return nil, e
-					}
-				}
-				ordinal := new(big.Int).SetBytes(data[32:])
-				if ordinal.Sign() == 0 {
-					return nil, errors.New("HISTORY_FACTORY_ORDINAL")
-				}
-				c.Ordinal = ordinal.String()
-			}
-			c.Pool, e = historyWordAddress("0x" + hex.EncodeToString(poolWord))
+			c, e := ingest.DecodeFactoryEvent(
+				ingest.FactoryBlock{Chain: ref.ChainKey, Anchor: ingest.Cursor{Height: ref.Number, Hash: ref.Hash}},
+				ingest.FactorySource{Address: strings.ToLower(s.Address), Version: s.Version, ProvenanceID: s.ProvenanceID},
+				ingest.FactoryLog{TransactionHash: log.TxHash, TransactionIndex: tx, LogIndex: index, Topics: log.Topics, Data: log.Data},
+			)
 			if e != nil {
 				return nil, e
 			}
+			if !s.AllowsTokens(c.Token0, c.Token1) {
+				continue
+			}
+			c.ID = domain.SwapEventID(ref, tx, index)
 			if len(out) >= max {
 				return nil, errors.New("HISTORY_CATALOG_BUDGET")
 			}
@@ -183,13 +140,6 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		}
 	}
 	return out, nil
-}
-func historyWordAddress(word string) (string, error) {
-	b, e := hex.DecodeString(strings.TrimPrefix(word, "0x"))
-	if e != nil || len(b) != 32 || new(big.Int).SetBytes(b[:12]).Sign() != 0 || new(big.Int).SetBytes(b[12:]).Sign() == 0 {
-		return "", errors.New("HISTORY_FACTORY_ADDRESS")
-	}
-	return "0x" + hex.EncodeToString(b[12:]), nil
 }
 
 // HistoryDatasetID names the exact configured swap facts and factory candidate scope.

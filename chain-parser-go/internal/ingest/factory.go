@@ -20,18 +20,21 @@ import (
 // 17c72e89a7d0eecca7929ca08d97f46e80930ef7024e4ccbc7b294c588477107
 // ABI identity is not deployed-code provenance; VerifySource must prove that.
 const (
-	UniswapV2Factory            = "uniswap-v2"
-	UniswapV3Factory            = "uniswap-v3"
-	PancakeV2Factory            = "pancake-v2"
-	PancakeV3Factory            = "pancake-v3"
-	AerodromeV2Factory          = "aerodrome-v2"
-	VelodromeV2Factory          = "velodrome-v2"
-	V2PairCreatedSignature      = "PairCreated(address,address,address,uint256)"
-	V3PoolCreatedSignature      = "PoolCreated(address,address,uint24,int24,address)"
-	SolidlyPoolCreatedSignature = "PoolCreated(address,address,bool,address,uint256)"
-	V2PairCreatedTopic          = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
-	V3PoolCreatedTopic          = "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
-	SolidlyPoolCreatedTopic     = "0x2128d88d14c80cb081c1252a5acff7a264671bf199ce226b53788fb26065005e"
+	UniswapV2Factory               = "uniswap-v2"
+	UniswapV3Factory               = "uniswap-v3"
+	PancakeV2Factory               = "pancake-v2"
+	PancakeV3Factory               = "pancake-v3"
+	AerodromeV2Factory             = "aerodrome-v2"
+	SlipstreamFactory              = "aerodrome-slipstream"
+	VelodromeV2Factory             = "velodrome-v2"
+	V2PairCreatedSignature         = "PairCreated(address,address,address,uint256)"
+	V3PoolCreatedSignature         = "PoolCreated(address,address,uint24,int24,address)"
+	SolidlyPoolCreatedSignature    = "PoolCreated(address,address,bool,address,uint256)"
+	SlipstreamPoolCreatedSignature = "PoolCreated(address,address,int24,address)"
+	V2PairCreatedTopic             = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
+	V3PoolCreatedTopic             = "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
+	SolidlyPoolCreatedTopic        = "0x2128d88d14c80cb081c1252a5acff7a264671bf199ce226b53788fb26065005e"
+	SlipstreamPoolCreatedTopic     = "0xab0d57f0df537bb25e80245ef7748fa62353808c54d6e528a9dd20887aed9ac2"
 )
 
 func FactoryCreationTopic(version string) string {
@@ -42,13 +45,16 @@ func FactoryCreationTopic(version string) string {
 		return V3PoolCreatedTopic
 	case AerodromeV2Factory, VelodromeV2Factory:
 		return SolidlyPoolCreatedTopic
+	case SlipstreamFactory:
+		return SlipstreamPoolCreatedTopic
 	default:
 		return ""
 	}
 }
 
 func IsFactoryCreationTopic(topic string) bool {
-	return topic == V2PairCreatedTopic || topic == V3PoolCreatedTopic || topic == SolidlyPoolCreatedTopic
+	return topic == V2PairCreatedTopic || topic == V3PoolCreatedTopic ||
+		topic == SolidlyPoolCreatedTopic || topic == SlipstreamPoolCreatedTopic
 }
 
 func FactoryPoolStable(topic string) (bool, error) {
@@ -163,6 +169,7 @@ type FactoryOptions struct {
 	Limits        FactoryLimits
 	VerifyBlock   func(context.Context, FactoryBlock) error
 	VerifySource  func(context.Context, FactorySource, Cursor) error
+	KeepCandidate func(FactoryCandidate) bool
 	VerifyCurrent func(context.Context, CatalogAnchor) error
 	// ReadCurrent must prove deployed pool identity, factory membership, tokens,
 	// version/fee and required state at this verified current HTTP anchor. An
@@ -363,9 +370,12 @@ func (d *FactoryDiscovery) Discover(ctx context.Context, b FactoryBlock) ([]Fact
 			}
 			checked[source.Address] = true
 		}
-		candidate, err := decodeFactoryEvent(b, source, log)
+		candidate, err := DecodeFactoryEvent(b, source, log)
 		if err != nil {
 			return nil, err
+		}
+		if d.options.KeepCandidate != nil && !d.options.KeepCandidate(candidate) {
+			continue
 		}
 		candidates = append(candidates, candidate)
 		if len(candidates) > l.MaxCandidates {
@@ -396,15 +406,24 @@ func (d *FactoryDiscovery) Discover(ctx context.Context, b FactoryBlock) ([]Fact
 	}
 	return candidates, nil
 }
-func decodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (FactoryCandidate, error) {
+
+// DecodeFactoryEvent decodes a creation log from a verified receipt. The caller
+// supplies the authenticated block, receipt position, and deployment identity.
+func DecodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (FactoryCandidate, error) {
 	c := FactoryCandidate{Chain: b.Chain, Factory: s.Address, Version: s.Version, ProvenanceID: s.ProvenanceID, Height: b.Anchor.Height, BlockHash: strings.ToLower(b.Anchor.Hash), TransactionHash: log.TransactionHash, TransactionIndex: log.TransactionIndex, LogIndex: log.LogIndex, Raw: b.Raw}
 	expected := FactoryCreationTopic(s.Version)
 	topics := 3
 	if expected != V2PairCreatedTopic {
 		topics = 4
 	}
-	if log.Topics[0] != expected || len(log.Topics) != topics {
+	if expected == "" || len(log.Topics) != topics || strings.ToLower(log.Topics[0]) != expected ||
+		!strings.HasPrefix(log.Data, "0x") {
 		return c, ErrFactoryEvent
+	}
+	for _, topic := range log.Topics[1:] {
+		if !validHeadHash(topic) {
+			return c, ErrFactoryEvent
+		}
 	}
 	token0, _ := hex.DecodeString(log.Topics[1][2:])
 	token1, _ := hex.DecodeString(log.Topics[2][2:])
@@ -418,7 +437,11 @@ func decodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (Factor
 		return c, ErrFactoryEvent
 	}
 	data, err := hex.DecodeString(log.Data[2:])
-	if err != nil || len(data) != 64 {
+	size := 64
+	if expected == SlipstreamPoolCreatedTopic {
+		size = 32
+	}
+	if err != nil || len(data) != size {
 		return c, ErrFactoryEvent
 	}
 	if expected == SolidlyPoolCreatedTopic {
@@ -427,14 +450,25 @@ func decodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (Factor
 			return c, err
 		}
 	}
-	if expected != V3PoolCreatedTopic {
+	switch expected {
+	case SlipstreamPoolCreatedTopic:
+		spacing, _ := hex.DecodeString(log.Topics[3][2:])
+		c.TickSpacing = int32(binary.BigEndian.Uint32(spacing[28:]))
+		if new(big.Int).SetBytes(spacing[:28]).Sign() != 0 || c.TickSpacing <= 0 || c.TickSpacing >= 16384 {
+			return c, ErrFactoryEvent
+		}
+		c.Pool, err = wordAddress(data)
+		if err != nil {
+			return c, err
+		}
+	case V2PairCreatedTopic, SolidlyPoolCreatedTopic:
 		c.Pool, err = wordAddress(data[:32])
 		ordinal := new(big.Int).SetBytes(data[32:])
 		if err != nil || ordinal.Sign() <= 0 {
 			return c, ErrFactoryEvent
 		}
 		c.Ordinal = ordinal.String()
-	} else {
+	case V3PoolCreatedTopic:
 		feeWord, _ := hex.DecodeString(log.Topics[3][2:])
 		for _, v := range feeWord[:29] {
 			if v != 0 {

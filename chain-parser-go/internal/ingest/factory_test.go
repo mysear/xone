@@ -38,7 +38,7 @@ func factoryFixture(t *testing.T) (*FactoryDiscovery, FactoryBlock, *atomic.Int3
 	return d, batch, &published
 }
 func TestFactoryOriginalSignaturesFixedLocationsDedupAndAdmission(t *testing.T) {
-	for signature, topic := range map[string]string{V2PairCreatedSignature: V2PairCreatedTopic, V3PoolCreatedSignature: V3PoolCreatedTopic, SolidlyPoolCreatedSignature: SolidlyPoolCreatedTopic} {
+	for signature, topic := range map[string]string{V2PairCreatedSignature: V2PairCreatedTopic, V3PoolCreatedSignature: V3PoolCreatedTopic, SolidlyPoolCreatedSignature: SolidlyPoolCreatedTopic, SlipstreamPoolCreatedSignature: SlipstreamPoolCreatedTopic} {
 		h := sha3.NewLegacyKeccak256()
 		h.Write([]byte(signature))
 		if got := "0x" + hex.EncodeToString(h.Sum(nil)); got != topic {
@@ -63,6 +63,25 @@ func TestFactoryOriginalSignaturesFixedLocationsDedupAndAdmission(t *testing.T) 
 	}
 	if len(d.Snapshot(CatalogOnline)) != 1 || published.Load() != 1 {
 		t.Fatal(d.Snapshot(CatalogOnline), published.Load())
+	}
+}
+
+func TestFactorySlipstreamCreationABI(t *testing.T) {
+	_, batch, _ := factoryFixture(t)
+	log := batch.Receipts[0].Logs[0]
+	log.Topics[0] = SlipstreamPoolCreatedTopic
+	log.Topics = append(log.Topics, "0x"+factoryWord(200))
+	log.Data = "0x" + factoryWord(20)
+	source := FactorySource{Address: log.Address, Version: SlipstreamFactory, ProvenanceID: "verified-deployment"}
+	candidate, err := DecodeFactoryEvent(batch, source, log)
+	if err != nil || candidate.TickSpacing != 200 || candidate.Pool != factoryAddr(20) || candidate.Fee != 0 {
+		t.Fatal(candidate, err)
+	}
+	for _, malformed := range []string{"0x" + factoryWord(0), "0x" + factoryWord(16384), headHash("ff"), "0x01" + factoryWord(200)[2:]} {
+		log.Topics[3] = malformed
+		if _, err := DecodeFactoryEvent(batch, source, log); !errors.Is(err, ErrFactoryEvent) {
+			t.Fatalf("accepted tick spacing %s: %v", malformed, err)
+		}
 	}
 }
 func TestFactoryRejectsFalseSourcesLocationsVersionsAndRemoved(t *testing.T) {
