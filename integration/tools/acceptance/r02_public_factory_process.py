@@ -331,6 +331,14 @@ CASES['optimism-velodrome-uniswap-follow'] = replace(
     ),
 )
 
+CASES['optimism-velodrome-stable-uniswap'] = replace(
+    CASES['optimism-velodrome-uniswap'],
+    static_pool=dict(id='0xa3031d9fd5010496a2baf8afce27ef6f3849fb10', protocol='velodrome-v2-stable',
+                     token0='0x1f32b1c2345538c0c6f582fcb022739c4a194ebb', token1=OP_STACK_WETH,
+                     fee_numerator=5, fee_denominator=10000, stable=VELODROME_IDENTITY),
+    cross_dex_sell_amount=10**12,
+)
+
 CASES['bsc-v3'] = replace(
     CASES['bsc-single-source'],
     creation_height=136279227, creation_hash='0x187e3e1cc649fed33246d4a9100cb26b0d5b179b369fec6d9fc2bbd38bebd1d0',
@@ -735,6 +743,51 @@ def pool_amount_out(call, pool, amount, sell):
     return int(result, 16)
 
 
+def stable_input_reference(call, pool):
+    address = pool['id']
+    meta = call(address, '0x392f37e9')
+    require(len(meta) == 450, 'STABLE_POOL_METADATA')
+    scale0, scale1, reserve0, reserve1, stable, token0, token1 = (
+        int(meta[offset:offset + 64], 16) for offset in range(2, len(meta), 64)
+    )
+    fee = int(call(pool['stable']['expected_factory'], f'0xcc56b2c5{address[2:]:0>64}{1:064x}'), 16)
+    require(stable == 1 and (token0, token1) == (int(pool['token0'], 16), int(pool['token1'], 16))
+            and min(scale0, scale1, reserve0, reserve1) > 0 and 0 <= fee <= 300, 'STABLE_POOL_PARAMETERS')
+
+    one = 10**18
+
+    def invariant(balance0, balance1):
+        x, y = balance0 * one // scale0, balance1 * one // scale1
+        return (x * y // one) * (x * x // one + y * y // one) // one
+
+    before = invariant(reserve0, reserve1)
+
+    def required(target, sell, upper):
+        # swap checks _k after delivering exactly target. getAmountOut may
+        # return a smaller safe amount on a flat integer-invariant interval.
+        zero_for_one = sell == pool['token0']
+        reserve_out = reserve1 if zero_for_one else reserve0
+        require(0 < target < reserve_out and before > 0, 'STABLE_POOL_EXACT_OUT_PARAMETERS')
+
+        def settles(gross):
+            net = gross - gross * fee // 10_000
+            if zero_for_one:
+                return invariant(reserve0 + net, reserve1 - target) >= before
+            return invariant(reserve0 - target, reserve1 + net) >= before
+
+        require(upper > 0 and settles(upper), 'STABLE_POOL_EXACT_OUT_BRACKET')
+        low, high = 1, upper
+        while low < high:
+            middle = (low + high) // 2
+            if settles(middle):
+                high = middle
+            else:
+                low = middle + 1
+        return low
+
+    return required
+
+
 def stable_pool_reference(case, endpoint):
     pool = case.static_pool
     tag = hex(case.quote_height)
@@ -749,25 +802,12 @@ def stable_pool_reference(case, endpoint):
                 'STABLE_POOL_BLOCK_CHANGED')
 
     check_block()
+    required_input = stable_input_reference(call, pool)
     references = []
     for sell in (pool['token0'], pool['token1']):
-        def amount_out(gross):
-            return pool_amount_out(call, pool['id'], gross, sell)
-
-        target = amount_out(amount)
-        require(target > 0, 'STABLE_POOL_EMPTY_QUOTE')
-        step = 1
-        while amount_out(max(0, amount - step)) >= target:
-            require(step < amount, 'STABLE_POOL_ZERO_INPUT')
-            step *= 2
-        low, high = max(0, amount - step), amount - step // 2
-        while high - low > 1:
-            middle = (low + high) // 2
-            if amount_out(middle) >= target:
-                high = middle
-            else:
-                low = middle
-        references.append((str(high), str(target)))
+        target = pool_amount_out(call, pool['id'], amount, sell)
+        required = required_input(target, sell, amount)
+        references.append((str(required), str(target)))
     check_block()
     return str(amount), tuple(references)
 
@@ -852,7 +892,7 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
             net = amount * fee_multiplier
             return net * reserve_out // (reserve_in * fee_denominator + net)
 
-        def static_in(output, sell):
+        def static_in(output, sell, _upper):
             reserve_in, reserve_out = (reserve0, reserve1) if sell == static['token0'] else (reserve1, reserve0)
             require(0 < output < reserve_out, 'V2_REFERENCE_OUTPUT_RANGE')
             denominator = (reserve_out - output) * fee_multiplier
@@ -863,16 +903,19 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
         def static_out(amount, sell):
             return pool_amount_out(call, static['id'], amount, sell)
 
-        def static_in(output, sell):
+        def static_in(output, sell, _upper):
             return volatile_required_input(call, static, output, sell)
+
+        if static['protocol'] == 'velodrome-v2-stable':
+            static_in = stable_input_reference(call, static)
 
     forward_mid = static_out(case.cross_dex_sell_amount, static_token)
     reverse_mid = uni(int(reverse_input), case.new_token, case.base_token)
     forward_target = uni(forward_mid, case.base_token, case.new_token)
     reverse_target = static_out(reverse_mid, case.base_token)
     forward_required = uni(forward_target, case.base_token, case.new_token, exact_out=True)
-    reverse_required = static_in(reverse_target, case.base_token)
-    forward_in = static_in(forward_required, static_token)
+    reverse_required = static_in(reverse_target, case.base_token, reverse_mid)
+    forward_in = static_in(forward_required, static_token, case.cross_dex_sell_amount)
     reverse_in = uni(reverse_required, case.new_token, case.base_token, exact_out=True)
     check_block()
     return (
@@ -1012,7 +1055,8 @@ def check_exact_out(router, token, case, snapshot, checks):
                 and result['routes'][0]['amounts'] == list(map(str, amounts))
                 and (len(path) == 1 or result['routes'][0]['factory'] == '')
                 and result['buyAmount'] == str(target) and result['requiredSellAmount'] == str(required),
-                'FACTORY_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH')
+                f'FACTORY_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH: expected {amounts}, '
+                f'got {[route["amounts"] for route in result["routes"]]}')
         if len(path) > 1:
             one_hop = read_http(url, token, dict(body, constraints=dict(maxHops=1)))
             require(one_hop['status'] == 404 and one_hop['body']['error'] == 'NO_ROUTE',

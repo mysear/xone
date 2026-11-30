@@ -347,7 +347,9 @@ pub fn evaluate_path_context(
             )
         });
     let mixed_v3_estimate = if let (None, Some(chain), [first, last]) = (funds, chain, edges) {
-        use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
+        use xone_protocol_math::aerodrome::{
+            VELODROME_STABLE_PROFILE, VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE,
+        };
         let (other, v3) = match first.protocol.as_str() {
             "uniswap-v3" | "pancake-v3" => (&last.protocol, &first.protocol),
             _ => (&first.protocol, &last.protocol),
@@ -359,7 +361,11 @@ pub fn evaluate_path_context(
                 | ("evm:137", "uniswap-v2", "uniswap-v3")
                 | ("evm:42161", "sushiswap-v2", "uniswap-v3")
                 | ("evm:8453", VOLATILE_PROFILE, "uniswap-v3")
-                | ("evm:10", VELODROME_VOLATILE_PROFILE, "uniswap-v3")
+                | (
+                    "evm:10",
+                    VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE,
+                    "uniswap-v3"
+                )
                 | ("evm:43114", xone_domain::lfj::PROFILE, "uniswap-v3")
         )
     } else {
