@@ -22,6 +22,10 @@
 
 八条链均保留连续主网数据到报价的验收缺口。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
+本轮统一固定块入口通过 14 个池的报价差分。LFJ Liquidity Book v2.1 重放了 4,848 次 getter，与优化前的证明结果逐字节一致。Ethereum Uniswap V3 的双向固定块报价与历史签名成交回放均通过。浏览器核对七条 EVM 链的 12 个已发布样本池和每链一组免地址双向报价，Ethereum 另测二跳和固定输出。Raydium CLMM 的 Token Fee、Bitmap、Seed、Dynamic 四组在本地 PostgreSQL 和 Kafka 下验证了限价单导致的报价撤销与恢复。 [固定块入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [浏览器回归](frontend/test/evm-quote-playground-browser.mjs)
+
+BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
+
 按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)

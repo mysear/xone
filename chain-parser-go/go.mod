@@ -76,6 +76,7 @@ require (
 
 require (
 	github.com/ethereum/go-ethereum v1.16.7
+	github.com/protolambda/bls12-381-util v0.1.0
 	golang.org/x/crypto v0.38.0
 	xone/common/protoc/golang v0.0.0
 )
@@ -83,7 +84,6 @@ require (
 require (
 	github.com/deckarep/golang-set/v2 v2.6.0 // indirect
 	github.com/kilic/bls12-381 v0.1.0 // indirect
-	github.com/protolambda/bls12-381-util v0.1.0 // indirect
 	github.com/protolambda/zrnt v0.34.1 // indirect
 	github.com/protolambda/ztyp v0.2.2 // indirect
 )

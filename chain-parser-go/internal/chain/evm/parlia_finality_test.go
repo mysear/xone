@@ -1,0 +1,102 @@
+package evm
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
+	bls "github.com/protolambda/bls12-381-util"
+)
+
+func parliaTestCommittee(t *testing.T, start byte) (parliaCommittee, []*bls.SecretKey) {
+	t.Helper()
+	var encoded []byte
+	encoded = append(encoded, 3)
+	signers := make([]*bls.SecretKey, 3)
+	for i := 2; i >= 0; i-- {
+		address := common.Address{byte(i + 1)}
+		var seed [32]byte
+		seed[31] = start + byte(i)
+		key := new(bls.SecretKey)
+		if err := key.Deserialize(&seed); err != nil {
+			t.Fatal(err)
+		}
+		pub, err := bls.SkToPk(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compressed := pub.Serialize()
+		encoded = append(encoded, address[:]...)
+		encoded = append(encoded, compressed[:]...)
+		signers[i] = key
+	}
+	committee, remainder, err := readParliaCommittee(append(encoded, 2))
+	if err != nil || len(remainder) != 0 {
+		t.Fatalf("committee: %v, extra %x", err, remainder)
+	}
+	return committee, signers
+}
+
+func parliaTestVote(t *testing.T, data *parliaVoteData, mask uint64, signers []*bls.SecretKey) []byte {
+	t.Helper()
+	encoded, err := rlp.EncodeToBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := crypto.Keccak256(encoded)
+	var signatures []*bls.Signature
+	for index, key := range signers {
+		if mask&(1<<index) != 0 {
+			signatures = append(signatures, bls.Sign(key, digest))
+		}
+	}
+	aggregate, err := bls.Aggregate(signatures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err = rlp.EncodeToBytes(parliaAttestation{Mask: mask, Signature: aggregate.Serialize(), Data: data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func TestParliaVotesRequireFinalizedRotationAndBoundAncestorQuorum(t *testing.T) {
+	initial, oldSigners := parliaTestCommittee(t, 1)
+	rotated, newSigners := parliaTestCommittee(t, 4)
+	nomination := uint64(2000)
+	source := ParliaBlock{Height: 2003, Hash: common.Hash{3}}
+	target := ParliaBlock{Height: 2004, Hash: common.Hash{4}}
+	data := &parliaVoteData{source.Height, source.Hash, target.Height, target.Hash}
+	ancestor := map[uint64]common.Hash{source.Height: source.Hash, target.Height: target.Hash}
+	for _, tt := range []struct {
+		name      string
+		vote      []byte
+		finalized uint64
+		want      string
+	}{
+		{"unfinalized nomination", parliaTestVote(t, data, 3, newSigners), nomination - 1, "PARLIA_NOMINATION_UNFINALIZED"},
+		{"insufficient quorum", parliaTestVote(t, data, 1, newSigners), nomination, "PARLIA_VOTE_QUORUM"},
+		{"old committee past rotation", parliaTestVote(t, data, 3, oldSigners), nomination, "PARLIA_VOTE_SIGNATURE"},
+		{"out of range voter bit", parliaTestVote(t, data, 11, newSigners), nomination, "PARLIA_VOTE_QUORUM"},
+		{"wrong target hash", parliaTestVote(t, &parliaVoteData{source.Height, source.Hash, target.Height, common.Hash{9}}, 3, newSigners), nomination, "PARLIA_VOTE_ANCESTRY"},
+		{"finalized nomination", parliaTestVote(t, data, 3, newSigners), nomination, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			report := ParliaWindow{Justified: source, Finalized: ParliaBlock{Height: tt.finalized}, Votes: 1}
+			active, pending := initial, rotated
+			err := advanceParliaVotes(&report, ancestor, &active, &pending, tt.vote, target.Height+1, nomination, nomination)
+			if tt.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Fatalf("got %v, want %s", err, tt.want)
+				}
+				return
+			}
+			if err != nil || report.Justified != target || report.Finalized != source || report.Votes != 2 || pending.keys != nil {
+				t.Fatalf("unexpected rotation result %+v, err %v", report, err)
+			}
+		})
+	}
+}
