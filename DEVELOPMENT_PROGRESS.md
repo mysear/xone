@@ -44,6 +44,8 @@ Raydium CPMM 与 CLMM 也已接通免地址双向两跳 ExactOut。主网恢复�
 
 同一 Parser 进程通过 Solana 主网 HTTP RPC 的两次定时刷新。slot 依次为 `475779241`、`475779403` 和 `475779569`，writer epoch 始终为 1，在线代次和 journal 游标从 1 进到 3。停机后四种报价请求均返回 503。原目录重启在 slot `475779777` 恢复报价，writer epoch 为 2，在线代次和 journal 游标均为 4。每个快照均校验三池候选、免地址双向两跳 ExactIn 和 ExactOut，以及独立 RPC 区块头。 [刷新复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
+延长到五次定时刷新后，同一 Parser 从主网 slot `475851872` 推进到 `475852653`，writer epoch 为 1，在线代次和 journal 游标从 1 进到 6。停机时四种报价均返回 `503 CHAIN_NOT_READY`。原状态目录重启后在 slot `475852939` 恢复，writer epoch 为 2，代次和游标均为 7。七个快照均由 PublicNode 复核区块头，并通过 Raydium CPMM、Raydium CLMM 和 Orca 同图的免地址双向两跳 ExactIn 与 ExactOut。恢复后 USDT → USDC 和反向的 ExactIn 输出分别为 956,390 和 959,829，ExactOut 所需输入分别为 15,089 和 15,034，均为最小单位。本轮编译、临时数据、日志和报告已清理。 [刷新验收](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
 Solana HTTP Parser 跳过低于已提交 finalized slot 的候选快照。主 RPC 恢复但仍只返回 slot 100 时，服务使用备用 RPC 的 slot 103，从已提交的 101 前进。所有候选均回退时拒绝重建。Rust Parser 库测试 58 项通过，3 项忽略。 [回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
 Solana HTTP Parser 也会跳过同一 finalized slot 返回冲突哈希的来源。备用 RPC 可以维持原基线。备用源断开时服务撤销报价范围，恢复后从 slot 100 前进到原分叉的 slot 101。Rust Parser 库测试 59 项通过，3 项忽略。 [回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)

@@ -625,7 +625,7 @@ def live_block_witness(snapshot, endpoint):
 
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
-                   verify_refresh=False, restart_parser=False, witness_endpoint=None):
+                   refresh_count=0, restart_parser=False, witness_endpoint=None):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
@@ -698,9 +698,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
 
         result = qualified()
         latest = result
-        if verify_refresh:
+        if refresh_count:
             result['refreshed'] = []
-            for _ in range(2):
+            for _ in range(refresh_count):
                 previous = latest['snapshot']
                 latest = qualified(after=previous)
                 current = latest['snapshot']
@@ -745,7 +745,11 @@ def main():
     live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm', 'both'),
                       help='verify two-hop routing through Raydium CPMM with Orca, Raydium CLMM or both')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
-    live.add_argument('--verify-refresh', action='store_true', help='verify two finalized RPC refreshes without restarting')
+    refresh = live.add_mutually_exclusive_group()
+    refresh.add_argument('--verify-refresh', dest='refresh_count', action='store_const', const=2,
+                         help='verify two finalized RPC refreshes without restarting')
+    refresh.add_argument('--refresh-count', type=int, help='number of finalized RPC refreshes to verify')
+    live.set_defaults(refresh_count=0)
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
@@ -757,8 +761,10 @@ def main():
     args=parser.parse_args()
     bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
     if args.command == 'live-quote':
+        if args.refresh_count < 0:
+            live.error('--refresh-count must be non-negative')
         report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
-                                cross_dex=args.cross_dex, verify_refresh=args.verify_refresh,
+                                cross_dex=args.cross_dex, refresh_count=args.refresh_count,
                                 restart_parser=args.restart_parser,
                                 witness_endpoint=args.witness_endpoint, **bank_inputs)
         print(json.dumps(report, indent=2))
