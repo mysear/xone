@@ -39,6 +39,22 @@ python3 integration/tools/acceptance/evm_quote_playground.py --port 18080
 
 启动前端与联调 Router 后，在 `frontend` 运行 `node test/evm-quote-playground-browser.mjs` 可复验七条 EVM 链的已发布池列表、免地址双向单跳 ExactIn 和 ExactOut、报价所用的池路径和区块快照。Ethereum 样本还覆盖双向二跳 ExactIn 和 ExactOut、ExactIn 限制为一跳时的提示，以及从固定输出报价反向切换。浏览器依赖与其他 Playwright 回归相同。
 
+### 八链预览
+
+同一个 Router 可以同时读取七条 EVM 链的回放和 Solana 最新的 finalized HTTP 快照。展开上面的 EVM 证据，以及 Solana 复验说明中的两个归档，准备好同一说明中的锁定 Python 运行时后，从仓库根目录启动。 [Solana 复验说明](../integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
+```bash
+source_dir=integration/test/source/deployment-catalog
+python3.13 -B integration/tools/acceptance/evm_quote_playground.py --port 18087 \
+  --solana-endpoint https://api.mainnet-beta.solana.com \
+  --solana-catalog "$source_dir/recapture-2026-11-28.JK5g7GVQ/catalog.json" \
+  --solana-bank-directory "$source_dir/solana-rebuild/recapture-2026-11-28"
+```
+
+前端 API 地址设为 `http://127.0.0.1:18087`，待 Solana 就绪后，可查看 Raydium CPMM、Raydium CLMM 和 Orca 共四个池。WSOL ↔ USDC 可直接报价，USDT ↔ USDC 经 WSOL 两跳。
+
+### EVM 固定块池表
+
 池表按所选链展示 Router 在该固定区块发布的池。联调实例共加载 12 个历史样本池。
 
 | 链 | 池数 | 协议 |

@@ -11,13 +11,15 @@ url.searchParams.set('api', router);
 const browser = await chromium.launch({headless: true, channel: process.env.XONE_CHROME_CHANNEL || 'chrome'});
 try {
   const page = await browser.newPage({locale: 'zh-CN'});
+  const loaded = page.waitForResponse(response =>
+    response.url() === router + '/v1/quote-options' && response.status() === 200);
   await page.goto(url.href);
   await page.uncheck('#autoQuote');
   await page.uncheck('#autoRefresh');
-  const loaded = page.waitForResponse(response =>
-    response.url() === router + '/v1/quote-options' && response.status() === 200);
-  await page.locator('#apiToken').fill(token);
-  await page.locator('#apiToken').press('Tab');
+  if (token) {
+    await page.locator('#apiToken').fill(token);
+    await page.locator('#apiToken').press('Tab');
+  }
   const metadata = await (await loaded).json();
   const view = metadata.chains.find(item => item.chainKey === chain);
   assert(view?.ready);
@@ -27,7 +29,9 @@ try {
   const labels = await rows.locator('td:first-child').allTextContents();
   const ids = await rows.locator('td:last-child').allTextContents();
   assert.deepEqual(Object.fromEntries(ids.map((id, index) => [id, labels[index]])), pools);
-  assert.equal(await page.locator('#maxHops').getAttribute('max'), String(hops));
+  const maxHops = Number(await page.locator('#maxHops').getAttribute('max'));
+  assert.equal(maxHops, metadata.limits.maxHops);
+  assert(maxHops >= hops);
   const snapshotLabel = chain + ' / ' + snapshot.block.number_or_slot;
   await page.locator('#chainSnapshot').filter({hasText: snapshotLabel}).waitFor();
 
@@ -67,7 +71,8 @@ try {
         assert.equal(quote.estimateOnly, true);
         assert.equal(quote.quoteViewId, view.viewId);
         assert.deepEqual(quote.snapshotRef, snapshot);
-        assert.deepEqual(new Set(quote.quality.candidatePoolIds), new Set(ids));
+        const candidates = exactOut ? market.exact_out_candidates : market.exact_in_candidates;
+        assert.deepEqual(new Set(quote.quality.candidatePoolIds), new Set(candidates ?? ids));
         assert.equal(quote.routes.length, 1);
         const {edges, tokens} = quote.routes[0].path || quote.routes[0];
         assert.equal(edges.length, hops);

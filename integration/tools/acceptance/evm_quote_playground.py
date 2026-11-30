@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve the retained seven-chain pool graph through normal local binaries."""
+"""Serve seven retained EVM pool graphs and optionally live Solana pools."""
 
 import argparse
 import copy
@@ -20,6 +20,7 @@ from r01_public_catalog_evm_normal import BASE, StageFixedRPC
 import r01_public_catalog_evm_process as process
 from r01_public_catalog_evm_process import call_key, captured_calls, free_port
 from r01_public_catalog_slipstream_normal import ContextRPC
+from r01_public_catalog_solana_process import SPECS, FixedBankRPC, live_pool_configs, make_configs
 
 
 GROUPS = (
@@ -118,7 +119,7 @@ def stop_child(child):
             child.wait()
 
 
-def serve(port):
+def serve(port, *, solana_endpoint=None, solana_catalog=None, solana_bank_directory=None):
     process.BaseHTTPRequestHandler = KeepAliveHandler
     token = secrets.token_urlsafe(32)
     parser_port = free_port()
@@ -146,33 +147,58 @@ def serve(port):
             ('parser', 'chain-parser-go', 'bin/chain-parser-go', parser_port),
             ('router', 'dex-router', 'target/debug/dex-router', port),
         )
+        source_urls = [parser_url]
+        solana_config = None
+        if solana_endpoint:
+            fixtures = [FixedBankRPC(label, clmm_window='nearest-three', catalog=solana_catalog,
+                                     bank_directory=solana_bank_directory) for label in SPECS]
+            pools = live_pool_configs(fixtures, solana_endpoint)
+            pools.extend(live_pool_configs(fixtures[:1], solana_endpoint, cross_dex=True))
+            solana_port = free_port()
+            source_urls.append(f'http://127.0.0.1:{solana_port}')
+            solana_config = make_configs(fixtures[0], files / 'solana', 'http://127.0.0.1:1',
+                                        solana_port, port, token)['parser']
+            solana_config['chains'][0].update(rpc_urls=[solana_endpoint], pools=pools)
+            solana_config['startup']['max_baseline_age_ms'] = 120000
+            solana_config['journal'].update(request_timeout_ms=60000, poll_interval_ms=30000)
+            binaries = (binaries[0],
+                        ('solana', 'chain-parser-rust', 'target/debug/chain-parser-rust', solana_port),
+                        binaries[1])
         for name, service, binary, listen_port in binaries:
-            config = config_for(service, files / name, token, listen_port)
-            config['service']['mode'] = 'rpc'
-            config['chains'] = copy.deepcopy(chains)
-            config['startup']['max_baseline_age_ms'] = freshness
+            if name == 'solana':
+                config = solana_config
+            else:
+                config = config_for(service, files / name, token, listen_port)
+                config['service']['mode'] = 'rpc'
+                config['chains'] = copy.deepcopy(chains)
+                config['startup']['max_baseline_age_ms'] = freshness
+                config['journal'].update(transport='http-development', source_urls=[parser_url],
+                                         poll_interval_ms=250 if name == 'router' else 2000,
+                                         request_timeout_ms=10000, max_payload_bytes=16 * 1024 * 1024)
             config['history']['enabled'] = False
             config['control'].update(backend='disabled', dsn_file='', instance_id=f'playground-{name}')
-            config['journal'].update(transport='http-development', source_urls=[parser_url],
-                                     poll_interval_ms=250 if name == 'router' else 2000,
-                                     request_timeout_ms=10000, max_payload_bytes=16 * 1024 * 1024)
             if name == 'router':
+                if solana_config:
+                    config['chains'].append(copy.deepcopy(solana_config['chains'][0]))
                 for chain in config['chains']:
                     chain.update(rpc_urls=[], pools=[])
-                config['journal']['source_auth_tokens'] = {parser_url: token}
+                config['journal'].update(source_urls=source_urls,
+                                         source_auth_tokens=dict.fromkeys(source_urls, token))
                 config['routing'].update(max_hops=3, max_splits=2, split_parts=4, max_state_age_ms=freshness,
                                          quote_ttl_ms=60000, route_activation_cost='0')
                 config['api'].update(auth_token='', cors_allowed_origins=[FRONTEND_ORIGIN],
                                      quote_timeout_ms=10000, quote_concurrency=4)
             config_file = files / f'{name}.json'
             config_file.write_text(json.dumps(config))
+            config_file.chmod(0o600)
             with (files / f'{name}.log').open('wb') as log:
                 child = subprocess.Popen([str(ROOT / service / binary), '--config', str(config_file)],
                                          cwd=ROOT / service, stdout=log, stderr=subprocess.STDOUT)
             cleanup.callback(stop_child, child)
             children[name] = child
 
-        print(f'Started fixed-block replay for http://127.0.0.1:{port}. Temporary logs in {files}', flush=True)
+        scope = 'fixed EVM blocks and live Solana' if solana_config else 'fixed EVM blocks'
+        print(f'Started {scope} at http://127.0.0.1:{port}. Temporary logs in {files}', flush=True)
         deadline = time.monotonic() + LIFETIME_SECONDS
         while time.monotonic() < deadline:
             for name, child in children.items():
@@ -192,9 +218,16 @@ def stop(_signal, _frame):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--port', default=18080, type=int)
+    cli.add_argument('--solana-endpoint', help='finalized Solana HTTP RPC for live pool state')
+    cli.add_argument('--solana-catalog', type=Path, help='retained Solana deployment catalog')
+    cli.add_argument('--solana-bank-directory', type=Path, help='retained Solana account evidence')
     args = cli.parse_args()
     if not 1 <= args.port <= 65535:
         cli.error('--port must be in 1..65535')
+    solana_args = (args.solana_endpoint, args.solana_catalog, args.solana_bank_directory)
+    if any(solana_args) and not all(solana_args):
+        cli.error('live Solana needs --solana-endpoint, --solana-catalog and --solana-bank-directory')
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    serve(args.port)
+    serve(args.port, solana_endpoint=args.solana_endpoint, solana_catalog=args.solana_catalog,
+          solana_bank_directory=args.solana_bank_directory)
