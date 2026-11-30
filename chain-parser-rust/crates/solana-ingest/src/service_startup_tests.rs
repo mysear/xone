@@ -18,6 +18,7 @@ struct Provider {
     parent_hash_of_100: Arc<AtomicU8>,
     parent_of_103: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
+    unavailable_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
     genesis: String,
     hash: String,
@@ -27,6 +28,7 @@ struct Provider {
 
 async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::response::Response {
     if p.fault.load(Ordering::Acquire) == 1 {
+        p.unavailable_calls.fetch_add(1, Ordering::AcqRel);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"offline"})),
@@ -129,6 +131,7 @@ async fn provider(
         parent_hash_of_100: Arc::new(AtomicU8::new(71)),
         parent_of_103: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
+        unavailable_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
         genesis: format!("genesis-{label}"),
         hash: orca_support::key(hash),
@@ -426,6 +429,45 @@ async fn head_first_skips_stale_rpc_baselines_and_rejects_all_stale() {
         }
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+#[tokio::test]
+async fn finalized_refresh_advances_on_backup_after_primary_http_failure() {
+    let (mut chain, primary, primary_task) = provider("finalized-failover", 0, 70).await;
+    let (backup_chain, backup, backup_task) = provider("finalized-failover", 0, 70).await;
+    chain.rpc_urls.extend(backup_chain.rpc_urls);
+    backup.slot.store(101, Ordering::Release);
+    let (cfg, path) = configuration(vec![chain.clone()]);
+    let (wal_path, limits) = configured_wal(&cfg, &chain.key);
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    let initial = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(initial.block.number_or_slot, 100);
+    assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 0);
+
+    primary.fault.store(1, Ordering::Release);
+    parser.tick().await;
+    let current = parser.current(&chain.key).unwrap().reference;
+    assert!(primary.unavailable_calls.load(Ordering::Acquire) > 0);
+    assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 1);
+    assert_eq!(current.block.number_or_slot, 101);
+    assert_eq!(current.block.parent_hash, initial.block.hash);
+    assert_eq!(current.writer_epoch, initial.writer_epoch);
+    assert_eq!(current.canonical_epoch, initial.canonical_epoch);
+    assert_eq!(current.online_generation, initial.online_generation + 1);
+    assert_eq!(current.journal_seq, initial.journal_seq + 1);
+    assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::OK);
+
+    parser.close().await;
+    primary_task.abort();
+    backup_task.abort();
+    drop(parser);
+    let (replayed, number, _) = crate::rpc::replay_baseline(&wal_path, &chain, limits, None)
+        .await
+        .unwrap();
+    assert_eq!(number, 2);
+    assert_eq!(replayed.reference.block, current.block);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]

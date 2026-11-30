@@ -24,6 +24,8 @@
 
 Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过连续冻结 Bank、账户写入、断线补洞及同账本重启。修复后，Parser 将回放起始 slot 写入注册请求，导出器从该 slot 起生成证明并沿用原父 Bank。实测请求从 slot 49 回放，服务端最早保留 slot 45，WAL 代次 2，最终状态为 `LIVE` 且 `replay_sufficient=true`。另外通过 15 项 Bank 证明测试、57 项 Parser 单测、18 项 Yellowstone 正常流测试和 10 项传输测试。主网三个协议组合仍待历史 Bank 与 Router 联验。 [部署与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
+2026-12-01，Solana finalized HTTP 主备切换通过本地 Parser 回归。主源发布 slot 100 后返回 503，备用源接续发布父块匹配的 slot 101。writer epoch 和 canonical epoch 保持，在线代次与 journal 游标各前进 1，源 WAL 可离线回放新快照。启动与故障隔离共 15 项通过、2 项忽略。公开 RPC 的主网主备联验仍待通过，本轮完整池快照在启动时超时。 [主备切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
+
 七条 EVM 链的固定块浏览器回归覆盖 12 个已发布池、28 份免地址双向单跳 ExactIn 和 ExactOut 报价，以及 Ethereum 双向两跳。测试核对池表、报价所用池与代币路径、完整快照引用、页面区块号及 Router 的跳数上限。 [浏览器复验](frontend/README.md#七链固定区块联调)
 
 Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `475923706` 的 USDT ↔ USDC 两跳均通过 Chrome 复验。两个方向、两种模式共 8 份免地址报价与相同快照的 API 验收结果一致。两跳用例的四种报价均验证了限制一跳时的提示。两个区块头由 PublicNode 独立复核。 [主网浏览器复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
