@@ -488,6 +488,24 @@ CASES['slipstream'] = replace(
     forward_amount=None, reverse_amount=None,
 )
 
+CASES['base-follow'] = replace(
+    CASES['base'],
+    prefetch_bulk_receipts=(True, True),
+    quote_successors=(
+        '0x9faaf01fd57c598e4c518f7add3725c8220c062f86fd8a040f529fc5baebeae4',
+        '0x46ce190a9545ea503883ecf0ec9d92ba8053496df4d93fea543cdad61b98db05',
+    ),
+)
+
+CASES['slipstream-follow'] = replace(
+    CASES['slipstream'],
+    prefetch_bulk_receipts=(True, True),
+    quote_successors=(
+        '0x2d3864657cf946c2e6f25c48f187eb2b51063f4f1b2906af5c51f71583601507',
+        '0x56be0a78243ec6f2b9be34a9f131aefd811ddecfe0351289dd646ca3f0c391ed',
+    ),
+)
+
 
 def rpc_request_key(method, params):
     return json.dumps([method, params], sort_keys=True, separators=(',', ':'))
@@ -1109,6 +1127,14 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
+def checked_reference(case, sources, reference):
+    with ThreadPoolExecutor(max_workers=len(sources)) as workers:
+        witnesses = list(workers.map(lambda endpoint: reference(case, endpoint), sources))
+    require(witnesses and all(value == witnesses[0] for value in witnesses),
+            f'CROSS_DEX_PROVIDER_DISAGREEMENT at {case.quote_height}')
+    return witnesses[0]
+
+
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
@@ -1119,33 +1145,32 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         require(len(pair) == 2 and case.base_token in pair and case.new_token not in pair, 'CROSS_DEX_TOKEN_PATH')
         static_token = (pair - {case.base_token}).pop()
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
+    reference_sources = quote_sources or case.sources
     mixed_exact_out = None
     successors = []
     if case.lfj_quote_inputs:
-        quote_sources = quote_sources or case.sources
-        lfj_witnesses = [lfj_reference(endpoint, case, True) for endpoint in quote_sources]
+        lfj_witnesses = [lfj_reference(endpoint, case, True) for endpoint in reference_sources]
         require(all(values == lfj_witnesses[0] for values in lfj_witnesses), 'LFJ_REFERENCE_DISAGREEMENT')
     elif slipstream:
-        references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
-        require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
-        forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = references[0]
-    elif pancake or (case.cross_dex_sell_amount is not None and case.factory['version'] == 'uniswap-v3'):
-        reference = pancake_cross_dex_amounts if pancake else clone_v3_cross_dex_amounts
-        reference_sources = quote_sources or case.sources
-
-        def checked_amounts(block_case):
-            with ThreadPoolExecutor(max_workers=len(reference_sources)) as workers:
-                witnesses = list(workers.map(
-                    lambda endpoint: reference(block_case, endpoint, static_token, forward_amount), reference_sources,
-                ))
-            require(witnesses and all(result == witnesses[0] for result in witnesses),
-                    f'CROSS_DEX_PROVIDER_DISAGREEMENT at {block_case.quote_height}')
-            return witnesses[0]
-
-        mixed, mixed_exact_out = checked_amounts(case)
+        forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = checked_reference(
+            case, reference_sources, slipstream_reference,
+        )
         for height, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
             successor = replace(case, quote_height=height, quote_hash=block_hash)
-            successors.append((successor, *checked_amounts(successor)))
+            successor_forward, _, _, exact_in_amounts, exact_out_amounts = checked_reference(
+                successor, reference_sources, slipstream_reference,
+            )
+            successors.append((successor, successor_forward, exact_in_amounts, exact_out_amounts))
+    elif pancake or (case.cross_dex_sell_amount is not None and case.factory['version'] == 'uniswap-v3'):
+        reference = pancake_cross_dex_amounts if pancake else clone_v3_cross_dex_amounts
+
+        def mixed_reference(block_case, endpoint):
+            return reference(block_case, endpoint, static_token, forward_amount)
+
+        mixed, mixed_exact_out = checked_reference(case, reference_sources, mixed_reference)
+        for height, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
+            successor = replace(case, quote_height=height, quote_hash=block_hash)
+            successors.append((successor, forward_amount, *checked_reference(successor, reference_sources, mixed_reference)))
     else:
         mixed = None
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
@@ -1335,7 +1360,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['cross_dex'] = check_cross_dex(
                 router, token, case, forward['snapshotRef'], mixed, static_token, forward['grossBuyAmount'],
             )
-            report['cross_dex']['reference_source_count'] = len(quote_sources or case.sources)
+            report['cross_dex']['reference_source_count'] = len(reference_sources)
             if mixed_exact_out is not None:
                 report['mixed_exact_out'] = check_cross_dex_exact_out(
                     router, token, case, forward['snapshotRef'], mixed_exact_out, static_token,
@@ -1360,7 +1385,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     )
         if successors:
             report['successors'] = []
-        for successor, exact_in_amounts, exact_out_amounts in successors:
+        for successor, reverse_input, exact_in_amounts, exact_out_amounts in successors:
             key = rpc_request_key('eth_getBlockByNumber', [hex(successor.quote_height), False])
             for endpoint in case.sources:
                 header = recorded[endpoint][key]
@@ -1378,7 +1403,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     and next_ref['journal_seq'] == current['journal_seq'] + 1,
                     'FACTORY_SUCCESSOR_FENCE')
             quotes = check_cross_dex(
-                router, token, successor, next_ref, exact_in_amounts, static_token, forward['grossBuyAmount'],
+                router, token, successor, next_ref, exact_in_amounts, static_token, reverse_input,
             )
             exact_out_quotes = check_cross_dex_exact_out(
                 router, token, successor, next_ref, exact_out_amounts, static_token,
