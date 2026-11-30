@@ -17,7 +17,7 @@ from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_W
                                OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
                                NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key, check_window_pool, config_for,
                                main, replay_report, state_witness, verify_journal,
-                               verify_pool_witness, verify_replay, witness_v2_swaps)
+                               verify_pool_witness, verify_quotes, verify_replay, witness_v2_swaps)
 
 
 def encoded(value):
@@ -35,6 +35,32 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_quotes_reject_wrong_direction_snapshot_and_exact_out_rounding(self):
+        probe = dict(protocol='uniswap-v2-complete', pool='pool', token0='a', token1='b',
+                     fee_denominator=1000, fee_numerator=0)
+        target = dict(chain_key='evm:1', public_pool_probe=probe)
+        ref = dict(block=block(12, 'evm:1'), journal_seq=3)
+        record = dict(reference=ref, pools=[dict(pool_id='pool', reserve0=str(2 * 10**18),
+                                                reserve1=str(4 * 10**18))])
+        quotes = []
+        for forward, buy, sell in ((True, '1333333333333333333', '666666666666666667'),
+                                   (False, '400000000000000000', '4000000000000000001')):
+            base = dict(chainKey='evm:1', snapshotRef=ref, estimateOnly=True)
+            edges = [dict(pool_id='pool', zero_for_one=forward, to='b' if forward else 'a')]
+            quotes.append(dict(base, kind='EXACT_IN', routes=[dict(path=dict(edges=edges))],
+                               consumedIn=str(10**18), grossBuyAmount=buy, refund='0'))
+            quotes.append(dict(base, kind='EXACT_OUT', routes=[dict(edges=edges)], buyAmount=str(10**18),
+                               requiredSellAmount=sell, grossBuyAmount=str(10**18)))
+        verify_quotes(target, record, quotes)
+        for code, index, replacement in (
+                ('AMOUNT', 3, dict(requiredSellAmount=str(4 * 10**18))),
+                ('ROUTE', 2, dict(routes=quotes[0]['routes'])),
+                ('SNAPSHOT', 0, dict(snapshotRef=dict(ref, journal_seq=2)))):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, f'PUBLIC_WINDOW_QUOTE_{code}'):
+                changed = list(quotes)
+                changed[index] = dict(quotes[index], **replacement)
+                verify_quotes(target, record, changed)
+
     def test_optimism_successor_can_cover_a_skipped_finalized_height(self):
         chain = dict(key='evm:10', rpc_urls=[], native_proof=dict(max_lookahead=0))
         heads = FinalizedObservations(Path('/unused'), chain, {})
@@ -145,7 +171,7 @@ class PublicWindow(unittest.TestCase):
                 '--max-tail-blocks', '512', '--block-stage-workers', '4', '--poll-interval-ms', '10300',
                 '--raw-evidence-max-mib', '2048', '--rpc-urls', *endpoints]
         output = StringIO()
-        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
+        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None, None)) as collect, \
                 patch('public_evm_window.check_snapshot', return_value={}) as check, \
                 patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(output):
             self.assertEqual(main(args), 0)
@@ -190,7 +216,7 @@ class PublicWindow(unittest.TestCase):
     def test_multicall_is_shared_between_capture_and_replay(self):
         for name in ('base', 'arbitrum'):
             with self.subTest(chain=name), \
-                    patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
+                    patch('public_evm_window.capture', return_value=({}, {}, [], {}, None, None)) as collect, \
                     patch('public_evm_window.check_snapshot', return_value={}), \
                     patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
                 self.assertEqual(main(['--chain', name]), 0)
@@ -201,7 +227,7 @@ class PublicWindow(unittest.TestCase):
                 self.assertEqual(chain['rpc_retry']['max_attempts'], 4)
 
     def test_ethereum_window_prefers_the_proof_capable_source(self):
-        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None)) as collect, \
+        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None, None)) as collect, \
                 patch('public_evm_window.check_snapshot', return_value={}) as check, \
                 patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
             self.assertEqual(main(['--chain', 'ethereum']), 0)
@@ -223,7 +249,7 @@ class PublicWindow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             retained = Path(tmp) / 'capture'
             args = ['--capture-directory', str(retained)]
-            with patch('public_evm_window.capture', return_value=(first, last, records, first_check, None)) as collect, \
+            with patch('public_evm_window.capture', return_value=(first, last, records, first_check, None, None)) as collect, \
                     patch('public_evm_window.check_snapshot', return_value=last_check), \
                     patch('public_evm_window.replay', side_effect=RuntimeError('REPLAY_FAILED')), \
                     redirect_stderr(StringIO()):
@@ -240,7 +266,7 @@ class PublicWindow(unittest.TestCase):
             args = ['--chain', 'avalanche', '--capture-directory', str(retained)]
             successor = dict(record_sha256='a' * 64)
             ancestry = retained / 'finalized-ancestry.ndjson', successor['record_sha256']
-            with patch('public_evm_window.capture', return_value=({}, {}, [], {}, successor)), \
+            with patch('public_evm_window.capture', return_value=({}, {}, [], {}, successor, None)), \
                     patch('public_evm_window.check_snapshot', return_value={}), \
                     patch('public_evm_window.capture_finalized_ancestry', return_value=ancestry) as collect, \
                     patch('public_evm_window.replay', return_value={}) as replay, redirect_stdout(StringIO()):
@@ -599,7 +625,7 @@ class PublicWindow(unittest.TestCase):
                 patch.object(FinalizedObservations, 'scan'), patch.object(FinalizedObservations, 'find', return_value=[True]), \
                 patch('public_evm_window.time.sleep'):
             self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
-                             (first, last, records, {'verified': True}, None))
+                             (first, last, records, {'verified': True}, None, None))
             self.assertEqual(events, [('sample', 1), ('check', 1), ('sample', 3)])
 
             replaced = copy.deepcopy(last)
@@ -626,7 +652,7 @@ class PublicWindow(unittest.TestCase):
             with patch.object(FinalizedObservations, 'scan', new=scan), \
                     patch.object(FinalizedObservations, 'find', new=witnessed):
                 self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
-                                 (first, last, records[:3], {'verified': True}, None))
+                                 (first, last, records[:3], {'verified': True}, None, None))
 
             samples = iter((first, newer))
             successor = dict(block=block(16), provider_id=provider_id(chain['rpc_urls'][0]),
@@ -641,7 +667,7 @@ class PublicWindow(unittest.TestCase):
             with patch.object(FinalizedObservations, 'scan', new=scan_successor), \
                     patch.object(FinalizedObservations, 'find', new=witnessed_baseline):
                 self.assertEqual(capture(Path('parser'), config, {}, Path('/private'), 2, 30),
-                                 (first, newer, records, {'verified': True}, successor))
+                                 (first, newer, records, {'verified': True}, successor, None))
 
     def test_capture_timeout_reports_committed_progress_and_finalized_target(self):
         first, partial = snapshot(block(10), 1), snapshot(block(14), 5)

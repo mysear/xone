@@ -16,9 +16,11 @@ import time
 import urllib.error
 
 from beacon_owner_archive import LIMITS as REPLAY_LIMITS
+from configuration import config_for as service_config
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
 from public_rpc_smoke import (ROOT, V3_MULTICALL, check_public_pool, check_snapshot, owner_process,
                               probe_owner_chain, rpc, rpc_wire)
+from r01_public_catalog_evm_process import read_http
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
 
 V2_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
@@ -352,14 +354,95 @@ def parser_log_tail(log):
     return log.read(2048).decode(errors='replace')
 
 
-def capture(binary, config, target, directory, minimum, timeout, require_swaps=False):
+def quote_requests(target):
+    pool = target['public_pool_probe']
+    for sell, buy in ((pool['token0'], pool['token1']), (pool['token1'], pool['token0'])):
+        base = dict(chainKey=target['chain_key'], sellToken=sell, buyToken=buy, verification='FAST', slippageBps=50)
+        yield dict(base, kind='EXACT_IN', sellAmount=str(10**18))
+        if pool['protocol'] == 'uniswap-v2-complete':
+            yield dict(base, kind='EXACT_OUT', buyAmount=str(10**18), maxSellAmount=str(10**30))
+
+
+def verify_quotes(target, record, quotes):
+    probe = target['public_pool_probe']
+    pool, = record['pools']
+    require(pool['pool_id'] == probe['pool'], 'PUBLIC_WINDOW_QUOTE_POOL')
+    requests = list(quote_requests(target))
+    require(len(quotes) == len(requests), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
+    scale = probe['fee_denominator']
+    fee_factor = scale - probe['fee_numerator']
+    reserves = {probe['token0']: int(pool['reserve0']), probe['token1']: int(pool['reserve1'])}
+    for request, quote in zip(requests, quotes):
+        kind = request['kind']
+        require(quote['snapshotRef'] == record['reference'] and quote['chainKey'] == target['chain_key']
+                and quote['kind'] == kind and quote['estimateOnly'] is True, 'PUBLIC_WINDOW_QUOTE_SNAPSHOT')
+        route, = quote['routes']
+        edge, = route['path']['edges'] if kind == 'EXACT_IN' else route['edges']
+        require(edge['pool_id'] == probe['pool'] and edge['zero_for_one'] is (request['sellToken'] == probe['token0'])
+                and edge['to'] == request['buyToken'], 'PUBLIC_WINDOW_QUOTE_ROUTE')
+        reserve_in, reserve_out = reserves[request['sellToken']], reserves[request['buyToken']]
+        if kind == 'EXACT_IN':
+            amount = int(request['sellAmount'])
+            with_fee = amount * fee_factor
+            expected = with_fee * reserve_out // (reserve_in * scale + with_fee)
+            require(quote['consumedIn'] == str(amount) and quote['grossBuyAmount'] == str(expected)
+                    and quote['refund'] == '0', 'PUBLIC_WINDOW_QUOTE_AMOUNT')
+        else:
+            amount = int(request['buyAmount'])
+            require(reserve_out > amount, 'PUBLIC_WINDOW_QUOTE_RESERVE')
+            expected = reserve_in * amount * scale // ((reserve_out - amount) * fee_factor) + 1
+            require(quote['buyAmount'] == str(amount) and quote['requiredSellAmount'] == str(expected)
+                    and quote['grossBuyAmount'] == str(amount), 'PUBLIC_WINDOW_QUOTE_AMOUNT')
+
+
+def start_quote_router(stack, binary, owner):
+    directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='xone-public-window-router-')))
+    owner_chain, = owner['chains']
+    fields = ('key', 'owner_service', 'assignment_version', 'genesis_hash', 'confirmation_tag', 'auto_reorg_window')
+    chain = {field: owner_chain[field] for field in fields}
+    chain.update(rpc_urls=[], pools=[])
+    source = f"http://{owner['api']['listen']}"
+    freshness = owner['startup']['max_baseline_age_ms']
+    config = service_config('dex-router', directory, '', 0)
+    config['service']['mode'] = 'rpc'
+    config['chains'] = [chain]
+    config['startup']['max_baseline_age_ms'] = freshness
+    config['history']['enabled'] = False
+    config['control'].update(backend='disabled', dsn_file='', instance_id='public-window-router')
+    config['journal'].update(transport='http-development', source_urls=[source], poll_interval_ms=250,
+                             source_auth_tokens={source: owner['api']['auth_token']})
+    config['routing'].update(max_hops=1, max_splits=1, max_state_age_ms=freshness, route_activation_cost='0')
+    router, _, log = stack.enter_context(owner_process(binary, config, directory))
+    return router, log, config['api']
+
+
+def observe_quotes(target, record, router, log, api):
+    if router.poll() is not None:
+        raise RuntimeError(f'public EVM Router exited {router.returncode} {parser_log_tail(log)}')
+    quotes = []
+    for request in quote_requests(target):
+        path = '/v1/quote' if request['kind'] == 'EXACT_IN' else '/v1/quote-exact-out'
+        reply = read_http(f"http://{api['listen']}{path}", api['auth_token'], request)
+        if reply['status'] == 503:
+            return None
+        require(reply['status'] == 200, f"PUBLIC_WINDOW_QUOTE_REJECTED {request['kind']} {str(reply)[:400]}")
+        quote = reply['body']
+        if quote['snapshotRef'] != record['reference']:
+            return None
+        quotes.append(quote)
+    verify_quotes(target, record, quotes)
+    return quotes
+
+
+def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None):
     chain, = config['chains']
     witness = state_witness(chain)
     path = f"/internal/chains/{chain['key']}"
     first = None
     current = None
     checked_sequence = 0
-    with owner_process(binary, config, directory) as (process, read, log):
+    with owner_process(binary, config, directory) as (process, read, log), ExitStack() as stack:
+        router = start_quote_router(stack, quote_binary, config) if quote_binary is not None else None
         archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
         heads = FinalizedObservations(archive, chain, config['journal']['raw_evidence'])
         deadline = time.monotonic() + 150
@@ -402,12 +485,17 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                     successor = None if exact_witness else heads.successor(end)
                     if not (exact_witness or successor):
                         continue
-                    checked_sequence = sequence
                     prefix = records[:sequence]
                     if not require_swaps or any(
                             block['swaps'] for record in prefix[1:]
                             for block in (record.get('normalized_facts') or {}).get('blocks', [])):
-                        return first, end, prefix, first_check, successor
+                        quotes = None
+                        if router is not None:
+                            quotes = observe_quotes(target, record, *router)
+                            if quotes is None:
+                                break
+                        return first, end, prefix, first_check, successor, quotes
+                    checked_sequence = sequence
                     break
             time.sleep(0.6)
         if current is None:
@@ -709,6 +797,20 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
     if 'swap_witness' in online:
         require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
         result['swap_witness'] = online['swap_witness']
+    if 'quotes' in online:
+        pool, = chain['pools']
+        require((chain['key'], pool['protocol']) in V2_SWAP_WITNESSES, 'PUBLIC_WINDOW_QUOTE_SCOPE')
+        probe = dict(pool, pool=pool['id'])
+        target = dict(chain_key=chain['key'], public_pool_probe=probe)
+        quotes = online['quotes']
+        require(isinstance(quotes, list), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
+        verify_quotes(target, online['records'][-1], quotes)
+        result['quote_checks'] = [
+            dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
+                 sell_amount=quote.get('requiredSellAmount', quote.get('consumedIn')),
+                 sell_token=request['sellToken'], buy_token=request['buyToken'])
+            for request, quote in zip(quote_requests(target), quotes)
+        ]
     return result
 
 
@@ -792,10 +894,15 @@ def main(argv=None):
                       help='replay a retained online window without contacting upstream RPC')
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
+    parser.add_argument('--quote-binary', type=Path,
+                        help='check address-free quotes in both directions through a live Router')
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
     target = targets[args.chain]
+    if args.quote_binary is not None and (args.replay_directory is not None or
+            (target['chain_key'], target['public_pool_probe']['protocol']) not in V2_SWAP_WITNESSES):
+        parser.error('--quote-binary requires a live capture of the pinned Ethereum or BSC V2 pool')
     parlia = None
     if args.parlia_headers is not None or args.parlia_anchor is not None:
         if (args.chain != 'bsc' or args.replay_directory is None or args.parlia_headers is None
@@ -849,11 +956,15 @@ def main(argv=None):
         workspace = nullcontext(retained) if retained else tempfile.TemporaryDirectory(prefix='xone-public-evm-window-')
         with workspace as tmp:
             directory = Path(tmp)
-            first, last, records, first_check, successor = capture(args.go_binary.resolve(), config, target, directory,
-                                                                   args.commits, args.window_timeout, args.require_swaps)
+            capture_options = {} if args.quote_binary is None else {'quote_binary': args.quote_binary.resolve()}
+            first, last, records, first_check, successor, quotes = capture(
+                args.go_binary.resolve(), config, target, directory, args.commits, args.window_timeout,
+                args.require_swaps, **capture_options)
             witness = state_witness(chain)
             last_check = check_window_pool(target, witness, last, config['startup']['max_baseline_age_ms'])
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
+            if quotes is not None:
+                online['quotes'] = quotes
             if 'rpc_records' in first_check or 'rpc_records' in last_check:
                 first_records, last_records = first_check.pop('rpc_records'), last_check.pop('rpc_records')
                 verify_pool_witness(target, chain, first_check, first_records)
