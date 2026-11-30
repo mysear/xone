@@ -26,7 +26,7 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 本地 Agave → Yellowstone → Parser → Router 已通过 Raydium CPMM 联验。初次同步 slot 1–3，账户写入发生在 slot 35，断线后从 slot 49 回放并补齐至 slot 62，同账本重启后在 slot 146 恢复解析。初次同步、回放、重启三阶段共 12 份免地址报价逐项绑定 Parser 的已提交日志。输入 1,000 时，双向 ExactIn 输出为 1,816 和 473。目标输出 100 时，双向 ExactOut 所需输入为 52 和 204，均为最小单位。停机期间四种报价均返回 `503 CHAIN_NOT_READY`。另有 36 项正常流和 CPMM 解析测试及 Clippy 通过。 [复验命令](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
 
-受控 Yellowstone gRPC 回归将 Raydium CPMM 与 Orca Whirlpools 的同币对池发布到同一个 finalized Bank 快照。完整区块抵达后，Parser 等到 finalized 通知才发布两个池。`normal_yellowstone` 共 19 项通过，真实本地验证节点联验按外部二进制要求跳过。本轮编译产物和测试日志已清理。 [双池回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+受控 Yellowstone gRPC 通过常规 Parser 和 Router 发布同币对的 Raydium CPMM Creator 与 Orca Whirlpools。完整区块抵达后，Parser 等到 finalized 通知才发布两个池。Router 的报价选项显示两池均支持免地址双向 ExactIn 和 ExactOut。正向选择 Raydium，输入 1,000 时输出 1,816，目标输出 100 时所需输入为 52。反向选择 Orca，对应金额为 996 和 102。两池及四份报价绑定同一 finalized Bank 快照。常规流测试 19 项、CPMM 解析测试 18 项、单独运行的双池报价联验 1 项通过。真实本地验证节点联验本轮跳过。 [双池回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs) · [复验命令](chain-parser-rust/docs/normal-yellowstone-recovery.md#reproducible-checks-and-scope-of-evidence)
 
 使用已归档的 Solana 主网 finalized 账户、Clock 和区块，同一组常规 Parser 与 Router 通过 Raydium CPMM、Raydium CLMM、Orca Whirlpools 三个池的免地址双向 ExactIn。输入均为 1,000,000 个最小单位。WSOL → USDC 的输出分别为 70,086、70,255、70,241，USDC → WSOL 的输出分别为 14,090,976、14,222,384、14,225,168，六项金额均匹配原 SBF 程序。CLMM 使用当前 tick 附近三个连续数组的范围，主网连续流和历史 Bank 证明仍待验收。 [复验工具](integration/tools/acceptance/r01_public_catalog_solana_process.py)
 

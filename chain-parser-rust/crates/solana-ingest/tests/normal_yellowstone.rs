@@ -408,37 +408,77 @@ async fn baseline(url: &str) -> reqwest::Response {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalized_stream_commits_raydium_and_orca_in_one_snapshot() {
-    let (mut chain, mut accounts) = normal_bank::archive();
-    let raydium = &mut chain.pools[0];
-    // Keep the shared mints and move CPMM vaults and config away from Orca's fixture addresses.
-    for (index, offset, key_byte) in [(1, 72, 21), (2, 104, 22), (3, 8, 23)] {
-        let new_key = orca_support::key(key_byte);
-        let old_key = std::mem::replace(&mut raydium.accounts[index], new_key.clone());
-        let account = accounts.remove(&old_key).unwrap();
-        assert!(accounts.insert(new_key.clone(), account).is_none());
-        let state = &mut accounts.get_mut(&raydium.id).unwrap().data;
-        orca_support::put_key(state, offset, &new_key);
-    }
-    let orca = orca_support::Fixture::new(false);
-    assert_eq!(raydium.token0, orca.pool.token0);
-    assert_eq!(raydium.token1, orca.pool.token1);
+    check_finalized_raydium_and_orca(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires XONE_LIVE_YELLOWSTONE_ROUTER pointing to the dex-router binary"]
+async fn finalized_stream_quotes_raydium_and_orca_from_one_snapshot() {
+    let binary = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
+        .expect("set XONE_LIVE_YELLOWSTONE_ROUTER to the absolute dex-router binary path");
+    check_finalized_raydium_and_orca(Some(Path::new(&binary))).await;
+}
+
+async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>) {
+    let raydium = live_validator::raydium_without_creator_fees();
+    let mut orca = orca_support::Fixture::new(false);
+    assert_eq!(raydium.pool.token0, orca.pool.token0);
+    assert_eq!(raydium.pool.token1, orca.pool.token1);
+    // Both pools use the same SPL Token program bytes in the assembled Bank.
+    orca.pool
+        .orca_whirlpool
+        .as_mut()
+        .unwrap()
+        .expected_token_program_code_sha256 = raydium
+        .pool
+        .raydium_cpmm
+        .as_ref()
+        .unwrap()
+        .expected_token_program_code_sha256
+        .clone();
     let mut executables = BTreeSet::new();
+    let mut accounts = raydium.accounts;
     for (key, account) in orca.accounts {
-        if account.executable {
-            executables.insert(key.clone());
-        }
-        accounts.entry(key).or_insert(Account {
-            owner: account.owner,
-            data: account.data,
-        });
+        accounts.entry(key).or_insert(account);
     }
-    let raydium_id = raydium.id.clone();
+    let accounts = accounts
+        .into_iter()
+        .map(|(key, account)| {
+            if account.executable {
+                executables.insert(key.clone());
+            }
+            (
+                key,
+                Account {
+                    owner: account.owner,
+                    data: account.data,
+                },
+            )
+        })
+        .collect();
+    let raydium_id = raydium.pool.id.clone();
     let orca_id = orca.pool.id.clone();
-    chain.pools.push(orca.pool);
+    let mut chain = raydium.chain;
+    chain.key = "solana:localnet".into();
+    chain.owner_service = "chain-parser-rust".into();
+    chain.pools = vec![raydium.pool, orca.pool];
     let mut harness = Harness::with_accounts(chain, accounts, executables).await;
-    let parser = Parser::new(harness.cfg.clone()).unwrap();
+    let chain = &harness.cfg.config.chains[0];
+    let mut parser_config = harness.cfg.clone();
+    if router_binary.is_some() {
+        // Keep the gRPC session open while the separate Router process starts.
+        parser_config
+            .config
+            .yellowstone
+            .get_mut(&chain.key)
+            .unwrap()
+            .idle_timeout_ms = 45_000;
+    }
+    let parser = Parser::new(parser_config).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
+    let mut router = router_binary
+        .map(|binary| live_validator::Router::start(binary, &harness.directory.0, &url, chain));
     let connection = harness.connection().await;
     let mut manifest = harness.manifest(&connection, 100);
     let parent_clock = manifest
@@ -478,10 +518,53 @@ async fn finalized_stream_commits_raydium_and_orca_in_one_snapshot() {
     assert_eq!(
         pools,
         BTreeMap::from([
-            (raydium_id.as_str(), "raydium-cpmm"),
+            (raydium_id.as_str(), "raydium-cpmm-creator"),
             (orca_id.as_str(), "orca-whirlpools-static"),
         ])
     );
+    if let Some(router) = &mut router {
+        let chain = &harness.cfg.config.chains[0];
+        let reference = &snapshot["reference"];
+        let options = router.quote_options(reference).await;
+        let chains = options["chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0]["chainKey"], chain.key);
+        assert_eq!(chains[0]["poolCount"], 2);
+        let options = chains[0]["pools"].as_array().unwrap();
+        assert_eq!(options.len(), pools.len());
+        let mut available_ids = BTreeSet::new();
+        for pool in options {
+            let pool_id = pool["poolId"].as_str().unwrap();
+            assert!(
+                available_ids.insert(pool_id),
+                "duplicate Router pool {pool_id}"
+            );
+            assert_eq!(pool["protocol"], pools[pool_id]);
+            assert_eq!(pool["available"], true, "{pool}");
+            let directions = pool["directions"].as_array().unwrap();
+            assert_eq!(directions.len(), 2);
+            for (sell, buy) in [
+                (&chain.pools[0].token0, &chain.pools[0].token1),
+                (&chain.pools[0].token1, &chain.pools[0].token0),
+            ] {
+                assert!(directions.contains(&json!({
+                    "sellToken": sell, "buyToken": buy, "quoteModes": ["EXACT_IN", "EXACT_OUT"]
+                })));
+            }
+        }
+        let quotes = router
+            .check_pair_quotes(
+                &url,
+                chain,
+                Some(reference["journal_seq"].as_u64().unwrap()),
+                [(&raydium_id, "1816", "52"), (&orca_id, "996", "102")],
+            )
+            .await;
+        assert_eq!(quotes.len(), 4);
+        for quote in quotes {
+            assert_eq!(&quote["response"]["snapshotRef"], reference);
+        }
+    }
     parser.close().await;
     http.close().await;
 }

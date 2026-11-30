@@ -134,14 +134,19 @@ async fn wait_genesis(rpc: &Rpc, url: &str, validator: &mut TestProcess) -> Stri
     .expect("validator RPC startup timed out")
 }
 
-struct Router {
+pub(super) struct Router {
     process: TestProcess,
     url: String,
     client: reqwest::Client,
 }
 
 impl Router {
-    fn start(binary: &Path, output: &Path, parser_url: &str, chain: &xone_config::Chain) -> Self {
+    pub(super) fn start(
+        binary: &Path,
+        output: &Path,
+        parser_url: &str,
+        chain: &xone_config::Chain,
+    ) -> Self {
         assert!(binary.is_absolute());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -188,12 +193,53 @@ impl Router {
         chain: &xone_config::Chain,
         min_seq: Option<u64>,
     ) -> Vec<Value> {
+        let pool = &chain.pools[0].id;
+        self.check_pair_quotes(
+            parser_url,
+            chain,
+            min_seq,
+            [(pool, "1816", "52"), (pool, "473", "204")],
+        )
+        .await
+    }
+
+    pub(super) async fn quote_options(&mut self, reference: &Value) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                assert!(
+                    self.process.0.try_wait().unwrap().is_none(),
+                    "Router exited, see router.log"
+                );
+                if let Ok(response) = self
+                    .client
+                    .get(format!("{}/v1/quote-options", self.url))
+                    .send()
+                    .await
+                {
+                    let options: Value = response.error_for_status().unwrap().json().await.unwrap();
+                    let chain = &options["chains"][0];
+                    if chain["ready"] == true && chain["snapshotRef"] == *reference {
+                        return options;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("Router did not publish quote options for the Parser snapshot")
+    }
+
+    pub(super) async fn check_pair_quotes(
+        &mut self,
+        parser_url: &str,
+        chain: &xone_config::Chain,
+        min_seq: Option<u64>,
+        expected: [(&str, &str, &str); 2],
+    ) -> Vec<Value> {
         let mut results = Vec::new();
         let pool = &chain.pools[0];
-        for (sell, buy, output, input) in [
-            (&pool.token0, &pool.token1, "1816", "52"),
-            (&pool.token1, &pool.token0, "473", "204"),
-        ] {
+        let directions = [(&pool.token0, &pool.token1), (&pool.token1, &pool.token0)];
+        for ((sell, buy), (pool_id, output, input)) in directions.into_iter().zip(expected) {
             for (path, mut request, amount_field, expected) in [
                 (
                     "/v1/quote",
@@ -260,7 +306,7 @@ impl Router {
                         &routes[0]["path"]["edges"]
                     };
                     assert_eq!(edges.as_array().unwrap().len(), 1);
-                    assert_eq!(edges[0]["pool_id"], pool.id);
+                    assert_eq!(edges[0]["pool_id"], pool_id);
                     let reference = &quote["snapshotRef"];
                     let seq = reference["journal_seq"].as_u64().unwrap();
                     let journal: Vec<xone_domain::Record> = self
@@ -311,6 +357,17 @@ fn snapshot_proof(snapshot: &Value, directory: &Path) -> (StreamEvidence, BankMa
     (evidence, manifest)
 }
 
+pub(super) fn raydium_without_creator_fees() -> Fixture {
+    let mut fixture = Fixture::new();
+    let state = fixture.data(0);
+    for offset in [373, 381, 397, 405] {
+        put_u64(state, offset, 0);
+    }
+    state[389] = 0;
+    state[390] = 0;
+    fixture
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned patched Agave validator and matching Yellowstone plugin"]
 async fn native_validator_stream_publishes_consecutive_frozen_banks() {
@@ -323,13 +380,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     let manifests = output.join("manifests");
     fs::create_dir(&accounts_dir).unwrap();
     fs::create_dir(&manifests).unwrap();
-    let mut fixture = Fixture::new();
-    let state = fixture.data(0);
-    for (offset, value) in [(373, 0), (381, 0), (397, 0), (405, 0)] {
-        put_u64(state, offset, value);
-    }
-    state[389] = 0;
-    state[390] = 0;
+    let mut fixture = raydium_without_creator_fees();
     put_u64(
         &mut fixture.accounts.get_mut(PROGRAMDATA).unwrap().data,
         4,

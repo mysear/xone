@@ -161,6 +161,15 @@ cargo +1.90.0 clippy --locked -p xone-config -p xone-solana-ingest -p xone-bank-
 cargo +1.90.0 fmt -p xone-config -p xone-solana-ingest -p xone-bank-source -- --check
 ```
 
+From `chain-parser-rust`, run the controlled CPMM and Whirlpools quote test
+with a separately built Router binary.
+
+```sh
+XONE_LIVE_YELLOWSTONE_ROUTER=/absolute/path/to/dex-router \
+  cargo +1.90.0 test --locked -p xone-solana-ingest --test normal_yellowstone \
+  finalized_stream_quotes_raydium_and_orca_from_one_snapshot -- --ignored --exact
+```
+
 Controlled tests use real local TCP/gRPC, normal Parser, actual RocksDB, owner
 prepared recovery and the native observer's separate Bank-read fixture. Native
 patch applicability is verified against the pinned public source files. Full
