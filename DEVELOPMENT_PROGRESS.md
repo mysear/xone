@@ -96,6 +96,8 @@ Ethereum 在 `26514149` 恢复报价后继续处理真实后继块 `26514150`、
 
 OP Mainnet 在主网块 `160079821` 完成 Velodrome V2 和动态发现的 Uniswap V3 两跳报价恢复验收。Tenderly 和 OP 官方 RPC 同块核对合约参考值，并分别采集完整回执集。Parser 验证预取响应的原生承诺，并按原状态库重启。Router 停机期间撤回报价，在代次 4 恢复两个方向的 ExactIn 与 ExactOut。一跳约束下继续返回 `NO_ROUTE`。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+OP Mainnet 恢复后连续解析 `160079822`、`160079823`。两家 RPC 的父块链接一致，Router 在代次 4 依次发布 journal 游标 7、8。每块的免地址两跳 ExactIn 输出均为 `3463866267053523` 和 `1680`，对应 ExactOut 输入均为 `999` 和 `6022795364577102`，与两家 RPC 同块合约计算一致。限制一跳时两个报价模式均返回 `NO_ROUTE`。复验参数为 `--case optimism-velodrome-uniswap-follow --restart-owner`。49 项 Python 优化模式定向回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 Base 在主网块 `48157126` 验证 Aerodrome V2 和动态发现的 Slipstream 双向两跳报价恢复。Parser 停机期间 Router 撤回报价，重启并恢复两池后在代次 4 恢复报价。双向免地址 ExactIn 输出为 `145094482382607129010011` 和 `1720339`，对应 ExactOut 输入为 `999999` 和 `252640088149728622612537` 个最小单位。以 `--case slipstream --restart-owner` 复验。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 BNB Smart Chain 在主网块 `136279227` 验证 Pancake V2 和动态发现的 Pancake V3 双向两跳报价恢复。NodeFlare 批量回执与 Alchemy 逐笔回执分别预取，Parser 验证原生承诺。两源同块核对原协议报价。Parser 停机期间 Router 撤回报价，重启并恢复两池后在代次 4 恢复双向免地址 ExactIn 输出 `13230273370344689829` 和 `196934620379500931`，对应 ExactOut 输入为 `999999999999999752` 和 `10109165993732973957` 个最小单位。以 `--case bsc-v3-recovery --restart-owner` 复验。28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
@@ -493,7 +495,7 @@ Avalanche 的 LFJ 资金池在主网块 `32617460` 创建后连续 48 块推进�
 
 ## 迭代目标（2026-11-27）
 
-按开发优先级推进下列目标。每轮验证、清理本轮无效逻辑并提交推送。表中未展开的功能按设计条款和[剩余功能清单](#remaining-priorities)一并验收。
+按开发优先级推进下列目标。每轮使用独立的临时目录构建和验收，记录结果后清理本轮的二进制、编译缓存、临时测试数据、日志、报告及 Docker 容器、网络、卷和镜像。提交前检查本轮无用逻辑，核对暂存内容后提交并推送。持续演练和运行中的本地服务在结束时清理其资源。表中未展开的功能按设计条款和[剩余功能清单](#remaining-priorities)一并验收。
 
 ### I1 Managed fee 完整闭环
 

@@ -322,6 +322,14 @@ CASES['optimism-velodrome-uniswap'] = replace(
     cross_dex_sell_amount=1000,
 )
 
+CASES['optimism-velodrome-uniswap-follow'] = replace(
+    CASES['optimism-velodrome-uniswap'],
+    quote_successors=(
+        '0x7798f65f2e4efbec2531566535f356b10f28e558c613b5db6ab1a307b008610a',
+        '0x7bdca7900a31afc11cd75aa956dfa62b8bf3c924caa0ad19c9d063b3da7c0a49',
+    ),
+)
+
 CASES['bsc-v3'] = replace(
     CASES['bsc-single-source'],
     creation_height=136279227, creation_hash='0x187e3e1cc649fed33246d4a9100cb26b0d5b179b369fec6d9fc2bbd38bebd1d0',
