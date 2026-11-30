@@ -40,6 +40,8 @@ Raydium CPMM 与 Orca 的 USDT ↔ WSOL ↔ USDC 路径通过相同的主网恢�
 
 Raydium CPMM 与 CLMM 也已接通免地址双向两跳 ExactOut。主网恢复联验从 slot `475774747` 到 `475774786`，停机时四种报价请求均返回 `503 CHAIN_NOT_READY`。恢复后 USDT → WSOL → USDC 和反向的 ExactIn 输出为 956,730 和 959,752，ExactOut 所需输入为 15,086 和 15,038。PublicNode 复核两个区块，CPMM、CLMM 和 Orca 的 6 项路由回归通过。 [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
+同一个主网报价图包含 Raydium CPMM、Raydium CLMM 和 Orca。slot `475777330` 和恢复后的 `475777507` 均在两个方向和两种报价模式中找到经 CLMM 和 Orca 的替代路径。恢复前正向选择 Orca，反向选择 CLMM。恢复后正向选择 CLMM，反向选择 Orca。两家 RPC 复核区块，停机时四种请求均返回 503。免地址报价响应的 `quality.candidatePoolIds` 记录候选路径涉及的池。 [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创建前扩容返回 404，创建块提交后发现游标和 owner 游标均为 2，扩容后代次为 2。Router 同时发布 Aerodrome V2 与 Slipstream 两个可报价的池。对新池 `0x93630ed14c0440de30fbefa9ae1d02fced855862` 的免地址双向 ExactIn 和 ExactOut 均匹配 Base 官方 RPC 和 Tenderly 的 Slipstream QuoterV2。ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142`，ExactOut 所需输入分别为 `1000000000000000` 和 `252640107553861655759960`，金额均为最小单位。动态准入核验工厂、克隆、实现、Voter、模块与已审核代币的代码。覆盖范围为该固定块及配置允许的代币对。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)

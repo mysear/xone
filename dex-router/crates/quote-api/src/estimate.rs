@@ -1,4 +1,5 @@
 use super::{exact_out::ExactOutRequest, *};
+use std::collections::BTreeSet;
 use xone_optimizer::{constant_product_bound, OptimizationExecution, OptimizationLimits};
 use xone_routing::{Budget, SearchControl, SearchExecution};
 
@@ -175,7 +176,13 @@ fn calculate(
                 "kind": "EXACT_IN", "protocolViewIds": bindings, "sellAmount": sell,
                 "consumedIn": allocation.sell_amount, "grossBuyAmount": allocation.gross_buy_amount,
                 "refund": allocation.refund, "routes": allocation.routes,
-                "quality": { "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted }
+                "quality": {
+                    "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "candidatePoolIds": candidates.candidates.iter()
+                        .flat_map(|path| &path.edges)
+                        .map(|edge| edge.pool_id.as_str())
+                        .collect::<BTreeSet<_>>()
+                }
             });
             (response, bound)
         }
@@ -221,7 +228,13 @@ fn calculate(
                 "minBuyAmount": allocation.target_output,
                 "outputSurplus": Amount(&allocation.gross_output().0 - &allocation.target_output.0),
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
-                "quality": { "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted }
+                "quality": {
+                    "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "candidatePoolIds": candidates.candidates.iter()
+                        .flat_map(|path| &path.edges)
+                        .map(|edge| edge.pool_id.as_str())
+                        .collect::<BTreeSet<_>>()
+                }
             });
             (response, bound)
         }

@@ -562,11 +562,15 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
     ids = {pool['id'] for pool in pools}
     mint_a, mint_b = pools[0]['token0'], pools[0]['token1']
     hops = 1
+    forward_paths = [[pool['id']] for pool in pools]
     if cross_dex:
-        require(len(pools) == 2 and mint_a == pools[1]['token0'] and mint_b != pools[1]['token1'],
+        onward_mint = pools[1]['token1']
+        require(len({mint_a, mint_b, onward_mint}) == 3
+                and all({pool['token0'], pool['token1']} == {mint_a, onward_mint} for pool in pools[1:]),
                 'live-cross-dex-token-pair')
-        mint_a, mint_b = mint_b, pools[1]['token1']
+        mint_a, mint_b = mint_b, onward_mint
         hops = 2
+        forward_paths = [[pools[0]['id'], pool['id']] for pool in pools[1:]]
     else:
         require(all({pool['token0'], pool['token1']} == {mint_a, mint_b} for pool in pools),
                 'live-pool-token-pair-drift')
@@ -583,10 +587,13 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
         q_in, q_out = quotes
         require(all(q['estimateOnly'] and q['snapshotRef'] == snapshot for q in (q_in, q_out)),
                 'live-quote-snapshot-or-mode')
+        require(all(set(q['quality'].get('candidatePoolIds', [])) == ids for q in (q_in, q_out)),
+                'live-quote-candidate-scope')
         in_paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in q_in['routes']]
         out_paths = [[edge['pool_id'] for edge in route['edges']] for route in q_out['routes']]
-        require(len(in_paths) == len(out_paths) == 1 and all(
-            len(path) == hops and set(path) <= ids for path in in_paths + out_paths), 'live-quote-pool-path')
+        paths = forward_paths if sell == mint_a else [list(reversed(path)) for path in forward_paths]
+        require(len(in_paths) == len(out_paths) == 1
+                and all(path in paths for path in in_paths + out_paths), 'live-quote-pool-path')
         require(q_in['consumedIn'] == '1000000' and q_in['refund'] == '0'
                 and decimal_amount(q_in['grossBuyAmount'], 'live-output') > 0
                 and q_out['buyAmount'] == '15000'
@@ -596,10 +603,6 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
                   'exact_in_pools': in_paths[0], 'exact_out_input': q_out['requiredSellAmount'],
                   'exact_out_pools': out_paths[0]}
         if cross_dex:
-            path = [pool['id'] for pool in pools]
-            if sell != mint_a:
-                path.reverse()
-            require(in_paths == out_paths == [path], 'live-cross-dex-path-order')
             for path, request in live_quote_requests(sell, buy, 1):
                 limited = read_http(router_url + path, token, request, timeout=15)
                 require(limited['http_status'] == 404 and limited['body']['error'] == 'NO_ROUTE',
@@ -623,7 +626,7 @@ def live_block_witness(snapshot, endpoint):
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    restart_parser=False, witness_endpoint=None):
-    labels = ('cpmm', cross_dex) if cross_dex else SPECS
+    labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
     pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex)
@@ -727,8 +730,8 @@ def main():
     run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
-    live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm'),
-                      help='verify two-hop routing through Raydium CPMM and an Orca or Raydium CLMM pool')
+    live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm', 'both'),
+                      help='verify two-hop routing through Raydium CPMM with Orca, Raydium CLMM or both')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for both finalized block headers')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')

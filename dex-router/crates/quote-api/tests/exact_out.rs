@@ -375,7 +375,14 @@ async fn source_allowlist_applies_to_both_quote_modes_and_addressless_estimates(
             let (status, allowed) = call(&api, "POST", url, body.clone(), true).await;
             assert_eq!(status, StatusCode::OK, "{allowed}");
             assert_eq!(allowed["grossBuyAmount"], legacy["grossBuyAmount"]);
-            if !estimate_only {
+            if estimate_only {
+                let candidate_pools = legacy["quality"]["candidatePoolIds"].as_array().unwrap();
+                assert!(!candidate_pools.is_empty(), "{legacy}");
+                assert_eq!(
+                    allowed["quality"]["candidatePoolIds"].as_array(),
+                    Some(candidate_pools)
+                );
+            } else {
                 assert_ne!(allowed["requestHash"], legacy["requestHash"]);
             }
 
