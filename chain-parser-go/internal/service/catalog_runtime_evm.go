@@ -53,7 +53,7 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 		if err == nil {
 			return errors.New("CATALOG_BLOCK_SELECTOR_IGNORED")
 		}
-		if err.Error() != "RPC_ERROR_-32000" && err.Error() != "RPC_ERROR_-32001" {
+		if !rpc.IsMissingBlockControl(err) {
 			return err
 		}
 	}

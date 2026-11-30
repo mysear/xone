@@ -173,7 +173,7 @@ func probeEVMProvider(ctx context.Context, provider *Client, request ProbeReques
 			}
 			if controlErr == nil {
 				err = errors.New("RPC_PIN_SELECTOR_IGNORED")
-			} else if controlErr.Error() != "RPC_ERROR_-32000" && controlErr.Error() != "RPC_ERROR_-32001" {
+			} else if !IsMissingBlockControl(controlErr) {
 				err = controlErr
 			}
 		}
@@ -181,6 +181,16 @@ func probeEVMProvider(ctx context.Context, provider *Client, request ProbeReques
 	}
 	return report, nil
 }
+
+var errRequestedBlockHashNotFound = errors.New("RPC_REQUESTED_BLOCK_HASH_NOT_FOUND")
+
+// IsMissingBlockControl recognizes an RPC rejection of a deliberately absent
+// block hash. Code 3 also carries execution reverts, so only the response
+// bound to the exact requested hash qualifies through that code.
+func IsMissingBlockControl(err error) bool {
+	return err != nil && (errors.Is(err, errRequestedBlockHashNotFound) || err.Error() == "RPC_ERROR_-32000" || err.Error() == "RPC_ERROR_-32001")
+}
+
 func hexQuantity(s string) bool {
 	if len(s) < 3 || s[:2] != "0x" || (len(s) > 3 && s[2] == '0') {
 		return false

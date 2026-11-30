@@ -380,6 +380,34 @@ func TestProbeDoesNotCallIgnoredHashSelectorSupported(t *testing.T) {
 	}
 }
 
+func TestMissingBlockControlRecognizesOnlyExactCode3HashRejections(t *testing.T) {
+	hash := "0x" + strings.Repeat("12", 32)
+	anchor := map[string]any{"blockHash": hash, "requireCanonical": true}
+	for _, tc := range []struct {
+		name, method, message string
+		matches               bool
+	}{
+		{"missing balance block", "eth_getBalance", "block not found: hash " + hash, true},
+		{"missing eth_call block", "eth_call", "block not found: hash " + hash, true},
+		{"another hash", "eth_getBalance", "block not found: hash 0x" + strings.Repeat("34", 32), false},
+		{"execution reverted", "eth_call", "execution reverted", false},
+		{"unrelated method", "eth_getBlockByNumber", "block not found: hash " + hash, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":%q}}`, tc.message)
+			}))
+			defer server.Close()
+			client := New([]string{server.URL}, time.Second, 4096)
+			var value string
+			err := client.Call(context.Background(), tc.method, []any{"probe", anchor}, &value)
+			if err == nil || err.Error() != "RPC_ERROR_3" || Classify(err) != Unavailable || IsMissingBlockControl(err) != tc.matches {
+				t.Fatalf("error = %v, class = %s, exact control = %t", err, Classify(err), IsMissingBlockControl(err))
+			}
+		})
+	}
+}
+
 func TestEVMProbeReservesTimeForTheSecondEndpoint(t *testing.T) {
 	for _, stalledMethod := range []string{"eth_chainId", "historical block"} {
 		t.Run(stalledMethod, func(t *testing.T) {

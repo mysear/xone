@@ -120,6 +120,9 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 			response.Error.Code == -32029 && strings.HasPrefix(response.Error.Message, "Too Many Requests, Please apply an OnFinality API key") {
 			return &CallError{Class: RateLimited, Code: code}
 		}
+		if response.Error.Code == 3 && missingRequestedBlockHash(method, params, response.Error.Message) {
+			return &CallError{Class: Unavailable, Code: code, Cause: errRequestedBlockHashNotFound}
+		}
 		return errors.New(code)
 	}
 	if len(response.Result) == 0 || string(response.Result) == "null" {
@@ -144,6 +147,28 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	}
 	return nil
 }
+func missingRequestedBlockHash(method string, params any, message string) bool {
+	switch method {
+	case "eth_getBalance", "eth_getCode", "eth_getStorageAt", "eth_call":
+	default:
+		return false
+	}
+	args, ok := params.([]any)
+	if !ok || len(args) < 2 {
+		return false
+	}
+	ref, ok := args[len(args)-1].(map[string]any)
+	if !ok || ref["requireCanonical"] != true {
+		return false
+	}
+	hash, ok := ref["blockHash"].(string)
+	if !ok || len(hash) != 66 || !strings.HasPrefix(hash, "0x") || message != "block not found: hash "+hash {
+		return false
+	}
+	_, err := hex.DecodeString(hash[2:])
+	return err == nil
+}
+
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
 	_, err := c.CallWithProvider(ctx, method, params, out)
 	return err

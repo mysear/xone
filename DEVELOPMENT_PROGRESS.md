@@ -58,6 +58,8 @@ Avalanche 主网区块 `33319979–33319980` 的 BTC.b/USDT LFJ 池通过动态�
 
 扩容提交后，后续区块采集可在目录定时重验前开始。若当前范围中的动态池仍绑定旧代次，Parser 会在已提交区块上重验创池证据和池配置，再为新块选择动态池。回归覆盖相同区块保留已发布范围，以及下一块采集时重验并选回动态池。Go Parser 构建及目录、范围扩容、Avalanche 定向竞态测试通过。 [区块采集](chain-parser-go/internal/service/runtime_sources.go) · [回归](chain-parser-go/internal/service/runtime_sources_test.go)
 
+Avalanche Tenderly 端点对不存在的哈希在余额、代码、调用和存储请求中返回 JSON-RPC 错误码 `3`。Parser 在消息精确匹配请求哈希时才将该结果用于区块哈希探测。实际端点四种请求及 Go RPC、目录、来源探测的定向竞态测试均已验证。普通合约回退、同码的其他区块哈希继续按原错误处理。
+
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)

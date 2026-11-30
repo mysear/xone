@@ -417,7 +417,7 @@ func probeCurrentBalance(ctx context.Context, client *rpc.Client, account, hash 
 		unknown.Error = rpc.InvalidResponse
 		return unknown, control, nil
 	}
-	if err.Error() != "RPC_ERROR_-32000" && err.Error() != "RPC_ERROR_-32001" {
+	if !rpc.IsMissingBlockControl(err) {
 		unknown.Error = rpc.Classify(err)
 		if unknown.Error == rpc.Unsupported || unknown.Error == rpc.InvalidRequest {
 			unknown.Status = rpc.NotSupported
@@ -620,7 +620,7 @@ func probeCurrentMethod(ctx context.Context, client *rpc.Client, method string, 
 		result.Error = rpc.InvalidResponse
 		return result, nil
 	}
-	if err.Error() != "RPC_ERROR_-32000" && err.Error() != "RPC_ERROR_-32001" {
+	if !rpc.IsMissingBlockControl(err) {
 		result.Error = rpc.Classify(err)
 		return result, nil
 	}
