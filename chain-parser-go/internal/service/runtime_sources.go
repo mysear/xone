@@ -672,19 +672,41 @@ func (s *Service) runtimeScopeAdapter(ctx context.Context, ch config.Chain, curr
 	if err := s.verifyRuntimeAnchor(ctx, ch, current.Reference.Block); err != nil {
 		return nil, nil, err
 	}
-	merged := s.runtimeCatalogChain(ch)
-	known := map[string]config.PoolConfig{}
-	for _, p := range merged.Pools {
-		known[p.ID] = p
-	}
 	selected := ch
-	selected.Pools = nil
-	for _, p := range current.Pools {
-		cfg, ok := known[p.PoolID]
-		if !ok {
+	selectCurrent := func() bool {
+		known := make(map[string]config.PoolConfig, len(ch.Pools))
+		for _, p := range s.runtimeCatalogChain(ch).Pools {
+			known[p.ID] = p
+		}
+		selected.Pools = make([]config.PoolConfig, 0, len(current.Pools))
+		for _, pool := range current.Pools {
+			cfg, ok := known[pool.PoolID]
+			if !ok {
+				return false
+			}
+			selected.Pools = append(selected.Pools, cfg)
+		}
+		return true
+	}
+	if !selectCurrent() {
+		if s.catalogRuntime[ch.Key] == nil {
 			return nil, nil, bootstrap.ErrUnknownPool
 		}
-		selected.Pools = append(selected.Pools, cfg)
+		// The next block can arrive before the sidecar has qualified the fence
+		// of an already committed scope expansion. Requalify on its current
+		// anchor before selecting any dynamic pool for the new block.
+		owner := s.captureRuntimeOwner(ch)
+		if !owner.Valid || owner.Ref != current.Reference {
+			return nil, nil, ingest.ErrFactoryStale
+		}
+		if err := s.rawMaintenance.Observe(ctx, ch.Key, RawObserveProbe, func(observed context.Context) error {
+			return s.ensureRuntimeCatalogAnchor(observed, ch, owner.Ref)
+		}); err != nil {
+			return nil, nil, err
+		}
+		if !selectCurrent() {
+			return nil, nil, bootstrap.ErrUnknownPool
+		}
 	}
 	frozen, err := s.freezeRuntimeScope(ctx, selected)
 	if err != nil {

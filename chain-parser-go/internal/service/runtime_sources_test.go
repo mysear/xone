@@ -273,9 +273,7 @@ func TestRuntimeSourcesFreezeCrossGenerationAndCurrentReader(t *testing.T) {
 	if err = s.syncChain(ctx, ch); err != nil {
 		t.Fatal("same-head sync rejected the committed scope before catalog revalidation", err)
 	}
-	if err = s.tickRuntimeSources(ctx, ch); err != nil {
-		t.Fatal(err)
-	}
+	// A new block can arrive before the background catalog tick has run.
 	reader, selection, err := s.runtimeScopeAdapter(ctx, ch, next)
 	if err != nil || reader == nil || len(reader.Chain.Pools) != 2 || selection == nil {
 		t.Fatal("current reader lost dynamic pool", err)
