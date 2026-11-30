@@ -56,11 +56,12 @@ func TestV3MulticallTicksBindHeightAndOrder(t *testing.T) {
 	if err != nil || len(values) != count || values[0][31] != 60 || values[1][31] != 70 {
 		t.Fatalf("wrong tick results: %v %v", values, err)
 	}
-	if _, err := decodeV3MulticallTicks(response, height+1, count, words); err == nil || err.Error() != "V3_TICK_MULTICALL_ANCHOR" {
+	calls := []multicallView{{words: words}, {words: words}}
+	if _, err := decodePinnedMulticall(response, height+1, calls, "V3_TICK_MULTICALL"); err == nil || err.Error() != "V3_TICK_MULTICALL_ANCHOR" {
 		t.Fatalf("wrong execution height: %v", err)
 	}
 	badOffset := "0x" + header[:4*64] + fmt.Sprintf("%064x", 64) + response[2+5*64:]
-	if _, err := decodeV3MulticallTicks(badOffset, height, count, words); err == nil || err.Error() != "V3_TICK_MULTICALL_LAYOUT" {
+	if _, err := decodePinnedMulticall(badOffset, height, calls, "V3_TICK_MULTICALL"); err == nil || err.Error() != "V3_TICK_MULTICALL_LAYOUT" {
 		t.Fatalf("wrong result order: %v", err)
 	}
 }

@@ -23,39 +23,57 @@ func v3MulticallDeployment(chain string) (address, digest string) {
 	}
 }
 
-type v3MulticallReader struct {
+type pinnedMulticallReader struct {
 	client        *rpc.Client
 	address, pool string
 	anchor        map[string]any
 	height        uint64
 }
 
+type multicallView struct {
+	data  string
+	words int
+}
+
+type v3MulticallReader pinnedMulticallReader
+
 // aggregate((address,bytes)[]) returns the execution height and an ordered bytes array.
 func (r v3MulticallReader) readTicks(ctx context.Context, indices []int32, words int) ([][]byte, error) {
-	const callWords = 5
-	const tickCalldata = "f30dba93"
-	count := len(indices)
+	calls := make([]multicallView, len(indices))
+	for i, index := range indices {
+		calls[i] = multicallView{data: "f30dba93" + signedArg(index), words: words}
+	}
+	return pinnedMulticallReader(r).read(ctx, calls, "V3_TICK_MULTICALL")
+}
+
+func (r pinnedMulticallReader) read(ctx context.Context, calls []multicallView, reason string) ([][]byte, error) {
 	var data strings.Builder
 	data.WriteString("0x252dba42")
-	fmt.Fprintf(&data, "%064x%064x", 32, count)
-	for i := range indices {
-		fmt.Fprintf(&data, "%064x", 32*(count+callWords*i))
+	fmt.Fprintf(&data, "%064x%064x", 32, len(calls))
+	offset := len(calls) * 32
+	for _, call := range calls {
+		fmt.Fprintf(&data, "%064x", offset)
+		offset += 96 + (len(call.data)+63)/64*32
 	}
-	pool := strings.TrimPrefix(r.pool, "0x")
-	for _, index := range indices {
-		fmt.Fprintf(&data, "000000000000000000000000%s%064x%064x%s%s%056x", pool, 64, 36, tickCalldata, signedArg(index), 0)
+	for _, call := range calls {
+		fmt.Fprintf(&data, "%064s%064x%064x%s", strings.TrimPrefix(r.pool, "0x"), 64, len(call.data)/2, call.data)
+		data.WriteString(strings.Repeat("0", (64-len(call.data)%64)%64))
 	}
 	var result string
 	if err := r.client.Call(ctx, "eth_call", []any{map[string]any{"to": r.address, "data": data.String()}, r.anchor}, &result); err != nil {
 		return nil, err
 	}
-	return decodeV3MulticallTicks(result, r.height, count, words)
+	return decodePinnedMulticall(result, r.height, calls, reason)
 }
 
-func decodeV3MulticallTicks(result string, height uint64, count, tickWords int) ([][]byte, error) {
+func decodePinnedMulticall(result string, height uint64, calls []multicallView, reason string) ([][]byte, error) {
 	const arrayStart = 3
-	entryWords := 1 + tickWords
-	raw, err := v3ABIWords(result, arrayStart+count*(1+entryWords))
+	count := len(calls)
+	totalWords := arrayStart + 2*count
+	for _, call := range calls {
+		totalWords += call.words
+	}
+	raw, err := v3ABIWords(result, totalWords)
 	if err != nil {
 		return nil, err
 	}
@@ -64,16 +82,17 @@ func decodeV3MulticallTicks(result string, height uint64, count, tickWords int) 
 		return err == nil && value.Uint64() == expected
 	}
 	if !matches(0, height) || !matches(1, 64) || !matches(2, uint64(count)) {
-		return nil, errors.New("V3_TICK_MULTICALL_ANCHOR")
+		return nil, errors.New(reason + "_ANCHOR")
 	}
-	ticks := make([][]byte, count)
-	for i := range ticks {
-		offset := count + i*entryWords
+	values := make([][]byte, count)
+	offset := count
+	for i, call := range calls {
 		entry := arrayStart + offset
-		if !matches(arrayStart+i, uint64(32*offset)) || !matches(entry, uint64(32*tickWords)) {
-			return nil, errors.New("V3_TICK_MULTICALL_LAYOUT")
+		if !matches(arrayStart+i, uint64(32*offset)) || !matches(entry, uint64(32*call.words)) {
+			return nil, errors.New(reason + "_LAYOUT")
 		}
-		ticks[i] = raw[(entry+1)*32 : (entry+entryWords)*32]
+		values[i] = raw[(entry+1)*32 : (entry+1+call.words)*32]
+		offset += 1 + call.words
 	}
-	return ticks, nil
+	return values, nil
 }

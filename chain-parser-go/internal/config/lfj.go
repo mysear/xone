@@ -9,8 +9,9 @@ import (
 )
 
 type LfjDiscoveryConfig struct {
-	TokenCodeSHA256 map[string]string `json:"token_code_sha256"`
-	MaxBins         uint32            `json:"max_bins"`
+	TokenCodeSHA256  map[string]string `json:"token_code_sha256"`
+	MaxBins          uint32            `json:"max_bins"`
+	BinReadMulticall bool              `json:"bin_read_multicall,omitempty"`
 }
 
 func (s FactoryDeployment) validLfjDiscovery(chain string) bool {
@@ -53,12 +54,14 @@ func (s FactoryDeployment) LfjPool(id, tokenX, tokenY string, binStep uint32) (P
 			ExpectedToken0CodeSHA256: d.TokenCodeSHA256[tokenX], ExpectedToken1CodeSHA256: d.TokenCodeSHA256[tokenY],
 			BinStep: binStep, TokenPolicy: "standard", MaxBins: d.MaxBins, MaxSteps: s.MaxSteps,
 			ParallelBinTraversal: true,
+			BinReadMulticall:     d.BinReadMulticall,
 		}}
 	return pool, pool.validateLfj("evm:43114")
 }
 
 type LfjConfig struct {
 	ParallelBinTraversal             bool   `json:"parallel_bin_traversal,omitempty"`
+	BinReadMulticall                 bool   `json:"bin_read_multicall,omitempty"`
 	ExpectedCodeSHA256               string `json:"expected_code_sha256"`
 	ExpectedImplementation           string `json:"expected_implementation"`
 	ExpectedImplementationCodeSHA256 string `json:"expected_implementation_code_sha256"`
@@ -75,6 +78,9 @@ type LfjConfig struct {
 func (p PoolConfig) validateLfj(chain string) bool {
 	v := p.Lfj
 	if v == nil || p.Protocol != domain.LfjProtocol || !strings.HasPrefix(chain, "evm:") || domain.ValidateChain(chain) != nil || p.ProgramID != "" || len(p.Accounts) != 0 || p.FeeNumerator != 0 || p.FeeDenominator != 1000000000000000000 || v.TokenPolicy != "standard" || v.BinStep == 0 || v.BinStep > 65535 || v.MaxBins == 0 || v.MaxBins > 4096 || v.MaxSteps == 0 || v.MaxSteps > 8192 {
+		return false
+	}
+	if v.BinReadMulticall && (chain != "evm:43114" || !v.ParallelBinTraversal) {
 		return false
 	}
 	for _, present := range []bool{p.InfinityBin != nil, p.SlipstreamContext != nil || p.SingletonAdvanced != nil, p.MultiAsset != nil, p.Weighted != nil, p.RaydiumCLMM != nil, p.OrcaWhirlpool != nil, p.RaydiumCPMM != nil, p.SingletonCL != nil, p.Stable != nil, p.V2 != nil, p.V3 != nil} {

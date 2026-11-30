@@ -180,7 +180,18 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 			return fail("LFJ_UNSYNCED_TOKEN_BALANCE")
 		}
 	}
-	state.Bins, e = a.readLfjBins(ctx, p.ID, anchor, int(v.MaxBins), v.ParallelBinTraversal)
+	var multicall *pinnedMulticallReader
+	if v.BinReadMulticall {
+		if a.Chain.Key != "evm:43114" || !v.ParallelBinTraversal || block.Number == 0 {
+			return fail("LFJ_BIN_MULTICALL_CONFIG")
+		}
+		address, digest := v3MulticallDeployment(a.Chain.Key)
+		if _, e = a.verifyCode(ctx, address, digest, anchor); e != nil {
+			return domain.Pool{}, fmt.Errorf("LFJ_BIN_MULTICALL_CODE: %w", e)
+		}
+		multicall = &pinnedMulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: block.Number}
+	}
+	state.Bins, e = a.readLfjBins(ctx, p.ID, anchor, int(v.MaxBins), v.ParallelBinTraversal, multicall)
 	if e != nil {
 		return domain.Pool{}, e
 	}
@@ -208,11 +219,62 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	return pool, pool.Validate()
 }
 
-func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[string]any, limit int, parallel bool) ([]domain.LfjBin, error) {
+func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[string]any, limit int, parallel bool, multicall *pinnedMulticallReader) ([]domain.LfjBin, error) {
 	const lastID = 0xffffff
 	nextSelector := singletonSelector("getNextNonEmptyBin(bool,uint24)")
 	binSelector := singletonSelector("getBin(uint24)")
 	supplySelector := singletonSelector("totalSupply(uint256)")
+	readBin := func(requests context.Context, id uint64) (domain.LfjBin, uint64, uint64, error) {
+		word := fmt.Sprintf("%064x", id)
+		calls := []multicallView{
+			{data: nextSelector[2:] + fmt.Sprintf("%064x", 1) + word, words: 1},
+			{data: binSelector[2:] + word, words: 2},
+			{data: supplySelector[2:] + word, words: 1},
+		}
+		var values [][]byte
+		var err error
+		if multicall != nil {
+			calls = append(calls, multicallView{data: nextSelector[2:] + fmt.Sprintf("%064x", 0) + word, words: 1})
+			values, err = multicall.read(requests, calls, "LFJ_BIN_MULTICALL")
+		} else {
+			values = make([][]byte, len(calls))
+			for i, call := range calls {
+				values[i], err = a.stableCall(requests, pool, "0x"+call.data, anchor, call.words)
+				if err != nil {
+					break
+				}
+			}
+		}
+		if err != nil {
+			return domain.LfjBin{}, 0, 0, err
+		}
+		reverse, err := wordUint(values[0], 24)
+		if err != nil {
+			return domain.LfjBin{}, 0, 0, err
+		}
+		x, err := wordUint(values[1][:32], 128)
+		if err != nil {
+			return domain.LfjBin{}, 0, 0, err
+		}
+		y, err := wordUint(values[1][32:], 128)
+		if err != nil {
+			return domain.LfjBin{}, 0, 0, err
+		}
+		shares, err := wordUint(values[2], 256)
+		if err != nil {
+			return domain.LfjBin{}, 0, 0, err
+		}
+		var next uint64
+		if multicall != nil {
+			link, err := wordUint(values[3], 24)
+			if err != nil {
+				return domain.LfjBin{}, 0, 0, err
+			}
+			next = link.Uint64()
+		}
+		return domain.LfjBin{ID: uint32(id), Reserve0: domain.Amount(x.String()), Reserve1: domain.Amount(y.String()),
+			TotalShares: domain.Amount(shares.String())}, reverse.Uint64(), next, nil
+	}
 	readLink := func(requests context.Context, side, id uint64) (uint64, error) {
 		reply, err := a.stableCall(requests, pool, fmt.Sprintf("%s%064x%064x", nextSelector, side, id), anchor, 1)
 		if err != nil {
@@ -259,14 +321,8 @@ func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[strin
 	for index, segment := range segments {
 		group.Go(func() error {
 			cursor := segment.start - 1
-			for {
-				next, err := readLink(requests, 0, cursor)
-				if err != nil {
-					return err
-				}
-				if next == 0 {
-					break
-				}
+			next, err := readLink(requests, 0, cursor)
+			for next != 0 && err == nil {
 				if next <= cursor || next >= lastID {
 					return errors.New("LFJ_TREE_BUDGET_OR_ORDER")
 				}
@@ -282,41 +338,19 @@ func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[strin
 				cursor = next
 				observed := &observation{}
 				observations[index] = append(observations[index], observed)
+				if multicall != nil {
+					observed.bin, observed.previous, next, err = readBin(requests, cursor)
+					continue
+				}
+				id := cursor
 				group.Go(func() error {
-					reverse, err := readLink(requests, 1, next)
-					if err != nil {
-						return err
-					}
-					word := fmt.Sprintf("%064x", next)
-					reserves, err := a.stableCall(requests, pool, binSelector+word, anchor, 2)
-					if err != nil {
-						return err
-					}
-					x, err := wordUint(reserves[:32], 128)
-					if err != nil {
-						return err
-					}
-					y, err := wordUint(reserves[32:], 128)
-					if err != nil {
-						return err
-					}
-					supply, err := a.stableCall(requests, pool, supplySelector+word, anchor, 1)
-					if err != nil {
-						return err
-					}
-					shares, err := wordUint(supply, 256)
-					if err != nil {
-						return err
-					}
-					observed.previous = reverse
-					observed.bin = domain.LfjBin{
-						ID: uint32(next), Reserve0: domain.Amount(x.String()), Reserve1: domain.Amount(y.String()),
-						TotalShares: domain.Amount(shares.String()),
-					}
-					return nil
+					bin, reverse, _, err := readBin(requests, id)
+					observed.bin, observed.previous = bin, reverse
+					return err
 				})
+				next, err = readLink(requests, 0, cursor)
 			}
-			return nil
+			return err
 		})
 	}
 	if err := group.Wait(); err != nil {

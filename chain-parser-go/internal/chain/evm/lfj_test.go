@@ -283,3 +283,72 @@ func TestLfjParallelTraversalMatchesOriginalAndRejectsBrokenLink(t *testing.T) {
 		})
 	}
 }
+
+func TestLfjMulticallTraversalChecksHeightAndBothLinks(t *testing.T) {
+	const height, binID = 33000000, 8388608
+	pool := "0x" + strings.Repeat("ab", 20)
+	anchor := map[string]any{"blockHash": "0x" + strings.Repeat("12", 32), "requireCanonical": true}
+	address, _ := v3MulticallDeployment("evm:43114")
+	link := singletonSelector("getNextNonEmptyBin(bool,uint24)")
+	for _, test := range []struct {
+		name                    string
+		height, preceding, next int
+		wantError               string
+	}{
+		{"valid", height, 0, 0, ""},
+		{"wrong-height", height + 1, 0, 0, "LFJ_BIN_MULTICALL_ANCHOR"},
+		{"wrong-predecessor", height, binID - 1, 0, "LFJ_TREE_REVERSE_LINK"},
+		{"wrong-successor", height, 0, binID, "LFJ_TREE_BUDGET_OR_ORDER"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var body struct {
+					Method string           `json:"method"`
+					Params []map[string]any `json:"params"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				if body.Method != "eth_call" || len(body.Params) != 2 || !reflect.DeepEqual(body.Params[1], anchor) {
+					t.Errorf("wrong fixed-block request: %+v", body)
+					return
+				}
+				target, data := body.Params[0]["to"], body.Params[0]["data"]
+				var result string
+				switch {
+				case target == pool && data == fmt.Sprintf("%s%064x%064x", link, 0, 0),
+					target == pool && data == fmt.Sprintf("%s%064x%064x", link, 1, 0xffffff),
+					target == pool && data == fmt.Sprintf("%s%064x%064x", link, 0, binID-1):
+					result = fmt.Sprintf("0x%064x", binID)
+				case target == address:
+					if !strings.HasPrefix(fmt.Sprint(data), "0x252dba42") {
+						t.Errorf("wrong aggregate calldata: %v", data)
+						return
+					}
+					result = fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", test.height, 64, 4, 128, 192, 288, 352)
+					result += fmt.Sprintf("%064x%064x%064x%064x%064x%064x%064x%064x%064x",
+						32, test.preceding, 64, 10, 20, 32, 30, 32, test.next)
+				default:
+					t.Errorf("unexpected bin read: %v %v", target, data)
+					return
+				}
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%q}`, result)
+			}))
+			defer server.Close()
+			adapter := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 8192)}
+			reader := pinnedMulticallReader{client: adapter.Client, address: address, pool: pool, anchor: anchor, height: height}
+			bins, err := adapter.readLfjBins(context.Background(), pool, anchor, 32, true, &reader)
+			if test.wantError != "" {
+				if err == nil || err.Error() != test.wantError || len(bins) != 0 {
+					t.Fatalf("expected %s, got %v and %v", test.wantError, err, bins)
+				}
+				return
+			}
+			want := []domain.LfjBin{{ID: binID, Reserve0: "10", Reserve1: "20", TotalShares: "30"}}
+			if err != nil || !reflect.DeepEqual(bins, want) {
+				t.Fatalf("unexpected bins %v: %v", bins, err)
+			}
+		})
+	}
+}

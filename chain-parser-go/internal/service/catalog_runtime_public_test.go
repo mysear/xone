@@ -218,6 +218,7 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 			if !ok {
 				t.Fatal("invalid LFJ pool configuration")
 			}
+			pool.Lfj.BinReadMulticall = os.Getenv("XONE_LFJ_BIN_MULTICALL") == "1"
 			reader := rpc.New([]string{"https://avalanche-mainnet.gateway.tenderly.co", "https://" + endpoints[0]}, 9*time.Minute, 16<<20)
 			if err := reader.SetPolicy(rpc.Policy{
 				MaxAttempts: 9, BaseBackoff: 300 * time.Millisecond, MaxBackoff: 2 * time.Second,
@@ -234,7 +235,11 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 			if block.Hash != blockHash || len(pools) != 1 || pools[0].Lfj == nil || len(pools[0].Lfj.Bins) == 0 {
 				t.Fatal("LFJ state missing at the mixed quote anchor")
 			}
-			t.Logf("block=%d pool=%s bins=%d", height, pool.ID, len(pools[0].Lfj.Bins))
+			state, err := domain.Hash(pools[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("block=%d pool=%s bins=%d state=%s", height, pool.ID, len(pools[0].Lfj.Bins), state)
 		})
 		return
 	}

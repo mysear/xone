@@ -764,7 +764,8 @@ def lfj_recorded_state(path, block_hash):
 
 def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False):
     case = replace(CASES['avalanche'], new_pool=LFJ_POOL['id'])
-    pools = [LFJ_POOL]
+    pools = [dict(LFJ_POOL, lfj=dict(LFJ_POOL['lfj'], bin_read_multicall=True))
+             if os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1' else LFJ_POOL]
     if mixed:
         case = replace(case,
                        sources=('https://avalanche-mainnet.gateway.tenderly.co', case.sources[1]),
