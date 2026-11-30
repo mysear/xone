@@ -70,7 +70,9 @@ BSC 在线 Parser 可通过 `parlia_finality` 固定信任锚，验证替换后�
 
 BSC Parlia 离线验证器已通过主网信任锚轮换 `136535000 → 136536000`。三家 RPC 的锚块哈希一致。旧窗口保持签名最终性，新窗口覆盖旧窗口的最终化头并验证 179 份聚合签名，最终化到 `136537178`。逆向轮换、未最终化的锚和旧最终化头冲突均被拒绝。[轮换命令](integration/README.md#bsc-parlia-finality)
 
-同一轮换通过常规 Parser 与 Router 的历史主网窗口联验。旧锚发布 `136537158`，停机时撤回报价，旧锚配新证明启动时返回 `PARLIA_ANCHOR_MISMATCH`。以匹配的新锚和证明使用原 Pebble 重启后，Parser 在代次 2、journal 游标 3 发布 `136537166`。Router 的四个免地址 PancakeSwap V2 双向 ExactIn 和 ExactOut 报价与该块的合约储备推导一致。Alchemy 提供历史块和状态，BlockReq 与 NodeReal 提供完整回执。BlockReq 的固定哈希读取复核了池代码和两侧储备。联验覆盖重启后的基线恢复。停机窗口的事实回补仍需历史管线验收。
+同一轮换通过常规 Parser 与 Router 的历史主网窗口联验。旧锚发布 `136537158`，停机时撤回报价，旧锚配新证明启动时返回 `PARLIA_ANCHOR_MISMATCH`。以匹配的新锚和证明使用原 Pebble 重启后，Parser 在代次 2、journal 游标 3 发布 `136537166`。Router 的四个免地址 PancakeSwap V2 双向 ExactIn 和 ExactOut 报价与该块的合约储备推导一致。Alchemy 提供历史块和状态，BlockReq 与 NodeReal 提供完整回执。BlockReq 的固定哈希读取复核了池代码和两侧储备。
+
+2026-11-30，BSC 使用同一对 Parlia 信任锚通过停机窗口回补验收。三家公开 RPC 核对锚块，Go 验证签名窗口和轮换。NodeFlare 与 Alchemy 分别采集完整区块和回执集，在本地验收代理以批量回执响应交给 Parser 校验原生承诺。停机时 Router 返回 `503 CHAIN_NOT_READY`，新证明下在代次 2、journal 游标 3 恢复 `136537166` 的双向免地址 ExactIn 和 ExactOut。历史队列随后提交旧基线 `136537158` 和停机窗口 `136537159–136537165` 的事实，共 8 块。补洞前后四个报价绑定同一快照，范围以外的既有历史缺口仍留在队列中。历史事实沿用配置的 RPC 见证与原生回执承诺，在线快照使用 Parlia 签名最终性。 [验收入口](integration/tools/acceptance/r02_bsc_parlia_gap.py)
 
 BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136530650` 各连续发布 4 个提交。正常 Router 消费 Go Parser 的 HTTP journal，在末块返回 USDT 与 WBNB 的双向免地址固定输入报价。报价绑定同一快照，用第二来源核对储备，再按协议整数公式核对金额。第一个窗口保留数据的离线复验报告逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
