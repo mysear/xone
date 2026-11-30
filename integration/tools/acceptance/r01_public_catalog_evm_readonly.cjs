@@ -32,6 +32,7 @@ async function loadBank(directory,supplements=[],expectedPrestate){
   storageKeyEncoding:stateAnchor?.storage_key_encoding};
  const bank={directory,evidence,sourcePrestate,validation,anchor,original,accounts:new Map(),headers:new Map(),ledger:[],misses:[],stateCache:new Map()};
  const accountNodes = new Map();
+ const codeObservations = new Map();
  const keepHeader=h=>{if(h&&h.hash&&h.number){bank.headers.set(h.number,h);bank.headers.set(h.hash,h);}};keepHeader(original);
  for(const r of load(path.join(directory,'rpc-index.json')).records){const row=readRef(r);if(['eth_getBlockByNumber','eth_getBlockByHash'].includes(row.method)&&row.response?.result)keepHeader(row.response.result);}
  for(const r of [anchor.genesis,anchor.witness].filter(Boolean)){const row=readRef(r);if(row.response?.result)keepHeader(row.response.result);}
@@ -85,7 +86,21 @@ async function loadBank(directory,supplements=[],expectedPrestate){
   if(method==='eth_getStorageAt')return (await bank.storage(params[0],params[1])).value;
   let a;try{a=account(params[0]);}catch(e){bank.misses.push({kind:'account',address:params[0],error:e.message});throw e;}
   const value=method==='eth_getCode'?a.code:method==='eth_getBalance'?a.proof.balance:a.proof.nonce;
-  const codeObservation=method==='eth_getCode'&&value!=='0x'?{value_sha256:sha(bytes(value)),value_keccak256:hash(value),value_bytes:bytes(value).length,code_source:ref(ep),code_json_pointer:'/deployments/'+evidence.deployments.findIndex(d=>d.address.toLowerCase()===params[0].toLowerCase())+'/code'}:{value};bank.ledger.push({method,address:params[0].toLowerCase(),...codeObservation,source_records:a.sources,authority:'MPT account/code fixed-H commitment; full original bytes retained once at code_source'});return value;
+  const address=params[0].toLowerCase();
+  let observation={value};
+  if(method==='eth_getCode'&&value!=='0x'){
+   if(!codeObservations.has(address)){
+    const code=bytes(value);
+    const index=evidence.deployments.findIndex(deployment=>deployment.address.toLowerCase()===address);
+    codeObservations.set(address,{
+     value_sha256:sha(code),value_keccak256:hash(value),value_bytes:code.length,
+     code_source:sourcePrestate,code_json_pointer:`/deployments/${index}/code`,
+    });
+   }
+   observation=codeObservations.get(address);
+  }
+  bank.ledger.push({method,address,...observation,source_records:a.sources,authority:'MPT account/code fixed-H commitment; full original bytes retained once at code_source'});
+  return value;
  };
  return bank;
 }

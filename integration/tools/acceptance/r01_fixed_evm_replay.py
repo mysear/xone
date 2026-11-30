@@ -205,10 +205,12 @@ def replay_deployment(entry, replay_paths, out, parser, router):
                 'FIXED_SLIPSTREAM_COMPARISON')
     else:
         case = NORMAL / entry.normal
+        # The LFJ fixture traverses all initialized bins in both directions.
+        lfj = entry.name == 'avalanche-lfj-v21'
         if entry.getter:
             probe = replay_paths / (entry.name + '-probe.json')
             invoke(['node', TOOLS / 'r01_public_catalog_evm_readonly.cjs', case / entry.getter, probe],
-                   out / (entry.name + '-getters.log'), 300)
+                   out / (entry.name + '-getters.log'), 600 if lfj else 300)
             case = replay_paths / entry.name
             case.mkdir()
         else:
@@ -217,7 +219,7 @@ def replay_deployment(entry, replay_paths, out, parser, router):
             quoter = json.loads(read_blob(ROOT, ETHEREUM_V3_QUOTER))
         reverse_expected = quoter['output_atomic_units']['USDC to WETH'] if quoter else None
         bound = execute_normal(case, probe, result_dir, parser, router, timeout_seconds=150,
-                               reverse_expected_amount=reverse_expected)
+                               reverse_expected_amount=reverse_expected, getter_timeout_seconds=600 if lfj else 180)
         require(bound['id'] == entry.name and bound['anchor']['height'] == entry.height and
                 bound['status'] == 'QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' and
                 bound['quantities']['router_pool_gross'] == entry.amount,
@@ -255,6 +257,12 @@ def main():
     require(not replay_paths.exists(), 'FIXED_REPLAY_WORKSPACE')
     out.mkdir(parents=True)
     replay_paths.mkdir()
+    signed_swap_log = out / 'ethereum-uniswap-v3-signed-swap.log'
+    signed_swap_test = 'TestUniswapV3MinedMainnetReverseSwap'
+    invoke(['go', 'test', '-race', '-count=1', '-v', './internal/chain/evm',
+            '-run', f'^{signed_swap_test}$'], signed_swap_log, 120, cwd=ROOT / 'chain-parser-go')
+    require(f'--- PASS: {signed_swap_test} (' in signed_swap_log.read_text(),
+            'FIXED_SIGNED_SWAP_REPLAY')
     proofs, original_cases, receipts = replay_blocks(out)
     entries = []
     for entry in DEPLOYMENTS:
@@ -265,7 +273,8 @@ def main():
                         'amount_atomic': entry.amount, 'state_proof': proofs[entry.block],
                         **replay_deployment(entry, replay_paths, out, parser, router)})
     report = {'passed': True, 'scope': 'fixed_block_gross_recipient_differential',
-              'receipts': receipts, 'deployments': entries}
+              'receipts': receipts, 'ethereum_uniswap_v3_signed_swap_replay': reference(signed_swap_log),
+              'deployments': entries}
     write_new(out / 'fixed-replay-report.json', (json.dumps(report, indent=2) + '\n').encode())
 
 

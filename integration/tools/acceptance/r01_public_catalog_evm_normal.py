@@ -143,8 +143,10 @@ class StageFixedRPC(FixedRPC):
         return super().dispatch(method,params)
 
 def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
-            *, reverse_expected_amount=None):
+            *, reverse_expected_amount=None, getter_timeout_seconds=180):
     require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 180,'NORMAL_PROCESS_TIMEOUT_BUDGET')
+    require(type(getter_timeout_seconds) is int and 1 <= getter_timeout_seconds <= 600,
+            'NORMAL_GETTER_TIMEOUT_BUDGET')
     if reverse_expected_amount is not None:
         require(isinstance(reverse_expected_amount, str) and re.fullmatch(r'[1-9][0-9]{0,77}', reverse_expected_amount)
                 and int(reverse_expected_amount) < 2**256, 'NORMAL_REVERSE_EXPECTED_AMOUNT')
@@ -152,7 +154,14 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     require(directory.resolve().is_relative_to(BASE.resolve()),'OWNED_NORMAL_CASE')
     capture=prepare(directory,probe_path,permit_getter_rejection) if not (directory/'capture.json').exists() else load_json(directory/'capture.json');probe=load_json(probe_path);(validate_rejection if permit_getter_rejection else validate_probe)(probe);require(capture['getter_execution']==reference(probe_path),'NORMAL_GETTER_CACHE_BINDING')
     # Re-execute getters into a new local artifact before trusting the normal cache.
-    checked=output.parent/(output.name+'-getter-recheck.json');command=['node',str(ROOT/'integration/tools/acceptance/r01_public_catalog_evm_readonly.cjs'),str(ROOT/probe['input']['path']),str(checked)];p=subprocess.run(command,capture_output=True,text=True,timeout=180);write_new(output.parent/(output.name+'-getter-recheck.log'),(p.stdout+p.stderr).encode());require(p.returncode==0,'NORMAL_GETTER_REEXECUTION_FAILED');actual=load_json(checked);(validate_rejection if permit_getter_rejection else validate_probe)(actual)
+    checked = output.parent / (output.name + '-getter-recheck.json')
+    command = ['node', str(ROOT / 'integration/tools/acceptance/r01_public_catalog_evm_readonly.cjs'),
+               str(ROOT / probe['input']['path']), str(checked)]
+    with (output.parent / (output.name + '-getter-recheck.log')).open('xb') as log:
+        replay = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=getter_timeout_seconds)
+    require(replay.returncode == 0, 'NORMAL_GETTER_REEXECUTION_FAILED')
+    actual = load_json(checked)
+    (validate_rejection if permit_getter_rejection else validate_probe)(actual)
     storage = actual.get('storage_reads', [])
     require(actual['calls']==probe['calls'] and actual['anchor']==probe['anchor'] and storage==probe.get('storage_reads', []),'NORMAL_GETTER_REPLAY_BYTES_CHANGED');validate_cache(capture,actual)
     row=capture['catalog_row'];original=json.loads(read_blob(ROOT,capture['original_execution']));case=next(c for c in original['cases'] if c['catalog_deployment_id']==row['id']);wall_ms=int(time.time()*1000);header_ms=original['anchor']['timestamp']*1000;require(header_ms<=wall_ms+30000,'NORMAL_FUTURE_ORIGINAL_HEADER');freshness=max(60000,wall_ms-header_ms+120000)
