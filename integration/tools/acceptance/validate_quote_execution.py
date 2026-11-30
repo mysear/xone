@@ -11,6 +11,20 @@ def fingerprint():
   if p.is_file() and 'node_modules'not in p.parts and p.suffix in ['.html','.js','.mjs','.css','.json','.md']:h.update(str(p.relative_to(ROOT)).encode());h.update(p.read_bytes())
  return h.hexdigest()
 def inputs():return {p:sha(ROOT/p)for p in TOOLS}
+
+
+def exact_out_catalog_counts(catalog, required_profiles):
+    for name in required_profiles:
+        profile = catalog.get(name, {})
+        if profile.get('protocol') != name or 'EXACT_OUT' not in profile.get('quoteModes', ()):
+            return None
+    return {
+        'protocol_models': len(catalog),
+        'exact_out_models': sum('EXACT_OUT' in profile['quoteModes'] for profile in catalog.values()),
+        'preparation_models': sum(profile['executionPreparation'] for profile in catalog.values()),
+    }
+
+
 def main():
  env=dict(os.environ,PATH=str(Path.home()/'.cargo/bin')+os.pathsep+os.environ['PATH'],CARGO_BUILD_JOBS='2')
  cargo=['cargo','+1.90.0'];manifest=['--locked','--manifest-path','dex-router/Cargo.toml'];python=[sys.executable]

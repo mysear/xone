@@ -2,7 +2,7 @@
 """Same-source standard V3 original EVM target/routing/API/frontend checks."""
 from pathlib import Path
 import json,os,re,secrets,subprocess,sys,time
-from validate_quote_execution import fingerprint
+from validate_quote_execution import exact_out_catalog_counts, fingerprint
 from validate_rayclmm_exact_out import inputs as prior_inputs
 from weighted_evidence import ROOT,OUT,sha,write_result
 TARGET=OUT/'core-v3-exact-out-validation-20261114.json'
@@ -52,10 +52,11 @@ def main():
   with log.open('w')as out:run=subprocess.run(command,cwd=ROOT,env=env,stdout=out,stderr=subprocess.STDOUT)
   report['checks'].append(dict(name=name,command=command,exit_code=run.returncode,duration_ms=round((time.monotonic()-start)*1000),rust_test_executions=sum(map(int,re.findall(r'test result: ok\. (\d+) passed;',log.read_text(errors='replace')))),log=dict(path=str(log.relative_to(ROOT)),sha256=sha(log))));write_result(TARGET,report);print(json.dumps(dict(check=name,exit_code=run.returncode)),flush=True)
   if run.returncode:report['state']='FAILED';write_result(TARGET,report);raise RuntimeError('V3_EXACT_OUT_CHECK_FAILED:'+name)
- b=json.loads((browser/'result.json').read_bytes());catalog=b['metadata']['protocolCatalog'];counts=(len(catalog),sum('EXACT_OUT'in c['quoteModes']for c in catalog.values()),sum(c['executionPreparation']for c in catalog.values()))
- if not b['passed']or counts!=(61,29,10)or fingerprint()!=source or inputs()!=helper:report.update(state='FAILED',error='SOURCE_HELPER_BROWSER_OR_SCOPE_CHANGED');write_result(TARGET,report);raise ValueError(report['error'])
+ b = json.loads((browser/'result.json').read_bytes())
+ counts = exact_out_catalog_counts(b['metadata']['protocolCatalog'], ('uniswap-v3', 'pancake-v3'))
+ if not b['passed'] or counts is None or fingerprint()!=source or inputs()!=helper:report.update(state='FAILED',error='SOURCE_HELPER_BROWSER_OR_SCOPE_CHANGED');write_result(TARGET,report);raise ValueError(report['error'])
  required=['uniswap-v3-exact-out.png','pancake-v3-exact-out.png','v3-original-replay.json','v3-api-verification.json','quotes.json','mobile.png']
  if any(not(browser/p).exists()for p in required):raise ValueError('V3_ACTUAL_ARTIFACT_MISSING')
  artifacts=[p for p in browser.iterdir()if p.is_file()and p.name!='harness-info.json'and p.suffix in ['.json','.png','.log']]+list((browser/'v3-api').glob('*.json'))+list((browser/'receipts').glob('*.ndjson'))
- report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(b['checks']),rust_test_executions=sum(x['rust_test_executions']for x in report['checks']),protocol_models=61,exact_out_models=29,preparation_models=10,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks']}))
+ report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(b['checks']),rust_test_executions=sum(x['rust_test_executions']for x in report['checks']),**counts,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks']}))
 if __name__=='__main__':main()

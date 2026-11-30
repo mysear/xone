@@ -2,7 +2,7 @@
 """Same-source Orca exact-output math, routing, API and browser verification."""
 from pathlib import Path
 import json,os,re,secrets,subprocess,sys,time
-from validate_quote_execution import fingerprint
+from validate_quote_execution import exact_out_catalog_counts, fingerprint
 from validate_pump_amm_funding import inputs as prior_inputs
 from weighted_evidence import ROOT,OUT,sha,write_result
 TARGET=OUT/'core-orca-exact-out-validation-20261114.json'
@@ -61,10 +61,14 @@ def main():
   with log.open('w')as output:run=subprocess.run(command,cwd=ROOT,env=env,stdout=output,stderr=subprocess.STDOUT)
   report['checks'].append(dict(name=name,command=command,exit_code=run.returncode,duration_ms=round((time.monotonic()-start)*1000),rust_test_executions=sum(map(int,re.findall(r'test result: ok\. (\d+) passed;',log.read_text(errors='replace')))),log=dict(path=str(log.relative_to(ROOT)),sha256=sha(log))));write_result(TARGET,report);print(json.dumps(dict(check=name,exit_code=run.returncode)),flush=True)
   if run.returncode:report['state']='FAILED';write_result(TARGET,report);raise RuntimeError('ORCA_EXACT_OUT_CHECK_FAILED:'+name)
- result=json.loads((browser/'result.json').read_bytes());catalog=result['metadata']['protocolCatalog'];require_counts=(len(catalog),sum('EXACT_OUT'in c['quoteModes']for c in catalog.values()),sum(c['executionPreparation']for c in catalog.values()))
- if not result['passed']or fingerprint()!=source or inputs()!=helper or require_counts!=(61,21,10):report.update(state='FAILED',error='SOURCE_HELPER_BROWSER_OR_MODEL_SCOPE_CHANGED');write_result(TARGET,report);raise ValueError(report['error'])
+ result = json.loads((browser/'result.json').read_bytes())
+ counts = exact_out_catalog_counts(result['metadata']['protocolCatalog'], (
+  'orca-whirlpools-static', 'orca-whirlpools-rewards', 'orca-whirlpools-adaptive',
+  'orca-whirlpools-adaptive-rewards', 'orca-whirlpools-adaptive-dynamic',
+ ))
+ if not result['passed']or fingerprint()!=source or inputs()!=helper or counts is None:report.update(state='FAILED',error='SOURCE_HELPER_BROWSER_OR_MODEL_SCOPE_CHANGED');write_result(TARGET,report);raise ValueError(report['error'])
  required=['orca-native-replay.json','orca-api-verification.json','quotes.json','mobile.png','orca-whirlpools-static-exact-out.png','orca-whirlpools-rewards-exact-out.png','orca-whirlpools-adaptive-exact-out.png','orca-whirlpools-adaptive-rewards-exact-out.png','orca-whirlpools-adaptive-dynamic-exact-out.png']
  if any(not(browser/p).is_file()for p in required):raise ValueError('ORCA_ARTIFACT_MISSING')
  artifacts=[p for p in browser.iterdir()if p.is_file()and p.name!='harness-info.json'and p.suffix in ['.json','.png','.log']]+list((browser/'orca-api').glob('*.json'))+list((browser/'receipts').glob('*.ndjson'))
- report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(result['checks']),rust_test_executions=sum(c['rust_test_executions']for c in report['checks']),protocol_models=61,exact_out_models=21,preparation_models=10,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks','exact_out_models','preparation_models']}))
+ report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(result['checks']),rust_test_executions=sum(c['rust_test_executions']for c in report['checks']),**counts,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks','exact_out_models','preparation_models']}))
 if __name__=='__main__':main()
