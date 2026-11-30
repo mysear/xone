@@ -40,6 +40,7 @@ struct PoolTopology {
     tokens: Vec<String>,
     multi_asset: bool,
     curve_meta_underlying: bool,
+    directions: [bool; 2],
 }
 impl PoolTopology {
     fn of(pool: &Pool) -> Self {
@@ -58,6 +59,10 @@ impl PoolTopology {
             ),
             multi_asset: pool.multi_asset.is_some(),
             curve_meta_underlying: pool.has_curve_meta_underlying(),
+            directions: pool
+                .lfj
+                .as_ref()
+                .map_or([true; 2], xone_domain::lfj::LfjState::liquidity_directions),
         }
     }
     fn edges(&self, pool_id: &str) -> Vec<(String, Edge)> {
@@ -111,8 +116,12 @@ impl PoolTopology {
                 }
             }
         } else {
-            push(&self.tokens[0], &self.tokens[1], true);
-            push(&self.tokens[1], &self.tokens[0], false);
+            if self.directions[0] {
+                push(&self.tokens[0], &self.tokens[1], true);
+            }
+            if self.directions[1] {
+                push(&self.tokens[1], &self.tokens[0], false);
+            }
         }
         edges
     }
@@ -127,16 +136,19 @@ impl Graph {
     /// shared Vault registration may change availability of otherwise unchanged pools.
     pub fn update(&self, pools: &[Pool]) -> Result<Option<Self>> {
         xone_domain::validate_pool_dependencies(pools.iter())?;
-        let excluded_pools = xone_domain::unavailable_pool_reasons(pools.iter())?;
+        let mut excluded_pools = xone_domain::unavailable_pool_reasons(pools.iter())?;
         let mut topologies = BTreeMap::new();
         let mut pool_order = Vec::with_capacity(pools.len());
         let mut chain_key = String::new();
         for pool in pools {
             pool.validate()?;
-            if topologies
-                .insert(pool.pool_id.clone(), PoolTopology::of(pool))
-                .is_some()
-            {
+            let topology = PoolTopology::of(pool);
+            if topology.directions == [false; 2] {
+                excluded_pools
+                    .entry(pool.pool_id.clone())
+                    .or_insert_with(|| "LFJ_NO_REACHABLE_LIQUIDITY".into());
+            }
+            if topologies.insert(pool.pool_id.clone(), topology).is_some() {
                 return Err(err("DUPLICATE_PHYSICAL_POOL"));
             }
             if chain_key.is_empty() {

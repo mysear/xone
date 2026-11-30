@@ -60,7 +60,7 @@ async fn call(api: &Api, url: &str, body: Value) -> (StatusCode, Value) {
         .handler()
         .oneshot(
             Request::builder()
-                .method(if url.contains("/evidence") {
+                .method(if url.contains("/evidence") || url == "/v1/quote-options" {
                     "GET"
                 } else {
                     "POST"
@@ -76,6 +76,46 @@ async fn call(api: &Api, url: &str, body: Value) -> (StatusCode, Value) {
     let value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
     (status, value)
+}
+#[tokio::test]
+async fn lfj_http_options_only_offer_directions_with_reachable_liquidity() {
+    let f = data();
+    let mut lfj: Pool = serde_json::from_value(f["cases"][0]["pool"].clone()).unwrap();
+    let mut v3: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    lfj.chain_key = "evm:43114".into();
+    v3.chain_key = lfj.chain_key.clone();
+    let active = lfj::field(&lfj.lfj.as_ref().unwrap().parameters, 232, 24) as u32;
+    for have_liquidity in [false, true] {
+        let state = lfj.lfj.as_mut().unwrap();
+        state.bins.clear();
+        state.raw_reserve0 = state.protocol_fees0.clone();
+        state.raw_reserve1 = state.protocol_fees1.clone();
+        if have_liquidity {
+            state.raw_reserve1.0 += 100u8;
+            state.bins.push(lfj::LfjBin {
+                id: active,
+                reserve0: Amount::zero(),
+                reserve1: "100".parse().unwrap(),
+                total_shares: "100".parse().unwrap(),
+            });
+        }
+        let (api, _) = setup_pools(lfj.clone(), Some(v3.clone()));
+        let (status, options) = call(&api, "/v1/quote-options", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let pools = options["chains"][0]["pools"].as_array().unwrap();
+        let pool = pools.iter().find(|p| p["poolId"] == lfj.pool_id).unwrap();
+        assert_eq!(pool["available"], have_liquidity);
+        if have_liquidity {
+            assert_eq!(
+                pool["directions"],
+                json!([{"sellToken":lfj.token0,"buyToken":lfj.token1,"quoteModes":["EXACT_IN","EXACT_OUT"]}])
+            );
+        } else {
+            assert_eq!(pool["unavailableReason"], "LFJ_NO_REACHABLE_LIQUIDITY");
+            assert_eq!(pool["directions"], json!([]));
+        }
+    }
 }
 #[tokio::test]
 async fn avalanche_lfj_v3_http_estimates_two_hops_without_wallets() {

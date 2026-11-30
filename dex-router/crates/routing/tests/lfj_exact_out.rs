@@ -20,6 +20,72 @@ fn edge(p: &Pool, zero: bool) -> Edge {
 }
 
 #[test]
+fn lfj_graph_updates_directions_as_output_liquidity_appears_and_disappears() {
+    let fixture = data();
+    let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pool"].clone()).unwrap();
+    let state = pool.lfj.as_mut().unwrap();
+    let active = xone_domain::lfj::field(&state.parameters, 232, 24) as u32;
+    assert!(active > 1 && active < 0xfffffe);
+    state.bins.clear();
+    state.raw_reserve0 = state.protocol_fees0.clone();
+    state.raw_reserve1 = state.protocol_fees1.clone();
+    let empty = Graph::build(std::slice::from_ref(&pool)).unwrap();
+    assert!(empty.adjacency.is_empty());
+    assert_eq!(
+        empty.excluded_pools[&pool.pool_id],
+        "LFJ_NO_REACHABLE_LIQUIDITY"
+    );
+
+    let mut funded = pool.clone();
+    let state = funded.lfj.as_mut().unwrap();
+    state.raw_reserve1.0 += 100u8;
+    state.bins.push(xone_domain::lfj::LfjBin {
+        id: active - 1,
+        reserve0: Amount::zero(),
+        reserve1: "100".parse().unwrap(),
+        total_shares: "100".parse().unwrap(),
+    });
+    state.max_steps = 1;
+    assert!(empty
+        .update(std::slice::from_ref(&funded))
+        .unwrap()
+        .is_none());
+
+    let state = funded.lfj.as_mut().unwrap();
+    state.max_steps = 2;
+    let one_way = empty
+        .update(std::slice::from_ref(&funded))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        one_way.adjacency[&pool.token0].as_slice(),
+        [edge(&pool, true)]
+    );
+    assert!(!one_way.adjacency.contains_key(&pool.token1));
+    assert!(one_way.excluded_pools.is_empty());
+
+    let state = funded.lfj.as_mut().unwrap();
+    state.raw_reserve0.0 += 100u8;
+    state.bins.push(xone_domain::lfj::LfjBin {
+        id: active + 1,
+        reserve0: "100".parse().unwrap(),
+        reserve1: Amount::zero(),
+        total_shares: "100".parse().unwrap(),
+    });
+    let both = one_way
+        .update(std::slice::from_ref(&funded))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        both.adjacency[&pool.token1].as_slice(),
+        [edge(&pool, false)]
+    );
+    let revoked = both.update(std::slice::from_ref(&pool)).unwrap().unwrap();
+    assert_eq!(revoked.adjacency, empty.adjacency);
+    assert_eq!(revoked.excluded_pools, empty.excluded_pools);
+}
+
+#[test]
 fn avalanche_lfj_and_v3_estimates_account_for_surplus_in_both_directions() {
     let f = data();
     let sample = f["cases"]
