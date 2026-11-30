@@ -2,7 +2,7 @@
 """Same-source standard V3 original EVM target/routing/API/frontend checks."""
 from pathlib import Path
 import json,os,re,secrets,subprocess,sys,time
-from validate_quote_execution import exact_out_catalog_counts, fingerprint
+from validate_quote_execution import configure_frontend_harness, exact_out_catalog_counts, fingerprint
 from validate_rayclmm_exact_out import inputs as prior_inputs
 from weighted_evidence import ROOT,OUT,sha,write_result
 TARGET=OUT/'core-v3-exact-out-validation-20261114.json'
@@ -22,6 +22,7 @@ def inputs():
 
 def main():
  env=dict(os.environ,PATH=str(Path.home()/'.cargo/bin')+os.pathsep+os.environ['PATH'],CARGO_BUILD_JOBS='2');env.setdefault('RUST_TEST_THREADS','2');env.setdefault('XONE_SOLANA_PYTHON_PATH',str(ROOT/'integration/artifacts/local/r01-solana-rebuild/python'))
+ harness=configure_frontend_harness(env)
  bundled=Path.home()/'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'
  if 'PLAYWRIGHT_MODULE'not in env and bundled.exists():env['PLAYWRIGHT_MODULE']=str(bundled)
  tag=secrets.token_hex(6);browser=OUT/f'v3-exact-out-browser-{tag}';env['XONE_BROWSER_OUTPUT']=str(browser);env['XONE_V3_EXACT_OUT_DIR']=str(browser/'v3-api');env['XONE_TEST_RPC_CAPTURE']='1';env['XONE_TEST_SUBMISSION_DIR']=str(browser/'receipts');env['XONE_TEST_SBF_MANIFEST_DIR']=str(ROOT/'dex-router/test/contracts/sbf-runtime')
@@ -58,5 +59,5 @@ def main():
  required=['uniswap-v3-exact-out.png','pancake-v3-exact-out.png','v3-original-replay.json','v3-api-verification.json','quotes.json','mobile.png']
  if any(not(browser/p).exists()for p in required):raise ValueError('V3_ACTUAL_ARTIFACT_MISSING')
  artifacts=[p for p in browser.iterdir()if p.is_file()and p.name!='harness-info.json'and p.suffix in ['.json','.png','.log']]+list((browser/'v3-api').glob('*.json'))+list((browser/'receipts').glob('*.ndjson'))
- report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(b['checks']),rust_test_executions=sum(x['rust_test_executions']for x in report['checks']),**counts,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks']}))
+ report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(b['checks']),rust_test_executions=sum(x['rust_test_executions']for x in report['checks']),**counts,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(harness));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks']}))
 if __name__=='__main__':main()

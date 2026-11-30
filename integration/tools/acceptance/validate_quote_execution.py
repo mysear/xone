@@ -25,8 +25,18 @@ def exact_out_catalog_counts(catalog, required_profiles):
     }
 
 
+def configure_frontend_harness(env):
+    """Use the same Cargo-built harness in Chromium and the report."""
+    target = ROOT / (env.get('CARGO_TARGET_DIR') or 'dex-router/target')
+    executable = 'frontend_harness.exe' if os.name == 'nt' else 'frontend_harness'
+    harness = target / 'debug' / 'examples' / executable
+    env['XONE_HARNESS_BIN'] = str(harness)
+    return harness
+
+
 def main():
  env=dict(os.environ,PATH=str(Path.home()/'.cargo/bin')+os.pathsep+os.environ['PATH'],CARGO_BUILD_JOBS='2')
+ harness=configure_frontend_harness(env)
  cargo=['cargo','+1.90.0'];manifest=['--locked','--manifest-path','dex-router/Cargo.toml'];python=[sys.executable]
  tag=secrets.token_hex(6);browser=OUT/f'quote-execution-browser-{tag}';env['XONE_BROWSER_OUTPUT']=str(browser)
  if 'PLAYWRIGHT_MODULE'not in env:
@@ -48,5 +58,5 @@ def main():
  artifacts=[browser/name for name in ['result.json','quotes.json','unsigned-preparation.json','desktop.png','mobile.png','harness.log']]+[OUT/'phase57-unsigned-original.json']
  if fingerprint()!=source or inputs()!=helper:
   report.update(state='FAILED',error='SOURCE_OR_HELPER_CHANGED');write_result(TARGET,report);raise ValueError('SOURCE_OR_HELPER_CHANGED')
- report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),rust_test_executions=sum(c['rust_test_executions']for c in report['checks']),browser_checks=len(b['checks']),artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in artifacts],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks']}))
+ report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),rust_test_executions=sum(c['rust_test_executions']for c in report['checks']),browser_checks=len(b['checks']),artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in artifacts],harness_binary_sha256=sha(harness));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks']}))
 if __name__=='__main__':main()

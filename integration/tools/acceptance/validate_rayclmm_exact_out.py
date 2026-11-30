@@ -2,7 +2,7 @@
 """Same-source Raydium CLMM exact-output math, routing, API and browser verification."""
 from pathlib import Path
 import json,os,re,secrets,subprocess,sys,time
-from validate_quote_execution import exact_out_catalog_counts, fingerprint
+from validate_quote_execution import configure_frontend_harness, exact_out_catalog_counts, fingerprint
 from validate_orca_exact_out import inputs as prior_inputs
 from weighted_evidence import ROOT,OUT,sha,write_result
 TARGET=OUT/'core-rayclmm-exact-out-validation-20261114.json'
@@ -19,6 +19,7 @@ def inputs():
 
 def main():
  env=dict(os.environ,PATH=str(Path.home()/'.cargo/bin')+os.pathsep+os.environ['PATH'],CARGO_BUILD_JOBS='2');env.setdefault('RUST_TEST_THREADS','2')
+ harness=configure_frontend_harness(env)
  env.setdefault('XONE_SOLANA_PYTHON_PATH',str(ROOT/'integration/artifacts/local/r01-solana-rebuild/python'))
  bundled=Path.home()/'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'
  if 'PLAYWRIGHT_MODULE'not in env and bundled.exists():env['PLAYWRIGHT_MODULE']=str(bundled)
@@ -69,5 +70,5 @@ def main():
  required=['rayclmm-native-replay.json','rayclmm-api-verification.json','quotes.json','mobile.png']+[name+'-exact-out.png'for name in ['raydium-clmm-static','raydium-clmm-rewards','raydium-clmm-token-fee','raydium-clmm-bitmap','raydium-clmm-custom-seed','raydium-clmm-dynamic']]
  if any(not(browser/p).is_file()for p in required):raise ValueError('RAYCLMM_ARTIFACT_MISSING')
  artifacts=[p for p in browser.iterdir()if p.is_file()and p.name!='harness-info.json'and p.suffix in ['.json','.png','.log']]+list((browser/'rayclmm-api').glob('*.json'))+list((browser/'receipts').glob('*.ndjson'))
- report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(result['checks']),rust_test_executions=sum(c['rust_test_executions']for c in report['checks']),**counts,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(ROOT/'dex-router/target/debug/examples/frontend_harness'));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks','exact_out_models','preparation_models']}))
+ report.update(passed=True,state='LOCAL_SCOPE_VERIFIED',source_tree_sha256_after=fingerprint(),browser_checks=len(result['checks']),rust_test_executions=sum(c['rust_test_executions']for c in report['checks']),**counts,artifacts=[dict(path=str(p.relative_to(ROOT)),sha256=sha(p))for p in sorted(artifacts)],harness_binary_sha256=sha(harness));write_result(TARGET,report);print(json.dumps({k:report[k]for k in ['passed','state','rust_test_executions','browser_checks','exact_out_models','preparation_models']}))
 if __name__=='__main__':main()
