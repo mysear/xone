@@ -18,7 +18,7 @@
 |---|---|---|
 | Ethereum、Base、BNB Smart Chain | Uniswap V2/V3、Aerodrome V2/Slipstream、Pancake V2/V3 的固定池样本 | 逐协议版本的持续块与回执采集、最终性、动态池发现、双向和多跳报价联验 |
 | Arbitrum One、OP Mainnet、Polygon PoS、Avalanche C-Chain | Uniswap V3、Velodrome V2 和 LFJ Liquidity Book v2.1 的固定池样本 | 各链连续数据的信任及恢复、同链各 DEX 实际入图、逐版本双向报价与多跳回归 |
-| Solana | Raydium CPMM/CLMM 和 Orca 的公开账户与原程序样本 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、历史 Bank 复验、常规 Parser 发布与 Router 报价验收 |
+| Solana | Raydium CPMM/CLMM 和 Orca 已通过主网 finalized HTTP 同图、免地址双向两跳报价与定时刷新恢复 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、原生历史 Bank 复验及连续流到常规 Router 的联验 |
 
 七条 EVM 链均有代表性主网窗口通过双源解析、动态池发现、两种 DEX 入图、Parser 重启恢复和重启后逐块免地址双向两跳 ExactIn 与 ExactOut。完整验收仍需扩展到各协议版本、连续生产数据和独立故障域。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
@@ -110,7 +110,13 @@ Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时
 
 五条首发链的 Uniswap V3 公网报价验收调用各链部署的 QuoterV2，核对末块哈希与工厂，再对照常规 Router 的两个方向和两种报价模式。Polygon PoS `98199618–98199624` 的 6 个提交、Avalanche C-Chain `101767018–101767023` 的 3 个结算提交、Base `64069571–64069575`、Arbitrum One `528716294–528716298` 和 OP Mainnet `160202759–160202763` 的各 4 个提交均通过。五个窗口的优化模式离线报告均与现场报告逐字节一致。 [验收入口](integration/tools/acceptance/public_evm_window.py)
 
-按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
+### 首批链迭代目标
+
+1. 补齐真实数据和状态证明。Solana 使用同一源的 Yellowstone 完整区块与账户流和 RPC，复验原生冻结 Bank 与断线补洞。EVM 恢复 R01／R03 原索引及 Avalanche 原封存输入，补齐 BSC Pancake V3 LM 切换前后两个固定高度的账户和存储证明。
+2. 按首批链配置逐链、逐协议版本复验连续解析。核对区块与回执、状态更新、动态池发现和多 DEX 入图，覆盖分叉撤回、缺块和独立故障域的恢复。报价在状态不足时暂停，在补齐后恢复。
+3. 用常规 Parser、Router 和前端复验各版本的免地址正反向 ExactIn、适配器声明的 ExactOut、实际候选池、可用跳数和取整。金额与固定块的原协议结果逐项核对。完成本阶段后进入下单验收。
+
+每轮在隔离目录运行验证，清理本轮编译文件、测试临时文件、报告、日志和新建 Docker 资源，再提交并推送该轮代码。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
 Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
 
