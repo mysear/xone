@@ -296,7 +296,8 @@ CASES = {
     ),
     'velodrome-v2': FactoryCase(
         chain='evm:10', genesis='0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b',
-        sources=('https://optimism.gateway.tenderly.co', 'https://optimism.drpc.org'),
+        sources=('https://optimism.gateway.tenderly.co', 'https://mainnet.optimism.io'),
+        receipts_mode='per-tx', prefetch_bulk_receipts=(True, False),
         creation_height=109523217, creation_hash=VELODROME_CREATION,
         probe_height=109523216, probe_hash='0xbfce20590b415697d9cc017571ddb094fbfaadb9b070c2b8788df72149b61406',
         quote_height=109523217, quote_hash=VELODROME_CREATION,
@@ -748,22 +749,42 @@ def stable_pool_reference(case, endpoint):
                 'STABLE_POOL_BLOCK_CHANGED')
 
     check_block()
-    amounts = tuple(pool_amount_out(call, pool['id'], amount, sell)
-                    for sell in (pool['token0'], pool['token1']))
-    require(all(out > 0 for out in amounts), 'STABLE_POOL_EMPTY_QUOTE')
+    references = []
+    for sell in (pool['token0'], pool['token1']):
+        def amount_out(gross):
+            return pool_amount_out(call, pool['id'], gross, sell)
+
+        target = amount_out(amount)
+        require(target > 0, 'STABLE_POOL_EMPTY_QUOTE')
+        step = 1
+        while amount_out(max(0, amount - step)) >= target:
+            require(step < amount, 'STABLE_POOL_ZERO_INPUT')
+            step *= 2
+        low, high = max(0, amount - step), amount - step // 2
+        while high - low > 1:
+            middle = (low + high) // 2
+            if amount_out(middle) >= target:
+                high = middle
+            else:
+                low = middle
+        references.append((str(high), str(target)))
     check_block()
-    return tuple(map(str, (amount, *amounts)))
+    return str(amount), tuple(references)
 
 
 def check_stable_pool_quotes(router, token, case, snapshot, reference):
     pool = case.static_pool
-    amount, forward_out, reverse_out = reference
+    amount, (forward_target, reverse_target) = reference
     path = [pool['id']]
-    forward = quote(router, token, case, pool['token0'], pool['token1'], amount, forward_out, path)
-    reverse = quote(router, token, case, pool['token1'], pool['token0'], amount, reverse_out, path)
+    forward = quote(router, token, case, pool['token0'], pool['token1'], amount, forward_target[1], path)
+    reverse = quote(router, token, case, pool['token1'], pool['token0'], amount, reverse_target[1], path)
     require(forward['snapshotRef'] == reverse['snapshotRef'] == snapshot,
             'STABLE_POOL_SNAPSHOT_CHANGED')
-    return dict(forward=forward, reverse=reverse)
+    exact_out = check_exact_out(router, token, case, snapshot, (
+        (pool['token0'], pool['token1'], forward_target, path),
+        (pool['token1'], pool['token0'], reverse_target, path),
+    ))
+    return dict(forward=forward, reverse=reverse, exact_out=exact_out)
 
 
 def volatile_required_input(call, pool, output, sell):

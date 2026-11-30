@@ -4,9 +4,14 @@ use xone_domain::{err, Result};
 
 pub const VOLATILE_PROFILE: &str = "aerodrome-v2-volatile";
 pub const VELODROME_VOLATILE_PROFILE: &str = "velodrome-v2-volatile";
+pub const VELODROME_STABLE_PROFILE: &str = "velodrome-v2-stable";
+const UINT256_OVERFLOW: &str = "AERO_UINT256_OVERFLOW";
 
-pub fn is_volatile_profile(protocol: &str) -> bool {
-    matches!(protocol, VOLATILE_PROFILE | VELODROME_VOLATILE_PROFILE)
+pub fn supports_exact_out(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        VOLATILE_PROFILE | VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE
+    )
 }
 
 #[derive(Debug)]
@@ -16,7 +21,7 @@ pub struct AeroQuote {
 }
 fn checked(n: BigUint) -> Result<BigUint> {
     if n.bits() > 256 {
-        return Err(err("AERO_UINT256_OVERFLOW"));
+        return Err(err(UINT256_OVERFLOW));
     }
     Ok(n)
 }
@@ -70,9 +75,6 @@ fn get_y(
         if value < *target {
             let mut dy = div(mul(&sub(target, &value)?, &e)?, &derivative(x, &y)?)?;
             if dy.is_zero() {
-                if value == *target {
-                    return Ok(y);
-                }
                 let yp = add(&y, &BigUint::one())?;
                 // Velodrome b3065d8b checks already-normalized balances
                 // with _f. Aerodrome 1ba30815 calls _k and scales again.
@@ -132,6 +134,67 @@ pub(crate) fn quote_volatile_exact_out(
         return Err(err("AERO_POST_SWAP_INVARIANT"));
     }
     Ok((gross, next_in, next_out))
+}
+
+pub(crate) fn quote_stable_exact_out(
+    reserves: [&BigUint; 2],
+    decimals: [&BigUint; 2],
+    fee: u64,
+    output: &BigUint,
+) -> Result<(BigUint, BigUint, BigUint)> {
+    let [reserve_in, reserve_out] = reserves;
+    if fee > 300 || reserve_in.is_zero() || output.is_zero() || output >= reserve_out {
+        return Err(err("AERO_INPUT_PARAMETERS"));
+    }
+    let before = k_raw(reserve_in, reserve_out, decimals)?;
+    if before.is_zero() {
+        return Err(err("INSUFFICIENT_OUTPUT"));
+    }
+    let next_out = reserve_out - output;
+    let fee = BigUint::from(fee);
+    let max_uint256 = (BigUint::one() << 256usize) - 1u8;
+    let mut limit = &max_uint256 - reserve_in;
+    if !fee.is_zero() {
+        limit = limit.min(&max_uint256 / &fee);
+    }
+    if limit.is_zero() {
+        return Err(err("INSUFFICIENT_OUTPUT"));
+    }
+
+    // Pool.swap settles the requested output against _k after charging the
+    // floored fee. For fixed output this invariant is monotone in gross input.
+    let next_in = |gross: &BigUint| reserve_in + (gross - gross * &fee / 10_000u64);
+    let reaches_target = |gross: &BigUint| -> Result<bool> {
+        match k_raw(&next_in(gross), &next_out, decimals) {
+            Ok(k) => Ok(k >= before),
+            // An overflowing upper bound can still enclose a valid solution.
+            // The final candidate must pass the checked contract arithmetic.
+            Err(error) if error.0 == UINT256_OVERFLOW => Ok(true),
+            Err(error) => Err(error),
+        }
+    };
+    let mut low = BigUint::zero();
+    let mut high = ((reserve_in * output + reserve_out - 1u8) / reserve_out).min(limit.clone());
+    while !reaches_target(&high)? {
+        if high == limit {
+            return Err(err("INSUFFICIENT_OUTPUT"));
+        }
+        low = high;
+        high = (&low << 1usize).min(limit.clone());
+    }
+    while &high - &low > BigUint::one() {
+        let mid = (&low + &high) >> 1usize;
+        if reaches_target(&mid)? {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let next_in = next_in(&high);
+    if k_raw(&next_in, &next_out, decimals)? < before {
+        return Err(err("AERO_POST_SWAP_INVARIANT"));
+    }
+    Ok((high, next_in, next_out))
 }
 
 /// Pinned Velodrome b3065d8b semantics, including its normalized rounding check.
@@ -210,6 +273,45 @@ fn quote_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_exact_out_is_minimal_with_mixed_decimals() {
+        let reserves = [
+            BigUint::from(17_000_000_000u64),
+            BigUint::from(23u8) * 10u64.pow(18),
+        ];
+        let scales = [BigUint::from(10u64.pow(6)), BigUint::from(10u64.pow(18))];
+        for (i, j, input) in [(0, 1, 3_000_000u64), (1, 0, 1_000_000_000_000_000u64)] {
+            for fee in [0, 29, 300] {
+                let exact_in = |gross: &BigUint| {
+                    quote_exact_in_velodrome(
+                        [&reserves[0], &reserves[1]],
+                        [&scales[0], &scales[1]],
+                        fee,
+                        gross,
+                        i == 0,
+                        true,
+                    )
+                    .unwrap()
+                    .amount_out
+                };
+                let output = exact_in(&BigUint::from(input));
+                let (gross, next_in, next_out) = quote_stable_exact_out(
+                    [&reserves[i], &reserves[j]],
+                    [&scales[i], &scales[j]],
+                    fee,
+                    &output,
+                )
+                .unwrap();
+                let decimals = [&scales[i], &scales[j]];
+                let before = k_raw(&reserves[i], &reserves[j], decimals).unwrap();
+                assert!(k_raw(&next_in, &next_out, decimals).unwrap() >= before);
+                assert!(exact_in(&(&gross - 1u8)) < output);
+                assert!(exact_in(&gross) >= output);
+                assert_eq!(next_out, &reserves[j] - &output);
+            }
+        }
+    }
 
     #[test]
     fn volatile_exact_out_is_minimal_across_fee_rounding() {

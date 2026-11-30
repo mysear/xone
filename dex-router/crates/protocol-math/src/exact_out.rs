@@ -17,6 +17,7 @@ pub struct ExactOutSwap {
 pub fn supports_protocol(protocol: &str) -> bool {
     if crate::managed_v2_pool::supports_regular_exact_out(protocol)
         || crate::singleton::supports_exact_out(protocol)
+        || crate::aerodrome::supports_exact_out(protocol)
         || xone_domain::protocols::curve_exact_out(protocol)
         || matches!(
             protocol,
@@ -45,8 +46,6 @@ pub fn supports_protocol(protocol: &str) -> bool {
             | "uniswap-v2"
             | "sushiswap-v2"
             | "pancake-v2"
-            | crate::aerodrome::VOLATILE_PROFILE
-            | crate::aerodrome::VELODROME_VOLATILE_PROFILE
             | xone_domain::raydium::PROFILE
             | xone_domain::pancake_bsc_lm::PROFILE
             | xone_domain::pancake_lm::PROFILE
@@ -102,7 +101,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     ) {
         return v2_reserve_exact_out(pool, output, zero);
     }
-    if crate::aerodrome::is_volatile_profile(&pool.protocol) {
+    if crate::aerodrome::supports_exact_out(&pool.protocol) {
         pool.validate()?;
         if pool.token_behavior != "standard" {
             return Err(err("TOKEN_BEHAVIOR_UNSUPPORTED"));
@@ -112,12 +111,31 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
         } else {
             (&pool.reserve1.0, &pool.reserve0.0)
         };
-        let (gross, next_in, next_out) = crate::aerodrome::quote_volatile_exact_out(
-            reserve_in,
-            reserve_out,
-            pool.fee_numerator,
-            &output.0,
-        )?;
+        let (gross, next_in, next_out) =
+            if pool.protocol == crate::aerodrome::VELODROME_STABLE_PROFILE {
+                let state = pool
+                    .stable
+                    .as_ref()
+                    .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+                let decimals = if zero {
+                    [&state.rate0.0, &state.rate1.0]
+                } else {
+                    [&state.rate1.0, &state.rate0.0]
+                };
+                crate::aerodrome::quote_stable_exact_out(
+                    [reserve_in, reserve_out],
+                    decimals,
+                    pool.fee_numerator,
+                    &output.0,
+                )?
+            } else {
+                crate::aerodrome::quote_volatile_exact_out(
+                    reserve_in,
+                    reserve_out,
+                    pool.fee_numerator,
+                    &output.0,
+                )?
+            };
         let (next_in, next_out) = (Amount::checked(next_in)?, Amount::checked(next_out)?);
         let mut next_pool = pool.clone();
         (next_pool.reserve0, next_pool.reserve1) = if zero {

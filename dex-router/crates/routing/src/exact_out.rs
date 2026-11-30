@@ -52,7 +52,7 @@ fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std::cmp
 
 fn estimate_only_protocol(protocol: &str) -> bool {
     matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2")
-        || xone_protocol_math::aerodrome::is_volatile_profile(protocol)
+        || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
 fn validate_funds(pools: &BTreeMap<String, Pool>, funds: Funds<'_>) -> Result<()> {
@@ -494,7 +494,7 @@ pub fn evaluate_path_context(
         tokens.push(to.to_owned());
         let current: &str = if let Some(state) = &pool.v2 {
             &state.factory
-        } else if xone_protocol_math::aerodrome::is_volatile_profile(&pool.protocol) {
+        } else if xone_protocol_math::aerodrome::supports_exact_out(&pool.protocol) {
             &pool
                 .stable
                 .as_ref()
