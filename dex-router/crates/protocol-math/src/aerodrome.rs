@@ -1,6 +1,8 @@
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use xone_domain::{err, Result};
+
+pub const VOLATILE_PROFILE: &str = "aerodrome-v2-volatile";
 #[derive(Debug)]
 pub struct AeroQuote {
     pub amount_out: BigUint,
@@ -102,6 +104,30 @@ pub fn quote_exact_in(
 ) -> Result<AeroQuote> {
     quote_model(balances, decimals, fee, input, zero, stable, false)
 }
+
+pub(crate) fn quote_volatile_exact_out(
+    reserve_in: &BigUint,
+    reserve_out: &BigUint,
+    fee: u64,
+    output: &BigUint,
+) -> Result<(BigUint, BigUint, BigUint)> {
+    if fee > 300 || reserve_in.is_zero() || output.is_zero() || output >= reserve_out {
+        return Err(err("AERO_INPUT_PARAMETERS"));
+    }
+    let next_out = reserve_out - output;
+    let required_effective = (reserve_in * output + &next_out - 1u8) / &next_out;
+    // After the contract rounds the fee down, effective = ceil(gross * (10000 - fee) / 10000).
+    let gross = (&required_effective - 1u8) * 10000u64 / (10000 - fee) + 1u8;
+    let gross = checked(gross)?;
+    add(reserve_in, &gross)?;
+    let fee_amount = mul(&gross, &BigUint::from(fee))? / 10000u64;
+    let next_in = add(reserve_in, &(&gross - fee_amount))?;
+    if mul(&next_in, &next_out)? < mul(reserve_in, reserve_out)? {
+        return Err(err("AERO_POST_SWAP_INVARIANT"));
+    }
+    Ok((gross, next_in, next_out))
+}
+
 /// Pinned Velodrome b3065d8b semantics, including its normalized rounding check.
 pub fn quote_exact_in_velodrome(
     balances: [&BigUint; 2],
@@ -173,4 +199,40 @@ fn quote_model(
         amount_out,
         next_balances,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volatile_exact_out_is_minimal_across_fee_rounding() {
+        let reserves = [BigUint::from(10_000u64), BigUint::from(20_000u64)];
+        let scale = BigUint::from(10u8).pow(18);
+        for (i, j) in [(0, 1), (1, 0)] {
+            for fee in [0, 30, 300] {
+                for desired in [10u64, 150, 333, 900] {
+                    let output = BigUint::from(desired);
+                    let (gross, next_in, next_out) =
+                        quote_volatile_exact_out(&reserves[i], &reserves[j], fee, &output).unwrap();
+                    let max_output = |input: &BigUint| {
+                        quote_exact_in(
+                            [&reserves[0], &reserves[1]],
+                            [&scale, &scale],
+                            fee,
+                            input,
+                            i == 0,
+                            false,
+                        )
+                        .unwrap()
+                        .amount_out
+                    };
+                    assert!(max_output(&(&gross - 1u8)) < output);
+                    assert!(max_output(&gross) >= output);
+                    assert_eq!(next_out, &reserves[j] - &output);
+                    assert!(next_in * next_out >= &reserves[i] * &reserves[j]);
+                }
+            }
+        }
+    }
 }

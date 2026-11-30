@@ -431,9 +431,24 @@ def quote(router, token, case, sell, buy, amount, expected, pool_path=None):
 
 def aerodrome_amount(call, pool, amount, sell):
     result = call(pool, f'0xf140a35a{amount:064x}{sell[2:].zfill(64)}')
-    require(isinstance(result, str) and len(result) == 66 and int(result, 16) > 0,
+    require(isinstance(result, str) and len(result) == 66,
             'BASE_AERODROME_AMOUNT_OUT')
     return int(result, 16)
+
+
+def aerodrome_required_input(call, pool, output, sell):
+    reserves = call(pool['id'], '0x0902f1ac')
+    require(isinstance(reserves, str) and len(reserves) == 194, 'BASE_AERODROME_RESERVES')
+    reserve0, reserve1 = int(reserves[2:66], 16), int(reserves[66:130], 16)
+    reserve_in, reserve_out = (reserve0, reserve1) if sell == pool['token0'] else (reserve1, reserve0)
+    fee = int(call(pool['stable']['expected_factory'], f"0xcc56b2c5{pool['id'][2:].zfill(64)}{0:064x}"), 16)
+    require(0 < output < reserve_out and 0 <= fee <= 300, 'BASE_AERODROME_EXACT_OUT_PARAMETERS')
+    remaining = reserve_out - output
+    net = (reserve_in * output + remaining - 1) // remaining
+    gross = (net - 1) * 10000 // (10000 - fee) + 1
+    require(aerodrome_amount(call, pool['id'], gross - 1, sell) < output
+            <= aerodrome_amount(call, pool['id'], gross, sell), 'BASE_AERODROME_EXACT_OUT_BOUNDARY')
+    return gross
 
 
 def base_cross_dex_amounts(case, endpoint, reverse_input):
@@ -521,26 +536,32 @@ def slipstream_reference(case, endpoint):
     forward_mid = aerodrome_amount(call, static['id'], 1_000_000, static['token1'])
     mixed = ((forward_mid, amount('0x9e7defe6', case.base_token, case.new_token, forward_mid)),
              (reverse, aerodrome_amount(call, static['id'], reverse, case.base_token)))
+    forward_target, reverse_target = mixed[0][1], mixed[1][1]
+    forward_required = amount('0xfa6af908', case.base_token, case.new_token, forward_target)
+    reverse_required = aerodrome_required_input(call, static, reverse_target, case.base_token)
+    mixed_exact_out = (
+        (forward_target, aerodrome_required_input(call, static, forward_required, static['token1']), forward_required),
+        (reverse_target, amount('0xfa6af908', case.new_token, case.base_token, reverse_required), reverse_required),
+    )
     check_block()
-    return str(forward), str(reverse), tuple(map(str, exact_out)), mixed
+    return str(forward), str(reverse), tuple(map(str, exact_out)), mixed, mixed_exact_out
 
 
-def check_slipstream_exact_out(router, token, case, forward, reverse, expected):
+def check_exact_out(router, token, case, snapshot, checks):
     reports = []
-    for sell, buy, target, required in (
-        (case.base_token, case.new_token, forward['grossBuyAmount'], expected[0]),
-        (case.new_token, case.base_token, reverse['grossBuyAmount'], expected[1]),
-    ):
-        body = dict(chainKey=case.chain, kind='EXACT_OUT', sellToken=sell, buyToken=buy, buyAmount=target,
+    for sell, buy, amounts, path in checks:
+        required, *_, target = amounts
+        body = dict(chainKey=case.chain, kind='EXACT_OUT', sellToken=sell, buyToken=buy, buyAmount=str(target),
                     maxSellAmount=str(int(required) * 2), slippageBps=50, verification='FAST',
-                    constraints=dict(maxHops=1))
+                    constraints=dict(maxHops=len(path)))
         response = read_http(router + '/v1/quote-exact-out', token, body)
-        require(response['status'] == 200, f'SLIPSTREAM_EXACT_OUT_FAILED: {str(response)[:500]}')
+        require(response['status'] == 200, f'FACTORY_EXACT_OUT_FAILED: {str(response)[:500]}')
         result = response['body']
         paths = [[edge['pool_id'] for edge in route['edges']] for route in result['routes']]
-        require(result['estimateOnly'] and result['snapshotRef'] == forward['snapshotRef'] and paths == [[case.new_pool]]
-                and result['buyAmount'] == target and result['requiredSellAmount'] == required,
-                'SLIPSTREAM_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH')
+        require(result['estimateOnly'] and result['snapshotRef'] == snapshot and paths == [path]
+                and result['routes'][0]['amounts'] == list(map(str, amounts))
+                and result['buyAmount'] == str(target) and result['requiredSellAmount'] == str(required),
+                'FACTORY_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH')
         reports.append(result)
     return reports
 
@@ -552,7 +573,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
     if slipstream:
         references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
         require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
-        forward_amount, reverse_amount, exact_out, mixed = references[0]
+        forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = references[0]
     elif case.chain == 'evm:8453' and case.factory['version'] == 'uniswap-v3':
         witnesses = [base_cross_dex_amounts(case, endpoint, forward_amount) for endpoint in case.sources]
         require(witnesses and all(result == witnesses[0] for result in witnesses),
@@ -638,7 +659,18 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
                       forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal',
                       rpc_source_count=len(case.sources))
         if slipstream:
-            report['exact_out'] = check_slipstream_exact_out(router, token, case, forward, reverse, exact_out)
+            direct_path = [case.new_pool]
+            report['exact_out'] = check_exact_out(router, token, case, forward['snapshotRef'], (
+                (case.base_token, case.new_token, (exact_out[0], forward['grossBuyAmount']), direct_path),
+                (case.new_token, case.base_token, (exact_out[1], reverse['grossBuyAmount']), direct_path),
+            ))
+            static = case.static_pool
+            (forward_target, forward_input, forward_mid), (reverse_target, reverse_input, reverse_mid) = mixed_exact_out
+            mixed_path = [static['id'], case.new_pool]
+            report['mixed_exact_out'] = check_exact_out(router, token, case, forward['snapshotRef'], (
+                (static['token1'], case.new_token, (forward_input, forward_mid, forward_target), mixed_path),
+                (case.new_token, static['token1'], (reverse_input, reverse_mid, reverse_target), mixed_path[::-1]),
+            ))
         if mixed is not None:
             report['cross_dex'] = check_base_cross_dex(router, token, case, forward, mixed)
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')

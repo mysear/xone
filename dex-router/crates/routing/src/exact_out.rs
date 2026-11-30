@@ -330,6 +330,14 @@ pub fn evaluate_path_context(
         chain = Some(&pool.chain_key);
     }
     let excluded = xone_domain::unavailable_pool_reasons(pools.values())?;
+    let aerodrome_estimate = funds.is_none()
+        && edges.iter().all(|edge| {
+            matches!(
+                edge.protocol.as_str(),
+                xone_protocol_math::aerodrome::VOLATILE_PROFILE
+                    | xone_domain::slipstream_context::PROFILE
+            )
+        });
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -343,7 +351,12 @@ pub fn evaluate_path_context(
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
-        if pool.protocol == "pancake-v2" && funds.is_some() {
+        if funds.is_some()
+            && matches!(
+                pool.protocol.as_str(),
+                "pancake-v2" | xone_protocol_math::aerodrome::VOLATILE_PROFILE
+            )
+        {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
@@ -377,7 +390,6 @@ pub fn evaluate_path_context(
                 pool.protocol.as_str(),
                 xone_domain::pancake_bsc_lm::PROFILE
                     | xone_domain::pancake_lm::PROFILE
-                    | xone_domain::slipstream_context::PROFILE
                     | xone_domain::lfj::PROFILE
                     | xone_domain::meteora::PROFILE
                     | xone_domain::meteora_token2022::PROFILE
@@ -390,7 +402,8 @@ pub fn evaluate_path_context(
                     | xone_domain::pump_amm::PROFILE
                     | xone_domain::pump_amm::BOOST_PROFILE
                     | xone_domain::raydium::PROFILE
-            ))
+            )
+            || pool.protocol == xone_domain::slipstream_context::PROFILE && !aerodrome_estimate)
             && edges.len() != 1
         {
             return Err(err(if single_pool_evm {
@@ -448,6 +461,12 @@ pub fn evaluate_path_context(
         tokens.push(to.to_owned());
         let current: &str = if let Some(state) = &pool.v2 {
             &state.factory
+        } else if pool.protocol == xone_protocol_math::aerodrome::VOLATILE_PROFILE {
+            &pool
+                .stable
+                .as_ref()
+                .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?
+                .factory
         } else if let Some(state) = &pool.infinity_bin {
             &state.manager
         } else if let Some(state) = &pool.singleton_cl {
@@ -492,9 +511,13 @@ pub fn evaluate_path_context(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if factory.is_some_and(|f| f != current) {
-            return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
+            if !aerodrome_estimate {
+                return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
+            }
+            factory = Some("");
+        } else {
+            factory = Some(current);
         }
-        factory = Some(current);
     }
     let mut amounts = vec![Amount::zero(); edges.len() + 1];
     amounts[edges.len()] = output.clone();
@@ -600,7 +623,11 @@ pub fn search(
     let mut excluded = xone_domain::unavailable_pool_reasons(pools.iter())?;
     for p in pools {
         if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
-            || p.protocol == "pancake-v2" && funds.is_some()
+            || funds.is_some()
+                && matches!(
+                    p.protocol.as_str(),
+                    "pancake-v2" | xone_protocol_math::aerodrome::VOLATILE_PROFILE
+                )
         {
             excluded
                 .entry(p.pool_id.clone())
