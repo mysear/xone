@@ -625,7 +625,7 @@ def live_block_witness(snapshot, endpoint):
 
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
-                   restart_parser=False, witness_endpoint=None):
+                   verify_refresh=False, restart_parser=False, witness_endpoint=None):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
@@ -677,7 +677,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             return next((row for row in reply.get('body', {}).get('chains', [])
                          if row['chainKey'] == CHAIN), {})
 
-        def qualified():
+        def qualified(after=None):
             deadline = time.monotonic() + 75
             while time.monotonic() < deadline and all(child.poll() is None for child in children.values()):
                 chain = scope()
@@ -685,21 +685,37 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                     available = {pool['poolId']: pool['protocol'] for pool in chain['pools'] if pool['available']}
                     if available == expected:
                         snapshot = chain['snapshotRef']
-                        return {'snapshot': snapshot, 'pools': available,
-                                'quotes': live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)}
+                        if after is None or snapshot['block']['number_or_slot'] > after['block']['number_or_slot']:
+                            quotes = live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)
+                            observed = {'snapshot': snapshot, 'pools': available, 'quotes': quotes}
+                            if witness_endpoint:
+                                observed['block_witness'] = live_block_witness(snapshot, witness_endpoint)
+                            return observed
                 time.sleep(1)
             diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
                           for alias in children}
             raise VerificationError(f'live-solana-pool-scope-unavailable: {diagnostic}')
 
         result = qualified()
+        latest = result
+        if verify_refresh:
+            result['refreshed'] = []
+            for _ in range(2):
+                previous = latest['snapshot']
+                latest = qualified(after=previous)
+                current = latest['snapshot']
+                require(current['writer_epoch'] == previous['writer_epoch']
+                        and current['canonical_epoch'] == previous['canonical_epoch']
+                        and current['online_generation'] > previous['online_generation']
+                        and current['journal_seq'] > previous['journal_seq'], 'live-rpc-refresh-fence')
+                result['refreshed'].append(latest)
         if restart_parser:
             stop(children['parser'])
             deadline = time.monotonic() + 30
             while scope().get('ready') and time.monotonic() < deadline:
                 time.sleep(1)
             withdrawn_quotes = []
-            for market in result['quotes']:
+            for market in latest['quotes']:
                 sell, buy = market['sell'], market['buy']
                 for path, request in live_quote_requests(sell, buy, len(market['exact_in_pools'])):
                     withdrawn = read_http(router_url + path, token, request)
@@ -710,16 +726,12 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                                              'buy': buy, 'http_status': withdrawn['http_status']})
             result['withdrawn_quotes'] = withdrawn_quotes
             start('parser')
-            recovered = qualified()
-            previous, current = result['snapshot'], recovered['snapshot']
-            require(current['block']['number_or_slot'] > previous['block']['number_or_slot']
-                    and all(current[key] > previous[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
+            previous = latest['snapshot']
+            recovered = qualified(after=previous)
+            current = recovered['snapshot']
+            require(all(current[key] > previous[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
                     'live-parser-restart-fence')
             result['recovered'] = recovered
-        if witness_endpoint:
-            result['block_witness'] = live_block_witness(result['snapshot'], witness_endpoint)
-            if restart_parser:
-                result['recovered']['block_witness'] = live_block_witness(result['recovered']['snapshot'], witness_endpoint)
         return result
 
 
@@ -733,7 +745,8 @@ def main():
     live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm', 'both'),
                       help='verify two-hop routing through Raydium CPMM with Orca, Raydium CLMM or both')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
-    live.add_argument('--witness-endpoint', help='independent HTTP RPC for both finalized block headers')
+    live.add_argument('--verify-refresh', action='store_true', help='verify two finalized RPC refreshes without restarting')
+    live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
@@ -745,7 +758,8 @@ def main():
     bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
     if args.command == 'live-quote':
         report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
-                                cross_dex=args.cross_dex, restart_parser=args.restart_parser,
+                                cross_dex=args.cross_dex, verify_refresh=args.verify_refresh,
+                                restart_parser=args.restart_parser,
                                 witness_endpoint=args.witness_endpoint, **bank_inputs)
         print(json.dumps(report, indent=2))
         return
