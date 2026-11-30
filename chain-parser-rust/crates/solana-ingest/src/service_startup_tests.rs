@@ -15,6 +15,7 @@ struct Provider {
     fault: Arc<AtomicU8>, // 0: normal, 1: offline, 2: wrong genesis, 3: paused, 4: forked head
     slot: Arc<AtomicU64>,
     head_slot: Arc<AtomicU64>,
+    parent_of_103: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
     genesis: String,
@@ -72,12 +73,15 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                 100 => (p.hash.clone(), orca_support::key(71), 99),
                 101 => (orca_support::key(78), p.hash.clone(), 100),
                 103 => {
+                    let parent_slot = p.parent_of_103.load(Ordering::Acquire);
                     let parent = if p.fault.load(Ordering::Acquire) == 4 {
                         orca_support::key(79)
+                    } else if parent_slot == 101 {
+                        orca_support::key(78)
                     } else {
                         p.hash.clone()
                     };
-                    (orca_support::key(80), parent, 100)
+                    (orca_support::key(80), parent, parent_slot)
                 }
                 _ => panic!("unknown fixture block {height}"),
             };
@@ -117,6 +121,7 @@ async fn provider(
         fault: Arc::new(AtomicU8::new(fault)),
         slot: Arc::new(AtomicU64::new(100)),
         head_slot: Arc::new(AtomicU64::new(100)),
+        parent_of_103: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
         genesis: format!("genesis-{label}"),
@@ -421,6 +426,7 @@ async fn finalized_refresh_skips_fresh_but_regressed_provider_slots() {
     let (mut chain, primary, primary_task) = provider("finalized-refresh", 1, 70).await;
     let (backup_chain, backup, backup_task) = provider("finalized-refresh", 0, 72).await;
     assert_eq!(chain.confirmation_tag, "finalized");
+    let primary_only = chain.clone();
     chain.rpc_urls.extend(backup_chain.rpc_urls);
     backup.slot.store(101, Ordering::Release);
     let (cfg, path) = configuration(vec![chain.clone()]);
@@ -437,11 +443,18 @@ async fn finalized_refresh_skips_fresh_but_regressed_provider_slots() {
     );
 
     primary.fault.store(0, Ordering::Release);
+    primary.slot.store(103, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&primary_only, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_PARENT_CONFLICT"
+    );
+    primary.slot.store(100, Ordering::Release);
+    backup.parent_of_103.store(101, Ordering::Release);
     backup.slot.store(103, Ordering::Release);
     parser.tick().await;
     let current = parser.current(&chain.key).unwrap().reference;
     assert_eq!(current.block.number_or_slot, 103);
-    assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 1);
+    assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 2);
     assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 2);
 
     backup.slot.store(101, Ordering::Release);
@@ -458,7 +471,7 @@ async fn finalized_refresh_skips_fresh_but_regressed_provider_slots() {
 }
 
 #[tokio::test]
-async fn finalized_refresh_rejects_conflicting_hash_at_committed_slot() {
+async fn finalized_refresh_rejects_conflicting_hash_and_direct_parent() {
     let (mut chain, primary, primary_task) = provider("finalized-conflict", 1, 70).await;
     let (backup_chain, backup, backup_task) = provider("finalized-conflict", 0, 72).await;
     assert_eq!(chain.confirmation_tag, "finalized");
@@ -480,6 +493,11 @@ async fn finalized_refresh_rejects_conflicting_hash_at_committed_slot() {
     assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 2);
     assert_eq!(parser.current(&chain.key).unwrap().reference, previous);
 
+    primary.slot.store(101, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&primary_only, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_PARENT_CONFLICT"
+    );
     backup.fault.store(1, Ordering::Release);
     parser.tick().await;
     assert!(parser.current(&chain.key).is_err());

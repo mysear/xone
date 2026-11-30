@@ -252,7 +252,7 @@ impl Parser {
         } else {
             None
         };
-        let check_freshness = |snapshot: &Snapshot| {
+        let admit = |snapshot: &Snapshot, parent_slot: Option<u64>| {
             if let Some(previous) = &previous_finalized {
                 let block = &snapshot.reference.block;
                 if block.number_or_slot < previous.number_or_slot {
@@ -260,6 +260,15 @@ impl Parser {
                 }
                 if block.number_or_slot == previous.number_or_slot && block.hash != previous.hash {
                     return Err(err("FINALIZED_BASELINE_CONFLICT"));
+                }
+                if block.number_or_slot > previous.number_or_slot
+                    && parent_slot.is_some_and(|parent| {
+                        parent < previous.number_or_slot
+                            || (parent == previous.number_or_slot
+                                && block.parent_hash != previous.hash)
+                    })
+                {
+                    return Err(err("FINALIZED_BASELINE_PARENT_CONFLICT"));
                 }
             }
             let timestamp = snapshot.reference.block.timestamp_ms;
@@ -280,7 +289,7 @@ impl Parser {
                 _ = stop.wait_for(|closed| *closed) => return Err(err("PARSER_ALREADY_STARTED_OR_CLOSED")),
                 result = tokio::time::timeout(
                     Duration::from_millis(self.config.config.journal.request_timeout_ms),
-                    self.rpc.select_current_baseline(chain, self.source_wals.get(&chain.key), check_freshness),
+                    self.rpc.select_current_baseline(chain, self.source_wals.get(&chain.key), admit),
                 ) => result.map_err(|_| err("BASELINE_DEADLINE"))??,
             }
         };
@@ -292,7 +301,7 @@ impl Parser {
         if snapshot.pools.is_empty() {
             return Err(err("EMPTY_POOL_SCOPE"));
         }
-        check_freshness(&snapshot)?;
+        admit(&snapshot, None)?;
         self.commit_snapshot(chain, snapshot, startup, None).await?;
         Ok(())
     }

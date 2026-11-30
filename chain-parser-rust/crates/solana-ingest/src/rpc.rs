@@ -128,13 +128,14 @@ impl Rpc {
         ch: &Chain,
         recorder: Option<&Recorder>,
     ) -> Result<Snapshot> {
-        self.select_current_baseline(ch, recorder, |_| Ok(())).await
+        self.select_current_baseline(ch, recorder, |_, _| Ok(()))
+            .await
     }
     pub(crate) async fn select_current_baseline(
         &self,
         ch: &Chain,
         recorder: Option<&Recorder>,
-        admit: impl Fn(&Snapshot) -> Result<()>,
+        admit: impl Fn(&Snapshot, Option<u64>) -> Result<()>,
     ) -> Result<Snapshot> {
         check_confirmation(ch)?;
         let mut last = err("NO_HEALTHY_PROVIDER");
@@ -149,8 +150,8 @@ impl Rpc {
                 },
             };
             match reader.baseline_at(ch).await {
-                Ok(snapshot) => {
-                    if let Err(error) = admit(&snapshot) {
+                Ok((snapshot, parent_slot)) => {
+                    if let Err(error) = admit(&snapshot, parent_slot) {
                         last = error;
                         continue;
                     }
@@ -288,7 +289,7 @@ pub async fn replay_baseline(
             position: 0,
         },
     };
-    let snapshot = reader.baseline_at(ch).await?;
+    let (snapshot, _) = reader.baseline_at(ch).await?;
     if !matches!(reader.input, BaselineInput::Archive { position, .. } if position == read.sequences.len())
         || hash(&snapshot)? != read.snapshot_sha256
     {
@@ -443,7 +444,7 @@ impl BaselineReader<'_> {
             anchor,
         ))
     }
-    async fn baseline_at(&mut self, ch: &Chain) -> Result<Snapshot> {
+    async fn baseline_at(&mut self, ch: &Chain) -> Result<(Snapshot, Option<u64>)> {
         let genesis = self.call("getGenesisHash", json!([])).await?;
         if genesis.as_str() != Some(&ch.genesis_hash) {
             return Err(err("RPC_WRONG_GENESIS"));
@@ -681,7 +682,7 @@ impl BaselineReader<'_> {
             .into_iter()
             .collect::<Vec<_>>();
         let scope = scope_hash(&pools)?;
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             reference: SnapshotRef {
                 block: BlockRef {
                     chain_key: ch.key.clone(),
@@ -708,7 +709,8 @@ impl BaselineReader<'_> {
             }
             .into(),
             history_gaps: Vec::new(),
-        })
+        };
+        Ok((snapshot, block["parentSlot"].as_u64()))
     }
 }
 fn validate_bank_anchor(block: &Value, slot: u64) -> Result<(&str, &str, u64)> {
