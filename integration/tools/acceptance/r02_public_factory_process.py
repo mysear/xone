@@ -489,16 +489,61 @@ def base_cross_dex_amounts(case, endpoint, reverse_input):
     return amounts
 
 
-def check_base_cross_dex(router, token, case, direct, amounts):
-    usdc = case.static_pool['token1']
+def pancake_cross_dex_amounts(case, endpoint):
+    tag = hex(case.quote_height)
+    router = '0x10ed43c718714eb63d5aa57b78b54704e256024e'
+    quoter = '0xb048bbc1ee6b733fffcfb9e9cef7375518e25997'
+    stable = case.static_pool['token0']
+
+    def call(address, data):
+        return rpc(endpoint, 'eth_call', [dict(to=address, data=data), tag])
+
+    def check_block():
+        header = rpc(endpoint, 'eth_getBlockByNumber', [tag, False])
+        require(header['number'] == tag and header['hash'] == case.quote_hash, 'PANCAKE_CROSS_DEX_BLOCK_CHANGED')
+
+    def v2(amount, sell, buy):
+        args = f'{amount:064x}{64:064x}{2:064x}{sell[2:]:0>64}{buy[2:]:0>64}'
+        result = call(router, '0xd06ca61f' + args)
+        require(len(result) == 258 and result[:194] == f'0x{32:064x}{2:064x}{amount:064x}', 'PANCAKE_V2_ROUTER_RESULT')
+        return int(result[194:], 16)
+
+    def v3(amount, sell, buy):
+        result = call(quoter, f'0xc6a5026a{sell[2:]:0>64}{buy[2:]:0>64}{amount:064x}{fee:064x}{0:064x}')
+        require(len(result) == 258 and int(result[:66], 16) > 0, 'PANCAKE_V3_QUOTER_RESULT')
+        return int(result[:66], 16)
+
+    check_block()
+    require(call(router, '0xc45a0155') == '0x' + PANCAKE_V2_FACTORY[2:].zfill(64), 'PANCAKE_V2_ROUTER_FACTORY')
+    require(call(PANCAKE_V2_FACTORY, f'0xe6a43905{stable[2:]:0>64}{case.base_token[2:]:0>64}')
+            == '0x' + case.static_pool['id'][2:].zfill(64), 'PANCAKE_V2_ROUTER_POOL')
+    require(call(quoter, '0xc45a0155') == '0x' + case.factory['address'][2:].zfill(64), 'PANCAKE_V3_QUOTER_FACTORY')
+    fee = int(call(case.new_pool, '0xddca3f43'), 16)
+    require(0 < fee < 1_000_000, 'PANCAKE_V3_QUOTER_FEE')
+    require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:]:0>64}{case.new_token[2:]:0>64}{fee:064x}')
+            == '0x' + case.new_pool[2:].zfill(64), 'PANCAKE_V3_QUOTER_POOL')
+    require(v3(int(case.sell_amount), case.base_token, case.new_token) == int(case.forward_amount),
+            'PANCAKE_V3_DIRECT_QUOTE_OUT')
+    forward_mid = v2(10**18, stable, case.base_token)
+    reverse_mid = v3(int(case.forward_amount), case.new_token, case.base_token)
+    amounts = ((forward_mid, v3(forward_mid, case.base_token, case.new_token)),
+               (reverse_mid, v2(reverse_mid, case.base_token, stable)))
+    check_block()
+    return amounts
+
+
+def check_cross_dex(router, token, case, direct, amounts, static_token, forward_input):
     routes = [case.static_pool['id'], case.new_pool]
     reverse_input = direct['grossBuyAmount']
     (forward_mid, forward_out), (reverse_mid, reverse_out) = amounts
-    limited = exact_in(router, token, case, usdc, case.new_token, '1000000', 1)
-    require(limited['status'] == 404 and limited['body']['error'] == 'NO_ROUTE', 'BASE_CROSS_DEX_HOP_LIMIT')
-    forward = quote(router, token, case, usdc, case.new_token, '1000000', str(forward_out), routes)
-    reverse = quote(router, token, case, case.new_token, usdc, reverse_input, str(reverse_out), routes[::-1])
-    require(forward['snapshotRef'] == reverse['snapshotRef'] == direct['snapshotRef'], 'BASE_CROSS_DEX_SNAPSHOT_CHANGED')
+    limited = exact_in(router, token, case, static_token, case.new_token, forward_input, 1)
+    require(limited['status'] == 404 and limited['body']['error'] == 'NO_ROUTE', 'CROSS_DEX_HOP_LIMIT')
+    first = quote(router, token, case, static_token, case.base_token, forward_input, str(forward_mid), routes[:1])
+    last = quote(router, token, case, case.new_token, case.base_token, reverse_input, str(reverse_mid))
+    forward = quote(router, token, case, static_token, case.new_token, forward_input, str(forward_out), routes)
+    reverse = quote(router, token, case, case.new_token, static_token, reverse_input, str(reverse_out), routes[::-1])
+    require(all(quote_result['snapshotRef'] == direct['snapshotRef'] for quote_result in (first, last, forward, reverse)),
+            'CROSS_DEX_SNAPSHOT_CHANGED')
     return dict(forward=forward, reverse=reverse, one_hop=limited,
                 contract_intermediate_amounts=[str(forward_mid), str(reverse_mid)])
 
@@ -566,9 +611,10 @@ def check_exact_out(router, token, case, snapshot, checks):
     return reports
 
 
-def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False):
+def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
+    pancake = case.factory['version'] == 'pancake-v3'
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     if slipstream:
         references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
@@ -578,6 +624,12 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         witnesses = [base_cross_dex_amounts(case, endpoint, forward_amount) for endpoint in case.sources]
         require(witnesses and all(result == witnesses[0] for result in witnesses),
                 'BASE_CROSS_DEX_PROVIDER_DISAGREEMENT')
+        mixed = witnesses[0]
+    elif pancake:
+        reference_sources = quote_sources or case.sources
+        witnesses = [pancake_cross_dex_amounts(case, endpoint) for endpoint in reference_sources]
+        require(witnesses and all(result == witnesses[0] for result in witnesses),
+                'PANCAKE_CROSS_DEX_PROVIDER_DISAGREEMENT')
         mixed = witnesses[0]
     else:
         mixed = None
@@ -678,7 +730,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 (case.new_token, static['token1'], (reverse_input, reverse_mid, reverse_target), mixed_path[::-1]),
             ))
         if mixed is not None:
-            report['cross_dex'] = check_base_cross_dex(router, token, case, forward, mixed)
+            static_token = case.static_pool['token0' if pancake else 'token1']
+            forward_input = str(10**18 if pancake else 10**6)
+            report['cross_dex'] = check_cross_dex(router, token, case, forward, mixed, static_token, forward_input)
+            report['cross_dex']['reference_source_count'] = len(quote_sources or case.sources)
         if restart_owner:
             stop(owner)
             wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)
@@ -719,12 +774,19 @@ if __name__ == '__main__':
                       help='verify quote withdrawal, catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     opts = args.parse_args()
+    quote_sources = None
     if opts.case in ('bsc', 'bsc-v3'):
         primary = CASES['bsc-single-source' if opts.case == 'bsc' else opts.case]
         witness = os.environ.get('XONE_BSC_WITNESS_RPC', '').strip()
         if not witness or witness in primary.sources:
             args.error(f'--case {opts.case} requires a distinct archival XONE_BSC_WITNESS_RPC')
         case = replace(primary, sources=(*primary.sources, witness))
+        if opts.case == 'bsc-v3':
+            quote_witness = os.environ.get('XONE_BSC_QUOTE_WITNESS_RPC', '').strip()
+            if quote_witness:
+                if quote_witness in primary.sources:
+                    args.error('XONE_BSC_QUOTE_WITNESS_RPC must differ from the primary RPC')
+                quote_sources = (*primary.sources, quote_witness)
     else:
         case = CASES[opts.case]
     if opts.capture_directory is not None:
@@ -736,5 +798,5 @@ if __name__ == '__main__':
         workspace = tempfile.TemporaryDirectory(prefix='xone-r02-public-factory-')
     with workspace as output:
         run(Path(output), opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(),
-            case, restart_owner=opts.restart_owner)
+            case, restart_owner=opts.restart_owner, quote_sources=quote_sources)
     print(f'Passed public factory process acceptance for {opts.case}')
