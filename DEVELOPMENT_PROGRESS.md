@@ -30,6 +30,8 @@ Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创�
 
 本轮统一固定块入口通过 14 个池的报价差分。LFJ Liquidity Book v2.1 重放了 4,848 次 getter，与优化前的证明结果逐字节一致。Ethereum Uniswap V3 的双向固定块报价与历史签名成交回放均通过。浏览器核对七条 EVM 链的 12 个已发布样本池和每链一组免地址双向报价，Ethereum 另测二跳和固定输出。Raydium CLMM 的 Token Fee、Bitmap、Seed、Dynamic 四组在本地 PostgreSQL 和 Kafka 下验证了限价单导致的报价撤销与恢复。 [固定块入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [浏览器回归](frontend/test/evm-quote-playground-browser.mjs)
 
+Base Slipstream 动态池通过固定块 `48157126` 的 Parser 重启验收。停止 Parser 后 Router 的免地址报价返回 `503 CHAIN_NOT_READY`。使用原状态目录重启、等待动态目录重验并重新扩容后，Router 在代次 4、journal 游标 6 恢复原报价块的两个方向，ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142` 个最小单位。`test_public_evm_window.py` 的 28 项回归通过。 [重启验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)

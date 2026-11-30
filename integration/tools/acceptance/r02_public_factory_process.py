@@ -364,22 +364,22 @@ def proxy(stack, source, current_height):
     return f'http://127.0.0.1:{server.server_port}'
 
 
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
 def start(stack, service, config, directory, binary):
     path = save_config(directory, config)
     command = [str(binary), '--config', str(path)] if binary else service_command(service, path)
-    log = stack.enter_context((directory / 'service.log').open('w'))
+    log = stack.enter_context((directory / 'service.log').open('a'))
     child = subprocess.Popen(command, cwd=ROOT / service, stdout=log, stderr=subprocess.STDOUT)
-
-    def stop():
-        if child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-
-    stack.callback(stop)
+    stack.callback(stop, child)
     return child
 
 
@@ -566,7 +566,7 @@ def check_exact_out(router, token, case, snapshot, checks):
     return reports
 
 
-def run(out, parser_binary, router_binary, case=CASES['ethereum']):
+def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
@@ -646,11 +646,17 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
         quote_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
         height = admission_tip if case.settlement_heads else case.quote_height
-        options = wait(quote_process, router + '/v1/quote-options', token, lambda state: any(
-            chain['ready'] and chain['snapshotRef']['block']['hash'] == case.quote_hash
-            and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
-            for chain in state.get('chains', []) if chain['chainKey'] == case.chain
-        ), timeout=150)
+        def open_scope(state):
+            return next((chain for chain in state.get('chains', []) if chain['chainKey'] == case.chain), {})
+
+        def ready_on_block(chain):
+            return (
+                chain.get('ready') and chain['snapshotRef']['block']['hash'] == case.quote_hash
+                and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
+            )
+
+        options_url = router + '/v1/quote-options'
+        options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
         forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
         reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], reverse_amount)
         require(forward['snapshotRef'] == reverse['snapshotRef']
@@ -673,6 +679,34 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
             ))
         if mixed is not None:
             report['cross_dex'] = check_base_cross_dex(router, token, case, forward, mixed)
+        if restart_owner:
+            stop(owner)
+            wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)
+            withdrawn = exact_in(router, token, case, case.base_token, case.new_token, case.sell_amount, 1)
+            require(withdrawn['status'] == 503 and withdrawn['body']['error'] == 'CHAIN_NOT_READY',
+                    'FACTORY_QUOTE_SERVED_AFTER_OWNER_SHUTDOWN')
+            owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+            qualified = wait(owner, source_status, token, lambda state:
+                             state.get('catalog', {}).get('ready')
+                             and state['catalog']['anchor']['Hash'] == case.quote_hash
+                             and state['catalog']['pool_count'] >= case.admitted_pool_count,
+                             timeout=240 if slipstream else 150)
+            recovery_generation = qualified['catalog']['fence']['Generation']
+            expanded = ensure_scope(scope_url, token, recovery_generation, pool_ids)
+            recovered = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)),
+                             timeout=240 if slipstream else 150)
+            current = open_scope(recovered)['snapshotRef']
+            require(current == expanded['snapshot_ref'] and set(expanded['pool_ids']) == pool_ids
+                    and current['online_generation'] > forward['snapshotRef']['online_generation']
+                    and current['journal_seq'] > forward['snapshotRef']['journal_seq'],
+                    'FACTORY_RESTART_REUSED_FENCE')
+            restored = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
+            restored_reverse = quote(router, token, case, case.new_token, case.base_token,
+                                     forward_amount, reverse_amount)
+            require(restored['snapshotRef'] == restored_reverse['snapshotRef'] == current,
+                    'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
+            report['restart'] = dict(withdrawn=withdrawn, catalog=qualified['catalog'], scope=expanded,
+                                     forward=restored, reverse=restored_reverse)
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
@@ -681,6 +715,8 @@ if __name__ == '__main__':
     args.add_argument('--case', choices=(*CASES, 'bsc'), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
+    args.add_argument('--restart-owner', action='store_true',
+                      help='verify quote withdrawal, catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     opts = args.parse_args()
     if opts.case in ('bsc', 'bsc-v3'):
@@ -699,5 +735,6 @@ if __name__ == '__main__':
     else:
         workspace = tempfile.TemporaryDirectory(prefix='xone-r02-public-factory-')
     with workspace as output:
-        run(Path(output), opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(), case)
+        run(Path(output), opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(),
+            case, restart_owner=opts.restart_owner)
     print(f'Passed public factory process acceptance for {opts.case}')
