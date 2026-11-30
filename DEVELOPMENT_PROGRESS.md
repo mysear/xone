@@ -1,14 +1,12 @@
 # Xone 开发进度与完成情况
 
-更新：2026-11-30。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新：2026-12-01。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
 状态：`PARTIAL_LOCAL`为部分实现并完成本地验证，`LOCAL_SCOPE_VERIFIED`为注明范围通过本地验收，`NOT_STARTED`为未开始；只有完整设计验收通过才可记为`ACCEPTED`。截至阶段256，26 个工作包完整验收为 0，25 个为 `PARTIAL_LOCAL`，WP22 为 `NOT_STARTED`。生产准入关闭。VERIFIED 报价已通过配置启用的 Cancun 固定块单池本地验收。
 
 第一优先级是首批支持链的区块解析和精确兑换量计算。下单、签名广播与分析功能排在本批验收之后。
-
-每轮在独立临时目录编译和验收。记录结果后，清理该轮生成的二进制、临时测试数据、报告、日志及 Docker 容器、卷和镜像，删掉经验证无用的代码，再核对提交范围、提交并推送。复验仍需的固定输入属于源码验收材料。正在运行的预览或长时恢复演练使用各自的工作目录，结束后再清理。
 
 <a id="chain-parsing-and-quotes-2026-11-30"></a>
 
@@ -122,13 +120,17 @@ Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时
 
 五条首发链的 Uniswap V3 公网报价验收调用各链部署的 QuoterV2，核对末块哈希与工厂，再对照常规 Router 的两个方向和两种报价模式。Polygon PoS `98199618–98199624` 的 6 个提交、Avalanche C-Chain `101767018–101767023` 的 3 个结算提交、Base `64069571–64069575`、Arbitrum One `528716294–528716298` 和 OP Mainnet `160202759–160202763` 的各 4 个提交均通过。五个窗口的优化模式离线报告均与现场报告逐字节一致。 [验收入口](integration/tools/acceptance/public_evm_window.py)
 
+Orca 与 Raydium CLMM 的 ExactOut 专项验收分别通过 113 和 319 次 Rust 测试执行，各通过 155 项 Chromium 检查。两轮均使用外置 Cargo 构建目录，结束后已清理临时产物。全量隔离检查的 Go Parser、Rust Parser 和 Protobuf 已通过。Router 首跑缺少固定版本的 Node 依赖，补齐后 `ordered_v2` 的 6 项定向复跑通过，9 项依赖独立矿工银行的测试按原配置忽略。完整 Router 门禁仍待复跑。 [Orca 验收](integration/tools/acceptance/validate_orca_exact_out.py) · [Raydium CLMM 验收](integration/tools/acceptance/validate_rayclmm_exact_out.py)
+
+Uniswap V3 和 Pancake V3 的 ExactOut 专项从隔离检出完整通过。原合约回放按仓库相对路径校验 388 份已加载文件的摘要，并逐项比较报价金额、池状态和交易回执。52 次 Rust 测试执行、155 项 Chromium 检查，以及普通和优化模式各 14 项证据校验通过。验收结束后已清理编译产物和报告。 [原合约回放](integration/tools/acceptance/verify_v3_exact_out.py)
+
 ### 首批链迭代目标
 
 1. 补齐真实数据和状态证明。Solana 使用同一源的 Yellowstone 完整区块与账户流和 RPC，复验原生冻结 Bank 与断线补洞。EVM 恢复 R01／R03 原索引及 Avalanche 原封存输入，补齐 BSC Pancake V3 LM 切换前后两个固定高度的账户和存储证明。
 2. 按首批链配置逐链、逐协议版本复验连续解析。核对区块与回执、状态更新、动态池发现和多 DEX 入图，覆盖分叉撤回、缺块和独立故障域的恢复。报价在状态不足时暂停，在补齐后恢复。
 3. 用常规 Parser、Router 和前端复验各版本的免地址正反向 ExactIn、适配器声明的 ExactOut、实际候选池、可用跳数和取整。金额与固定块的原协议结果逐项核对。完成本阶段后进入下单验收。
 
-每轮在隔离目录运行验证，清理本轮编译文件、测试临时文件、报告、日志和新建 Docker 资源，再提交并推送该轮代码。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
+每轮在独立临时目录编译和验收。记录结果后，清理该轮生成的二进制、临时测试数据、报告、日志及 Docker 容器、卷和镜像，删掉经验证无用的代码，再核对提交范围、提交并推送。复验仍需的固定输入属于源码验收材料。正在运行的预览或长时恢复演练使用各自的工作目录，结束后再清理。 [采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
 Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
 

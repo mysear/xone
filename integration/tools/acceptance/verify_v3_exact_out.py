@@ -7,9 +7,34 @@ OUT=ROOT/'integration/artifacts/local/v3-exact-out-original-20261114.json'
 CORPUS=ROOT/'integration/test/contracts/v3-exact-out.json'
 HELPER=ROOT/'integration/tools/reference/v3-exact-out/Reference.sol'
 GENERATOR=ROOT/'integration/tools/acceptance/v3_exact_out_reference.cjs'
+
+
+def checked_dependencies(evidence):
+    generator = GENERATOR.relative_to(ROOT)
+    runtime_dirs = tuple(
+        Path('integration/.runtime') / name / 'node_modules'
+        for name in ('stable-reference', 'v3-sdk-oracle')
+    )
+    dependencies = {}
+    for entry in evidence['loadedDependencies']:
+        path = Path(entry['path'])
+        _, marker, suffix = path.as_posix().rpartition('/integration/')
+        relative = Path('integration') / suffix
+        require(path.is_absolute() and marker and '..' not in path.parts,
+                'invalid loaded dependency path')
+        require(relative == generator or any(directory in relative.parents for directory in runtime_dirs),
+                'unexpected loaded dependency path')
+        key = relative.as_posix()
+        require(key not in dependencies, 'duplicate loaded dependency path')
+        require(sha(ROOT / relative) == entry['sha256'], 'loaded runtime/reference dependency changed')
+        dependencies[key] = entry['sha256']
+    require(generator.as_posix() in dependencies, 'missing reference generator dependency')
+    return dependencies
+
+
 def verify(corpus=None,reexecute=False):
  d=json.loads(CORPUS.read_bytes())if corpus is None else corpus;e=json.loads(OUT.read_bytes());require(d['source_sha256']==sha(OUT),'original contract evidence digest');require(e['generator_sha256']==sha(GENERATOR)and e['helper_sha256']==sha(HELPER),'reference source changed');require(e['source_pins_sha256']==sha(ROOT/'integration/tools/reference/v3-exact-out/source-pins.json'),'official source pins changed');require(e['chainId']==31337,'actual local EVM chain identity')
- for item in e['loadedDependencies']:require(sha(item['path'])==item['sha256'],'loaded runtime/reference dependency changed')
+ expected_dependencies = checked_dependencies(e)
  require(len(d['cases'])==len(e['cases'])==96 and len(d['sequences'])==2 and len(d['paths'])==4 and len(d['grids'])==2,'original scope denominator')
  require(d['caller']==e['caller']and d['recipient']==e['recipient'],'declared callback payer/recipient')
  for address,c in e['codes'].items():require(c['sha256']==__import__('hashlib').sha256(bytes.fromhex(c['code'][2:])).hexdigest()and c['bytes']==len(c['code'][2:])//2,'actual deployed code digest')
@@ -51,6 +76,9 @@ def verify(corpus=None,reexecute=False):
    log=Path(directory)/'replay.log'
    with log.open('w')as output:r=subprocess.run(['node',str(GENERATOR),'--output-dir',directory],cwd=ROOT,stdout=output,stderr=subprocess.STDOUT)
    require(r.returncode==0,'original EVM replay process failed: '+log.read_text(errors='replace')[-1500:]);fresh=json.loads((Path(directory)/'original.json').read_bytes())
+   require(checked_dependencies(fresh) == expected_dependencies, 'fresh loaded dependencies differ')
+   fresh.pop('loadedDependencies')
+   e.pop('loadedDependencies')
    # Every observable field and receipt is deterministic in the pinned EVM.
    require(fresh==e,'fresh original contract execution differs')
  return dict(passed=True,cases=96,fulfilled=80,rejected=16,real_max_input_revert_controls=80,sequences=2,two_hop_paths=4,fee_tier_grids=2,reexecuted=reexecute,projection='pricing-state-only; all original observable ledgers retained in evidence',unsignedBuilt=False,publicTransactionsSubmitted=False,productionReady=False)

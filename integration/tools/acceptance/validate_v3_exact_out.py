@@ -4,6 +4,7 @@ from pathlib import Path
 import json,os,re,secrets,subprocess,sys,time
 from validate_quote_execution import configure_frontend_harness, exact_out_catalog_counts, fingerprint
 from validate_rayclmm_exact_out import inputs as prior_inputs
+from verify_v3_exact_out import checked_dependencies
 from weighted_evidence import ROOT,OUT,sha,write_result
 TARGET=OUT/'core-v3-exact-out-validation-20261114.json'
 TOOLS=['integration/tools/acceptance/validate_v3_exact_out.py','integration/tools/acceptance/v3_exact_out_reference.cjs','integration/tools/acceptance/verify_v3_exact_out.py','integration/tools/acceptance/verify_v3_exact_out_api.py','integration/tools/acceptance/tests/test_v3_exact_out_reference.py','integration/tools/reference/v3-exact-out/Reference.sol','integration/tools/reference/v3-exact-out/source-pins.json','integration/tools/reference/v3-exact-out/README.md','integration/test/contracts/v3-exact-out.json','dex-router/test/contracts/v3-exact-out.json','integration/artifacts/local/v3-exact-out-original-20261114.json','integration/tools/reference/v3-sdk/package.json','integration/tools/reference/v3-sdk/package-lock.json','integration/tools/reference/pancake-v3-lm/source-metadata.json','integration/.runtime/stable-reference/package.json','integration/.runtime/stable-reference/package-lock.json']
@@ -17,7 +18,7 @@ def inputs():
    if path.is_file()and 'node_modules'not in path.relative_to(base).parts and path.suffix in ['.js','.json','.node']:paths.append(str(path.relative_to(ROOT)))
  r.update({p:sha(ROOT/p)for p in paths})
  observed=json.loads((OUT/'v3-exact-out-original-20261114.json').read_bytes())
- for item in observed['loadedDependencies']:r[item['path']]=sha(item['path'])
+ r.update(checked_dependencies(observed))
  return r
 
 def main():
