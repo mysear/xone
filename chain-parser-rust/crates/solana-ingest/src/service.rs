@@ -243,7 +243,19 @@ impl Parser {
             return Err(err("STREAM_RECOVERY_OWNS_CHAIN"));
         }
         self.recover_revocation(chain).await?;
+        let finalized_floor = if chain.confirmation_tag == "finalized" {
+            self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?
+                .previous()
+                .map(|reference| reference.block.number_or_slot)
+        } else {
+            None
+        };
         let check_freshness = |snapshot: &Snapshot| {
+            if finalized_floor.is_some_and(|slot| snapshot.reference.block.number_or_slot < slot) {
+                return Err(err("FINALIZED_BASELINE_REGRESSION"));
+            }
             let timestamp = snapshot.reference.block.timestamp_ms;
             let now = now_ms();
             if timestamp > now.saturating_add(30_000)

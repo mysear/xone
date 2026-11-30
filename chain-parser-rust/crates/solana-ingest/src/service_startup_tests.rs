@@ -417,6 +417,47 @@ async fn head_first_skips_stale_rpc_baselines_and_rejects_all_stale() {
 }
 
 #[tokio::test]
+async fn finalized_refresh_skips_fresh_but_regressed_provider_slots() {
+    let (mut chain, primary, primary_task) = provider("finalized-refresh", 1, 70).await;
+    let (backup_chain, backup, backup_task) = provider("finalized-refresh", 0, 72).await;
+    assert_eq!(chain.confirmation_tag, "finalized");
+    chain.rpc_urls.extend(backup_chain.rpc_urls);
+    backup.slot.store(101, Ordering::Release);
+    let (cfg, path) = configuration(vec![chain.clone()]);
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    assert_eq!(
+        parser
+            .current(&chain.key)
+            .unwrap()
+            .reference
+            .block
+            .number_or_slot,
+        101
+    );
+
+    primary.fault.store(0, Ordering::Release);
+    backup.slot.store(103, Ordering::Release);
+    parser.tick().await;
+    let current = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(current.block.number_or_slot, 103);
+    assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 1);
+    assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 2);
+
+    backup.slot.store(101, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_REGRESSION"
+    );
+    assert_eq!(parser.current(&chain.key).unwrap().reference, current);
+    parser.close().await;
+    primary_task.abort();
+    backup_task.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn rust_all_failed_startup_returns_first_source_error_and_never_becomes_ready() {
     let (a, _, a_task) = provider("a", 1, 70).await;
     let (b, _, b_task) = provider("b", 2, 72).await;

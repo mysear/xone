@@ -448,7 +448,10 @@ impl Observer {
             }
             let skipped = (p.identity.slot + 1..id.slot).collect::<Vec<_>>();
             self.gc_manifests()?;
-            for request in requests.iter().filter(|r| r.from_slot.is_none_or(|from| id.slot >= from)) {
+            for request in requests
+                .iter()
+                .filter(|r| r.from_slot.is_none_or(|from| id.slot >= from))
+            {
                 let m = BankManifest {
                     version: 2,
                     chain_key: self.config.chain_key.clone(),
@@ -543,7 +546,10 @@ impl Observer {
         // of write versions across receiver connections.
         for request in &requests {
             for bank in self.banks.values() {
-                if request.from_slot.is_some_and(|from| bank.identity.slot < from) {
+                if request
+                    .from_slot
+                    .is_some_and(|from| bank.identity.slot < from)
+                {
                     continue;
                 }
                 let Some(parent) = bank

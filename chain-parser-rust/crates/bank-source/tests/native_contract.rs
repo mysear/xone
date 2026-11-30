@@ -128,7 +128,9 @@ fn replay_request_exports_from_the_requested_slot_with_its_original_parent() {
         .find(|m| m.session_id == "replay" && m.bank.slot == 12)
         .unwrap();
     assert_eq!(requested.parent.slot, 11);
-    assert!(exports.iter().any(|m| m.session_id == "replay" && m.bank.slot == 13));
+    assert!(exports
+        .iter()
+        .any(|m| m.session_id == "replay" && m.bank.slot == 13));
 }
 
 #[test]

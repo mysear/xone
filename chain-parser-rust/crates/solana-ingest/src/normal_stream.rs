@@ -102,7 +102,8 @@ mod registration_tests {
 
     #[test]
     fn failed_request_rename_cleans_temporary_file() {
-        let directory = std::env::temp_dir().join(format!("xone-request-rename-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("xone-request-rename-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("session.request");
         std::fs::create_dir(&path).unwrap();
