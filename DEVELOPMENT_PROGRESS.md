@@ -80,6 +80,8 @@ OP Mainnet 在固定块 `160079821` 将 Velodrome V2 volatile 和动态发现的
 
 OP Mainnet 的 Velodrome V2 volatile 与 Uniswap V3、Base 的 Aerodrome V2 volatile 与 Uniswap V3 均通过免地址双向两跳 ExactOut。目标沿用各自 ExactIn 输出。OP 所需输入为 `999` 和 `6022795364577102`，Base 为 `999999` 和 `19415568475437693852465`，均按最小单位计。两家 RPC 逐跳核对 QuoterV2 输出及 volatile 池的 `getAmountOut` 边界，少一个输入单位时未达到该跳目标。8 项 Rust 路由与费率取整回归及 BSC 两跳 ExactOut 联验通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+OP Mainnet 的 Velodrome V2 stable 在固定块 `109523217` 通过双向免地址 ExactIn。输入各为 `10^18` 个最小单位时，输出 `906474983093352222` 和 `1081148563722787371`，与两家公开 RPC 调用原池 `getAmountOut` 的结果一致。Parser 将 stable 池与动态发现的 volatile 池发布到同一快照，重启后在代次 4 再次返回相同结果。28 项 Python 窗口回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 Avalanche LFJ Liquidity Book v2.1 接入在线和历史目录的 `LBPairCreated` 解码。创建块 `29154475` 的 WAVAX/USDC 池由 QuickNode 和 Avalanche 官方 RPC 分别通过发现、准入与重启重验，两次状态摘要均为 `0x235ada08040bf0c13bf50a64d0f59a67b751c5ff3fe3c58dd503061ec861f903`。准入检查工厂登记的 bin step、路由开关、代币代码摘要及克隆的实现和参数。创建块储备为零，同一池获得流动性后的免地址双向报价仍待连续区块联验。 [主网目录验收](chain-parser-go/internal/service/catalog_runtime_public_test.go)
 
 Avalanche LFJ 目录在官方归档 RPC 上继续重验池从空储备到双侧有流动性的状态。固定块 `29155735` 的 121 个非空 bin 均校验通过，状态摘要为 `0x3137bcb1c2fc9a58c39cf33679cd70675b7d4faf0a8bb615243cadf01be57c2c`。按 bin ID 区间并行遍历，并核对区间边界和每个 bin 的反向链接。QuickNode 对同一流动性块的目录重验返回 HTTP 429。两家 RPC 的原合约对双向 ExactIn 和 ExactOut 返回一致，公开 RPC 直连的常规 Parser 启动仍有超时。

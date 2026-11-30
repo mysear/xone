@@ -734,6 +734,38 @@ def pool_amount_out(call, pool, amount, sell):
     return int(result, 16)
 
 
+def stable_pool_reference(case, endpoint):
+    pool = case.static_pool
+    tag = hex(case.quote_height)
+    amount = 10**18
+
+    def call(to, data):
+        return rpc(endpoint, 'eth_call', [dict(to=to, data=data), tag])
+
+    def check_block():
+        block = rpc(endpoint, 'eth_getBlockByNumber', [tag, False])
+        require(block['number'] == tag and block['hash'] == case.quote_hash,
+                'STABLE_POOL_BLOCK_CHANGED')
+
+    check_block()
+    amounts = tuple(pool_amount_out(call, pool['id'], amount, sell)
+                    for sell in (pool['token0'], pool['token1']))
+    require(all(out > 0 for out in amounts), 'STABLE_POOL_EMPTY_QUOTE')
+    check_block()
+    return tuple(map(str, (amount, *amounts)))
+
+
+def check_stable_pool_quotes(router, token, case, snapshot, reference):
+    pool = case.static_pool
+    amount, forward_out, reverse_out = reference
+    path = [pool['id']]
+    forward = quote(router, token, case, pool['token0'], pool['token1'], amount, forward_out, path)
+    reverse = quote(router, token, case, pool['token1'], pool['token0'], amount, reverse_out, path)
+    require(forward['snapshotRef'] == reverse['snapshotRef'] == snapshot,
+            'STABLE_POOL_SNAPSHOT_CHANGED')
+    return dict(forward=forward, reverse=reverse)
+
+
 def volatile_required_input(call, pool, output, sell):
     reserves = call(pool['id'], '0x0902f1ac')
     require(isinstance(reserves, str) and len(reserves) == 194, 'VOLATILE_POOL_RESERVES')
@@ -1154,6 +1186,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         static_token = (pair - {case.base_token}).pop()
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     reference_sources = quote_sources or case.sources
+    stable_reference = None
+    if case.static_pool['protocol'] == 'velodrome-v2-stable':
+        stable_reference = checked_reference(case, reference_sources, stable_pool_reference)
     mixed_exact_out = None
     successors = []
     if case.lfj_quote_inputs:
@@ -1391,6 +1426,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
                       forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal',
                       rpc_source_count=len(case.sources))
+        if stable_reference is not None:
+            report['stable_pool_quotes'] = check_stable_pool_quotes(
+                router, token, case, forward['snapshotRef'], stable_reference,
+            )
         if slipstream:
             direct_path = [case.new_pool]
             report['exact_out'] = check_exact_out(router, token, case, forward['snapshotRef'], (
@@ -1416,6 +1455,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             require(restored['snapshotRef'] == restored_reverse['snapshotRef'] == current,
                     'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
             report['restart'] = dict(recovery, forward=restored, reverse=restored_reverse)
+            if stable_reference is not None:
+                report['restart']['stable_pool_quotes'] = check_stable_pool_quotes(
+                    router, token, case, current, stable_reference,
+                )
             if mixed is not None:
                 report['restart']['cross_dex'] = check_cross_dex(
                     router, token, case, current, mixed, static_token, restored['grossBuyAmount'],
