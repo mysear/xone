@@ -64,6 +64,8 @@ BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 R
 
 BSC 在线 Parser 可通过 `parlia_finality` 固定信任锚，验证替换后的签名窗口，并从已签名最终化的高度读取和发布池状态。三家 RPC 核对了锚块 `136535000`。PublicNode 与 NodeReal 的正常进程联测发布 PancakeSwap V2 基线 `136536600`，再推进到 `136536604`，包含 4 个连续提交。回退证据后基线接口返回 503，恢复有效证据后重新发布，重启后仍在 `136536604`。续采工具使用 NodeReal 自动推进签名最终化头，从 `136539067` 到 `136539162`。错误锚被拒绝，现有证据文件字节不变。单窗上限为 4,096 个区块头，跨信任锚轮换和生产故障域仍待验收。[配置与重载](integration/README.md#bsc-parlia-finality)
 
+BSC Parlia 离线验证器已通过主网信任锚轮换 `136535000 → 136536000`。三家 RPC 的锚块哈希一致。旧窗口保持签名最终性，新窗口覆盖旧窗口的最终化头并验证 179 份聚合签名，最终化到 `136537178`。逆向轮换、未最终化的锚和旧最终化头冲突均被拒绝。轮换后的在线 Parser 和 Router 报价恢复仍待联验。[轮换命令](integration/README.md#bsc-parlia-finality)
+
 BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136530650` 各连续发布 4 个提交。正常 Router 消费 Go Parser 的 HTTP journal，在末块返回 USDT 与 WBNB 的双向免地址固定输入报价。报价绑定同一快照，用第二来源核对储备，再按协议整数公式核对金额。第一个窗口保留数据的离线复验报告逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)

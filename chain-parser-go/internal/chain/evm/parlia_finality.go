@@ -78,6 +78,19 @@ func (window ParliaWindow) CoversFinalizedReference(block domain.BlockRef) bool 
 	return block.ChainKey == "evm:56" && block.Number <= window.Finalized.Height && window.references[block.Number] == block
 }
 
+// ValidateParliaAnchorRotation links two signature-verified windows. The old
+// window must finalize the new anchor, and the new window must preserve the
+// full block reference at the old finality floor.
+func ValidateParliaAnchorRotation(previous, next ParliaWindow) error {
+	if next.Anchor.Height <= previous.Anchor.Height || !previous.CoversFinalized(next.Anchor.Height, next.Anchor.Hash) {
+		return errors.New("PARLIA_ROTATION_ANCHOR_NOT_FINALIZED")
+	}
+	if !next.CoversFinalizedReference(previous.FinalizedReference()) {
+		return errors.New("PARLIA_ROTATION_FINALITY_CONFLICT")
+	}
+	return nil
+}
+
 func readParliaCommittee(extra []byte) (parliaCommittee, []byte, error) {
 	var committee parliaCommittee
 	if len(extra) < 2 {

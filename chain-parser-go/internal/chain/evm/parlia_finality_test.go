@@ -8,6 +8,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	bls "github.com/protolambda/bls12-381-util"
+
+	"xone/chain-parser-go/internal/domain"
 )
 
 func parliaTestCommittee(t *testing.T, start byte) (parliaCommittee, []*bls.SecretKey) {
@@ -37,6 +39,43 @@ func parliaTestCommittee(t *testing.T, start byte) (parliaCommittee, []*bls.Secr
 		t.Fatalf("committee: %v, extra %x", err, remainder)
 	}
 	return committee, signers
+}
+
+func TestParliaAnchorRotationPreservesFinality(t *testing.T) {
+	oldAnchor := ParliaBlock{Height: 1000, Hash: common.Hash{1}}
+	newAnchor := ParliaBlock{Height: 2000, Hash: common.Hash{2}}
+	floor := ParliaBlock{Height: 3001, Hash: common.Hash{3}}
+	anchorRef := domain.BlockRef{ChainKey: "evm:56", Number: newAnchor.Height, Hash: newAnchor.Hash.Hex()}
+	floorRef := domain.BlockRef{ChainKey: "evm:56", Number: floor.Height, Hash: floor.Hash.Hex(), ParentHash: common.Hash{4}.Hex()}
+	old := ParliaWindow{Anchor: oldAnchor, Finalized: floor,
+		references: map[uint64]domain.BlockRef{newAnchor.Height: anchorRef, floor.Height: floorRef}}
+	next := ParliaWindow{Anchor: newAnchor, Finalized: ParliaBlock{Height: 3002, Hash: common.Hash{5}},
+		references: map[uint64]domain.BlockRef{floor.Height: floorRef}}
+	if err := ValidateParliaAnchorRotation(old, next); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []struct {
+		name string
+		edit func(*ParliaWindow)
+		want string
+	}{
+		{"same anchor", func(w *ParliaWindow) { w.Anchor = oldAnchor }, "PARLIA_ROTATION_ANCHOR_NOT_FINALIZED"},
+		{"unrecognized anchor", func(w *ParliaWindow) { w.Anchor.Hash = common.Hash{9} }, "PARLIA_ROTATION_ANCHOR_NOT_FINALIZED"},
+		{"reduced finality", func(w *ParliaWindow) { w.Finalized.Height = floor.Height - 1 }, "PARLIA_ROTATION_FINALITY_CONFLICT"},
+		{"changed floor", func(w *ParliaWindow) {
+			conflict := floorRef
+			conflict.ParentHash = common.Hash{9}.Hex()
+			w.references = map[uint64]domain.BlockRef{floor.Height: conflict}
+		}, "PARLIA_ROTATION_FINALITY_CONFLICT"},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			candidate := next
+			change.edit(&candidate)
+			if err := ValidateParliaAnchorRotation(old, candidate); err == nil || err.Error() != change.want {
+				t.Fatalf("got %v, want %s", err, change.want)
+			}
+		})
+	}
 }
 
 func parliaTestVote(t *testing.T, data *parliaVoteData, mask uint64, signers []*bls.SecretKey) []byte {

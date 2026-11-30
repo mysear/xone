@@ -66,6 +66,8 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 在 `chain-parser-go` 下可用 `go run ./cmd/verify-parlia-window --headers "$proof_file" --anchor "$anchor_hash" --anchor-height "$anchor_height" --refresh-rpc "$rpc_url" --refresh-interval 5s` 从已核对的 epoch 开始续采。命令在替换文件前校验签名和既有最终化头，采集失败时保留上一次有效文件。省略 `--refresh-interval` 执行一次刷新。
 
+轮换信任锚前，先生成新锚对应的签名窗口，再运行 `go run ./cmd/verify-parlia-window --headers "$next_proof" --anchor "$next_anchor" --previous-headers "$previous_proof" --previous-anchor "$previous_anchor"`。旧窗口必须已最终化新锚，新窗口必须覆盖旧窗口最终化头的完整区块引用。验证完成后可用新的 `anchor_hash` 和 `proof_file` 重启 Parser。
+
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 
 可用 `--max-tail-blocks` 和 `--block-stage-workers` 调整本次 owner 的追赶上限和并行 staging 数量。报告记录这两个配置值。在线和离线验收应使用同一次源码构建的 Go owner 与回放工具。
