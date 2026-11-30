@@ -26,6 +26,8 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 七条 EVM 链的固定块浏览器回归覆盖 12 个已发布池、28 份免地址双向单跳 ExactIn 和 ExactOut 报价，以及 Ethereum 双向两跳。测试核对池表、报价所用池与代币路径、完整快照引用、页面区块号及 Router 的跳数上限。 [浏览器复验](frontend/README.md#七链固定区块联调)
 
+Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `475923706` 的 USDT ↔ USDC 两跳均通过 Chrome 复验。两个方向、两种模式共 8 份免地址报价与相同快照的 API 验收结果一致。两跳用例的四种报价均验证了限制一跳时的提示。两个区块头由 PublicNode 独立复核。 [主网浏览器复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
 本地 Agave → Yellowstone → Parser → Router 已通过 Raydium CPMM 联验。初次同步 slot 1–3，账户写入发生在 slot 35，断线后从 slot 49 回放并补齐至 slot 62，同账本重启后在 slot 146 恢复解析。初次同步、回放、重启三阶段共 12 份免地址报价逐项绑定 Parser 的已提交日志。输入 1,000 时，双向 ExactIn 输出为 1,816 和 473。目标输出 100 时，双向 ExactOut 所需输入为 52 和 204，均为最小单位。停机期间四种报价均返回 `503 CHAIN_NOT_READY`。另有 36 项正常流和 CPMM 解析测试及 Clippy 通过。 [复验命令](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
 
 受控 Yellowstone gRPC 通过常规 Parser 和 Router 发布同币对的 Raydium CPMM Creator 与 Orca Whirlpools。完整区块抵达后，Parser 等到 finalized 通知才发布两个池。Router 的报价选项显示两池均支持免地址双向 ExactIn 和 ExactOut。正向选择 Raydium，输入 1,000 时输出 1,816，目标输出 100 时所需输入为 52。反向选择 Orca，对应金额为 996 和 102。两池及四份报价绑定同一 finalized Bank 快照。常规流测试 19 项、CPMM 解析测试 18 项、单独运行的双池报价联验 1 项通过。真实本地验证节点联验本轮跳过。 [双池回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs) · [复验命令](chain-parser-rust/docs/normal-yellowstone-recovery.md#reproducible-checks-and-scope-of-evidence)

@@ -47,6 +47,8 @@ python3.11 -B "$tool" live-quote --catalog "$catalog" --bank-directory "$bank_di
 
 使用 `--cross-dex both` 可将 CLMM 与 Orca 同时入图。两个方向和两种报价模式均校验 `quality.candidatePoolIds` 覆盖三个池，并核对最终选择的两跳池顺序。
 
+启动本地前端后，给 `live-quote` 添加 `--browser-check` 可用 Chrome 复验同一 finalized 快照的池表、池路径、金额和双向免地址请求。与 `--cross-dex both` 一起使用时，还会验证一跳限制在两个方向和两种报价模式下的页面提示。Node 可通过 `PLAYWRIGHT_MODULE` 加载 Playwright。
+
 添加 `--refresh-count N` 可让同一个 Parser 进程等待指定次数的定时 HTTP RPC 刷新，并在每个新快照校验报价、在线代次、journal 游标与 writer epoch。`--verify-refresh` 等同于 `--refresh-count 2`。两种写法均可与重启和独立区块头复验一起使用。
 
 添加 `--restart-parser --witness-endpoint https://solana-rpc.publicnode.com` 可复验 Parser 停机撤回和原状态目录重启。这两个参数可与 `--cross-dex` 一起使用。停机期间，Router 对两个方向的 ExactIn 和 ExactOut 均返回 `503 CHAIN_NOT_READY`，重启后在更晚的 finalized slot 恢复同范围双向报价。第二家 RPC 核对停机前与恢复后的区块哈希、父块哈希和区块时间。

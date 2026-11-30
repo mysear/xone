@@ -625,7 +625,7 @@ def live_block_witness(snapshot, endpoint):
 
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
-                   refresh_count=0, restart_parser=False, witness_endpoint=None):
+                   refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
@@ -653,6 +653,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         configs['router']['routing']['max_state_age_ms'] = 120000
         if cross_dex:
             configs['router']['routing']['max_hops'] = 2
+        if browser_check:
+            configs['router']['api']['cors_allowed_origins'] = ['http://127.0.0.1:5173']
         children = {}
         commands = {}
         for alias, binary in (('parser', parser_bin), ('router', router_bin)):
@@ -732,6 +734,17 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             require(all(current[key] > previous[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
                     'live-parser-restart-fence')
             result['recovered'] = recovered
+            latest = recovered
+        if browser_check:
+            browser_input = dict(router=router_url, token=token, chain=CHAIN, pools=latest['pools'],
+                                 markets=latest['quotes'], snapshot=latest['snapshot'],
+                                 hops=2 if cross_dex else 1)
+            subprocess.run(
+                ['node', str(ROOT / 'frontend/test/solana-live-quotes-browser.mjs')],
+                input=json.dumps(browser_input), text=True, stdout=subprocess.DEVNULL,
+                check=True, timeout=90,
+            )
+            result['browser_quotes_verified'] = True
         return result
 
 
@@ -751,6 +764,7 @@ def main():
     refresh.add_argument('--refresh-count', type=int, help='number of finalized RPC refreshes to verify')
     live.set_defaults(refresh_count=0)
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
+    live.add_argument('--browser-check', action='store_true', help='also verify quotes using Chrome at the local frontend')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
@@ -766,7 +780,7 @@ def main():
         report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
                                 cross_dex=args.cross_dex, refresh_count=args.refresh_count,
                                 restart_parser=args.restart_parser,
-                                witness_endpoint=args.witness_endpoint, **bank_inputs)
+                                witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
         print(json.dumps(report, indent=2))
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
