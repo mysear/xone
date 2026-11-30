@@ -106,6 +106,32 @@ fn frozen_native_bank_can_be_rematerialized_for_a_new_receipt_session() {
 }
 
 #[test]
+fn replay_request_exports_from_the_requested_slot_with_its_original_parent() {
+    let dir = Temp::new();
+    let mut observer = observer(&dir.0);
+    for slot in 10..=12 {
+        observer.observe(write(slot)).unwrap();
+        frozen(&mut observer, slot);
+    }
+    request(&dir.0, "replay");
+    let path = dir.0.join("replay.request");
+    let mut registration: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    registration["from_slot"] = json!(12);
+    std::fs::write(path, registration.to_string()).unwrap();
+
+    observer.observe(write(13)).unwrap();
+    let exports = frozen(&mut observer, 13);
+    assert!(!dir.0.join("replay-11-11.json").exists());
+    let requested = exports
+        .iter()
+        .find(|m| m.session_id == "replay" && m.bank.slot == 12)
+        .unwrap();
+    assert_eq!(requested.parent.slot, 11);
+    assert!(exports.iter().any(|m| m.session_id == "replay" && m.bank.slot == 13));
+}
+
+#[test]
 fn frozen_baseline_without_observed_parent_is_never_reattested_as_a_transition() {
     let dir = Temp::new();
     let mut o = observer(&dir.0);

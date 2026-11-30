@@ -58,13 +58,17 @@ impl SourceRegistration {
         chain: &Chain,
         cfg: &YellowstoneConfig,
         session: &str,
+        from_slot: Option<u64>,
     ) -> Result<Self> {
         let catalog = AdmittedCatalog::load(&parser.config.resolve(&cfg.catalog_file), chain, cfg)?;
         let directory = parser.config.resolve(&cfg.manifest_directory);
         std::fs::create_dir_all(&directory).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
         let admitted = parser.validate_admitted_catalog(chain, &catalog)?;
         let target = parser.scope_target(chain, &admitted)?;
-        let body = json!({"version":1,"chain_key":chain.key,"genesis_hash":chain.genesis_hash,"source_id":cfg.source_id,"session_id":session,"catalog_identity":catalog.identity()?,"catalog_revision":catalog.revision,"scope_accounts":crate::rpc::required_scope(&target)?,"expires_ms":0});
+        let mut body = json!({"version":1,"chain_key":chain.key,"genesis_hash":chain.genesis_hash,"source_id":cfg.source_id,"session_id":session,"catalog_identity":catalog.identity()?,"catalog_revision":catalog.revision,"scope_accounts":crate::rpc::required_scope(&target)?,"expires_ms":0});
+        if let Some(slot) = from_slot {
+            body["from_slot"] = json!(slot);
+        }
         let mut result = Self {
             path: directory.join(format!("{session}.request")),
             body,
@@ -88,8 +92,38 @@ impl SourceRegistration {
 impl Drop for SourceRegistration {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("request.tmp"));
     }
 }
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn failed_request_rename_cleans_temporary_file() {
+        let directory = std::env::temp_dir().join(format!("xone-request-rename-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("session.request");
+        std::fs::create_dir(&path).unwrap();
+        let mut registration = SourceRegistration {
+            path: path.clone(),
+            body: json!({"expires_ms": 0}),
+            ttl: 1000,
+        };
+
+        let result = registration.refresh();
+        let temporary = path.with_extension("request.tmp");
+        let wrote_temporary_file = temporary.is_file();
+        drop(registration);
+        let removed_temporary_file = !temporary.exists();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert_eq!(result.unwrap_err().0, "NATIVE_SOURCE_REQUEST_IO");
+        assert!(wrote_temporary_file && removed_temporary_file);
+    }
+}
+
 impl Parser {
     pub fn stream_status(&self, chain: &str) -> Result<StreamStatus> {
         self.stream_statuses
@@ -298,7 +332,7 @@ impl Parser {
         let writer = StreamWalWriter::open(wal, cfg.wal_ack_timeout_ms)?;
         let mut rotation = None;
         let result = async {
-            let mut native_request=SourceRegistration::open(self,chain,cfg,&session_id)?;
+            let mut native_request = SourceRegistration::open(self, chain, cfg, &session_id, from)?;
             let token = read_optional_token(self, cfg)?;
             let transport = TransportConfig {
                 endpoint: cfg.endpoint.clone(),

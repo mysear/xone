@@ -174,6 +174,8 @@ pub struct SessionRequest {
     pub catalog_identity: String,
     pub catalog_revision: u64,
     pub scope_accounts: Vec<String>,
+    #[serde(default)]
+    pub from_slot: Option<u64>,
     pub expires_ms: u64,
 }
 #[derive(Clone)]
@@ -446,7 +448,7 @@ impl Observer {
             }
             let skipped = (p.identity.slot + 1..id.slot).collect::<Vec<_>>();
             self.gc_manifests()?;
-            for request in &requests {
+            for request in requests.iter().filter(|r| r.from_slot.is_none_or(|from| id.slot >= from)) {
                 let m = BankManifest {
                     version: 2,
                     chain_key: self.config.chain_key.clone(),
@@ -541,6 +543,9 @@ impl Observer {
         // of write versions across receiver connections.
         for request in &requests {
             for bank in self.banks.values() {
+                if request.from_slot.is_some_and(|from| bank.identity.slot < from) {
+                    continue;
+                }
                 let Some(parent) = bank
                     .identity
                     .parent_bank_id

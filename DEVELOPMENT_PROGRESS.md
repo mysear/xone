@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新：2026-11-29。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新：2026-11-30。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -21,6 +21,8 @@
 | Solana | Raydium CPMM/CLMM 和 Orca 的公开账户与原程序样本 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、历史 Bank 复验、常规 Parser 发布与 Router 报价验收 |
 
 七条 EVM 链均有代表性主网窗口通过双源解析、动态池发现、两种 DEX 入图、Parser 重启恢复和重启后逐块免地址双向两跳 ExactIn 与 ExactOut。完整验收仍需扩展到各协议版本、连续生产数据和独立故障域。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
+
+Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过连续冻结 Bank、账户写入、断线补洞及同账本重启。修复后，Parser 将回放起始 slot 写入注册请求，导出器从该 slot 起生成证明并沿用原父 Bank。实测请求从 slot 49 回放，服务端最早保留 slot 45，WAL 代次 2，最终状态为 `LIVE` 且 `replay_sufficient=true`。另外通过 15 项 Bank 证明测试、57 项 Parser 单测、18 项 Yellowstone 正常流测试和 10 项传输测试。主网三个协议组合仍待历史 Bank 与 Router 联验。 [部署与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 

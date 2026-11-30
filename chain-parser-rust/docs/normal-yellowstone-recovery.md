@@ -40,6 +40,11 @@ Native manifest V2 also contains the complete synchronous notifier write set.
 The pinned provider's full block deduplicates accounts to their final version;
 the assembler admits the native observations as separate authority evidence,
 without inventing received gRPC frames or weakening its write-count barrier.
+For a retained replay, the Parser includes the requested `from_slot` in the
+native session request. The exporter emits manifests for banks at or above that
+slot and includes the original parent state in each manifest. Requests without
+`from_slot` retain the original scan of available transitions. Roll out the
+exporter with support for `from_slot` before enabling the updated Parser.
 The consumer independently checks dependency coverage, final fingerprints,
 source/session, parent ancestry, transaction assembly and finalized barrier.
 
