@@ -21,7 +21,8 @@ for project in ['chain-parser-go','chain-parser-rust','dex-router','common/proto
  for p in sorted(files):h.update(str(p.relative_to(R)).encode());h.update(p.read_bytes())
 assert h.hexdigest()==v['source_tree_sha256'],'source changed after verification'
 diff=load(O/'rayclmm-differential.json');proc=load(O/'rayclmm-three-service-smoke.json');gold=load(O/'rayclmm-golden-generation.json');review=load(O/'rayclmm-review.json')
-assert diff['case_count']==480 and diff['sequence_count']==12 and diff['sequence_steps']==96 and len(proc['checks'])==19
+assert diff['case_count']==480 and diff['sequence_count']==12 and diff['sequence_steps']==96 and len(proc['checks'])==20
+assert 'address-free-bidirectional-exact-out-matches-native-before-and-after-fee-change-and-router-restart' in proc['checks']
 assert 'sequential-finalized-config-fee-change-updates-both-replica-state-and-native-matched-amounts' in proc['checks']
 assert proc['tool_sha256']==hashlib.sha256((R/'integration/tools/acceptance/rayclmm_smoke.py').read_bytes()).hexdigest()
 assert diff['tool_sha256']==hashlib.sha256((R/'integration/tools/acceptance/rayclmm_differential.py').read_bytes()).hexdigest()
@@ -38,6 +39,6 @@ for path,digest in gold['harness_files'].items():assert hashlib.sha256((R/path).
 assert hashlib.sha256((R/'integration/test/solana/rayclmm-base.json').read_bytes()).hexdigest()==gold['fixture_sha256']
 for project in ['integration','chain-parser-go','chain-parser-rust','dex-router']:
  assert hashlib.sha256((R/project/'test/contracts/rayclmm-tickmath.json').read_bytes()).hexdigest()==gold['tick_vectors_sha256']
-final={'passed':True,'source_matches_fresh_verification':True,'source_tree_sha256':h.hexdigest(),'fresh_scope_reports':names,'rayclmm_cases':480,'successful_cases':320,'reverted_cases':160,'shared_sequences':12,'sequence_steps':96,'shared_allocation_sequences':8,'shared_allocation_steps':64,'tickmath_vectors':2053,'exhaustive_ticks':887273,'original_source_files':225,'retained_archives_and_sources_reverified':True,'process_checks':19,'actual_config_fee_change_verified':True,'review_stages_closed':True,'production_ready':False,'full_work_packages_accepted':0,'measured_at_unix_ms':int(time.time()*1000)}
+final={'passed':True,'source_matches_fresh_verification':True,'source_tree_sha256':h.hexdigest(),'fresh_scope_reports':names,'rayclmm_cases':480,'successful_cases':320,'reverted_cases':160,'shared_sequences':12,'sequence_steps':96,'shared_allocation_sequences':8,'shared_allocation_steps':64,'tickmath_vectors':2053,'exhaustive_ticks':887273,'original_source_files':225,'retained_archives_and_sources_reverified':True,'process_checks':len(proc['checks']),'actual_config_fee_change_verified':True,'review_stages_closed':True,'production_ready':False,'full_work_packages_accepted':0,'measured_at_unix_ms':int(time.time()*1000)}
 (O/'rayclmm-final-source.json').write_text(json.dumps(final,indent=2)+'\n')
 print(json.dumps(final,indent=2))

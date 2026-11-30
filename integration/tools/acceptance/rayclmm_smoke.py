@@ -9,6 +9,7 @@ from kafka_smoke import wait
 from reorg_smoke import await_condition
 from smoke import http,quote,wait_scope
 OUT=ROOT/'integration/artifacts/local';BASE=json.loads((ROOT/'integration/test/solana/rayclmm-base.json').read_text());GOLDEN=json.loads((ROOT/'integration/test/contracts/rayclmm-quotes.json').read_text());ALPHABET='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+EXACT_OUT_VECTORS = ROOT / 'integration/test/contracts/rayclmm-exact-out.json'
 PROGRAM=BASE['pool']['raydium_clmm']['program_id'];TOKEN=BASE['metadata']['token_program'];CLOCK=BASE['metadata']['clock']
 def b58(b):
  n=int.from_bytes(b,'big');s=''
@@ -73,7 +74,21 @@ class Chain:
 
 def expected(chain,amount,zero):return next(c['expected']['amount_out']for c in GOLDEN['cases']if c['pool']==chain.pool()and c['input']==amount and c['zero_for_one']==zero)
 
+def exact_out_inputs(cases, pool, target):
+    source_pool = dict(pool, chain_key='solana:mainnet-beta')
+    inputs = {}
+    for case in cases:
+        if case['passed'] and case['target'] == target and case['pool'] == source_pool:
+            direction = case['zeroForOne']
+            required = case['requiredInput']
+            if inputs.setdefault(direction, required) != required:
+                raise RuntimeError(f'conflicting CLMM native ExactOut inputs for {direction}')
+    if inputs.keys() != {True, False}:
+        raise RuntimeError('missing CLMM native ExactOut input for one or both directions')
+    return inputs
+
 def run():
+ exact_out_cases = json.loads(EXACT_OUT_VECTORS.read_bytes())['cases']
  report={'profile':'raydium-clmm-static-input-base-bitmap-normal-rpc-real-pg-kafka','production_ready':False,'checks':[]};chain=Chain();servers=[chain.provider(),chain.provider()];processes={};logs={}
  try:
   with Infrastructure() as infra,tempfile.TemporaryDirectory(prefix='xone-rayclmm-') as folder:
@@ -109,12 +124,36 @@ def run():
         or result['verification']['level']!='INDICATIVE'):
      raise RuntimeError(f'{a}: invalid CLMM quote accounting: {result}')
     return result
+   def check_exact_out(replica):
+    pool = chain.pool()
+    target = '15000'
+    inputs = exact_out_inputs(exact_out_cases, pool, target)
+    for zero, required in inputs.items():
+     request = {
+      'chainKey': 'solana:localnet', 'kind': 'EXACT_OUT',
+      'sellToken': pool['token0' if zero else 'token1'],
+      'buyToken': pool['token1' if zero else 'token0'],
+      'buyAmount': target, 'maxSellAmount': str(int(required) * 2),
+      'slippageBps': 50, 'verification': 'FAST', 'constraints': {'maxHops': 1},
+     }
+     code, result = http(base(replica) + '/v1/quote-exact-out', token, request)
+     if code != 200:
+      raise RuntimeError(f'{replica}: address-free CLMM ExactOut returned {code}: {result}')
+     routes = result['routes']
+     block = result['snapshotRef']['block']
+     if (result.get('estimateOnly') is not True or result['requiredSellAmount'] != required
+         or result['buyAmount'] != target or block['number_or_slot'] != chain.head
+         or block['hash'] != chain.block(chain.head)['blockhash']
+         or len(routes) != 1 or routes[0]['amounts'] != [required, target]
+         or [edge['pool_id'] for edge in routes[0]['edges']] != [pool['pool_id']]):
+      raise RuntimeError(f'{replica}: CLMM ExactOut differs from native input {required}: {result}')
    def current(a):return status(a)[1].get('snapshot_ref',{}).get('block',{}).get('number_or_slot')==chain.head
    try:
     for a in ['go','rust']:start(a);wait(base(a)+'/health/ready')
     for a in ['router1','router2']:start(a);wait(base(a)+'/health/live');wait_scope(base(a),token,'solana:localnet')
     for a in ['router1','router2']:
      for amount in ['1000000','2000000000']:check(a,True,amount);check(a,False,amount)
+     check_exact_out(a)
     report['checks'].append('normal-rust-rpc-finalized-program-clock-base-bitmap-and-both-direction-cross-tick-amounts')
     snap=http(base('rust')+'/internal/chains/solana:localnet/baseline',token)[1];p=snap['pools'][0];s=p['raydium_clmm'];assert len(s['bitmap'])==16 and len(s['observations'])==100 and len(s['tick_arrays'])==7 and s['bank_slot']==chain.head and not p.get('orca_whirlpool') and not p.get('v3')
     report['checks'].append('independent-q64-base-bitmap-sixty-tick-arrays-and-observation-cross-protobuf')
@@ -124,6 +163,7 @@ def run():
      await_condition(lambda:current(a),'new CLMM bank not published')
      updated=check(a);assert updated['grossBuyAmount']!=previous_amounts[a],'stale CLMM quote after config fee change'
      check(a,False);check(a,True,'2000000000');check(a,False,'2000000000')
+     check_exact_out(a)
      snap=http(base('rust')+'/internal/chains/solana:localnet/baseline',token)[1];decoded=snap['pools'][0]
      assert decoded['fee_numerator']==0 and all(decoded['raydium_clmm'][k]==0 for k in ['trade_fee_rate','protocol_fee_rate','fund_fee_rate'])
     report['checks'].append('sequential-finalized-config-fee-change-updates-both-replica-state-and-native-matched-amounts')
@@ -137,6 +177,8 @@ def run():
       check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
     stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.fees_changed;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
+    check_exact_out('router1')
+    report['checks'].append('address-free-bidirectional-exact-out-matches-native-before-and-after-fee-change-and-router-restart')
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
    finally:
     for a in list(processes):stop(a)

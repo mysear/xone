@@ -780,6 +780,7 @@ Avalanche 恢复后继续提交 `32617509–32617510`。Router 在代次 4 的 j
 - 2026-11-30，本机联测 PostgreSQL 使用回环 TCP，关闭未使用的 Unix socket，解决隔离检出路径超过 macOS socket 长度上限的启动失败。PostgreSQL 16.16 与本机 Kafka 上 10 项稳定池双副本联测通过，核对 934 次固定区块读取和 33 次回执读取。 [联测基础设施](integration/tools/acceptance/infrastructure.py)
 - 2026-11-30，Raydium CLMM 静态范围的故障注入改为写入未成交挂单数量。原先写入的 cohort 序号允许在挂单已清空时保留。真实本机 PostgreSQL 和 Kafka 上 19 项联测通过，包含 157 次原子账户批读取与 244 次 finalized 区块读取。 [Raydium CLMM 联测](integration/tools/acceptance/rayclmm_smoke.py)
 - 2026-11-30，Raydium CLMM 双副本联测移除兑换量请求的调用方和收款方，并核对 `estimateOnly`、双向输出、输入消耗及退款。恢复检查从估算响应的 `snapshotRef` 读取代次。清理未触发的 bitmap 故障分支。真实本机 PostgreSQL 和 Kafka 上 19 项通过，包含 146 次原子账户批读取与 217 次 finalized 区块读取。 [Raydium CLMM 联测](integration/tools/acceptance/rayclmm_smoke.py)
+- 2026-11-30，Raydium CLMM 静态池用正常 Parser 和两个 Router 副本通过免地址双向 ExactOut。目标为 15,000 个最小单位时，两向所需输入从 15,024 和 15,054 变为 14,986 和 15,016，与原程序向量一致。手续费变更后的状态在 Router 重启后仍可报价。PostgreSQL 和 Kafka 联验共通过 20 项，包含 127 次原子账户批读取和 191 次 finalized 区块读取。区块和账户取自本地回放源。 [Raydium CLMM 联测](integration/tools/acceptance/rayclmm_smoke.py)
 - 2026-11-30，稳定池差分的三个验证命令全部通过，覆盖 180 个固定样本和 16 个共享分配样本。Go 的 5 个包通过，Router 909 项通过、18 项按配置跳过，Rust Parser 的 CPMM 版本回归 12 项通过。 [差分入口](integration/tools/acceptance/stable_differential.py)
 - 2026-11-30，入库 Avalanche 高度 101,689,767–101,689,806 的 840 条封存记录及后继 finalized 证明，归档版配置移除本次采集的临时鉴权值和绝对路径。当前 Go 回放工具在重新解压的目录复验 32 个同代提交和 2 条 Swap，两端点分别提供 1,269 和 886 次归档读取，无未归档请求。普通与优化模式报告逐字节一致。 [复验命令](integration/README.md) · [归档](integration/test/source/deployment-catalog/evidence/avalanche-finalized-window-101689767.tar.gz)
 - 2026-11-30，公网 EVM 窗口保留首末独立池状态核对所用的 RPC 请求、原始响应及摘要，离线重用采集解码逻辑核对已发布池状态。Tenderly 在 Arbitrum 高度 528,430,660 和 528,430,724 各提供 17 个 RPC 响应，每端复核 239 个初始化 tick。两套 Python 模式离线重放报告逐字节一致，覆盖 64 个连续提交和 1,243 条 owner 归档记录。两套模式各通过 39 项脚本测试，并复验了已有 Avalanche 归档。 [采集与回放命令](integration/README.md)
@@ -6004,7 +6005,7 @@ OP Mainnet 的 `finalized` 原生承诺配置可设置 `op_l1_origin`，字段�
 
 后续优先验证相邻签名周期内的连续刷新，再完成跨提交发现、主网跨提交正例和 L2 执行派生。GitHub 已配置为授权远端，GitLab 交付仍需项目克隆地址。
 
-[重放工具](integration/tools/acceptance/replay_op_span_owner.py) · [重放报告](integration/artifacts/local/op-owner-recovery-226/report.json)
+[重放工具](integration/tools/acceptance/replay_op_span_owner.py) · 重放报告（`integration/artifacts/local/op-owner-recovery-226/report.json`，本地输出）
 
 
 <a id="op-refresh-consecutive"></a>
@@ -6015,7 +6016,7 @@ OP Mainnet 的 `finalized` 原生承诺配置可设置 `op_l1_origin`，字段�
 
 普通 CLI 在同一目录刷新到相邻的以太坊最终化时隙 15694240 和 15694272。第一次从提交块 26454407 验证 OP 块 159777910 至 159778005 共 4081 笔用户交易。第二次从提交块 26454447 验证 OP 块 159778224 至 159778249 共 1046 笔用户交易。两次采集之间还有 218 个 OP 块。后续需要按 L1 顺序发现这段区间的提交、组装跨提交通道并验证连续 owner 发布。L2 执行派生和其余链的来源资格仍待验收。
 
-[两次主网刷新报告](integration/artifacts/local/op-refresh-227/window.json)
+两次主网刷新报告（`integration/artifacts/local/op-refresh-227/window.json`，本地输出）
 
 
 <a id="op-forward-window"></a>
@@ -6028,7 +6029,7 @@ OP Mainnet 的 `finalized` 原生承诺配置可设置 `op_l1_origin`，字段�
 
 此次发布的是批次观测文件。普通 owner 在整个区间逐块提交仍需验收。这五个通道各由一笔提交组成，跨多笔提交的通道仍需主网正例。P0-1 还需补齐 L2 执行派生和其他链的来源资格。
 
-[采集报告](integration/artifacts/local/op-gap-228/verified.json) · [复验说明](integration/test/source/op-mainnet-batches/README.md)
+采集报告（`integration/artifacts/local/op-gap-228/verified.json`，本地输出） · [复验说明](integration/test/source/op-mainnet-batches/README.md)
 
 <a id="op-owner-window"></a>
 
@@ -6060,7 +6061,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 以太坊块 26454406、26454411、26454425、26454436 共 1029 条回执，各重建一笔存款，分别与 OP 块 159778047、159778075、159778160、159778224 的存款匹配。仓库包含第四个样本和签名证明，覆盖回执倒序、缺失、存款错位和多余存款。普通 owner 的自动回执读取、其余升级规则与执行后状态仍待验收。
 
-[四块核验报告](integration/artifacts/local/op-origin-deposits-231/report.json) · [复验命令](integration/test/source/op-mainnet-batches/README.md)
+四块核验报告（`integration/artifacts/local/op-origin-deposits-231/report.json`，本地输出） · [复验命令](integration/test/source/op-mainnet-batches/README.md)
 
 <a id="op-owner-portal"></a>
 
@@ -6070,7 +6071,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 在 159778222 至 159778226 的窗口，L1 代理新增一次按区块哈希读取完整回执的请求。纯缓存复验得到相同的基线和四条增量。最初的工具运行只复验了旧路径，修正调用点后已用新二进制复查来源请求。Go 全包测试、OP 专项 race 和 vet 通过。
 
-[普通读取](integration/artifacts/local/op-origin-deposits-231/owner-wired/report.json) · [离线复验](integration/artifacts/local/op-origin-deposits-231/owner-wired-offline/report.json)
+普通读取（`integration/artifacts/local/op-origin-deposits-231/owner-wired/report.json`，本地输出） · 离线复验（`integration/artifacts/local/op-origin-deposits-231/owner-wired-offline/report.json`，本地输出）
 
 <a id="op-owner-full-218"></a>
 
@@ -6080,7 +6081,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 历史窗口使用开发 HTTP 日志、Pebble 和 24 小时年龄预算。阶段232的新 owner 已通过含实际用户存款的边界窗口，完整长窗口单独跟踪。P0-1 仍需跨多笔 L1 提交的真实通道、L2 执行后状态及其他链的来源和恢复验收。GitLab 远端待提供。
 
-[脱敏的逐块记录与四个来源的读数](integration/artifacts/local/op-owner-window-229/verified.json.gz)
+脱敏的逐块记录与四个来源的读数（`integration/artifacts/local/op-owner-window-229/verified.json.gz`，本地输出）
 
 <a id="op-owner-full-deposits"></a>
 
@@ -6088,7 +6089,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 用阶段232的普通 owner 重跑 OP 块 159778006 至 159778223。沿用阶段233的来源缓存，本次只有 L1 代理发生上游读取，共 13 次，四个代理的 RPC 错误均为零。区间包含阶段231已逐笔重建的三笔用户存款。再次启动独立 owner，在纯缓存模式下完成四个 span。与采集及阶段233的结果比较，基线、217 条提交引用和载荷哈希全部一致。
 
-[本次来源读数和校验值](integration/artifacts/local/op-origin-deposits-231/full-window.json) · [逐块记录](integration/artifacts/local/op-owner-window-229/verified.json.gz)
+本次来源读数和校验值（`integration/artifacts/local/op-origin-deposits-231/full-window.json`，本地输出） · 逐块记录（`integration/artifacts/local/op-owner-window-229/verified.json.gz`，本地输出）
 
 <a id="op-origin-boundaries"></a>
 
@@ -6098,7 +6099,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 普通 CLI 从以太坊块 26454408 顺序重放五个批次，产生的观测文件与阶段229归档逐字节相同。四个边界中，同一 epoch 的序号分别由 4 增至 5、由 0 增至 1，另外两处切换 epoch 后均从 0 开始。执行 RPC 命中原来源缓存，blob 来自信标 API。Go 全包测试、发布与来源专项 race、vet 通过。
 
-[边界记录](integration/artifacts/local/op-boundaries-235/boundaries.json)
+边界记录（`integration/artifacts/local/op-boundaries-235/boundaries.json`，本地输出）
 
 <a id="op-origin-blob-fee"></a>
 
@@ -6108,7 +6109,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 普通 owner 以纯缓存跨四个 span 发布 OP 块 159778006 至 159778223，基线和全部 217 条增量与阶段233逐条相同。四个代理的上游读取均为零。Go 全包测试、OP 专项 race 和 vet 通过。测试前清理了闲置的阶段235二进制，释放 57381976 字节。
 
-[窗口记录](integration/artifacts/local/op-blob-fee-236/window.json)
+窗口记录（`integration/artifacts/local/op-blob-fee-236/window.json`，本地输出）
 
 <a id="op-origin-payload-attributes"></a>
 
@@ -6118,7 +6119,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 两个已配置 OP 来源对 159778224 的 `debug_executionWitness` 均返回 -32601。`debug_traceBlockByNumber` 分别返回 -32601 和 HTTP 429。对父高度的账户证明请求分别返回 HTTP 403 和 -32603。以这两个来源重算该块完整执行后状态仍缺少见证。测试前清理闲置构建产物 57386664 字节。
 
-[边界复验](integration/artifacts/local/op-execution-witness-237/owner-second/report.json) · [见证探测](integration/artifacts/local/op-execution-witness-237/probes.json) · [替代来源探测](integration/artifacts/local/op-execution-witness-237/alternative-probes.json)
+边界复验（`integration/artifacts/local/op-execution-witness-237/owner-second/report.json`，本地输出） · 见证探测（`integration/artifacts/local/op-execution-witness-237/probes.json`，本地输出） · 替代来源探测（`integration/artifacts/local/op-execution-witness-237/alternative-probes.json`，本地输出）
 
 <a id="op-fixed-payload-attributes"></a>
 
@@ -6132,7 +6133,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 下一项修复自动采集遇到废弃通道后的恢复。完整执行后状态仍缺少阶段237所探测节点的见证，跨多笔 L1 提交的真实通道仍需采集；这些外部证据限制不关闭其他可推进项。GitLab 地址仍未提供，每轮推送既有 GitHub origin。
 
-[窗口记录](integration/artifacts/local/op-fixed-attributes-238/window.json)
+窗口记录（`integration/artifacts/local/op-fixed-attributes-238/window.json`，本地输出）
 
 <a id="op-forward-channel-recovery"></a>
 
@@ -6148,7 +6149,7 @@ OP 块 144644465 的存款与以太坊块 23942644 均给出 48265514 wei。修�
 
 后续可本地推进项包括对照固定 op-geth 共识代码补齐 OP 原生头的固定字段规则。完整执行重算仍需要阶段237来源未提供的见证；真实跨提交通道、其他链与协议来源、恢复和完整设计验收继续保留。推送目标仍为 GitHub origin，GitLab 克隆地址待提供。
 
-[验证记录](integration/artifacts/local/op-forward-recovery-239/verification.json) · [采集与复验说明](integration/test/source/op-mainnet-batches/README.md)
+验证记录（`integration/artifacts/local/op-forward-recovery-239/verification.json`，本地输出） · [采集与复验说明](integration/test/source/op-mainnet-batches/README.md)
 
 <a id="go-standalone-fixtures"></a>
 

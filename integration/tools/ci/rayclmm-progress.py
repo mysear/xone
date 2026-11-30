@@ -26,6 +26,6 @@ checks['six_functional_rows_map_original_work_packages']=sum(t['design_clause']i
 checks['all_current_evidence_exists']=all((R/p).exists()for p in d['current_batch']['evidence']if not p.endswith('rayclmm-progress-consistency.json'))
 checks['source_hash_matches_progress_matrix_and_verification']=d['current_batch']['source_tree_sha256']==c['source_tree_sha256']==load(O/'verification.json')['source_tree_sha256']==load(O/'rayclmm-final-source.json')['source_tree_sha256']
 checks['batch_history_contains_current_evidence']=d['batch_history'][-1]==d['current_batch']
-checks['scope_counts_match']=c['verified_math_cases']==480 and c['verified_shared_sequence_count']==12 and c['verified_shared_sequence_steps']==96 and c['verified_process_checks']==19 and c['verified_tickmath_vectors']==2053
+checks['scope_counts_match']=c['verified_math_cases']==480 and c['verified_shared_sequence_count']==12 and c['verified_shared_sequence_steps']==96 and c['verified_process_checks']==len(load(O/'rayclmm-three-service-smoke.json')['checks']) and c['verified_tickmath_vectors']==2053
 assert all(checks.values()),checks
 out={'passed':True,'checks':checks,'work_packages':26,'full_work_packages_accepted':0,'protocol_entries':len(c['entries']),'new_traceability_entries':6,'plan_tasks':5,'production_ready':False,'measured_at_unix_ms':int(time.time()*1000)};(O/'rayclmm-progress-consistency.json').write_text(json.dumps(out,indent=2)+'\n');print(json.dumps(out,indent=2))
