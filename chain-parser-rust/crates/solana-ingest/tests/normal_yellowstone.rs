@@ -6,6 +6,7 @@ mod live_validator;
 mod normal_bank;
 mod orca_support;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use live_validator::ExpectedRoute;
 use prost::Message;
 use serde_json::{json, Value};
 use std::{
@@ -408,7 +409,7 @@ async fn baseline(url: &str) -> reqwest::Response {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalized_stream_commits_raydium_and_orca_in_one_snapshot() {
-    check_finalized_raydium_and_orca(None).await;
+    check_finalized_raydium_and_orca(None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -416,14 +417,27 @@ async fn finalized_stream_commits_raydium_and_orca_in_one_snapshot() {
 async fn finalized_stream_quotes_raydium_and_orca_from_one_snapshot() {
     let binary = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
         .expect("set XONE_LIVE_YELLOWSTONE_ROUTER to the absolute dex-router binary path");
-    check_finalized_raydium_and_orca(Some(Path::new(&binary))).await;
+    check_finalized_raydium_and_orca(Some(Path::new(&binary)), false).await;
 }
 
-async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires XONE_LIVE_YELLOWSTONE_ROUTER pointing to the dex-router binary"]
+async fn finalized_stream_quotes_two_hop_routes_across_raydium_and_orca() {
+    let binary = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
+        .expect("set XONE_LIVE_YELLOWSTONE_ROUTER to the absolute dex-router binary path");
+    check_finalized_raydium_and_orca(Some(Path::new(&binary)), true).await;
+}
+
+async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>, two_hops: bool) {
     let raydium = live_validator::raydium_without_creator_fees();
-    let mut orca = orca_support::Fixture::new(false);
-    assert_eq!(raydium.pool.token0, orca.pool.token0);
-    assert_eq!(raydium.pool.token1, orca.pool.token1);
+    let mut orca = if two_hops {
+        orca_support::Fixture::with_pair(false, raydium.pool.token1.clone(), orca_support::key(24))
+    } else {
+        let orca = orca_support::Fixture::new(false);
+        assert_eq!(raydium.pool.token0, orca.pool.token0);
+        assert_eq!(raydium.pool.token1, orca.pool.token1);
+        orca
+    };
     // Both pools use the same SPL Token program bytes in the assembled Bank.
     orca.pool
         .orca_whirlpool
@@ -523,7 +537,7 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>) {
         ])
     );
     if let Some(router) = &mut router {
-        let chain = &harness.cfg.config.chains[0];
+        let chain = harness.cfg.config.chains[0].clone();
         let reference = &snapshot["reference"];
         let options = router.quote_options(reference).await;
         let chains = options["chains"].as_array().unwrap();
@@ -543,26 +557,101 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>) {
             assert_eq!(pool["available"], true, "{pool}");
             let directions = pool["directions"].as_array().unwrap();
             assert_eq!(directions.len(), 2);
+            let configured = chain.pools.iter().find(|pool| pool.id == pool_id).unwrap();
             for (sell, buy) in [
-                (&chain.pools[0].token0, &chain.pools[0].token1),
-                (&chain.pools[0].token1, &chain.pools[0].token0),
+                (&configured.token0, &configured.token1),
+                (&configured.token1, &configured.token0),
             ] {
                 assert!(directions.contains(&json!({
                     "sellToken": sell, "buyToken": buy, "quoteModes": ["EXACT_IN", "EXACT_OUT"]
                 })));
             }
         }
-        let quotes = router
-            .check_pair_quotes(
-                &url,
-                chain,
-                Some(reference["journal_seq"].as_u64().unwrap()),
-                [(&raydium_id, "1816", "52"), (&orca_id, "996", "102")],
-            )
-            .await;
-        assert_eq!(quotes.len(), 4);
-        for quote in quotes {
-            assert_eq!(&quote["response"]["snapshotRef"], reference);
+        let forward = [raydium_id.as_str(), orca_id.as_str()];
+        let reverse = [orca_id.as_str(), raydium_id.as_str()];
+        let hops = if two_hops { 2 } else { 1 };
+        let cases = if two_hops {
+            &[
+                (100, "1806", "53", "471", "206"),
+                (101, "2258", "42", "380", "257"),
+            ][..]
+        } else {
+            &[(100, "1816", "52", "996", "102")][..]
+        };
+        let sell = &chain.pools[0].token0;
+        let buy = &chain.pools[1].token1;
+        for &(slot, forward_in, forward_out, reverse_in, reverse_out) in cases {
+            let reference = if slot == 100 {
+                reference.clone()
+            } else {
+                let parent_accounts = harness.manifest(&connection, slot).parent_accounts;
+                orca_support::put64(
+                    &mut harness.accounts.get_mut(orca_support::CLOCK).unwrap().data,
+                    0,
+                    slot,
+                );
+                let vault = &chain.pools[0].accounts[2];
+                orca_support::put64(
+                    &mut harness.accounts.get_mut(vault).unwrap().data,
+                    64,
+                    25000,
+                );
+                let mut manifest = harness.manifest(&connection, slot);
+                manifest.parent_accounts = parent_accounts;
+                harness.save_manifest(&manifest);
+                harness.send_block(&connection, slot, true).await;
+                wait(&parser, |status| {
+                    status.phase == "LIVE" && status.committed_cursor == 4
+                })
+                .await;
+                let snapshot: Value = baseline(&url)
+                    .await
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let next = &snapshot["reference"];
+                assert_eq!(next["block"]["number_or_slot"], slot);
+                assert_eq!(
+                    next["online_generation"],
+                    reference["online_generation"].as_u64().unwrap() + 1
+                );
+                assert_eq!(next["canonical_epoch"], reference["canonical_epoch"]);
+                assert_eq!(
+                    next["journal_seq"],
+                    reference["journal_seq"].as_u64().unwrap() + 1
+                );
+                router.quote_options(next).await;
+                next.clone()
+            };
+            let quotes = router
+                .check_routes(
+                    &url,
+                    &chain.key,
+                    Some(reference["journal_seq"].as_u64().unwrap()),
+                    [
+                        ExpectedRoute {
+                            sell,
+                            buy,
+                            pools: &forward[..hops],
+                            exact_in: forward_in,
+                            exact_out: forward_out,
+                        },
+                        ExpectedRoute {
+                            sell: buy,
+                            buy: sell,
+                            pools: &reverse[..hops],
+                            exact_in: reverse_in,
+                            exact_out: reverse_out,
+                        },
+                    ],
+                )
+                .await;
+            assert_eq!(quotes.len(), 4);
+            for quote in quotes {
+                assert_eq!(quote["response"]["snapshotRef"], reference);
+            }
         }
     }
     parser.close().await;

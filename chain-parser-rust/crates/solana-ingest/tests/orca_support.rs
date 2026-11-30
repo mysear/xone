@@ -12,6 +12,7 @@ pub const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 pub const LOADER2: &str = "BPFLoader2111111111111111111111111111111111";
 pub const SYSTEM: &str = "11111111111111111111111111111111";
 pub const CLOCK: &str = "SysvarC1ock11111111111111111111111111111111";
+const WSOL: &str = "So11111111111111111111111111111111111111112";
 pub fn key(n: u8) -> String {
     bs58::encode([n; 32]).into_string()
 }
@@ -68,13 +69,12 @@ impl Fixture {
         Self::with_native(dynamic, false)
     }
     pub fn with_native(dynamic: bool, native: bool) -> Self {
+        let mint1 = if native { WSOL.into() } else { key(6) };
+        Self::with_pair(dynamic, key(5), mint1)
+    }
+    pub fn with_pair(dynamic: bool, mint0: String, mint1: String) -> Self {
         let cfg = key(4);
-        let mint0 = key(5);
-        let mint1 = if native {
-            "So11111111111111111111111111111111111111112".into()
-        } else {
-            key(6)
-        };
+        let native = mint1 == WSOL;
         let (pool, bump) = pda(&[
             b"whirlpool",
             &bytes(&cfg),

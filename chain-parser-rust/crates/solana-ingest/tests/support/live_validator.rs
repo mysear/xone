@@ -21,6 +21,14 @@ use xone_solana_ingest::{
 
 struct TestProcess(Child);
 
+pub(super) struct ExpectedRoute<'a> {
+    pub sell: &'a str,
+    pub buy: &'a str,
+    pub pools: &'a [&'a str],
+    pub exact_in: &'a str,
+    pub exact_out: &'a str,
+}
+
 // Hold the existing socket open while the validator finalizes blocks, then
 // close it so the Parser reconnects to the same Yellowstone retention window.
 struct GrpcRelay {
@@ -193,12 +201,28 @@ impl Router {
         chain: &xone_config::Chain,
         min_seq: Option<u64>,
     ) -> Vec<Value> {
-        let pool = &chain.pools[0].id;
-        self.check_pair_quotes(
+        let pool = &chain.pools[0];
+        let pools = [pool.id.as_str()];
+        self.check_routes(
             parser_url,
-            chain,
+            &chain.key,
             min_seq,
-            [(pool, "1816", "52"), (pool, "473", "204")],
+            [
+                ExpectedRoute {
+                    sell: &pool.token0,
+                    buy: &pool.token1,
+                    pools: &pools,
+                    exact_in: "1816",
+                    exact_out: "52",
+                },
+                ExpectedRoute {
+                    sell: &pool.token1,
+                    buy: &pool.token0,
+                    pools: &pools,
+                    exact_in: "473",
+                    exact_out: "204",
+                },
+            ],
         )
         .await
     }
@@ -229,37 +253,50 @@ impl Router {
         .expect("Router did not publish quote options for the Parser snapshot")
     }
 
-    pub(super) async fn check_pair_quotes(
+    pub(super) async fn check_routes(
         &mut self,
         parser_url: &str,
-        chain: &xone_config::Chain,
+        chain_key: &str,
         min_seq: Option<u64>,
-        expected: [(&str, &str, &str); 2],
+        expected: [ExpectedRoute<'_>; 2],
     ) -> Vec<Value> {
         let mut results = Vec::new();
-        let pool = &chain.pools[0];
-        let directions = [(&pool.token0, &pool.token1), (&pool.token1, &pool.token0)];
-        for ((sell, buy), (pool_id, output, input)) in directions.into_iter().zip(expected) {
+        for route in expected {
             for (path, mut request, amount_field, expected) in [
                 (
                     "/v1/quote",
                     json!({"kind":"EXACT_IN", "sellAmount":"1000"}),
                     "grossBuyAmount",
-                    output,
+                    route.exact_in,
                 ),
                 (
                     "/v1/quote-exact-out",
                     json!({"kind":"EXACT_OUT", "buyAmount":"100", "maxSellAmount":"1000"}),
                     "requiredSellAmount",
-                    input,
+                    route.exact_out,
                 ),
             ] {
-                request["chainKey"] = json!(chain.key);
-                request["sellToken"] = json!(sell);
-                request["buyToken"] = json!(buy);
+                request["chainKey"] = json!(chain_key);
+                request["sellToken"] = json!(route.sell);
+                request["buyToken"] = json!(route.buy);
                 request["slippageBps"] = json!(50);
                 request["verification"] = json!("FAST");
-                request["constraints"] = json!({"maxHops":1});
+                request["constraints"] = json!({"maxHops":route.pools.len()});
+                if route.pools.len() == 2 {
+                    let mut one_hop = request.clone();
+                    one_hop["constraints"]["maxHops"] = json!(1);
+                    let response = self
+                        .client
+                        .post(format!("{}{path}", self.url))
+                        .json(&one_hop)
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let body: Value = response.json().await.unwrap();
+                    assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
+                    assert_eq!(body["error"], "NO_ROUTE", "{body}");
+                }
                 let quote = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         assert!(
@@ -305,15 +342,20 @@ impl Router {
                         assert_eq!(quote["consumedIn"], "1000");
                         &routes[0]["path"]["edges"]
                     };
-                    assert_eq!(edges.as_array().unwrap().len(), 1);
-                    assert_eq!(edges[0]["pool_id"], pool_id);
+                    let pools = edges
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|edge| edge["pool_id"].as_str().unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(pools, route.pools);
                     let reference = &quote["snapshotRef"];
                     let seq = reference["journal_seq"].as_u64().unwrap();
                     let journal: Vec<xone_domain::Record> = self
                         .client
                         .get(format!(
                             "{parser_url}/internal/chains/{}/journal?after={}",
-                            chain.key,
+                            chain_key,
                             seq.checked_sub(1).unwrap()
                         ))
                         .send()
