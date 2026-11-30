@@ -456,7 +456,12 @@ fn independent_protoc_preserves_dynamic_signed_reference_and_rejects_bad_profile
         assert_eq!(d.tick_spacing_index_reference, -7);
         assert_eq!(d.volatility_accumulator, 30000);
         assert_eq!(d.last_update_timestamp, s.bank_unix_timestamp);
-        for mode in ["missing", "filterwidth", "accumulator-over-cap", "oldprofile"] {
+        for mode in [
+            "missing",
+            "filterwidth",
+            "accumulator-over-cap",
+            "oldprofile",
+        ] {
             let mut w = xone_domain::wire_conversion::snapshot_to_proto(&u.snapshot).unwrap();
             let p = &mut w.pools[0];
             let s = p.raydium_clmm.as_mut().unwrap();

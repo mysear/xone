@@ -1241,9 +1241,15 @@ impl Config {
                         vault: v.vault.clone(),
                         vault_code_sha256: v.expected_vault_code_sha256.clone(),
                         pool_id: v.pool_id.clone(),
-                        hooks: v.hooks.clone().unwrap_or_else(|| xone_domain::singleton::ZERO_ADDRESS.into()),
+                        hooks: v
+                            .hooks
+                            .clone()
+                            .unwrap_or_else(|| xone_domain::singleton::ZERO_ADDRESS.into()),
                         hook_model: v.hook_model.clone().unwrap_or_default(),
-                        parameters: InfinityBinState::key_parameters(v.bin_step, v.hook_model.as_deref().unwrap_or_default()),
+                        parameters: InfinityBinState::key_parameters(
+                            v.bin_step,
+                            v.hook_model.as_deref().unwrap_or_default(),
+                        ),
                         token0_code_sha256: v.expected_token0_code_sha256.clone(),
                         token1_code_sha256: v.expected_token1_code_sha256.clone(),
                         bin_step: v.bin_step,
@@ -1886,7 +1892,8 @@ impl Config {
                         || p.raydium_cpmm.is_some()
                         || !(1..=8192).contains(&v.max_steps)
                         || !(3..=7).contains(&v.tick_array_starts.len())
-                        || (p.protocol == xone_domain::orca_token_2022::PROFILE) != v.token_2022.is_some()
+                        || (p.protocol == xone_domain::orca_token_2022::PROFILE)
+                            != v.token_2022.is_some()
                         || matches!(
                             p.protocol.as_str(),
                             "orca-whirlpools-adaptive" | "orca-whirlpools-adaptive-rewards"
@@ -1907,7 +1914,9 @@ impl Config {
                         if span <= 0
                             || span % 88 != 0
                             || span / 88 > u16::MAX.into()
-                            || starts.windows(2).any(|w| i64::from(w[1]) - i64::from(w[0]) != span)
+                            || starts
+                                .windows(2)
+                                .any(|w| i64::from(w[1]) - i64::from(w[0]) != span)
                             || starts.iter().any(|start| {
                                 let start = i64::from(*start);
                                 start % span != 0

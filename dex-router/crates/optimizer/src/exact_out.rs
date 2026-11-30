@@ -99,7 +99,8 @@ fn evaluate_allocation_context(
         if proposal.amount_out.0.is_zero() {
             return Err(err("EXACT_OUT_ZERO_OUTPUT"));
         }
-        let quote = evaluate_path_context(&mut state, &proposal.edges, &proposal.amount_out, funds)?;
+        let quote =
+            evaluate_path_context(&mut state, &proposal.edges, &proposal.amount_out, funds)?;
         let pair = (
             quote
                 .tokens

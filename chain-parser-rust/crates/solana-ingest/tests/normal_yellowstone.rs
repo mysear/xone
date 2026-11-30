@@ -1,9 +1,9 @@
 //! Actual normal Parser, RocksDB and tonic gRPC, driven by an independent local
 //! bank fixture. No supplier, token, live validator or mainnet access is required.
-#[path = "support/normal_bank.rs"]
-mod normal_bank;
 #[path = "support/live_validator.rs"]
 mod live_validator;
+#[path = "support/normal_bank.rs"]
+mod normal_bank;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use prost::Message;
 use serde_json::{json, Value};
@@ -648,7 +648,9 @@ async fn catalog_change_before_first_frame_restarts_native_registration() {
     let next = h.connection().await;
     assert_ne!(first.session, next.session);
     let manifests = h.directory.0.join("manifests");
-    assert!(!manifests.join(format!("{}.request", first.session)).exists());
+    assert!(!manifests
+        .join(format!("{}.request", first.session))
+        .exists());
     let request: Value = serde_json::from_slice(
         &std::fs::read(manifests.join(format!("{}.request", next.session))).unwrap(),
     )

@@ -133,7 +133,10 @@ fn dynamic_rejects_invalid_configuration_and_old_profile_contamination() {
         }
         let error = p.validate().expect_err(mode);
         if mode == "maxwidth" {
-            assert!(error.to_string().contains("RAYCLMM_DYNAMIC_PARAMETERS"), "{error}");
+            assert!(
+                error.to_string().contains("RAYCLMM_DYNAMIC_PARAMETERS"),
+                "{error}"
+            );
         }
     }
     let p = seeded(1);
