@@ -37,7 +37,7 @@ python3 integration/tools/acceptance/evm_quote_playground.py --port 18080
 
 点击 ⇄ 会把预计买入量填为反向卖出量，并使用 ExactIn。USDC 与 DAI 的两个方向都经 WETH，可用不填地址的 ExactIn 和 ExactOut，最大跳数至少为 2。
 
-启动前端与联调 Router 后，在 `frontend` 运行 `node test/evm-quote-playground-browser.mjs` 可复验七条 EVM 链的已发布池列表和无需填写地址的双向估算。Ethereum 样本还覆盖双向二跳 ExactIn 和 ExactOut、ExactIn 限制为一跳时的提示，以及从固定输出报价反向切换。浏览器依赖与其他 Playwright 回归相同。
+启动前端与联调 Router 后，在 `frontend` 运行 `node test/evm-quote-playground-browser.mjs` 可复验七条 EVM 链的已发布池列表、免地址双向单跳 ExactIn 和 ExactOut、报价所用的池路径和区块快照。Ethereum 样本还覆盖双向二跳 ExactIn 和 ExactOut、ExactIn 限制为一跳时的提示，以及从固定输出报价反向切换。浏览器依赖与其他 Playwright 回归相同。
 
 池表按所选链展示 Router 在该固定区块发布的池。联调实例共加载 12 个历史样本池。
 

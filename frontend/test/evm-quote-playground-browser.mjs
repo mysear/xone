@@ -33,11 +33,15 @@ try {
   await page.goto(url.href);
   await page.uncheck('#autoQuote');
   await page.uncheck('#autoRefresh');
+  const metadataResponse = await page.request.get(api + '/v1/quote-options');
+  assert.equal(metadataResponse.status(), 200);
+  const metadata = await metadataResponse.json();
   await page.selectOption('#chainKey', 'evm:1');
   await page.selectOption('#sellToken', usdc);
   await page.selectOption('#buyToken', dai);
   await page.fill('#maxHops', '2');
   await page.fill('#amount', '100000000');
+  const shownAmount = page.getByTestId('buy-amount');
 
   async function calculate({sell, buy, amount, hops, status, maxSell, chain = 'evm:1'}) {
     const exactOut = maxSell !== undefined;
@@ -62,13 +66,47 @@ try {
     assert.equal(request.constraints.maxHops, hops);
     assert.equal(Object.hasOwn(request, 'caller'), false);
     assert.equal(Object.hasOwn(request, 'recipient'), false);
+    if (status === 200) {
+      const view = metadata.chains.find(item => item.chainKey === chain);
+      assert.equal(quote.estimateOnly, true);
+      assert.equal(quote.quoteViewId, view.viewId);
+      assert.deepEqual(quote.snapshotRef, view.snapshotRef);
+      assert(BigInt(quote.grossBuyAmount) > 0n, chain);
+      if (exactOut) {
+        assert.equal(quote.grossBuyAmount, amount);
+        assert(BigInt(quote.requiredSellAmount) > 0n);
+        assert(BigInt(quote.requiredSellAmount) <= BigInt(maxSell));
+      }
+      await page.getByText(quote.grossBuyAmount, {exact: true}).and(shownAmount).waitFor();
+      const routes = page.locator('#result .route');
+      const snapshot = chain + ' / ' + view.snapshotRef.block.number_or_slot;
+      await page.locator('#chainSnapshot').filter({hasText: snapshot}).waitFor();
+      await page.locator('#result .details > div').filter({hasText: snapshot}).waitFor();
+      assert(quote.routes.length > 0, chain);
+      assert.equal(await routes.count(), quote.routes.length);
+      for (const [index, route] of quote.routes.entries()) {
+        const {edges, tokens} = route.path || route;
+        assert.equal(tokens[0], sell);
+        assert.equal(tokens.at(-1), buy);
+        assert.equal(edges.length, tokens.length - 1);
+        assert(edges.length <= hops);
+        const poolIds = [];
+        for (const [hop, edge] of edges.entries()) {
+          const pool = view.pools.find(candidate => candidate.poolId === edge.pool_id);
+          assert(pool, edge.pool_id);
+          assert.equal(edge.protocol, pool.protocol);
+          assert.deepEqual([pool.token0, pool.token1].sort(), tokens.slice(hop, hop + 2).sort());
+          poolIds.push(edge.pool_id);
+        }
+        const rendered = await routes.nth(index).textContent();
+        assert(rendered.includes(tokens.join(' → ')), rendered);
+        assert(rendered.includes(poolIds.join(' → ')), rendered);
+      }
+    }
     return quote;
   }
 
-  const shownAmount = page.locator('[data-testid="buy-amount"]');
   const forward = await calculate({sell: usdc, buy: dai, amount: '100000000', hops: 2, status: 200});
-  assert.equal(forward.estimateOnly, true);
-  assert(forward.routes.length > 0);
   for (const route of forward.routes) assert.deepEqual(route.path.tokens, [usdc, weth, dai]);
   await shownAmount.filter({hasText: forward.grossBuyAmount}).waitFor();
 
@@ -100,10 +138,7 @@ try {
 
   await page.fill('#amount', reverse.amount);
   const restored = await calculate({...reverse, hops: 2, status: 200});
-  assert.equal(restored.estimateOnly, true);
-  assert(restored.routes.length > 0);
   for (const route of restored.routes) assert.deepEqual(route.path.tokens, [dai, weth, usdc]);
-  await shownAmount.filter({hasText: restored.grossBuyAmount}).waitFor();
 
   await page.selectOption('#quoteKind', 'EXACT_OUT');
   assert.equal(await page.inputValue('#amount'), '');
@@ -117,11 +152,7 @@ try {
     await page.fill('#amount', amount);
     await page.fill('#maxSell', maxSell);
     const quote = await calculate({sell, buy, amount, maxSell, hops: 2, status: 200});
-    assert.equal(quote.estimateOnly, true);
-    assert.equal(quote.grossBuyAmount, amount);
-    assert(quote.routes.length > 0);
     for (const route of quote.routes) assert.deepEqual(route.tokens, [sell, weth, buy]);
-    await shownAmount.filter({hasText: quote.grossBuyAmount}).waitFor();
   }
   const hint = page.locator('#error');
   await page.selectOption('#buyToken', weth);
@@ -143,8 +174,6 @@ try {
 
   const exactOutQuote = await calculate({sell: usdc, buy: weth, amount: '1000000000000000',
     maxSell: '100000000', hops: 2, status: 200});
-  assert.equal(exactOutQuote.estimateOnly, true);
-  await shownAmount.filter({hasText: exactOutQuote.grossBuyAmount}).waitFor();
 
   await page.check('#autoQuote');
   const autoReverseResponse = page.waitForResponse(response => {
@@ -177,8 +206,14 @@ try {
     const rows = page.locator('#poolTable tbody tr');
     const displayed = await rows.locator('td:first-child').allTextContents();
     assert.deepEqual(displayed.sort(), protocols.slice().sort(), chain);
-    const pools = await rows.locator('td:last-child').allTextContents();
+    const view = metadata.chains.find(item => item.chainKey === chain);
+    assert.deepEqual(
+      (await rows.locator('td:last-child').allTextContents()).sort(),
+      view.pools.map(pool => pool.poolId).sort(),
+      chain,
+    );
     const limit = await page.locator('#maxHops').getAttribute('max');
+    assert.equal(Number(limit), metadata.limits.maxHops);
     assert(Number(limit) >= 2, `${chain} hop limit: ${limit}`);
     await page.selectOption('#sellToken', sell);
     await page.selectOption('#buyToken', buy);
@@ -186,23 +221,24 @@ try {
     const amount = chain === 'evm:137' ? '1000000000000000000' : '100000000000000';
     await page.fill('#amount', amount);
     const direct = await calculate({chain, sell, buy, amount, hops: 1, status: 200});
-    await shownAmount.filter({hasText: direct.grossBuyAmount}).waitFor();
     await page.click('#flipButton');
     assert.equal(await page.inputValue('#amount'), direct.grossBuyAmount);
     const flipped = await calculate({chain, sell: buy, buy: sell, amount: direct.grossBuyAmount, hops: 1, status: 200});
-    await shownAmount.filter({hasText: flipped.grossBuyAmount}).waitFor();
-    for (const [quote, tokens] of [[direct, [sell, buy]], [flipped, [buy, sell]]]) {
-      assert.equal(quote.estimateOnly, true);
-      assert(BigInt(quote.grossBuyAmount) > 0n, chain);
-      assert(quote.routes.length > 0, chain);
-      for (const {path} of quote.routes) {
-        assert.deepEqual(path.tokens, tokens);
-        assert.equal(path.edges.length, 1);
-        assert(pools.includes(path.edges[0].pool_id), chain);
-      }
+    await page.selectOption('#quoteKind', 'EXACT_OUT');
+    for (const [input, output, target, budget] of [
+      [buy, sell, flipped.grossBuyAmount, direct.grossBuyAmount],
+      [sell, buy, direct.grossBuyAmount, amount],
+    ]) {
+      await page.selectOption('#sellToken', input);
+      await page.selectOption('#buyToken', output);
+      await page.fill('#amount', target);
+      const maxSell = (2n * BigInt(budget)).toString();
+      await page.fill('#maxSell', maxSell);
+      await calculate({chain, sell: input, buy: output, amount: target, maxSell, hops: 1, status: 200});
     }
+    await page.selectOption('#quoteKind', 'EXACT_IN');
   }
-  console.log('Verified pool listings and address-free round trips on seven EVM chains, including Ethereum two-hop quotes and ExactOut reversal.');
+  console.log('Verified published pools, rendered routes and snapshots, and address-free ExactIn and ExactOut in both directions on seven EVM chains.');
 } finally {
   await browser.close();
 }
