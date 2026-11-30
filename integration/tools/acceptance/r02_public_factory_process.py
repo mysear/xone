@@ -2,7 +2,7 @@
 """Follow a fixed public factory event through the Go owner and Router."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 
 from configuration import ROOT, config_for, save_config, service_command
+from public_evm_window import V3_QUOTERS
+from public_rpc_smoke import rpc
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port, read_http
 
@@ -376,17 +378,82 @@ def ensure_scope(url, token, generation, pool_ids):
         time.sleep(.4)
 
 
-def quote(router, token, case, sell, buy, amount, expected):
+def exact_in(router, token, case, sell, buy, amount, hops):
     body = dict(chainKey=case.chain, kind='EXACT_IN', sellToken=sell, buyToken=buy, sellAmount=amount,
-                slippageBps=50, verification='FAST', constraints=dict(maxHops=1))
-    response = read_http(router + '/v1/quote', token, body)
+                slippageBps=50, verification='FAST', constraints=dict(maxHops=hops))
+    return read_http(router + '/v1/quote', token, body)
+
+
+def quote(router, token, case, sell, buy, amount, expected, pool_path=None):
+    pool_path = [case.new_pool] if pool_path is None else pool_path
+    response = exact_in(router, token, case, sell, buy, amount, len(pool_path))
     require(response['status'] == 200, f'FACTORY_QUOTE_FAILED: {str(response)[:500]}')
     result = response['body']
     routes = result['routes']
     require(result['estimateOnly'] and len(routes) == 1
-            and [edge['pool_id'] for edge in routes[0]['path']['edges']] == [case.new_pool]
-            and result['grossBuyAmount'] == expected, 'FACTORY_QUOTE_NOT_BOUND_TO_NEW_PAIR')
+            and [edge['pool_id'] for edge in routes[0]['path']['edges']] == pool_path
+            and result['grossBuyAmount'] == expected, 'FACTORY_QUOTE_AMOUNT_OR_ROUTE_MISMATCH')
     return result
+
+
+def base_cross_dex_amounts(case, endpoint, reverse_input):
+    quote_tag = hex(case.quote_height)
+    quoter, _ = V3_QUOTERS[case.chain]
+    static = case.static_pool
+    usdc = static['token1']
+
+    def call(address, data):
+        result = rpc(endpoint, 'eth_call', [dict(to=address, data=data), quote_tag])
+        require(isinstance(result, str) and result.startswith('0x'), 'BASE_CROSS_DEX_CONTRACT_RESULT')
+        return result
+
+    def check_block():
+        header = rpc(endpoint, 'eth_getBlockByNumber', [quote_tag, False])
+        require(header['number'] == quote_tag and header['hash'] == case.quote_hash,
+                'BASE_CROSS_DEX_BLOCK_CHANGED')
+
+    def aero(amount, sell):
+        result = call(static['id'], f'0xf140a35a{amount:064x}{sell[2:].zfill(64)}')
+        require(len(result) == 66 and int(result, 16) > 0, 'BASE_AERODROME_AMOUNT_OUT')
+        return int(result, 16)
+
+    def uni(amount, sell, buy):
+        data = f'0xc6a5026a{sell[2:].zfill(64)}{buy[2:].zfill(64)}{amount:064x}{fee:064x}{0:064x}'
+        result = call(quoter, data)
+        require(len(result) == 258 and int(result[:66], 16) > 0, 'BASE_UNISWAP_AMOUNT_OUT')
+        return int(result[:66], 16)
+
+    check_block()
+    require(call(quoter, '0xc45a0155') == '0x' + case.factory['address'][2:].zfill(64),
+            'BASE_CROSS_DEX_QUOTER_FACTORY')
+    fee = int(call(case.new_pool, '0xddca3f43'), 16)
+    require(0 < fee < 1_000_000, 'BASE_CROSS_DEX_FEE')
+    require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:].zfill(64)}'
+                f'{case.new_token[2:].zfill(64)}{fee:064x}') == '0x' + case.new_pool[2:].zfill(64),
+            'BASE_CROSS_DEX_QUOTER_POOL')
+    forward_mid = aero(1_000_000, usdc)
+    reverse_mid = uni(int(reverse_input), case.new_token, case.base_token)
+    amounts = ((forward_mid, uni(forward_mid, case.base_token, case.new_token)),
+               (reverse_mid, aero(reverse_mid, case.base_token)))
+    check_block()
+    return amounts
+
+
+def check_base_cross_dex(router, token, case, direct):
+    usdc = case.static_pool['token1']
+    routes = [case.static_pool['id'], case.new_pool]
+    reverse_input = direct['grossBuyAmount']
+    witnesses = [base_cross_dex_amounts(case, endpoint, reverse_input) for endpoint in case.sources]
+    require(witnesses and all(result == witnesses[0] for result in witnesses),
+            'BASE_CROSS_DEX_PROVIDER_DISAGREEMENT')
+    (forward_mid, forward_out), (reverse_mid, reverse_out) = witnesses[0]
+    limited = exact_in(router, token, case, usdc, case.new_token, '1000000', 1)
+    require(limited['status'] == 404 and limited['body']['error'] == 'NO_ROUTE', 'BASE_CROSS_DEX_HOP_LIMIT')
+    forward = quote(router, token, case, usdc, case.new_token, '1000000', str(forward_out), routes)
+    reverse = quote(router, token, case, case.new_token, usdc, reverse_input, str(reverse_out), routes[::-1])
+    require(forward['snapshotRef'] == reverse['snapshotRef'] == direct['snapshotRef'], 'BASE_CROSS_DEX_SNAPSHOT_CHANGED')
+    return dict(forward=forward, reverse=reverse, one_hop=limited,
+                contract_intermediate_amounts=[str(forward_mid), str(reverse_mid)])
 
 
 def run(out, parser_binary, router_binary, case=CASES['ethereum']):
@@ -467,6 +534,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum']):
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
                       forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal',
                       rpc_source_count=len(case.sources))
+        if case.chain == 'evm:8453' and case.factory['version'] == 'uniswap-v3':
+            report['cross_dex'] = check_base_cross_dex(router, token, case, forward)
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
@@ -475,6 +544,7 @@ if __name__ == '__main__':
     args.add_argument('--case', choices=(*CASES, 'bsc'), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
+    args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     opts = args.parse_args()
     if opts.case in ('bsc', 'bsc-v3'):
         primary = CASES['bsc-single-source' if opts.case == 'bsc' else opts.case]
@@ -484,7 +554,13 @@ if __name__ == '__main__':
         case = replace(primary, sources=(*primary.sources, witness))
     else:
         case = CASES[opts.case]
-    output = Path(tempfile.mkdtemp(prefix='xone-r02-public-factory-'))
-    print(f'Acceptance evidence: {output}', flush=True)
-    run(output, opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(), case)
-    print(f'Passed: {output / "report.json"}')
+    if opts.capture_directory is not None:
+        output = opts.capture_directory.resolve()
+        output.mkdir(mode=0o700)
+        workspace = nullcontext(output)
+        print(f'Acceptance evidence: {output}', flush=True)
+    else:
+        workspace = tempfile.TemporaryDirectory(prefix='xone-r02-public-factory-')
+    with workspace as output:
+        run(Path(output), opts.parser_bin and opts.parser_bin.resolve(), opts.router_bin and opts.router_bin.resolve(), case)
+    print(f'Passed public factory process acceptance for {opts.case}')

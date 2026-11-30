@@ -22,6 +22,8 @@
 
 七条 EVM 链各有至少一个代表池通过连续主网区块到常规 Router 的免地址双向 ExactIn 和 ExactOut 验收。逐协议动态发现、多 DEX 入图、多跳和报价恢复仍待逐链验收。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
+Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 本轮统一固定块入口通过 14 个池的报价差分。LFJ Liquidity Book v2.1 重放了 4,848 次 getter，与优化前的证明结果逐字节一致。Ethereum Uniswap V3 的双向固定块报价与历史签名成交回放均通过。浏览器核对七条 EVM 链的 12 个已发布样本池和每链一组免地址双向报价，Ethereum 另测二跳和固定输出。Raydium CLMM 的 Token Fee、Bitmap、Seed、Dynamic 四组在本地 PostgreSQL 和 Kafka 下验证了限价单导致的报价撤销与恢复。 [固定块入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [浏览器回归](frontend/test/evm-quote-playground-browser.mjs)
 
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
