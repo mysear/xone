@@ -52,7 +52,9 @@ class ProgressDocument(unittest.TestCase):
   self.write(self.minimal().replace('|12.2.sample|WP01|IN_PROGRESS|','|12.2.unknown|WP01|LOCAL_SCOPE_VERIFIED|'))
   with self.assertRaises(ValueError):load_progress(self.root)
  def test_readable_evidence_cannot_be_swapped_for_an_unrelated_report(self):
-  text=(ROOT/'DEVELOPMENT_PROGRESS.md').read_text().replace('(integration/artifacts/local/rayclmm-dynamic-native-source.json)','(integration/artifacts/local/unrelated.json)')
+  original=(ROOT/'DEVELOPMENT_PROGRESS.md').read_text()
+  text=original.replace('integration/artifacts/local/rayclmm-dynamic-native-source.json','integration/artifacts/local/unrelated.json')
+  self.assertNotEqual(text,original)
   self.write(text)
   with self.assertRaises(ValueError):load_progress(self.root)
  def test_plan_reader_returns_only_its_named_section(self):
@@ -60,13 +62,24 @@ class ProgressDocument(unittest.TestCase):
   self.assertIn('预期',read_plan(self.root,'plan-one'));self.assertNotIn('无关',read_plan(self.root,'plan-one'))
   with self.assertRaises(ValueError):read_plan(self.root,'missing')
  def test_historical_scope_reads_its_own_task_table_and_evidence_counts(self):
+  self.write((ROOT/'DEVELOPMENT_PROGRESS.md').read_text())
+  reports=self.root/'integration/artifacts/local';reports.mkdir(parents=True)
   expected={'rayclmm':(480,2053),'rayclmm-token-fee':(968,0),'rayclmm-bitmap':(364,0),'rayclmm-seed':(464,0),'rayclmm-dynamic':(348,0)}
   for scope,(cases,ticks) in expected.items():
-   document=load_progress(ROOT,scope);coverage=load_coverage(ROOT,scope);tasks=document['current_batch']['plan_task_progress']
-   self.assertEqual(len(tasks),5);self.assertEqual(coverage['verified_math_cases'],cases)
-   self.assertEqual(coverage['verified_tickmath_vectors'],ticks)
-   self.assertEqual(document['batch_history'][-1],document['current_batch'])
-   self.assertIn(tasks[0]['title'],read_plan(ROOT,tasks[0]['plan_anchor']))
+   (reports/(scope+'-final-source.json')).write_text(json.dumps({
+    'passed':True,'cases':cases,'tickmath_vectors':ticks,'source_tree_sha256':scope,
+   }))
+  for scope,(cases,ticks) in expected.items():
+   with self.subTest(scope=scope):
+    document=load_progress(self.root,scope);coverage=load_coverage(self.root,scope);tasks=document['current_batch']['plan_task_progress']
+    self.assertEqual(len(tasks),5);self.assertEqual(coverage['verified_math_cases'],cases)
+    self.assertEqual(coverage['verified_tickmath_vectors'],ticks)
+    self.assertEqual(document['batch_history'][-1],document['current_batch'])
+    self.assertIn(tasks[0]['title'],read_plan(self.root,tasks[0]['plan_anchor']))
+    report='integration/artifacts/local/'+scope+'-final-source.json'
+    self.assertIn(report,tasks[-1]['evidence_refs'])
+    (self.root/report).unlink()
+    self.assertEqual(load_coverage(self.root,scope)['verified_math_cases'],0)
  def test_appending_unrelated_history_does_not_shift_historical_scopes(self):
   original=(ROOT/'DEVELOPMENT_PROGRESS.md').read_text();first='<a id="plan-2026-10-27-raydium-clmm-static"></a>'
   next_id=len(load_progress(ROOT)['batch_history'])+1

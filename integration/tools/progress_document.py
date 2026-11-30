@@ -49,10 +49,9 @@ def _status(value):
 
 
 def _refs(value):
-    # Authorized result cleanup keeps the original evidence path as a marked
-    # historical reference, without leaving a live link to a missing file.
-    matches = re.findall(r'\]\(([^)]+)\)|（`([^`]+)`，已清理）', value)
-    return [link or cleaned for link, cleaned in matches]
+    # Keep local and cleaned report paths available to the evidence checks.
+    matches = re.findall(r'\]\(([^)]+)\)|（`([^`]+)`，(?:已清理|本地输出)）', value)
+    return [link or local for link, local in matches]
 
 
 def _list(value):
