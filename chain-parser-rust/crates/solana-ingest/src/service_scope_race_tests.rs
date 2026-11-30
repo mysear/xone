@@ -1,10 +1,9 @@
 //! Actual normal Parser, RocksDB and tonic gRPC, driven by an independent local
 //! bank fixture. No supplier, token, live validator or mainnet access is required.
 #![allow(dead_code)]
-#[path = "../tests/support/normal_bank.rs"]
-mod normal_bank;
 use crate::{
     bank_manifest::*,
+    owner_baseline::normal_bank,
     rpc::Account,
     service::Parser,
     stream::*,

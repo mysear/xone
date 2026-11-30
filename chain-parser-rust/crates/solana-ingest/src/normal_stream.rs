@@ -394,7 +394,7 @@ impl Parser {
                             let result = BankManifest::load(
                                 &path, cfg, &target, &catalog, &record.frame.source, &bank,
                             );
-                            if !from.is_some_and(|start| bank.slot.saturating_sub(start) < cfg.max_replay_slots)
+                            if from.is_none_or(|start| bank.slot.saturating_sub(start) >= cfg.max_replay_slots)
                                 || result.as_ref().err().is_none_or(|e| e.0 != "BANK_AUTHORITY_UNAVAILABLE")
                             {
                                 break result;

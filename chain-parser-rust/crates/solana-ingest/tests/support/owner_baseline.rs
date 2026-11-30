@@ -1,5 +1,5 @@
 #[path = "normal_bank.rs"]
-mod normal_bank;
+pub(crate) mod normal_bank;
 
 use xone_domain::{hash, scope_hash, BlockRef, Snapshot, SnapshotRef, SCHEMA_VERSION};
 use xone_solana_ingest::rpc::decode_cpmm_at;
