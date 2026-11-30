@@ -86,7 +86,7 @@ reorg-journal-test: build debug-build
 	python3 tools/acceptance/reorg_smoke.py --transport http-development
 
 full-local-acceptance: check fixture-test durable-journal-test reorg-journal-test v3-quote-test multidex-quote-test stable-quote-test singleton-quote-test raydium-quote-test orca-quote-test rayclmm-quote-test rayclmm-token-fee-quote-test rayclmm-bitmap-quote-test rayclmm-seed-quote-test rayclmm-dynamic-quote-test receipt-witness-quote-test source-wal-quote-test receipt-root-quote-test orca-exact-out-current-check rayclmm-exact-out-current-check v3-exact-out-current-check
-	python3 tools/acceptance/report.py
+	python3 tools/acceptance/report.py --full-local
 
 .PHONY: v3-differential-test v3-quote-test v3-reference-refresh
 v3-differential-test:
