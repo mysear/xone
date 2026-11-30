@@ -512,8 +512,12 @@ def same_binary_freeze(records):
     return len(set(fingerprints))==1
 
 
-def live_pool_configs(fixtures, endpoint):
+def live_pool_configs(fixtures, endpoint, *, cross_dex=False):
     pools = [pool_config(fixture) for fixture in fixtures]
+    if cross_dex:
+        # This Raydium CPMM pool connects USDT to the Orca WSOL/USDC pool.
+        pools[0].update(id='AddZXoGEs6pR6bgp51vjNasKN8jFnizsu6j5P3PSphqk',
+                        token1='Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB')
     read = rpc_read(endpoint, 'getMultipleAccounts', [
         [pool['id'] for pool in pools], {'encoding': 'base64', 'commitment': 'finalized'},
     ])
@@ -525,6 +529,15 @@ def live_pool_configs(fixtures, endpoint):
         current = parse_pool(row['protocol'], pool['id'], account)
         require((current['mint_a'], current['mint_b']) == (pool['token0'], pool['token1']),
                 'live-pool-mint-drift')
+        if cross_dex and fixture.label == 'cpmm':
+            pool['accounts'] = [pool['id'], current['vault_a'], current['vault_b'],
+                                current['config'], current['mint_a'], current['mint_b']]
+            config_read = rpc_read(endpoint, 'getMultipleAccounts', [
+                [current['config']], {'encoding': 'base64', 'commitment': 'finalized'},
+            ])
+            config = config_read['response']['result']['value'][0]
+            require(config is not None and config['owner'] == pool['program_id'], 'live-pool-config-owner')
+            pool['fee_numerator'] = int.from_bytes(account_bytes(config)[12:20], 'little')
         if fixture.label != 'cpmm':
             span = (60 if fixture.label == 'clmm' else 88) * current['tick_spacing']
             require(span > 0, 'live-pool-tick-spacing')
@@ -536,42 +549,63 @@ def live_pool_configs(fixtures, endpoint):
     return pools
 
 
-def live_scope_quotes(router_url, token, snapshot, pools):
+def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
     ids = {pool['id'] for pool in pools}
     mint_a, mint_b = pools[0]['token0'], pools[0]['token1']
-    require(all({pool['token0'], pool['token1']} == {mint_a, mint_b} for pool in pools),
-            'live-pool-token-pair-drift')
+    hops = 1
+    if cross_dex:
+        require(len(pools) == 2 and mint_a == pools[1]['token0'] and mint_b != pools[1]['token1'],
+                'live-cross-dex-token-pair')
+        mint_a, mint_b = mint_b, pools[1]['token1']
+        hops = 2
+    else:
+        require(all({pool['token0'], pool['token1']} == {mint_a, mint_b} for pool in pools),
+                'live-pool-token-pair-drift')
     results = []
     for sell, buy in ((mint_a, mint_b), (mint_b, mint_a)):
         common = {'chainKey': CHAIN, 'sellToken': sell, 'buyToken': buy,
-                  'slippageBps': 50, 'verification': 'FAST', 'constraints': {'maxHops': 1}}
-        exact_in = read_http(router_url + '/v1/quote', token,
-                             dict(common, kind='EXACT_IN', sellAmount='1000000'), timeout=15)
-        exact_out = read_http(router_url + '/v1/quote-exact-out', token,
-                              dict(common, kind='EXACT_OUT', buyAmount='15000', maxSellAmount='1000000'), timeout=15)
-        require(exact_in['http_status'] == exact_out['http_status'] == 200, 'live-solana-quote-rejected')
+                  'slippageBps': 50, 'verification': 'FAST', 'constraints': {'maxHops': hops}}
+        in_url, out_url = router_url + '/v1/quote', router_url + '/v1/quote-exact-out'
+        request_in = dict(common, kind='EXACT_IN', sellAmount='1000000')
+        request_out = dict(common, kind='EXACT_OUT', buyAmount='15000', maxSellAmount='1000000')
+        exact_in = read_http(in_url, token, request_in, timeout=15)
+        exact_out = read_http(out_url, token, request_out, timeout=15)
+        for kind, response in (('EXACT_IN', exact_in), ('EXACT_OUT', exact_out)):
+            require(response['http_status'] == 200,
+                    f'live-solana-quote-rejected:{kind}:{sell}:{response["http_status"]}:{str(response["body"])[:300]}')
         q_in, q_out = exact_in['body'], exact_out['body']
         require(all(q['estimateOnly'] and q['snapshotRef'] == snapshot for q in (q_in, q_out)),
                 'live-quote-snapshot-or-mode')
         in_paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in q_in['routes']]
         out_paths = [[edge['pool_id'] for edge in route['edges']] for route in q_out['routes']]
-        require(len(in_paths) == len(out_paths) == 1
-                and all(len(path) == 1 and path[0] in ids for path in in_paths + out_paths), 'live-quote-pool-path')
+        require(len(in_paths) == len(out_paths) == 1 and all(
+            len(path) == hops and set(path) <= ids for path in in_paths + out_paths), 'live-quote-pool-path')
         require(q_in['consumedIn'] == '1000000' and q_in['refund'] == '0'
                 and decimal_amount(q_in['grossBuyAmount'], 'live-output') > 0
                 and q_out['buyAmount'] == '15000'
                 and 0 < decimal_amount(q_out['requiredSellAmount'], 'live-input') <= 1000000,
                 'live-quote-amounts')
-        results.append({'sell': sell, 'buy': buy, 'exact_in_output': q_in['grossBuyAmount'],
-                        'exact_in_pool': in_paths[0][0], 'exact_out_input': q_out['requiredSellAmount'],
-                        'exact_out_pool': out_paths[0][0]})
+        result = {'sell': sell, 'buy': buy, 'exact_in_output': q_in['grossBuyAmount'],
+                  'exact_in_pools': in_paths[0], 'exact_out_input': q_out['requiredSellAmount'],
+                  'exact_out_pools': out_paths[0]}
+        if cross_dex:
+            path = [pool['id'] for pool in pools]
+            if sell != mint_a:
+                path.reverse()
+            require(in_paths == out_paths == [path], 'live-cross-dex-path-order')
+            for url, request in ((in_url, request_in), (out_url, request_out)):
+                limited = read_http(url, token, dict(request, constraints={'maxHops': 1}), timeout=15)
+                require(limited['http_status'] == 404 and limited['body']['error'] == 'NO_ROUTE',
+                        'live-cross-dex-one-hop-limit')
+        results.append(result)
     return results
 
 
-def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog):
+def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=False):
+    labels = ('cpmm', 'orca') if cross_dex else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
-                             catalog=catalog) for label in SPECS]
-    pools = live_pool_configs(fixtures, endpoint)
+                             catalog=catalog) for label in labels]
+    pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex)
     expected = {pool['id']: pool['protocol'] for pool in pools}
 
     def stop(child):
@@ -592,6 +626,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog)
         configs['parser']['startup']['max_baseline_age_ms'] = 120000
         configs['parser']['journal']['request_timeout_ms'] = 60000
         configs['router']['routing']['max_state_age_ms'] = 120000
+        if cross_dex:
+            configs['router']['routing']['max_hops'] = 2
         children = {}
         for alias, source in (('parser', parser_bin), ('router', router_bin)):
             configs[alias]['journal']['max_payload_bytes'] = 64 * 1024 * 1024
@@ -614,11 +650,11 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog)
                 if available == expected:
                     snapshot = chain['snapshotRef']
                     return {'snapshot': snapshot, 'pools': available,
-                            'quotes': live_scope_quotes(router_url, token, snapshot, pools)}
+                            'quotes': live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)}
             time.sleep(1)
         diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
                       for alias in children}
-        raise VerificationError(f'live-solana-three-pool-scope-unavailable: {diagnostic}')
+        raise VerificationError(f'live-solana-pool-scope-unavailable: {diagnostic}')
 
 
 def main():
@@ -628,6 +664,7 @@ def main():
     run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
+    live.add_argument('--cross-dex', action='store_true', help='verify Raydium and Orca two-hop routing on mainnet')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
@@ -638,7 +675,8 @@ def main():
     args=parser.parse_args()
     bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
     if args.command == 'live-quote':
-        report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(), **bank_inputs)
+        report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
+                                cross_dex=args.cross_dex, **bank_inputs)
         print(json.dumps(report, indent=2))
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return

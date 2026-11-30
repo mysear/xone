@@ -365,6 +365,13 @@ pub fn evaluate_path_context(
     } else {
         false
     };
+    let mixed_solana_estimate = funds.is_none()
+        && chain.is_some_and(|key| key.starts_with("solana:"))
+        && matches!(edges, [first, last] if
+            (first.protocol == xone_domain::raydium::PROFILE
+                && xone_protocol_math::orca::supports_profile(&last.protocol))
+            || (last.protocol == xone_domain::raydium::PROFILE
+                && xone_protocol_math::orca::supports_profile(&first.protocol)));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -407,7 +414,7 @@ pub fn evaluate_path_context(
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
             || xone_protocol_math::raydium_clmm::supports_profile(&pool.protocol)
-            || xone_protocol_math::orca::supports_profile(&pool.protocol)
+            || xone_protocol_math::orca::supports_profile(&pool.protocol) && !mixed_solana_estimate
             || matches!(
                 pool.protocol.as_str(),
                 xone_domain::pancake_bsc_lm::PROFILE
@@ -422,8 +429,8 @@ pub fn evaluate_path_context(
                     | xone_domain::pump::MIGRATION_PROFILE
                     | xone_domain::pump_amm::PROFILE
                     | xone_domain::pump_amm::BOOST_PROFILE
-                    | xone_domain::raydium::PROFILE
             )
+            || pool.protocol == xone_domain::raydium::PROFILE && !mixed_solana_estimate
             || pool.protocol == xone_domain::slipstream_context::PROFILE && !aerodrome_estimate
             || pool.protocol == xone_domain::lfj::PROFILE && !mixed_v3_estimate)
             && edges.len() != 1
@@ -534,7 +541,7 @@ pub fn evaluate_path_context(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if factory.is_some_and(|f| f != current) {
-            if !aerodrome_estimate && !mixed_v3_estimate {
+            if !aerodrome_estimate && !mixed_v3_estimate && !mixed_solana_estimate {
                 return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
             }
             factory = Some("");

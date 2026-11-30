@@ -41,6 +41,8 @@ XONE_SOLANA_PROCESS_RESULTS="$output" python3.11 -m unittest discover \
 python3.11 -B "$tool" live-quote --catalog "$catalog" --bank-directory "$bank_directory"
 ```
 
+为同一命令添加 `--cross-dex` 可复验 USDT ↔ USDC 经 WSOL 桥接的两跳报价。该范围包含 Raydium CPMM 的 WSOL/USDT 池与 Orca Whirlpools 的 WSOL/USDC 池。双向 ExactIn 和 ExactOut 均校验两跳池顺序、快照及金额。每个方向限制一跳均返回 `NO_ROUTE`。
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行
