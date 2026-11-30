@@ -172,8 +172,7 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result
                     pool.fee_numerator,
                     &input.0,
                     zero_for_one,
-                    pool.protocol == "aerodrome-v2-stable"
-                        || pool.protocol == "velodrome-v2-stable",
+                    aerodrome::is_stable_profile(&pool.protocol),
                 )?;
                 (q.amount_out, q.next_balances)
             }

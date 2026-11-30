@@ -3,15 +3,17 @@ use num_traits::{One, Zero};
 use xone_domain::{err, Result};
 
 pub const VOLATILE_PROFILE: &str = "aerodrome-v2-volatile";
+pub const STABLE_PROFILE: &str = "aerodrome-v2-stable";
 pub const VELODROME_VOLATILE_PROFILE: &str = "velodrome-v2-volatile";
 pub const VELODROME_STABLE_PROFILE: &str = "velodrome-v2-stable";
 const UINT256_OVERFLOW: &str = "AERO_UINT256_OVERFLOW";
 
+pub fn is_stable_profile(protocol: &str) -> bool {
+    matches!(protocol, STABLE_PROFILE | VELODROME_STABLE_PROFILE)
+}
+
 pub fn supports_exact_out(protocol: &str) -> bool {
-    matches!(
-        protocol,
-        VOLATILE_PROFILE | VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE
-    )
+    matches!(protocol, VOLATILE_PROFILE | VELODROME_VOLATILE_PROFILE) || is_stable_profile(protocol)
 }
 
 #[derive(Debug)]

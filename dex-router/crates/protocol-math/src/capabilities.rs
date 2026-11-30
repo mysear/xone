@@ -1,7 +1,7 @@
 //! Versioned capabilities describe admitted kernels, not live RPC/account readiness.
 use serde::{Deserialize, Serialize};
 use xone_domain::{Pool, Result};
-pub const VERSION: &str = "xone-protocol-capabilities/36";
+pub const VERSION: &str = "xone-protocol-capabilities/37";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtocolCapabilities {
@@ -83,10 +83,9 @@ fn describe_model(protocol: &str, adapter: &str, token_behavior: &str) -> Protoc
         token_behavior: token_behavior.into(),
         requires_funds_context: contextual,
         exact_out_route_scope: exact_out.then(|| {
-            if matches!(
-                protocol,
-                xone_domain::v2_swap::PROFILE | crate::aerodrome::VELODROME_STABLE_PROFILE
-            ) || crate::v3::supports_exact_out(protocol)
+            if protocol == xone_domain::v2_swap::PROFILE
+                || crate::aerodrome::is_stable_profile(protocol)
+                || crate::v3::supports_exact_out(protocol)
             {
                 "SIMPLE_PATH_SINGLE_FACTORY"
             } else if crate::managed_v2_pool::supports_bpt_exact_out(protocol)
