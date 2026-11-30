@@ -16,7 +16,7 @@ from current_v2_evidence import provider_id, sha
 from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, ETHEREUM_SWAP_WITNESS, ROOT,
                                OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
                                NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key, check_window_pool, config_for,
-                               main, replay_report, state_witness, verify_journal,
+                               main, replay_report, replay_v3_quoter, state_witness, v3_quote_amounts, verify_journal,
                                verify_pool_witness, verify_quotes, verify_replay, witness_v2_swaps)
 
 
@@ -35,6 +35,37 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_v3_quote_witness_binds_numbered_block_factory_and_all_calldata(self):
+        chain = 'evm:137'
+        ref = block(200, chain)
+        factory = '0x' + '11' * 20
+        probe = dict(protocol='uniswap-v3', factory=factory, token0='0x' + '22' * 20,
+                     token1='0x' + '33' * 20, fee_numerator=500)
+        target = dict(chain_key=chain, public_pool_probe=probe)
+        header = dict(number=hex(200), hash=ref['hash'], parentHash=ref['parent_hash'], timestamp=hex(200))
+        values = iter([header, '0x' + factory[2:].zfill(64),
+                       *(f'0x{amount:064x}' + '0' * 192 for amount in [11, 22, 33, 44]), header])
+        records = []
+
+        def read(method, params):
+            result = next(values)
+            records.append(dict(request=dict(jsonrpc='2.0', id=1, method=method, params=params),
+                                response=dict(jsonrpc='2.0', id=1, result=result)))
+            return result
+
+        self.assertEqual(v3_quote_amounts(target, ref, read), [11, 22, 33, 44])
+        self.assertEqual(replay_v3_quoter(target, ref, records), [11, 22, 33, 44])
+        for cause, index in [('BLOCK', 6), ('FACTORY', 1), ('REQUEST', 3)]:
+            with self.subTest(cause=cause), self.assertRaisesRegex(ValueError, f'PUBLIC_WINDOW_QUOTER_{cause}'):
+                changed = copy.deepcopy(records)
+                if cause == 'BLOCK':
+                    changed[index]['response']['result']['hash'] = '0x' + 'ff' * 32
+                elif cause == 'FACTORY':
+                    changed[index]['response']['result'] = '0x' + '00' * 32
+                else:
+                    changed[index]['request']['params'][0]['data'] = '0xc6a5026a'
+                replay_v3_quoter(target, ref, changed)
+
     def test_quotes_reject_wrong_direction_snapshot_and_exact_out_rounding(self):
         probe = dict(protocol='uniswap-v2-complete', pool='pool', token0='a', token1='b',
                      fee_denominator=1000, fee_numerator=0)

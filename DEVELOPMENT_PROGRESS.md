@@ -36,6 +36,8 @@ PancakeSwap V2 支持双向免地址固定输出，按 25/10,000 费率和原合
 
 Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时也检查报价是否因重组失效，失效返回 `409`。三个 HTTP 测试目标共 17 项通过，全目标 Clippy 通过。全量运行在隔离目录缺少 Orca SBF 测试输入处中断，挂载原输入后该目标 7 项通过。 [模拟入口](dex-router/crates/quote-api/src/lib.rs)
 
+五条首发链的 Uniswap V3 公网报价验收调用各链部署的 QuoterV2，核对末块哈希与工厂，再对照普通 Router 的两个方向和两种报价模式。Polygon PoS `98199618–98199624` 的 6 个提交和 Avalanche C-Chain `101767018–101767023` 的 3 个结算提交均通过，优化模式下离线报告逐字节一致。Base、Arbitrum One 和 OP Mainnet 的固定池基线已发布，连续窗口报价仍在复验。 [验收入口](integration/tools/acceptance/public_evm_window.py)
+
 按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)

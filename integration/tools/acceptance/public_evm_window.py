@@ -30,6 +30,14 @@ V2_SWAP_WITNESSES = {
     ('evm:1', 'uniswap-v2-complete'): (ETHEREUM_SWAP_WITNESS, 'ethereum-uniswap-v2-swap/1'),
     ('evm:56', 'pancake-v2'): (BSC_SWAP_WITNESS, 'evm-v2-swap/2'),
 }
+V3_QUOTERS = {
+    # QuoterV2 deployment and test amount in each pool token's base units.
+    'evm:10': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**6, 10**15)),
+    'evm:137': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**15, 10**6)),
+    'evm:8453': ('0x3d4e44eb1374240ce5f1b871ab261cd16335b76a', (10**15, 10**6)),
+    'evm:42161': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**15, 10**6)),
+    'evm:43114': ('0xbe0f5544ec67e9b3b2d979aaa43f18fd87e6257f', (10**15, 10**6)),
+}
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
@@ -356,14 +364,19 @@ def parser_log_tail(log):
 
 def quote_requests(target, *, exact_out=True):
     pool = target['public_pool_probe']
-    for sell, buy in ((pool['token0'], pool['token1']), (pool['token1'], pool['token0'])):
+    amounts = (10**18, 10**18)
+    if pool['protocol'] == 'uniswap-v3':
+        _, amounts = V3_QUOTERS[target['chain_key']]
+    tokens = (pool['token0'], pool['token1'])
+    for direction in range(2):
+        sell, buy = tokens[direction], tokens[1 - direction]
         base = dict(chainKey=target['chain_key'], sellToken=sell, buyToken=buy, verification='FAST', slippageBps=50)
-        yield dict(base, kind='EXACT_IN', sellAmount=str(10**18))
+        yield dict(base, kind='EXACT_IN', sellAmount=str(amounts[direction]))
         if exact_out:
-            yield dict(base, kind='EXACT_OUT', buyAmount=str(10**18), maxSellAmount=str(10**30))
+            yield dict(base, kind='EXACT_OUT', buyAmount=str(amounts[1 - direction]), maxSellAmount=str(10**30))
 
 
-def verify_quotes(target, record, quotes, *, exact_out=True):
+def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None):
     probe = target['public_pool_probe']
     pool, = record['pools']
     require(pool['pool_id'] == probe['pool'], 'PUBLIC_WINDOW_QUOTE_POOL')
@@ -372,7 +385,8 @@ def verify_quotes(target, record, quotes, *, exact_out=True):
     scale = probe['fee_denominator']
     fee_factor = scale - probe['fee_numerator']
     reserves = {probe['token0']: int(pool['reserve0']), probe['token1']: int(pool['reserve1'])}
-    for request, quote in zip(requests, quotes):
+    require((quoter_amounts is not None) == (probe['protocol'] == 'uniswap-v3'), 'PUBLIC_WINDOW_QUOTER_REQUIRED')
+    for index, (request, quote) in enumerate(zip(requests, quotes)):
         kind = request['kind']
         require(quote['snapshotRef'] == record['reference'] and quote['chainKey'] == target['chain_key']
                 and quote['kind'] == kind and quote['estimateOnly'] is True, 'PUBLIC_WINDOW_QUOTE_SNAPSHOT')
@@ -384,15 +398,74 @@ def verify_quotes(target, record, quotes, *, exact_out=True):
         if kind == 'EXACT_IN':
             amount = int(request['sellAmount'])
             with_fee = amount * fee_factor
-            expected = with_fee * reserve_out // (reserve_in * scale + with_fee)
+            expected = (quoter_amounts[index] if quoter_amounts is not None else
+                        with_fee * reserve_out // (reserve_in * scale + with_fee))
             require(quote['consumedIn'] == str(amount) and quote['grossBuyAmount'] == str(expected)
                     and quote['refund'] == '0', 'PUBLIC_WINDOW_QUOTE_AMOUNT')
         else:
             amount = int(request['buyAmount'])
-            require(reserve_out > amount, 'PUBLIC_WINDOW_QUOTE_RESERVE')
-            expected = reserve_in * amount * scale // ((reserve_out - amount) * fee_factor) + 1
+            if quoter_amounts is None:
+                require(reserve_out > amount, 'PUBLIC_WINDOW_QUOTE_RESERVE')
+                expected = reserve_in * amount * scale // ((reserve_out - amount) * fee_factor) + 1
+            else:
+                expected = quoter_amounts[index]
             require(quote['buyAmount'] == str(amount) and quote['requiredSellAmount'] == str(expected)
                     and quote['grossBuyAmount'] == str(amount), 'PUBLIC_WINDOW_QUOTE_AMOUNT')
+
+
+def v3_quote_amounts(target, block, read):
+    probe = target['public_pool_probe']
+    quoter, _ = V3_QUOTERS[target['chain_key']]
+    tag = hex(block['number_or_slot'])
+
+    def check_block():
+        header = read('eth_getBlockByNumber', [tag, False])
+        require(header['number'] == tag and header['hash'] == block['hash']
+                and header['parentHash'] == block['parent_hash']
+                and int(header['timestamp'], 16) * 1000 == block['timestamp_ms'], 'PUBLIC_WINDOW_QUOTER_BLOCK')
+
+    check_block()
+    factory = read('eth_call', [dict(to=quoter, data='0xc45a0155'), tag])
+    require(factory == '0x' + probe['factory'][2:].zfill(64), 'PUBLIC_WINDOW_QUOTER_FACTORY')
+    amounts = []
+    for request in quote_requests(target):
+        exact_in = request['kind'] == 'EXACT_IN'
+        selector = '0xc6a5026a' if exact_in else '0xbd21704a'
+        amount = int(request['sellAmount' if exact_in else 'buyAmount'])
+        data = (selector + request['sellToken'][2:].zfill(64) + request['buyToken'][2:].zfill(64)
+                + f"{amount:064x}{probe['fee_numerator']:064x}{0:064x}")
+        response = read('eth_call', [dict(to=quoter, data=data), tag])
+        require(isinstance(response, str) and re.fullmatch('0x[0-9a-f]{256}', response)
+                and int(response[:66], 16) > 0, 'PUBLIC_WINDOW_QUOTER_AMOUNT')
+        amounts.append(int(response[:66], 16))
+    check_block()
+    return amounts
+
+
+def capture_v3_quoter(target, block, endpoint):
+    records = []
+
+    def exchange(url, request, method):
+        raw = rpc_wire(url, request, method)
+        require(len(raw) <= 64 << 10, 'PUBLIC_WINDOW_QUOTER_BUDGET')
+        response = json.loads(raw, object_pairs_hook=pairs)
+        records.append(dict(request=request, response=response))
+        return response
+
+    v3_quote_amounts(target, block, lambda method, params: rpc(endpoint, method, params, exchange=exchange))
+    return records
+
+
+def replay_v3_quoter(target, block, observations):
+    require(isinstance(observations, list) and len(observations) == 7, 'PUBLIC_WINDOW_QUOTER_COVERAGE')
+    records = iter(observations)
+
+    def exchange(_endpoint, request, _method):
+        observation = next(records)
+        require(observation['request'] == request, 'PUBLIC_WINDOW_QUOTER_REQUEST')
+        return observation['response']
+
+    return v3_quote_amounts(target, block, lambda method, params: rpc('', method, params, exchange=exchange))
 
 
 def start_quote_router(stack, binary, owner):
@@ -430,7 +503,6 @@ def observe_quotes(target, record, router, log, api):
         if quote['snapshotRef'] != record['reference']:
             return None
         quotes.append(quote)
-    verify_quotes(target, record, quotes)
     return quotes
 
 
@@ -799,14 +871,22 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         result['swap_witness'] = online['swap_witness']
     if 'quotes' in online:
         pool, = chain['pools']
-        require((chain['key'], pool['protocol']) in V2_SWAP_WITNESSES, 'PUBLIC_WINDOW_QUOTE_SCOPE')
         probe = dict(pool, pool=pool['id'])
+        is_v3 = pool['protocol'] == 'uniswap-v3'
+        if is_v3:
+            probe['factory'] = pool['v3']['expected_factory']
         target = dict(chain_key=chain['key'], public_pool_probe=probe)
+        require(is_v3 and chain['key'] in V3_QUOTERS or (chain['key'], pool['protocol']) in V2_SWAP_WITNESSES,
+                'PUBLIC_WINDOW_QUOTE_SCOPE')
         quotes = online['quotes']
         require(isinstance(quotes, list), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
         # BSC captures made before the ExactOut adapter covered ExactIn only.
         exact_out = pool['protocol'] != 'pancake-v2' or len(quotes) != 2
-        verify_quotes(target, online['records'][-1], quotes, exact_out=exact_out)
+        last_record = online['records'][-1]
+        quoter_amounts = None
+        if is_v3:
+            quoter_amounts = replay_v3_quoter(target, last_record['reference']['block'], online['quoter_observations'])
+        verify_quotes(target, last_record, quotes, exact_out=exact_out, quoter_amounts=quoter_amounts)
         result['quote_checks'] = [
             dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
                  sell_amount=quote.get('requiredSellAmount', quote.get('consumedIn')),
@@ -902,9 +982,11 @@ def main(argv=None):
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
     target = targets[args.chain]
+    quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
     if args.quote_binary is not None and (args.replay_directory is not None or
-            (target['chain_key'], target['public_pool_probe']['protocol']) not in V2_SWAP_WITNESSES):
-        parser.error('--quote-binary requires a live capture of the pinned Ethereum or BSC V2 pool')
+            quote_scope not in V2_SWAP_WITNESSES and
+            not (quote_scope[1] == 'uniswap-v3' and quote_scope[0] in V3_QUOTERS)):
+        parser.error('--quote-binary requires a live capture of a pinned V2 or V3 pool')
     parlia = None
     if args.parlia_headers is not None or args.parlia_anchor is not None:
         if (args.chain != 'bsc' or args.replay_directory is None or args.parlia_headers is None
@@ -967,6 +1049,9 @@ def main(argv=None):
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
             if quotes is not None:
                 online['quotes'] = quotes
+                if chain['pools'][0]['protocol'] == 'uniswap-v3':
+                    online['quoter_observations'] = capture_v3_quoter(
+                        target, last['reference']['block'], last_check['rpc'])
             if 'rpc_records' in first_check or 'rpc_records' in last_check:
                 first_records, last_records = first_check.pop('rpc_records'), last_check.pop('rpc_records')
                 verify_pool_witness(target, chain, first_check, first_records)
