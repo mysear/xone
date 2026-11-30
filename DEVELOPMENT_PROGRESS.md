@@ -124,6 +124,8 @@ Orca 与 Raydium CLMM 的 ExactOut 专项验收分别通过 113 和 319 次 Rust
 
 Uniswap V3 和 Pancake V3 的 ExactOut 专项从隔离检出完整通过。原合约回放按仓库相对路径校验 388 份已加载文件的摘要，并逐项比较报价金额、池状态和交易回执。52 次 Rust 测试执行、155 项 Chromium 检查，以及普通和优化模式各 14 项证据校验通过。验收结束后已清理编译产物和报告。 [原合约回放](integration/tools/acceptance/verify_v3_exact_out.py)
 
+Base 主网从 finalized 高度 `64340311` 连续发布至少 24 个同代提交。Base 官方 RPC 与 Tenderly 用于区块解析和回执见证。末块 Uniswap V3 WETH/USDC 池的两个方向、两种免地址报价与 QuoterV2 一致。481 条采集记录通过优化模式离线重放，报告与现场逐字节一致。首轮 dRPC 与官方 RPC 组合触发限流和回执见证不足，第二轮按开发默认时效触发 `BASELINE_TOO_OLD`。通过轮复用了此前留存窗口的开发验收时效上限 2,400 秒。三轮临时目录均已清理。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
+
 ### 首批链迭代目标
 
 1. 补齐真实数据和状态证明。Solana 使用同一源的 Yellowstone 完整区块与账户流和 RPC，复验原生冻结 Bank 与断线补洞。EVM 恢复 R01／R03 原索引及 Avalanche 原封存输入，补齐 BSC Pancake V3 LM 切换前后两个固定高度的账户和存储证明。
