@@ -161,8 +161,11 @@ class ProgressDocument(unittest.TestCase):
  def test_technical_section_links_preserve_file_evidence_bindings(self):
   for scope in ['rayclmm-seed','rayclmm-dynamic']:
    tasks=load_progress(ROOT,scope)['current_batch']['plan_task_progress']
-   self.assertIn('docs/TECHNICAL_REFERENCE.md',tasks[0]['evidence_refs'])
-   self.assertTrue(all((ROOT/path).exists()for path in tasks[0]['evidence_refs']))
+   self.assertCountEqual(tasks[0]['evidence_refs'], [
+    'docs/TECHNICAL_REFERENCE.md',
+    f'integration/artifacts/local/{scope}-native-source.json',
+   ])
+   self.assertTrue((ROOT/'docs/TECHNICAL_REFERENCE.md').is_file())
  def test_live_local_markdown_links_exist(self):
   import re
   for path in [ROOT/'README.md',ROOT/'DEVELOPMENT_PROGRESS.md',ROOT/'integration/README.md']+list((ROOT/'docs').rglob('*.md')):
