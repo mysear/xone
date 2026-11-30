@@ -40,6 +40,8 @@ OP Mainnet 在固定块 `160079821` 将 Velodrome V2 volatile 和动态发现的
 
 OP Mainnet 的 Velodrome V2 volatile 与 Uniswap V3、Base 的 Aerodrome V2 volatile 与 Uniswap V3 均通过免地址双向两跳 ExactOut。目标沿用各自 ExactIn 输出。OP 所需输入为 `999` 和 `6022795364577102`，Base 为 `999999` 和 `19415568475437693852465`，均按最小单位计。两家 RPC 逐跳核对 QuoterV2 输出及 volatile 池的 `getAmountOut` 边界，少一个输入单位时未达到该跳目标。8 项 Rust 路由与费率取整回归及 BSC 两跳 ExactOut 联验通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+Avalanche LFJ Liquidity Book v2.1 接入在线和历史目录的 `LBPairCreated` 解码。创建块 `29154475` 的 WAVAX/USDC 池由 QuickNode 和 Avalanche 官方 RPC 分别通过发现、准入与重启重验，两次状态摘要均为 `0x235ada08040bf0c13bf50a64d0f59a67b751c5ff3fe3c58dd503061ec861f903`。准入检查工厂登记的 bin step、路由开关、代币代码摘要及克隆的实现和参数。创建块储备为零，同一池获得流动性后的免地址双向报价仍待连续区块联验。 [主网目录验收](chain-parser-go/internal/service/catalog_runtime_public_test.go)
+
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)

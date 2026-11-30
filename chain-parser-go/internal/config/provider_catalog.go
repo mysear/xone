@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"xone/chain-parser-go/internal/domain"
 )
 
 // ProviderProbeConfig uses public chain references. Authentication and claims
@@ -50,6 +52,7 @@ type FactoryDeployment struct {
 
 	PancakeBscLm *PancakeBscLmDiscoveryConfig `json:"pancake_bsc_lm,omitempty"`
 	Slipstream   *SlipstreamDiscoveryConfig   `json:"slipstream,omitempty"`
+	Lfj          *LfjDiscoveryConfig          `json:"lfj,omitempty"`
 }
 
 // Suggested Chain field: DynamicCatalog *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`.
@@ -62,6 +65,19 @@ type DynamicCatalogConfig struct {
 	MaxReceipts   int                 `json:"max_receipts"`
 	MaxLogs       int                 `json:"max_logs"`
 	Sources       []FactoryDeployment `json:"sources"`
+}
+
+func (s FactoryDeployment) AllowsTokens(token0, token1 string) bool {
+	var codes map[string]string
+	switch {
+	case s.Slipstream != nil:
+		codes = s.Slipstream.TokenCodeSHA256
+	case s.Lfj != nil:
+		codes = s.Lfj.TokenCodeSHA256
+	default:
+		return true
+	}
+	return codes[token0] != "" && codes[token1] != ""
 }
 
 func (c *DynamicCatalogConfig) Validate(chain string) error {
@@ -83,7 +99,10 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 		if (s.Version == slipstreamFactoryVersion || s.Slipstream != nil) && !s.validSlipstreamDiscovery(chain) {
 			return errors.New("DYNAMIC_CATALOG_SLIPSTREAM_INVALID")
 		}
-		isClone := s.Version == "aerodrome-v2" || s.Version == "velodrome-v2" || s.Version == slipstreamFactoryVersion
+		if (s.Version == domain.LfjProtocol || s.Lfj != nil) && !s.validLfjDiscovery(chain) {
+			return errors.New("DYNAMIC_CATALOG_LFJ_INVALID")
+		}
+		isClone := s.Version == "aerodrome-v2" || s.Version == "velodrome-v2" || s.Version == slipstreamFactoryVersion || s.Version == domain.LfjProtocol
 		if isClone {
 			if !catalogHex(s.PoolImplementation, 20, true) || !catalogHex(s.PoolImplementationCodeSHA256, 32, false) {
 				return errors.New("DYNAMIC_CATALOG_POOL_IMPLEMENTATION_REQUIRED")
@@ -99,6 +118,10 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 		case "uniswap-v3", "pancake-v3", slipstreamFactoryVersion:
 			if s.TickWordRadius > 32 || s.MaxInitializedTicks == 0 || s.MaxInitializedTicks > 65536 || s.MaxSteps == 0 || s.MaxSteps > 100000 {
 				return errors.New("DYNAMIC_CATALOG_V3_BUDGET_INVALID")
+			}
+		case domain.LfjProtocol:
+			if s.TickWordRadius != 0 || s.MaxInitializedTicks != 0 || s.MaxSteps == 0 || s.MaxSteps > 8192 {
+				return errors.New("DYNAMIC_CATALOG_LFJ_BUDGET_INVALID")
 			}
 		default:
 			return errors.New("DYNAMIC_CATALOG_VERSION_UNSUPPORTED")

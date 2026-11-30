@@ -1,9 +1,60 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
+
 	"xone/chain-parser-go/internal/domain"
 )
+
+type LfjDiscoveryConfig struct {
+	TokenCodeSHA256 map[string]string `json:"token_code_sha256"`
+	MaxBins         uint32            `json:"max_bins"`
+}
+
+func (s FactoryDeployment) validLfjDiscovery(chain string) bool {
+	d := s.Lfj
+	if chain != "evm:43114" || s.Version != domain.LfjProtocol || d == nil ||
+		s.PoolTemplate != nil || s.Address != "0x8e42f2f4101563bf679975178e880fd87d3efd4e" ||
+		s.FactoryCodeSHA256 != "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6" ||
+		s.PoolImplementation != "0xee5a90098b270596ec35d637b30d908c862c86df" ||
+		s.PoolImplementationCodeSHA256 != "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c" ||
+		len(d.TokenCodeSHA256) < 2 || len(d.TokenCodeSHA256) > 4096 || d.MaxBins == 0 || d.MaxBins > 4096 {
+		return false
+	}
+	for token, digest := range d.TokenCodeSHA256 {
+		if !catalogHex(token, 20, true) || !catalogHex(digest, 32, false) || token == s.Address || token == s.PoolImplementation {
+			return false
+		}
+	}
+	return true
+}
+
+func (s FactoryDeployment) LfjPool(id, tokenX, tokenY string, binStep uint32) (PoolConfig, bool) {
+	d := s.Lfj
+	if d == nil || !s.AllowsTokens(tokenX, tokenY) {
+		return PoolConfig{}, false
+	}
+	runtime, err := domain.LfjCloneRuntime(s.PoolImplementation, tokenX, tokenY, binStep)
+	if err != nil {
+		return PoolConfig{}, false
+	}
+	digest := sha256.Sum256(runtime)
+	codeHash := hex.EncodeToString(digest[:])
+	if s.PoolCodeSHA256 != "" && s.PoolCodeSHA256 != codeHash {
+		return PoolConfig{}, false
+	}
+	pool := PoolConfig{ID: id, Protocol: domain.LfjProtocol, Token0: tokenX, Token1: tokenY, FeeDenominator: 1000000000000000000,
+		Lfj: &LfjConfig{
+			ExpectedCodeSHA256: codeHash, ExpectedImplementation: s.PoolImplementation,
+			ExpectedImplementationCodeSHA256: s.PoolImplementationCodeSHA256,
+			ExpectedFactory:                  s.Address, ExpectedFactoryCodeSHA256: s.FactoryCodeSHA256,
+			ExpectedToken0CodeSHA256: d.TokenCodeSHA256[tokenX], ExpectedToken1CodeSHA256: d.TokenCodeSHA256[tokenY],
+			BinStep: binStep, TokenPolicy: "standard", MaxBins: d.MaxBins, MaxSteps: s.MaxSteps,
+		}}
+	return pool, pool.validateLfj("evm:43114")
+}
 
 type LfjConfig struct {
 	ExpectedCodeSHA256               string `json:"expected_code_sha256"`

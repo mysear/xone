@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -17,6 +18,7 @@ type publicFactorySample struct {
 	height, txIndex, logIndex uint64
 	block, tx, pool, ordinal  string
 	fee                       uint32
+	binStep                   uint32
 	tickSpacing               int32
 	poolCodeSHA256            string
 	poolProtocol              string
@@ -167,6 +169,32 @@ func TestPublicPolygonFactoryAdmission(t *testing.T) {
 		}})
 }
 
+func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live Avalanche C-Chain RPC")
+	}
+	testPublicFactoryAdmission(t, "evm:43114", "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b",
+		[]string{"docs-demo.avalanche-mainnet.quiknode.pro/ext/bc/C/rpc", "api.avax.network/ext/bc/C/rpc"}, []publicFactorySample{{
+			deployment: config.FactoryDeployment{
+				Address: "0x8e42f2f4101563bf679975178e880fd87d3efd4e", Version: ingest.LfjV21Factory,
+				ProvenanceID: "lfj-v21-avalanche-original", FactoryCodeSHA256: "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6",
+				PoolImplementation:           "0xee5a90098b270596ec35d637b30d908c862c86df",
+				PoolImplementationCodeSHA256: "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c",
+				Since:                        29154475,
+				MaxSteps:                     8192,
+				Lfj: &config.LfjDiscoveryConfig{MaxBins: 4096, TokenCodeSHA256: map[string]string{
+					"0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7": "cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b",
+					"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e": "ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b",
+				}},
+			},
+			height: 29154475, txIndex: 7, logIndex: 20, ordinal: "91", binStep: 20,
+			block: "0x2f2b619daadb1743b5f13ddc3db8ee7ab26dd3f5ddd1a09f31ab174842e5f986",
+			tx:    "0xa3ee4c5539a0396e10c75cc0f96188e246f6e93bd77b36b5226d342966d78d39",
+			pool:  "0xd446eb1660f766d533beceef890df7a69d26f7d1", poolProtocol: domain.LfjProtocol,
+			poolCodeSHA256: "ef6b43510eae22a8ae8f947b74c81fe5ce9700f8ccdf3aa279e8a41f0c49afbe",
+		}})
+}
+
 func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints []string, samples []publicFactorySample) {
 	t.Helper()
 	for _, sample := range samples {
@@ -178,16 +206,22 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 			for _, endpoint := range endpoints {
 				t.Run(endpoint, func(t *testing.T) {
 					var restartDelay time.Duration
+					catalogTimeout, runTimeout := 30*time.Second, 2*time.Minute
+					rpcTimeout := 10 * time.Second
+					if sample.deployment.Lfj != nil {
+						catalogTimeout, runTimeout = 2*time.Minute, 6*time.Minute
+						rpcTimeout = 30 * time.Second
+					}
 					if endpoint == "optimism.drpc.org" {
 						// Immediate restart validation returns HTTP 429 on this public endpoint.
 						restartDelay = time.Minute
 					}
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute+restartDelay)
+					ctx, cancel := context.WithTimeout(context.Background(), runTimeout+restartDelay)
 					defer cancel()
-					client := rpc.New([]string{"https://" + endpoint}, 10*time.Second, 16<<20)
+					client := rpc.New([]string{"https://" + endpoint}, rpcTimeout, 16<<20)
 					probe := config.ProviderProbeConfig{
 						HistoricalHeight: anchor.Height, HistoricalHash: anchor.Hash, Account: catalogAddr(1 << 16),
-						TimeoutMS: 30000, IntervalMS: 1000, MaxBackoffMS: 4000, MaxAgeMS: 120000, MaxProviders: 1,
+						TimeoutMS: 30000, IntervalMS: 1000, MaxBackoffMS: 4000, MaxAgeMS: uint64(runTimeout.Milliseconds()), MaxProviders: 1,
 					}
 					providers, err := NewProviderRuntime(client, chain, genesis, probe)
 					if err != nil {
@@ -207,7 +241,7 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 						Client: client, Providers: providers, Archive: archive,
 						CheckFence: func(ctx context.Context, _ CatalogFence) error { return ctx.Err() },
 						Config: config.DynamicCatalogConfig{
-							TimeoutMS: 30000, MaxCandidates: 16, MaxPools: 16, MaxBytes: 16 << 20, MaxReceipts: 4096, MaxLogs: 10000,
+							TimeoutMS: uint64(catalogTimeout.Milliseconds()), MaxCandidates: 16, MaxPools: 16, MaxBytes: 16 << 20, MaxReceipts: 4096, MaxLogs: 10000,
 							Sources: []config.FactoryDeployment{sample.deployment},
 						},
 					}
@@ -224,7 +258,7 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 						t.Fatalf("discover: %v, %v", candidates, err)
 					}
 					candidate := candidates[0]
-					if candidate.Pool != sample.pool || candidate.TransactionHash != sample.tx || candidate.TransactionIndex != sample.txIndex || candidate.LogIndex != sample.logIndex || candidate.Ordinal != sample.ordinal || candidate.Fee != sample.fee || candidate.TickSpacing != sample.tickSpacing {
+					if candidate.Pool != sample.pool || candidate.TransactionHash != sample.tx || candidate.TransactionIndex != sample.txIndex || candidate.LogIndex != sample.logIndex || candidate.Ordinal != sample.ordinal || candidate.Fee != sample.fee || candidate.TickSpacing != sample.tickSpacing || candidate.BinStep != sample.binStep {
 						t.Fatalf("unexpected candidate: %+v", candidate)
 					}
 					if runtime.CatalogSnapshot(namespace).Ready {
@@ -252,13 +286,21 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					if entry.TemplateBinding != nil {
 						code = entry.TemplateBinding.ActualRuntimeSHA256
 					}
+					if entry.Pool.Lfj != nil {
+						code = entry.Pool.Lfj.CodeSHA256
+						if entry.Pool.Lfj.BinStep != sample.binStep || entry.Pool.Lfj.Implementation != sample.deployment.PoolImplementation ||
+							entry.Pool.Lfj.ImplementationCodeSHA256 != sample.deployment.PoolImplementationCodeSHA256 {
+							t.Fatal("LFJ clone implementation or bin step changed")
+						}
+					}
 					if entry.Admission.Candidate != candidate || entry.Admission.StateDigest == "" || code == "" {
 						t.Fatal("missing candidate, state, or code binding")
 					}
 					if sample.poolCodeSHA256 != "" && code != sample.poolCodeSHA256 {
 						t.Fatalf("runtime code digest = %s, want %s", code, sample.poolCodeSHA256)
 					}
-					if sample.poolProtocol != "" && (entry.Pool.Protocol != sample.poolProtocol || code != sample.deployment.PoolCodeSHA256) {
+					if sample.poolProtocol != "" && entry.Pool.Protocol != sample.poolProtocol ||
+						sample.deployment.PoolCodeSHA256 != "" && code != sample.deployment.PoolCodeSHA256 {
 						t.Fatalf("pool model or clone digest differs: %s %s", entry.Pool.Protocol, code)
 					}
 					binding := [3]string{candidate.ID, entry.Admission.StateDigest, code}

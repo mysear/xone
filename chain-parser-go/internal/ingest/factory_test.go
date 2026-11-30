@@ -38,7 +38,7 @@ func factoryFixture(t *testing.T) (*FactoryDiscovery, FactoryBlock, *atomic.Int3
 	return d, batch, &published
 }
 func TestFactoryOriginalSignaturesFixedLocationsDedupAndAdmission(t *testing.T) {
-	for signature, topic := range map[string]string{V2PairCreatedSignature: V2PairCreatedTopic, V3PoolCreatedSignature: V3PoolCreatedTopic, SolidlyPoolCreatedSignature: SolidlyPoolCreatedTopic, SlipstreamPoolCreatedSignature: SlipstreamPoolCreatedTopic} {
+	for signature, topic := range map[string]string{V2PairCreatedSignature: V2PairCreatedTopic, V3PoolCreatedSignature: V3PoolCreatedTopic, SolidlyPoolCreatedSignature: SolidlyPoolCreatedTopic, SlipstreamPoolCreatedSignature: SlipstreamPoolCreatedTopic, LfjPairCreatedSignature: LfjPairCreatedTopic} {
 		h := sha3.NewLegacyKeccak256()
 		h.Write([]byte(signature))
 		if got := "0x" + hex.EncodeToString(h.Sum(nil)); got != topic {
@@ -63,6 +63,25 @@ func TestFactoryOriginalSignaturesFixedLocationsDedupAndAdmission(t *testing.T) 
 	}
 	if len(d.Snapshot(CatalogOnline)) != 1 || published.Load() != 1 {
 		t.Fatal(d.Snapshot(CatalogOnline), published.Load())
+	}
+}
+
+func TestFactoryLfjCreationPreservesTokenOrderAndZeroBasedIndex(t *testing.T) {
+	_, batch, _ := factoryFixture(t)
+	log := batch.Receipts[0].Logs[0]
+	log.Topics = []string{LfjPairCreatedTopic, "0x" + factoryWord(2), "0x" + factoryWord(1), "0x" + factoryWord(20)}
+	log.Data = "0x" + factoryWord(20) + factoryWord(0)
+	source := FactorySource{Address: log.Address, Version: LfjV21Factory, ProvenanceID: "verified-deployment"}
+	candidate, err := DecodeFactoryEvent(batch, source, log)
+	if err != nil || candidate.BinStep != 20 || candidate.Pool != factoryAddr(20) || candidate.Ordinal != "0" ||
+		candidate.Token0 != factoryAddr(2) || candidate.Token1 != factoryAddr(1) {
+		t.Fatal(candidate, err)
+	}
+	for _, malformed := range []string{"0x" + factoryWord(0), "0x" + factoryWord(65536), headHash("ff")} {
+		log.Topics[3] = malformed
+		if _, err := DecodeFactoryEvent(batch, source, log); !errors.Is(err, ErrFactoryEvent) {
+			t.Fatalf("accepted invalid bin step %s: %v", malformed, err)
+		}
 	}
 }
 

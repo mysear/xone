@@ -135,6 +135,11 @@ func OpenCatalogRuntime(o CatalogRuntimeOptions) (*CatalogRuntime, error) {
 			copy.Origins = append([]string(nil), policy.Origins...)
 			o.Config.Sources[i].Slipstream = &copy
 		}
+		if policy := o.Config.Sources[i].Lfj; policy != nil {
+			copy := *policy
+			copy.TokenCodeSHA256 = maps.Clone(policy.TokenCodeSHA256)
+			o.Config.Sources[i].Lfj = &copy
+		}
 	}
 
 	absolute, err := filepath.Abs(o.Path)
@@ -659,9 +664,6 @@ func (r *CatalogRuntime) makeDiscovery(client *rpc.Client, revision uint64, stag
 			return r.verifyFactoryCode(ctx, client, s.Address, c.Hash)
 		},
 		KeepCandidate: func(c ingest.FactoryCandidate) bool {
-			if c.Version != ingest.SlipstreamFactory {
-				return true
-			}
 			source, err := r.deployment(c.Factory)
 			return err == nil && source.AllowsTokens(c.Token0, c.Token1)
 		},

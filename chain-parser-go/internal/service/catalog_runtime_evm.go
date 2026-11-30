@@ -28,6 +28,8 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 		data = "0x22afcccb" + fmt.Sprintf("%064x", 2500)
 	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory, ingest.SlipstreamFactory:
 		data = "0xefde4e64" // allPoolsLength()
+	case ingest.LfjV21Factory:
+		data = "0x4e937c3a" // getNumberOfLBPairs()
 	}
 	params := map[string]string{"to": s.Address, "data": data}
 	var value string
@@ -142,12 +144,28 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 		if !valid {
 			return fail(ingest.ErrFactoryAdmission)
 		}
+	case ingest.LfjV21Factory:
+		var valid bool
+		poolConfig, valid = s.LfjPool(c.Pool, c.Token0, c.Token1, c.BinStep)
+		if !valid {
+			return fail(ingest.ErrFactoryAdmission)
+		}
+		data = "0x704037bd" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:] + fmt.Sprintf("%064x", c.BinStep)
 	default:
 		return fail(ingest.ErrFactorySource)
 	}
 	var member string
 	if err = client.Call(ctx, "eth_call", []any{map[string]string{"to": c.Factory, "data": data}, map[string]any{"blockHash": a.Hash, "requireCanonical": true}}, &member); err != nil {
 		return fail(err)
+	}
+	if c.Version == ingest.LfjV21Factory {
+		if len(member) != 258 || !strings.HasPrefix(member, "0x") ||
+			member[2:66] != fmt.Sprintf("%064x", c.BinStep) ||
+			(member[130:194] != fmt.Sprintf("%064x", 0) && member[130:194] != fmt.Sprintf("%064x", 1)) ||
+			member[194:] != fmt.Sprintf("%064x", 0) {
+			return fail(ingest.ErrFactoryAdmission)
+		}
+		member = "0x" + member[66:130]
 	}
 	address, err := catalogAddressWord(member)
 	if err != nil || address != c.Pool {

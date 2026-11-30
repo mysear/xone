@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+
+	"xone/chain-parser-go/internal/domain"
 )
 
 const OfficialUniswapV3Pool076 = "uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul"
@@ -105,6 +107,9 @@ var officialV3Deployments = map[string]V3TemplateDeployment{
 // Legacy mode still requires its exact pool hash. Template mode may omit it;
 // a supplied hash remains an additional strict constraint on that one instance.
 func ValidateFactoryPoolCode(chain, version, factory, factoryCode, poolCode string, template *V3PoolTemplateConfig) error {
+	if version == domain.LfjProtocol && template == nil && poolCode == "" {
+		return nil // Each pool binds the exact immutable-args clone during admission.
+	}
 	if template == nil {
 		if version == "pancake-v3" {
 			return errors.New("V3_TEMPLATE_PROFILE_UNREVIEWED")

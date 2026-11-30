@@ -40,11 +40,6 @@ func (s FactoryDeployment) validSlipstreamDiscovery(chain string) bool {
 	return true
 }
 
-func (s FactoryDeployment) AllowsTokens(token0, token1 string) bool {
-	return s.Slipstream == nil ||
-		(s.Slipstream.TokenCodeSHA256[token0] != "" && s.Slipstream.TokenCodeSHA256[token1] != "")
-}
-
 func (s FactoryDeployment) SlipstreamPool(id, token0, token1 string) (PoolConfig, bool) {
 	d := s.Slipstream
 	if d == nil || !s.AllowsTokens(token0, token1) {

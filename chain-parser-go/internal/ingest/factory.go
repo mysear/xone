@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"xone/chain-parser-go/internal/domain"
 )
 
 // Original ABI sources, @uniswap/v2-core and @uniswap/v3-core 1.0.1:
@@ -27,14 +29,17 @@ const (
 	AerodromeV2Factory             = "aerodrome-v2"
 	SlipstreamFactory              = "aerodrome-slipstream"
 	VelodromeV2Factory             = "velodrome-v2"
+	LfjV21Factory                  = domain.LfjProtocol
 	V2PairCreatedSignature         = "PairCreated(address,address,address,uint256)"
 	V3PoolCreatedSignature         = "PoolCreated(address,address,uint24,int24,address)"
 	SolidlyPoolCreatedSignature    = "PoolCreated(address,address,bool,address,uint256)"
 	SlipstreamPoolCreatedSignature = "PoolCreated(address,address,int24,address)"
+	LfjPairCreatedSignature        = "LBPairCreated(address,address,uint256,address,uint256)"
 	V2PairCreatedTopic             = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
 	V3PoolCreatedTopic             = "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
 	SolidlyPoolCreatedTopic        = "0x2128d88d14c80cb081c1252a5acff7a264671bf199ce226b53788fb26065005e"
 	SlipstreamPoolCreatedTopic     = "0xab0d57f0df537bb25e80245ef7748fa62353808c54d6e528a9dd20887aed9ac2"
+	LfjPairCreatedTopic            = "0x2c8d104b27c6b7f4492017a6f5cf3803043688934ebcaa6a03540beeaf976aff"
 )
 
 func FactoryCreationTopic(version string) string {
@@ -47,6 +52,8 @@ func FactoryCreationTopic(version string) string {
 		return SolidlyPoolCreatedTopic
 	case SlipstreamFactory:
 		return SlipstreamPoolCreatedTopic
+	case LfjV21Factory:
+		return LfjPairCreatedTopic
 	default:
 		return ""
 	}
@@ -54,7 +61,7 @@ func FactoryCreationTopic(version string) string {
 
 func IsFactoryCreationTopic(topic string) bool {
 	return topic == V2PairCreatedTopic || topic == V3PoolCreatedTopic ||
-		topic == SolidlyPoolCreatedTopic || topic == SlipstreamPoolCreatedTopic
+		topic == SolidlyPoolCreatedTopic || topic == SlipstreamPoolCreatedTopic || topic == LfjPairCreatedTopic
 }
 
 func FactoryPoolStable(topic string) (bool, error) {
@@ -125,7 +132,8 @@ type FactoryCandidate struct {
 	Ordinal          string
 	Fee              uint32
 	TickSpacing      int32
-	Stable           bool `json:",omitempty"`
+	Stable           bool   `json:",omitempty"`
+	BinStep          uint32 `json:",omitempty"`
 	Raw              RawRef
 }
 type CatalogNamespace string
@@ -433,7 +441,7 @@ func DecodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (Factor
 		return c, err
 	}
 	c.Token1, err = wordAddress(token1)
-	if err != nil || c.Token0 >= c.Token1 {
+	if err != nil || c.Token0 == c.Token1 || expected != LfjPairCreatedTopic && c.Token0 > c.Token1 {
 		return c, ErrFactoryEvent
 	}
 	data, err := hex.DecodeString(log.Data[2:])
@@ -468,6 +476,14 @@ func DecodeFactoryEvent(b FactoryBlock, s FactorySource, log FactoryLog) (Factor
 			return c, ErrFactoryEvent
 		}
 		c.Ordinal = ordinal.String()
+	case LfjPairCreatedTopic:
+		step, _ := hex.DecodeString(log.Topics[3][2:])
+		c.BinStep = uint32(binary.BigEndian.Uint16(step[30:]))
+		c.Pool, err = wordAddress(data[:32])
+		if err != nil || c.BinStep == 0 || new(big.Int).SetBytes(step[:30]).Sign() != 0 {
+			return c, ErrFactoryEvent
+		}
+		c.Ordinal = new(big.Int).SetBytes(data[32:]).String()
 	case V3PoolCreatedTopic:
 		feeWord, _ := hex.DecodeString(log.Topics[3][2:])
 		for _, v := range feeWord[:29] {

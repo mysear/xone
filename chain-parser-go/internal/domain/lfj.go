@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"strings"
@@ -12,6 +13,20 @@ import (
 
 const LfjProtocol = "lfj-lb-v21"
 const LfjAdapter = "lfj-lb/v2.1.0-fee-oracle-1"
+
+// LfjCloneRuntime returns the v2.1 immutable-args runtime for a pool.
+func LfjCloneRuntime(implementation, tokenX, tokenY string, step uint32) ([]byte, error) {
+	for _, address := range []string{implementation, tokenX, tokenY} {
+		if ValidateEVMAddress(address) != nil || address == SingletonZeroAddress {
+			return nil, errors.New("LFJ_CLONE_ADDRESS")
+		}
+	}
+	if step == 0 || step > 65535 {
+		return nil, errors.New("LFJ_BIN_STEP")
+	}
+	return hex.DecodeString("363d3d373d3d3d3d61002c806035363936013d73" + implementation[2:] +
+		"5af43d3d93803e603357fd5bf3" + tokenX[2:] + tokenY[2:] + fmt.Sprintf("%04x", step) + "002c")
+}
 
 type LfjBin struct {
 	ID          uint32 `json:"id"`

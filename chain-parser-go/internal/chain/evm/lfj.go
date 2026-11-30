@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -31,8 +32,8 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	}
 	// Immutable-args clone emitted by the pinned v2.1.0 factory. Every byte,
 	// implementation and immutable token/step argument is bound explicitly.
-	expected := "363d3d373d3d3d3d61002c806035363936013d73" + v.ExpectedImplementation[2:] + "5af43d3d93803e603357fd5bf3" + p.Token0[2:] + p.Token1[2:] + fmt.Sprintf("%04x", v.BinStep) + "002c"
-	if hex.EncodeToString(runtime) != expected {
+	expected, e := domain.LfjCloneRuntime(v.ExpectedImplementation, p.Token0, p.Token1, v.BinStep)
+	if e != nil || !bytes.Equal(runtime, expected) {
 		return fail("LFJ_IMMUTABLE_CLONE")
 	}
 	for _, identity := range []struct{ address, digest string }{{v.ExpectedImplementation, v.ExpectedImplementationCodeSHA256}, {v.ExpectedFactory, v.ExpectedFactoryCodeSHA256}, {p.Token0, v.ExpectedToken0CodeSHA256}, {p.Token1, v.ExpectedToken1CodeSHA256}} {
