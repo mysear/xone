@@ -34,6 +34,8 @@ Solana 官方 RPC 的 finalized slot `475763502` 通过 Raydium CPMM、Raydium C
 
 Solana 官方 RPC 的 finalized slot `475767807` 通过 Raydium CPMM 与 Orca Whirlpools 的免地址双向两跳报价。输入 1,000,000 个最小单位时，USDT → WSOL → USDC 输出 958,685，反向输出 957,721。每个方向买入 15,000 个最小单位时，ExactOut 所需输入分别为 15,054 和 15,070。一跳限制在两个方向和模式均返回 `NO_ROUTE`。两跳 ExactOut 的准入范围为报价模式下这两个适配器的组合。8 项 Rust 路由回归通过。 [两跳复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
+Solana 三池通过主网 Parser 停机和原目录重启。Router 在停机期间返回 `503 CHAIN_NOT_READY`，从 slot `475769487` 恢复到 `475769666`，代次、writer epoch 与 journal 游标均从 1 进到 2。恢复后的免地址双向 ExactIn 输出为 71,484 和 13,977,839，ExactOut 所需输入为 209,835 和 1,074。官方 Solana RPC 提供账户，PublicNode 独立复核两个 finalized 区块的哈希、父块哈希和时间。 [恢复复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创建前扩容返回 404，创建块提交后发现游标和 owner 游标均为 2，扩容后代次为 2。Router 同时发布 Aerodrome V2 与 Slipstream 两个可报价的池。对新池 `0x93630ed14c0440de30fbefa9ae1d02fced855862` 的免地址双向 ExactIn 和 ExactOut 均匹配 Base 官方 RPC 和 Tenderly 的 Slipstream QuoterV2。ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142`，ExactOut 所需输入分别为 `1000000000000000` 和 `252640107553861655759960`，金额均为最小单位。动态准入核验工厂、克隆、实现、Voter、模块与已审核代币的代码。覆盖范围为该固定块及配置允许的代币对。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)

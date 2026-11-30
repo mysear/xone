@@ -601,7 +601,21 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
     return results
 
 
-def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=False):
+def live_block_witness(snapshot, endpoint):
+    block = snapshot['block']
+    slot = block['number_or_slot']
+    record = rpc_read(endpoint, 'getBlock', [slot, {
+        'encoding': 'json', 'transactionDetails': 'none', 'rewards': False,
+        'commitment': 'finalized', 'maxSupportedTransactionVersion': 0,
+    }])
+    witness = sourcebank_block(record, slot)
+    require(witness['blockhash'] == block['hash'] and witness['previousBlockhash'] == block['parent_hash']
+            and witness['blockTime'] * 1000 == block['timestamp_ms'], 'live-block-witness-mismatch')
+    return {'slot': slot, 'hash': witness['blockhash'], 'parent_slot': witness['parentSlot']}
+
+
+def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=False,
+                   restart_parser=False, witness_endpoint=None):
     labels = ('cpmm', 'orca') if cross_dex else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
@@ -625,36 +639,76 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         configs['parser']['chains'][0].update(rpc_urls=[endpoint], pools=pools)
         configs['parser']['startup']['max_baseline_age_ms'] = 120000
         configs['parser']['journal']['request_timeout_ms'] = 60000
+        configs['parser']['journal']['poll_interval_ms'] = 30000
         configs['router']['routing']['max_state_age_ms'] = 120000
         if cross_dex:
             configs['router']['routing']['max_hops'] = 2
         children = {}
+        commands = {}
         for alias, source in (('parser', parser_bin), ('router', router_bin)):
             configs[alias]['journal']['max_payload_bytes'] = 64 * 1024 * 1024
             binary, _ = pin_binary(source, root / 'binaries')
             config = root / (alias + '.json')
             config.write_text(json.dumps(configs[alias]))
             config.chmod(0o600)
-            log = stack.enter_context((root / (alias + '.log')).open('w'))
-            children[alias] = subprocess.Popen([str(binary), '--config', str(config)], stdout=log,
-                                               stderr=subprocess.STDOUT)
-            stack.callback(stop, children[alias])
+            commands[alias] = [str(binary), '--config', str(config)]
+
+        def start(alias):
+            log = stack.enter_context((root / (alias + '.log')).open('a'))
+            child = subprocess.Popen(commands[alias], stdout=log, stderr=subprocess.STDOUT)
+            stack.callback(stop, child)
+            children[alias] = child
+
+        for alias in commands:
+            start(alias)
         router_url = f'http://127.0.0.1:{router_port}'
-        deadline = time.monotonic() + 75
-        while time.monotonic() < deadline and all(child.poll() is None for child in children.values()):
+
+        def scope():
             reply = read_http(router_url + '/v1/quote-options', token)
-            chain = next((row for row in reply.get('body', {}).get('chains', [])
-                          if row['chainKey'] == CHAIN), {})
-            if chain.get('ready'):
-                available = {pool['poolId']: pool['protocol'] for pool in chain['pools'] if pool['available']}
-                if available == expected:
-                    snapshot = chain['snapshotRef']
-                    return {'snapshot': snapshot, 'pools': available,
-                            'quotes': live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)}
-            time.sleep(1)
-        diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
-                      for alias in children}
-        raise VerificationError(f'live-solana-pool-scope-unavailable: {diagnostic}')
+            return next((row for row in reply.get('body', {}).get('chains', [])
+                         if row['chainKey'] == CHAIN), {})
+
+        def qualified():
+            deadline = time.monotonic() + 75
+            while time.monotonic() < deadline and all(child.poll() is None for child in children.values()):
+                chain = scope()
+                if chain.get('ready'):
+                    available = {pool['poolId']: pool['protocol'] for pool in chain['pools'] if pool['available']}
+                    if available == expected:
+                        snapshot = chain['snapshotRef']
+                        return {'snapshot': snapshot, 'pools': available,
+                                'quotes': live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)}
+                time.sleep(1)
+            diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
+                          for alias in children}
+            raise VerificationError(f'live-solana-pool-scope-unavailable: {diagnostic}')
+
+        result = qualified()
+        if restart_parser:
+            stop(children['parser'])
+            deadline = time.monotonic() + 30
+            while scope().get('ready') and time.monotonic() < deadline:
+                time.sleep(1)
+            market = result['quotes'][0]
+            withdrawn = read_http(router_url + '/v1/quote', token, {
+                'chainKey': CHAIN, 'kind': 'EXACT_IN', 'sellToken': market['sell'], 'buyToken': market['buy'],
+                'sellAmount': '1000000', 'slippageBps': 50, 'verification': 'FAST',
+                'constraints': {'maxHops': 2 if cross_dex else 1},
+            })
+            require(withdrawn['http_status'] == 503 and withdrawn['body']['error'] == 'CHAIN_NOT_READY',
+                    'live-quote-served-after-parser-shutdown')
+            start('parser')
+            recovered = qualified()
+            previous, current = result['snapshot'], recovered['snapshot']
+            require(current['block']['number_or_slot'] > previous['block']['number_or_slot']
+                    and all(current[key] > previous[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
+                    'live-parser-restart-fence')
+            result['recovered'] = recovered
+        if witness_endpoint:
+            result['block_witness'] = live_block_witness(result['snapshot'], witness_endpoint)
+            if restart_parser:
+                result['recovered']['block_witness'] = live_block_witness(result['recovered']['snapshot'], witness_endpoint)
+        return result
 
 
 def main():
@@ -665,6 +719,8 @@ def main():
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
     live.add_argument('--cross-dex', action='store_true', help='verify Raydium and Orca two-hop routing on mainnet')
+    live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
+    live.add_argument('--witness-endpoint', help='independent HTTP RPC for both finalized block headers')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
@@ -676,7 +732,8 @@ def main():
     bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
     if args.command == 'live-quote':
         report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
-                                cross_dex=args.cross_dex, **bank_inputs)
+                                cross_dex=args.cross_dex, restart_parser=args.restart_parser,
+                                witness_endpoint=args.witness_endpoint, **bank_inputs)
         print(json.dumps(report, indent=2))
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
