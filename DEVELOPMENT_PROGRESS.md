@@ -44,6 +44,8 @@ Avalanche LFJ Liquidity Book v2.1 接入在线和历史目录的 `LBPairCreated`
 
 Avalanche LFJ 目录在官方归档 RPC 上继续重验池从空储备到双侧有流动性的状态。固定块 `29155735` 的 121 个非空 bin 均校验通过，状态摘要为 `0x3137bcb1c2fc9a58c39cf33679cd70675b7d4faf0a8bb615243cadf01be57c2c`。按 bin ID 区间并行遍历，并核对区间边界和每个 bin 的反向链接。QuickNode 对同一流动性块的目录重验返回 HTTP 429。两家 RPC 的原合约对双向 ExactIn 和 ExactOut 返回一致，公开 RPC 直连的常规 Parser 启动仍有超时。
 
+用 `XONE_LFJ_RPC_CAPTURE` 记录官方 RPC 的固定块状态，再以 `r02_public_factory_process.py --case avalanche-lfj-quote --lfj-rpc-replay` 启动普通 Go Parser 和 Rust Router。509 个固定块调用进入重放目录。WAVAX→USDC 与 USDC→WAVAX 的免地址 ExactIn 输出分别为 `1667359` 和 `59735425166157157`，以这两个输出为目标的 ExactOut 所需输入分别为 `99999998764682304` 和 `1000000`，均以最小单位计。两家 RPC 的原合约返回值一致。此验收使用固定块和显式池配置，创建块到有流动性块的连续发布和动态入图仍待验收。 [报价验收](integration/tools/acceptance/r02_public_factory_process.py)
+
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)

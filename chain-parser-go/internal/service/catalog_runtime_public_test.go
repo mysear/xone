@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,6 +233,9 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					ctx, cancel := context.WithTimeout(context.Background(), runTimeout+restartDelay)
 					defer cancel()
 					client := rpc.New([]string{"https://" + endpoint}, rpcTimeout, 16<<20)
+					if sample.liquidity != nil && endpoint == "api.avax.network/ext/bc/C/rpc" {
+						recordPublicLfjRPC(t, client, sample.liquidity.hash)
+					}
 					probe := config.ProviderProbeConfig{
 						HistoricalHeight: anchor.Height, HistoricalHash: anchor.Hash, Account: catalogAddr(1 << 16),
 						TimeoutMS: 30000, IntervalMS: 1000, MaxBackoffMS: 4000, MaxAgeMS: uint64(runTimeout.Milliseconds()), MaxProviders: 1,
@@ -389,4 +394,48 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 			}
 		})
 	}
+}
+
+func recordPublicLfjRPC(t *testing.T, client *rpc.Client, blockHash string) {
+	t.Helper()
+	path := os.Getenv("XONE_LFJ_RPC_CAPTURE")
+	if path == "" {
+		return
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := file.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var mu sync.Mutex
+	encoder := json.NewEncoder(file)
+	client.SetHTTPRecorder(func(_ context.Context, _ string, method string, params json.RawMessage, response []byte, status int) error {
+		if status != 200 || (method != "eth_call" && method != "eth_getCode" && method != "eth_getStorageAt") {
+			return nil
+		}
+		var args []json.RawMessage
+		var anchor struct {
+			BlockHash        string `json:"blockHash"`
+			RequireCanonical bool   `json:"requireCanonical"`
+		}
+		var reply struct {
+			Result string `json:"result"`
+		}
+		if json.Unmarshal(params, &args) != nil || len(args) == 0 ||
+			json.Unmarshal(args[len(args)-1], &anchor) != nil || anchor.BlockHash != blockHash || !anchor.RequireCanonical ||
+			json.Unmarshal(response, &reply) != nil || reply.Result == "" {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return encoder.Encode(struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+			Result string          `json:"result"`
+		}{method, params, reply.Result})
+	})
 }
