@@ -1114,7 +1114,7 @@ def lfj_amount(call, pool, amount, swap_for_y, *, exact_out=False):
     return amount
 
 
-def lfj_reference(endpoint, case, mixed):
+def lfj_reference(endpoint, case, mixed, *, include_direct=False):
     tag = hex(case.quote_height)
     anchor = dict(blockHash=case.quote_hash, requireCanonical=True)
 
@@ -1170,13 +1170,23 @@ def lfj_reference(endpoint, case, mixed):
         # This sample has exact intermediate and final delivery at the targets.
         require(lfj_amount(call, pool, forward_required, True) == forward_mid
                 and lfj_amount(call, pool, reverse_mid, False) == reverse_output, 'LFJ_V3_REFERENCE_SURPLUS')
-        check_block()
-        return (
+        references = (
             (tokens[0], usdt, (forward_input, forward_leg, forward_output),
              (forward_required, forward_mid, forward_output), [pool, v3]),
             (usdt, tokens[0], (reverse_input, reverse_leg, reverse_output),
              (reverse_required, reverse_mid, reverse_output), [v3, pool]),
         )
+        if include_direct:
+            lfj_required = lfj_amount(call, pool, forward_leg, True, exact_out=True)
+            v3_required = uni(reverse_leg, usdt, usdc, exact_out=True)
+            references += (
+                (*tokens, (forward_input, forward_leg), (lfj_required, forward_leg), [pool]),
+                (*tokens[::-1], (reverse_leg, reverse_output), (reverse_mid, reverse_output), [pool]),
+                (usdc, usdt, (forward_leg, forward_output), (forward_mid, forward_output), [v3]),
+                (usdt, usdc, (reverse_input, reverse_leg), (v3_required, reverse_leg), [v3]),
+            )
+        check_block()
+        return references
 
     amounts = []
     for (sell, buy), (amount, swap_for_y) in zip((tokens, tokens[::-1]), ((10**17, True), (10**6, False))):
@@ -1201,12 +1211,12 @@ def lfj_recorded_state(path, block_hash):
     return recorded
 
 
-def check_lfj_quotes(router, token, case, references, *, mixed):
+def check_lfj_quotes(router, token, case, references):
     quotes, orders = [], []
     for sell, buy, exact_in_amounts, exact_out_amounts, path in references:
         amount, *_, output = map(str, exact_in_amounts)
         result = quote(router, token, case, sell, buy, amount, output, path)
-        if mixed:
+        if len(path) > 1:
             first = quote(router, token, case, sell, case.static_pool['token1'], amount,
                           str(exact_in_amounts[1]), path[:1])
             require(first['snapshotRef'] == result['snapshotRef'], 'LFJ_V3_EXACT_IN_INTERMEDIATE_SNAPSHOT')
@@ -1215,7 +1225,8 @@ def check_lfj_quotes(router, token, case, references, *, mixed):
         quotes.append(result)
         orders.append((sell, buy, exact_out_amounts, path))
     snapshot = quotes[0]['snapshotRef']
-    require(snapshot == quotes[1]['snapshotRef'] and snapshot['block']['hash'] == case.quote_hash,
+    require(all(result['snapshotRef'] == snapshot for result in quotes)
+            and snapshot['block']['hash'] == case.quote_hash,
             'LFJ_QUOTE_SNAPSHOT_CHANGED')
     return dict(exact_in=quotes, exact_out=check_exact_out(router, token, case, snapshot, orders))
 
@@ -1256,7 +1267,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         wait(router_process, router + '/v1/quote-options', token, lambda state:
              any(chain.get('ready') and chain['snapshotRef']['block']['hash'] == case.quote_hash
                  for chain in state.get('chains', [])), timeout=180)
-        quotes = check_lfj_quotes(router, token, case, witnesses[0], mixed=mixed)
+        quotes = check_lfj_quotes(router, token, case, witnesses[0])
         report = dict(block=case.quote_height, **quotes,
                       quote_reference_source_count=len(witnesses), recorded_state_calls=len(recorded or {}))
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -1291,7 +1302,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     successor_direct = {}
     if case.lfj_quote_inputs:
         def mixed_lfj_reference(block_case, endpoint):
-            return lfj_reference(endpoint, block_case, True)
+            return lfj_reference(endpoint, block_case, True, include_direct=True)
 
         lfj_witness = checked_reference(case, reference_sources, mixed_lfj_reference)
         for number, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
@@ -1466,6 +1477,13 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             return dict(withdrawn=withdrawn, catalog=qualified['catalog'], scope=expanded)
 
         if case.lfj_quote_inputs:
+            def check_funded_quotes(block_case, references, snapshot):
+                mixed = check_lfj_quotes(router, token, block_case, references[:2])
+                direct = check_lfj_quotes(router, token, block_case, references[2:])
+                require(mixed['exact_in'][0]['snapshotRef'] == direct['exact_in'][0]['snapshotRef']
+                        == snapshot, 'LFJ_QUOTE_SNAPSHOT_CHANGED')
+                return dict(mixed, direct_quotes=direct)
+
             def published(chain, target, block_hash, seq):
                 snapshot = chain.get('snapshotRef') or {}
                 return (chain.get('ready') and snapshot['block']['number_or_slot'] == target
@@ -1491,24 +1509,20 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                      published(open_scope(state), target, block_hash, seq))
             options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
             current = open_scope(options)['snapshotRef']
-            quotes = check_lfj_quotes(router, token, case, lfj_witness, mixed=True)
-            require(quotes['exact_in'][0]['snapshotRef'] == current, 'LFJ_QUOTE_SNAPSHOT_CHANGED')
+            quotes = check_funded_quotes(case, lfj_witness, current)
             report = dict(initial=initial, admission=admitted, scope=scope, quote_options=options, **quotes,
                           quote_reference_source_count=len(reference_sources),
                           consecutive_blocks=case.quote_height - case.creation_height)
             if restart_owner:
                 recovery = recover_scope(current)
                 current = recovery['scope']['snapshot_ref']
-                restored = check_lfj_quotes(router, token, case, lfj_witness, mixed=True)
-                require(restored['exact_in'][0]['snapshotRef'] == current,
-                        'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
+                restored = check_funded_quotes(case, lfj_witness, current)
                 report['restart'] = dict(recovery, **restored)
             if successors:
                 report['successors'] = []
             for successor, witness in successors:
                 current = publish_successor(successor, current)
-                quotes = check_lfj_quotes(router, token, successor, witness, mixed=True)
-                require(quotes['exact_in'][0]['snapshotRef'] == current, 'LFJ_QUOTE_SNAPSHOT_CHANGED')
+                quotes = check_funded_quotes(successor, witness, current)
                 report['successors'].append(dict(snapshot=current, **quotes))
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return

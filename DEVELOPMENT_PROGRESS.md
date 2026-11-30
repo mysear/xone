@@ -160,6 +160,8 @@ Ethereum `26514150–26514151`、Arbitrum One `527279495–527279496`、Polygon 
 2. 按首批链配置逐链、逐协议版本复验连续解析。核对区块与回执、状态更新、动态池发现和多 DEX 入图，覆盖分叉撤回、缺块和独立故障域的恢复。报价在状态不足时暂停，在补齐后恢复。
 3. 用常规 Parser、Router 和前端复验各版本的免地址正反向 ExactIn、适配器声明的 ExactOut、实际候选池、可用跳数和取整。金额与固定块的原协议结果逐项核对。完成本阶段后进入下单验收。
 
+Avalanche 在 `32617508` 初次同步及 Parser 重启后复验，并推进到 `32617509–32617510`，共校验 32 份 LFJ V2.1 和 Uniswap V3 免地址双向单池报价。两家 RPC 的 LFJ getter 和 Uniswap QuoterV2 与 Router 的金额一致。末块 LFJ ExactIn 输出为 `301828`、`329`，ExactOut 所需输入为 `1000`、`99851`。Uniswap V3 的对应输出为 `301644`、`100040`，输入为 `301828`、`100000`，均按最小单位计。现有两跳检查、48 块连续推进和 28 项 Python 窗口测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 每轮在独立临时目录编译和验收。记录结果后，清理该轮生成的二进制、临时测试数据、报告、日志及 Docker 容器、卷和镜像，删掉经验证无用的代码，再核对提交范围、提交并推送。复验仍需的固定输入属于源码验收材料。正在运行的预览或长时恢复演练使用各自的工作目录，结束后再清理。 [采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
 Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
