@@ -128,7 +128,7 @@ make -C integration kafka-smoke-test
 make -C integration durable-journal-test
 ```
 
-测试使用专用回环地址实例与临时凭据，并关闭本次创建的进程。基础设施工具位置沿用现有脚本：PostgreSQL 13 位于 `/usr/local/opt/postgresql@13/bin`，JDK 11 位于 `/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home`，Kafka 3.9.1 位于 `integration/.runtime/deps/kafka_2.13-3.9.1`。数据库初始化使用 `integration/postgres/schema.sql`；本次实例数据写入 `integration/.runtime/infrastructure/`。Kafka 的应用日志和 JVM GC 日志写入实例专属临时目录，实例关闭时自动清除。
+测试使用专用回环地址实例与临时凭据。基础设施工具沿用现有路径。PostgreSQL 13 位于 `/usr/local/opt/postgresql@13/bin`，JDK 11 位于 `/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home`，Kafka 3.9.1 位于 `integration/.runtime/deps/kafka_2.13-3.9.1`。数据库使用 `integration/postgres/schema.sql` 初始化。测试退出时关闭本次实例，删除容器及其匿名卷，并清除 `integration/.runtime/infrastructure/` 下本次生成的数据、凭据和日志。
 
 ## 本地 Compose 与初始化
 

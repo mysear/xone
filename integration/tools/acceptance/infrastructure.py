@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Dedicated loopback-only PG/Kafka instances for authority acceptance."""
+from contextlib import ExitStack
 from pathlib import Path
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -63,8 +65,7 @@ class Infrastructure:
         self.path = BASE / f"{os.getpid()}-{secrets.token_hex(3)}"
         self.path.mkdir(parents=True)
         self.pgport, self.kafka_port, self.controller_port = port(), port(), port()
-        self.kafka_logs = tempfile.TemporaryDirectory(prefix="kafka-logs-", dir=self.path)
-        self.env["LOG_DIR"] = self.kafka_logs.name
+        self.env["LOG_DIR"] = tempfile.mkdtemp(prefix="kafka-logs-", dir=self.path)
 
     def docker(self, args, **kwargs):
         kwargs.setdefault("timeout", 60)
@@ -194,8 +195,8 @@ log.retention.hours=1
         if all((PG / name).is_file() for name in ("initdb", "pg_ctl", "psql")):
             command([PG / "initdb", "-D", self.path / "pg", "-U", "xone_test", "-A", "trust", "--no-locale", "-E", "UTF8"])
             options = f"-h 127.0.0.1 -p {self.pgport} -c unix_socket_directories="
-            command([PG / "pg_ctl", "-D", self.path / "pg", "-l", self.path / "postgres.log", "-o", options, "-w", "start"])
             self.pg_started = True
+            command([PG / "pg_ctl", "-D", self.path / "pg", "-l", self.path / "postgres.log", "-o", options, "-w", "start"])
             self.dsn = f"postgresql://xone_test@127.0.0.1:{self.pgport}/postgres?sslmode=disable"
             self.dsnfile = self.path / "postgres-dsn"
             self.dsnfile.write_text(self.dsn)
@@ -217,33 +218,49 @@ log.retention.hours=1
             ])
         return self
 
+    def stop_native_kafka(self):
+        self.kafka.terminate()
+        try:
+            self.kafka.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.kafka.kill()
+            self.kafka.wait()
+        self.kafka = None
+
+    def stop_native_postgres(self):
+        data = self.path / "pg"
+        if (data / "postmaster.pid").exists():
+            command([PG / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop"])
+        self.pg_started = False
+
+    def remove_container(self, name):
+        try:
+            self.docker(["rm", "-f", "-v", name])
+        except subprocess.CalledProcessError:
+            # A failed start or --rm may already have removed the container.
+            if self.docker(["ps", "-a", "--filter", f"name=^/{name}$", "--quiet"]).strip():
+                raise
+
     def close(self):
-        if self.kafka is not None:
-            self.kafka.terminate()
-            try:
-                self.kafka.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.kafka.kill()
-                self.kafka.wait()
-        if self.log:
-            self.log.close()
-        self.kafka_logs.cleanup()
-        if self.kafka_container:
-            (self.path / "kafka-container.log").write_text(self.docker(["logs", self.kafka_container], check=False))
-            self.docker(["rm", "-f", self.kafka_container], check=False)
-        if self.pg_container:
-            (self.path / "postgres-container.log").write_text(self.docker(["logs", self.pg_container], check=False))
-            self.docker(["rm", "-f", self.pg_container], check=False)
-        if self.pg_started:
-            try:
-                command([PG / "pg_ctl", "-D", self.path / "pg", "-m", "immediate", "-w", "stop"])
-            except subprocess.CalledProcessError:
-                pass
+        if not self.path.exists():
+            return
+        with ExitStack() as cleanup:
+            if self.pg_started:
+                cleanup.callback(self.stop_native_postgres)
+            if self.pg_container:
+                cleanup.callback(self.remove_container, self.pg_container)
+            if self.kafka_container:
+                cleanup.callback(self.remove_container, self.kafka_container)
+            if self.log:
+                cleanup.callback(self.log.close)
+            if self.kafka is not None:
+                cleanup.callback(self.stop_native_kafka)
+        shutil.rmtree(self.path)
 
     def __enter__(self):
         try:
             return self.start()
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
