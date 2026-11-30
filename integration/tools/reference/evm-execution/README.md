@@ -7,6 +7,7 @@ This reference executes unchanged published contract bytecode on a deterministic
 Run from the workspace root with the existing Node executable and the existing `integration/.runtime/stable-reference/node_modules` tree:
 
 ```sh
+python3.13 -B integration/tools/ci/evm-execution-fetch.py
 node integration/tools/ci/evm-execution-golden.cjs
 python3 integration/tools/ci/evm-execution-check.py
 python3 integration/tools/ci/evm-execution-guards.py
@@ -18,7 +19,7 @@ The generator writes identical copies to `integration/test/contracts/evm-executi
 
 ## Input authority and runtime
 
-The pre-existing `source-pins.json` commits every published package file and the registry metadata. The generator checks those hashes, the exact package versions, registry integrity declarations, complete extracted-file membership, and absence of source symlinks. Tarball integrity verification was performed when these pinned packages were acquired; this runner uses the resulting committed extracted files.
+The `source-pins.json` file records every published package file and the registry metadata. The fetch command restores the local package cache after verifying the tarball and member digests. The generator checks file hashes, package versions, registry integrity declarations, complete extracted-file membership, and absence of source symlinks.
 
 Artifacts are periphery `1.1.0-beta.0` Router02, ERC20, DeflatingERC20 and WETH9, and core `1.0.1` Factory and Pair. The Pair creation code must have Keccak-256 `96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f`, matching the published Router library. Every deployed runtime must equal the published template, after checking and normalizing only the recorded Router immutable ranges. Factory-created Pair addresses are also checked against CREATE2.
 
