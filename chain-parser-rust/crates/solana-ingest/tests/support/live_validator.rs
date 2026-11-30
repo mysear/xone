@@ -26,6 +26,7 @@ pub(super) struct ExpectedRoute<'a> {
     pub buy: &'a str,
     pub pools: &'a [&'a str],
     pub exact_in: &'a str,
+    pub target_buy: &'a str,
     pub exact_out: &'a str,
 }
 
@@ -213,6 +214,7 @@ impl Router {
                     buy: &pool.token1,
                     pools: &pools,
                     exact_in: "1816",
+                    target_buy: "100",
                     exact_out: "52",
                 },
                 ExpectedRoute {
@@ -220,6 +222,7 @@ impl Router {
                     buy: &pool.token0,
                     pools: &pools,
                     exact_in: "473",
+                    target_buy: "100",
                     exact_out: "204",
                 },
             ],
@@ -271,7 +274,7 @@ impl Router {
                 ),
                 (
                     "/v1/quote-exact-out",
-                    json!({"kind":"EXACT_OUT", "buyAmount":"100", "maxSellAmount":"1000"}),
+                    json!({"kind":"EXACT_OUT", "buyAmount":route.target_buy, "maxSellAmount":"1000"}),
                     "requiredSellAmount",
                     route.exact_out,
                 ),
@@ -336,7 +339,7 @@ impl Router {
                     let routes = quote["routes"].as_array().unwrap();
                     assert_eq!(routes.len(), 1);
                     let edges = if path == "/v1/quote-exact-out" {
-                        assert_eq!(quote["buyAmount"], "100");
+                        assert_eq!(quote["buyAmount"], route.target_buy);
                         &routes[0]["edges"]
                     } else {
                         assert_eq!(quote["consumedIn"], "1000");

@@ -636,6 +636,7 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>, two_hops
                             buy,
                             pools: &forward[..hops],
                             exact_in: forward_in,
+                            target_buy: "100",
                             exact_out: forward_out,
                         },
                         ExpectedRoute {
@@ -643,6 +644,7 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>, two_hops
                             buy: sell,
                             pools: &reverse[..hops],
                             exact_in: reverse_in,
+                            target_buy: "100",
                             exact_out: reverse_out,
                         },
                     ],
@@ -653,6 +655,160 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>, two_hops
                 assert_eq!(quote["response"]["snapshotRef"], reference);
             }
         }
+    }
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires XONE_LIVE_YELLOWSTONE_ROUTER pointing to the dex-router binary"]
+async fn finalized_stream_quotes_raydium_clmm_after_fee_update() {
+    let binary = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
+        .expect("set XONE_LIVE_YELLOWSTONE_ROUTER to the absolute dex-router binary path");
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test/fixtures/solana/rayclmm-base.json"
+    ))
+    .unwrap();
+    let pool: xone_config::PoolConfig =
+        serde_json::from_value(fixture["pool_config"].clone()).unwrap();
+    let (mut chain, _) = normal_bank::archive();
+    chain.key = "solana:localnet".into();
+    chain.owner_service = "chain-parser-rust".into();
+    chain.pools = vec![pool.clone()];
+    let mut executable_accounts = BTreeSet::new();
+    let accounts = fixture["rpc_accounts"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, row)| {
+            if row["executable"].as_bool().unwrap() {
+                executable_accounts.insert(id.clone());
+            }
+            (
+                id.clone(),
+                Account {
+                    owner: row["owner"].as_str().unwrap().to_owned(),
+                    data: STANDARD
+                        .decode(row["data_base64"].as_str().unwrap())
+                        .unwrap(),
+                },
+            )
+        })
+        .collect();
+    let mut harness = Harness::with_accounts(chain.clone(), accounts, executable_accounts).await;
+    harness
+        .cfg
+        .config
+        .yellowstone
+        .get_mut(&chain.key)
+        .unwrap()
+        .idle_timeout_ms = 45_000;
+    let parser = Parser::new(harness.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let mut router =
+        live_validator::Router::start(Path::new(&binary), &harness.directory.0, &url, &chain);
+    let connection = harness.connection().await;
+    let first_slot = fixture["metadata"]["bank_slot"].as_u64().unwrap();
+    let clock = orca_support::CLOCK;
+    let mut first = harness.manifest(&connection, first_slot);
+    let parent_clock = first
+        .parent_accounts
+        .iter_mut()
+        .find(|row| row.pubkey == clock)
+        .unwrap();
+    let mut data = STANDARD.decode(&parent_clock.data_base64).unwrap();
+    orca_support::put64(&mut data, 0, first_slot - 1);
+    parent_clock.data_base64 = STANDARD.encode(data);
+    harness.save_manifest(&first);
+    harness.send_block(&connection, first_slot, false).await;
+    wait(&parser, |status| status.captured_cursor >= 1).await;
+    assert!(!baseline(&url).await.status().is_success());
+    connection
+        .send
+        .send(Ok(finalized(first_slot)))
+        .await
+        .unwrap();
+    wait(&parser, |status| {
+        status.phase == "LIVE" && status.committed_cursor == 2
+    })
+    .await;
+
+    let mut previous: Option<Value> = None;
+    let path = [pool.id.as_str()];
+    // Original Raydium fixtures cover input 1000 and output target 17 at both fees.
+    for (slot, fee, forward_in, forward_out, reverse_in, reverse_out) in [
+        (first_slot, 2500, "997", "18", "996", "19"),
+        (first_slot + 1, 0, "1001", "17", "999", "18"),
+    ] {
+        if slot != first_slot {
+            let parent = harness.manifest(&connection, slot).parent_accounts;
+            orca_support::put64(&mut harness.accounts.get_mut(clock).unwrap().data, 0, slot);
+            let config = &mut harness.accounts.get_mut(&pool.accounts[3]).unwrap().data;
+            // AmmConfig protocol, trade and fund fee fields.
+            for offset in [43, 47, 53] {
+                config[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+            }
+            let mut manifest = harness.manifest(&connection, slot);
+            manifest.parent_accounts = parent;
+            harness.save_manifest(&manifest);
+            harness.send_block(&connection, slot, true).await;
+            wait(&parser, |status| {
+                status.phase == "LIVE" && status.committed_cursor == 4
+            })
+            .await;
+        }
+        let snapshot: Value = baseline(&url)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let reference = &snapshot["reference"];
+        assert_eq!(reference["block"]["number_or_slot"], slot);
+        if let Some(previous) = &previous {
+            assert_eq!(reference["canonical_epoch"], previous["canonical_epoch"]);
+            for field in ["online_generation", "journal_seq"] {
+                assert_eq!(reference[field], previous[field].as_u64().unwrap() + 1);
+            }
+        }
+        assert_eq!(snapshot["pools"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["pools"][0]["pool_id"], pool.id);
+        assert_eq!(snapshot["pools"][0]["raydium_clmm"]["bank_slot"], slot);
+        assert_eq!(snapshot["pools"][0]["raydium_clmm"]["trade_fee_rate"], fee);
+        let options = router.quote_options(reference).await;
+        assert_eq!(options["chains"][0]["pools"][0]["available"], true);
+        let quotes = router
+            .check_routes(
+                &url,
+                &chain.key,
+                reference["journal_seq"].as_u64(),
+                [
+                    ExpectedRoute {
+                        sell: &pool.token0,
+                        buy: &pool.token1,
+                        pools: &path,
+                        exact_in: forward_in,
+                        target_buy: "17",
+                        exact_out: forward_out,
+                    },
+                    ExpectedRoute {
+                        sell: &pool.token1,
+                        buy: &pool.token0,
+                        pools: &path,
+                        exact_in: reverse_in,
+                        target_buy: "17",
+                        exact_out: reverse_out,
+                    },
+                ],
+            )
+            .await;
+        assert_eq!(quotes.len(), 4);
+        for quote in quotes {
+            assert_eq!(&quote["response"]["snapshotRef"], reference);
+        }
+        previous = Some(reference.clone());
     }
     parser.close().await;
     http.close().await;

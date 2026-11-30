@@ -161,9 +161,10 @@ cargo +1.90.0 clippy --locked -p xone-config -p xone-solana-ingest -p xone-bank-
 cargo +1.90.0 fmt -p xone-config -p xone-solana-ingest -p xone-bank-source -- --check
 ```
 
-From `chain-parser-rust`, run the controlled CPMM and Whirlpools quote tests
-with a separately built Router binary. They cover competing pools and a
-two-hop route whose CPMM vault changes in the next finalized block.
+From `chain-parser-rust`, run the controlled quote tests with a separately built
+Router binary. They cover competing CPMM and Whirlpools pools, a two-hop route
+whose CPMM vault changes in the next finalized block, and bidirectional Raydium
+CLMM quotes across an AmmConfig fee change.
 
 ```sh
 XONE_LIVE_YELLOWSTONE_ROUTER=/absolute/path/to/dex-router \
