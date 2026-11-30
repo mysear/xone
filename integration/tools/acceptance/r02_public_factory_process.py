@@ -335,6 +335,11 @@ CASES['bsc-v3'] = replace(
     admitted_pool_count=1, cross_dex_sell_amount=10**18,
 )
 
+CASES['bsc-v3-recovery'] = replace(
+    CASES['bsc-v3'],
+    sources=('https://rpc.nodeflare.app/bnb/public', 'https://bnb-mainnet.g.alchemy.com/public'),
+    receipts_mode='per-tx', prefetch_bulk_receipts=(True, False),
+)
 
 CASES['avalanche-lfj-discovery'] = replace(
     CASES['avalanche'],
