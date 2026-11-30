@@ -32,6 +32,7 @@ def run():
  assert diff['sequence_count']==counts['sequences']and counts['sequences']>=8 and diff['sequence_steps']==counts['sequence_steps']
  assert counts['source_index_vectors']==86 and counts['invalid_source_index_vectors']==4
  assert len(process['checks'])==28 and 'removed-extension-array-native-success-to-rejection-proves-both-replicas-use-new-bitmap'in process['checks']
+ assert process.get('address_free_bidirectional_exact_out') is True, 'missing bidirectional ExactOut process check'
  assert diff['golden_sha256']==g['golden_sha256']==sha(ROOT/'integration/test/contracts/rayclmm-bitmap-quotes.json')
  assert g['source_adaptations']==[]and g['unchanged_source_files_verified']==225
  assert g['business_math_imported']is False and g['native_swap_internal_executed']and g['native_extension_account_supplied']and g['source_flip_generated_indices']

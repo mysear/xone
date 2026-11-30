@@ -31,6 +31,7 @@ def run():
  assert diff['case_count']==g['counts']['cases']==968 and g['counts']['successful_cases']==636 and g['counts']['reverted_cases']==332
  assert diff['sequence_count']==g['counts']['sequences']==24 and diff['sequence_steps']==g['counts']['sequence_steps']==192
  assert len(process['checks'])==21 and 'sequential-finalized-pool-fee-mode-change-updates-both-replica-state-and-native-matched-amounts'in process['checks']
+ assert process.get('address_free_bidirectional_exact_out') is True, 'missing bidirectional ExactOut process check'
  assert diff['golden_sha256']==g['golden_sha256']==sha(ROOT/'integration/test/contracts/rayclmm-token-fee-quotes.json')
  assert g['old_golden_sha256']==old['golden_sha256']==sha(ROOT/'integration/test/contracts/rayclmm-quotes.json')=='ef1a0be7c80d6f7f5e815b75a10223a9a7be225d279bc74e057664b5af4f6f31'
  assert g['old_corpus_byte_identical']and g['base_modes_match_original_raw_rpc_pool']and g['source_adaptations']==[]and g['unchanged_source_files_verified']==225

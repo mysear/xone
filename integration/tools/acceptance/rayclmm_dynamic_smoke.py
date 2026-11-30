@@ -4,6 +4,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json,hashlib,copy,secrets,subprocess,tempfile,time,threading,base64
 from infrastructure import ROOT,Infrastructure,port
+from rayclmm_smoke import check_exact_out, load_exact_out_cases
 from configuration import config_for,save_config,service_command,sample_for
 from kafka_smoke import wait
 from reorg_smoke import await_condition
@@ -121,6 +122,7 @@ def validate_time_policy(chain):
    assert late['bank_unix_timestamp']-dynamic['last_update_timestamp']>=dynamic['decay_period']
 
 def run():
+ exact_out_cases = load_exact_out_cases()
  report={'profile':'raydium-clmm-dynamic-extension-normal-rpc-real-pg-kafka','production_ready':False,'checks':[],'evm_clock_refreshes':0};chain=Chain();validate_time_policy(chain);servers=[chain.provider(),chain.provider()];processes={};logs={}
  try:
   with Infrastructure() as infra,tempfile.TemporaryDirectory(prefix='xone-rayclmm-dynamic-') as folder:
@@ -162,6 +164,7 @@ def run():
     for a in ['router1','router2']:start(a);wait(base(a)+'/health/live');wait_scope(base(a),token,'solana:localnet')
     for a in ['router1','router2']:
      for amount in ['1000000','2000000000']:check(a,True,amount);check(a,False,amount)
+     check_exact_out(base(a), token, chain, exact_out_cases)
     report['checks'].append('normal-rust-rpc-dynamic-time-reference-and-spacing-bounded-native-amounts')
     snap=http(base('rust')+'/internal/chains/solana:localnet/baseline',token)[1];p=snap['pools'][0];s=p['raydium_clmm'];assert len(s['bitmap'])==16 and len(s['observations'])==100 and len(s['tick_arrays'])==7 and s['bank_slot']==chain.head and s.get('collect_fee_on',0)==0 and s.get('seed_index',0)==chain.pool()['raydium_clmm'].get('seed_index',0) and s.get('dynamic_fee') is not None and len(s['bitmap_extension']['positive'])==112 and len(s['bitmap_extension']['negative'])==112 and not p.get('orca_whirlpool') and not p.get('v3')
     assert s['dynamic_fee']==chain.pool()['raydium_clmm']['dynamic_fee']
@@ -170,6 +173,7 @@ def run():
     refresh_evm_control();chain.next_bank=True;chain.advance()
     for a in ['router1','router2']:
      await_condition(lambda:current(a),'new CLMM bank not published')
+     check_exact_out(base(a), token, chain, exact_out_cases)
      updated=check(a,False,'2000000000');assert updated['grossBuyAmount']!=previous_amounts[a],'stale CLMM quote after dynamic fee configuration change'
      check(a,True,'2000000000');check(a);check(a,False)
      snap=http(base('rust')+'/internal/chains/solana:localnet/baseline',token)[1];decoded=snap['pools'][0]
@@ -191,6 +195,8 @@ def run():
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
     report['checks'].append('fresh-finalized-bank-clocks-and-independent-evm-control-refresh-preserve-180s-admission')
     refresh_evm_control();stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.next_bank;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
+    check_exact_out(base('router1'), token, chain, exact_out_cases)
+    report['address_free_bidirectional_exact_out'] = True
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
    finally:
     for a in list(processes):stop(a)

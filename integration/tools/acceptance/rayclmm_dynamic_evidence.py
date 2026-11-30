@@ -89,6 +89,7 @@ def run():
  if not ('sequential-finalized-dynamic-control-and-volatility-change-updates-both-replicas-and-native-amounts'in process['checks']):raise AssertionError()
  if not ('explicit-nine-dynamic-fields-and-seed-cross-protobuf-with-native-reset-window-time-proof'in process['checks']):raise AssertionError()
  if not ('fresh-finalized-bank-clocks-and-independent-evm-control-refresh-preserve-180s-admission'in process['checks']):raise AssertionError()
+ if process.get('address_free_bidirectional_exact_out') is not True:raise AssertionError('missing bidirectional ExactOut process check')
  if not (diff['golden_sha256']==g['golden_sha256']==sha(ROOT/'integration/test/contracts/rayclmm-dynamic-quotes.json')):raise AssertionError()
  if not (g['source_adaptations']==[]and g['unchanged_source_files_verified']==225):raise AssertionError()
  if not (g['business_math_imported']is False and g['native_swap_internal_executed']and g['native_dynamic_fee_info_executed']and g['native_swap_state_dynamic_fee_executed']and g['native_clock_syscall_executed']):raise AssertionError()

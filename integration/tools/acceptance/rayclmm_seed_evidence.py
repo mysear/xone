@@ -60,6 +60,7 @@ def run():
  if not (diff['sequence_count']==counts['sequences']and counts['sequences']>=8 and diff['sequence_steps']==counts['sequence_steps']):raise AssertionError()
  if not (len(process['checks'])==32 and 'normal-rust-rpc-customizable-v2-u16-seed-and-derived-dependencies-native-amounts'in process['checks']):raise AssertionError()
  if not ('removed-extension-array-native-success-to-rejection-proves-both-replicas-use-new-bitmap'in process['checks']):raise AssertionError()
+ if process.get('address_free_bidirectional_exact_out') is not True:raise AssertionError('missing bidirectional ExactOut process check')
  if not (diff['golden_sha256']==g['golden_sha256']==sha(ROOT/'integration/test/contracts/rayclmm-seed-quotes.json')):raise AssertionError()
  if not (g['source_adaptations']==[]and g['unchanged_source_files_verified']==225):raise AssertionError()
  if not (g['business_math_imported']is False and g['native_swap_internal_executed']and g['native_set_seed_index_seeds_key_executed']):raise AssertionError()

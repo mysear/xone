@@ -4,6 +4,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json,hashlib,copy,secrets,subprocess,tempfile,time,threading,base64
 from infrastructure import ROOT,Infrastructure,port
+from rayclmm_smoke import check_exact_out, load_exact_out_cases
 from configuration import config_for,save_config,service_command,sample_for
 from kafka_smoke import wait
 from reorg_smoke import await_condition
@@ -72,6 +73,7 @@ class Chain:
 def expected(chain,amount,zero):return next(c['expected']['amount_out']for c in GOLDEN['cases']if c['pool']==chain.pool()and c['input']==amount and c['zero_for_one']==zero)
 
 def run():
+ exact_out_cases = load_exact_out_cases()
  report={'profile':'raydium-clmm-token-fee-base-bitmap-normal-rpc-real-pg-kafka','production_ready':False,'checks':[]};chain=Chain();servers=[chain.provider(),chain.provider()];processes={};logs={}
  try:
   with Infrastructure() as infra,tempfile.TemporaryDirectory(prefix='xone-rayclmm-token-fee-') as folder:
@@ -102,6 +104,7 @@ def run():
     for a in ['router1','router2']:start(a);wait(base(a)+'/health/live');wait_scope(base(a),token,'solana:localnet')
     for a in ['router1','router2']:
      for amount in ['1000000','2000000000']:check(a,True,amount);check(a,False,amount)
+     check_exact_out(base(a), token, chain, exact_out_cases)
     report['checks'].append('normal-rust-rpc-token0-fees-input-and-output-cross-tick-native-amounts')
     snap=http(base('rust')+'/internal/chains/solana:localnet/baseline',token)[1];p=snap['pools'][0];s=p['raydium_clmm'];assert len(s['bitmap'])==16 and len(s['observations'])==100 and len(s['tick_arrays'])==7 and s['bank_slot']==chain.head and s['collect_fee_on']==1 and not p.get('orca_whirlpool') and not p.get('v3')
     report['checks'].append('explicit-token-fee-mode-q64-bitmap-arrays-observation-cross-protobuf')
@@ -109,6 +112,7 @@ def run():
     chain.fee_mode=2;chain.head+=1
     for a in ['router1','router2']:
      await_condition(lambda:current(a),'new CLMM bank not published')
+     check_exact_out(base(a), token, chain, exact_out_cases)
      for zero in [True,False]:
       updated=check(a,zero,'2000000000');assert updated['grossBuyAmount']!=previous_amounts[a][zero],'stale CLMM cross-tick quote after token fee mode change'
      check(a);check(a,False)
@@ -127,6 +131,8 @@ def run():
       check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
     stop('router1');start('router1');wait(base('router1')+'/health/live');wait_scope(base('router1'),token,'solana:localnet');check('router1');check('router1',False);assert chain.fee_mode==2;report['checks'].append('memory-only-router-restores-typed-clmm-state-from-owner-checkpoint-tail')
+    check_exact_out(base('router1'), token, chain, exact_out_cases)
+    report['address_free_bidirectional_exact_out'] = True
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
    finally:
     for a in list(processes):stop(a)
