@@ -50,6 +50,8 @@ Solana HTTP Parser 也会跳过同一 finalized slot 返回冲突哈希的来源
 
 Solana HTTP Parser 用同一 RPC 返回的父 slot 与父哈希检查已提交的 finalized Bank。后续 slot 声称直接继承但父哈希冲突，或声称跳过已提交的 Bank 时，会换用其他来源。回归覆盖跨跳过的 slot 恢复和父哈希冲突时撤回报价，Parser 库、RPC 分片与 Yellowstone 测试共 90 项通过、4 项忽略。 [回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
+Solana HTTP Parser 在相同 finalized slot 比较完整区块引用。主 RPC 返回相同块哈希但不同父哈希时，备用 RPC 可以维持原报价基线。Parser 库、RPC 分片与 Yellowstone 传输测试共 83 项通过、3 项忽略。 [回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
+
 重新构建 Parser 和 Router，以 PostgreSQL、Kafka 和两个 Router 副本复验 Raydium CLMM 静态、方向费、扩展 bitmap、非零 seed 和动态费。五组依次通过 20、21、28、32、41 项，均覆盖免地址双向 ExactOut、账户变更和 Router 重启。静态组报告已补齐与其他四组一致的验收字段。全项目聚合验收仍待执行。 [静态组联验](integration/tools/acceptance/rayclmm_smoke.py)
 
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)

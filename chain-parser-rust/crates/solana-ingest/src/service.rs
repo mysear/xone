@@ -258,7 +258,7 @@ impl Parser {
                 if block.number_or_slot < previous.number_or_slot {
                     return Err(err("FINALIZED_BASELINE_REGRESSION"));
                 }
-                if block.number_or_slot == previous.number_or_slot && block.hash != previous.hash {
+                if block.number_or_slot == previous.number_or_slot && block != previous {
                     return Err(err("FINALIZED_BASELINE_CONFLICT"));
                 }
                 if block.number_or_slot > previous.number_or_slot

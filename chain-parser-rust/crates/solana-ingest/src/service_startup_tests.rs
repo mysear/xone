@@ -15,6 +15,7 @@ struct Provider {
     fault: Arc<AtomicU8>, // 0: normal, 1: offline, 2: wrong genesis, 3: paused, 4: forked head
     slot: Arc<AtomicU64>,
     head_slot: Arc<AtomicU64>,
+    parent_hash_of_100: Arc<AtomicU8>,
     parent_of_103: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
@@ -70,7 +71,11 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
         "getBlock" => {
             let height = q["params"][0].as_u64().unwrap();
             let (hash, parent, parent_slot) = match height {
-                100 => (p.hash.clone(), orca_support::key(71), 99),
+                100 => (
+                    p.hash.clone(),
+                    orca_support::key(p.parent_hash_of_100.load(Ordering::Acquire)),
+                    99,
+                ),
                 101 => (orca_support::key(78), p.hash.clone(), 100),
                 103 => {
                     let parent_slot = p.parent_of_103.load(Ordering::Acquire);
@@ -121,6 +126,7 @@ async fn provider(
         fault: Arc::new(AtomicU8::new(fault)),
         slot: Arc::new(AtomicU64::new(100)),
         head_slot: Arc::new(AtomicU64::new(100)),
+        parent_hash_of_100: Arc::new(AtomicU8::new(71)),
         parent_of_103: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -384,6 +390,7 @@ async fn head_first_skips_stale_rpc_baselines_and_rejects_all_stale() {
         }
         let (mut cfg, path) = configuration(vec![chain.clone()]);
         cfg.config.startup.max_baseline_age_ms = 30_000;
+        cfg.config.journal.request_timeout_ms = 10_000;
         let (wal_path, limits) = configured_wal(&cfg, &chain.key);
         let parser = Parser::new(cfg).unwrap();
         let result = parser.start().await;
@@ -508,6 +515,39 @@ async fn finalized_refresh_rejects_conflicting_hash_and_direct_parent() {
     assert_eq!(recovered.block.number_or_slot, 101);
     assert_eq!(recovered.block.parent_hash, previous.block.hash);
     assert_eq!(recovered.canonical_epoch, previous.canonical_epoch);
+    parser.close().await;
+    primary_task.abort();
+    backup_task.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn finalized_refresh_rejects_conflicting_header_for_same_hash() {
+    let (mut chain, primary, primary_task) = provider("finalized-header", 1, 72).await;
+    let (backup_chain, backup, backup_task) = provider("finalized-header", 0, 72).await;
+    primary
+        .timestamp
+        .store(backup.timestamp.load(Ordering::Acquire), Ordering::Release);
+    let primary_only = chain.clone();
+    chain.rpc_urls.extend(backup_chain.rpc_urls);
+    let (cfg, path) = configuration(vec![chain.clone()]);
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    let previous = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(previous.block.hash, primary.hash);
+
+    primary.fault.store(0, Ordering::Release);
+    primary.parent_hash_of_100.store(73, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&primary_only, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_CONFLICT"
+    );
+    assert_eq!(parser.current(&chain.key).unwrap().reference, previous);
+
+    parser.reanchor(&chain, false).await.unwrap();
+    assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 2);
+    assert_eq!(parser.current(&chain.key).unwrap().reference, previous);
     parser.close().await;
     primary_task.abort();
     backup_task.abort();
