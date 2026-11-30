@@ -11,6 +11,22 @@ url.searchParams.set('api', api);
 const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
 const dai = '0x6b175474e89094c44da98b954eedeac495271d0f';
 const weth = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
+const opWeth = '0x4200000000000000000000000000000000000006';
+const fixedPairs = [
+  ['evm:1', weth, usdc, ['uniswap-v2', 'uniswap-v3', 'uniswap-v2']],
+  ['evm:8453', opWeth, '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+    ['uniswap-v3', 'aerodrome-v2-volatile', 'aerodrome-slipstream-context']],
+  ['evm:10', opWeth, '0x0b2c639c533813f4aa9d7837caf62653d097ff85',
+    ['uniswap-v3', 'velodrome-v2-volatile']],
+  ['evm:42161', '0x82af49447d8a07e3bd95bd0d56f35241523fbab1',
+    '0xaf88d065e77c8cc2239327c5edb3a432268e5831', ['uniswap-v3']],
+  ['evm:56', '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c',
+    '0x55d398326f99059ff775485246999027b3197955', ['pancake-v2']],
+  ['evm:137', '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270',
+    '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', ['uniswap-v3']],
+  ['evm:43114', '0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7',
+    '0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e', ['lfj-lb-v21']],
+];
 const browser = await chromium.launch({headless: true, channel: process.env.XONE_CHROME_CHANNEL || 'chrome'});
 try {
   const page = await browser.newPage({locale: 'zh-CN'});
@@ -23,7 +39,7 @@ try {
   await page.fill('#maxHops', '2');
   await page.fill('#amount', '100000000');
 
-  async function calculate({sell, buy, amount, hops, status}) {
+  async function calculate({sell, buy, amount, hops, status, chain = 'evm:1'}) {
     const responsePromise = page.waitForResponse(response =>
       response.url() === api + '/v1/quote' && response.request().method() === 'POST');
     await page.click('#calculateButton');
@@ -31,6 +47,7 @@ try {
     const quote = await response.json();
     assert.equal(response.status(), status, JSON.stringify(quote));
     const request = response.request().postDataJSON();
+    assert.equal(request.chainKey, chain);
     assert.equal(request.kind, 'EXACT_IN');
     assert.equal(request.sellToken, sell);
     assert.equal(request.buyToken, buy);
@@ -144,7 +161,39 @@ try {
   await page.selectOption('#chainKey', 'evm:8453');
   assert.equal(await page.inputValue('#amount'), '');
   assert.equal(await page.inputValue('#maxSell'), '');
-  console.log('Verified two-hop round trips, automatic reversal from ExactOut, token-specific amounts, and quote failure hints.');
+  await page.uncheck('#autoQuote');
+
+  for (const [chain, sell, buy, protocols] of fixedPairs) {
+    await page.selectOption('#chainKey', chain);
+    const rows = page.locator('#poolTable tbody tr');
+    const displayed = await rows.locator('td:first-child').allTextContents();
+    assert.deepEqual(displayed.sort(), protocols.slice().sort(), chain);
+    const pools = await rows.locator('td:last-child').allTextContents();
+    const limit = await page.locator('#maxHops').getAttribute('max');
+    assert(Number(limit) >= 2, `${chain} hop limit: ${limit}`);
+    await page.selectOption('#sellToken', sell);
+    await page.selectOption('#buyToken', buy);
+    await page.fill('#maxHops', '1');
+    const amount = chain === 'evm:137' ? '1000000000000000000' : '100000000000000';
+    await page.fill('#amount', amount);
+    const direct = await calculate({chain, sell, buy, amount, hops: 1, status: 200});
+    await shownAmount.filter({hasText: direct.grossBuyAmount}).waitFor();
+    await page.click('#flipButton');
+    assert.equal(await page.inputValue('#amount'), direct.grossBuyAmount);
+    const flipped = await calculate({chain, sell: buy, buy: sell, amount: direct.grossBuyAmount, hops: 1, status: 200});
+    await shownAmount.filter({hasText: flipped.grossBuyAmount}).waitFor();
+    for (const [quote, tokens] of [[direct, [sell, buy]], [flipped, [buy, sell]]]) {
+      assert.equal(quote.estimateOnly, true);
+      assert(BigInt(quote.grossBuyAmount) > 0n, chain);
+      assert(quote.routes.length > 0, chain);
+      for (const {path} of quote.routes) {
+        assert.deepEqual(path.tokens, tokens);
+        assert.equal(path.edges.length, 1);
+        assert(pools.includes(path.edges[0].pool_id), chain);
+      }
+    }
+  }
+  console.log('Verified pool listings and address-free round trips on seven EVM chains, including Ethereum two-hop quotes and ExactOut reversal.');
 } finally {
   await browser.close();
 }
