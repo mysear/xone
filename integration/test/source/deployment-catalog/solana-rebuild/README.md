@@ -35,7 +35,7 @@ XONE_SOLANA_PROCESS_RESULTS="$output" python3.11 -m unittest discover \
 
 `run --quote-only` 在同一批输入上验证免地址双向 ExactIn 和 ExactOut。ExactIn 每个方向输入 1,000,000 个最小单位，反向 USDC → WSOL 的原 SBF 输出分别为 14,090,976、14,222,384、14,225,168。ExactOut 每个方向买入 15,000 个最小单位，三个池的正向所需输入分别为 213,949、213,508、213,549，反向所需输入分别为 1,059、1,056、1,056。命令在每个方向校验区块哈希、池路径和报价金额，逐项响应记录在本次生成的 `result.json` 中。
 
-`live-quote` 读取最新 finalized 主网账户，让三个池同时进入常规 Parser 和 Router 的交易池图，并在同一个已发布的快照验证双向 ExactIn 和 ExactOut。它沿用归档中的部署身份，按当前池状态选取 tick 数组。命令退出时删除本次配置、二进制副本、日志和状态目录。
+`live-quote` 读取最新 finalized 主网账户，让三个池同时进入常规 Parser 和 Router 的交易池图，并在同一个已发布的快照验证双向 ExactIn 和 ExactOut。它沿用归档中的部署身份，按当前池状态选取 tick 数组。命令退出时删除本次配置、日志和状态目录。
 
 ```sh
 python3.11 -B "$tool" live-quote --catalog "$catalog" --bank-directory "$bank_directory"
@@ -43,7 +43,7 @@ python3.11 -B "$tool" live-quote --catalog "$catalog" --bank-directory "$bank_di
 
 为同一命令添加 `--cross-dex` 可复验 USDT ↔ USDC 经 WSOL 桥接的两跳报价。该范围包含 Raydium CPMM 的 WSOL/USDT 池与 Orca Whirlpools 的 WSOL/USDC 池。双向 ExactIn 和 ExactOut 均校验两跳池顺序、快照及金额。每个方向限制一跳均返回 `NO_ROUTE`。
 
-添加 `--restart-parser --witness-endpoint https://solana-rpc.publicnode.com` 可复验 Parser 停机撤回和原状态目录重启。Router 在停机期间返回 `503 CHAIN_NOT_READY`，重启后在更晚的 finalized slot 恢复同范围双向报价。第二家 RPC 核对停机前与恢复后的区块哈希、父块哈希和区块时间。
+添加 `--restart-parser --witness-endpoint https://solana-rpc.publicnode.com` 可复验 Parser 停机撤回和原状态目录重启。这两个参数可与 `--cross-dex` 一起使用。停机期间，Router 对两个方向的 ExactIn 和 ExactOut 均返回 `503 CHAIN_NOT_READY`，重启后在更晚的 finalized slot 恢复同范围双向报价。第二家 RPC 核对停机前与恢复后的区块哈希、父块哈希和区块时间。
 
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 

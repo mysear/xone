@@ -549,6 +549,15 @@ def live_pool_configs(fixtures, endpoint, *, cross_dex=False):
     return pools
 
 
+def live_quote_requests(sell, buy, hops):
+    common = {'chainKey': CHAIN, 'sellToken': sell, 'buyToken': buy,
+              'slippageBps': 50, 'verification': 'FAST', 'constraints': {'maxHops': hops}}
+    return (
+        ('/v1/quote', dict(common, kind='EXACT_IN', sellAmount='1000000')),
+        ('/v1/quote-exact-out', dict(common, kind='EXACT_OUT', buyAmount='15000', maxSellAmount='1000000')),
+    )
+
+
 def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
     ids = {pool['id'] for pool in pools}
     mint_a, mint_b = pools[0]['token0'], pools[0]['token1']
@@ -563,17 +572,15 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
                 'live-pool-token-pair-drift')
     results = []
     for sell, buy in ((mint_a, mint_b), (mint_b, mint_a)):
-        common = {'chainKey': CHAIN, 'sellToken': sell, 'buyToken': buy,
-                  'slippageBps': 50, 'verification': 'FAST', 'constraints': {'maxHops': hops}}
-        in_url, out_url = router_url + '/v1/quote', router_url + '/v1/quote-exact-out'
-        request_in = dict(common, kind='EXACT_IN', sellAmount='1000000')
-        request_out = dict(common, kind='EXACT_OUT', buyAmount='15000', maxSellAmount='1000000')
-        exact_in = read_http(in_url, token, request_in, timeout=15)
-        exact_out = read_http(out_url, token, request_out, timeout=15)
-        for kind, response in (('EXACT_IN', exact_in), ('EXACT_OUT', exact_out)):
+        requests = live_quote_requests(sell, buy, hops)
+        quotes = []
+        for path, request in requests:
+            response = read_http(router_url + path, token, request, timeout=15)
             require(response['http_status'] == 200,
-                    f'live-solana-quote-rejected:{kind}:{sell}:{response["http_status"]}:{str(response["body"])[:300]}')
-        q_in, q_out = exact_in['body'], exact_out['body']
+                    f'live-solana-quote-rejected:{request["kind"]}:{sell}:'
+                    f'{response["http_status"]}:{str(response.get("body", response.get("error")))[:300]}')
+            quotes.append(response['body'])
+        q_in, q_out = quotes
         require(all(q['estimateOnly'] and q['snapshotRef'] == snapshot for q in (q_in, q_out)),
                 'live-quote-snapshot-or-mode')
         in_paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in q_in['routes']]
@@ -593,8 +600,8 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
             if sell != mint_a:
                 path.reverse()
             require(in_paths == out_paths == [path], 'live-cross-dex-path-order')
-            for url, request in ((in_url, request_in), (out_url, request_out)):
-                limited = read_http(url, token, dict(request, constraints={'maxHops': 1}), timeout=15)
+            for path, request in live_quote_requests(sell, buy, 1):
+                limited = read_http(router_url + path, token, request, timeout=15)
                 require(limited['http_status'] == 404 and limited['body']['error'] == 'NO_ROUTE',
                         'live-cross-dex-one-hop-limit')
         results.append(result)
@@ -645,9 +652,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             configs['router']['routing']['max_hops'] = 2
         children = {}
         commands = {}
-        for alias, source in (('parser', parser_bin), ('router', router_bin)):
+        for alias, binary in (('parser', parser_bin), ('router', router_bin)):
             configs[alias]['journal']['max_payload_bytes'] = 64 * 1024 * 1024
-            binary, _ = pin_binary(source, root / 'binaries')
             config = root / (alias + '.json')
             config.write_text(json.dumps(configs[alias]))
             config.chmod(0o600)
@@ -689,14 +695,17 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             deadline = time.monotonic() + 30
             while scope().get('ready') and time.monotonic() < deadline:
                 time.sleep(1)
-            market = result['quotes'][0]
-            withdrawn = read_http(router_url + '/v1/quote', token, {
-                'chainKey': CHAIN, 'kind': 'EXACT_IN', 'sellToken': market['sell'], 'buyToken': market['buy'],
-                'sellAmount': '1000000', 'slippageBps': 50, 'verification': 'FAST',
-                'constraints': {'maxHops': 2 if cross_dex else 1},
-            })
-            require(withdrawn['http_status'] == 503 and withdrawn['body']['error'] == 'CHAIN_NOT_READY',
-                    'live-quote-served-after-parser-shutdown')
+            withdrawn_quotes = []
+            for market in result['quotes']:
+                sell, buy = market['sell'], market['buy']
+                for path, request in live_quote_requests(sell, buy, len(market['exact_in_pools'])):
+                    withdrawn = read_http(router_url + path, token, request)
+                    require(withdrawn['http_status'] == 503
+                            and withdrawn['body'].get('error') == 'CHAIN_NOT_READY',
+                            f'live-quote-not-withdrawn:{request["kind"]}:{sell}')
+                    withdrawn_quotes.append({'kind': request['kind'], 'sell': sell,
+                                             'buy': buy, 'http_status': withdrawn['http_status']})
+            result['withdrawn_quotes'] = withdrawn_quotes
             start('parser')
             recovered = qualified()
             previous, current = result['snapshot'], recovered['snapshot']
