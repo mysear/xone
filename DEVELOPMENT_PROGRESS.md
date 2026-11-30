@@ -182,6 +182,8 @@ BNB Smart Chain 在主网块 `136279227` 验证 Pancake V2 和动态发现的 Pa
 
 BNB Smart Chain 恢复后由代次 4 提交 `136279228–136279236` 共九个连续主网块，journal 游标为 7–15。每块的父块、双向两跳 ExactIn、ExactOut 与双源参考一致，一跳限制均返回 `NO_ROUTE`。在 `136279234` 和 `136279236`，Pancake V2 状态变化后两个方向的金额均随之更新。末块 ExactIn 输出为 `13230275839170731767` 和 `196934524378156485`，ExactOut 输入为 `999999999999999597` 和 `10109165993732973957`。复验使用 `--case bsc-v3-follow --restart-owner`。OP Mainnet 连续报价回归及 49 项 Python 优化模式回归也通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+同一 BNB Smart Chain 窗口补齐 Pancake V3 零 LM 单池的免地址双向 ExactIn 和 ExactOut。创建块、重启恢复和九个连续子块共校验 44 份单池报价。NodeFlare 与 Alchemy 的同块 QuoterV2 结果一致。末块双向 ExactIn 输出为 `10109165993732991900` 和 `357556270319612`，ExactOut 输入为 `1000000000000000` 和 `10109165993732973957`，均按最小单位计。原 BSC 两跳检查、Base Slipstream 重启及连续报价、28 项 Python 窗口测试和 Go EVM 测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 Avalanche 的 LFJ 资金池在主网块 `32617460` 创建后连续 48 块推进至 `32617508`，并与 Uniswap V3 完成双向两跳报价的停机恢复验收。Parser 停止后报价返回 `503 CHAIN_NOT_READY`，从原状态库重启后回放动态目录并恢复两池，Router 在代次 4、journal 游标 54 恢复两个方向的 ExactIn（`301644`、`329`）与 ExactOut（`1000`、`99811`）。以 `--case avalanche-lfj-funded --restart-owner` 复验。验收代理扩大本机连接队列并按方法记录上游 HTTP 错误，复验检测到 Tenderly 短暂限流并继续完成。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Avalanche 恢复后继续提交 `32617509–32617510`。Router 在代次 4 的 journal 游标 55、56 逐块发布 LFJ 与 Uniswap V3 双向两跳报价。两个方向的 ExactIn 输出保持 `301644` 和 `329`，ExactOut 输入保持 `1000` 和 `99811`。官方 Avalanche RPC 和 Tenderly 的完整回执与逐块合约参考通过校验。一跳限制返回 `NO_ROUTE`。以 `--case avalanche-lfj-follow --restart-owner` 复验。Polygon 后继块回归和 49 项 Python 定向回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)

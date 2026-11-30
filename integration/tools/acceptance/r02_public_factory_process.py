@@ -973,9 +973,14 @@ def pancake_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     require(0 < fee < 1_000_000, 'PANCAKE_V3_QUOTER_FEE')
     require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:]:0>64}{case.new_token[2:]:0>64}{fee:064x}')
             == '0x' + case.new_pool[2:].zfill(64), 'PANCAKE_V3_QUOTER_POOL')
+    direct_forward = v3(int(case.sell_amount), case.base_token, case.new_token)
+    direct_reverse = v3(direct_forward, case.new_token, case.base_token)
+    direct_exact_out = (
+        v3(direct_forward, case.base_token, case.new_token, exact_out=True),
+        v3(direct_reverse, case.new_token, case.base_token, exact_out=True),
+    )
     if case.quote_height == case.creation_height:
-        require(v3(int(case.sell_amount), case.base_token, case.new_token) == int(reverse_input),
-                'PANCAKE_V3_DIRECT_QUOTE_OUT')
+        require(direct_forward == int(reverse_input), 'PANCAKE_V3_DIRECT_QUOTE_OUT')
     forward_mid = v2(case.cross_dex_sell_amount, static_token, case.base_token)
     reverse_mid = v3(int(reverse_input), case.new_token, case.base_token)
     forward_target = v3(forward_mid, case.base_token, case.new_token)
@@ -988,6 +993,7 @@ def pancake_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     return (
         ((forward_mid, forward_target), (reverse_mid, reverse_target)),
         ((forward_target, forward_in, forward_required), (reverse_target, reverse_in, reverse_required)),
+        (str(direct_forward), str(direct_reverse), direct_exact_out),
     )
 
 
@@ -1086,7 +1092,7 @@ def check_cross_dex_exact_out(router, token, case, snapshot, amounts, static_tok
     ))
 
 
-def check_slipstream_direct_exact_out(router, token, case, snapshot, forward, reverse, exact_out):
+def check_direct_exact_out(router, token, case, snapshot, forward, reverse, exact_out):
     direct_path = [case.new_pool]
     return check_exact_out(router, token, case, snapshot, (
         (case.base_token, case.new_token, (exact_out[0], forward), direct_path),
@@ -1298,14 +1304,22 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             successor_direct[height] = (successor_forward, successor_reverse, successor_exact_out)
     elif pancake or (case.cross_dex_sell_amount is not None and case.factory['version'] == 'uniswap-v3'):
         reference = pancake_cross_dex_amounts if pancake else clone_v3_cross_dex_amounts
+        reverse_input = forward_amount
 
         def mixed_reference(block_case, endpoint):
-            return reference(block_case, endpoint, static_token, forward_amount)
+            return reference(block_case, endpoint, static_token, reverse_input)
 
-        mixed, mixed_exact_out = checked_reference(case, reference_sources, mixed_reference)
+        mixed, mixed_exact_out, *direct = checked_reference(case, reference_sources, mixed_reference)
+        if direct:
+            forward_amount, reverse_amount, exact_out = direct[0]
         for height, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
             successor = replace(case, quote_height=height, quote_hash=block_hash)
-            successors.append((successor, forward_amount, *checked_reference(successor, reference_sources, mixed_reference)))
+            exact_in_amounts, exact_out_amounts, *direct = checked_reference(
+                successor, reference_sources, mixed_reference,
+            )
+            successors.append((successor, reverse_input, exact_in_amounts, exact_out_amounts))
+            if direct:
+                successor_direct[height] = direct[0]
     else:
         mixed = None
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
@@ -1517,8 +1531,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['stable_pool_quotes'] = check_stable_pool_quotes(
                 router, token, case, forward['snapshotRef'], stable_reference,
             )
-        if slipstream:
-            report['exact_out'] = check_slipstream_direct_exact_out(
+        if slipstream or pancake:
+            report['exact_out'] = check_direct_exact_out(
                 router, token, case, forward['snapshotRef'], forward_amount, reverse_amount, exact_out,
             )
         if mixed is not None:
@@ -1540,8 +1554,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             require(restored['snapshotRef'] == restored_reverse['snapshotRef'] == current,
                     'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
             report['restart'] = dict(recovery, forward=restored, reverse=restored_reverse)
-            if slipstream:
-                report['restart']['exact_out'] = check_slipstream_direct_exact_out(
+            if slipstream or pancake:
+                report['restart']['exact_out'] = check_direct_exact_out(
                     router, token, case, current, forward_amount, reverse_amount, exact_out,
                 )
             if stable_reference is not None:
@@ -1567,16 +1581,16 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 router, token, successor, next_ref, exact_out_amounts, static_token,
             )
             verified = dict(snapshot=next_ref, exact_in=quotes, exact_out=exact_out_quotes)
-            if slipstream:
+            if successor.quote_height in successor_direct:
                 direct_forward, direct_reverse, direct_exact_out = successor_direct[successor.quote_height]
                 forward_quote = quote(router, token, successor, successor.base_token, successor.new_token,
                                       successor.sell_amount, direct_forward)
                 reverse_quote = quote(router, token, successor, successor.new_token, successor.base_token,
                                       direct_forward, direct_reverse)
                 require(forward_quote['snapshotRef'] == reverse_quote['snapshotRef'] == next_ref,
-                        'SLIPSTREAM_SUCCESSOR_DIRECT_SNAPSHOT')
+                        'FACTORY_SUCCESSOR_DIRECT_SNAPSHOT')
                 verified['direct_exact_in'] = [forward_quote, reverse_quote]
-                verified['direct_exact_out'] = check_slipstream_direct_exact_out(
+                verified['direct_exact_out'] = check_direct_exact_out(
                     router, token, successor, next_ref, direct_forward, direct_reverse, direct_exact_out,
                 )
             report['successors'].append(verified)
