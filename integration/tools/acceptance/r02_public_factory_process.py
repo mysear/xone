@@ -666,29 +666,90 @@ def check_exact_out(router, token, case, snapshot, checks):
     return reports
 
 
-def lfj_reference(endpoint):
-    tag = hex(LFJ_LIQUIDITY_BLOCK)
-    anchor = dict(blockHash=LFJ_LIQUIDITY_HASH, requireCanonical=True)
-    require(rpc(endpoint, 'eth_getBlockByNumber', [tag, False])['hash'] == LFJ_LIQUIDITY_HASH, 'LFJ_REFERENCE_HASH')
+def lfj_amount(call, amount, swap_for_y, *, exact_out=False):
+    selector = '0xabcd7830' if exact_out else '0xe77366f8'
+    response = call(LFJ_POOL['id'], f'{selector}{amount:064x}{int(swap_for_y):064x}')
+    require(isinstance(response, str) and response.startswith('0x') and len(response) == 194, 'LFJ_REFERENCE_RESULT')
+    first, second = int(response[2:66], 16), int(response[66:130], 16)
+    amount, remainder = (first, second) if exact_out else (second, first)
+    require(amount > 0 and remainder == 0, 'LFJ_REFERENCE_LIQUIDITY')
+    return amount
 
-    def call(selector, amount, swap_for_y):
-        data = f'{selector}{amount:064x}{swap_for_y:064x}'
-        result = rpc(endpoint, 'eth_call', [dict(to=LFJ_POOL['id'], data=data), anchor])
-        require(isinstance(result, str) and result.startswith('0x') and len(result) == 194, 'LFJ_REFERENCE_RESULT')
-        return tuple(int(result[i:i + 64], 16) for i in (2, 66, 130))
+
+def lfj_reference(endpoint, case, mixed):
+    tag = hex(case.quote_height)
+    anchor = dict(blockHash=case.quote_hash, requireCanonical=True)
+
+    def read(method, params):
+        for attempt in range(3):
+            try:
+                return rpc(endpoint, method, params)
+            except ValueError as exc:
+                transient = ('curl: (28)' in str(exc) or 'URL returned error: 429' in str(exc))
+                if not transient or attempt == 2:
+                    raise
+                time.sleep(attempt + 1)
+
+    def check_block():
+        require(read('eth_getBlockByNumber', [tag, False])['hash'] == case.quote_hash,
+                'LFJ_REFERENCE_HASH')
+
+    check_block()
+
+    def call(pool, data):
+        return read('eth_call', [dict(to=pool, data=data), anchor])
+
+    tokens = (LFJ_POOL['token0'], LFJ_POOL['token1'])
+    if mixed:
+        usdt, usdc = case.static_pool['token0'], case.static_pool['token1']
+        require(usdc == tokens[1], 'LFJ_V3_SHARED_TOKEN')
+        factory = case.static_pool['v3']['expected_factory']
+        quoter, _ = V3_QUOTERS[case.chain]
+        fee = case.static_pool['fee_numerator']
+        v3 = case.static_pool['id']
+        pool_address = call(factory, f'0x1698ee82{usdt[2:].zfill(64)}{usdc[2:].zfill(64)}{fee:064x}')
+        require(pool_address == '0x' + v3[2:].zfill(64)
+                and call(quoter, '0xc45a0155') == '0x' + factory[2:].zfill(64), 'LFJ_V3_REFERENCE_FACTORY')
+
+        def uni(amount, sell, buy, *, exact_out=False):
+            selector = '0xbd21704a' if exact_out else '0xc6a5026a'
+            data = f'{selector}{sell[2:].zfill(64)}{buy[2:].zfill(64)}{amount:064x}{fee:064x}{0:064x}'
+            result = read('eth_call', [dict(to=quoter, data=data), tag])
+            require(isinstance(result, str) and result.startswith('0x') and len(result) == 258
+                    and int(result[2:66], 16) > 0, 'LFJ_V3_REFERENCE_AMOUNT')
+            return int(result[2:66], 16)
+
+        forward_input, reverse_input = 10**16, 10**5
+        forward_leg = lfj_amount(call, forward_input, True)
+        reverse_leg = uni(reverse_input, usdt, usdc)
+        forward_output = uni(forward_leg, usdc, usdt)
+        reverse_output = lfj_amount(call, reverse_leg, False)
+        forward_mid = uni(forward_output, usdc, usdt, exact_out=True)
+        reverse_mid = lfj_amount(call, reverse_output, False, exact_out=True)
+        forward_required = lfj_amount(call, forward_mid, True, exact_out=True)
+        reverse_required = uni(reverse_mid, usdt, usdc, exact_out=True)
+        # This sample has exact intermediate and final delivery at the targets.
+        require(lfj_amount(call, forward_required, True) == forward_mid
+                and lfj_amount(call, reverse_mid, False) == reverse_output, 'LFJ_V3_REFERENCE_SURPLUS')
+        check_block()
+        return (
+            (tokens[0], usdt, (forward_input, forward_leg, forward_output),
+             (forward_required, forward_mid, forward_output), [LFJ_POOL['id'], v3]),
+            (usdt, tokens[0], (reverse_input, reverse_leg, reverse_output),
+             (reverse_required, reverse_mid, reverse_output), [v3, LFJ_POOL['id']]),
+        )
 
     amounts = []
-    for amount, swap_for_y in ((10**17, 1), (10**6, 0)):
-        left, output, _ = call('0xe77366f8', amount, swap_for_y)
-        required, remaining, _ = call('0xabcd7830', output, swap_for_y)
-        require(left == remaining == 0 and output > 0 and required > 0, 'LFJ_REFERENCE_LIQUIDITY')
-        amounts.append((amount, output, required))
+    for (sell, buy), (amount, swap_for_y) in zip((tokens, tokens[::-1]), ((10**17, True), (10**6, False))):
+        output = lfj_amount(call, amount, swap_for_y)
+        required = lfj_amount(call, output, swap_for_y, exact_out=True)
+        amounts.append((sell, buy, (amount, output), (required, output), [LFJ_POOL['id']]))
     return amounts
 
 
-def lfj_recorded_state(path):
+def lfj_recorded_state(path, block_hash):
     require(0 < path.stat().st_size <= 16 << 20, 'LFJ_REPLAY_SIZE')
-    anchor = dict(blockHash=LFJ_LIQUIDITY_HASH, requireCanonical=True)
+    anchor = dict(blockHash=block_hash, requireCanonical=True)
     recorded = {}
     with path.open() as file:
         for line in file:
@@ -701,23 +762,38 @@ def lfj_recorded_state(path):
     return recorded
 
 
-def run_lfj_quote(out, parser_binary, router_binary, replay_path=None):
+def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False):
     case = replace(CASES['avalanche'], new_pool=LFJ_POOL['id'])
-    witnesses = [lfj_reference(endpoint) for endpoint in case.sources]
+    pools = [LFJ_POOL]
+    if mixed:
+        case = replace(case,
+                       sources=('https://avalanche-mainnet.gateway.tenderly.co', case.sources[1]),
+                       quote_height=33000000, quote_hash='0xbb88edda33c3cbb82b5e6d48b844ccd20e8ce80d854bcc7cf41279ebe103765f',
+                       static_pool=dict(
+                           id='0x804226ca4edb38e7ef56d16d16e92dc3223347a0', protocol='uniswap-v3',
+                           token0=case.base_token, token1=LFJ_POOL['token1'], fee_numerator=100,
+                           fee_denominator=1000000, v3=dict(
+                               expected_factory=AVALANCHE_FACTORY, tick_word_radius=0,
+                               max_initialized_ticks=128, max_steps=256,
+                               expected_code_sha256='5036bedd575ba1a1dcf52feb7bf803ccce33d7899d0686ede8b496278ac38795')))
+        pools.append(case.static_pool)
+    else:
+        case = replace(case, quote_height=LFJ_LIQUIDITY_BLOCK, quote_hash=LFJ_LIQUIDITY_HASH)
+    witnesses = [lfj_reference(endpoint, case, mixed) for endpoint in case.sources]
     require(all(values == witnesses[0] for values in witnesses), 'LFJ_REFERENCE_DISAGREEMENT')
     token = secrets.token_urlsafe(32)
     parser_port, router_port = free_port(), free_port()
     parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
     base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
                 genesis_hash=case.genesis, confirmation_tag='safe', auto_reorg_window=8)
-    recorded = lfj_recorded_state(replay_path) if replay_path else None
+    recorded = lfj_recorded_state(replay_path, case.quote_hash) if replay_path else None
     with ExitStack() as stack:
-        readers = [proxy(stack, endpoint, lambda: LFJ_LIQUIDITY_BLOCK, recorded if i == 0 else None)
+        readers = [proxy(stack, endpoint, lambda: case.quote_height, recorded if i == 0 else None)
                    for i, endpoint in enumerate(case.sources)]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
         parser_cfg['journal'].update(poll_interval_ms=5000, request_timeout_ms=60000)
-        parser_cfg['chains'] = [dict(base, rpc_urls=readers, pools=[LFJ_POOL])]
+        parser_cfg['chains'] = [dict(base, rpc_urls=readers, pools=pools)]
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         wait(owner, parser + '/health/ready', token, lambda _: True, timeout=90)
         router_cfg = config_for('dex-router', out / 'router', token, router_port)
@@ -725,19 +801,24 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None):
         router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
         router_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
         wait(router_process, router + '/v1/quote-options', token, lambda state:
-             any(chain.get('ready') and chain['snapshotRef']['block']['hash'] == LFJ_LIQUIDITY_HASH
+             any(chain.get('ready') and chain['snapshotRef']['block']['hash'] == case.quote_hash
                  for chain in state.get('chains', [])), timeout=180)
-        tokens = (LFJ_POOL['token0'], LFJ_POOL['token1'])
-        directions = (tokens, tokens[::-1])
         quotes, orders = [], []
-        for (sell, buy), (amount, output, required) in zip(directions, witnesses[0]):
-            quotes.append(quote(router, token, case, sell, buy, str(amount), str(output)))
-            orders.append((sell, buy, (required, output), [case.new_pool]))
+        for sell, buy, exact_in_amounts, exact_out_amounts, path in witnesses[0]:
+            amount, *_, output = map(str, exact_in_amounts)
+            result = quote(router, token, case, sell, buy, amount, output, path)
+            if mixed:
+                first = quote(router, token, case, sell, LFJ_POOL['token1'], amount, str(exact_in_amounts[1]), path[:1])
+                require(first['snapshotRef'] == result['snapshotRef'], 'LFJ_V3_EXACT_IN_INTERMEDIATE_SNAPSHOT')
+                rejected = exact_in(router, token, case, sell, buy, amount, 1)
+                require(rejected['status'] == 404 and rejected['body']['error'] == 'NO_ROUTE', 'LFJ_V3_ONE_HOP_ACCEPTED')
+            quotes.append(result)
+            orders.append((sell, buy, exact_out_amounts, path))
         snapshot = quotes[0]['snapshotRef']
-        require(snapshot == quotes[1]['snapshotRef'] and snapshot['block']['hash'] == LFJ_LIQUIDITY_HASH,
+        require(snapshot == quotes[1]['snapshotRef'] and snapshot['block']['hash'] == case.quote_hash,
                 'LFJ_QUOTE_SNAPSHOT_CHANGED')
         exact_out = check_exact_out(router, token, case, snapshot, orders)
-        report = dict(block=LFJ_LIQUIDITY_BLOCK, exact_in=quotes, exact_out=exact_out,
+        report = dict(block=case.quote_height, exact_in=quotes, exact_out=exact_out,
                       quote_reference_source_count=len(witnesses), recorded_state_calls=len(recorded or {}))
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
@@ -903,7 +984,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
 
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument('--case', choices=(*CASES, 'bsc', 'avalanche-lfj-quote'), default='ethereum')
+    lfj_cases = ('avalanche-lfj-quote', 'avalanche-lfj-v3')
+    args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     args.add_argument('--restart-owner', action='store_true',
@@ -911,8 +993,8 @@ if __name__ == '__main__':
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     args.add_argument('--lfj-rpc-replay', type=Path, help='replay fixed-block LFJ state calls captured by the Go acceptance test')
     opts = args.parse_args()
-    if opts.lfj_rpc_replay and opts.case != 'avalanche-lfj-quote':
-        args.error('--lfj-rpc-replay requires --case avalanche-lfj-quote')
+    if opts.lfj_rpc_replay and opts.case not in lfj_cases:
+        args.error('--lfj-rpc-replay requires an Avalanche LFJ quote case')
     quote_sources = None
     if opts.case in ('bsc', 'bsc-v3'):
         primary = CASES['bsc-single-source' if opts.case == 'bsc' else opts.case]
@@ -926,7 +1008,7 @@ if __name__ == '__main__':
                 if quote_witness in primary.sources:
                     args.error('XONE_BSC_QUOTE_WITNESS_RPC must differ from the primary RPC')
                 quote_sources = (*primary.sources, quote_witness)
-    elif opts.case == 'avalanche-lfj-quote':
+    elif opts.case in lfj_cases:
         if opts.restart_owner:
             args.error('--restart-owner requires a factory discovery case')
     else:
@@ -941,8 +1023,9 @@ if __name__ == '__main__':
     with workspace as output:
         parser_binary = opts.parser_bin and opts.parser_bin.resolve()
         router_binary = opts.router_bin and opts.router_bin.resolve()
-        if opts.case == 'avalanche-lfj-quote':
-            run_lfj_quote(Path(output), parser_binary, router_binary, opts.lfj_rpc_replay)
+        if opts.case in lfj_cases:
+            run_lfj_quote(Path(output), parser_binary, router_binary, opts.lfj_rpc_replay,
+                          mixed=opts.case == 'avalanche-lfj-v3')
         else:
             run(Path(output), parser_binary, router_binary, case, restart_owner=opts.restart_owner, quote_sources=quote_sources)
     print(f'Passed public factory process acceptance for {opts.case}')

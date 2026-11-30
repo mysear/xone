@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
@@ -182,30 +184,61 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
 		t.Skip("requires live Avalanche C-Chain RPC")
 	}
-	testPublicFactoryAdmission(t, "evm:43114", "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b",
-		[]string{"docs-demo.avalanche-mainnet.quiknode.pro/ext/bc/C/rpc", "api.avax.network/ext/bc/C/rpc"}, []publicFactorySample{{
-			deployment: config.FactoryDeployment{
-				Address: "0x8e42f2f4101563bf679975178e880fd87d3efd4e", Version: ingest.LfjV21Factory,
-				ProvenanceID: "lfj-v21-avalanche-original", FactoryCodeSHA256: "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6",
-				PoolImplementation:           "0xee5a90098b270596ec35d637b30d908c862c86df",
-				PoolImplementationCodeSHA256: "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c",
-				Since:                        29154475,
-				MaxSteps:                     8192,
-				Lfj: &config.LfjDiscoveryConfig{MaxBins: 4096, TokenCodeSHA256: map[string]string{
-					"0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7": "cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b",
-					"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e": "ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b",
-				}},
-			},
-			height: 29154475, txIndex: 7, logIndex: 20, ordinal: "91", binStep: 20,
-			block: "0x2f2b619daadb1743b5f13ddc3db8ee7ab26dd3f5ddd1a09f31ab174842e5f986",
-			tx:    "0xa3ee4c5539a0396e10c75cc0f96188e246f6e93bd77b36b5226d342966d78d39",
-			pool:  "0xd446eb1660f766d533beceef890df7a69d26f7d1", poolProtocol: domain.LfjProtocol,
-			poolCodeSHA256: "ef6b43510eae22a8ae8f947b74c81fe5ce9700f8ccdf3aa279e8a41f0c49afbe",
-			liquidity: &publicLfjLiquidity{
-				height: 29155735, hash: "0x280da44631e42c808643ce14a6e3fef90571dc942ea5531219aa0debfd8ad24a",
-				reserves: [2]domain.Amount{"35346534653465345948", "2799999965"},
-			},
-		}})
+	chain, genesis := "evm:43114", "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b"
+	endpoints := []string{"docs-demo.avalanche-mainnet.quiknode.pro/ext/bc/C/rpc", "api.avax.network/ext/bc/C/rpc"}
+	sample := publicFactorySample{
+		deployment: config.FactoryDeployment{
+			Address: "0x8e42f2f4101563bf679975178e880fd87d3efd4e", Version: ingest.LfjV21Factory,
+			ProvenanceID: "lfj-v21-avalanche-original", FactoryCodeSHA256: "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6",
+			PoolImplementation:           "0xee5a90098b270596ec35d637b30d908c862c86df",
+			PoolImplementationCodeSHA256: "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c",
+			Since:                        29154475,
+			MaxSteps:                     8192,
+			Lfj: &config.LfjDiscoveryConfig{MaxBins: 4096, TokenCodeSHA256: map[string]string{
+				"0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7": "cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b",
+				"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e": "ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b",
+			}},
+		},
+		height: 29154475, txIndex: 7, logIndex: 20, ordinal: "91", binStep: 20,
+		block: "0x2f2b619daadb1743b5f13ddc3db8ee7ab26dd3f5ddd1a09f31ab174842e5f986",
+		tx:    "0xa3ee4c5539a0396e10c75cc0f96188e246f6e93bd77b36b5226d342966d78d39",
+		pool:  "0xd446eb1660f766d533beceef890df7a69d26f7d1", poolProtocol: domain.LfjProtocol,
+		poolCodeSHA256: "ef6b43510eae22a8ae8f947b74c81fe5ce9700f8ccdf3aa279e8a41f0c49afbe",
+		liquidity: &publicLfjLiquidity{
+			height: 29155735, hash: "0x280da44631e42c808643ce14a6e3fef90571dc942ea5531219aa0debfd8ad24a",
+			reserves: [2]domain.Amount{"35346534653465345948", "2799999965"},
+		},
+	}
+	if os.Getenv("XONE_LFJ_MIXED_WINDOW") == "1" {
+		t.Run("mixed-window-state", func(t *testing.T) {
+			const height = 33000000
+			const blockHash = "0xbb88edda33c3cbb82b5e6d48b844ccd20e8ce80d854bcc7cf41279ebe103765f"
+			pool, ok := sample.deployment.LfjPool(sample.pool, "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7",
+				"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e", sample.binStep)
+			if !ok {
+				t.Fatal("invalid LFJ pool configuration")
+			}
+			reader := rpc.New([]string{"https://avalanche-mainnet.gateway.tenderly.co", "https://" + endpoints[0]}, 9*time.Minute, 16<<20)
+			if err := reader.SetPolicy(rpc.Policy{
+				MaxAttempts: 9, BaseBackoff: 300 * time.Millisecond, MaxBackoff: 2 * time.Second,
+				AttemptTimeout: 5 * time.Second, RequestsPerSecond: 6, Burst: 3, MaxRateWait: 10 * time.Second,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			recordPublicLfjRPC(t, reader, blockHash)
+			adapter := evm.Adapter{Client: reader, Chain: config.Chain{Key: chain, Pools: []config.PoolConfig{pool}}}
+			block, pools, err := adapter.ReadState(context.Background(), fmt.Sprintf("0x%x", height), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if block.Hash != blockHash || len(pools) != 1 || pools[0].Lfj == nil || len(pools[0].Lfj.Bins) == 0 {
+				t.Fatal("LFJ state missing at the mixed quote anchor")
+			}
+			t.Logf("block=%d pool=%s bins=%d", height, pool.ID, len(pools[0].Lfj.Bins))
+		})
+		return
+	}
+	testPublicFactoryAdmission(t, chain, genesis, endpoints, []publicFactorySample{sample})
 }
 
 func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints []string, samples []publicFactorySample) {
