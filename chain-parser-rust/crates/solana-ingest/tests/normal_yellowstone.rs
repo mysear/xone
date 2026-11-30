@@ -4,11 +4,12 @@
 mod live_validator;
 #[path = "support/normal_bank.rs"]
 mod normal_bank;
+mod orca_support;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use prost::Message;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     future::Future,
     path::{Path, PathBuf},
@@ -132,6 +133,7 @@ struct Harness {
     cfg: ConfigSnapshot,
     catalog: AdmittedCatalog,
     accounts: BTreeMap<String, Account>,
+    executable_accounts: BTreeSet<String>,
     wire_versions: BTreeMap<String, u64>,
     wire_parent_hash: Option<String>,
     connections: tokio::sync::mpsc::Receiver<Connection>,
@@ -139,8 +141,16 @@ struct Harness {
 }
 impl Harness {
     async fn new() -> Self {
-        let directory = Temp::new();
         let (chain, accounts) = normal_bank::archive();
+        Self::with_accounts(chain, accounts, BTreeSet::new()).await
+    }
+
+    async fn with_accounts(
+        chain: xone_config::Chain,
+        accounts: BTreeMap<String, Account>,
+        executable_accounts: BTreeSet<String>,
+    ) -> Self {
+        let directory = Temp::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (send, connections) = tokio::sync::mpsc::channel(8);
@@ -175,6 +185,7 @@ impl Harness {
             cfg,
             catalog,
             accounts,
+            executable_accounts,
             wire_versions: BTreeMap::new(),
             wire_parent_hash: None,
             connections,
@@ -199,7 +210,7 @@ impl Harness {
                 pubkey: id.clone(),
                 owner: a.owner.clone(),
                 lamports: 1,
-                executable: false,
+                executable: self.executable_accounts.contains(id),
                 rent_epoch: 0,
                 write_slot: parent.slot,
                 write_bank_id: parent.bank_id,
@@ -286,7 +297,7 @@ impl Harness {
                     bytes(1, &bs58::decode(id).into_vec().unwrap()),
                     scalar(2, 1),
                     bytes(3, &bs58::decode(&a.owner).into_vec().unwrap()),
-                    scalar(4, 0),
+                    scalar(4, u64::from(self.executable_accounts.contains(id))),
                     scalar(5, 0),
                     bytes(6, &a.data),
                     scalar(7, self.wire_versions.get(id).copied().unwrap_or(slot - 98)),
@@ -395,6 +406,86 @@ async fn baseline(url: &str) -> reqwest::Response {
         .await
         .unwrap()
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalized_stream_commits_raydium_and_orca_in_one_snapshot() {
+    let (mut chain, mut accounts) = normal_bank::archive();
+    let raydium = &mut chain.pools[0];
+    // Keep the shared mints and move CPMM vaults and config away from Orca's fixture addresses.
+    for (index, offset, key_byte) in [(1, 72, 21), (2, 104, 22), (3, 8, 23)] {
+        let new_key = orca_support::key(key_byte);
+        let old_key = std::mem::replace(&mut raydium.accounts[index], new_key.clone());
+        let account = accounts.remove(&old_key).unwrap();
+        assert!(accounts.insert(new_key.clone(), account).is_none());
+        let state = &mut accounts.get_mut(&raydium.id).unwrap().data;
+        orca_support::put_key(state, offset, &new_key);
+    }
+    let orca = orca_support::Fixture::new(false);
+    assert_eq!(raydium.token0, orca.pool.token0);
+    assert_eq!(raydium.token1, orca.pool.token1);
+    let mut executables = BTreeSet::new();
+    for (key, account) in orca.accounts {
+        if account.executable {
+            executables.insert(key.clone());
+        }
+        accounts.entry(key).or_insert(Account {
+            owner: account.owner,
+            data: account.data,
+        });
+    }
+    let raydium_id = raydium.id.clone();
+    let orca_id = orca.pool.id.clone();
+    chain.pools.push(orca.pool);
+    let mut harness = Harness::with_accounts(chain, accounts, executables).await;
+    let parser = Parser::new(harness.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let connection = harness.connection().await;
+    let mut manifest = harness.manifest(&connection, 100);
+    let parent_clock = manifest
+        .parent_accounts
+        .iter_mut()
+        .find(|account| account.pubkey == orca_support::CLOCK)
+        .unwrap();
+    let mut data = STANDARD.decode(&parent_clock.data_base64).unwrap();
+    orca_support::put64(&mut data, 0, manifest.parent.slot);
+    parent_clock.data_base64 = STANDARD.encode(data);
+    harness.save_manifest(&manifest);
+    harness.send_block(&connection, 100, false).await;
+    wait(&parser, |status| status.captured_cursor >= 1).await;
+    assert!(!baseline(&url).await.status().is_success());
+    connection.send.send(Ok(finalized(100))).await.unwrap();
+
+    wait(&parser, |status| status.phase == "LIVE").await;
+    let snapshot: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 100);
+    let pools: BTreeMap<_, _> = snapshot["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pool| {
+            (
+                pool["pool_id"].as_str().unwrap(),
+                pool["protocol"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pools,
+        BTreeMap::from([
+            (raydium_id.as_str(), "raydium-cpmm"),
+            (orca_id.as_str(), "orca-whirlpools-static"),
+        ])
+    );
+    parser.close().await;
+    http.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_public_grpc_publishes_only_complete_bank_then_revokes_and_restarts_head_first() {
     let mut h = Harness::new().await;
