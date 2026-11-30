@@ -355,6 +355,17 @@ CASES['avalanche-lfj-discovery'] = replace(
     forward_amount=None, reverse_amount=None, sell_amount='1000000', settlement_heads=None, expect_empty=True,
 )
 
+CASES['arbitrum-sushi-v2'] = replace(
+    CASES['arbitrum'],
+    sources=('https://arbitrum.gateway.tenderly.co', 'https://arbitrum-one.public.blastapi.io'),
+    static_pool=dict(id='0x57b85fef094e10b5eecdf350af688299e9553378', protocol='sushiswap-v2',
+                     token0=ARBITRUM_WETH, token1='0xaf88d065e77c8cc2239327c5edb3a432268e5831',
+                     fee_numerator=3, fee_denominator=1000,
+                     v2=dict(expected_factory='0xc35dadb65012ec5796536bd9864ed8773abc74c4',
+                             expected_code_sha256='fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0')),
+    cross_dex_sell_amount=1000,
+)
+
 _lfj_discovery = CASES['avalanche-lfj-discovery']
 CASES['avalanche-lfj-funded'] = replace(
     _lfj_discovery,
@@ -1186,10 +1197,13 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             if mixed_exact_out is not None:
                 (forward_target, required_in, forward_mid), (reverse_target, reverse_in, reverse_mid) = mixed_exact_out
                 mixed_path = [case.static_pool['id'], case.new_pool]
-                report['mixed_exact_out'] = check_exact_out(router, token, case, forward['snapshotRef'], (
+                mixed_exact_out_checks = (
                     (static_token, case.new_token, (required_in, forward_mid, forward_target), mixed_path),
                     (case.new_token, static_token, (reverse_in, reverse_mid, reverse_target), mixed_path[::-1]),
-                ))
+                )
+                report['mixed_exact_out'] = check_exact_out(
+                    router, token, case, forward['snapshotRef'], mixed_exact_out_checks,
+                )
         if restart_owner:
             stop(owner)
             wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)
@@ -1218,6 +1232,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
             report['restart'] = dict(withdrawn=withdrawn, catalog=qualified['catalog'], scope=expanded,
                                      forward=restored, reverse=restored_reverse)
+            if mixed is not None:
+                report['restart']['cross_dex'] = check_cross_dex(
+                    router, token, case, restored, mixed, static_token, forward_input,
+                )
+                if mixed_exact_out is not None:
+                    report['restart']['mixed_exact_out'] = check_exact_out(
+                        router, token, case, current, mixed_exact_out_checks,
+                    )
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 

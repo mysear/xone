@@ -86,6 +86,8 @@ Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时
 
 Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
 
+Arbitrum One 在主网块 `527279494` 将 SushiSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。Tenderly 和 BlastAPI 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `45905986458836156` 和 `1512`，对应 ExactOut 输入为 `1000` 和 `75570559516401769`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。Parser 停机后撤回报价，同一状态库重启并扩容后，Router 在代次 4 恢复两池和四个两跳报价。10 项 Rust 定向测试与 28 项 Python 回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)
 
 
@@ -6387,6 +6389,8 @@ Arbitrum 块哈希为 `0x8e62515b5b42a97ed8195bb12f5d8e8cb085cc08e26fb029d536df3
 Solana 在 11 月 22 日复跑重放命令时遇到 `BASELINE_DEADLINE`，阶段254中两个经正式解析器验证的 slot 见上节。11 月 23 日，Solana 官方端点和 Pocket 分别从 finalized slot 472815374 和 472815378 返回 Raydium CPMM 池的 11 个依赖账户。分别核对了 Clock slot、固定的 Raydium 和 SPL Token 部署 slot 与程序代码摘要，再读取对应 slot 的块引用。五次并行双端点探测中，四次账户快照落在不同 slot，一次 RPC 拒绝方法参数，未取得跨端点的同 slot 账户证据。
 
 实测 PublicNode 的 Yellowstone `GetVersion` 返回 `grpc-status: 7`，需要个人 token。本机有 16 GiB RAM，Agave 的主网节点建议至少 256 GB RAM 和独立的大容量 NVMe。后续主网同源 Bank 验收需要可运行原生 exporter 的节点，现有冻结 Bank 导出器已覆盖本地 Agave Bank 及通知回调测试。 [PublicNode](https://solana.publicnode.com/) · [Agave 节点要求](https://docs.anza.xyz/operations/requirements)
+
+Tatum 的 Solana RPC 返回主网创世哈希，Yellowstone 的匿名 `GetVersion` 也成功。请求 finalized 完整块、交易、账户、entries 和 slot 通知时，`Subscribe` 返回 `grpc-status: 16`，未收到流帧。PublicNode 的 Yellowstone 页面也确认免费 token 由 Allnodes 账号生成。 [PublicNode Yellowstone](https://solana.publicnode.com/?yellowstone)
 
 Go 全包、vet、见证及 V3 专项 race、两套 Rust 配置测试、跨服务契约和 17 项进度检查通过。Rust 解析器及 Router 的配置测试分别通过 51 和 50 项，各有 9 项按既有条件跳过。Python 公网与归档相关测试共 33 项通过。阶段255未重复完整构建 Rust 解析器二进制。
 

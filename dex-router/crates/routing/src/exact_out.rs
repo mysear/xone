@@ -50,6 +50,11 @@ fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std::cmp
         .then_with(|| a.edges.len().cmp(&b.edges.len()))
 }
 
+fn estimate_only_protocol(protocol: &str) -> bool {
+    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2")
+        || xone_protocol_math::aerodrome::is_volatile_profile(protocol)
+}
+
 fn validate_funds(pools: &BTreeMap<String, Pool>, funds: Funds<'_>) -> Result<()> {
     if pools
         .values()
@@ -351,6 +356,7 @@ pub fn evaluate_path_context(
             (chain.as_str(), other.as_str(), v3.as_str()),
             ("evm:56", "pancake-v2", "pancake-v3")
                 | ("evm:137", "uniswap-v2", "uniswap-v3")
+                | ("evm:42161", "sushiswap-v2", "uniswap-v3")
                 | ("evm:8453", VOLATILE_PROFILE, "uniswap-v3")
                 | ("evm:10", VELODROME_VOLATILE_PROFILE, "uniswap-v3")
                 | ("evm:43114", xone_domain::lfj::PROFILE, "uniswap-v3")
@@ -371,10 +377,7 @@ pub fn evaluate_path_context(
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
-        if funds.is_some()
-            && (matches!(pool.protocol.as_str(), "uniswap-v2" | "pancake-v2")
-                || xone_protocol_math::aerodrome::is_volatile_profile(&pool.protocol))
-        {
+        if funds.is_some() && estimate_only_protocol(&pool.protocol) {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
@@ -647,9 +650,7 @@ pub fn search(
     let mut excluded = xone_domain::unavailable_pool_reasons(pools.iter())?;
     for p in pools {
         if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
-            || funds.is_some()
-                && (matches!(p.protocol.as_str(), "uniswap-v2" | "pancake-v2")
-                    || xone_protocol_math::aerodrome::is_volatile_profile(&p.protocol))
+            || (funds.is_some() && estimate_only_protocol(&p.protocol))
         {
             excluded
                 .entry(p.pool_id.clone())

@@ -43,6 +43,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
         protocol,
         v2_swap::PROFILE
             | "uniswap-v2"
+            | "sushiswap-v2"
             | "pancake-v2"
             | crate::aerodrome::VOLATILE_PROFILE
             | crate::aerodrome::VELODROME_VOLATILE_PROFILE
@@ -95,7 +96,10 @@ pub fn quote_exact_out_for_origin(
 
 /// Quotes a fixed output using the pool's admitted pricing model.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
-    if matches!(pool.protocol.as_str(), "uniswap-v2" | "pancake-v2") {
+    if matches!(
+        pool.protocol.as_str(),
+        "uniswap-v2" | "sushiswap-v2" | "pancake-v2"
+    ) {
         return v2_reserve_exact_out(pool, output, zero);
     }
     if crate::aerodrome::is_volatile_profile(&pool.protocol) {
