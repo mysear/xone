@@ -289,7 +289,12 @@ impl Parser {
                 _ = stop.wait_for(|closed| *closed) => return Err(err("PARSER_ALREADY_STARTED_OR_CLOSED")),
                 result = tokio::time::timeout(
                     Duration::from_millis(self.config.config.journal.request_timeout_ms),
-                    self.rpc.select_current_baseline(chain, self.source_wals.get(&chain.key), admit),
+                    self.rpc.select_current_baseline(
+                        chain,
+                        self.source_wals.get(&chain.key),
+                        previous_finalized.as_ref(),
+                        admit,
+                    ),
                 ) => result.map_err(|_| err("BASELINE_DEADLINE"))??,
             }
         };

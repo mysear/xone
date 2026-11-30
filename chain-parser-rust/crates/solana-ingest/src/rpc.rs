@@ -128,13 +128,14 @@ impl Rpc {
         ch: &Chain,
         recorder: Option<&Recorder>,
     ) -> Result<Snapshot> {
-        self.select_current_baseline(ch, recorder, |_, _| Ok(()))
+        self.select_current_baseline(ch, recorder, None, |_, _| Ok(()))
             .await
     }
     pub(crate) async fn select_current_baseline(
         &self,
         ch: &Chain,
         recorder: Option<&Recorder>,
+        previous_finalized: Option<&BlockRef>,
         admit: impl Fn(&Snapshot, Option<u64>) -> Result<()>,
     ) -> Result<Snapshot> {
         check_confirmation(ch)?;
@@ -155,6 +156,19 @@ impl Rpc {
                         last = error;
                         continue;
                     }
+                    let ancestor = previous_finalized.filter(|previous| {
+                        parent_slot.is_some_and(|parent| parent > previous.number_or_slot)
+                    });
+                    if let Some(previous) = ancestor {
+                        match reader.check_finalized_ancestor(ch, previous).await {
+                            Ok(()) => {}
+                            Err(error) if error.0.starts_with("SOURCE_WAL_") => return Err(error),
+                            Err(error) => {
+                                last = error;
+                                continue;
+                            }
+                        }
+                    }
                     if let BaselineInput::Network {
                         recorder: Some(recorder),
                         sequences,
@@ -162,7 +176,7 @@ impl Rpc {
                     } = reader.input
                     {
                         recorder
-                            .finish_baseline(url, sequences, hash(&snapshot)?)
+                            .finish_baseline(url, sequences, hash(&snapshot)?, ancestor.cloned())
                             .await?;
                     }
                     return Ok(snapshot);
@@ -289,7 +303,13 @@ pub async fn replay_baseline(
             position: 0,
         },
     };
-    let (snapshot, _) = reader.baseline_at(ch).await?;
+    let (snapshot, parent_slot) = reader.baseline_at(ch).await?;
+    if let Some(previous) = &read.finalized_ancestor {
+        if parent_slot.is_none_or(|parent| parent <= previous.number_or_slot) {
+            return Err(err("SOURCE_WAL_REPLAY_MISMATCH"));
+        }
+        reader.check_finalized_ancestor(ch, previous).await?;
+    }
     if !matches!(reader.input, BaselineInput::Archive { position, .. } if position == read.sequences.len())
         || hash(&snapshot)? != read.snapshot_sha256
     {
@@ -356,6 +376,20 @@ impl BaselineReader<'_> {
     async fn block_at(&mut self, ch: &Chain, slot: u64) -> Result<Value> {
         self.call("getBlock", block_params(slot, &ch.confirmation_tag))
             .await
+    }
+
+    // Across a gap, check that the same finalized RPC still recognizes the
+    // committed block. This is a provider consistency check.
+    async fn check_finalized_ancestor(&mut self, ch: &Chain, previous: &BlockRef) -> Result<()> {
+        if ch.confirmation_tag != "finalized" || previous.chain_key != ch.key {
+            return Err(err("FINALIZED_BASELINE_ANCESTOR_CONFLICT"));
+        }
+        let slot = previous.number_or_slot;
+        let block = self.block_at(ch, slot).await?;
+        if block_reference(&ch.key, slot, &block)? != *previous {
+            return Err(err("FINALIZED_BASELINE_ANCESTOR_CONFLICT"));
+        }
+        Ok(())
     }
     /// A provider-declared current bootstrap, not an independent account-bank
     /// proof or historical snapshot. No context chasing or cross-provider merge.

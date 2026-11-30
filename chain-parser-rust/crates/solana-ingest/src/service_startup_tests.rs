@@ -556,6 +556,55 @@ async fn finalized_refresh_rejects_conflicting_header_for_same_hash() {
 }
 
 #[tokio::test]
+async fn finalized_refresh_checks_the_committed_block_across_a_gap_and_replays_it() {
+    let (mut chain, primary, primary_task) = provider("finalized-gap", 1, 70).await;
+    let (backup_chain, backup, backup_task) = provider("finalized-gap", 0, 72).await;
+    let primary_only = chain.clone();
+    chain.rpc_urls.extend(backup_chain.rpc_urls);
+    let (cfg, path) = configuration(vec![chain.clone()]);
+    let (wal_path, limits) = configured_wal(&cfg, &chain.key);
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    let previous = parser.current(&chain.key).unwrap().reference.block;
+
+    primary.fault.store(0, Ordering::Release);
+    for source in [&primary, &backup] {
+        source.parent_of_103.store(101, Ordering::Release);
+        source.slot.store(103, Ordering::Release);
+    }
+    assert_eq!(
+        parser.reanchor(&primary_only, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_ANCESTOR_CONFLICT"
+    );
+    assert_eq!(
+        parser.current(&chain.key).unwrap().reference.block,
+        previous
+    );
+
+    parser.reanchor(&chain, false).await.unwrap();
+    let recovered = parser.current(&chain.key).unwrap().reference.block;
+    assert_eq!(recovered.number_or_slot, 103);
+    parser.close().await;
+    primary_task.abort();
+    backup_task.abort();
+    drop(parser);
+
+    let (initial, _, initial_read) =
+        crate::rpc::replay_baseline(&wal_path, &chain, limits, Some(1))
+            .await
+            .unwrap();
+    assert_eq!(initial.reference.block, previous);
+    assert!(initial_read.finalized_ancestor.is_none());
+    let (latest, number, read) = crate::rpc::replay_baseline(&wal_path, &chain, limits, None)
+        .await
+        .unwrap();
+    assert_eq!(number, 2);
+    assert_eq!(latest.reference.block, recovered);
+    assert_eq!(read.finalized_ancestor, Some(previous));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn rust_all_failed_startup_returns_first_source_error_and_never_becomes_ready() {
     let (a, _, a_task) = provider("a", 1, 70).await;
     let (b, _, b_task) = provider("b", 2, 72).await;
