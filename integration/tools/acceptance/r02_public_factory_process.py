@@ -352,6 +352,21 @@ CASES['bsc-v3-recovery'] = replace(
     receipts_mode='per-tx', prefetch_bulk_receipts=(True, False),
 )
 
+CASES['bsc-v3-follow'] = replace(
+    CASES['bsc-v3-recovery'],
+    quote_successors=(
+        '0x65f3def56975b130c33653d9a1c46195ea8cf4696a45f979c1a92185bd2239f1',
+        '0x94e291c10a87048c3f2a5b822798bfbecd898466aaf5b6a1b6e065565a9e8688',
+        '0x9b9825efdbb61f89ddf8c5bea0416da074c593b8db3cbda56d9fc383a642acca',
+        '0xe203b1b99a6e38fc391d187d11c87e7649a9342258d21c898e88c84a5d668bb5',
+        '0xf39a4cff76792ea285a2baf992329609fc380a339477e8f9b166ed22a85d1e7b',
+        '0xe94ef4fa648230fd8a845392fe4c88d247c2728719a92e0e14023eaac6d2930c',
+        '0xa358b2bcf75b740e6925da740f1456db7e17ac5d06cd72d83c15bd96dd4a4e66',
+        '0xb41fcd4209a98942475812d4f2234328adc97d50d33765414e1dc0f0e115f9f4',
+        '0xac41e66ffbc9fe0139af24377ce2908916cd3603e7dc273cc88d703c8874ec8f',
+    ),
+)
+
 CASES['avalanche-lfj-discovery'] = replace(
     CASES['avalanche'],
     sources=('https://avalanche-mainnet.gateway.tenderly.co', CASES['avalanche'].sources[1]),
@@ -408,6 +423,24 @@ CASES['arbitrum-sushi-v2'] = replace(
                      v2=dict(expected_factory='0xc35dadb65012ec5796536bd9864ed8773abc74c4',
                              expected_code_sha256='fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0')),
     cross_dex_sell_amount=1000,
+)
+
+CASES['arbitrum-sushi-v2-follow'] = replace(
+    CASES['arbitrum-sushi-v2'],
+    prefetch_bulk_receipts=(True, False),
+    quote_successors=(
+        '0xb8214efa0c61a3216026b12aa7bd2262011ee0bd517a19c8f6b368e8eef42d16',
+        '0xe0ca0967d72db583c102784f4c061cadf7a850e66b630c33c82a5410fee20da2',
+    ),
+)
+
+CASES['polygon-follow'] = replace(
+    CASES['polygon'],
+    prefetch_bulk_receipts=(True, True),
+    quote_successors=(
+        '0x9a06977852fe925b595abf59ca2e882d546a75983beb1c4cbc0919885f89a13d',
+        '0x3b8948b31649f0afdd89a69923d06d142c46a92ade104dd571f265588fc43f37',
+    ),
 )
 
 _lfj_discovery = CASES['avalanche-lfj-discovery']
@@ -769,11 +802,10 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     )
 
 
-def pancake_cross_dex_amounts(case, endpoint):
+def pancake_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     tag = hex(case.quote_height)
     router = '0x10ed43c718714eb63d5aa57b78b54704e256024e'
     quoter = '0xb048bbc1ee6b733fffcfb9e9cef7375518e25997'
-    stable = case.static_pool['token0']
 
     def call(address, data):
         return rpc(endpoint, 'eth_call', [dict(to=address, data=data), tag])
@@ -800,22 +832,23 @@ def pancake_cross_dex_amounts(case, endpoint):
 
     check_block()
     require(call(router, '0xc45a0155') == '0x' + PANCAKE_V2_FACTORY[2:].zfill(64), 'PANCAKE_V2_ROUTER_FACTORY')
-    require(call(PANCAKE_V2_FACTORY, f'0xe6a43905{stable[2:]:0>64}{case.base_token[2:]:0>64}')
+    require(call(PANCAKE_V2_FACTORY, f'0xe6a43905{static_token[2:]:0>64}{case.base_token[2:]:0>64}')
             == '0x' + case.static_pool['id'][2:].zfill(64), 'PANCAKE_V2_ROUTER_POOL')
     require(call(quoter, '0xc45a0155') == '0x' + case.factory['address'][2:].zfill(64), 'PANCAKE_V3_QUOTER_FACTORY')
     fee = int(call(case.new_pool, '0xddca3f43'), 16)
     require(0 < fee < 1_000_000, 'PANCAKE_V3_QUOTER_FEE')
     require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:]:0>64}{case.new_token[2:]:0>64}{fee:064x}')
             == '0x' + case.new_pool[2:].zfill(64), 'PANCAKE_V3_QUOTER_POOL')
-    require(v3(int(case.sell_amount), case.base_token, case.new_token) == int(case.forward_amount),
-            'PANCAKE_V3_DIRECT_QUOTE_OUT')
-    forward_mid = v2(case.cross_dex_sell_amount, stable, case.base_token)
-    reverse_mid = v3(int(case.forward_amount), case.new_token, case.base_token)
+    if case.quote_height == case.creation_height:
+        require(v3(int(case.sell_amount), case.base_token, case.new_token) == int(reverse_input),
+                'PANCAKE_V3_DIRECT_QUOTE_OUT')
+    forward_mid = v2(case.cross_dex_sell_amount, static_token, case.base_token)
+    reverse_mid = v3(int(reverse_input), case.new_token, case.base_token)
     forward_target = v3(forward_mid, case.base_token, case.new_token)
-    reverse_target = v2(reverse_mid, case.base_token, stable)
+    reverse_target = v2(reverse_mid, case.base_token, static_token)
     forward_required = v3(forward_target, case.base_token, case.new_token, exact_out=True)
-    reverse_required = v2(reverse_target, case.base_token, stable, exact_out=True)
-    forward_in = v2(forward_required, stable, case.base_token, exact_out=True)
+    reverse_required = v2(reverse_target, case.base_token, static_token, exact_out=True)
+    forward_in = v2(forward_required, static_token, case.base_token, exact_out=True)
     reverse_in = v3(reverse_required, case.new_token, case.base_token, exact_out=True)
     check_block()
     return (
@@ -1096,23 +1129,23 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
         require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
         forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = references[0]
-    elif case.cross_dex_sell_amount is not None and case.factory['version'] == 'uniswap-v3':
-        witnesses = [clone_v3_cross_dex_amounts(case, endpoint, static_token, forward_amount) for endpoint in case.sources]
-        require(witnesses and all(result == witnesses[0] for result in witnesses),
-                'CLONE_V3_PROVIDER_DISAGREEMENT')
-        mixed, mixed_exact_out = witnesses[0]
+    elif pancake or (case.cross_dex_sell_amount is not None and case.factory['version'] == 'uniswap-v3'):
+        reference = pancake_cross_dex_amounts if pancake else clone_v3_cross_dex_amounts
+        reference_sources = quote_sources or case.sources
+
+        def checked_amounts(block_case):
+            with ThreadPoolExecutor(max_workers=len(reference_sources)) as workers:
+                witnesses = list(workers.map(
+                    lambda endpoint: reference(block_case, endpoint, static_token, forward_amount), reference_sources,
+                ))
+            require(witnesses and all(result == witnesses[0] for result in witnesses),
+                    f'CROSS_DEX_PROVIDER_DISAGREEMENT at {block_case.quote_height}')
+            return witnesses[0]
+
+        mixed, mixed_exact_out = checked_amounts(case)
         for height, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
             successor = replace(case, quote_height=height, quote_hash=block_hash)
-            witnesses = [clone_v3_cross_dex_amounts(successor, endpoint, static_token, forward_amount)
-                         for endpoint in case.sources]
-            require(all(result == witnesses[0] for result in witnesses), 'CLONE_V3_PROVIDER_DISAGREEMENT')
-            successors.append((successor, *witnesses[0]))
-    elif pancake:
-        reference_sources = quote_sources or case.sources
-        witnesses = [pancake_cross_dex_amounts(case, endpoint) for endpoint in reference_sources]
-        require(witnesses and all(result == witnesses[0] for result in witnesses),
-                'PANCAKE_CROSS_DEX_PROVIDER_DISAGREEMENT')
-        mixed, mixed_exact_out = witnesses[0]
+            successors.append((successor, *checked_amounts(successor)))
     else:
         mixed = None
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
@@ -1339,7 +1372,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                            open_scope(state).get('ready')
                            and open_scope(state)['snapshotRef']['block']['hash'] == successor.quote_hash)
             next_ref = open_scope(options)['snapshotRef']
-            require(next_ref['online_generation'] == current['online_generation']
+            require(next_ref['block']['number_or_slot'] == successor.quote_height
+                    and next_ref['block']['parent_hash'] == current['block']['hash']
+                    and next_ref['online_generation'] == current['online_generation']
                     and next_ref['journal_seq'] == current['journal_seq'] + 1,
                     'FACTORY_SUCCESSOR_FENCE')
             quotes = check_cross_dex(

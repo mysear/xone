@@ -90,6 +90,8 @@ Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap 
 
 Arbitrum One 在主网块 `527279494` 将 SushiSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。Tenderly 和 BlastAPI 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `45905986458836156` 和 `1512`，对应 ExactOut 输入为 `1000` 和 `75570559516401769`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。Parser 停机后撤回报价，同一状态库重启并扩容后，Router 在代次 4 恢复两池和四个两跳报价。10 项 Rust 定向测试与 28 项 Python 回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+Polygon PoS 与 Arbitrum One 在 Parser 重启后各处理两个连续主网块，分别为 `98088500–98088501` 和 `527279495–527279496`。Router 在代次 4 依次发布 journal 游标 7、8。两路 RPC 合约参考值与各块的双向两跳 ExactIn、ExactOut 一致，金额与重启恢复块相同。一跳限制在两个报价模式均返回 `NO_ROUTE`。复验使用 `polygon-follow` 或 `arbitrum-sushi-v2-follow`，并启用 `--restart-owner`。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 Ethereum 在主网块 `26514149` 动态发现 Uniswap V3 WETH 池，并与 Uniswap V2 USDC/WETH 一起发布。Tenderly 和 dRPC 核对同块储备及 QuoterV2。双向两跳免地址 ExactIn 输出为 `44405304559479778283` 和 `1634`，对应 ExactOut 输入为 `1000` 和 `73010217178351191361`，全部按最小单位计。Ethereum 和 Polygon PoS 均验证了 Parser 停机撤回报价，并在同一状态库重启后以代次 4 恢复两池和四个两跳报价。限制一跳时，两种报价均返回 `NO_ROUTE`。6 项 Rust 路由回归和 28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Ethereum 在 `26514149` 恢复报价后继续处理真实后继块 `26514150`、`26514151`。Tenderly 与 dRPC 同时提供两块的正文和完整回执，并分别核对同块 V2 储备、V3 QuoterV2、中间金额及末跳金额。Router 在代次 4 依次发布 journal 游标 7、8。两个方向的两跳 ExactIn 输出从 `44220490619643088167`、`1641` 更新到 `30348472534581161741`、`2391`。对应 ExactOut 输入从 `1000`、`73017821727002089658` 更新到 `1000`、`73015180126645358873`。两块限制一跳时均返回 `NO_ROUTE`。以 `--case ethereum-v3-follow --restart-owner` 复验。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
@@ -101,6 +103,8 @@ OP Mainnet 恢复后连续解析 `160079822`、`160079823`。两家 RPC 的父�
 Base 在主网块 `48157126` 验证 Aerodrome V2 和动态发现的 Slipstream 双向两跳报价恢复。Parser 停机期间 Router 撤回报价，重启并恢复两池后在代次 4 恢复报价。双向免地址 ExactIn 输出为 `145094482382607129010011` 和 `1720339`，对应 ExactOut 输入为 `999999` 和 `252640088149728622612537` 个最小单位。以 `--case slipstream --restart-owner` 复验。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 BNB Smart Chain 在主网块 `136279227` 验证 Pancake V2 和动态发现的 Pancake V3 双向两跳报价恢复。NodeFlare 批量回执与 Alchemy 逐笔回执分别预取，Parser 验证原生承诺。两源同块核对原协议报价。Parser 停机期间 Router 撤回报价，重启并恢复两池后在代次 4 恢复双向免地址 ExactIn 输出 `13230273370344689829` 和 `196934620379500931`，对应 ExactOut 输入为 `999999999999999752` 和 `10109165993732973957` 个最小单位。以 `--case bsc-v3-recovery --restart-owner` 复验。28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+BNB Smart Chain 恢复后由代次 4 提交 `136279228–136279236` 共九个连续主网块，journal 游标为 7–15。每块的父块、双向两跳 ExactIn、ExactOut 与双源参考一致，一跳限制均返回 `NO_ROUTE`。在 `136279234` 和 `136279236`，Pancake V2 状态变化后两个方向的金额均随之更新。末块 ExactIn 输出为 `13230275839170731767` 和 `196934524378156485`，ExactOut 输入为 `999999999999999597` 和 `10109165993732973957`。复验使用 `--case bsc-v3-follow --restart-owner`。OP Mainnet 连续报价回归及 49 项 Python 优化模式回归也通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Avalanche 的 LFJ 资金池在主网块 `32617460` 创建后连续 48 块推进至 `32617508`，并与 Uniswap V3 完成双向两跳报价的停机恢复验收。Parser 停止后报价返回 `503 CHAIN_NOT_READY`，从原状态库重启后回放动态目录并恢复两池，Router 在代次 4、journal 游标 54 恢复两个方向的 ExactIn（`301644`、`329`）与 ExactOut（`1000`、`99811`）。以 `--case avalanche-lfj-funded --restart-owner` 复验。验收代理扩大本机连接队列并按方法记录上游 HTTP 错误，复验检测到 Tenderly 短暂限流并继续完成。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
