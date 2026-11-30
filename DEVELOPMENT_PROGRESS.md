@@ -24,6 +24,8 @@
 
 Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过连续冻结 Bank、账户写入、断线补洞及同账本重启。修复后，Parser 将回放起始 slot 写入注册请求，导出器从该 slot 起生成证明并沿用原父 Bank。实测请求从 slot 49 回放，服务端最早保留 slot 45，WAL 代次 2，最终状态为 `LIVE` 且 `replay_sufficient=true`。另外通过 15 项 Bank 证明测试、57 项 Parser 单测、18 项 Yellowstone 正常流测试和 10 项传输测试。主网三个协议组合仍待历史 Bank 与 Router 联验。 [部署与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
+本地 Agave → Yellowstone → Parser → Router 已通过 Raydium CPMM 联验。初次同步 slot 1–3，账户写入发生在 slot 35，断线后从 slot 49 回放并补齐至 slot 62，同账本重启后在 slot 146 恢复解析。初次同步、回放、重启三阶段共 12 份免地址报价逐项绑定 Parser 的已提交日志。输入 1,000 时，双向 ExactIn 输出为 1,816 和 473。目标输出 100 时，双向 ExactOut 所需输入为 52 和 204，均为最小单位。停机期间四种报价均返回 `503 CHAIN_NOT_READY`。另有 36 项正常流和 CPMM 解析测试及 Clippy 通过。 [复验命令](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
+
 使用已归档的 Solana 主网 finalized 账户、Clock 和区块，同一组常规 Parser 与 Router 通过 Raydium CPMM、Raydium CLMM、Orca Whirlpools 三个池的免地址双向 ExactIn。输入均为 1,000,000 个最小单位。WSOL → USDC 的输出分别为 70,086、70,255、70,241，USDC → WSOL 的输出分别为 14,090,976、14,222,384、14,225,168，六项金额均匹配原 SBF 程序。CLMM 使用当前 tick 附近三个连续数组的范围，主网连续流和历史 Bank 证明仍待验收。 [复验工具](integration/tools/acceptance/r01_public_catalog_solana_process.py)
 
 同组三个池均通过免地址双向 ExactOut。买入 15,000 个最小单位时，WSOL → USDC 所需输入分别为 213,949、213,508、213,549，USDC → WSOL 所需输入分别为 1,059、1,056、1,056。Router 的六个报价匹配原 SBF 程序的精确输出指令，并绑定固定区块哈希和池路径。 [复验说明](integration/test/source/deployment-catalog/solana-rebuild/README.md)

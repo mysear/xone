@@ -1,5 +1,8 @@
-use super::{api, baseline, normal_bank, write_json};
+use super::{api, baseline, write_json};
+#[path = "raydium_fixture.rs"]
+mod raydium_fixture;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use raydium_fixture::{put_u64, Fixture, CLOCK, PROGRAMDATA};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,7 +19,7 @@ use xone_solana_ingest::{
     stream::PROJECTION_SCHEMA_COMMIT,
 };
 
-struct Validator(Child);
+struct TestProcess(Child);
 
 // Hold the existing socket open while the validator finalizes blocks, then
 // close it so the Parser reconnects to the same Yellowstone retention window.
@@ -67,7 +70,7 @@ impl Drop for GrpcRelay {
     }
 }
 
-impl Drop for Validator {
+impl Drop for TestProcess {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -80,7 +83,7 @@ fn start_validator(
     rpc_port: u16,
     faucet_port: u16,
     source: Option<&Path>,
-) -> Validator {
+) -> TestProcess {
     let name = if source.is_some() {
         "geyser"
     } else {
@@ -111,10 +114,10 @@ fn start_validator(
             .arg(root.join("geyser.json"))
             .env("XONE_BANK_SOURCE_CONFIG", source);
     }
-    Validator(command.spawn().unwrap())
+    TestProcess(command.spawn().unwrap())
 }
 
-async fn wait_genesis(rpc: &Rpc, url: &str, validator: &mut Validator) -> String {
+async fn wait_genesis(rpc: &Rpc, url: &str, validator: &mut TestProcess) -> String {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             assert!(
@@ -129,6 +132,161 @@ async fn wait_genesis(rpc: &Rpc, url: &str, validator: &mut Validator) -> String
     })
     .await
     .expect("validator RPC startup timed out")
+}
+
+struct Router {
+    process: TestProcess,
+    url: String,
+    client: reqwest::Client,
+}
+
+impl Router {
+    fn start(binary: &Path, output: &Path, parser_url: &str, chain: &xone_config::Chain) -> Self {
+        assert!(binary.is_absolute());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut config: Value = serde_json::from_slice(
+            &fs::read("../../../dex-router/config/config-test.yaml").unwrap(),
+        )
+        .unwrap();
+        let mut owner = chain.clone();
+        owner.rpc_urls.clear();
+        owner.pools.clear();
+        config["chains"] = json!([owner]);
+        config["journal"]["source_urls"] = json!([parser_url]);
+        config["api"]["listen"] = json!(address.to_string());
+        config["api"]["requests_per_minute"] = json!(600);
+        config["logging"]["level"] = json!("debug");
+        config["state"]["path"] = json!(output.join("router-state"));
+        let config_path = output.join("router.json");
+        write_json(&config_path, &config);
+        let log = File::create(output.join("router.log")).unwrap();
+        drop(listener);
+        let process = TestProcess(
+            Command::new(binary)
+                .arg("--config")
+                .arg(config_path)
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        Self {
+            process,
+            url: format!("http://{address}"),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+        }
+    }
+
+    async fn check_quotes(
+        &mut self,
+        parser_url: &str,
+        chain: &xone_config::Chain,
+        min_seq: Option<u64>,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let pool = &chain.pools[0];
+        for (sell, buy, output, input) in [
+            (&pool.token0, &pool.token1, "1816", "52"),
+            (&pool.token1, &pool.token0, "473", "204"),
+        ] {
+            for (path, mut request, amount_field, expected) in [
+                (
+                    "/v1/quote",
+                    json!({"kind":"EXACT_IN", "sellAmount":"1000"}),
+                    "grossBuyAmount",
+                    output,
+                ),
+                (
+                    "/v1/quote-exact-out",
+                    json!({"kind":"EXACT_OUT", "buyAmount":"100", "maxSellAmount":"1000"}),
+                    "requiredSellAmount",
+                    input,
+                ),
+            ] {
+                request["chainKey"] = json!(chain.key);
+                request["sellToken"] = json!(sell);
+                request["buyToken"] = json!(buy);
+                request["slippageBps"] = json!(50);
+                request["verification"] = json!("FAST");
+                request["constraints"] = json!({"maxHops":1});
+                let quote = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        assert!(
+                            self.process.0.try_wait().unwrap().is_none(),
+                            "Router exited, see router.log"
+                        );
+                        if let Ok(response) = self
+                            .client
+                            .post(format!("{}{path}", self.url))
+                            .json(&request)
+                            .send()
+                            .await
+                        {
+                            let status = response.status();
+                            let body: Value = response.json().await.unwrap();
+                            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                                assert_eq!(body["error"], "CHAIN_NOT_READY");
+                                if min_seq.is_none() {
+                                    break body;
+                                }
+                            } else {
+                                assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+                                let seq = body["snapshotRef"]["journal_seq"].as_u64().unwrap();
+                                if min_seq.is_some_and(|minimum| seq >= minimum) {
+                                    break body;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("Router quote did not reach expected state: {request}"));
+                if min_seq.is_some() {
+                    assert_eq!(quote["estimateOnly"], true);
+                    assert_eq!(quote[amount_field], expected);
+                    let routes = quote["routes"].as_array().unwrap();
+                    assert_eq!(routes.len(), 1);
+                    let edges = if path == "/v1/quote-exact-out" {
+                        assert_eq!(quote["buyAmount"], "100");
+                        &routes[0]["edges"]
+                    } else {
+                        assert_eq!(quote["consumedIn"], "1000");
+                        &routes[0]["path"]["edges"]
+                    };
+                    assert_eq!(edges.as_array().unwrap().len(), 1);
+                    assert_eq!(edges[0]["pool_id"], pool.id);
+                    let reference = &quote["snapshotRef"];
+                    let seq = reference["journal_seq"].as_u64().unwrap();
+                    let journal: Vec<xone_domain::Record> = self
+                        .client
+                        .get(format!(
+                            "{parser_url}/internal/chains/{}/journal?after={}",
+                            chain.key,
+                            seq.checked_sub(1).unwrap()
+                        ))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    assert_eq!(journal[0].kind, "ONLINE_BASELINE_COMMIT");
+                    assert_eq!(*reference, json!(journal[0].reference));
+                }
+                let status = if min_seq.is_some() { 200 } else { 503 };
+                results.push(json!({"request":request,"http_status":status,"response":quote}));
+            }
+        }
+        results
+    }
 }
 
 fn snapshot_proof(snapshot: &Value, directory: &Path) -> (StreamEvidence, BankManifest) {
@@ -165,14 +323,38 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     let manifests = output.join("manifests");
     fs::create_dir(&accounts_dir).unwrap();
     fs::create_dir(&manifests).unwrap();
-    let (mut chain, accounts) = normal_bank::archive();
+    let mut fixture = Fixture::new();
+    let state = fixture.data(0);
+    for (offset, value) in [(373, 0), (381, 0), (397, 0), (405, 0)] {
+        put_u64(state, offset, value);
+    }
+    state[389] = 0;
+    state[390] = 0;
+    put_u64(
+        &mut fixture.accounts.get_mut(PROGRAMDATA).unwrap().data,
+        4,
+        0,
+    );
+    fixture
+        .pool
+        .raydium_cpmm
+        .as_mut()
+        .unwrap()
+        .expected_deployed_slot = 0;
+    fixture.accounts.remove(CLOCK).unwrap();
+    let mut chain = fixture.chain;
+    chain.key = "solana:localnet".into();
+    chain.owner_service = "chain-parser-rust".into();
+    chain.pools = vec![fixture.pool];
+    let accounts = fixture.accounts;
     for (key, account) in &accounts {
         write_json(
             &accounts_dir.join(format!("{key}.json")),
             &json!({
                 "pubkey": key,
                 "account": {
-                    "owner": account.owner, "lamports": 10_000_000, "executable": false,
+                    "owner": account.owner, "lamports": account.lamports,
+                    "executable": account.executable,
                     "rentEpoch": 0, "data": [STANDARD.encode(&account.data), "base64"],
                 },
             }),
@@ -222,7 +404,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
         &output.join("geyser.json"),
         &json!({
             "libpath":plugin, "tokio":{"worker_threads":2},
-            "grpc":{"listen":[{"address":grpc_address.to_string()}], "replay_stored_slots":64},
+            "grpc":{"listen":[{"address":grpc_address.to_string()}], "replay_stored_slots":192},
         }),
     );
     drop(faucet_listener);
@@ -239,6 +421,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     cfg.config.control.lease_ttl_ms = 20_000;
     cfg.config.chains = vec![chain.clone()];
     let relay = GrpcRelay::start(grpc_address).await;
+    // Budget for staged Clock writes and the finalized backlog on reconnect.
     cfg.config.yellowstone.insert(
         chain.key.clone(),
         serde_json::from_value(json!({
@@ -246,7 +429,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
             "proto_commit":PROJECTION_SCHEMA_COMMIT, "allow_loopback_plaintext":true,
             "connect_timeout_ms":3000, "idle_timeout_ms":45000, "wal_ack_timeout_ms":3000,
             "reconnect_delay_ms":100, "max_frame_bytes":4194304, "max_wal_bytes":67108864,
-            "max_wal_records":10000, "max_replay_records":30, "max_replay_slots":16,
+            "max_wal_records":10000, "max_replay_records":512, "max_replay_slots":128,
             "max_stream_bytes":33554432, "max_stream_slots":128, "max_stream_updates":65536,
             "max_manifest_bytes":4194304, "max_catalog_pools":16,
             "manifest_directory":manifests, "catalog_file":catalog_file,
@@ -261,6 +444,8 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     );
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
+    let mut router = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
+        .map(|binary| Router::start(Path::new(&binary), &output, &url, &chain));
 
     let mut snapshots: Vec<Value> = Vec::new();
     let slots = tokio::time::timeout(Duration::from_secs(90), async {
@@ -310,12 +495,21 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
         assert!(evidence.wal_cursor > previous_cursor);
         previous_cursor = evidence.wal_cursor;
         assert_eq!(manifest.genesis_hash, chain.genesis_hash);
-        assert_eq!(manifest.parent_accounts.len(), accounts.len());
-        assert_eq!(manifest.final_versions.len(), accounts.len());
+        assert_eq!(manifest.parent_accounts.len(), accounts.len() + 1);
+        assert_eq!(manifest.final_versions.len(), accounts.len() + 1);
         for account in &manifest.parent_accounts {
+            let data = STANDARD.decode(&account.data_base64).unwrap();
+            if account.pubkey == CLOCK {
+                assert_eq!(
+                    u64::from_le_bytes(data[..8].try_into().unwrap()),
+                    manifest.parent.slot
+                );
+                continue;
+            }
             let seeded = &accounts[&account.pubkey];
             assert_eq!(account.owner, seeded.owner);
-            assert_eq!(STANDARD.decode(&account.data_base64).unwrap(), seeded.data);
+            assert_eq!(account.executable, seeded.executable);
+            assert_eq!(data, seeded.data);
         }
         let block = rpc
             .call(
@@ -340,12 +534,18 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     assert_eq!(returned.len(), accounts.len());
     for (value, expected) in returned.iter().zip(accounts.values()) {
         assert_eq!(value["owner"], expected.owner);
+        assert_eq!(value["executable"], expected.executable);
         let data = value["data"][0].as_str().unwrap();
         assert_eq!(STANDARD.decode(data).unwrap(), expected.data);
     }
     write_json(&output.join("accepted-snapshots.json"), &snapshots);
     write_json(&output.join("rpc-blocks.json"), &blocks);
     write_json(&output.join("rpc-accounts.json"), &rpc_accounts);
+    if let Some(router) = &mut router {
+        let min_seq = snapshots[0]["reference"]["journal_seq"].as_u64().unwrap();
+        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
+        write_json(&output.join("initial-quotes.json"), &quotes);
+    }
 
     let changed_key = keys[0];
     let original_lamports = returned[0]["lamports"].as_u64().unwrap();
@@ -538,6 +738,20 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     .await
     .unwrap_or_else(|_| panic!("missing retained slots {from}–{after}"));
     write_json(&output.join("replay-journal.json"), &journal);
+    if let Some(router) = &mut router {
+        let replayed = journal
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["kind"] == "ONLINE_BASELINE_COMMIT"
+                    && row["reference"]["block"]["number_or_slot"] == after
+            })
+            .unwrap();
+        let min_seq = replayed["reference"]["journal_seq"].as_u64().unwrap();
+        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
+        write_json(&output.join("replayed-quotes.json"), &quotes);
+    }
 
     drop(validator);
     tokio::time::timeout(Duration::from_secs(55), async {
@@ -557,6 +771,10 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
             parser.stream_status(&chain.key)
         )
     });
+    if let Some(router) = &mut router {
+        let quotes = router.check_quotes(&url, &chain, None).await;
+        write_json(&output.join("withdrawn-quotes.json"), &quotes);
+    }
     let mut validator =
         start_validator(&binary, &output, rpc_port, faucet_port, Some(&source_file));
     assert_eq!(
@@ -622,6 +840,11 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     );
     write_json(&output.join("restarted-snapshot.json"), &recovered);
     write_json(&output.join("restarted-rpc-block.json"), &recovered_block);
+    if let Some(router) = &mut router {
+        let min_seq = recovered["reference"]["journal_seq"].as_u64().unwrap();
+        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
+        write_json(&output.join("restarted-quotes.json"), &quotes);
+    }
     parser.close().await;
     http.close().await;
 }
