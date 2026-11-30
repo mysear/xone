@@ -128,6 +128,8 @@ Uniswap V3 和 Pancake V3 的 ExactOut 专项从隔离检出完整通过。原�
 
 Base 主网从 finalized 高度 `64340311` 连续发布至少 24 个同代提交。Base 官方 RPC 与 Tenderly 用于区块解析和回执见证。末块 Uniswap V3 WETH/USDC 池的两个方向、两种免地址报价与 QuoterV2 一致。481 条采集记录通过优化模式离线重放，报告与现场逐字节一致。首轮 dRPC 与官方 RPC 组合触发限流和回执见证不足，第二轮按开发默认时效触发 `BASELINE_TOO_OLD`。通过轮复用了此前留存窗口的开发验收时效上限 2,400 秒。三轮临时目录均已清理。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
+OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–160230915` 各通过 24 个同代连续提交。两轮分别以 Tenderly 和 PublicNode 为首选 RPC，并以另一家见证区块和回执。Tenderly 首选时的批量请求出现 HTTP 429，备用源接续了采集。两轮末块的四项 Uniswap V3 USDC/WETH 免地址报价与 QuoterV2 一致。485 条和 443 条采集记录分别通过优化模式离线重放，报告与现场逐字节一致。两轮沿用 2,400 秒开发验收时效，分别使用 2 个和 4 个 staging worker。编译产物和临时采集、日志及报告已清理。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
+
 ### 首批链迭代目标
 
 1. 补齐真实数据和状态证明。Solana 使用同一源的 Yellowstone 完整区块与账户流和 RPC，复验原生冻结 Bank 与断线补洞。EVM 恢复 R01／R03 原索引及 Avalanche 原封存输入，补齐 BSC Pancake V3 LM 切换前后两个固定高度的账户和存储证明。
