@@ -159,7 +159,15 @@ async function loadOptions(silent=false) {
     );
     if (changed || sellChanged || buyChanged || kindChanged || oldHops!==maxHopsInput.value) {invalidate('报价条件已更新，请重新计算'); schedule();}
     if (!next?.ready) invalidate('当前链未就绪，等待解析状态恢复');
-    localStorage.setItem('xone-api-base',address); sessionStorage.setItem(`xone-api-token:${address}`,credential);resumeReceipt();refreshWalletActions();
+    localStorage.setItem('xone-api-base', address);
+    sessionStorage.setItem(`xone-api-token:${address}`, credential);
+    const pageUrl = new URL(location.href);
+    if (pageUrl.searchParams.has('api') && pageUrl.searchParams.get('api') !== address) {
+      pageUrl.searchParams.set('api', address);
+      history.replaceState(history.state, '', pageUrl);
+    }
+    resumeReceipt();
+    refreshWalletActions();
   } catch (e) {
     if (seq!==state.optionsSeq || e.name==='AbortError') return;
     badge('healthBadge','连接失败','bad'); badge('stateBadge','状态不可确认','bad');

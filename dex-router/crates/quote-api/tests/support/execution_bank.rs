@@ -12,6 +12,11 @@ use std::{
 use xone_domain::{hash, scope_hash, BlockRef, Pool, Snapshot, SnapshotRef, SCHEMA_VERSION};
 pub const AUTH: &str = "xone-execution-browser-test-only-2026";
 
+fn sbf_python() -> tokio::process::Command {
+    let executable = std::env::var_os("XONE_SBF_PYTHON").unwrap_or_else(|| "python3.11".into());
+    tokio::process::Command::new(executable)
+}
+
 pub async fn serve_quote_head(
     reference: SnapshotRef,
     age: Arc<AtomicU64>,
@@ -580,7 +585,7 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
             };
             let input =
                 serde_json::to_vec(&json!({"bank":&*b.data,"rpc":q,"mode":worker_mode})).unwrap();
-            let mut child = tokio::process::Command::new("python3");
+            let mut child = sbf_python();
             child
                 .arg(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -842,7 +847,7 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
 
 pub async fn wallet_worker(bank: &Bank, operation: &str, transaction: &str, mode: &str) -> Value {
     use tokio::io::AsyncWriteExt;
-    let mut command = tokio::process::Command::new("python3");
+    let mut command = sbf_python();
     command
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

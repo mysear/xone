@@ -242,6 +242,7 @@ try {
     await page.uncheck('#autoRefresh');
     const chainKey = entry.cases[0].pool.chain_key;
     await page.selectOption('#chainKey', chainKey);
+    assert.equal(new URL(page.url()).searchParams.get('api'), entry.api);
     assert((await page.locator('#transactionReceipt').innerText()).includes('当前 Router 暂无'));
     assert(await page.locator('#receiptRefresh').isDisabled());
     assert(!(await page.locator('#walletStatus').innerText()).includes('已有发送记录'));
