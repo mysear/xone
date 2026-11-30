@@ -7,6 +7,7 @@ repair, transaction submission, typed-pool injection, or quote result fallback.
 """
 import argparse
 import base64
+from contextlib import ExitStack
 import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +27,7 @@ import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
-from r01_public_catalog_solana_bank import CATALOG, run_native
+from r01_public_catalog_solana_bank import CATALOG, parse_pool, rpc_read, run_native
 
 CLMM_WINDOWS=('full-captured','nearest-three')
 CHAIN='solana:mainnet-beta'
@@ -511,18 +512,135 @@ def same_binary_freeze(records):
     return len(set(fingerprints))==1
 
 
+def live_pool_configs(fixtures, endpoint):
+    pools = [pool_config(fixture) for fixture in fixtures]
+    read = rpc_read(endpoint, 'getMultipleAccounts', [
+        [pool['id'] for pool in pools], {'encoding': 'base64', 'commitment': 'finalized'},
+    ])
+    accounts = read['response']['result']['value']
+    require(len(accounts) == len(pools), 'live-pool-discovery-count')
+    for fixture, pool, account in zip(fixtures, pools, accounts):
+        require(account is not None and account['owner'] == pool['program_id'], 'live-pool-program-owner')
+        row = fixture.manifest['catalog_row']
+        current = parse_pool(row['protocol'], pool['id'], account)
+        require((current['mint_a'], current['mint_b']) == (pool['token0'], pool['token1']),
+                'live-pool-mint-drift')
+        if fixture.label != 'cpmm':
+            span = (60 if fixture.label == 'clmm' else 88) * current['tick_spacing']
+            require(span > 0, 'live-pool-tick-spacing')
+            center = current['tick_current'] // span * span
+            radius = 1 if fixture.label == 'clmm' else 3
+            pool[SPECS[fixture.label][2]]['tick_array_starts'] = [
+                center + offset * span for offset in range(-radius, radius + 1)
+            ]
+    return pools
+
+
+def live_scope_quotes(router_url, token, snapshot, pools):
+    ids = {pool['id'] for pool in pools}
+    mint_a, mint_b = pools[0]['token0'], pools[0]['token1']
+    require(all({pool['token0'], pool['token1']} == {mint_a, mint_b} for pool in pools),
+            'live-pool-token-pair-drift')
+    results = []
+    for sell, buy in ((mint_a, mint_b), (mint_b, mint_a)):
+        common = {'chainKey': CHAIN, 'sellToken': sell, 'buyToken': buy,
+                  'slippageBps': 50, 'verification': 'FAST', 'constraints': {'maxHops': 1}}
+        exact_in = read_http(router_url + '/v1/quote', token,
+                             dict(common, kind='EXACT_IN', sellAmount='1000000'), timeout=15)
+        exact_out = read_http(router_url + '/v1/quote-exact-out', token,
+                              dict(common, kind='EXACT_OUT', buyAmount='15000', maxSellAmount='1000000'), timeout=15)
+        require(exact_in['http_status'] == exact_out['http_status'] == 200, 'live-solana-quote-rejected')
+        q_in, q_out = exact_in['body'], exact_out['body']
+        require(all(q['estimateOnly'] and q['snapshotRef'] == snapshot for q in (q_in, q_out)),
+                'live-quote-snapshot-or-mode')
+        in_paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in q_in['routes']]
+        out_paths = [[edge['pool_id'] for edge in route['edges']] for route in q_out['routes']]
+        require(len(in_paths) == len(out_paths) == 1
+                and all(len(path) == 1 and path[0] in ids for path in in_paths + out_paths), 'live-quote-pool-path')
+        require(q_in['consumedIn'] == '1000000' and q_in['refund'] == '0'
+                and decimal_amount(q_in['grossBuyAmount'], 'live-output') > 0
+                and q_out['buyAmount'] == '15000'
+                and 0 < decimal_amount(q_out['requiredSellAmount'], 'live-input') <= 1000000,
+                'live-quote-amounts')
+        results.append({'sell': sell, 'buy': buy, 'exact_in_output': q_in['grossBuyAmount'],
+                        'exact_in_pool': in_paths[0][0], 'exact_out_input': q_out['requiredSellAmount'],
+                        'exact_out_pool': out_paths[0][0]})
+    return results
+
+
+def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog):
+    fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
+                             catalog=catalog) for label in SPECS]
+    pools = live_pool_configs(fixtures, endpoint)
+    expected = {pool['id']: pool['protocol'] for pool in pools}
+
+    def stop(child):
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    with tempfile.TemporaryDirectory(prefix='xone-live-solana-quote-') as directory, ExitStack() as stack:
+        root = Path(directory)
+        parser_port, router_port = free_port(), free_port()
+        token = secrets.token_urlsafe(32)
+        configs = make_configs(fixtures[0], root, 'http://127.0.0.1:1', parser_port, router_port, token)
+        configs['parser']['chains'][0].update(rpc_urls=[endpoint], pools=pools)
+        configs['parser']['startup']['max_baseline_age_ms'] = 120000
+        configs['parser']['journal']['request_timeout_ms'] = 60000
+        configs['router']['routing']['max_state_age_ms'] = 120000
+        children = {}
+        for alias, source in (('parser', parser_bin), ('router', router_bin)):
+            configs[alias]['journal']['max_payload_bytes'] = 64 * 1024 * 1024
+            binary, _ = pin_binary(source, root / 'binaries')
+            config = root / (alias + '.json')
+            config.write_text(json.dumps(configs[alias]))
+            config.chmod(0o600)
+            log = stack.enter_context((root / (alias + '.log')).open('w'))
+            children[alias] = subprocess.Popen([str(binary), '--config', str(config)], stdout=log,
+                                               stderr=subprocess.STDOUT)
+            stack.callback(stop, children[alias])
+        router_url = f'http://127.0.0.1:{router_port}'
+        deadline = time.monotonic() + 75
+        while time.monotonic() < deadline and all(child.poll() is None for child in children.values()):
+            reply = read_http(router_url + '/v1/quote-options', token)
+            chain = next((row for row in reply.get('body', {}).get('chains', [])
+                          if row['chainKey'] == CHAIN), {})
+            if chain.get('ready'):
+                available = {pool['poolId']: pool['protocol'] for pool in chain['pools'] if pool['available']}
+                if available == expected:
+                    snapshot = chain['snapshotRef']
+                    return {'snapshot': snapshot, 'pools': available,
+                            'quotes': live_scope_quotes(router_url, token, snapshot, pools)}
+            time.sleep(1)
+        diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
+                      for alias in children}
+        raise VerificationError(f'live-solana-three-pool-scope-unavailable: {diagnostic}')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='command',required=True)
     prepare=subs.add_parser('prepare');prepare.add_argument('--output',type=Path,required=True)
     run=subs.add_parser('run');run.add_argument('--output',type=Path,required=True);run.add_argument('--labels',nargs='+',choices=list(SPECS),default=list(SPECS));run.add_argument('--parser-bin',type=Path,default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust');run.add_argument('--router-bin',type=Path,default=ROOT/'dex-router/target/debug/dex-router');run.add_argument('--timeout',type=int,default=45)
     run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
+    live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
+    live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
+    live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
+    live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
     for command in (prepare,run):command.add_argument('--clmm-window',choices=CLMM_WINDOWS,default='full-captured')
-    for command in (prepare, run, verify):
+    for command in (prepare, run, verify, live):
         command.add_argument('--bank-directory', type=Path, default=BANK_DIRECTORY)
         command.add_argument('--catalog', type=Path, default=CATALOG)
     args=parser.parse_args()
     bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
+    if args.command == 'live-quote':
+        report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(), **bank_inputs)
+        print(json.dumps(report, indent=2))
+        return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
     output=args.output.resolve();require(output.is_relative_to(ROOT/'integration/artifacts/local'),'process-output-cache-scope');output.mkdir(parents=True,exist_ok=True)
     if args.command=='prepare':

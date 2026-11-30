@@ -30,6 +30,8 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 固定主网快照复验现在要求归档的 `getBlock` 请求与账户上下文 slot 一致，并校验 finalized 参数、父 slot 以及两个区块哈希的编码。拒绝替换为其他方法、高度、确认级别或无效父 slot 的归档。三个池的 12 项双向报价继续通过。 [区块绑定复验](integration/tools/acceptance/tests/test_r01_public_catalog_solana_process.py)
 
+Solana 官方 RPC 的 finalized slot `475763502` 通过 Raydium CPMM、Raydium CLMM、Orca Whirlpools 三个 WSOL/USDC 池同图验收。Router 正向 ExactIn 选择 Raydium CLMM，输出 71,100，反向选择 Orca，输出 14,053,580。两个方向的 ExactOut 都选择 Raydium CLMM，所需输入分别为 210,971 和 1,068。四份免地址报价绑定同一快照。另一个 slot `475762842` 通过同范围实测。验收使用单一公开 HTTP RPC 和三个配置池，主网 Yellowstone 连续流、跨 DEX 多跳与历史 Bank 证明仍待验收。 [主网复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创建前扩容返回 404，创建块提交后发现游标和 owner 游标均为 2，扩容后代次为 2。Router 同时发布 Aerodrome V2 与 Slipstream 两个可报价的池。对新池 `0x93630ed14c0440de30fbefa9ae1d02fced855862` 的免地址双向 ExactIn 和 ExactOut 均匹配 Base 官方 RPC 和 Tenderly 的 Slipstream QuoterV2。ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142`，ExactOut 所需输入分别为 `1000000000000000` 和 `252640107553861655759960`，金额均为最小单位。动态准入核验工厂、克隆、实现、Voter、模块与已审核代币的代码。覆盖范围为该固定块及配置允许的代币对。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)

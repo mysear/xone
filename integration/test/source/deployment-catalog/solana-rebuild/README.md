@@ -35,6 +35,12 @@ XONE_SOLANA_PROCESS_RESULTS="$output" python3.11 -m unittest discover \
 
 `run --quote-only` 在同一批输入上验证免地址双向 ExactIn 和 ExactOut。ExactIn 每个方向输入 1,000,000 个最小单位，反向 USDC → WSOL 的原 SBF 输出分别为 14,090,976、14,222,384、14,225,168。ExactOut 每个方向买入 15,000 个最小单位，三个池的正向所需输入分别为 213,949、213,508、213,549，反向所需输入分别为 1,059、1,056、1,056。命令在每个方向校验区块哈希、池路径和报价金额，逐项响应记录在本次生成的 `result.json` 中。
 
+`live-quote` 读取最新 finalized 主网账户，让三个池同时进入常规 Parser 和 Router 的交易池图，并在同一个已发布的快照验证双向 ExactIn 和 ExactOut。它沿用归档中的部署身份，按当前池状态选取 tick 数组。命令退出时删除本次配置、二进制副本、日志和状态目录。
+
+```sh
+python3.11 -B "$tool" live-quote --catalog "$catalog" --bank-directory "$bank_directory"
+```
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行
