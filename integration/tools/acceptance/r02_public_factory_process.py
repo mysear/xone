@@ -459,6 +459,14 @@ CASES['avalanche-lfj-funded'] = replace(
     expect_empty=False, lfj_quote_inputs=(1000, 100000), prefetch_bulk_receipts=(False, True),
 )
 
+CASES['avalanche-lfj-follow'] = replace(
+    CASES['avalanche-lfj-funded'],
+    quote_successors=(
+        '0xd69af88099e240a951ebe626599a3b0aab642b5fc5618b6662d3e20fa67963a0',
+        '0xc2a00b189a1758b04799404ecdd3a55cbb2e55cd75a3b8f0ee78cbab12480051',
+    ),
+)
+
 
 CASES['slipstream'] = replace(
     CASES['base'],
@@ -1149,8 +1157,13 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     mixed_exact_out = None
     successors = []
     if case.lfj_quote_inputs:
-        lfj_witnesses = [lfj_reference(endpoint, case, True) for endpoint in reference_sources]
-        require(all(values == lfj_witnesses[0] for values in lfj_witnesses), 'LFJ_REFERENCE_DISAGREEMENT')
+        def mixed_lfj_reference(block_case, endpoint):
+            return lfj_reference(endpoint, block_case, True)
+
+        lfj_witness = checked_reference(case, reference_sources, mixed_lfj_reference)
+        for number, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
+            successor = replace(case, quote_height=number, quote_hash=block_hash)
+            successors.append((successor, checked_reference(successor, reference_sources, mixed_lfj_reference)))
     elif slipstream:
         forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = checked_reference(
             case, reference_sources, slipstream_reference,
@@ -1260,6 +1273,26 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
 
         options_url = router + '/v1/quote-options'
 
+        def publish_successor(successor, previous):
+            nonlocal height
+            key = rpc_request_key('eth_getBlockByNumber', [hex(successor.quote_height), False])
+            for endpoint in case.sources:
+                header = recorded[endpoint][key]
+                require(header['hash'] == successor.quote_hash
+                        and header['parentHash'] == previous['block']['hash'],
+                        'FACTORY_SUCCESSOR_PARENT')
+            height = successor.quote_height
+            options = wait(quote_process, options_url, token, lambda state:
+                           open_scope(state).get('ready')
+                           and open_scope(state)['snapshotRef']['block']['hash'] == successor.quote_hash)
+            current = open_scope(options)['snapshotRef']
+            require(current['block']['number_or_slot'] == successor.quote_height
+                    and current['block']['parent_hash'] == previous['block']['hash']
+                    and current['online_generation'] == previous['online_generation']
+                    and current['journal_seq'] == previous['journal_seq'] + 1,
+                    'FACTORY_SUCCESSOR_FENCE')
+            return current
+
         def recover_scope(previous):
             stop(owner)
             wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)
@@ -1309,18 +1342,26 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 wait(quote_process, options_url, token, lambda state:
                      published(open_scope(state), target, block_hash, seq))
             options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
-            quotes = check_lfj_quotes(router, token, case, lfj_witnesses[0], mixed=True)
-            require(quotes['exact_in'][0]['snapshotRef'] == open_scope(options)['snapshotRef'],
-                    'LFJ_QUOTE_SNAPSHOT_CHANGED')
+            current = open_scope(options)['snapshotRef']
+            quotes = check_lfj_quotes(router, token, case, lfj_witness, mixed=True)
+            require(quotes['exact_in'][0]['snapshotRef'] == current, 'LFJ_QUOTE_SNAPSHOT_CHANGED')
             report = dict(initial=initial, admission=admitted, scope=scope, quote_options=options, **quotes,
-                          quote_reference_source_count=len(lfj_witnesses),
+                          quote_reference_source_count=len(reference_sources),
                           consecutive_blocks=case.quote_height - case.creation_height)
             if restart_owner:
-                recovery = recover_scope(open_scope(options)['snapshotRef'])
-                restored = check_lfj_quotes(router, token, case, lfj_witnesses[0], mixed=True)
-                require(restored['exact_in'][0]['snapshotRef'] == recovery['scope']['snapshot_ref'],
+                recovery = recover_scope(current)
+                current = recovery['scope']['snapshot_ref']
+                restored = check_lfj_quotes(router, token, case, lfj_witness, mixed=True)
+                require(restored['exact_in'][0]['snapshotRef'] == current,
                         'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
                 report['restart'] = dict(recovery, **restored)
+            if successors:
+                report['successors'] = []
+            for successor, witness in successors:
+                current = publish_successor(successor, current)
+                quotes = check_lfj_quotes(router, token, successor, witness, mixed=True)
+                require(quotes['exact_in'][0]['snapshotRef'] == current, 'LFJ_QUOTE_SNAPSHOT_CHANGED')
+                report['successors'].append(dict(snapshot=current, **quotes))
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return
         options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
@@ -1386,22 +1427,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         if successors:
             report['successors'] = []
         for successor, reverse_input, exact_in_amounts, exact_out_amounts in successors:
-            key = rpc_request_key('eth_getBlockByNumber', [hex(successor.quote_height), False])
-            for endpoint in case.sources:
-                header = recorded[endpoint][key]
-                require(header['hash'] == successor.quote_hash
-                        and header['parentHash'] == current['block']['hash'],
-                        'FACTORY_SUCCESSOR_PARENT')
-            height = successor.quote_height
-            options = wait(quote_process, options_url, token, lambda state:
-                           open_scope(state).get('ready')
-                           and open_scope(state)['snapshotRef']['block']['hash'] == successor.quote_hash)
-            next_ref = open_scope(options)['snapshotRef']
-            require(next_ref['block']['number_or_slot'] == successor.quote_height
-                    and next_ref['block']['parent_hash'] == current['block']['hash']
-                    and next_ref['online_generation'] == current['online_generation']
-                    and next_ref['journal_seq'] == current['journal_seq'] + 1,
-                    'FACTORY_SUCCESSOR_FENCE')
+            next_ref = publish_successor(successor, current)
             quotes = check_cross_dex(
                 router, token, successor, next_ref, exact_in_amounts, static_token, reverse_input,
             )

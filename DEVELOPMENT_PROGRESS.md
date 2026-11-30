@@ -20,7 +20,7 @@
 | Arbitrum One、OP Mainnet、Polygon PoS、Avalanche C-Chain | Uniswap V3、Velodrome V2 和 LFJ Liquidity Book v2.1 的固定池样本 | 各链连续数据的信任及恢复、同链各 DEX 实际入图、逐版本双向报价与多跳回归 |
 | Solana | Raydium CPMM/CLMM 和 Orca 的公开账户与原程序样本 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、历史 Bank 复验、常规 Parser 发布与 Router 报价验收 |
 
-七条 EVM 链各有至少一个代表池通过连续主网区块到常规 Router 的免地址双向 ExactIn 和 ExactOut 验收。逐协议动态发现、多 DEX 入图、多跳和报价恢复仍待逐链验收。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
+七条 EVM 链均有代表性主网窗口通过双源解析、动态池发现、两种 DEX 入图、Parser 重启恢复和重启后逐块免地址双向两跳 ExactIn 与 ExactOut。完整验收仍需扩展到各协议版本、连续生产数据和独立故障域。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
@@ -109,6 +109,8 @@ BNB Smart Chain 在主网块 `136279227` 验证 Pancake V2 和动态发现的 Pa
 BNB Smart Chain 恢复后由代次 4 提交 `136279228–136279236` 共九个连续主网块，journal 游标为 7–15。每块的父块、双向两跳 ExactIn、ExactOut 与双源参考一致，一跳限制均返回 `NO_ROUTE`。在 `136279234` 和 `136279236`，Pancake V2 状态变化后两个方向的金额均随之更新。末块 ExactIn 输出为 `13230275839170731767` 和 `196934524378156485`，ExactOut 输入为 `999999999999999597` 和 `10109165993732973957`。复验使用 `--case bsc-v3-follow --restart-owner`。OP Mainnet 连续报价回归及 49 项 Python 优化模式回归也通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Avalanche 的 LFJ 资金池在主网块 `32617460` 创建后连续 48 块推进至 `32617508`，并与 Uniswap V3 完成双向两跳报价的停机恢复验收。Parser 停止后报价返回 `503 CHAIN_NOT_READY`，从原状态库重启后回放动态目录并恢复两池，Router 在代次 4、journal 游标 54 恢复两个方向的 ExactIn（`301644`、`329`）与 ExactOut（`1000`、`99811`）。以 `--case avalanche-lfj-funded --restart-owner` 复验。验收代理扩大本机连接队列并按方法记录上游 HTTP 错误，复验检测到 Tenderly 短暂限流并继续完成。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+Avalanche 恢复后继续提交 `32617509–32617510`。Router 在代次 4 的 journal 游标 55、56 逐块发布 LFJ 与 Uniswap V3 双向两跳报价。两个方向的 ExactIn 输出保持 `301644` 和 `329`，ExactOut 输入保持 `1000` 和 `99811`。官方 Avalanche RPC 和 Tenderly 的完整回执与逐块合约参考通过校验。一跳限制返回 `NO_ROUTE`。以 `--case avalanche-lfj-follow --restart-owner` 复验。Polygon 后继块回归和 49 项 Python 定向回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)
 
