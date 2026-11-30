@@ -12,7 +12,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import struct
 import subprocess
 import sys
@@ -332,8 +331,11 @@ def main():
     parser.add_argument('--offline',action='store_true')
     parser.add_argument('--check',action='store_true')
     parser.add_argument('--report-only',action='store_true')
+    parser.add_argument('--write-verification', action='store_true', help='Write a receipt after --check succeeds')
     parser.add_argument('--timestamp',type=int,default=ANCHOR,help='Explicit held native Clock unix snapshot; never silently replaced by wall clock')
     args = parser.parse_args()
+    if args.write_verification and (not args.check or not __debug__):
+        parser.error('--write-verification requires --check with Python assertions enabled')
     assert 120 < args.timestamp <= 2**32-3602
     sources = load('rayclmm-reference-fetch').verify()
     assert sum(len(a['files']) for a in sources['archives']) == 225
@@ -353,7 +355,8 @@ def main():
     compiler = run([rustc,'-Vv']).decode().strip(); assert compiler.startswith('rustc 1.90.0 ')
     flags = ['--locked','--config','./cargo-source.toml']+(['--offline'] if args.offline else [])
     test_output = run([cargo,'test',*flags]); run([cargo,'build',*flags])
-    native_test_count = sum(int(n) for n in re.findall(rb'test result: ok\. (\d+) passed;',test_output))
+    verification = load('rayclmm_native_verification')
+    native_test_count = verification.count_native_tests(test_output)
     assert native_test_count >= 31, native_test_count
     binary = str(RUNTIME/'debug/raydium-clmm-reference')
     data = {}
@@ -401,6 +404,7 @@ def main():
     outputs = [(ROOT/project/'test/contracts/rayclmm-dynamic-quotes.json',data['generate-dynamic']) for project in ['integration','dex-router']]
     outputs += [(p,data['dynamic-fixture']) for p in [ROOT/'integration/test/solana/rayclmm-dynamic-base.json',ROOT/'chain-parser-rust/test/fixtures/solana/rayclmm-dynamic-base.json',REFERENCE/'dynamic-base-fixture.json']]
     harness = sorted(set(list((REFERENCE/'src').glob('*.rs'))+list((REFERENCE/'tests').glob('*.rs'))+list((REFERENCE/'tests').glob('*.py'))+[REFERENCE/'README.md',REFERENCE/'Cargo.toml',REFERENCE/'cargo-source.toml',Path(__file__).resolve()]))
+    harness.append(Path(__file__).with_name('rayclmm_native_verification.py'))
     report = {'schema_version':1,'revision':sources['revision'],'profile':PROFILE,'adapter_version':ADAPTER,
               'unchanged_source_files_verified':225,'source_adaptations':[],'compiler':compiler,
               'archives':{a['archive']:a['archive_sha256'] for a in sources['archives']},
@@ -431,7 +435,8 @@ def main():
     audit_execution_flags(report)
     if args.check:
         for path,b in outputs: assert path.read_bytes() == b, 'stale output: '+str(path)
-        saved = json.loads(REPORT.read_bytes()); audit_execution_flags(saved)
+        saved_bytes = REPORT.read_bytes()
+        saved = json.loads(saved_bytes); audit_execution_flags(saved)
         for field in report:
             if field != 'commands': assert saved[field] == report[field], 'stale dynamic report: '+field
     else:
@@ -441,6 +446,8 @@ def main():
         REPORT.write_text(json.dumps(report,indent=2)+'\n')
         (ARTIFACTS/'rayclmm-dynamic-reference-build.log').write_text('\n'.join(transcript)+'\n')
     protected_outputs()
+    if args.write_verification:
+        verification.write_verification(ROOT, REFERENCE, REPORT, saved_bytes, native_test_count)
     print(json.dumps({'verified':True,'check_only':args.check,**counts,'golden_sha256':report['golden_sha256'],'fixture_sha256':report['fixture_sha256']},indent=2))
 
 

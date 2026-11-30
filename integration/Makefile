@@ -206,6 +206,7 @@ rayclmm-seed-quote-test: build debug-build rayclmm-seed-audit-test rayclmm-seed-
 rayclmm-seed-reference-refresh:
 	$(rayclmm_reference_python) tools/ci/rayclmm-seed-golden.py
 	$(rayclmm_reference_python) tools/ci/rayclmm-seed-wire.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-seed-golden.py --check --write-verification
 
 .PHONY: rayclmm-seed-evidence-check
 rayclmm-seed-evidence-check:
@@ -225,6 +226,7 @@ rayclmm-dynamic-quote-test: build debug-build rayclmm-dynamic-audit-test rayclmm
 rayclmm-dynamic-reference-refresh:
 	$(rayclmm_reference_python) tools/ci/rayclmm-dynamic-golden.py
 	$(rayclmm_reference_python) tools/ci/rayclmm-dynamic-wire.py
+	$(rayclmm_reference_python) tools/ci/rayclmm-dynamic-golden.py --check --write-verification
 
 .PHONY: rayclmm-dynamic-evidence-check rayclmm-dynamic-audit-test
 rayclmm-dynamic-evidence-check:

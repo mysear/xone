@@ -312,7 +312,10 @@ def main():
     parser.add_argument('--offline',action='store_true')
     parser.add_argument('--check',action='store_true')
     parser.add_argument('--report-only',action='store_true',help='Verify existing data bytes and refresh evidence only')
+    parser.add_argument('--write-verification', action='store_true', help='Write a receipt after --check succeeds')
     args=parser.parse_args()
+    if args.write_verification and (not args.check or not __debug__):
+        parser.error('--write-verification requires --check with Python assertions enabled')
     sources=load('rayclmm-reference-fetch').verify()
     assert sum(len(a['files']) for a in sources['archives']) == 225
     dependencies=load('rayclmm-token-fee-golden').source_checks()
@@ -330,7 +333,7 @@ def main():
         return c.stdout
     compiler=run([rustc,'-Vv']).decode().strip();assert compiler.startswith('rustc 1.90.0 ')
     flags=['--locked','--config','./cargo-source.toml']+(['--offline'] if args.offline else [])
-    run([cargo,'test',*flags]);run([cargo,'build',*flags])
+    test_output=run([cargo,'test',*flags]);run([cargo,'build',*flags])
     binary=str(RUNTIME/'debug/raydium-clmm-reference')
     data={}
     for command in ['generate-seed','seed-fixture','seed-identities']:
@@ -378,6 +381,7 @@ def main():
             assert sha((ROOT/f).read_bytes()) == digest, 'refresh ordered report chain: '+f
         prior[str(path.relative_to(ROOT))]=sha(path.read_bytes())
     harness=sorted(set(list((REFERENCE/'src').glob('*.rs'))+list((REFERENCE/'tests').glob('*.rs'))+list((REFERENCE/'tests').glob('*.py'))+[REFERENCE/'README.md',REFERENCE/'Cargo.toml',REFERENCE/'cargo-source.toml',Path(__file__).resolve()]))
+    harness.append(Path(__file__).with_name('rayclmm_native_verification.py'))
     report={'schema_version':1,'revision':sources['revision'],'profile':PROFILE,'adapter_version':ADAPTER,
         'unchanged_source_files_verified':225,'source_adaptations':[], 'compiler':compiler,
         'archives':{a['archive']:a['archive_sha256'] for a in sources['archives']},
@@ -416,11 +420,18 @@ def main():
     if args.check:
         for p,b in outputs:
             assert p.read_bytes() == b, 'stale output: '+str(p)
-        saved=json.loads(REPORT.read_bytes())
+        saved_bytes=REPORT.read_bytes()
+        saved=json.loads(saved_bytes)
         audit_execution_flags(saved)
         for field in report:
             if field not in ['commands']:
                 assert saved[field] == report[field], 'stale seed report: '+field
+        if args.write_verification:
+            verification = load('rayclmm_native_verification')
+            native_test_count = verification.count_native_tests(test_output)
+            if native_test_count < 24:
+                raise ValueError(f'expected at least 24 native tests, observed {native_test_count}')
+            verification.write_verification(ROOT, REFERENCE, REPORT, saved_bytes, native_test_count)
     else:
         for p,b in outputs:
             if args.report_only:
