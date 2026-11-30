@@ -27,6 +27,8 @@ type Client struct {
 	rateSource  *Client
 	policy      Policy
 	recorder    *recorderState
+	stateScope  bool
+	statePeer   string
 }
 
 func New(urls []string, timeout time.Duration, maxBytes int) *Client {
@@ -194,6 +196,21 @@ func (c *Client) CallWithProvider(ctx context.Context, method string, params any
 	if len(urls) == 0 {
 		return "", errors.New("NO_HEALTHY_PROVIDER")
 	}
+	preferStatePeer := c.stateScope && (method == "eth_call" || method == "eth_getCode")
+	var promotedPeer string
+	if preferStatePeer {
+		c.mu.Lock()
+		peer := c.statePeer
+		c.mu.Unlock()
+		for i := 1; i < len(urls); i++ {
+			if urls[i] == peer {
+				copy(urls[1:i+1], urls[:i])
+				urls[0] = peer
+				promotedPeer = peer
+				break
+			}
+		}
+	}
 	p := c.getPolicy()
 	retryUnavailable := p.MaxAttempts > 0 && fixedBlockRead(method, params)
 	max := p.MaxAttempts
@@ -217,14 +234,25 @@ func (c *Client) CallWithProvider(ctx context.Context, method string, params any
 			lastID = endpointID(url)
 			last = c.attempt(ctx, url, method, params, out)
 			if last == nil {
+				if preferStatePeer {
+					c.mu.Lock()
+					c.statePeer = url
+					c.mu.Unlock()
+				}
 				return endpointID(url), nil
 			}
 			if errors.Is(last, ErrRecordingFailed) {
 				return lastID, last
 			}
 			switch Classify(last) {
-			case Canceled, Deadline, InvalidRequest, Unsupported:
+			case Canceled, Deadline:
 				return endpointID(url), last
+			case InvalidRequest, Unsupported:
+				if url != promotedPeer {
+					return endpointID(url), last
+				}
+				// The preferred peer may lack this method or selector.
+				disabled[url] = true
 			case Transient, RateLimited:
 				retryable = true
 			case Unavailable:

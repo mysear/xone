@@ -3,7 +3,8 @@ package rpc
 import "net/http"
 
 // CopyWithHTTP retains source identity/gating, policy and live recorder while
-// giving one bounded read an independently wrapped transport.
+// giving one bounded pool state read an independently wrapped transport.
+// Within that read, prefer the endpoint that last served code or call data.
 func (c *Client) CopyWithHTTP(client *http.Client, auxiliary ...string) *Client {
 	recorder := c.recorderState()
 	for _, url := range c.URLs {
@@ -24,5 +25,5 @@ func (c *Client) CopyWithHTTP(client *http.Client, auxiliary ...string) *Client 
 	for url, state := range c.states {
 		states[url] = state
 	}
-	return &Client{HTTP: client, URLs: append([]string(nil), c.URLs...), MaxBytes: c.MaxBytes, quarantined: quarantined, states: states, policy: c.policy, recorder: recorder}
+	return &Client{HTTP: client, URLs: append([]string(nil), c.URLs...), MaxBytes: c.MaxBytes, quarantined: quarantined, states: states, policy: c.policy, recorder: recorder, stateScope: true}
 }

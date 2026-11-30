@@ -72,15 +72,27 @@ func TestNativeProofScopedHTTPRetainsFailoverStatePolicyAndLiveRecorder(t *testi
 	if c.state(first.URL) != child.state(first.URL) || c.state(second.URL) != child.state(second.URL) {
 		t.Fatal("provider observation state detached")
 	}
+	if err := child.Call(ctx, "eth_getCode", []any{}, &result); err != nil || result != "0x1" {
+		t.Fatal("scoped code read lost the state endpoint", result, err)
+	}
+	if failed.Load() != 1 || passed.Load() != 2 || recorded.Load() != 3 {
+		t.Fatal("scoped code read retried the failing endpoint")
+	}
+	if err := child.Call(ctx, "eth_getBlockByNumber", []any{"0x1", false}, &result); err != nil {
+		t.Fatal(err)
+	}
+	if failed.Load() != 2 || passed.Load() != 3 || recorded.Load() != 5 {
+		t.Fatal("block read used the state endpoint preference")
+	}
 	// Revocation after cloning remains visible to the scoped source.
-	state := c.state(first.URL)
+	state := c.state(second.URL)
 	state.mu.Lock()
 	state.obs.Quarantined = true
 	state.mu.Unlock()
-	if err := child.Call(ctx, "eth_call", []any{}, &result); err != nil {
-		t.Fatal(err)
+	if err := child.Call(ctx, "eth_call", []any{}, &result); err == nil {
+		t.Fatal("scoped source revived the quarantined state endpoint")
 	}
-	if failed.Load() != 1 || passed.Load() != 2 || recorded.Load() != 3 {
-		t.Fatal("scoped source revived quarantined endpoint")
+	if failed.Load() != 4 || passed.Load() != 3 || recorded.Load() != 7 {
+		t.Fatal("scoped source did not use the remaining endpoint", failed.Load(), passed.Load(), recorded.Load())
 	}
 }
