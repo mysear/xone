@@ -458,6 +458,46 @@ async fn finalized_refresh_skips_fresh_but_regressed_provider_slots() {
 }
 
 #[tokio::test]
+async fn finalized_refresh_rejects_conflicting_hash_at_committed_slot() {
+    let (mut chain, primary, primary_task) = provider("finalized-conflict", 1, 70).await;
+    let (backup_chain, backup, backup_task) = provider("finalized-conflict", 0, 72).await;
+    assert_eq!(chain.confirmation_tag, "finalized");
+    let primary_only = chain.clone();
+    chain.rpc_urls.extend(backup_chain.rpc_urls);
+    let (cfg, path) = configuration(vec![chain.clone()]);
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    let previous = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(previous.block.number_or_slot, 100);
+    assert_eq!(previous.block.hash, backup.hash);
+
+    primary.fault.store(0, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&primary_only, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_CONFLICT"
+    );
+    parser.reanchor(&chain, false).await.unwrap();
+    assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 2);
+    assert_eq!(parser.current(&chain.key).unwrap().reference, previous);
+
+    backup.fault.store(1, Ordering::Release);
+    parser.tick().await;
+    assert!(parser.current(&chain.key).is_err());
+    backup.fault.store(0, Ordering::Release);
+    backup.slot.store(101, Ordering::Release);
+    parser.tick().await;
+    let recovered = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(recovered.block.number_or_slot, 101);
+    assert_eq!(recovered.block.parent_hash, previous.block.hash);
+    assert_eq!(recovered.canonical_epoch, previous.canonical_epoch);
+    parser.close().await;
+    primary_task.abort();
+    backup_task.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn rust_all_failed_startup_returns_first_source_error_and_never_becomes_ready() {
     let (a, _, a_task) = provider("a", 1, 70).await;
     let (b, _, b_task) = provider("b", 2, 72).await;
