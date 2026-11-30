@@ -58,6 +58,7 @@ class Infrastructure:
         self.pg_started = False
         self.pg_container = None
         self.pulled_images = {}
+        self.closed = False
         self.env = dict(
             os.environ,
             JAVA_HOME=KAFKA_JAVA_HOME,
@@ -273,7 +274,7 @@ log.retention.hours=1
                 raise
 
     def close(self):
-        if not self.path.exists():
+        if self.closed:
             return
         with ExitStack() as cleanup:
             for image, image_id in self.pulled_images.items():
@@ -288,7 +289,9 @@ log.retention.hours=1
                 cleanup.callback(self.log.close)
             if self.kafka is not None:
                 cleanup.callback(self.stop_native_kafka)
-        shutil.rmtree(self.path)
+        if self.path.exists():
+            shutil.rmtree(self.path)
+        self.closed = True
 
     def __enter__(self):
         try:
