@@ -26,7 +26,7 @@ import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
-from r01_public_catalog_solana_bank import CATALOG
+from r01_public_catalog_solana_bank import CATALOG, run_native
 
 CLMM_WINDOWS=('full-captured','nearest-three')
 CHAIN='solana:mainnet-beta'
@@ -288,7 +288,37 @@ def pin_binary(source,cache):
     return source,{'source':str(source),'archived_identical_bytes':str(target),'path':str(source),'sha256':h,'bytes':len(raw),'source_mtime_ns':source.stat().st_mtime_ns,'mode':'normal-production-binary; no fixture-parser'}
 
 
-def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG):
+def address_free_quotes(router_url, token, fixture, forward, catalog):
+    reverse = run_native(fixture.manifest, a_to_b=False, catalog=catalog)
+    require(reverse['controlled_net_recipient_verified'], 'normal-reverse-native-execution-failed')
+    pool = fixture.manifest['pool']
+    results = []
+    for native, sell, buy in (
+        (forward, pool['mint_a'], pool['mint_b']),
+        (reverse, pool['mint_b'], pool['mint_a']),
+    ):
+        request = {
+            'chainKey': CHAIN, 'kind': 'EXACT_IN', 'sellToken': sell, 'buyToken': buy,
+            'sellAmount': '1000000', 'slippageBps': 50, 'verification': 'FAST',
+            'constraints': {'maxHops': 1},
+        }
+        response = read_http(router_url + '/v1/quote', token, request, timeout=15)
+        require(response['http_status'] == 200, f'address-free-quote-failed:{sell}:{buy}:{response["http_status"]}')
+        quote = response['body']
+        block = quote['snapshotRef']['block']
+        expected_output = native['cases'][1]['net_recipient_raw_delta']
+        require(block['number_or_slot'] == fixture.slot and block['hash'] == fixture.block['blockhash'],
+                'address-free-quote-fixed-bank-binding')
+        paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in quote['routes']]
+        require(paths == [[pool['pool']]], 'address-free-quote-scope')
+        require(quote.get('estimateOnly') is True and quote['consumedIn'] == request['sellAmount']
+                and quote['refund'] == '0' and quote['grossBuyAmount'] == str(expected_output),
+                f'address-free-quote-native-amount-mismatch:{sell}:{buy}:{expected_output}')
+        results.append({'request': request, 'response': response, 'native_amount_out': expected_output})
+    return results
+
+
+def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG,quote_only=False):
     require(not output.exists(),'process-case-output-exists');output.mkdir(parents=True)
     fixture=FixedBankRPC(label,clmm_window=clmm_window,bank_directory=bank_directory,catalog=catalog)
     native_path=bank_directory/(label+'-native-execution.json')
@@ -327,6 +357,10 @@ def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-c
         result.update(last)
         if last.get('parser_baseline',{}).get('http_status')==200:
             result['window_scope_observation']=observe_window_scope(fixture,last['parser_baseline']['body'])
+        if quote_only:
+            result['address_free_quotes'] = address_free_quotes(router_url, token, fixture, native, catalog)
+            result.update(normal_process_quote_observed=True, r01_pool_gross_verified=True)
+            return result
         p=fixture.manifest['pool'];request={'chainKey':CHAIN,'kind':'EXACT_IN','sellToken':WSOL,'buyToken':p['mint_b'],'sellAmount':'1000000','caller':native['payer'],'recipient':native['recipient'],'slippageBps':50,'verification':'FAST'}
         result['quote_request']=request
         quote=read_http(router_url+'/v1/quote',token,request,timeout=15);result['normal_quote_response']=quote
@@ -431,6 +465,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='command',required=True)
     prepare=subs.add_parser('prepare');prepare.add_argument('--output',type=Path,required=True)
     run=subs.add_parser('run');run.add_argument('--output',type=Path,required=True);run.add_argument('--labels',nargs='+',choices=list(SPECS),default=list(SPECS));run.add_argument('--parser-bin',type=Path,default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust');run.add_argument('--router-bin',type=Path,default=ROOT/'dex-router/target/debug/dex-router');run.add_argument('--timeout',type=int,default=45)
+    run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn against the native program in both directions')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
     for command in (prepare,run):command.add_argument('--clmm-window',choices=CLMM_WINDOWS,default='full-captured')
     for command in (prepare, run, verify):
@@ -447,12 +482,14 @@ def main():
         print('prepared fixed sourcebank configurations');return
     results=[]
     for label in args.labels:
-        r=run_case(label,output/label,args.parser_bin.resolve(),args.router_bin.resolve(),args.timeout,clmm_window=args.clmm_window,**bank_inputs);results.append(r)
+        r=run_case(label,output/label,args.parser_bin.resolve(),args.router_bin.resolve(),args.timeout,clmm_window=args.clmm_window,quote_only=args.quote_only,**bank_inputs);results.append(r)
         print(json.dumps({'case':label,'normal_quote_observed':r['normal_process_quote_observed'],'r01_pool_gross_verified':r['r01_pool_gross_verified'],'selected_plan_recipient_token_delta_verified':r['selected_plan_recipient_token_delta_verified'],'error':r.get('error')}),flush=True)
     summary={'schema_version':3,'clmm_window':args.clmm_window,'requested_labels':args.labels,'cases':[{k:r.get(k) for k in ['case','normal_process_quote_observed','r01_pool_gross_verified','selected_plan_recipient_token_delta_verified','production_router_instruction_execution_verified','error']} for r in results],'all_r01_pool_gross_verified':all(r['r01_pool_gross_verified'] for r in results),'all_selected_plan_recipient_token_deltas_verified':all(r['selected_plan_recipient_token_delta_verified'] for r in results),'after_chain_fees':{'quantity_basis':'after_chain_fees_unavailable','used_to_grant_R01_qualification':False},'production_router_solana_transaction_adapter_claimed':False,'historical_original_bank_verified':False,'source_rebuild_match_claimed':False}
     summary['same_normal_binary_freeze']=same_binary_freeze(results)
+    if args.quote_only:
+        summary['quote_only'] = True
     if not summary['same_normal_binary_freeze']:summary.update(all_r01_pool_gross_verified=False,all_selected_plan_recipient_token_deltas_verified=False)
     (output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
-    if not (summary['all_r01_pool_gross_verified'] and summary['all_selected_plan_recipient_token_deltas_verified']):raise SystemExit(1)
+    if not (summary['all_r01_pool_gross_verified'] and (args.quote_only or summary['all_selected_plan_recipient_token_deltas_verified'])):raise SystemExit(1)
 
 if __name__=='__main__':main()

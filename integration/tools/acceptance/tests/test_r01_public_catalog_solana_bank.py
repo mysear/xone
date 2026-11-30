@@ -179,19 +179,21 @@ class ActualDeployedSBFReplayTests(RecapturedBankTests):
                     bank.replay_selected_quantities(manifest, bad, catalog=self.catalog)
 
     def test_three_actual_programs_replay_offline_with_distinct_net_recipient(self):
-        cases = [('cpmm', 'cpmm-sourcebank-correct', 70086), ('clmm', 'clmm-sourcebank', 70255),
-                 ('orca', 'orca-sourcebank', 70241)]
-        for label,folder,expected in cases:
-            with self.subTest(program=label):
-                manifest = self.recaptured(f'{folder}/sourcebank.json')
-                result = bank.run_native(manifest, catalog=self.catalog)
-                self.assertTrue(result['controlled_net_recipient_verified'])
-                self.assertTrue(result['original_token_cpi_observed'])
-                self.assertTrue(result['recipient_is_distinct_from_payer'])
-                self.assertFalse(result['historical_original_bank_verified'])
-                self.assertEqual(result['cases'][0]['net_recipient_raw_delta'],0)
-                self.assertTrue(result['cases'][0]['all_tracked_accounts_unchanged'])
-                self.assertEqual(result['cases'][1]['net_recipient_raw_delta'],expected)
-                self.assertEqual(result['loaded_programs'][0]['payload_sha256'],manifest['catalog_row']['runtime']['sha256'])
+        cases = [('cpmm', 'cpmm-sourcebank-correct', 70086, 14090976),
+                 ('clmm', 'clmm-sourcebank', 70255, 14222384),
+                 ('orca', 'orca-sourcebank', 70241, 14225168)]
+        for label, folder, forward, reverse in cases:
+            manifest = self.recaptured(f'{folder}/sourcebank.json')
+            for a_to_b, expected in ((True, forward), (False, reverse)):
+                with self.subTest(program=label, a_to_b=a_to_b):
+                    result = bank.run_native(manifest, a_to_b=a_to_b, catalog=self.catalog)
+                    self.assertTrue(result['controlled_net_recipient_verified'])
+                    self.assertTrue(result['original_token_cpi_observed'])
+                    self.assertTrue(result['recipient_is_distinct_from_payer'])
+                    self.assertFalse(result['historical_original_bank_verified'])
+                    self.assertEqual(result['cases'][0]['net_recipient_raw_delta'],0)
+                    self.assertTrue(result['cases'][0]['all_tracked_accounts_unchanged'])
+                    self.assertEqual(result['cases'][1]['net_recipient_raw_delta'],expected)
+                    self.assertEqual(result['loaded_programs'][0]['payload_sha256'],manifest['catalog_row']['runtime']['sha256'])
 
 if __name__=='__main__':unittest.main()
