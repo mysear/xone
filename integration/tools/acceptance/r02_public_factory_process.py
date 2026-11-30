@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from configuration import ROOT, config_for, save_config, service_command
@@ -506,6 +508,12 @@ def prefetch_receipts(case):
 
 
 def proxy(stack, source, current_height, recorded=None, *, record_state=False):
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+
+    failures = set()
+    failure_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -535,10 +543,19 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                      '-H', 'content-type: application/json', '--data-binary', '@-', '--write-out', '%{http_code}', source],
                     input=json.dumps(query).encode(), capture_output=True,
                 )
+                status = 502 if upstream.returncode else int(upstream.stdout[-3:])
+                if status != 200:
+                    failure = (tuple(sorted({request['method'] for request in requests})), status, upstream.returncode)
+                    with failure_lock:
+                        if failure not in failures:
+                            failures.add(failure)
+                            host = urllib.parse.urlsplit(source).hostname
+                            print(f'RPC proxy {host}: methods={failure[0]} HTTP={status} curl={upstream.returncode}',
+                                  file=sys.stderr, flush=True)
                 if upstream.returncode:
                     self.send_error(502)
                     return
-                payload, status = upstream.stdout[:-3], int(upstream.stdout[-3:])
+                payload = upstream.stdout[:-3]
                 if (record_state and status == 200 and not isinstance(query, list)
                         and query['method'] in ('eth_call', 'eth_getBalance', 'eth_getCode', 'eth_getStorageAt')
                         and isinstance(query['params'][-1], dict)
@@ -561,7 +578,7 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
             except (BrokenPipeError, ConnectionResetError):
                 return
 
-    server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Handler))
+    server = stack.enter_context(Server(('127.0.0.1', 0), Handler))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     stack.callback(server.shutdown)
@@ -1149,6 +1166,31 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             )
 
         options_url = router + '/v1/quote-options'
+
+        def recover_scope(previous):
+            stop(owner)
+            wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)
+            withdrawn = exact_in(router, token, case, case.base_token, case.new_token, case.sell_amount, 1)
+            require(withdrawn['status'] == 503 and withdrawn['body']['error'] == 'CHAIN_NOT_READY',
+                    'FACTORY_QUOTE_SERVED_AFTER_OWNER_SHUTDOWN')
+            restarted = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+            timeout = 240 if slipstream or case.lfj_quote_inputs else 150
+            qualified = wait(restarted, source_status, token, lambda state:
+                             state.get('catalog', {}).get('ready')
+                             and state['catalog']['anchor']['Hash'] == case.quote_hash
+                             and state['catalog']['pool_count'] >= case.admitted_pool_count,
+                             timeout=timeout)
+            recovery_generation = qualified['catalog']['fence']['Generation']
+            expanded = ensure_scope(scope_url, token, recovery_generation, pool_ids)
+            recovered = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)),
+                             timeout=timeout)
+            current = open_scope(recovered)['snapshotRef']
+            require(current == expanded['snapshot_ref'] and set(expanded['pool_ids']) == pool_ids
+                    and current['online_generation'] > previous['online_generation']
+                    and current['journal_seq'] > previous['journal_seq'],
+                    'FACTORY_RESTART_REUSED_FENCE')
+            return dict(withdrawn=withdrawn, catalog=qualified['catalog'], scope=expanded)
+
         if case.lfj_quote_inputs:
             def published(chain, target, block_hash, seq):
                 snapshot = chain.get('snapshotRef') or {}
@@ -1180,6 +1222,12 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report = dict(initial=initial, admission=admitted, scope=scope, quote_options=options, **quotes,
                           quote_reference_source_count=len(lfj_witnesses),
                           consecutive_blocks=case.quote_height - case.creation_height)
+            if restart_owner:
+                recovery = recover_scope(open_scope(options)['snapshotRef'])
+                restored = check_lfj_quotes(router, token, case, lfj_witnesses[0], mixed=True)
+                require(restored['exact_in'][0]['snapshotRef'] == recovery['scope']['snapshot_ref'],
+                        'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
+                report['restart'] = dict(recovery, **restored)
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return
         options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
@@ -1230,33 +1278,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     router, token, case, forward['snapshotRef'], mixed_exact_out_checks,
                 )
         if restart_owner:
-            stop(owner)
-            wait(quote_process, options_url, token, lambda state: not open_scope(state).get('ready'), timeout=30)
-            withdrawn = exact_in(router, token, case, case.base_token, case.new_token, case.sell_amount, 1)
-            require(withdrawn['status'] == 503 and withdrawn['body']['error'] == 'CHAIN_NOT_READY',
-                    'FACTORY_QUOTE_SERVED_AFTER_OWNER_SHUTDOWN')
-            owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
-            qualified = wait(owner, source_status, token, lambda state:
-                             state.get('catalog', {}).get('ready')
-                             and state['catalog']['anchor']['Hash'] == case.quote_hash
-                             and state['catalog']['pool_count'] >= case.admitted_pool_count,
-                             timeout=240 if slipstream else 150)
-            recovery_generation = qualified['catalog']['fence']['Generation']
-            expanded = ensure_scope(scope_url, token, recovery_generation, pool_ids)
-            recovered = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)),
-                             timeout=240 if slipstream else 150)
-            current = open_scope(recovered)['snapshotRef']
-            require(current == expanded['snapshot_ref'] and set(expanded['pool_ids']) == pool_ids
-                    and current['online_generation'] > forward['snapshotRef']['online_generation']
-                    and current['journal_seq'] > forward['snapshotRef']['journal_seq'],
-                    'FACTORY_RESTART_REUSED_FENCE')
+            recovery = recover_scope(forward['snapshotRef'])
+            current = recovery['scope']['snapshot_ref']
             restored = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
             restored_reverse = quote(router, token, case, case.new_token, case.base_token,
                                      forward_amount, reverse_amount)
             require(restored['snapshotRef'] == restored_reverse['snapshotRef'] == current,
                     'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
-            report['restart'] = dict(withdrawn=withdrawn, catalog=qualified['catalog'], scope=expanded,
-                                     forward=restored, reverse=restored_reverse)
+            report['restart'] = dict(recovery, forward=restored, reverse=restored_reverse)
             if mixed is not None:
                 report['restart']['cross_dex'] = check_cross_dex(
                     router, token, case, restored, mixed, static_token, forward_input,
@@ -1299,8 +1328,8 @@ if __name__ == '__main__':
             args.error('--restart-owner requires a factory discovery case')
     else:
         case = CASES[opts.case]
-        if (case.expect_empty or case.lfj_quote_inputs) and opts.restart_owner:
-            args.error('--restart-owner is unavailable for Avalanche LFJ discovery cases')
+        if case.expect_empty and opts.restart_owner:
+            args.error('--restart-owner requires a case with quotable pools')
     if opts.capture_directory is not None:
         output = opts.capture_directory.resolve()
         output.mkdir(mode=0o700)

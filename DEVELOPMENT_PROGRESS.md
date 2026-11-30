@@ -96,6 +96,8 @@ Base 在主网块 `48157126` 验证 Aerodrome V2 和动态发现的 Slipstream �
 
 BNB Smart Chain 在主网块 `136279227` 验证 Pancake V2 和动态发现的 Pancake V3 双向两跳报价恢复。NodeFlare 批量回执与 Alchemy 逐笔回执分别预取，Parser 验证原生承诺。两源同块核对原协议报价。Parser 停机期间 Router 撤回报价，重启并恢复两池后在代次 4 恢复双向免地址 ExactIn 输出 `13230273370344689829` 和 `196934620379500931`，对应 ExactOut 输入为 `999999999999999752` 和 `10109165993732973957` 个最小单位。以 `--case bsc-v3-recovery --restart-owner` 复验。28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+Avalanche 的 LFJ 资金池在主网块 `32617460` 创建后连续 48 块推进至 `32617508`，并与 Uniswap V3 完成双向两跳报价的停机恢复验收。Parser 停止后报价返回 `503 CHAIN_NOT_READY`，从原状态库重启后回放动态目录并恢复两池，Router 在代次 4、journal 游标 54 恢复两个方向的 ExactIn（`301644`、`329`）与 ExactOut（`1000`、`99811`）。以 `--case avalanche-lfj-funded --restart-owner` 复验。验收代理扩大本机连接队列并按方法记录上游 HTTP 错误，复验检测到 Tenderly 短暂限流并继续完成。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)
 
 
