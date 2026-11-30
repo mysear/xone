@@ -46,6 +46,8 @@ Raydium CPMM 与 CLMM 也已接通免地址双向两跳 ExactOut。主网恢复�
 
 Solana HTTP Parser 跳过低于已提交 finalized slot 的候选快照。主 RPC 恢复但仍只返回 slot 100 时，服务使用备用 RPC 的 slot 103，从已提交的 101 前进。所有候选均回退时拒绝重建。Rust Parser 库测试 58 项通过，3 项忽略。 [回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
+重新构建 Parser 和 Router，以 PostgreSQL、Kafka 和两个 Router 副本复验 Raydium CLMM 静态、方向费、扩展 bitmap、非零 seed 和动态费。五组依次通过 20、21、28、32、41 项，均覆盖免地址双向 ExactOut、账户变更和 Router 重启。静态组报告已补齐与其他四组一致的验收字段。全项目聚合验收仍待执行。 [静态组联验](integration/tools/acceptance/rayclmm_smoke.py)
+
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创建前扩容返回 404，创建块提交后发现游标和 owner 游标均为 2，扩容后代次为 2。Router 同时发布 Aerodrome V2 与 Slipstream 两个可报价的池。对新池 `0x93630ed14c0440de30fbefa9ae1d02fced855862` 的免地址双向 ExactIn 和 ExactOut 均匹配 Base 官方 RPC 和 Tenderly 的 Slipstream QuoterV2。ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142`，ExactOut 所需输入分别为 `1000000000000000` 和 `252640107553861655759960`，金额均为最小单位。动态准入核验工厂、克隆、实现、Voter、模块与已审核代币的代码。覆盖范围为该固定块及配置允许的代币对。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
