@@ -39,19 +39,26 @@ try {
   await page.fill('#maxHops', '2');
   await page.fill('#amount', '100000000');
 
-  async function calculate({sell, buy, amount, hops, status, chain = 'evm:1'}) {
+  async function calculate({sell, buy, amount, hops, status, maxSell, chain = 'evm:1'}) {
+    const exactOut = maxSell !== undefined;
+    const endpoint = exactOut ? '/v1/quote-exact-out' : '/v1/quote';
     const responsePromise = page.waitForResponse(response =>
-      response.url() === api + '/v1/quote' && response.request().method() === 'POST');
+      response.url() === api + endpoint && response.request().method() === 'POST');
     await page.click('#calculateButton');
     const response = await responsePromise;
     const quote = await response.json();
     assert.equal(response.status(), status, JSON.stringify(quote));
     const request = response.request().postDataJSON();
     assert.equal(request.chainKey, chain);
-    assert.equal(request.kind, 'EXACT_IN');
+    assert.equal(request.kind, exactOut ? 'EXACT_OUT' : 'EXACT_IN');
     assert.equal(request.sellToken, sell);
     assert.equal(request.buyToken, buy);
-    assert.equal(request.sellAmount, amount);
+    if (exactOut) {
+      assert.equal(request.buyAmount, amount);
+      assert.equal(request.maxSellAmount, maxSell);
+    } else {
+      assert.equal(request.sellAmount, amount);
+    }
     assert.equal(request.constraints.maxHops, hops);
     assert.equal(Object.hasOwn(request, 'caller'), false);
     assert.equal(Object.hasOwn(request, 'recipient'), false);
@@ -100,20 +107,26 @@ try {
 
   await page.selectOption('#quoteKind', 'EXACT_OUT');
   assert.equal(await page.inputValue('#amount'), '');
-  await page.fill('#amount', restored.grossBuyAmount);
-  await page.fill('#maxSell', forward.grossBuyAmount);
-  const fixedOutput = page.waitForResponse(response =>
-    response.url() === api + '/v1/quote-exact-out' && response.request().method() === 'POST');
-  await page.click('#calculateButton');
-  const unsupported = await fixedOutput;
-  assert.equal(unsupported.status(), 404);
-  assert.equal((await unsupported.json()).error, 'NO_ROUTE');
+  const reverseSellLimit = (2n * BigInt(forward.grossBuyAmount)).toString();
+  for (const [sell, buy, amount, maxSell] of [
+    [usdc, dai, forward.grossBuyAmount, '200000000'],
+    [dai, usdc, restored.grossBuyAmount, reverseSellLimit],
+  ]) {
+    await page.selectOption('#sellToken', sell);
+    await page.selectOption('#buyToken', buy);
+    await page.fill('#amount', amount);
+    await page.fill('#maxSell', maxSell);
+    const quote = await calculate({sell, buy, amount, maxSell, hops: 2, status: 200});
+    assert.equal(quote.estimateOnly, true);
+    assert.equal(quote.grossBuyAmount, amount);
+    assert(quote.routes.length > 0);
+    for (const route of quote.routes) assert.deepEqual(route.tokens, [sell, weth, buy]);
+    await shownAmount.filter({hasText: quote.grossBuyAmount}).waitFor();
+  }
   const hint = page.locator('#error');
-  await hint.filter({hasText: '当前池图没有支持这对币种和方向的固定输出路线'}).waitFor();
-  assert.doesNotMatch(await hint.textContent(), /最大跳数/);
   await page.selectOption('#buyToken', weth);
   assert.equal(await page.inputValue('#amount'), '');
-  assert.equal(await page.inputValue('#maxSell'), forward.grossBuyAmount);
+  assert.equal(await page.inputValue('#maxSell'), reverseSellLimit);
   await hint.filter({hasText: '请按新币种的最小单位填写数量'}).waitFor();
   await page.fill('#amount', '1000000000000000');
   await page.selectOption('#sellToken', usdc);
@@ -128,12 +141,8 @@ try {
   assert.equal(await page.inputValue('#amount'), '1000000000000000');
   assert.equal(await page.inputValue('#maxSell'), '100000000');
 
-  const fixedOutputResponse = page.waitForResponse(response =>
-    response.url() === api + '/v1/quote-exact-out' && response.request().method() === 'POST');
-  await page.click('#calculateButton');
-  const exactOutResponse = await fixedOutputResponse;
-  const exactOutQuote = await exactOutResponse.json();
-  assert.equal(exactOutResponse.status(), 200, JSON.stringify(exactOutQuote));
+  const exactOutQuote = await calculate({sell: usdc, buy: weth, amount: '1000000000000000',
+    maxSell: '100000000', hops: 2, status: 200});
   assert.equal(exactOutQuote.estimateOnly, true);
   await shownAmount.filter({hasText: exactOutQuote.grossBuyAmount}).waitFor();
 
