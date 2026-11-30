@@ -1278,6 +1278,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     reference_sources = quote_sources or case.sources
     stable_reference = None
+    stable_successors = {}
     if uses_stable_curve(case.static_pool):
         stable_reference = checked_reference(case, reference_sources, stable_pool_reference)
     mixed_exact_out = None
@@ -1322,6 +1323,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 successor_direct[height] = direct[0]
     else:
         mixed = None
+    if stable_reference is not None:
+        for successor, *_ in successors:
+            stable_successors[successor.quote_height] = checked_reference(
+                successor, reference_sources, stable_pool_reference,
+            )
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
     height = baseline_tip
     parser_port, router_port = free_port(), free_port()
@@ -1581,6 +1587,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 router, token, successor, next_ref, exact_out_amounts, static_token,
             )
             verified = dict(snapshot=next_ref, exact_in=quotes, exact_out=exact_out_quotes)
+            if successor.quote_height in stable_successors:
+                verified['stable_pool_quotes'] = check_stable_pool_quotes(
+                    router, token, successor, next_ref, stable_successors[successor.quote_height],
+                )
             if successor.quote_height in successor_direct:
                 direct_forward, direct_reverse, direct_exact_out = successor_direct[successor.quote_height]
                 forward_quote = quote(router, token, successor, successor.base_token, successor.new_token,
