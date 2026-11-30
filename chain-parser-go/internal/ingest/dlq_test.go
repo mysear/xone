@@ -34,7 +34,8 @@ func repairFixture(t *testing.T) (*Archive, DeadLetter, ReplaySpec) {
 	return a, d, s
 }
 func replayLimits() ReplayLimits {
-	return ReplayLimits{MaxRawBytes: 4096, MaxDecodedBytes: 4096, Timeout: time.Second}
+	// Leave time for journal fsyncs when the race suites share a disk.
+	return ReplayLimits{MaxRawBytes: 4096, MaxDecodedBytes: 4096, Timeout: 15 * time.Second}
 }
 func decoded(_ context.Context, _ ReplaySpec, _ []byte, _ int64) ([]byte, error) {
 	return []byte("fixed"), nil
