@@ -3,6 +3,12 @@ use num_traits::{One, Zero};
 use xone_domain::{err, Result};
 
 pub const VOLATILE_PROFILE: &str = "aerodrome-v2-volatile";
+pub const VELODROME_VOLATILE_PROFILE: &str = "velodrome-v2-volatile";
+
+pub fn is_volatile_profile(protocol: &str) -> bool {
+    matches!(protocol, VOLATILE_PROFILE | VELODROME_VOLATILE_PROFILE)
+}
+
 #[derive(Debug)]
 pub struct AeroQuote {
     pub amount_out: BigUint,

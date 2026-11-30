@@ -44,6 +44,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
         v2_swap::PROFILE
             | "pancake-v2"
             | crate::aerodrome::VOLATILE_PROFILE
+            | crate::aerodrome::VELODROME_VOLATILE_PROFILE
             | xone_domain::raydium::PROFILE
             | xone_domain::pancake_bsc_lm::PROFILE
             | xone_domain::pancake_lm::PROFILE
@@ -97,7 +98,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     if pool.protocol == "pancake-v2" {
         return pancake_v2_exact_out(pool, output, zero);
     }
-    if pool.protocol == crate::aerodrome::VOLATILE_PROFILE {
+    if crate::aerodrome::is_volatile_profile(&pool.protocol) {
         pool.validate()?;
         if pool.token_behavior != "standard" {
             return Err(err("TOKEN_BEHAVIOR_UNSUPPORTED"));

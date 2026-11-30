@@ -446,18 +446,18 @@ def pool_amount_out(call, pool, amount, sell):
     return int(result, 16)
 
 
-def aerodrome_required_input(call, pool, output, sell):
+def volatile_required_input(call, pool, output, sell):
     reserves = call(pool['id'], '0x0902f1ac')
-    require(isinstance(reserves, str) and len(reserves) == 194, 'BASE_AERODROME_RESERVES')
+    require(isinstance(reserves, str) and len(reserves) == 194, 'VOLATILE_POOL_RESERVES')
     reserve0, reserve1 = int(reserves[2:66], 16), int(reserves[66:130], 16)
     reserve_in, reserve_out = (reserve0, reserve1) if sell == pool['token0'] else (reserve1, reserve0)
     fee = int(call(pool['stable']['expected_factory'], f"0xcc56b2c5{pool['id'][2:].zfill(64)}{0:064x}"), 16)
-    require(0 < output < reserve_out and 0 <= fee <= 300, 'BASE_AERODROME_EXACT_OUT_PARAMETERS')
+    require(0 < output < reserve_out and 0 <= fee <= 300, 'VOLATILE_EXACT_OUT_PARAMETERS')
     remaining = reserve_out - output
     net = (reserve_in * output + remaining - 1) // remaining
     gross = (net - 1) * 10000 // (10000 - fee) + 1
     require(pool_amount_out(call, pool['id'], gross - 1, sell) < output
-            <= pool_amount_out(call, pool['id'], gross, sell), 'BASE_AERODROME_EXACT_OUT_BOUNDARY')
+            <= pool_amount_out(call, pool['id'], gross, sell), 'VOLATILE_EXACT_OUT_BOUNDARY')
     return gross
 
 
@@ -476,10 +476,11 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
         require(header['number'] == quote_tag and header['hash'] == case.quote_hash,
                 'CLONE_V3_BLOCK_CHANGED')
 
-    def uni(amount, sell, buy):
-        data = f'0xc6a5026a{sell[2:].zfill(64)}{buy[2:].zfill(64)}{amount:064x}{fee:064x}{0:064x}'
+    def uni(amount, sell, buy, *, exact_out=False):
+        selector = '0xbd21704a' if exact_out else '0xc6a5026a'
+        data = f'{selector}{sell[2:].zfill(64)}{buy[2:].zfill(64)}{amount:064x}{fee:064x}{0:064x}'
         result = call(quoter, data)
-        require(len(result) == 258 and int(result[:66], 16) > 0, 'UNISWAP_V3_AMOUNT_OUT')
+        require(len(result) == 258 and int(result[:66], 16) > 0, 'UNISWAP_V3_QUOTER_AMOUNT')
         return int(result[:66], 16)
 
     check_block()
@@ -492,10 +493,17 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
             'CLONE_V3_QUOTER_POOL')
     forward_mid = pool_amount_out(call, static['id'], case.cross_dex_sell_amount, static_token)
     reverse_mid = uni(int(reverse_input), case.new_token, case.base_token)
-    amounts = ((forward_mid, uni(forward_mid, case.base_token, case.new_token)),
-               (reverse_mid, pool_amount_out(call, static['id'], reverse_mid, case.base_token)))
+    forward_target = uni(forward_mid, case.base_token, case.new_token)
+    reverse_target = pool_amount_out(call, static['id'], reverse_mid, case.base_token)
+    forward_required = uni(forward_target, case.base_token, case.new_token, exact_out=True)
+    reverse_required = volatile_required_input(call, static, reverse_target, case.base_token)
+    forward_in = volatile_required_input(call, static, forward_required, static_token)
+    reverse_in = uni(reverse_required, case.new_token, case.base_token, exact_out=True)
     check_block()
-    return amounts
+    return (
+        ((forward_mid, forward_target), (reverse_mid, reverse_target)),
+        ((forward_target, forward_in, forward_required), (reverse_target, reverse_in, reverse_required)),
+    )
 
 
 def pancake_cross_dex_amounts(case, endpoint):
@@ -604,9 +612,9 @@ def slipstream_reference(case, endpoint):
              (reverse, pool_amount_out(call, static['id'], reverse, case.base_token)))
     forward_target, reverse_target = mixed[0][1], mixed[1][1]
     forward_required = amount('0xfa6af908', case.base_token, case.new_token, forward_target)
-    reverse_required = aerodrome_required_input(call, static, reverse_target, case.base_token)
+    reverse_required = volatile_required_input(call, static, reverse_target, case.base_token)
     mixed_exact_out = (
-        (forward_target, aerodrome_required_input(call, static, forward_required, static['token1']), forward_required),
+        (forward_target, volatile_required_input(call, static, forward_required, static['token1']), forward_required),
         (reverse_target, amount('0xfa6af908', case.new_token, case.base_token, reverse_required), reverse_required),
     )
     check_block()
@@ -626,6 +634,7 @@ def check_exact_out(router, token, case, snapshot, checks):
         paths = [[edge['pool_id'] for edge in route['edges']] for route in result['routes']]
         require(result['estimateOnly'] and result['snapshotRef'] == snapshot and paths == [path]
                 and result['routes'][0]['amounts'] == list(map(str, amounts))
+                and (len(path) == 1 or result['routes'][0]['factory'] == '')
                 and result['buyAmount'] == str(target) and result['requiredSellAmount'] == str(required),
                 'FACTORY_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH')
         reports.append(result)
@@ -651,7 +660,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         witnesses = [clone_v3_cross_dex_amounts(case, endpoint, static_token, forward_amount) for endpoint in case.sources]
         require(witnesses and all(result == witnesses[0] for result in witnesses),
                 'CLONE_V3_PROVIDER_DISAGREEMENT')
-        mixed = witnesses[0]
+        mixed, mixed_exact_out = witnesses[0]
     elif pancake:
         reference_sources = quote_sources or case.sources
         witnesses = [pancake_cross_dex_amounts(case, endpoint) for endpoint in reference_sources]
