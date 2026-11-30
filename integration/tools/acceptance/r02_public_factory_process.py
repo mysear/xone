@@ -45,6 +45,7 @@ class FactoryCase:
     admitted_pool_count: int = 1
     receipts_mode: str = 'bulk-auto'
     settlement_heads: tuple[int, int] | None = None
+    cross_dex_sell_amount: int | None = None
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -135,6 +136,7 @@ CASES = {
         new_token='0x439a9c5de951155a62aa908c4263ea61bc96e430',
         # Direct QuoterV2 calls at the first Mint block, from both sources.
         forward_amount='19415571680721710139241', reverse_amount='942946040126919',
+        cross_dex_sell_amount=10**6,
     ),
     'polygon': FactoryCase(
         chain='evm:137', genesis='0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b',
@@ -275,6 +277,14 @@ CASES = {
     ),
 }
 
+CASES['optimism-velodrome-uniswap'] = replace(
+    CASES['optimism'],
+    static_pool=dict(id=CASES['velodrome-v2'].new_pool, protocol='velodrome-v2-volatile',
+                     token0=CASES['velodrome-v2'].new_token, token1=OP_STACK_WETH,
+                     fee_numerator=30, fee_denominator=10000, stable=VELODROME_IDENTITY),
+    cross_dex_sell_amount=1000,
+)
+
 CASES['bsc-v3'] = replace(
     CASES['bsc-single-source'],
     creation_height=136279227, creation_hash='0x187e3e1cc649fed33246d4a9100cb26b0d5b179b369fec6d9fc2bbd38bebd1d0',
@@ -288,7 +298,7 @@ CASES['bsc-v3'] = replace(
     new_pool='0x1a75c76c3eafdfa62fc7dc4e58121134e50e25d9',
     new_token='0xaecd070d8d280d73f38e7bd3a0ec69f9b7afa67a',
     forward_amount='10109165993732991900', reverse_amount='357556270319612',
-    admitted_pool_count=1,
+    admitted_pool_count=1, cross_dex_sell_amount=10**18,
 )
 
 
@@ -429,10 +439,10 @@ def quote(router, token, case, sell, buy, amount, expected, pool_path=None):
     return result
 
 
-def aerodrome_amount(call, pool, amount, sell):
+def pool_amount_out(call, pool, amount, sell):
     result = call(pool, f'0xf140a35a{amount:064x}{sell[2:].zfill(64)}')
     require(isinstance(result, str) and len(result) == 66,
-            'BASE_AERODROME_AMOUNT_OUT')
+            'POOL_AMOUNT_OUT')
     return int(result, 16)
 
 
@@ -446,45 +456,44 @@ def aerodrome_required_input(call, pool, output, sell):
     remaining = reserve_out - output
     net = (reserve_in * output + remaining - 1) // remaining
     gross = (net - 1) * 10000 // (10000 - fee) + 1
-    require(aerodrome_amount(call, pool['id'], gross - 1, sell) < output
-            <= aerodrome_amount(call, pool['id'], gross, sell), 'BASE_AERODROME_EXACT_OUT_BOUNDARY')
+    require(pool_amount_out(call, pool['id'], gross - 1, sell) < output
+            <= pool_amount_out(call, pool['id'], gross, sell), 'BASE_AERODROME_EXACT_OUT_BOUNDARY')
     return gross
 
 
-def base_cross_dex_amounts(case, endpoint, reverse_input):
+def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     quote_tag = hex(case.quote_height)
     quoter, _ = V3_QUOTERS[case.chain]
     static = case.static_pool
-    usdc = static['token1']
 
     def call(address, data):
         result = rpc(endpoint, 'eth_call', [dict(to=address, data=data), quote_tag])
-        require(isinstance(result, str) and result.startswith('0x'), 'BASE_CROSS_DEX_CONTRACT_RESULT')
+        require(isinstance(result, str) and result.startswith('0x'), 'CLONE_V3_CONTRACT_RESULT')
         return result
 
     def check_block():
         header = rpc(endpoint, 'eth_getBlockByNumber', [quote_tag, False])
         require(header['number'] == quote_tag and header['hash'] == case.quote_hash,
-                'BASE_CROSS_DEX_BLOCK_CHANGED')
+                'CLONE_V3_BLOCK_CHANGED')
 
     def uni(amount, sell, buy):
         data = f'0xc6a5026a{sell[2:].zfill(64)}{buy[2:].zfill(64)}{amount:064x}{fee:064x}{0:064x}'
         result = call(quoter, data)
-        require(len(result) == 258 and int(result[:66], 16) > 0, 'BASE_UNISWAP_AMOUNT_OUT')
+        require(len(result) == 258 and int(result[:66], 16) > 0, 'UNISWAP_V3_AMOUNT_OUT')
         return int(result[:66], 16)
 
     check_block()
     require(call(quoter, '0xc45a0155') == '0x' + case.factory['address'][2:].zfill(64),
-            'BASE_CROSS_DEX_QUOTER_FACTORY')
+            'CLONE_V3_QUOTER_FACTORY')
     fee = int(call(case.new_pool, '0xddca3f43'), 16)
-    require(0 < fee < 1_000_000, 'BASE_CROSS_DEX_FEE')
+    require(0 < fee < 1_000_000, 'CLONE_V3_QUOTER_FEE')
     require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:].zfill(64)}'
                 f'{case.new_token[2:].zfill(64)}{fee:064x}') == '0x' + case.new_pool[2:].zfill(64),
-            'BASE_CROSS_DEX_QUOTER_POOL')
-    forward_mid = aerodrome_amount(call, static['id'], 1_000_000, usdc)
+            'CLONE_V3_QUOTER_POOL')
+    forward_mid = pool_amount_out(call, static['id'], case.cross_dex_sell_amount, static_token)
     reverse_mid = uni(int(reverse_input), case.new_token, case.base_token)
     amounts = ((forward_mid, uni(forward_mid, case.base_token, case.new_token)),
-               (reverse_mid, aerodrome_amount(call, static['id'], reverse_mid, case.base_token)))
+               (reverse_mid, pool_amount_out(call, static['id'], reverse_mid, case.base_token)))
     check_block()
     return amounts
 
@@ -529,7 +538,7 @@ def pancake_cross_dex_amounts(case, endpoint):
             == '0x' + case.new_pool[2:].zfill(64), 'PANCAKE_V3_QUOTER_POOL')
     require(v3(int(case.sell_amount), case.base_token, case.new_token) == int(case.forward_amount),
             'PANCAKE_V3_DIRECT_QUOTE_OUT')
-    forward_mid = v2(10**18, stable, case.base_token)
+    forward_mid = v2(case.cross_dex_sell_amount, stable, case.base_token)
     reverse_mid = v3(int(case.forward_amount), case.new_token, case.base_token)
     forward_target = v3(forward_mid, case.base_token, case.new_token)
     reverse_target = v2(reverse_mid, case.base_token, stable)
@@ -590,9 +599,9 @@ def slipstream_reference(case, endpoint):
     exact_out = (amount('0xfa6af908', case.base_token, case.new_token, forward),
                  amount('0xfa6af908', case.new_token, case.base_token, reverse))
     static = case.static_pool
-    forward_mid = aerodrome_amount(call, static['id'], 1_000_000, static['token1'])
+    forward_mid = pool_amount_out(call, static['id'], case.cross_dex_sell_amount, static['token1'])
     mixed = ((forward_mid, amount('0x9e7defe6', case.base_token, case.new_token, forward_mid)),
-             (reverse, aerodrome_amount(call, static['id'], reverse, case.base_token)))
+             (reverse, pool_amount_out(call, static['id'], reverse, case.base_token)))
     forward_target, reverse_target = mixed[0][1], mixed[1][1]
     forward_required = amount('0xfa6af908', case.base_token, case.new_token, forward_target)
     reverse_required = aerodrome_required_input(call, static, reverse_target, case.base_token)
@@ -627,16 +636,21 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     pancake = case.factory['version'] == 'pancake-v3'
+    static_token = None
+    if case.cross_dex_sell_amount is not None:
+        pair = {case.static_pool['token0'], case.static_pool['token1']}
+        require(len(pair) == 2 and case.base_token in pair and case.new_token not in pair, 'CROSS_DEX_TOKEN_PATH')
+        static_token = (pair - {case.base_token}).pop()
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     mixed_exact_out = None
     if slipstream:
         references = [slipstream_reference(case, endpoint) for endpoint in case.sources]
         require(all(result == references[0] for result in references), 'SLIPSTREAM_PROVIDER_DISAGREEMENT')
         forward_amount, reverse_amount, exact_out, mixed, mixed_exact_out = references[0]
-    elif case.chain == 'evm:8453' and case.factory['version'] == 'uniswap-v3':
-        witnesses = [base_cross_dex_amounts(case, endpoint, forward_amount) for endpoint in case.sources]
+    elif case.cross_dex_sell_amount is not None and case.factory['version'] == 'uniswap-v3':
+        witnesses = [clone_v3_cross_dex_amounts(case, endpoint, static_token, forward_amount) for endpoint in case.sources]
         require(witnesses and all(result == witnesses[0] for result in witnesses),
-                'BASE_CROSS_DEX_PROVIDER_DISAGREEMENT')
+                'CLONE_V3_PROVIDER_DISAGREEMENT')
         mixed = witnesses[0]
     elif pancake:
         reference_sources = quote_sources or case.sources
@@ -736,8 +750,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 (case.new_token, case.base_token, (exact_out[1], reverse['grossBuyAmount']), direct_path),
             ))
         if mixed is not None:
-            static_token = case.static_pool['token0' if pancake else 'token1']
-            forward_input = str(10**18 if pancake else 10**6)
+            forward_input = str(case.cross_dex_sell_amount)
             report['cross_dex'] = check_cross_dex(router, token, case, forward, mixed, static_token, forward_input)
             report['cross_dex']['reference_source_count'] = len(quote_sources or case.sources)
             if mixed_exact_out is not None:

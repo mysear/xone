@@ -36,6 +36,8 @@ BSC 在固定块 `136279227` 验证 Pancake V2 与动态发现的 Pancake V3 同
 
 同一 BSC 快照支持 Pancake V2 与零 LM Pancake V3 的免地址双向两跳 ExactOut。以前述两个 ExactIn 输出为目标，两家 RPC 的原合约与 Router 均返回输入 `999999999999999752` 和 `10109165993732973957`，逐跳数量也一致。验收包括 7 项 Rust 路由回归和 Base Aerodrome V2、Slipstream 两跳 ExactIn、ExactOut 同块复验。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+OP Mainnet 在固定块 `160079821` 将 Velodrome V2 volatile 和动态发现的 Uniswap V3 两个池同时发布到 Router，免地址双向两跳 ExactIn 输出 `3463866267053523` 和 `1680`，中间为 `571274777553` 和 `966083527242` 个最小单位。Tenderly 与 dRPC 的池 getter 和 QuoterV2 均匹配，限制一跳返回 `NO_ROUTE`。Base Aerodrome V2 与 Uniswap V3 的同类联验及 28 项 Python 回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公开 RPC 交叉核对的高度 `136445000` 启动，重算 `136445000–136446723` 的 1,724 个 header 哈希并核对父链。验证器跳过起始 epoch 的投票，在剩余窗口验证 722 份 BLS 聚合签名，包括旧委员会完成提名块最终化后启用新委员会。已证实 justified 高度 `136446722` 和 finalized 高度 `136446721`，范围为离线验证，在线 Parser 仍需接入独立信任锚及持续校验。 [验证入口](chain-parser-go/cmd/verify-parlia-window/main.go) · [轮换回归](chain-parser-go/internal/chain/evm/parlia_finality_test.go)
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)
