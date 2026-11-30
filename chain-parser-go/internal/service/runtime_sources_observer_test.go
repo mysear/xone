@@ -16,10 +16,11 @@ func TestRuntimeSourcesObserverOwnsStandaloneReadsAndInheritsBaselineCapture(t *
 	s, m, key, state := maintenanceFixtureWithConfig(t, func(cfg *config.Config, state *rawMaintenanceRPCState) {
 		probe := probeConfig()
 		probe.HistoricalHeight, probe.HistoricalHash = 100, state.BaseHash
-		probe.TimeoutMS, probe.IntervalMS, probe.MaxBackoffMS, probe.MaxAgeMS = 8000, 60000, 60000, 120000
+		// The probe persists local observations under the race detector.
+		probe.TimeoutMS, probe.IntervalMS, probe.MaxBackoffMS, probe.MaxAgeMS = 30000, 60000, 60000, 120000
 		cfg.Chains[0].ProviderProbe = &probe
 	}, func(c *config.RawMaintenanceConfig) {
-		c.TimeoutMS = 10000
+		c.TimeoutMS = 45000
 	})
 	s.providerCancel()
 	s.providerWG.Wait()

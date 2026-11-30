@@ -24,24 +24,25 @@ class InventoryTests(unittest.TestCase):
    calls.append(command)
    if '-list' in command:return subprocess.CompletedProcess(command,0,'TestA\nTestB\nTestC\nok pkg 0.001s\n','')
    return subprocess.CompletedProcess(command,7,'','')
-  code=m.run_evm_shards(run,2)
+  code=m.run_shards(m.PACKAGE,'EVM',run,2)
   self.assertEqual(code,7);self.assertEqual(len(calls),2)
   self.assertIn('-race',calls[0]);self.assertIn('-race',calls[1]);self.assertNotIn('-timeout',calls[1]);self.assertEqual(calls[1][-1],'^(TestA|TestB)$')
   calls.clear()
   def failed(command,**kw):calls.append(command);return subprocess.CompletedProcess(command,9,'','')
-  self.assertEqual(m.run_evm_shards(failed,2),9);self.assertEqual(len(calls),1)
+  self.assertEqual(m.run_shards(m.PACKAGE,'EVM',failed,2),9);self.assertEqual(len(calls),1)
 
 class AllPackagesTests(unittest.TestCase):
  def test_package_discovery_is_checked_and_no_other_package_is_dropped(self):
   calls=[]
   def run(command,**kw):
    calls.append(command)
-   if command==['go','list','-race','./...']:return subprocess.CompletedProcess(command,0,'xone/chain-parser-go\nxone/chain-parser-go/internal/chain/evm\nxone/chain-parser-go/internal/domain\n','')
+   if command==['go','list','-race','./...']:return subprocess.CompletedProcess(command,0,'xone/chain-parser-go\nxone/chain-parser-go/internal/chain/evm\nxone/chain-parser-go/internal/service\nxone/chain-parser-go/internal/domain\n','')
    if '-list' in command:return subprocess.CompletedProcess(command,0,'TestA\nTestB\nok pkg 0.001s\n','')
    return subprocess.CompletedProcess(command,0,'','')
   self.assertEqual(m.run_all(run,1),0)
   self.assertEqual(calls[1],['go','test','-race','xone/chain-parser-go','xone/chain-parser-go/internal/domain'])
-  self.assertEqual(sum(c[0:3]==['go','test','-race'] and '-run' in c for c in calls),2)
+  for package in [m.PACKAGE,m.SERVICE_PACKAGE]:
+   self.assertEqual([c[-1] for c in calls if c[:4]==['go','test','-race',package]],['^(TestA)$','^(TestB)$'])
   def failed(command,**kw):return subprocess.CompletedProcess(command,8,'','')
   self.assertEqual(m.run_all(failed,1),8)
   def missing(command,**kw):return subprocess.CompletedProcess(command,0,'xone/chain-parser-go/internal/domain\n','')
@@ -64,7 +65,7 @@ class UnicodeAndRaceInventoryTests(unittest.TestCase):
   calls=[]
   def run(command,**kw):
    calls.append(command)
-   if command==['go','list','-race','./...']:return subprocess.CompletedProcess(command,0,'xone/chain-parser-go/internal/chain/evm\nxone/chain-parser-go/internal/raceonly\n','')
+   if command==['go','list','-race','./...']:return subprocess.CompletedProcess(command,0,'xone/chain-parser-go/internal/chain/evm\nxone/chain-parser-go/internal/service\nxone/chain-parser-go/internal/raceonly\n','')
    if '-list' in command:return subprocess.CompletedProcess(command,0,'Test中文\nok pkg 0.001s\n','')
    return subprocess.CompletedProcess(command,0,'','')
   self.assertEqual(m.run_all(run,1),0)
