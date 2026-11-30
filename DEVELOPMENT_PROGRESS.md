@@ -6,7 +6,23 @@
 
 状态：`PARTIAL_LOCAL`为部分实现并完成本地验证，`LOCAL_SCOPE_VERIFIED`为注明范围通过本地验收，`NOT_STARTED`为未开始；只有完整设计验收通过才可记为`ACCEPTED`。截至阶段256，26 个工作包完整验收为 0，25 个为 `PARTIAL_LOCAL`，WP22 为 `NOT_STARTED`。生产准入关闭。VERIFIED 报价已通过配置启用的 Cancun 固定块单池本地验收。
 
-优先级：区块解析和精确兑换量计算优先，分析功能低优先级。三服务各自独立，公共协议位于common。
+第一优先级是首批支持链的区块解析和精确兑换量计算。下单、签名广播与分析功能排在本批验收之后。
+
+<a id="chain-parsing-and-quotes-2026-11-30"></a>
+
+## 首批链的区块解析与兑换量计算（2026-11-30）
+
+按[八条首发链配置](integration/config/chain-targets.json)中的 `planned_protocols` 统计，共 16 个链与协议组合。七条 EVM 链的 13 个组合各有代表性固定块样本，统一入口从九次区块归档回放验证 14 个池报价。Solana 的三个组合已有公开账户快照、原程序本地回放及限定解析和报价测试，真实历史 Bank 复验仍有 3 个组合待完成。[EVM 固定块复验](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [Solana 原生状态复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
+| 范围 | 已有证据 | 还差 |
+|---|---|---|
+| Ethereum、Base、BNB Smart Chain | Uniswap V2/V3、Aerodrome V2/Slipstream、Pancake V2/V3 的固定池样本 | 逐协议版本的持续块与回执采集、最终性、动态池发现、双向和多跳报价联验 |
+| Arbitrum One、OP Mainnet、Polygon PoS、Avalanche C-Chain | Uniswap V3、Velodrome V2 和 LFJ Liquidity Book v2.1 的固定池样本 | 各链连续数据的信任及恢复、同链各 DEX 实际入图、逐版本双向报价与多跳回归 |
+| Solana | Raydium CPMM/CLMM 和 Orca 的公开账户与原程序样本 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、历史 Bank 复验、常规 Parser 发布与 Router 报价验收 |
+
+八条链均保留连续主网数据到报价的验收缺口。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
+
+按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)
 
