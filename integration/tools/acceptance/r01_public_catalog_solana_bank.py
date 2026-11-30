@@ -227,9 +227,11 @@ def program_payload(address,mapping,bank_slot):
     return payload
 
 
-def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,catalog=CATALOG):
+def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,exact_out=None,catalog=CATALOG):
     require(type(amount) is int and 0<amount<=1000000000,'controlled-swap-amount')
     require(type(minimum_amount_out) is int and 0<=minimum_amount_out<2**64,'controlled-minimum-output-u64')
+    require(exact_out is None or (type(exact_out) is int and 0<exact_out<2**64),'controlled-exact-output-u64')
+    is_exact_in = exact_out is None
     mapping,binding,clock=validate_capture(manifest,catalog=catalog)
     LiteSVM,Pubkey,Keypair,Instruction,AccountMeta,Transaction,Account,Clock=native_imports()
     svm=LiteSVM().with_mainnet_features();row=manifest['catalog_row'];pid=Pubkey.from_string(row['address']);pool=manifest['pool'];extras=manifest['extras']
@@ -262,7 +264,7 @@ def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,catalo
     protocol=row['protocol']
     if protocol=='raydium-cpmm':
         metas=[meta(payer.pubkey(),True,True),meta(extras['authority']),meta(pool['config']),meta(pool['pool'],True),meta(user_in,True),meta(user_out,True),meta(vault_in,True),meta(vault_out,True),meta(TOKEN),meta(TOKEN),meta(mint_in),meta(mint_out),meta(pool['observation'],True)]
-        instruction_name='swap_base_input'
+        instruction_name = 'swap_base_input' if is_exact_in else 'swap_base_output'
     elif protocol=='raydium-clmm':
         metas=[meta(payer.pubkey(),True,True),meta(pool['config']),meta(pool['pool'],True),meta(user_in,True),meta(user_out,True),meta(vault_in,True),meta(vault_out,True),meta(pool['observation'],True),meta(TOKEN),meta(TOKEN22),meta(MEMO),meta(mint_in),meta(mint_out),meta(extras['bitmap'],True)]
         count=60*pool['tick_spacing'];start=pool['tick_current']//count*count;ticks={x['start']:x['address'] for x in extras['tick_arrays']}
@@ -282,26 +284,41 @@ def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,catalo
         a=svm.get_account(Pubkey.from_string(str(address)));require(a is not None,'native-account-missing');return {'lamports':a.lamports,'owner':str(a.owner),'executable':a.executable,'rentEpoch':a.rent_epoch,'data':[base64.b64encode(a.data).decode(),'base64']}
     tracked_accounts = (user_in, user_out, vault_in, vault_out, pool['pool'])
     before={str(key):get_state(key) for key in tracked_accounts};cases=[]
-    for label,minimum in [('negative-slippage',2**64-1),('success',minimum_amount_out)]:
-        data=discriminator+struct.pack('<QQ',amount,minimum)
+    thresholds = (2**64 - 1, minimum_amount_out) if is_exact_in else (0, amount)
+    for label, threshold in zip(('negative-slippage', 'success'), thresholds):
+        if is_exact_in:
+            args = (amount, threshold)
+        elif protocol == 'raydium-cpmm':
+            args = (threshold, exact_out)
+        else:
+            args = (exact_out, threshold)
+        data = discriminator + struct.pack('<QQ', *args)
         if protocol=='raydium-clmm':
             limit = 4295048017 if a_to_b else 79226673521066979257578248090
-            data += limit.to_bytes(16, 'little') + b'\x01'
+            data += limit.to_bytes(16, 'little') + bytes((is_exact_in,))
         elif protocol=='orca-whirlpools':
             limit = 4295048016 if a_to_b else 79226673515401279992447579055
-            data += limit.to_bytes(16, 'little') + bytes((1, a_to_b))
+            data += limit.to_bytes(16, 'little') + bytes((is_exact_in, a_to_b))
         ix=Instruction(pid,data,metas);tx=Transaction.new_signed_with_payer([ix],payer.pubkey(),[payer],svm.latest_blockhash());result=svm.send_transaction(tx);raw=json.loads(result.to_json());after={str(key):get_state(key) for key in tracked_accounts}
         success='err' not in raw
         delta=token_delta(decode_token_account(before[str(user_out)]),decode_token_account(after[str(user_out)]),mint_out,str(recipient))
         case={'case':label,'instruction':instruction_name,'instruction_data_base64':base64.b64encode(data).decode(),'accounts':[{'address':str(m.pubkey),'signer':m.is_signer,'writable':m.is_writable} for m in metas],'transaction_base64':base64.b64encode(bytes(tx)).decode(),'native_result':raw,'success':success,'net_recipient_raw_delta':delta,'before':before,'after':after,'all_tracked_accounts_unchanged':before==after}
         cases.append(case)
         if label=='negative-slippage':
-            expected={'raydium-cpmm':6005,'raydium-clmm':6018,'orca-whirlpools':6036}[protocol]
-            require(not success and before==after and raw.get('err')=={'InstructionError':[0,{'Custom':expected}]},'native-slippage-negative-control-failed')
+            errors = {'raydium-cpmm': (6005, 6005), 'raydium-clmm': (6018, 6019), 'orca-whirlpools': (6036, 6037)}
+            expected = errors[protocol][0 if is_exact_in else 1]
+            require(not success and before==after and raw.get('err')=={'InstructionError':[0,{'Custom':expected}]},
+                    f'native-slippage-negative-control-failed:{raw.get("err")}')
     successful=cases[1]['success'] and cases[1]['net_recipient_raw_delta']>0
     if successful:
         final=cases[1]['after'];net=cases[1]['net_recipient_raw_delta']
-        for address,mint,owner,expected_delta in [(str(user_in),mint_in,str(payer.pubkey()),-amount),(vault_in,mint_in,decode_token_account(before[vault_in])['owner'],amount),(vault_out,mint_out,decode_token_account(before[vault_out])['owner'],-net)]:
+        spent = amount
+        if not is_exact_in:
+            spent = -token_delta(decode_token_account(before[str(user_in)]),
+                                 decode_token_account(final[str(user_in)]), mint_in, str(payer.pubkey()))
+            require(0 < spent <= amount and net == exact_out, 'native-exact-out-amount')
+            cases[1]['required_input_raw'] = spent
+        for address,mint,owner,expected_delta in [(str(user_in),mint_in,str(payer.pubkey()),-spent),(vault_in,mint_in,decode_token_account(before[vault_in])['owner'],spent),(vault_out,mint_out,decode_token_account(before[vault_out])['owner'],-net)]:
             require(token_delta(decode_token_account(before[address]),decode_token_account(final[address]),mint,owner)==expected_delta,'native-token-conservation')
     # Require the real token program was invoked by the actual pool program.
     logs=cases[1]['native_result'].get('logs',[])

@@ -196,4 +196,19 @@ class ActualDeployedSBFReplayTests(RecapturedBankTests):
                     self.assertEqual(result['cases'][1]['net_recipient_raw_delta'],expected)
                     self.assertEqual(result['loaded_programs'][0]['payload_sha256'],manifest['catalog_row']['runtime']['sha256'])
 
+    def test_three_actual_programs_replay_exact_out_in_both_directions(self):
+        cases = [('cpmm-sourcebank-correct', 213949, 1059),
+                 ('clmm-sourcebank', 213508, 1056),
+                 ('orca-sourcebank', 213549, 1056)]
+        for folder, forward, reverse in cases:
+            manifest = self.recaptured(f'{folder}/sourcebank.json')
+            for a_to_b, required in ((True, forward), (False, reverse)):
+                with self.subTest(program=folder, a_to_b=a_to_b):
+                    result = bank.run_native(manifest, a_to_b=a_to_b, exact_out=15000, catalog=self.catalog)
+                    self.assertTrue(result['controlled_net_recipient_verified'])
+                    rejected, successful = result['cases']
+                    self.assertTrue(rejected['all_tracked_accounts_unchanged'])
+                    self.assertEqual(successful['net_recipient_raw_delta'], 15000)
+                    self.assertEqual(successful['required_input_raw'], required)
+
 if __name__=='__main__':unittest.main()

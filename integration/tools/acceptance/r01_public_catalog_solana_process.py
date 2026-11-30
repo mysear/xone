@@ -318,6 +318,39 @@ def address_free_quotes(router_url, token, fixture, forward, catalog):
     return results
 
 
+def address_free_exact_out_quotes(router_url, token, fixture, catalog):
+    pool = fixture.manifest['pool']
+    target = 15000
+    max_sell = 1000000
+    results = []
+    for a_to_b, sell, buy in (
+        (True, pool['mint_a'], pool['mint_b']),
+        (False, pool['mint_b'], pool['mint_a']),
+    ):
+        native = run_native(fixture.manifest, amount=max_sell, a_to_b=a_to_b, exact_out=target, catalog=catalog)
+        require(native['controlled_net_recipient_verified'], 'normal-exact-out-native-execution-failed')
+        required_input = native['cases'][1]['required_input_raw']
+        request = {
+            'chainKey': CHAIN, 'kind': 'EXACT_OUT', 'sellToken': sell, 'buyToken': buy,
+            'buyAmount': str(target), 'maxSellAmount': str(max_sell), 'slippageBps': 50,
+            'verification': 'FAST', 'constraints': {'maxHops': 1},
+        }
+        response = read_http(router_url + '/v1/quote-exact-out', token, request, timeout=15)
+        require(response['http_status'] == 200, f'address-free-exact-out-failed:{sell}:{buy}:{response["http_status"]}')
+        quote = response['body']
+        block = quote['snapshotRef']['block']
+        require(block['number_or_slot'] == fixture.slot and block['hash'] == fixture.block['blockhash'],
+                'address-free-exact-out-fixed-bank-binding')
+        paths = [[edge['pool_id'] for edge in route['edges']] for route in quote['routes']]
+        require(paths == [[pool['pool']]], 'address-free-exact-out-scope')
+        amounts = [str(required_input), str(target)]
+        require(quote.get('estimateOnly') is True and quote['buyAmount'] == amounts[1]
+                and quote['requiredSellAmount'] == amounts[0] and quote['routes'][0]['amounts'] == amounts,
+                f'address-free-exact-out-native-amount-mismatch:{sell}:{buy}:{required_input}')
+        results.append({'request': request, 'response': response, 'native_amount_in': required_input})
+    return results
+
+
 def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG,quote_only=False):
     require(not output.exists(),'process-case-output-exists');output.mkdir(parents=True)
     fixture=FixedBankRPC(label,clmm_window=clmm_window,bank_directory=bank_directory,catalog=catalog)
@@ -359,6 +392,7 @@ def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-c
             result['window_scope_observation']=observe_window_scope(fixture,last['parser_baseline']['body'])
         if quote_only:
             result['address_free_quotes'] = address_free_quotes(router_url, token, fixture, native, catalog)
+            result['address_free_exact_out_quotes'] = address_free_exact_out_quotes(router_url, token, fixture, catalog)
             result.update(normal_process_quote_observed=True, r01_pool_gross_verified=True)
             return result
         p=fixture.manifest['pool'];request={'chainKey':CHAIN,'kind':'EXACT_IN','sellToken':WSOL,'buyToken':p['mint_b'],'sellAmount':'1000000','caller':native['payer'],'recipient':native['recipient'],'slippageBps':50,'verification':'FAST'}
@@ -465,7 +499,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='command',required=True)
     prepare=subs.add_parser('prepare');prepare.add_argument('--output',type=Path,required=True)
     run=subs.add_parser('run');run.add_argument('--output',type=Path,required=True);run.add_argument('--labels',nargs='+',choices=list(SPECS),default=list(SPECS));run.add_argument('--parser-bin',type=Path,default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust');run.add_argument('--router-bin',type=Path,default=ROOT/'dex-router/target/debug/dex-router');run.add_argument('--timeout',type=int,default=45)
-    run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn against the native program in both directions')
+    run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
     for command in (prepare,run):command.add_argument('--clmm-window',choices=CLMM_WINDOWS,default='full-captured')
     for command in (prepare, run, verify):

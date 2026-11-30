@@ -33,7 +33,7 @@ XONE_SOLANA_PROCESS_RESULTS="$output" python3.11 -m unittest discover \
 
 `solana-bank-recapture-2026-11-28.tar.gz` 的 SHA-256 为 `22f4bc4c5f749078a3e47276b8237bcef3761385406066c226408bebb2f6d4aa`。这次采集证明上述三个池在受控回放中的 Parser、Router 和原程序一致性。历史共识证明和原有执行银行夹具仍独立验收。
 
-`run --quote-only` 在同一批输入上验证免地址双向 ExactIn，每个方向输入 1,000,000 个最小单位。反向 USDC → WSOL 的原 SBF 输出分别为 14,090,976、14,222,384、14,225,168。命令在每个方向校验区块哈希、池路径、输入消耗、退款和输出金额，逐项响应记录在本次生成的 `result.json` 中。
+`run --quote-only` 在同一批输入上验证免地址双向 ExactIn 和 ExactOut。ExactIn 每个方向输入 1,000,000 个最小单位，反向 USDC → WSOL 的原 SBF 输出分别为 14,090,976、14,222,384、14,225,168。ExactOut 每个方向买入 15,000 个最小单位，三个池的正向所需输入分别为 213,949、213,508、213,549，反向所需输入分别为 1,059、1,056、1,056。命令在每个方向校验区块哈希、池路径和报价金额，逐项响应记录在本次生成的 `result.json` 中。
 
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
