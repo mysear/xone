@@ -62,9 +62,11 @@ BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公�
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)
 
-BSC 在线 Parser 可通过 `parlia_finality` 固定信任锚，验证替换后的签名窗口，并从已签名最终化的高度读取和发布池状态。三家 RPC 核对了锚块 `136535000`。PublicNode 与 NodeReal 的正常进程联测发布 PancakeSwap V2 基线 `136536600`，再推进到 `136536604`，包含 4 个连续提交。回退证据后基线接口返回 503，恢复有效证据后重新发布，重启后仍在 `136536604`。续采工具使用 NodeReal 自动推进签名最终化头，从 `136539067` 到 `136539162`。错误锚被拒绝，现有证据文件字节不变。单窗上限为 4,096 个区块头，跨信任锚轮换和生产故障域仍待验收。[配置与重载](integration/README.md#bsc-parlia-finality)
+BSC 在线 Parser 可通过 `parlia_finality` 固定信任锚，验证替换后的签名窗口，并从已签名最终化的高度读取和发布池状态。三家 RPC 核对了锚块 `136535000`。PublicNode 与 NodeReal 的正常进程联测发布 PancakeSwap V2 基线 `136536600`，再推进到 `136536604`，包含 4 个连续提交。回退证据后基线接口返回 503，恢复有效证据后重新发布，重启后仍在 `136536604`。续采工具使用 NodeReal 自动推进签名最终化头，从 `136539067` 到 `136539162`。错误锚被拒绝，现有证据文件字节不变。单窗上限为 4,096 个区块头。生产故障域仍待验收。[配置与重载](integration/README.md#bsc-parlia-finality)
 
-BSC Parlia 离线验证器已通过主网信任锚轮换 `136535000 → 136536000`。三家 RPC 的锚块哈希一致。旧窗口保持签名最终性，新窗口覆盖旧窗口的最终化头并验证 179 份聚合签名，最终化到 `136537178`。逆向轮换、未最终化的锚和旧最终化头冲突均被拒绝。轮换后的在线 Parser 和 Router 报价恢复仍待联验。[轮换命令](integration/README.md#bsc-parlia-finality)
+BSC Parlia 离线验证器已通过主网信任锚轮换 `136535000 → 136536000`。三家 RPC 的锚块哈希一致。旧窗口保持签名最终性，新窗口覆盖旧窗口的最终化头并验证 179 份聚合签名，最终化到 `136537178`。逆向轮换、未最终化的锚和旧最终化头冲突均被拒绝。[轮换命令](integration/README.md#bsc-parlia-finality)
+
+同一轮换通过常规 Parser 与 Router 的历史主网窗口联验。旧锚发布 `136537158`，停机时撤回报价，旧锚配新证明启动时返回 `PARLIA_ANCHOR_MISMATCH`。以匹配的新锚和证明使用原 Pebble 重启后，Parser 在代次 2、journal 游标 3 发布 `136537166`。Router 的四个免地址 PancakeSwap V2 双向 ExactIn 和 ExactOut 报价与该块的合约储备推导一致。Alchemy 提供历史块和状态，BlockReq 与 NodeReal 提供完整回执。BlockReq 的固定哈希读取复核了池代码和两侧储备。联验覆盖重启后的基线恢复。停机窗口的事实回补仍需历史管线验收。
 
 BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136530650` 各连续发布 4 个提交。正常 Router 消费 Go Parser 的 HTTP journal，在末块返回 USDT 与 WBNB 的双向免地址固定输入报价。报价绑定同一快照，用第二来源核对储备，再按协议整数公式核对金额。第一个窗口保留数据的离线复验报告逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
