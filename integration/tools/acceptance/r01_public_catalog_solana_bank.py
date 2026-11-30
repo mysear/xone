@@ -169,9 +169,7 @@ def capture(protocol,pool_address,output,endpoint,*,catalog=CATALOG):
     binding_row=copy.deepcopy(row);binding_row['anchor']['height']=result['context']['slot']
     pd_observation={'method':'getMultipleAccounts','params':[[row['address'],row['upgrade']['programdata']]],'response':{'result':{'context':result['context'],'value':result['value'][:2]}}}
     binding=bind_programdata(binding_row,pd_observation)
-    for name,value in [('genesis',genesis),('discovery',discovery),('accounts',snapshot)]:
-        (output/(name+'.json')).write_text(json.dumps(value,indent=2)+'\n')
-    block=rpc_read(endpoint,'getBlock',[result['context']['slot'],{'encoding':'json','transactionDetails':'none','rewards':False,'maxSupportedTransactionVersion':0}]);(output/'block.json').write_text(json.dumps(block,indent=2)+'\n')
+    block=rpc_read(endpoint,'getBlock',[result['context']['slot'],{'encoding':'json','transactionDetails':'none','rewards':False,'maxSupportedTransactionVersion':0,'commitment':'finalized'}]);(output/'block.json').write_text(json.dumps(block,indent=2)+'\n')
     manifest={'schema_version':1,'bank_kind':'rpc-account-snapshot-for-local-new-bank','historical_original_bank_verified':False,'catalog_row':row,'pool':final_pool,'extras':extras,'binding':binding,'accounts':reference(output/'accounts.json'),'genesis':reference(output/'genesis.json'),'discovery':reference(output/'discovery.json'),'block':reference(output/'block.json'),'state_authority':'one finalized getMultipleAccounts response; no snapshot bank hash or ledger ancestry proof'}
     (output/'sourcebank.json').write_text(json.dumps(manifest,indent=2)+'\n');return manifest
 

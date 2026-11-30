@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 
-from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode
+from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
 from r01_public_catalog_solana_bank import CATALOG, run_native
 
@@ -36,6 +36,23 @@ SPECS={'cpmm':('cpmm-sourcebank-correct','raydium-cpmm-creator','raydium_cpmm'),
        'clmm':('clmm-sourcebank','raydium-clmm-rewards','raydium_clmm'),
        'orca':('orca-sourcebank','orca-whirlpools-rewards','orca_whirlpool')}
 
+
+def sourcebank_block(record, slot):
+    verified = verify_rpc_record(record)
+    params = verified['params']
+    require(verified['method'] == 'getBlock' and isinstance(params, list) and len(params) == 2
+            and type(params[0]) is int and params[0] == slot and isinstance(params[1], dict)
+            and params[1].get('commitment', 'finalized') == 'finalized', 'fixed-bank-block-request')
+    block = verified['response'].get('result')
+    require(isinstance(block, dict), 'fixed-bank-block-missing')
+    parent = block.get('parentSlot')
+    require(type(parent) is int and 0 <= parent < slot, 'fixed-bank-parent-slot')
+    for field in ('blockhash', 'previousBlockhash'):
+        value = block.get(field)
+        require(isinstance(value, str) and len(b58decode(value)) == 32, 'fixed-bank-block-hash:' + field)
+    return block
+
+
 class FixedBankRPC:
     def __init__(self,label,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG):
         require(clmm_window in CLMM_WINDOWS,'unsupported-clmm-window')
@@ -46,8 +63,7 @@ class FixedBankRPC:
         self.manifest=json.loads(self.sourcebank.read_text())
         self.accounts,self.binding,self.clock=validate_capture(self.manifest,catalog=catalog)
         self.slot=self.binding['observed_context_slot']
-        self.block=verify_rpc_record(load_reference(self.manifest['block']))['response'].get('result')
-        require(isinstance(self.block,dict) and self.block.get('blockhash'),'fixed-bank-block-missing')
+        self.block=sourcebank_block(load_reference(self.manifest['block']), self.slot)
         self.genesis=verify_rpc_record(load_reference(self.manifest['genesis']))['response']['result']
         require(self.genesis==GENESIS,'fixed-bank-genesis')
         require(self.manifest['pool']['mint_a']==WSOL,'bounded-case-requires-WSOL-input')

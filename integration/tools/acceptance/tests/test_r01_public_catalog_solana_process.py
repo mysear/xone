@@ -1,4 +1,5 @@
 """Fixed public-bank input and normal-process differential counterexamples."""
+import base64
 import copy
 import json
 import os
@@ -38,6 +39,28 @@ class FixedRPCTests(RecapturedProcessTests):
     def setUpClass(cls):
         super().setUpClass()
         cls.fixture = cls.fixed_bank('clmm')
+
+    def test_sourcebank_block_rejects_wrong_request_and_broken_ancestry(self):
+        fixture = self.fixture
+        original = bank.load_reference(fixture.manifest['block'])
+        self.assertEqual(process.sourcebank_block(original, fixture.slot), fixture.block)
+
+        for field, value in (
+            ('method', 'getBlockTime'),
+            ('params', [fixture.slot + 1, {'commitment': 'finalized'}]),
+            ('params', [fixture.slot, {'commitment': 'confirmed'}]),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(VerificationError, 'fixed-bank-block-request'):
+                    process.sourcebank_block(dict(original, **{field: value}), fixture.slot)
+
+        record = copy.deepcopy(original)
+        record['response']['result']['parentSlot'] = fixture.slot
+        raw = json.dumps(record['response']).encode()
+        record['raw_response_base64'] = base64.b64encode(raw).decode()
+        record['raw_response_sha256'] = process.digest(raw)
+        with self.assertRaisesRegex(VerificationError, 'fixed-bank-parent-slot'):
+            process.sourcebank_block(record, fixture.slot)
 
     def test_real_loopback_http_serves_original_clock(self):
         f=self.fixture;server=f.serve()
