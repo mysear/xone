@@ -1,13 +1,6 @@
-#[path = "../src/balancer_log_exp.rs"]
-mod balancer_log_exp;
-#[path = "../src/balancer_managed_fees.rs"]
-mod balancer_managed_fees;
-#[path = "../src/balancer_multi.rs"]
-#[allow(dead_code)]
-mod balancer_multi;
-use balancer_managed_fees::{quote_exact_in, ManagedFeeState};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
+use xone_protocol_math::balancer_managed_fees::{quote_exact_in, ManagedFeeState};
 fn n(s: &str) -> BigUint {
     s.parse().unwrap()
 }

@@ -193,10 +193,10 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
     let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stalled_url = format!("http://{}", stalled_listener.local_addr().unwrap());
     let stalled_app = Router::new()
-        .route(&path, routing::get(|| std::future::pending::<StatusCode>()))
+        .route(&path, routing::get(std::future::pending::<StatusCode>))
         .route(
             "/internal/chains/evm:31337/bootstrap",
-            routing::get(|| std::future::pending::<StatusCode>()),
+            routing::get(std::future::pending::<StatusCode>),
         );
     let stalled_task = tokio::spawn(async move {
         axum::serve(stalled_listener, stalled_app).await.unwrap();

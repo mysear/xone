@@ -48,13 +48,7 @@ fn verify_account(
     let path = Nibbles::unpack(keccak256(&address));
     let proof_nodes = nodes(&proof["accountProof"])?;
     if expected_exists != Some(false)
-        && verify_proof(
-            root,
-            path.clone(),
-            Some(alloy_rlp::encode(account)),
-            &proof_nodes,
-        )
-        .is_ok()
+        && verify_proof(root, path, Some(alloy_rlp::encode(account)), &proof_nodes).is_ok()
     {
         return Ok(Some(account));
     }

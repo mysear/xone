@@ -1846,10 +1846,10 @@ async fn run_simulation(
     deadline: Instant,
     simulation_request: SimulationRequest,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let backend = api
-        .local_simulation
-        .clone()
-        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
+    let Some(backend) = api.local_simulation.clone() else {
+        api.exact_out_execution(id).map_err(failure)?;
+        return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
+    };
     let cached = load_simulation_quote(api, id)?;
     if cached.expires() <= now_ms() {
         return Err(failure(err("QUOTE_EXPIRED")));

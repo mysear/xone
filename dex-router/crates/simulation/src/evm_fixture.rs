@@ -1733,6 +1733,8 @@ impl<'a> BoundView<'a> {
         }
     }
 }
+type SharedFlow<'a> = (&'a str, &'a [String], &'a [Vec<String>]);
+
 impl BoundSource<'_> {
     fn view(&self) -> BoundView<'_> {
         match self {
@@ -1773,7 +1775,7 @@ impl BoundSource<'_> {
         }
     }
 
-    fn shared_flow(&self) -> Option<(&str, &[String], &[Vec<String>])> {
+    fn shared_flow(&self) -> Option<SharedFlow<'_>> {
         match self {
             Self::SharedSuffix(b, e) => Some((
                 &e.target,

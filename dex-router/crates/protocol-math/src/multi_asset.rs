@@ -156,17 +156,17 @@ fn quote_composable_v6_bpt(
     })
 }
 
-fn meta_underlying_states(
-    pool: &Pool,
-) -> Result<(
-    Vec<BigUint>,
-    Vec<BigUint>,
-    Vec<BigUint>,
-    BigUint,
-    BigUint,
-    BigUint,
-    crate::curve_multi::BaseLiquidityState,
-)> {
+struct MetaUnderlyingState {
+    balances: Vec<BigUint>,
+    admin_balances: Vec<BigUint>,
+    rates: [BigUint; 2],
+    amplification: BigUint,
+    fee: BigUint,
+    admin_fee: BigUint,
+    base: crate::curve_multi::BaseLiquidityState,
+}
+
+fn meta_underlying_states(pool: &Pool) -> Result<MetaUnderlyingState> {
     pool.validate()?;
     if pool.protocol != "curve-metausd-direct" {
         return Err(err("CURVE_META_UNDERLYING_UNSUPPORTED"));
@@ -183,17 +183,17 @@ fn meta_underlying_states(
         .base_pool_state
         .as_ref()
         .ok_or_else(|| err("CURVE_META_BASE_POOL_STATE_REQUIRED"))?;
-    Ok((
-        s.assets.iter().map(|a| a.balance.0.clone()).collect(),
-        m.admin_balances.iter().map(|a| a.0.clone()).collect(),
-        vec![
+    Ok(MetaUnderlyingState {
+        balances: s.assets.iter().map(|a| a.balance.0.clone()).collect(),
+        admin_balances: m.admin_balances.iter().map(|a| a.0.clone()).collect(),
+        rates: [
             s.assets[0].scaling.0.clone(),
             m.base_virtual_price.0.clone(),
         ],
-        s.amplification.0.clone(),
-        BigUint::from(pool.fee_numerator),
-        BigUint::from(s.admin_fee),
-        crate::curve_multi::BaseLiquidityState {
+        amplification: s.amplification.0.clone(),
+        fee: BigUint::from(pool.fee_numerator),
+        admin_fee: BigUint::from(s.admin_fee),
+        base: crate::curve_multi::BaseLiquidityState {
             balances: base.balances.iter().map(|a| a.0.clone()).collect(),
             admin_balances: base.admin_balances.iter().map(|a| a.0.clone()).collect(),
             rates: base.rates.iter().map(|a| a.0.clone()).collect(),
@@ -202,7 +202,7 @@ fn meta_underlying_states(
             admin_fee: BigUint::from(base.admin_fee),
             total_supply: base.total_supply.0.clone(),
         },
-    ))
+    })
 }
 
 pub fn quote_meta_underlying_exact_in(
@@ -211,9 +211,18 @@ pub fn quote_meta_underlying_exact_in(
     index_in: usize,
     index_out: usize,
 ) -> Result<crate::curve_multi::MetaUnderlyingQuote> {
-    let (balances, admin, rates, amp, fee, admin_fee, base) = meta_underlying_states(pool)?;
+    let state = meta_underlying_states(pool)?;
     crate::curve_multi::quote_meta_underlying_exact_in(
-        &balances, &admin, &rates, &amp, &fee, &admin_fee, &base, &input.0, index_in, index_out,
+        &state.balances,
+        &state.admin_balances,
+        &state.rates,
+        &state.amplification,
+        &state.fee,
+        &state.admin_fee,
+        &state.base,
+        &input.0,
+        index_in,
+        index_out,
     )
 }
 
@@ -223,9 +232,18 @@ pub fn quote_meta_underlying_exact_out(
     index_in: usize,
     index_out: usize,
 ) -> Result<crate::curve_multi::MetaUnderlyingQuote> {
-    let (balances, admin, rates, amp, fee, admin_fee, base) = meta_underlying_states(pool)?;
+    let state = meta_underlying_states(pool)?;
     crate::curve_multi::quote_meta_underlying_exact_out(
-        &balances, &admin, &rates, &amp, &fee, &admin_fee, &base, &output.0, index_in, index_out,
+        &state.balances,
+        &state.admin_balances,
+        &state.rates,
+        &state.amplification,
+        &state.fee,
+        &state.admin_fee,
+        &state.base,
+        &output.0,
+        index_in,
+        index_out,
     )
 }
 

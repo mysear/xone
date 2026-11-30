@@ -1,7 +1,6 @@
-#[path = "../src/curve_multi.rs"]
-mod curve_multi;
 use num_bigint::BigUint;
 use num_traits::One;
+use xone_protocol_math::curve_multi;
 fn n(s: &str) -> BigUint {
     s.parse().unwrap()
 }

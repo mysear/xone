@@ -304,7 +304,7 @@ pub fn quote_meta_underlying_exact_in(
             base_fee_amounts[j] = q.fee_amount.clone();
             let mut next_base_admin_balances = base.admin_balances.clone();
             next_base_admin_balances[j] = add(&next_base_admin_balances[j], &q.admin_fee_amount)?;
-            return Ok(MetaUnderlyingQuote {
+            Ok(MetaUnderlyingQuote {
                 amount_in: input.clone(),
                 amount_out: q.amount_out,
                 next_meta_balances,
@@ -316,7 +316,7 @@ pub fn quote_meta_underlying_exact_in(
                 meta_fee_amount: u(0),
                 base_admin_fee_amount: q.admin_fee_amount,
                 meta_admin_fee_amount: u(0),
-            });
+            })
         }
         MetaUnderlyingBoundary::BaseDepositThenMeta { base_index } => {
             let deposit = quote_base_add_liquidity_one_coin(
@@ -344,7 +344,7 @@ pub fn quote_meta_underlying_exact_in(
             next_meta_balances = meta.next_balances.clone();
             next_meta_admin_balances[0] =
                 add(&next_meta_admin_balances[0], &meta.admin_fee_amount)?;
-            return Ok(MetaUnderlyingQuote {
+            Ok(MetaUnderlyingQuote {
                 amount_in: input.clone(),
                 amount_out: meta.amount_out,
                 next_meta_balances,
@@ -356,7 +356,7 @@ pub fn quote_meta_underlying_exact_in(
                 meta_fee_amount: meta.fee_amount,
                 base_admin_fee_amount: deposit.admin_fee_amount,
                 meta_admin_fee_amount: meta.admin_fee_amount,
-            });
+            })
         }
         MetaUnderlyingBoundary::MetaThenBaseWithdraw { base_index } => {
             let meta = quote_meta_exact_in(
@@ -384,7 +384,7 @@ pub fn quote_meta_underlying_exact_in(
             next_meta_balances = meta.next_balances.clone();
             next_meta_admin_balances[1] =
                 add(&next_meta_admin_balances[1], &meta.admin_fee_amount)?;
-            return Ok(MetaUnderlyingQuote {
+            Ok(MetaUnderlyingQuote {
                 amount_in: input.clone(),
                 amount_out: withdrawal.amount_out,
                 next_meta_balances,
@@ -396,7 +396,7 @@ pub fn quote_meta_underlying_exact_in(
                 meta_fee_amount: meta.fee_amount,
                 base_admin_fee_amount: withdrawal.admin_fee_amount,
                 meta_admin_fee_amount: meta.admin_fee_amount,
-            });
+            })
         }
     }
 }
@@ -592,6 +592,7 @@ pub fn quote_base_remove_liquidity_one_coin(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_base_liquidity(
     balances: &[BigUint],
     admin_balances: &[BigUint],

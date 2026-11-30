@@ -131,13 +131,11 @@ impl FactBatch {
                     && pool.protocol == "uniswap-v3"
                     && pool.chain_key == "evm:43114"
                     && pool.v3.is_some();
-                if (pool.protocol != "uniswap-v2"
-                    && !(native_bnb && pancake_scope(pool))
-                    && !(native_ethereum && ethereum_scope(pool))
-                    && !settlement_pool)
-                    || pool.token0 != s.token0
-                    || pool.token1 != s.token1
-                {
+                let supported_pool = pool.protocol == "uniswap-v2"
+                    || (native_bnb && pancake_scope(pool))
+                    || (native_ethereum && ethereum_scope(pool))
+                    || settlement_pool;
+                if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
                 for amount in [&s.amount0_in, &s.amount1_in, &s.amount0_out, &s.amount1_out] {
