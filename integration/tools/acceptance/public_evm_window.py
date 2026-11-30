@@ -32,6 +32,7 @@ V2_SWAP_WITNESSES = {
 }
 V3_QUOTERS = {
     # QuoterV2 deployment and test amount in each pool token's base units.
+    'evm:1': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**6, 10**15)),
     'evm:10': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**6, 10**15)),
     'evm:137': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**15, 10**6)),
     'evm:8453': ('0x3d4e44eb1374240ce5f1b871ab261cd16335b76a', (10**15, 10**6)),

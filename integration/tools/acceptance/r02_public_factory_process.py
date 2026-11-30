@@ -49,6 +49,7 @@ class FactoryCase:
     cross_dex_sell_amount: int | None = None
     expect_empty: bool = False
     lfj_quote_inputs: tuple[int, int] | None = None
+    prefetch_bulk_receipts: tuple[bool, ...] = ()
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -309,6 +310,9 @@ CASES = {
 
 CASES['optimism-velodrome-uniswap'] = replace(
     CASES['optimism'],
+    sources=('https://optimism.gateway.tenderly.co', 'https://mainnet.optimism.io'),
+    receipts_mode='per-tx',
+    prefetch_bulk_receipts=(True, False),
     static_pool=dict(id=CASES['velodrome-v2'].new_pool, protocol='velodrome-v2-volatile',
                      token0=CASES['velodrome-v2'].new_token, token1=OP_STACK_WETH,
                      fee_numerator=30, fee_denominator=10000, stable=VELODROME_IDENTITY),
@@ -355,6 +359,21 @@ CASES['avalanche-lfj-discovery'] = replace(
     forward_amount=None, reverse_amount=None, sell_amount='1000000', settlement_heads=None, expect_empty=True,
 )
 
+CASES['ethereum-v3'] = replace(
+    CASES['ethereum'],
+    sources=('https://mainnet.gateway.tenderly.co', 'https://eth.drpc.org'),
+    creation_height=26514149, creation_hash='0xa87c1ec701ce3caf851477f98f1a1192aea5fc18ef6e56ad34a1e8902be94b80',
+    probe_height=26514148, probe_hash='0x0ab228d5aabef62e324ad47279ef39ee910f88b15ec51a4cba9f491ad1cee1d9',
+    quote_height=26514149, quote_hash='0xa87c1ec701ce3caf851477f98f1a1192aea5fc18ef6e56ad34a1e8902be94b80',
+    factory=dict(address=UNISWAP_V3_FACTORY, version='uniswap-v3', provenance_id='uniswap-v3-ethereum-original',
+                 factory_code_sha256=UNISWAP_V3_FACTORY_CODE, since=0, max_initialized_ticks=128, max_steps=256,
+                 pool_template=dict(profile='uniswap-v3-core-1.0.1-solc-0.7.6-800-istanbul')),
+    new_pool='0x8ea98d30f1af4d5f5fdf27db81dee9a2bcebf76b',
+    new_token='0xe34b4a94bc7b76aa296501d9061154d10e8a1d78',
+    sell_amount='1000000000000', forward_amount='73039436558479258649', reverse_amount='999799470727',
+    cross_dex_sell_amount=1000,
+)
+
 CASES['arbitrum-sushi-v2'] = replace(
     CASES['arbitrum'],
     sources=('https://arbitrum.gateway.tenderly.co', 'https://arbitrum-one.public.blastapi.io'),
@@ -379,7 +398,7 @@ CASES['avalanche-lfj-funded'] = replace(
         LFJ_POOL['token1']: LFJ_POOL['lfj']['expected_token1_code_sha256'],
     })),
     base_token=LFJ_POOL['token1'], new_pool='0x2d8c887a9b691f2b185d76cb3f7408163bc6717d',
-    expect_empty=False, lfj_quote_inputs=(1000, 100000),
+    expect_empty=False, lfj_quote_inputs=(1000, 100000), prefetch_bulk_receipts=(False, True),
 )
 
 
@@ -416,7 +435,7 @@ def rpc_request_key(method, params):
     return json.dumps([method, params], sort_keys=True, separators=(',', ':'))
 
 
-def lfj_rpc_reply(endpoint, request, method):
+def capture_rpc_reply(endpoint, request, method):
     for delay in (1, 2, 4, 8, None):
         try:
             return rpc_reply(endpoint, request, method)
@@ -426,57 +445,58 @@ def lfj_rpc_reply(endpoint, request, method):
             time.sleep(delay)
 
 
-def lfj_rpc_batch(endpoint, calls):
+def capture_rpc_batch(endpoint, calls):
     request = [dict(jsonrpc='2.0', id=i, method=method, params=params)
                for i, (method, params) in enumerate(calls)]
-    reply = lfj_rpc_reply(endpoint, request, calls[0][0])
-    require(isinstance(reply, list) and len(reply) == len(calls), 'LFJ_RPC_BATCH_SIZE')
+    reply = capture_rpc_reply(endpoint, request, calls[0][0])
+    require(isinstance(reply, list) and len(reply) == len(calls), 'FACTORY_RPC_BATCH_SIZE')
     values = {}
     for row in reply:
         require(isinstance(row, dict) and row.get('jsonrpc') == '2.0' and type(row.get('id')) is int
                 and row['id'] not in values and 0 <= row['id'] < len(calls)
-                and 'error' not in row and row.get('result') is not None, 'LFJ_RPC_BATCH_REPLY')
+                and 'error' not in row and row.get('result') is not None, 'FACTORY_RPC_BATCH_REPLY')
         values[row['id']] = row['result']
     return [values[i] for i in range(len(calls))]
 
 
-def prefetch_lfj_receipts(case):
+def prefetch_receipts(case):
     def read_block(endpoint, height, bulk_receipts):
         block_calls = [('eth_getBlockByNumber', [hex(height), full]) for full in (False, True)]
-        block, full = lfj_rpc_batch(endpoint, block_calls)
+        block, full = capture_rpc_batch(endpoint, block_calls)
         txs = block['transactions']
         require(block['number'] == full['number'] == hex(height) and block['hash'] == full['hash']
-                and txs == [tx['hash'] for tx in full['transactions']], 'LFJ_BLOCK_CAPTURE_IDENTITY')
+                and txs == [tx['hash'] for tx in full['transactions']], 'FACTORY_BLOCK_CAPTURE_IDENTITY')
         receipt_calls = [('eth_getTransactionReceipt', [tx]) for tx in txs]
         if bulk_receipts:
             method = 'eth_getBlockReceipts'
             request = dict(jsonrpc='2.0', id=0, method=method, params=[block['hash']])
-            reply = lfj_rpc_reply(endpoint, request, method)
-            require(reply.get('jsonrpc') == '2.0' and reply.get('id') == 0 and 'error' not in reply
-                    and isinstance(reply.get('result'), list), 'LFJ_RPC_BLOCK_RECEIPTS_REPLY')
+            reply = capture_rpc_reply(endpoint, request, method)
+            require(isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == 0
+                    and 'error' not in reply and isinstance(reply.get('result'), list),
+                    'FACTORY_RPC_BLOCK_RECEIPTS_REPLY')
             receipts = reply['result']
         else:
             receipts = [row for start in range(0, len(receipt_calls), 10)
-                        for row in lfj_rpc_batch(endpoint, receipt_calls[start:start + 10])]
+                        for row in capture_rpc_batch(endpoint, receipt_calls[start:start + 10])]
         require(all(row['blockHash'] == block['hash'] and row['transactionHash'] == tx
-                    for tx, row in zip(txs, receipts, strict=True)), 'LFJ_RECEIPT_CAPTURE_IDENTITY')
+                    for tx, row in zip(txs, receipts, strict=True)), 'FACTORY_RECEIPT_CAPTURE_IDENTITY')
         return {rpc_request_key(method, params): value
                 for (method, params), value in zip(block_calls + receipt_calls, [block, full] + receipts, strict=True)}
 
     def read_source(endpoint, bulk_receipts):
         identity_calls = [('eth_chainId', []), ('eth_getBlockByNumber', ['0x0', False])]
-        chain_id, genesis = lfj_rpc_batch(endpoint, identity_calls)
-        require(chain_id == hex(43114) and genesis['hash'] == case.genesis, 'LFJ_RPC_CHAIN_IDENTITY')
+        chain_id, genesis = capture_rpc_batch(endpoint, identity_calls)
+        require(chain_id == hex(int(case.chain.split(':')[1])) and genesis['hash'] == case.genesis,
+                'FACTORY_RPC_CHAIN_IDENTITY')
         recorded = {rpc_request_key(method, params): value
                     for (method, params), value in zip(identity_calls, (chain_id, genesis), strict=True)}
         for height in range(case.probe_height, case.quote_height + 1):
             recorded.update(read_block(endpoint, height, bulk_receipts))
         return recorded
 
-    official, tenderly = case.sources
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        sources = {official: workers.submit(read_source, official, False),
-                   tenderly: workers.submit(read_source, tenderly, True)}
+    with ThreadPoolExecutor(max_workers=len(case.sources)) as workers:
+        sources = {endpoint: workers.submit(read_source, endpoint, bulk)
+                   for endpoint, bulk in zip(case.sources, case.prefetch_bulk_receipts, strict=True)}
         return {endpoint: task.result() for endpoint, task in sources.items()}
 
 
@@ -1048,7 +1068,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
                 genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
     pool_ids = {case.static_pool['id'], case.new_pool}
-    recorded = prefetch_lfj_receipts(case) if case.lfj_quote_inputs else {}
+    recorded = prefetch_receipts(case) if case.prefetch_bulk_receipts else {}
     with ExitStack() as stack:
         sources = case.sources[::-1] if case.lfj_quote_inputs else case.sources
         readers = [proxy(stack, endpoint, lambda: height, recorded.get(endpoint), record_state=bool(case.lfj_quote_inputs))

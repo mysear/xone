@@ -354,7 +354,8 @@ pub fn evaluate_path_context(
         };
         matches!(
             (chain.as_str(), other.as_str(), v3.as_str()),
-            ("evm:56", "pancake-v2", "pancake-v3")
+            ("evm:1", "uniswap-v2", "uniswap-v3")
+                | ("evm:56", "pancake-v2", "pancake-v3")
                 | ("evm:137", "uniswap-v2", "uniswap-v3")
                 | ("evm:42161", "sushiswap-v2", "uniswap-v3")
                 | ("evm:8453", VOLATILE_PROFILE, "uniswap-v3")

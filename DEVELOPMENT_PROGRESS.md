@@ -88,6 +88,10 @@ Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap 
 
 Arbitrum One 在主网块 `527279494` 将 SushiSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。Tenderly 和 BlastAPI 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `45905986458836156` 和 `1512`，对应 ExactOut 输入为 `1000` 和 `75570559516401769`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。Parser 停机后撤回报价，同一状态库重启并扩容后，Router 在代次 4 恢复两池和四个两跳报价。10 项 Rust 定向测试与 28 项 Python 回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+Ethereum 在主网块 `26514149` 动态发现 Uniswap V3 WETH 池，并与 Uniswap V2 USDC/WETH 一起发布。Tenderly 和 dRPC 核对同块储备及 QuoterV2。双向两跳免地址 ExactIn 输出为 `44405304559479778283` 和 `1634`，对应 ExactOut 输入为 `1000` 和 `73010217178351191361`，全部按最小单位计。Ethereum 和 Polygon PoS 均验证了 Parser 停机撤回报价，并在同一状态库重启后以代次 4 恢复两池和四个两跳报价。限制一跳时，两种报价均返回 `NO_ROUTE`。6 项 Rust 路由回归和 28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+OP Mainnet 在主网块 `160079821` 完成 Velodrome V2 和动态发现的 Uniswap V3 两跳报价恢复验收。Tenderly 和 OP 官方 RPC 同块核对合约参考值，并分别采集完整回执集。Parser 验证预取响应的原生承诺，并按原状态库重启。Router 停机期间撤回报价，在代次 4 恢复两个方向的 ExactIn 与 ExactOut。一跳约束下继续返回 `NO_ROUTE`。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 导航：[2026-11-21 全范围完成度复核](#full-design-audit-2026-11-21) · [迭代目标](#iteration-goals-2026-11-27) · [剩余功能执行顺序](#remaining-execution-order-2026-11-18) · [最新差距复核](#design-gap-review-2026-11-18) · [本轮开发](#active-work) · [工作包](#work-packages) · [协议覆盖](#protocol-coverage) · [逐项功能](#design-traceability) · [已验证批次](#batch-history) · [剩余功能及优先级](#remaining-priorities)
 
 
