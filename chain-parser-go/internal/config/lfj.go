@@ -19,9 +19,19 @@ func (s FactoryDeployment) validLfjDiscovery(chain string) bool {
 	if chain != "evm:43114" || s.Version != domain.LfjProtocol || d == nil ||
 		s.PoolTemplate != nil || s.Address != "0x8e42f2f4101563bf679975178e880fd87d3efd4e" ||
 		s.FactoryCodeSHA256 != "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6" ||
-		s.PoolImplementation != "0xee5a90098b270596ec35d637b30d908c862c86df" ||
-		s.PoolImplementationCodeSHA256 != "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c" ||
 		len(d.TokenCodeSHA256) < 2 || len(d.TokenCodeSHA256) > 4096 || d.MaxBins == 0 || d.MaxBins > 4096 {
+		return false
+	}
+	var implementationDigest string
+	switch s.PoolImplementation {
+	case "0xee5a90098b270596ec35d637b30d908c862c86df":
+		implementationDigest = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"
+	case "0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f":
+		implementationDigest = "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68"
+	default:
+		return false
+	}
+	if s.PoolImplementationCodeSHA256 != implementationDigest {
 		return false
 	}
 	for token, digest := range d.TokenCodeSHA256 {

@@ -5,7 +5,42 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"xone/chain-parser-go/internal/domain"
 )
+
+func TestLfjDiscoveryAcceptsVerifiedFactoryImplementations(t *testing.T) {
+	const tokenX = "0x152b9d0fdc40c096757f570a51e494bd4b943e50"
+	const tokenY = "0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7"
+	const poolID = "0x5ff7173aaa1eb7384eb44f467aba5eadd9c2b0bc"
+	source := FactoryDeployment{
+		Address:           "0x8e42f2f4101563bf679975178e880fd87d3efd4e",
+		Version:           domain.LfjProtocol,
+		FactoryCodeSHA256: "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6",
+		MaxSteps:          8192,
+		Lfj: &LfjDiscoveryConfig{MaxBins: 4096, TokenCodeSHA256: map[string]string{
+			tokenX: "04c21a87869e6bb763c7295c707de253b07065ff13d659aeff5df235b3c1147b",
+			tokenY: "f493237b9d26fcb9d47fc3685d30e1e17c8302b5d84071394e77642cfa14cfcb",
+		}},
+	}
+	source.PoolImplementation = "0xee5a90098b270596ec35d637b30d908c862c86df"
+	source.PoolImplementationCodeSHA256 = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"
+	if !source.validLfjDiscovery("evm:43114") {
+		t.Fatal("original implementation rejected")
+	}
+	source.PoolImplementation = "0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f"
+	if source.validLfjDiscovery("evm:43114") {
+		t.Fatal("old digest accepted for rotated implementation")
+	}
+	source.PoolImplementationCodeSHA256 = "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68"
+	if !source.validLfjDiscovery("evm:43114") {
+		t.Fatal("rotated implementation rejected")
+	}
+	pool, ok := source.LfjPool(poolID, tokenX, tokenY, 50)
+	if !ok || pool.Lfj.ExpectedCodeSHA256 != "10edb7e38ba5787256f081e9d2ee67d28a94b52b88bae51384278fb1eaca0213" {
+		t.Fatal("rotated implementation did not produce the on-chain clone digest")
+	}
+}
 
 func TestLfjConfigIsCompleteBoundedAndIndependent(t *testing.T) {
 	raw, e := os.ReadFile("../../test/contracts/lfj-v21-state.json")

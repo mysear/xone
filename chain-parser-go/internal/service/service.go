@@ -665,6 +665,11 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return err
 		}
 	}
+	if head == current.Reference.Block {
+		// The committed scope already covers this block. Let the catalog tick
+		// qualify its new fence even if the scope request's deadline elapsed.
+		return s.verifyRuntimeAnchor(ctx, ch, head)
+	}
 	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
 	if err != nil {
 		return err

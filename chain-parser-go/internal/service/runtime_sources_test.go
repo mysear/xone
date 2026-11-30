@@ -242,6 +242,11 @@ func TestRuntimeSourcesFreezeCrossGenerationAndCurrentReader(t *testing.T) {
 	}
 	dynamic := catalog.CatalogSnapshot(ingest.CatalogOnline).Entries[0].Pool
 	next := snap
+	ch.Confirmation = fmt.Sprintf("0x%x", snap.Reference.Block.Number)
+	next.Reference.Block, err = s.adapters[ch.Key].Header(ctx, ch.Confirmation)
+	if err != nil {
+		t.Fatal(err)
+	}
 	next.Pools = append(append([]domain.Pool(nil), snap.Pools...), dynamic)
 	next.Reference.OnlineGeneration++
 	next.Reference.WriterEpoch++
@@ -263,6 +268,10 @@ func TestRuntimeSourcesFreezeCrossGenerationAndCurrentReader(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("scope gate deadlocked under owner lock")
+	}
+	// The committed dynamic scope can be served while catalog revalidation is pending.
+	if err = s.syncChain(ctx, ch); err != nil {
+		t.Fatal("same-head sync rejected the committed scope before catalog revalidation", err)
 	}
 	if err = s.tickRuntimeSources(ctx, ch); err != nil {
 		t.Fatal(err)

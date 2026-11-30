@@ -46,6 +46,7 @@ class FactoryCase:
     receipts_mode: str = 'bulk-auto'
     settlement_heads: tuple[int, int] | None = None
     cross_dex_sell_amount: int | None = None
+    expect_empty: bool = False
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -79,6 +80,15 @@ LFJ_POOL = dict(
         expected_token0_code_sha256='cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b',
         expected_token1_code_sha256='ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b',
         bin_step=20, token_policy='standard', max_bins=4096, max_steps=8192, parallel_bin_traversal=True,
+    ),
+)
+AVALANCHE_USDT_USDC = dict(
+    id='0x804226ca4edb38e7ef56d16d16e92dc3223347a0', protocol='uniswap-v3',
+    token0='0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7', token1=LFJ_POOL['token1'],
+    fee_numerator=100, fee_denominator=1000000,
+    v3=dict(
+        expected_factory=AVALANCHE_FACTORY, tick_word_radius=0, max_initialized_ticks=128, max_steps=256,
+        expected_code_sha256='5036bedd575ba1a1dcf52feb7bf803ccce33d7899d0686ede8b496278ac38795',
     ),
 )
 PANCAKE_V2_FACTORY = '0xca143ce32fe78f1f7019d7d551a6402fc5350c73'
@@ -316,6 +326,30 @@ CASES['bsc-v3'] = replace(
     new_token='0xaecd070d8d280d73f38e7bd3a0ec69f9b7afa67a',
     forward_amount='10109165993732991900', reverse_amount='357556270319612',
     admitted_pool_count=1, cross_dex_sell_amount=10**18,
+)
+
+
+CASES['avalanche-lfj-discovery'] = replace(
+    CASES['avalanche'],
+    sources=('https://avalanche-mainnet.gateway.tenderly.co', CASES['avalanche'].sources[1]),
+    creation_height=33319980, creation_hash='0x2a0334beb5d43fea716c12ba8a391cd4ba8a40780dfb05a17f010ac64d5f29ec',
+    probe_height=33319979, probe_hash='0x5525e434263eabaddaf8f7ad2e354ef77fb82ecafec92cd22cded7c5959b2bc3',
+    quote_height=33319980, quote_hash='0x2a0334beb5d43fea716c12ba8a391cd4ba8a40780dfb05a17f010ac64d5f29ec',
+    factory=dict(
+        address=LFJ_POOL['lfj']['expected_factory'], version='lfj-lb-v21', provenance_id='lfj-v21-avalanche-3e30fdae',
+        factory_code_sha256=LFJ_POOL['lfj']['expected_factory_code_sha256'],
+        pool_implementation='0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f',
+        pool_implementation_code_sha256='1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68',
+        since=33319980, max_steps=8192,
+        lfj=dict(max_bins=4096, bin_read_multicall=True, token_code_sha256={
+            '0x152b9d0fdc40c096757f570a51e494bd4b943e50': '04c21a87869e6bb763c7295c707de253b07065ff13d659aeff5df235b3c1147b',
+            AVALANCHE_USDT_USDC['token0']: 'f493237b9d26fcb9d47fc3685d30e1e17c8302b5d84071394e77642cfa14cfcb',
+        }),
+    ),
+    static_pool=AVALANCHE_USDT_USDC,
+    new_pool='0x5ff7173aaa1eb7384eb44f467aba5eadd9c2b0bc',
+    new_token='0x152b9d0fdc40c096757f570a51e494bd4b943e50',
+    forward_amount=None, reverse_amount=None, sell_amount='1000000', settlement_heads=None, expect_empty=True,
 )
 
 
@@ -770,13 +804,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         case = replace(case,
                        sources=('https://avalanche-mainnet.gateway.tenderly.co', case.sources[1]),
                        quote_height=33000000, quote_hash='0xbb88edda33c3cbb82b5e6d48b844ccd20e8ce80d854bcc7cf41279ebe103765f',
-                       static_pool=dict(
-                           id='0x804226ca4edb38e7ef56d16d16e92dc3223347a0', protocol='uniswap-v3',
-                           token0=case.base_token, token1=LFJ_POOL['token1'], fee_numerator=100,
-                           fee_denominator=1000000, v3=dict(
-                               expected_factory=AVALANCHE_FACTORY, tick_word_radius=0,
-                               max_initialized_ticks=128, max_steps=256,
-                               expected_code_sha256='5036bedd575ba1a1dcf52feb7bf803ccce33d7899d0686ede8b496278ac38795')))
+                       static_pool=AVALANCHE_USDT_USDC)
         pools.append(case.static_pool)
     else:
         case = replace(case, quote_height=LFJ_LIQUIDITY_BLOCK, quote_hash=LFJ_LIQUIDITY_HASH)
@@ -886,6 +914,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             ),
             pools=[case.static_pool],
         )]
+        if case.expect_empty:
+            parser_cfg['chains'][0]['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000,
+                                                      attempt_timeout_ms=5000)
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         initial = wait(owner, source_status, token, lambda state:
                        state.get('discovery', {}).get('baseline_boundary_height') == case.creation_height - 1)
@@ -921,13 +952,34 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             return next((chain for chain in state.get('chains', []) if chain['chainKey'] == case.chain), {})
 
         def ready_on_block(chain):
+            available_pool_ids = pool_ids - {case.new_pool} if case.expect_empty else pool_ids
             return (
                 chain.get('ready') and chain['snapshotRef']['block']['hash'] == case.quote_hash
-                and {pool['poolId'] for pool in chain['pools'] if pool['available']} == pool_ids
+                and {pool['poolId'] for pool in chain['pools']} == pool_ids
+                and {pool['poolId'] for pool in chain['pools'] if pool['available']} == available_pool_ids
             )
 
         options_url = router + '/v1/quote-options'
         options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
+        if case.expect_empty:
+            require(open_scope(options)['snapshotRef'] == ref, 'UNFUNDED_LFJ_SCOPE_CHANGED')
+            pool = next(pool for pool in open_scope(options)['pools'] if pool['poolId'] == case.new_pool)
+            require(pool['unavailableReason'] == 'LFJ_NO_REACHABLE_LIQUIDITY' and not pool['directions'],
+                    'UNFUNDED_LFJ_DIRECTIONS_EXPOSED')
+            rejected_quotes = []
+            for sell, buy in ((case.base_token, case.new_token), (case.new_token, case.base_token)):
+                absent_route = exact_in(router, token, case, sell, buy, case.sell_amount, 2)
+                require(absent_route['status'] == 404 and absent_route['body']['error'] == 'NO_ROUTE',
+                        'UNFUNDED_LFJ_QUOTED')
+                rejected_quotes.append(dict(sell_token=sell, buy_token=buy, response=absent_route))
+            qualified = wait(owner, source_status, token, lambda state:
+                             state.get('catalog', {}).get('ready') and state['catalog']['pool_count'] == 1
+                             and state['catalog']['fence']['Generation'] == ref['online_generation'],
+                             timeout=90)
+            report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
+                          rejected_quotes=rejected_quotes, qualified=qualified)
+            (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            return
         forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
         reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], reverse_amount)
         require(forward['snapshotRef'] == reverse['snapshotRef']
@@ -1014,6 +1066,8 @@ if __name__ == '__main__':
             args.error('--restart-owner requires a factory discovery case')
     else:
         case = CASES[opts.case]
+        if case.expect_empty and opts.restart_owner:
+            args.error('--restart-owner requires a funded factory discovery case')
     if opts.capture_directory is not None:
         output = opts.capture_directory.resolve()
         output.mkdir(mode=0o700)
