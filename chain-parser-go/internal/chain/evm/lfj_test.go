@@ -159,7 +159,8 @@ func lfjProvider(t *testing.T, data lfjReference, source lfjReferenceCase, bad s
 				}
 				selector := call["data"][:10]
 				args := call["data"][10:]
-				if bad == "missing-bin" && selector == singletonSelector("getNextNonEmptyBin(bool,uint24)") {
+				if (bad == "missing-bin" || bad == "partition" || bad == "partition-bad-link") &&
+					selector == singletonSelector("getNextNonEmptyBin(bool,uint24)") {
 					side, _ := new(big.Int).SetString(args[:64], 16)
 					id, _ := new(big.Int).SetString(args[64:], 16)
 					var next uint32
@@ -167,7 +168,7 @@ func lfjProvider(t *testing.T, data lfjReference, source lfjReferenceCase, bad s
 						next = 0xffffff
 					}
 					for i, bin := range state.Bins {
-						if i == 2 {
+						if bad == "missing-bin" && i == 2 {
 							continue
 						}
 						if side.Sign() == 0 && uint64(bin.ID) > id.Uint64() {
@@ -177,6 +178,9 @@ func lfjProvider(t *testing.T, data lfjReference, source lfjReferenceCase, bad s
 						if side.Sign() != 0 && uint64(bin.ID) < id.Uint64() {
 							next = bin.ID
 						}
+					}
+					if bad == "partition-bad-link" && side.Sign() != 0 && id.Uint64() == uint64(state.Bins[2].ID) {
+						next = state.Bins[0].ID
 					}
 					result = fmt.Sprintf("0x%064x", next)
 				} else {
@@ -249,6 +253,32 @@ func TestLfjMissingBinsUnsyncedTokensAndBadSourcesNeverPublish(t *testing.T) {
 			_, pools, e := a.ReadState(context.Background(), "latest", true)
 			if e == nil || len(pools) != 0 {
 				t.Fatal("unsafe LFJ source published", bad, e)
+			}
+		})
+	}
+}
+
+func TestLfjParallelTraversalMatchesOriginalAndRejectsBrokenLink(t *testing.T) {
+	data := lfjFixture(t)
+	c := data.Cases[0]
+	profile := *c.Config.Lfj
+	profile.ParallelBinTraversal = true
+	c.Config.Lfj = &profile
+	for _, mode := range []string{"partition", "partition-bad-link"} {
+		t.Run(mode, func(t *testing.T) {
+			server := lfjProvider(t, data, c, mode)
+			defer server.Close()
+			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20),
+				Chain: config.Chain{Key: c.Pool.ChainKey, Pools: []config.PoolConfig{c.Config}}}
+			_, pools, err := a.ReadState(context.Background(), "latest", true)
+			if mode == "partition-bad-link" {
+				if err == nil || err.Error() != "LFJ_TREE_REVERSE_LINK" || len(pools) != 0 {
+					t.Fatal("broken bin link published a pool", err)
+				}
+				return
+			}
+			if err != nil || len(pools) != 1 || !reflect.DeepEqual(pools[0], c.Pool) {
+				t.Fatal("parallel bin traversal differs from original pool", err)
 			}
 		})
 	}

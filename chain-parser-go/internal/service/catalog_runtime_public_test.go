@@ -22,6 +22,13 @@ type publicFactorySample struct {
 	tickSpacing               int32
 	poolCodeSHA256            string
 	poolProtocol              string
+	liquidity                 *publicLfjLiquidity
+}
+
+type publicLfjLiquidity struct {
+	height   uint64
+	hash     string
+	reserves [2]domain.Amount
 }
 
 func TestPublicEthereumFactoryAdmission(t *testing.T) {
@@ -192,6 +199,10 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 			tx:    "0xa3ee4c5539a0396e10c75cc0f96188e246f6e93bd77b36b5226d342966d78d39",
 			pool:  "0xd446eb1660f766d533beceef890df7a69d26f7d1", poolProtocol: domain.LfjProtocol,
 			poolCodeSHA256: "ef6b43510eae22a8ae8f947b74c81fe5ce9700f8ccdf3aa279e8a41f0c49afbe",
+			liquidity: &publicLfjLiquidity{
+				height: 29155735, hash: "0x280da44631e42c808643ce14a6e3fef90571dc942ea5531219aa0debfd8ad24a",
+				reserves: [2]domain.Amount{"35346534653465345948", "2799999965"},
+			},
 		}})
 }
 
@@ -203,14 +214,15 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 			fence := CatalogFence{1, 1, 1, 1}
 			namespace := ingest.CatalogOnline
 			var firstAdmission [3]string
+			var firstLiquidityDigest string
 			for _, endpoint := range endpoints {
 				t.Run(endpoint, func(t *testing.T) {
 					var restartDelay time.Duration
 					catalogTimeout, runTimeout := 30*time.Second, 2*time.Minute
 					rpcTimeout := 10 * time.Second
 					if sample.deployment.Lfj != nil {
-						catalogTimeout, runTimeout = 2*time.Minute, 6*time.Minute
-						rpcTimeout = 30 * time.Second
+						catalogTimeout, runTimeout = 4*time.Minute, 10*time.Minute
+						rpcTimeout = 3 * time.Minute
 					}
 					if endpoint == "optimism.drpc.org" {
 						// Immediate restart validation returns HTTP 429 on this public endpoint.
@@ -338,6 +350,41 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 						t.Fatalf("replayed admission differs: %+v", replayed)
 					}
 					t.Logf("pool=%s state=%s runtime=%s raw=%s", sample.pool, binding[1], binding[2], candidate.Raw.Digest)
+					if liquid := sample.liquidity; liquid != nil {
+						later := ingest.CatalogAnchor{Chain: chain, Height: liquid.height, Hash: liquid.hash, Generation: 2}
+						laterFence := fence
+						laterFence.Generation = later.Generation
+						if err := restored.Revalidate(ctx, later, laterFence); err != nil {
+							t.Fatal("revalidate after liquidity:", err)
+						}
+						next := restored.CatalogSnapshot(namespace)
+						if !next.Ready || next.Anchor != later || next.Fence != laterFence || len(next.Entries) != 1 {
+							t.Fatal("liquid pool missing from current catalog:", next.LastError)
+						}
+						entry := next.Entries[0]
+						state := entry.Pool.Lfj
+						if entry.Admission.Candidate != candidate || entry.Admission.At != later ||
+							entry.Admission.StateDigest == binding[1] || state == nil || state.BlockHash != later.Hash ||
+							len(state.Bins) == 0 {
+							t.Fatal("liquid admission failed to refresh at the current anchor")
+						}
+						rawReserves := [2]domain.Amount{state.RawReserve0, state.RawReserve1}
+						protocolFees := [2]domain.Amount{state.ProtocolFees0, state.ProtocolFees1}
+						for i, reserve := range rawReserves {
+							net := reserve.Big()
+							net.Sub(net, protocolFees[i].Big())
+							if net.String() != string(liquid.reserves[i]) {
+								t.Fatalf("liquid token %d reserve = %s, want %s after fees", i, net, liquid.reserves[i])
+							}
+						}
+						digest := entry.Admission.StateDigest
+						if firstLiquidityDigest == "" {
+							firstLiquidityDigest = digest
+						} else if digest != firstLiquidityDigest {
+							t.Fatalf("liquid state digest = %s, want %s", digest, firstLiquidityDigest)
+						}
+						t.Logf("liquid pool=%s block=%d bins=%d state=%s", sample.pool, liquid.height, len(state.Bins), digest)
+					}
 				})
 			}
 		})

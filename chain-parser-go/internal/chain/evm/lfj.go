@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync/atomic"
+
+	"golang.org/x/sync/errgroup"
+
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
@@ -51,7 +55,6 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 		}
 		return wordUint(raw, bits)
 	}
-	word := func(value uint64) string { return fmt.Sprintf("%064x", value) }
 	addressWord := func(address string) string { return strings.Repeat("0", 24) + address[2:] }
 	readSlot := func(index uint64) (domain.Amount, error) {
 		var text string
@@ -177,44 +180,9 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 			return fail("LFJ_UNSYNCED_TOKEN_BALANCE")
 		}
 	}
-	var cursor uint64
-	for {
-		id, e := scalar(p.ID, "getNextNonEmptyBin(bool,uint24)", word(0)+word(cursor), 24)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		next := id.Uint64()
-		if next == 0 {
-			break
-		}
-		if next <= cursor || next >= 0xffffff || len(state.Bins) >= int(v.MaxBins) {
-			return fail("LFJ_TREE_BUDGET_OR_ORDER")
-		}
-		reverse, e := scalar(p.ID, "getNextNonEmptyBin(bool,uint24)", word(1)+word(next), 24)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		if reverse.Uint64() != cursor && !(cursor == 0 && reverse.Uint64() == 0xffffff) {
-			return fail("LFJ_TREE_REVERSE_LINK")
-		}
-		data, e := call(p.ID, "getBin(uint24)", word(next), 2)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		x, e := wordUint(data[:32], 128)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		y, e := wordUint(data[32:], 128)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		supply, e := scalar(p.ID, "totalSupply(uint256)", word(next), 256)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		state.Bins = append(state.Bins, domain.LfjBin{ID: uint32(next), Reserve0: domain.Amount(x.String()), Reserve1: domain.Amount(y.String()), TotalShares: domain.Amount(supply.String())})
-		cursor = next
+	state.Bins, e = a.readLfjBins(ctx, p.ID, anchor, int(v.MaxBins), v.ParallelBinTraversal)
+	if e != nil {
+		return domain.Pool{}, e
 	}
 	oracle := domain.LfjField(parameters, 216, 16)
 	if oracle != 0 {
@@ -238,4 +206,135 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	}
 	pool := domain.Pool{Lfj: state, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: domain.LfjProtocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: 0, FeeDenominator: 1000000000000000000, AdapterVersion: domain.LfjAdapter, TokenBehavior: "standard"}
 	return pool, pool.Validate()
+}
+
+func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[string]any, limit int, parallel bool) ([]domain.LfjBin, error) {
+	const lastID = 0xffffff
+	nextSelector := singletonSelector("getNextNonEmptyBin(bool,uint24)")
+	binSelector := singletonSelector("getBin(uint24)")
+	supplySelector := singletonSelector("totalSupply(uint256)")
+	readLink := func(requests context.Context, side, id uint64) (uint64, error) {
+		reply, err := a.stableCall(requests, pool, fmt.Sprintf("%s%064x%064x", nextSelector, side, id), anchor, 1)
+		if err != nil {
+			return 0, err
+		}
+		link, err := wordUint(reply, 24)
+		if err != nil {
+			return 0, err
+		}
+		return link.Uint64(), nil
+	}
+	segments := []struct{ start, end uint64 }{{1, lastID}}
+	if parallel {
+		first, err := readLink(ctx, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		if first == 0 {
+			return []domain.LfjBin{}, nil
+		}
+		last, err := readLink(ctx, 1, lastID)
+		if err != nil {
+			return nil, err
+		}
+		if first > last || last >= lastID {
+			return nil, errors.New("LFJ_TREE_BUDGET_OR_ORDER")
+		}
+		segments = segments[:0]
+		width := (last - first + 4) / 4
+		for start := first; start <= last; start += width {
+			segments = append(segments, struct{ start, end uint64 }{start, min(start+width, last+1)})
+		}
+	}
+
+	type observation struct {
+		bin      domain.LfjBin
+		previous uint64
+	}
+	observations := make([][]*observation, len(segments))
+	var count atomic.Int32
+	group, requests := errgroup.WithContext(ctx)
+	// Reserve all traversal slots so reading details cannot block another segment.
+	group.SetLimit(len(segments) + 4)
+	for index, segment := range segments {
+		group.Go(func() error {
+			cursor := segment.start - 1
+			for {
+				next, err := readLink(requests, 0, cursor)
+				if err != nil {
+					return err
+				}
+				if next == 0 {
+					break
+				}
+				if next <= cursor || next >= lastID {
+					return errors.New("LFJ_TREE_BUDGET_OR_ORDER")
+				}
+				if next >= segment.end {
+					if index == len(segments)-1 {
+						return errors.New("LFJ_TREE_BUDGET_OR_ORDER")
+					}
+					break
+				}
+				if count.Add(1) > int32(limit) {
+					return errors.New("LFJ_TREE_BUDGET_OR_ORDER")
+				}
+				cursor = next
+				observed := &observation{}
+				observations[index] = append(observations[index], observed)
+				group.Go(func() error {
+					reverse, err := readLink(requests, 1, next)
+					if err != nil {
+						return err
+					}
+					word := fmt.Sprintf("%064x", next)
+					reserves, err := a.stableCall(requests, pool, binSelector+word, anchor, 2)
+					if err != nil {
+						return err
+					}
+					x, err := wordUint(reserves[:32], 128)
+					if err != nil {
+						return err
+					}
+					y, err := wordUint(reserves[32:], 128)
+					if err != nil {
+						return err
+					}
+					supply, err := a.stableCall(requests, pool, supplySelector+word, anchor, 1)
+					if err != nil {
+						return err
+					}
+					shares, err := wordUint(supply, 256)
+					if err != nil {
+						return err
+					}
+					observed.previous = reverse
+					observed.bin = domain.LfjBin{
+						ID: uint32(next), Reserve0: domain.Amount(x.String()), Reserve1: domain.Amount(y.String()),
+						TotalShares: domain.Amount(shares.String()),
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	bins := make([]domain.LfjBin, 0, count.Load())
+	var previous uint64
+	for _, segment := range observations {
+		for _, item := range segment {
+			if item.previous != previous && !(previous == 0 && item.previous == lastID) {
+				return nil, errors.New("LFJ_TREE_REVERSE_LINK")
+			}
+			bins = append(bins, item.bin)
+			previous = uint64(item.bin.ID)
+		}
+	}
+	if parallel && (len(bins) == 0 || uint64(bins[0].ID) != segments[0].start || previous+1 != segments[len(segments)-1].end) {
+		return nil, errors.New("LFJ_TREE_BUDGET_OR_ORDER")
+	}
+	return bins, nil
 }

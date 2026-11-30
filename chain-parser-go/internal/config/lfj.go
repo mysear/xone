@@ -52,11 +52,13 @@ func (s FactoryDeployment) LfjPool(id, tokenX, tokenY string, binStep uint32) (P
 			ExpectedFactory:                  s.Address, ExpectedFactoryCodeSHA256: s.FactoryCodeSHA256,
 			ExpectedToken0CodeSHA256: d.TokenCodeSHA256[tokenX], ExpectedToken1CodeSHA256: d.TokenCodeSHA256[tokenY],
 			BinStep: binStep, TokenPolicy: "standard", MaxBins: d.MaxBins, MaxSteps: s.MaxSteps,
+			ParallelBinTraversal: true,
 		}}
 	return pool, pool.validateLfj("evm:43114")
 }
 
 type LfjConfig struct {
+	ParallelBinTraversal             bool   `json:"parallel_bin_traversal,omitempty"`
 	ExpectedCodeSHA256               string `json:"expected_code_sha256"`
 	ExpectedImplementation           string `json:"expected_implementation"`
 	ExpectedImplementationCodeSHA256 string `json:"expected_implementation_code_sha256"`
