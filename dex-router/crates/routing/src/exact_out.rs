@@ -365,13 +365,17 @@ pub fn evaluate_path_context(
     } else {
         false
     };
+    let solana_concentrated = |protocol: &str| {
+        xone_protocol_math::orca::supports_profile(protocol)
+            || xone_protocol_math::raydium_clmm::supports_profile(protocol)
+    };
     let mixed_solana_estimate = funds.is_none()
         && chain.is_some_and(|key| key.starts_with("solana:"))
         && matches!(edges, [first, last] if
             (first.protocol == xone_domain::raydium::PROFILE
-                && xone_protocol_math::orca::supports_profile(&last.protocol))
+                && solana_concentrated(&last.protocol))
             || (last.protocol == xone_domain::raydium::PROFILE
-                && xone_protocol_math::orca::supports_profile(&first.protocol)));
+                && solana_concentrated(&first.protocol)));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -413,8 +417,7 @@ pub fn evaluate_path_context(
         ) || curve_single_pool
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
-            || xone_protocol_math::raydium_clmm::supports_profile(&pool.protocol)
-            || xone_protocol_math::orca::supports_profile(&pool.protocol) && !mixed_solana_estimate
+            || solana_concentrated(&pool.protocol) && !mixed_solana_estimate
             || matches!(
                 pool.protocol.as_str(),
                 xone_domain::pancake_bsc_lm::PROFILE

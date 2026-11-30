@@ -515,7 +515,7 @@ def same_binary_freeze(records):
 def live_pool_configs(fixtures, endpoint, *, cross_dex=False):
     pools = [pool_config(fixture) for fixture in fixtures]
     if cross_dex:
-        # This Raydium CPMM pool connects USDT to the Orca WSOL/USDC pool.
+        # This Raydium CPMM pool connects USDT to the WSOL/USDC pool.
         pools[0].update(id='AddZXoGEs6pR6bgp51vjNasKN8jFnizsu6j5P3PSphqk',
                         token1='Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB')
     read = rpc_read(endpoint, 'getMultipleAccounts', [
@@ -621,9 +621,9 @@ def live_block_witness(snapshot, endpoint):
     return {'slot': slot, 'hash': witness['blockhash'], 'parent_slot': witness['parentSlot']}
 
 
-def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=False,
+def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    restart_parser=False, witness_endpoint=None):
-    labels = ('cpmm', 'orca') if cross_dex else SPECS
+    labels = ('cpmm', cross_dex) if cross_dex else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
     pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex)
@@ -727,7 +727,8 @@ def main():
     run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
-    live.add_argument('--cross-dex', action='store_true', help='verify Raydium and Orca two-hop routing on mainnet')
+    live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm'),
+                      help='verify two-hop routing through Raydium CPMM and an Orca or Raydium CLMM pool')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for both finalized block headers')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
