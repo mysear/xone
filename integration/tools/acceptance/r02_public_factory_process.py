@@ -854,6 +854,15 @@ def volatile_required_input(call, pool, output, sell):
     return gross
 
 
+def v3_direct_amounts(case, quoter):
+    sell, buy = case.base_token, case.new_token
+    forward = quoter(int(case.sell_amount), sell, buy)
+    reverse = quoter(forward, buy, sell)
+    exact_out = (quoter(forward, sell, buy, exact_out=True),
+                 quoter(reverse, buy, sell, exact_out=True))
+    return str(forward), str(reverse), exact_out
+
+
 def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     quote_tag = hex(case.quote_height)
     quoter, _ = V3_QUOTERS[case.chain]
@@ -929,10 +938,12 @@ def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     reverse_required = static_in(reverse_target, case.base_token, reverse_mid)
     forward_in = static_in(forward_required, static_token, case.cross_dex_sell_amount)
     reverse_in = uni(reverse_required, case.new_token, case.base_token, exact_out=True)
+    direct = v3_direct_amounts(case, uni)
     check_block()
     return (
         ((forward_mid, forward_target), (reverse_mid, reverse_target)),
         ((forward_target, forward_in, forward_required), (reverse_target, reverse_in, reverse_required)),
+        direct,
     )
 
 
@@ -973,14 +984,6 @@ def pancake_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     require(0 < fee < 1_000_000, 'PANCAKE_V3_QUOTER_FEE')
     require(call(case.factory['address'], f'0x1698ee82{case.base_token[2:]:0>64}{case.new_token[2:]:0>64}{fee:064x}')
             == '0x' + case.new_pool[2:].zfill(64), 'PANCAKE_V3_QUOTER_POOL')
-    direct_forward = v3(int(case.sell_amount), case.base_token, case.new_token)
-    direct_reverse = v3(direct_forward, case.new_token, case.base_token)
-    direct_exact_out = (
-        v3(direct_forward, case.base_token, case.new_token, exact_out=True),
-        v3(direct_reverse, case.new_token, case.base_token, exact_out=True),
-    )
-    if case.quote_height == case.creation_height:
-        require(direct_forward == int(reverse_input), 'PANCAKE_V3_DIRECT_QUOTE_OUT')
     forward_mid = v2(case.cross_dex_sell_amount, static_token, case.base_token)
     reverse_mid = v3(int(reverse_input), case.new_token, case.base_token)
     forward_target = v3(forward_mid, case.base_token, case.new_token)
@@ -989,11 +992,12 @@ def pancake_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     reverse_required = v2(reverse_target, case.base_token, static_token, exact_out=True)
     forward_in = v2(forward_required, static_token, case.base_token, exact_out=True)
     reverse_in = v3(reverse_required, case.new_token, case.base_token, exact_out=True)
+    direct = v3_direct_amounts(case, v3)
     check_block()
     return (
         ((forward_mid, forward_target), (reverse_mid, reverse_target)),
         ((forward_target, forward_in, forward_required), (reverse_target, reverse_in, reverse_required)),
-        (str(direct_forward), str(direct_reverse), direct_exact_out),
+        direct,
     )
 
 
@@ -1277,6 +1281,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         static_token = (pair - {case.base_token}).pop()
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     reference_sources = quote_sources or case.sources
+    exact_out = None
     stable_reference = None
     stable_successors = {}
     if uses_stable_curve(case.static_pool):
@@ -1310,17 +1315,18 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         def mixed_reference(block_case, endpoint):
             return reference(block_case, endpoint, static_token, reverse_input)
 
-        mixed, mixed_exact_out, *direct = checked_reference(case, reference_sources, mixed_reference)
-        if direct:
-            forward_amount, reverse_amount, exact_out = direct[0]
+        mixed, mixed_exact_out, (direct_forward, direct_reverse, exact_out) = checked_reference(
+            case, reference_sources, mixed_reference,
+        )
+        require((direct_forward, direct_reverse) == (forward_amount, reverse_amount),
+                'FACTORY_PINNED_V3_QUOTE_CHANGED')
         for height, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
             successor = replace(case, quote_height=height, quote_hash=block_hash)
-            exact_in_amounts, exact_out_amounts, *direct = checked_reference(
+            exact_in_amounts, exact_out_amounts, direct = checked_reference(
                 successor, reference_sources, mixed_reference,
             )
             successors.append((successor, reverse_input, exact_in_amounts, exact_out_amounts))
-            if direct:
-                successor_direct[height] = direct[0]
+            successor_direct[height] = direct
     else:
         mixed = None
     if stable_reference is not None:
@@ -1537,7 +1543,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['stable_pool_quotes'] = check_stable_pool_quotes(
                 router, token, case, forward['snapshotRef'], stable_reference,
             )
-        if slipstream or pancake:
+        if exact_out is not None:
             report['exact_out'] = check_direct_exact_out(
                 router, token, case, forward['snapshotRef'], forward_amount, reverse_amount, exact_out,
             )
@@ -1560,7 +1566,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             require(restored['snapshotRef'] == restored_reverse['snapshotRef'] == current,
                     'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
             report['restart'] = dict(recovery, forward=restored, reverse=restored_reverse)
-            if slipstream or pancake:
+            if exact_out is not None:
                 report['restart']['exact_out'] = check_direct_exact_out(
                     router, token, case, current, forward_amount, reverse_amount, exact_out,
                 )

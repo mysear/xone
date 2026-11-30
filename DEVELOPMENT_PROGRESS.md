@@ -154,6 +154,8 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 ### 首批链迭代目标
 
+Ethereum `26514150–26514151`、Arbitrum One `527279495–527279496`、Polygon PoS `98088500–98088501`、OP Mainnet `160079822–160079823` 和 Base `63467858–63467859` 均通过 Uniswap V3 单池双向报价复验。五条链从同一状态库重启后，在两个连续子块共校验 40 份免地址 ExactIn 和 ExactOut。每份报价匹配两家 RPC 的同块 QuoterV2，核对动态发现的池、报价快照和逐块递增的 journal 游标。原两跳报价和 Pancake V3 重启回归通过，另有 28 项 Python 窗口测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 1. 补齐真实数据和状态证明。Solana 使用同一源的 Yellowstone 完整区块与账户流和 RPC，复验原生冻结 Bank 与断线补洞。EVM 恢复 R01／R03 原索引及 Avalanche 原封存输入，补齐 BSC Pancake V3 LM 切换前后两个固定高度的账户和存储证明。
 2. 按首批链配置逐链、逐协议版本复验连续解析。核对区块与回执、状态更新、动态池发现和多 DEX 入图，覆盖分叉撤回、缺块和独立故障域的恢复。报价在状态不足时暂停，在补齐后恢复。
 3. 用常规 Parser、Router 和前端复验各版本的免地址正反向 ExactIn、适配器声明的 ExactOut、实际候选池、可用跳数和取整。金额与固定块的原协议结果逐项核对。完成本阶段后进入下单验收。
