@@ -42,6 +42,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
     matches!(
         protocol,
         v2_swap::PROFILE
+            | "pancake-v2"
             | xone_domain::raydium::PROFILE
             | xone_domain::pancake_bsc_lm::PROFILE
             | xone_domain::pancake_lm::PROFILE
@@ -92,6 +93,9 @@ pub fn quote_exact_out_for_origin(
 /// Fixed original Router02 execution template with standard external funding.
 /// Other protocols and Token behaviors need their own independent interface.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
+    if pool.protocol == "pancake-v2" {
+        return pancake_v2_exact_out(pool, output, zero);
+    }
     if pool.protocol == xone_domain::infinity_bin::PROFILE {
         let q = crate::infinity_bin_online::quote_exact_out(pool, output, zero)?;
         return Ok(ExactOutSwap {
@@ -276,6 +280,47 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
         amount_in: settled.consumed_in,
         amount_out: settled.amount_out,
         next_pool: settled.next_pool,
+    })
+}
+
+fn pancake_v2_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
+    pool.validate()?;
+    if pool.token_behavior != "standard" {
+        return Err(err("TOKEN_BEHAVIOR_UNSUPPORTED"));
+    }
+    if output == &Amount::zero() {
+        return Err(err("EXACT_OUT_ZERO_OUTPUT"));
+    }
+    let (reserve_in, reserve_out) = if zero {
+        (&pool.reserve0.0, &pool.reserve1.0)
+    } else {
+        (&pool.reserve1.0, &pool.reserve0.0)
+    };
+    if reserve_in.bits() == 0 || &output.0 >= reserve_out {
+        return Err(err("EXACT_OUT_LIQUIDITY_BOUND"));
+    }
+    if reserve_in.bits() > 112 || reserve_out.bits() > 112 {
+        return Err(err("V2_RESERVE_OVERFLOW"));
+    }
+    let numerator = reserve_in * &output.0 * pool.fee_denominator;
+    let denominator = (reserve_out - &output.0) * (pool.fee_denominator - pool.fee_numerator);
+    let amount_in = Amount::checked(numerator / denominator + 1u8)?;
+    let next_in = reserve_in + &amount_in.0;
+    if next_in.bits() > 112 {
+        return Err(err("V2_RESERVE_OVERFLOW"));
+    }
+    let next_in = Amount::checked(next_in)?;
+    let next_out = Amount::checked(reserve_out - &output.0)?;
+    let mut next_pool = pool.clone();
+    (next_pool.reserve0, next_pool.reserve1) = if zero {
+        (next_in, next_out)
+    } else {
+        (next_out, next_in)
+    };
+    Ok(ExactOutSwap {
+        amount_in,
+        amount_out: output.clone(),
+        next_pool,
     })
 }
 

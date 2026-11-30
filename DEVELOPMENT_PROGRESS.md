@@ -28,9 +28,11 @@ BNB Smart Chain 新增 Fermi 时代的离线 Parlia 验证入口。从通过公�
 
 BSC 留存窗口回放可选择要求 Parlia 签名最终性。以三家公开 RPC 交叉核对的 `136526000` 为锚，验证 1,997 个连续 header 和 994 份聚合签名，最终化到 `136527994`。Go Parser 用同一条已验证链核对 `136527986–136527990` 中的基线和每个提交的区块哈希，重建 4 个 journal 提交。篡改锚哈希时，回放在读取区块前退出。 [留存窗口回放](integration/tools/acceptance/public_evm_window.py)
 
-BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136530650` 各连续发布 4 个提交。正常 Router 消费 Go Parser 的 HTTP journal，在末块返回 USDT 与 WBNB 的双向免地址固定输入报价。报价绑定同一快照，用第二来源核对储备，再按协议整数公式核对金额。第一个窗口保留数据的离线复验报告逐字节相同。PancakeSwap V2 固定输出仍待接入报价数学。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
+BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136530650` 各连续发布 4 个提交。正常 Router 消费 Go Parser 的 HTTP journal，在末块返回 USDT 与 WBNB 的双向免地址固定输入报价。报价绑定同一快照，用第二来源核对储备，再按协议整数公式核对金额。第一个窗口保留数据的离线复验报告逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
+
+PancakeSwap V2 支持双向免地址固定输出，按 25/10,000 费率和原合约的整数取整计算。在 BSC `136531065` 用 NodeReal 和 Defibit 读取同一块哈希下的储备和原 Router `getAmountsIn`，两组结果纳入 Rust 回归。正常进程在 `136531792–136531796` 发布 4 个连续提交，末块的双向固定输入、固定输出均复核通过。优化模式离线输出逐字节一致。 [固定块路由回归](dex-router/crates/routing/tests/exact_out.rs) · [连续窗口](integration/tools/acceptance/public_evm_window.py)
 
 按 R01–R04 逐项完成真实状态校验、连续解析、池发现和恢复，再通过正常 Parser → Router → 前端验证池列表、正反向 ExactIn、适配器声明的 ExactOut、可用跳数和金额取整。每个组合使用真实或归档输入核对原协议结果，并验证数据缺失时暂停报价、补齐后恢复。下单验收单独跟踪。[采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 

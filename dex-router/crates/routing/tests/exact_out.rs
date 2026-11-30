@@ -30,6 +30,75 @@ fn edges(pools: &[Pool], tokens: &[serde_json::Value]) -> Vec<Edge> {
         })
         .collect()
 }
+
+#[test]
+fn pancake_v2_estimates_match_router_at_bsc_136531065() {
+    let fixture = data();
+    let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();
+    pool.chain_key = "evm:56".into();
+    pool.pool_id = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae".into();
+    pool.token0 = "0x55d398326f99059ff775485246999027b3197955".into();
+    pool.token1 = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c".into();
+    pool.protocol = "pancake-v2".into();
+    pool.adapter_version = "pancake-v2/core-1".into();
+    pool.fee_numerator = 25;
+    pool.fee_denominator = 10_000;
+    pool.reserve0 = "8358429873201090305211044".parse().unwrap();
+    pool.reserve1 = "15080309796248143580983".parse().unwrap();
+    let identity = pool.v2.as_mut().unwrap();
+    identity.swap = None;
+    identity.factory = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73".into();
+    identity.code_sha256 =
+        "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7".into();
+
+    let target: Amount = "1000000000000000000".parse().unwrap();
+    let state = BTreeMap::from([(pool.pool_id.clone(), pool.clone())]);
+    let funds = Funds {
+        sender: fixture["context"]["sender"].as_str().unwrap(),
+        recipient: fixture["context"]["recipient"].as_str().unwrap(),
+    };
+    for (tokens, expected) in [
+        ([&pool.token0, &pool.token1], "555687125751832824727"),
+        ([&pool.token1, &pool.token0], "1808725693337807"),
+    ] {
+        let path = edges(
+            std::slice::from_ref(&pool),
+            &tokens.map(|token| serde_json::json!(token)),
+        );
+        let mut trial = state.clone();
+        let quote =
+            xone_routing::exact_out::evaluate_path_context(&mut trial, &path, &target, None)
+                .unwrap();
+        assert_eq!(quote.amount_in.to_string(), expected);
+        assert_eq!(quote.amount_out, target);
+        let (old_in, old_out, new_in, new_out) = if path[0].zero_for_one {
+            (
+                &pool.reserve0,
+                &pool.reserve1,
+                &trial[&pool.pool_id].reserve0,
+                &trial[&pool.pool_id].reserve1,
+            )
+        } else {
+            (
+                &pool.reserve1,
+                &pool.reserve0,
+                &trial[&pool.pool_id].reserve1,
+                &trial[&pool.pool_id].reserve0,
+            )
+        };
+        assert_eq!(new_in.0, &old_in.0 + &quote.amount_in.0);
+        assert_eq!(new_out.0, &old_out.0 - &target.0);
+        let mut trial = state.clone();
+        assert_eq!(
+            xone_routing::exact_out::evaluate_path(&mut trial, &path, &target, funds)
+                .unwrap_err()
+                .0,
+            "EXACT_OUT_PROTOCOL_UNSUPPORTED"
+        );
+        assert_eq!(trial, state);
+    }
+}
+
 #[test]
 fn reverse_targets_then_forward_state_replay_match_every_original_router_path() {
     let f = data();

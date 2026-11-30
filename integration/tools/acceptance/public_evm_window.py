@@ -354,20 +354,20 @@ def parser_log_tail(log):
     return log.read(2048).decode(errors='replace')
 
 
-def quote_requests(target):
+def quote_requests(target, *, exact_out=True):
     pool = target['public_pool_probe']
     for sell, buy in ((pool['token0'], pool['token1']), (pool['token1'], pool['token0'])):
         base = dict(chainKey=target['chain_key'], sellToken=sell, buyToken=buy, verification='FAST', slippageBps=50)
         yield dict(base, kind='EXACT_IN', sellAmount=str(10**18))
-        if pool['protocol'] == 'uniswap-v2-complete':
+        if exact_out:
             yield dict(base, kind='EXACT_OUT', buyAmount=str(10**18), maxSellAmount=str(10**30))
 
 
-def verify_quotes(target, record, quotes):
+def verify_quotes(target, record, quotes, *, exact_out=True):
     probe = target['public_pool_probe']
     pool, = record['pools']
     require(pool['pool_id'] == probe['pool'], 'PUBLIC_WINDOW_QUOTE_POOL')
-    requests = list(quote_requests(target))
+    requests = list(quote_requests(target, exact_out=exact_out))
     require(len(quotes) == len(requests), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
     scale = probe['fee_denominator']
     fee_factor = scale - probe['fee_numerator']
@@ -804,12 +804,14 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         target = dict(chain_key=chain['key'], public_pool_probe=probe)
         quotes = online['quotes']
         require(isinstance(quotes, list), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
-        verify_quotes(target, online['records'][-1], quotes)
+        # BSC captures made before the ExactOut adapter covered ExactIn only.
+        exact_out = pool['protocol'] != 'pancake-v2' or len(quotes) != 2
+        verify_quotes(target, online['records'][-1], quotes, exact_out=exact_out)
         result['quote_checks'] = [
             dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
                  sell_amount=quote.get('requiredSellAmount', quote.get('consumedIn')),
                  sell_token=request['sellToken'], buy_token=request['buyToken'])
-            for request, quote in zip(quote_requests(target), quotes)
+            for request, quote in zip(quote_requests(target, exact_out=exact_out), quotes)
         ]
     return result
 

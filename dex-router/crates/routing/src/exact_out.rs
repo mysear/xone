@@ -343,6 +343,9 @@ pub fn evaluate_path_context(
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
+        if pool.protocol == "pancake-v2" && funds.is_some() {
+            return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
+        }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
         let curve_single_pool = curve
             && (funds.is_some()
@@ -596,7 +599,9 @@ pub fn search(
     }
     let mut excluded = xone_domain::unavailable_pool_reasons(pools.iter())?;
     for p in pools {
-        if !xone_protocol_math::exact_out::supports_protocol(&p.protocol) {
+        if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
+            || p.protocol == "pancake-v2" && funds.is_some()
+        {
             excluded
                 .entry(p.pool_id.clone())
                 .or_insert_with(|| "EXACT_OUT_PROTOCOL_UNSUPPORTED".into());
