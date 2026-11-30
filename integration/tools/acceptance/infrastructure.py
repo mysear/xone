@@ -57,6 +57,7 @@ class Infrastructure:
         self.log = None
         self.pg_started = False
         self.pg_container = None
+        self.pulled_images = {}
         self.env = dict(
             os.environ,
             JAVA_HOME=KAFKA_JAVA_HOME,
@@ -71,6 +72,34 @@ class Infrastructure:
         kwargs.setdefault("timeout", 60)
         return command(["docker", *args], **kwargs)
 
+    def image_id(self, image):
+        try:
+            return self.docker(["image", "inspect", image, "--format", "{{.Id}}"]).strip()
+        except subprocess.CalledProcessError as error:
+            if "No such image" in error.stdout or "No such object" in error.stdout:
+                return None
+            raise
+
+    def prepare_image(self, image):
+        original = self.image_id(image)
+        if original is not None:
+            return original
+        try:
+            self.docker(["pull", image], timeout=180)
+        finally:
+            pulled = self.image_id(image)
+            if pulled is not None:
+                self.pulled_images[image] = pulled
+        if pulled is None:
+            raise RuntimeError(f"Docker pull produced no local image for {image}")
+        return pulled
+
+    def remove_pulled_image(self, image, image_id):
+        if self.image_id(image) != image_id:
+            return
+        if not self.docker(["ps", "-aq", "--filter", f"ancestor={image_id}"]).strip():
+            self.docker(["image", "rm", image])
+
     def wait_port(self, number, timeout=45):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -84,13 +113,14 @@ class Infrastructure:
     def start_postgres_docker(self):
         data = self.path / "pgdata"
         data.mkdir()
+        image = self.prepare_image(POSTGRES_IMAGE)
         self.pg_container = f"{self.path.name}-pg"
         self.docker([
-            "run", "--rm", "-d", "--name", self.pg_container,
+            "run", "--pull=never", "--rm", "-d", "--name", self.pg_container,
             "-p", f"127.0.0.1:{self.pgport}:5432",
             "-e", "POSTGRES_USER=xone_test", "-e", "POSTGRES_PASSWORD=xone_test",
             "-e", "POSTGRES_DB=postgres", "-v", f"{data}:/var/lib/postgresql/data",
-            POSTGRES_IMAGE,
+            image,
         ])
         self.wait_port(self.pgport)
         self.dsn = f"postgresql://xone_test:xone_test@127.0.0.1:{self.pgport}/postgres?sslmode=disable"
@@ -112,6 +142,7 @@ class Infrastructure:
                 time.sleep(0.5)
 
     def start_kafka_docker(self):
+        image = self.prepare_image(KAFKA_IMAGE)
         self.kafka_container = f"{self.path.name}-kafka"
         network = []
         internal = "localhost"
@@ -119,7 +150,7 @@ class Infrastructure:
             network = ["--network", self.kafka_network, "--network-alias", "recovery-kafka"]
             internal = "recovery-kafka"
         self.docker([
-            "run", "--rm", "-d", "--name", self.kafka_container,
+            "run", "--pull=never", "--rm", "-d", "--name", self.kafka_container,
             *network,
             "-p", f"127.0.0.1:{self.kafka_port}:9094",
             "-e", f"KAFKA_HEAP_OPTS={KAFKA_BROKER_HEAP}",
@@ -136,7 +167,7 @@ class Infrastructure:
             "-e", "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
             "-e", "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1",
             "-e", "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
-            KAFKA_IMAGE,
+            image,
         ])
         self.wait_port(self.kafka_port)
         self.broker = f"127.0.0.1:{self.kafka_port}"
@@ -245,6 +276,8 @@ log.retention.hours=1
         if not self.path.exists():
             return
         with ExitStack() as cleanup:
+            for image, image_id in self.pulled_images.items():
+                cleanup.callback(self.remove_pulled_image, image, image_id)
             if self.pg_started:
                 cleanup.callback(self.stop_native_postgres)
             if self.pg_container:
