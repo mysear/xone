@@ -47,6 +47,18 @@ export function routeView(route) {
     output: route.amount_out ?? route.amountOut ?? path.amount_out ?? '—',
   };
 }
+export function estimateCandidatePools(quote, chain) {
+  const ids = quote?.quality?.candidatePoolIds;
+  if (!Array.isArray(ids) || !ids.length) return [];
+  const byId = new Map((chain?.pools || []).map(pool => [pool.poolId, pool.protocol]));
+  const grouped = new Map();
+  for (const id of new Set(ids)) {
+    const protocol = byId.get(id);
+    if (!protocol) continue;
+    grouped.set(protocol, (grouped.get(protocol) || 0) + 1);
+  }
+  return [...grouped].sort(([a], [b]) => a.localeCompare(b));
+}
 export function snapshotView(q) {
   const b = q.snapshotRef?.block || {};
   return `${b.chain_key || b.chainKey || q.chainKey || '—'} / ${b.number_or_slot ?? b.numberOrSlot ?? '—'}`;

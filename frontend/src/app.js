@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, snapshotView, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-route-hops';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, estimateCandidatePools, snapshotView, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-candidate-pools';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -199,6 +199,12 @@ function validateQuoteView(q) {
 function renderQuote(q) {
   const routes=q.routes||[];
   const details=[['快照',snapshotView(q)],['图版本',q.graphVersion],['协议视图',Object.values(q.protocolViewIds||{}).join(' / ')||'—'],['额外到账',q.outputSurplus],['未用输入预算',q.unusedInputBudget],['退款',q.refund]];
+  if (q.estimateOnly) {
+    const candidates = estimateCandidatePools(q, chain());
+    if (candidates.length) {
+      details.push(['候选池', candidates.map(([protocol, count]) => `${protocol}（${count} 个）`).join(' / ')]);
+    }
+  }
   if (!q.estimateOnly) details.push(['Quote ID',q.quoteId],['计划哈希',q.planHash],['最小到账',q.minBuyAmount],['验证',q.verification?.level],...quoteFundingRows(q));
   $('resultHeading').textContent=q.estimateOnly?'兑换量估算':'交易报价';
   $('result').className='';
