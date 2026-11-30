@@ -110,6 +110,8 @@ BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136
 
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
+Avalanche C-Chain 主网 `101817675–101817683` 的 8 个连续提交通过双源采集及离线重放。末块 Uniswap V3 WAVAX/USDC 池通过四项免地址报价与 QuoterV2 核对。WAVAX → USDC 的 ExactIn 输出 6,338 个最小单位，ExactOut 买入 1,000,000 个最小单位需要 157,760,538,310,300,852。反向 ExactIn 输出 157,602,723,792,733,436 个最小单位，ExactOut 买入 1,000,000,000,000,000 个最小单位需要 6,346。另一次要求 24 个连续提交的窗口在时限内发布了 9 个，较长窗口仍待验收。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
+
 PancakeSwap V2 支持双向免地址固定输出，按 25/10,000 费率和原合约的整数取整计算。在 BSC `136531065` 用 NodeReal 和 Defibit 读取同一块哈希下的储备和原 Router `getAmountsIn`，两组结果纳入 Rust 回归。正常进程在 `136531792–136531796` 发布 4 个连续提交，末块的双向固定输入、固定输出均复核通过。优化模式离线输出逐字节一致。 [固定块路由回归](dex-router/crates/routing/tests/exact_out.rs) · [连续窗口](integration/tools/acceptance/public_evm_window.py)
 
 Router 对已有 ExactOut 报价执行模拟前，在本地模拟后端关闭时也检查报价是否因重组失效，失效返回 `409`。三个 HTTP 测试目标共 17 项通过，全目标 Clippy 通过。全量运行在隔离目录缺少 Orca SBF 测试输入处中断，挂载原输入后该目标 7 项通过。 [模拟入口](dex-router/crates/quote-api/src/lib.rs)
