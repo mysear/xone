@@ -24,7 +24,9 @@
 
 Base 在固定块 `63467857` 通过 Aerodrome V2 与动态发现的 Uniswap V3 池组成的免地址双向两跳 ExactIn 联验。两家 RPC 分别调用两跳原合约，取得相同的中间金额和末跳输出，常规 Router 逐项匹配。限制为一跳时，同一币对返回 `NO_ROUTE`。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
-Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创建前扩容返回 404，创建块提交后发现游标和 owner 游标均为 2，扩容后代次为 2。Router 同时发布 Aerodrome V2 与 Slipstream 两个可报价的池。对新池 `0x93630ed14c0440de30fbefa9ae1d02fced855862` 的免地址双向 ExactIn 和 ExactOut 均匹配 Base 官方 RPC 和 Tenderly 的 Slipstream QuoterV2。ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142`，ExactOut 所需输入分别为 `1000000000000000` 和 `252640107553861655759960`，金额均为最小单位。动态准入核验工厂、克隆、实现、Voter、模块与已审核代币的代码。覆盖范围为该固定块及配置允许的代币对，跨块恢复和 Slipstream 混合多跳仍待验收。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+Base 在固定块 `48157126` 验证了 Aerodrome Slipstream 动态发现。创建前扩容返回 404，创建块提交后发现游标和 owner 游标均为 2，扩容后代次为 2。Router 同时发布 Aerodrome V2 与 Slipstream 两个可报价的池。对新池 `0x93630ed14c0440de30fbefa9ae1d02fced855862` 的免地址双向 ExactIn 和 ExactOut 均匹配 Base 官方 RPC 和 Tenderly 的 Slipstream QuoterV2。ExactIn 输出分别为 `252640107553861892188066` 和 `993957619759142`，ExactOut 所需输入分别为 `1000000000000000` 和 `252640107553861655759960`，金额均为最小单位。动态准入核验工厂、克隆、实现、Voter、模块与已审核代币的代码。覆盖范围为该固定块及配置允许的代币对。 [双源验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+同一 Base 创建块还通过 Aerodrome V2 与 Slipstream 的免地址双向两跳 ExactIn。两家 RPC 对两跳合约的回查结果一致，Router 按正确顺序选择两个池，末跳输出分别为 `145094482382607129010011` 和 `1720339` 个最小单位。限制一跳时返回 `NO_ROUTE`。跨块恢复及混合两跳 ExactOut 仍待验收。
 
 本轮统一固定块入口通过 14 个池的报价差分。LFJ Liquidity Book v2.1 重放了 4,848 次 getter，与优化前的证明结果逐字节一致。Ethereum Uniswap V3 的双向固定块报价与历史签名成交回放均通过。浏览器核对七条 EVM 链的 12 个已发布样本池和每链一组免地址双向报价，Ethereum 另测二跳和固定输出。Raydium CLMM 的 Token Fee、Bitmap、Seed、Dynamic 四组在本地 PostgreSQL 和 Kafka 下验证了限价单导致的报价撤销与恢复。 [固定块入口](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [浏览器回归](frontend/test/evm-quote-playground-browser.mjs)
 
