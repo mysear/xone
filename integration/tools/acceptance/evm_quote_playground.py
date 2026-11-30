@@ -120,14 +120,14 @@ def stop_child(child):
 
 def serve(port):
     process.BaseHTTPRequestHandler = KeepAliveHandler
-    files = Path(tempfile.mkdtemp(prefix='xone-evm-quote-playground-'))
     token = secrets.token_urlsafe(32)
     parser_port = free_port()
     parser_url = f'http://127.0.0.1:{parser_port}'
     chains = []
     timestamps = []
-    children = []
+    children = {}
     with ExitStack() as cleanup:
+        files = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='xone-evm-quote-playground-')))
         for names in GROUPS:
             key, fixture, pools = chain_fixture(names)
             servers = []
@@ -170,13 +170,18 @@ def serve(port):
                 child = subprocess.Popen([str(ROOT / service / binary), '--config', str(config_file)],
                                          cwd=ROOT / service, stdout=log, stderr=subprocess.STDOUT)
             cleanup.callback(stop_child, child)
-            children.append(child)
+            children[name] = child
 
-        print(f'Started fixed-block replay for http://127.0.0.1:{port}. Logs in {files}', flush=True)
+        print(f'Started fixed-block replay for http://127.0.0.1:{port}. Temporary logs in {files}', flush=True)
         deadline = time.monotonic() + LIFETIME_SECONDS
         while time.monotonic() < deadline:
-            if any(child.poll() is not None for child in children):
-                raise SystemExit(f'A replay service exited. See logs in {files}')
+            for name, child in children.items():
+                status = child.poll()
+                if status is not None:
+                    with (files / f'{name}.log').open('rb') as log:
+                        log.seek(max(0, log.seek(0, 2) - 2000))
+                        tail = log.read().decode(errors='replace').strip()
+                    raise SystemExit(f'{name} exited with status {status}\n{tail}')
             time.sleep(1)
 
 
