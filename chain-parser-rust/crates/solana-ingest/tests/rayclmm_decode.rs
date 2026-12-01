@@ -7,6 +7,7 @@ use xone_domain::{Pool, Result};
 use xone_solana_ingest::raydium::RpcAccount;
 use xone_solana_ingest::raydium_clmm::{decode_raydium_clmm, required_accounts};
 use xone_solana_ingest::rpc::TOKEN_PROGRAM;
+use xone_solana_ingest::source_wal::{Recorder, SourceWal, WalLimits};
 
 const PROGRAM: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
 const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
@@ -395,6 +396,7 @@ struct MockRpc {
     accounts: std::sync::Arc<BTreeMap<String, serde_json::Value>>,
     calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     change_anchor: bool,
+    first_account_slot: u64,
 }
 async fn serve_rpc(
     axum::extract::State(s): axum::extract::State<MockRpc>,
@@ -405,7 +407,12 @@ async fn serve_rpc(
     let result = match q["method"].as_str().unwrap() {
         "getGenesisHash" => json!(key(20)),
         "getMultipleAccounts" => {
-            json!({"context":{"slot":100},"value":q["params"][0].as_array().unwrap().iter().map(|id|s.accounts.get(id.as_str().unwrap()).cloned().unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>()})
+            let slot = if calls.len() == 2 {
+                s.first_account_slot
+            } else {
+                100
+            };
+            json!({"context":{"slot":slot},"value":q["params"][0].as_array().unwrap().iter().map(|id|s.accounts.get(id.as_str().unwrap()).cloned().unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>()})
         }
         "getBlock" => {
             json!({"blockTime":1000,"blockhash":key(if s.change_anchor&&calls.iter().filter(|c|c["method"]=="getBlock").count()>1 {72}else{70}),"previousBlockhash":key(71),"parentSlot":99})
@@ -415,9 +422,19 @@ async fn serve_rpc(
     axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result}))
 }
 async fn run_rpc(
-    mut f: Fixture,
+    f: Fixture,
     changed: bool,
 ) -> (Result<xone_domain::Snapshot>, Vec<serde_json::Value>) {
+    let (result, calls, _) = run_rpc_with_wal(f, changed, 100, None).await;
+    (result, calls)
+}
+
+async fn run_rpc_with_wal(
+    mut f: Fixture,
+    changed: bool,
+    first_account_slot: u64,
+    recorder: Option<&Recorder>,
+) -> (Result<xone_domain::Snapshot>, Vec<serde_json::Value>, Chain) {
     use base64::Engine;
     let accounts=f.accounts.iter().map(|(id,a)|(id.clone(),json!({"owner":a.owner,"data":[base64::engine::general_purpose::STANDARD.encode(&a.data),"base64"],"executable":a.executable,"lamports":a.lamports}))).collect();
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -425,6 +442,7 @@ async fn run_rpc(
         accounts: std::sync::Arc::new(accounts),
         calls: calls.clone(),
         change_anchor: changed,
+        first_account_slot,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -444,11 +462,55 @@ async fn run_rpc(
         http: reqwest::Client::new(),
         max_bytes: 1_000_000,
     }
-    .current_baseline(&f.chain)
+    .current_baseline_recorded(&f.chain, recorder)
     .await;
     task.abort();
     let requests = calls.lock().unwrap().clone();
-    (result, requests)
+    (result, requests, f.chain)
+}
+
+#[tokio::test]
+async fn rpc_recenters_moved_tick_and_replays_the_complete_second_bank() {
+    let mut f = Fixture::new();
+    f.pool.raydium_clmm.as_mut().unwrap().tick_array_starts = vec![120, 180, 240];
+    assert_eq!(f.decode().unwrap_err().0, "RAYCLMM_CURRENT_TICK_UNPROVEN");
+    let path = std::env::temp_dir().join(format!("xone-rayclmm-window-{}", std::process::id()));
+    let limits = WalLimits {
+        max_response_bytes: 1_000_000,
+        max_records: 8,
+    };
+    let recorder = Recorder::new(SourceWal::open(&path, &f.chain.key, limits).unwrap());
+    let (result, calls, chain) = run_rpc_with_wal(f, false, 99, Some(&recorder)).await;
+    let snapshot = result.unwrap();
+    let state = snapshot.pools[0].raydium_clmm.as_ref().unwrap();
+    assert_eq!(state.bank_slot, 100);
+    assert_eq!(
+        state
+            .tick_arrays
+            .iter()
+            .map(|a| a.start_tick_index)
+            .collect::<Vec<_>>(),
+        vec![-60, 0, 60]
+    );
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[1]["method"], "getMultipleAccounts");
+    assert_eq!(calls[2]["method"], "getMultipleAccounts");
+    assert_ne!(calls[1]["params"][0], calls[2]["params"][0]);
+    assert_eq!(calls[3]["params"][0], 100);
+    assert_eq!(calls[4]["params"][0], 100);
+    drop(recorder);
+    let (replayed, _, read) = xone_solana_ingest::rpc::replay_baseline(&path, &chain, limits, None)
+        .await
+        .unwrap();
+    assert_eq!(replayed, snapshot);
+    assert_eq!(read.sequences.len(), 5);
+    std::fs::remove_dir_all(path).unwrap();
+
+    let mut f = Fixture::new();
+    f.pool.raydium_clmm.as_mut().unwrap().tick_array_starts = vec![120, 180, 240];
+    let (result, calls, _) = run_rpc_with_wal(f, false, 101, None).await;
+    assert_eq!(result.unwrap_err().0, "RAYCLMM_WINDOW_CONTEXT_REGRESSED");
+    assert_eq!(calls.len(), 3);
 }
 #[tokio::test]
 async fn rpc_fetches_all_dependencies_in_one_finalized_batch_and_rechecks_anchor() {
@@ -603,6 +665,7 @@ async fn rpc_clmm_shards_without_clock_reject_before_anchor() {
         accounts: std::sync::Arc::new(BTreeMap::new()),
         calls: calls.clone(),
         change_anchor: false,
+        first_account_slot: 100,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

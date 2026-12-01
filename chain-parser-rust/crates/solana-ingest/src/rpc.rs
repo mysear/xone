@@ -301,6 +301,11 @@ struct BaselineReader<'a> {
     input: BaselineInput<'a>,
 }
 
+enum BaselineAttempt {
+    Complete(Snapshot, Option<u64>),
+    RecenterRaydium { chain: Chain, observed_slot: u64 },
+}
+
 /// Reconstruct a completed provider read in an existing WAL, defaulting to the latest. The archive
 /// variant consumes only its ordered records and has no network client.
 pub async fn replay_baseline(
@@ -515,6 +520,25 @@ impl BaselineReader<'_> {
         if ch.pools.is_empty() {
             return Err(err("EMPTY_POOL_SCOPE"));
         }
+        let attempt = self.read_baseline(ch, None).await?;
+        let attempt = match attempt {
+            BaselineAttempt::RecenterRaydium {
+                chain,
+                observed_slot,
+            } => self.read_baseline(&chain, Some(observed_slot)).await?,
+            complete => complete,
+        };
+        match attempt {
+            BaselineAttempt::Complete(snapshot, parent) => Ok((snapshot, parent)),
+            BaselineAttempt::RecenterRaydium { .. } => Err(err("RAYCLMM_CURRENT_TICK_UNPROVEN")),
+        }
+    }
+
+    async fn read_baseline(
+        &mut self,
+        ch: &Chain,
+        observed_slot: Option<u64>,
+    ) -> Result<BaselineAttempt> {
         let mut ids = BTreeSet::new();
         let mut creator_ids = BTreeSet::new();
         let mut meteora_ids = BTreeSet::new();
@@ -621,6 +645,35 @@ impl BaselineReader<'_> {
             .iter()
             .map(|id| Ok((id.clone(), Account::decode(&values[id])?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
+        if let Some(observed) = observed_slot {
+            if slot < observed {
+                return Err(err("RAYCLMM_WINDOW_CONTEXT_REGRESSED"));
+            }
+        } else if !sharded && !clmm_ids.is_empty() {
+            // Re-read the complete scope at one bank after changing any tick PDA.
+            // The initial account response remains in the WAL for deterministic replay.
+            let mut updated = None;
+            for (index, pool) in ch.pools.iter().enumerate() {
+                if xone_domain::raydium_clmm::supports_classic_profile(&pool.protocol) {
+                    let state = crate::raydium::RpcAccount::decode(&values[&pool.id])?;
+                    if let Some(starts) = crate::raydium_clmm::refreshed_tick_window(pool, &state)?
+                    {
+                        let adjusted_chain = updated.get_or_insert_with(|| ch.clone());
+                        let config = adjusted_chain.pools[index]
+                            .raydium_clmm
+                            .as_mut()
+                            .ok_or_else(|| err("RAYCLMM_CONFIG_REQUIRED"))?;
+                        config.tick_array_starts = starts;
+                    }
+                }
+            }
+            if let Some(chain) = updated {
+                return Ok(BaselineAttempt::RecenterRaydium {
+                    chain,
+                    observed_slot: slot,
+                });
+            }
+        }
         let clmm_accounts = clmm_ids
             .iter()
             .map(|id| Ok((id.clone(), crate::raydium::RpcAccount::decode(&values[id])?)))
@@ -773,7 +826,10 @@ impl BaselineReader<'_> {
             .into(),
             history_gaps: Vec::new(),
         };
-        Ok((snapshot, block["parentSlot"].as_u64()))
+        Ok(BaselineAttempt::Complete(
+            snapshot,
+            block["parentSlot"].as_u64(),
+        ))
     }
 }
 fn validate_bank_anchor(block: &Value, slot: u64) -> Result<(&str, &str, u64)> {

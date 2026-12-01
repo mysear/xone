@@ -135,6 +135,47 @@ pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+pub(crate) fn refreshed_tick_window(
+    pool: &PoolConfig,
+    account: &RpcAccount,
+) -> Result<Option<Vec<i32>>> {
+    let config = pool
+        .raydium_clmm
+        .as_ref()
+        .ok_or_else(|| err("RAYCLMM_CONFIG_REQUIRED"))?;
+    if account.executable || account.owner != PROGRAM_ID || account.data.len() != POOL_LEN {
+        return Err(err("ACCOUNT_OWNER_OR_LAYOUT"));
+    }
+    let state = &account.data;
+    discriminator(state, [247, 237, 227, 245, 215, 195, 222, 70])?;
+    let spacing = i32::from(u16_at(state, 235));
+    let span = 60 * spacing;
+    if spacing == 0 || config.tick_array_starts[1] - config.tick_array_starts[0] != span {
+        return Err(err("RAYCLMM_ARRAY_SEQUENCE"));
+    }
+    let tick = i32_at(state, 269);
+    if !(MIN_TICK..MAX_TICK).contains(&tick) {
+        return Err(err("RAYCLMM_PRICE_TICK"));
+    }
+    let index = tick.div_euclid(span);
+    if config.tick_array_starts.contains(&(index * span)) {
+        return Ok(None);
+    }
+    let (min_index, max_index): (i32, i32) = if supports_bitmap_extension(&pool.protocol) {
+        (-7680, 7679)
+    } else {
+        (-512, 511)
+    };
+    let lower = min_index.max(MIN_TICK.div_euclid(span));
+    let upper = max_index.min(MAX_TICK.div_euclid(span));
+    let count = config.tick_array_starts.len() as i32;
+    if !(lower..=upper).contains(&index) || upper - lower + 1 < count {
+        return Err(err("RAYCLMM_CURRENT_TICK_UNPROVEN"));
+    }
+    let first = (index - count / 2).clamp(lower, upper - count + 1);
+    Ok(Some((first..first + count).map(|i| i * span).collect()))
+}
+
 pub fn decode_raydium_clmm(
     ch: &Chain,
     p: &PoolConfig,
