@@ -14,7 +14,9 @@ use std::{
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
 use xone_solana_ingest::{
     bank_manifest::{AdmittedCatalog, BankManifest},
-    rpc::Rpc,
+    raydium::RpcAccount,
+    raydium_clmm::decode_raydium_clmm,
+    rpc::{Rpc, TOKEN_PROGRAM},
     service::{Parser, StreamEvidence},
     stream::PROJECTION_SCHEMA_COMMIT,
 };
@@ -207,46 +209,64 @@ impl Router {
         let orca = &chain.pools[1];
         let forward = [pool.id.as_str(), orca.id.as_str()];
         let reverse = [orca.id.as_str(), pool.id.as_str()];
-        self.check_routes(
-            parser_url,
-            &chain.key,
-            min_seq,
-            [
+        let clmm = chain.pools.get(2);
+        let clmm_path = clmm.map(|pool| [pool.id.as_str()]);
+        let mut expected = vec![
+            ExpectedRoute {
+                sell: &pool.token0,
+                buy: &pool.token1,
+                pools: &pools,
+                exact_in: "1816",
+                target_buy: "100",
+                exact_out: "52",
+            },
+            ExpectedRoute {
+                sell: &pool.token1,
+                buy: &pool.token0,
+                pools: &pools,
+                exact_in: "473",
+                target_buy: "100",
+                exact_out: "204",
+            },
+            ExpectedRoute {
+                sell: &pool.token0,
+                buy: &orca.token1,
+                pools: &forward,
+                exact_in: "1806",
+                target_buy: "100",
+                exact_out: "53",
+            },
+            ExpectedRoute {
+                sell: &orca.token1,
+                buy: &pool.token0,
+                pools: &reverse,
+                exact_in: "471",
+                target_buy: "100",
+                exact_out: "206",
+            },
+        ];
+        if let (Some(clmm), Some(path)) = (clmm, clmm_path.as_ref()) {
+            expected.extend([
                 ExpectedRoute {
-                    sell: &pool.token0,
-                    buy: &pool.token1,
-                    pools: &pools,
-                    exact_in: "1816",
-                    target_buy: "100",
-                    exact_out: "52",
+                    sell: &clmm.token0,
+                    buy: &clmm.token1,
+                    pools: path,
+                    exact_in: "997",
+                    target_buy: "17",
+                    exact_out: "18",
                 },
                 ExpectedRoute {
-                    sell: &pool.token1,
-                    buy: &pool.token0,
-                    pools: &pools,
-                    exact_in: "473",
-                    target_buy: "100",
-                    exact_out: "204",
+                    sell: &clmm.token1,
+                    buy: &clmm.token0,
+                    pools: path,
+                    exact_in: "996",
+                    target_buy: "17",
+                    exact_out: "19",
                 },
-                ExpectedRoute {
-                    sell: &pool.token0,
-                    buy: &orca.token1,
-                    pools: &forward,
-                    exact_in: "1806",
-                    target_buy: "100",
-                    exact_out: "53",
-                },
-                ExpectedRoute {
-                    sell: &orca.token1,
-                    buy: &pool.token0,
-                    pools: &reverse,
-                    exact_in: "471",
-                    target_buy: "100",
-                    exact_out: "206",
-                },
-            ],
-        )
-        .await
+            ]);
+        }
+        self.check_routes(parser_url, &chain.key, min_seq, expected)
+            .await
     }
 
     pub(super) async fn quote_options(&mut self, reference: &Value) -> Value {
@@ -275,12 +295,12 @@ impl Router {
         .expect("Router did not publish quote options for the Parser snapshot")
     }
 
-    pub(super) async fn check_routes<const N: usize>(
+    pub(super) async fn check_routes<'a>(
         &mut self,
         parser_url: &str,
         chain_key: &str,
         min_seq: Option<u64>,
-        expected: [ExpectedRoute<'_>; N],
+        expected: impl IntoIterator<Item = ExpectedRoute<'a>>,
     ) -> Vec<Value> {
         let mut results = Vec::new();
         for route in expected {
@@ -432,9 +452,64 @@ pub(super) fn raydium_without_creator_fees() -> Fixture {
     fixture
 }
 
+fn add_raydium_clmm_fixture(fixture: &mut Fixture) -> xone_config::PoolConfig {
+    let clmm_fixture: Value = serde_json::from_str(include_str!(
+        "../../../../test/fixtures/solana/rayclmm-base.json"
+    ))
+    .unwrap();
+    let mut clmm: xone_config::PoolConfig =
+        serde_json::from_value(clmm_fixture["pool_config"].clone()).unwrap();
+    let clmm_config = clmm.raydium_clmm.as_mut().unwrap();
+    clmm_config.expected_deployed_slot = 0;
+    clmm_config.expected_token_program_code_sha256 = fixture
+        .pool
+        .raydium_cpmm
+        .as_ref()
+        .unwrap()
+        .expected_token_program_code_sha256
+        .clone();
+    for (key, row) in clmm_fixture["rpc_accounts"].as_object().unwrap() {
+        if key == CLOCK || key == TOKEN_PROGRAM {
+            continue;
+        }
+        let mut account = RpcAccount::decode(row).unwrap();
+        account.lamports = 100_000_000;
+        let data = &mut account.data;
+        if *key == clmm_config.expected_programdata {
+            put_u64(data, 4, 0);
+        }
+        // Rebase recent_epoch fields to the local validator's genesis epoch.
+        if *key == clmm.id {
+            put_u64(data, 1088, 0);
+        } else if *key == clmm.accounts[6] {
+            put_u64(data, 9, 0);
+        } else if data.len() == 10_240 {
+            put_u64(data, 10125, 0);
+        }
+        assert!(fixture.accounts.insert(key.clone(), account).is_none());
+    }
+    let clock = &mut fixture.accounts.get_mut(CLOCK).unwrap().data;
+    let startup_slot = u64::from_le_bytes(clock[..8].try_into().unwrap());
+    put_u64(clock, 16, 0);
+    decode_raydium_clmm(&fixture.chain, &clmm, &fixture.accounts, startup_slot)
+        .expect("Raydium CLMM fixture must decode at the local genesis epoch");
+    clmm
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned patched Agave validator and matching Yellowstone plugin"]
 async fn native_validator_stream_publishes_consecutive_frozen_banks() {
+    run_native_validator(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned patched Agave validator, Yellowstone plugin and Router"]
+async fn native_validator_publishes_three_protocol_quotes() {
+    assert!(std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER").is_some());
+    run_native_validator(true).await;
+}
+
+async fn run_native_validator(three_protocol_quotes: bool) {
     let output = PathBuf::from(std::env::var_os("XONE_LIVE_YELLOWSTONE_OUTPUT").unwrap());
     let binary = PathBuf::from(std::env::var_os("XONE_LIVE_YELLOWSTONE_VALIDATOR").unwrap());
     let plugin = PathBuf::from(std::env::var_os("XONE_LIVE_YELLOWSTONE_PLUGIN").unwrap());
@@ -467,11 +542,13 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     for (key, account) in orca.accounts {
         fixture.accounts.entry(key).or_insert(account);
     }
+    let clmm = three_protocol_quotes.then(|| add_raydium_clmm_fixture(&mut fixture));
     fixture.accounts.remove(CLOCK).unwrap();
     let mut chain = fixture.chain;
     chain.key = "solana:localnet".into();
     chain.owner_service = "chain-parser-rust".into();
     chain.pools = vec![fixture.pool, orca.pool];
+    chain.pools.extend(clmm);
     let accounts = fixture.accounts;
     for (key, account) in &accounts {
         write_json(
@@ -675,6 +752,17 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     write_json(&output.join("accepted-snapshots.json"), &snapshots);
     write_json(&output.join("rpc-blocks.json"), &blocks);
     write_json(&output.join("rpc-accounts.json"), &rpc_accounts);
+    if three_protocol_quotes {
+        let min_seq = snapshots.last().unwrap()["reference"]["journal_seq"]
+            .as_u64()
+            .unwrap();
+        let router = router.as_mut().unwrap();
+        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
+        write_json(&output.join("initial-quotes.json"), &quotes);
+        parser.close().await;
+        http.close().await;
+        return;
+    }
 
     let changed_key = keys[0];
     let original_lamports = returned[0]["lamports"].as_u64().unwrap();

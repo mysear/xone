@@ -6722,3 +6722,7 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 ## Solana 已终结块组装超时恢复（2026-12-01，P0-1）
 
 已发布过快照的 Yellowstone 会话遇到待组装 Bank 时撤销旧报价。若一个 `idle_timeout_ms` 周期内仍无新 Bank 提交，即使 Pong 持续到达，解析器也从最后提交的 slot 之后请求回放。原实现的回归因未发起回放而超时。修复后回归确认 slot 100 发布、slot 101 缺块时旧报价撤销、重连请求 `from_slot=101`，以及完整块和本原 Bank 证明到齐后恢复 `LIVE`。`normal_yellowstone` 共 20 项通过，4 项需独立环境的联验按默认配置跳过。本轮隔离源码副本、编译产物、测试数据和日志已清理。 [回归入口](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
+## Solana 三协议连续 Bank 报价（2026-12-01，P0-1）
+
+使用打过本原观察补丁的 Agave v4.3.0 和固定版本 Yellowstone 插件，从同一验证器发布连续 slot 1–3。正常 Router 对 Raydium CPMM、Raydium CLMM 和 Orca 共返回 12 份免地址报价，覆盖双向 ExactIn、ExactOut 及 CPMM 和 Orca 的双向两跳。Raydium CLMM 两个方向的 ExactIn 输出为 997 和 996，固定输出 17 时分别需要 18 和 19 个最小单位。三协议用例覆盖初次发布。独立的双协议恢复回归在快照切换时收到 `QUOTE_STATE_CHANGED`，该次复跑未通过。临时源码、编译产物、报告和日志均已清理，测试未创建 Docker 资源。 [联验入口](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
