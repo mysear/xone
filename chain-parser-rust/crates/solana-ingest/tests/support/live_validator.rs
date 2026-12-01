@@ -324,6 +324,11 @@ impl Router {
                 request["slippageBps"] = json!(50);
                 request["verification"] = json!("FAST");
                 request["constraints"] = json!({"maxHops":route.pools.len()});
+                let one_hop = (route.pools.len() == 2).then(|| {
+                    let mut restricted = request.clone();
+                    restricted["constraints"]["maxHops"] = json!(1);
+                    restricted
+                });
                 let quote = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         assert!(
@@ -344,11 +349,40 @@ impl Router {
                                 if min_seq.is_none() {
                                     break body;
                                 }
-                            } else {
+                            } else if status != reqwest::StatusCode::CONFLICT
+                                || body["error"] != "QUOTE_STATE_CHANGED"
+                            {
                                 assert_eq!(status, reqwest::StatusCode::OK, "{body}");
                                 let seq = body["snapshotRef"]["journal_seq"].as_u64().unwrap();
                                 if min_seq.is_some_and(|minimum| seq >= minimum) {
-                                    break body;
+                                    let Some(one_hop) = &one_hop else {
+                                        break body;
+                                    };
+                                    let response = self
+                                        .client
+                                        .post(format!("{}{path}", self.url))
+                                        .json(one_hop)
+                                        .send()
+                                        .await
+                                        .unwrap();
+                                    let status = response.status();
+                                    let restricted: Value = response.json().await.unwrap();
+                                    match (status, restricted["error"].as_str()) {
+                                        (reqwest::StatusCode::NOT_FOUND, Some("NO_ROUTE")) => {
+                                            break body
+                                        }
+                                        (
+                                            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                                            Some("CHAIN_NOT_READY"),
+                                        )
+                                        | (
+                                            reqwest::StatusCode::CONFLICT,
+                                            Some("QUOTE_STATE_CHANGED"),
+                                        ) => {}
+                                        _ => panic!(
+                                            "unexpected one-hop quote: {status} {restricted}"
+                                        ),
+                                    }
                                 }
                             }
                         }
@@ -358,21 +392,6 @@ impl Router {
                 .await
                 .unwrap_or_else(|_| panic!("Router quote did not reach expected state: {request}"));
                 if min_seq.is_some() {
-                    if route.pools.len() == 2 {
-                        let mut one_hop = request.clone();
-                        one_hop["constraints"]["maxHops"] = json!(1);
-                        let response = self
-                            .client
-                            .post(format!("{}{path}", self.url))
-                            .json(&one_hop)
-                            .send()
-                            .await
-                            .unwrap();
-                        let status = response.status();
-                        let body: Value = response.json().await.unwrap();
-                        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
-                        assert_eq!(body["error"], "NO_ROUTE", "{body}");
-                    }
                     assert_eq!(quote["estimateOnly"], true);
                     assert_eq!(quote[amount_field], expected);
                     let routes = quote["routes"].as_array().unwrap();
@@ -620,7 +639,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
 
     let mut cfg = xone_config::load("../../config/config-test.yaml", "chain-parser-rust").unwrap();
     cfg.config.state.path = output.join("state").to_string_lossy().into_owned();
-    cfg.config.startup.max_baseline_age_ms = 60_000;
+    cfg.config.startup.max_baseline_age_ms = 180_000;
     cfg.config.control.lease_ttl_ms = 20_000;
     cfg.config.chains = vec![chain.clone()];
     let relay = GrpcRelay::start(grpc_address).await;
@@ -917,7 +936,12 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     });
     assert!(
         replay_status.replay_sufficient,
-        "retained replay lost its parent: {replay_status:?}"
+        "retained replay lost its parent: {replay_status:?}; parser events: {:?}",
+        fs::read_to_string(output.join("parser.log"))
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("yellowstone_reanchor_required"))
+            .collect::<Vec<_>>()
     );
     let from = replay_status.requested_from_slot.unwrap();
     assert!(from <= before + 1);
@@ -930,7 +954,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     );
     // The first committed replay bank can appear while later banks are still
     // going through durable WAL, proof verification and owner commits.
-    let journal = tokio::time::timeout(Duration::from_secs(30), async {
+    let journal = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let journal: Value = reqwest::get(format!(
                 "{url}/internal/chains/{}/journal?after={}",

@@ -134,6 +134,33 @@ fn replay_request_exports_from_the_requested_slot_with_its_original_parent() {
 }
 
 #[test]
+fn replay_attests_the_native_bank_observed_during_a_short_registration_gap() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    for slot in 10..=11 {
+        source.observe(write(slot)).unwrap();
+        frozen(&mut source, slot);
+    }
+    std::fs::remove_file(dir.0.join("first.request")).unwrap();
+    assert_eq!(source.keys(), vec![key(1)]);
+    source.observe(write(12)).unwrap();
+    assert!(frozen(&mut source, 12).is_empty());
+
+    request(&dir.0, "replay");
+    source.observe(write(13)).unwrap();
+    let manifests = frozen(&mut source, 13);
+    let replayed = manifests
+        .iter()
+        .find(|manifest| manifest.session_id == "replay" && manifest.bank.slot == 12)
+        .unwrap();
+    assert_eq!(replayed.parent.slot, 11);
+    assert_eq!(
+        serde_json::to_value(&replayed.native_writes).unwrap(),
+        json!([write(12)])
+    );
+}
+
+#[test]
 fn frozen_baseline_without_observed_parent_is_never_reattested_as_a_transition() {
     let dir = Temp::new();
     let mut o = observer(&dir.0);

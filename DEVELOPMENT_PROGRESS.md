@@ -38,6 +38,8 @@ Solana RPC 启用 HTTP gzip。主网实测 Raydium CLMM ProgramData 的同一账
 
 遇到 finalized slot 漂移时，启用显式批量上限的 Parser 在同源期限内最多重读完整范围两次。持续漂移到达上限后拒绝发布。18 项定向回归通过，包含漂移后成功读到同一 Bank 的离线 WAL 复验。PublicNode 主网以每批 10 地址发布 slots `476086009`、`476086022`，常规 Router 在启动和刷新后各通过四份免地址双向两跳 ExactIn 与 ExactOut。两次报价图均包含 Raydium CPMM、Raydium CLMM 和 Orca，USDT → USDC 经 Orca，反向经 CLMM。官方 RPC 已发布快照，后续刷新因 HTTP 状态异常撤回报价。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
+原生观察器在 Yellowstone 重新注册的短暂空档继续观察已准入的账户，最长五秒并受原注册有效期限制。有新会话注册后才为该会话出具证明。修复前定向回归复现丢失空档内写入，修复后 16 项原生证明测试和 20 项 Yellowstone 正常流回归通过。两协议本地 Agave 联验核对 slot `35` 的账户写入、slots `54–79` 的连续回放、停机后的八份 `503 CHAIN_NOT_READY` 和同账本重启后的八份报价。初次和断线恢复后也各核对八份免地址报价。三个协议的连续流和 12 份报价复验通过。三个协议一同断线补洞和重启仍待通过，扩展联验曾在等待账户写入或 Router 报价时超时。本地恢复测试使用 180 秒快照年龄上限及 90 秒回放观察窗口。 [验收入口](chain-parser-rust/crates/solana-ingest/tests/support/live_validator.rs)
+
 Raydium CLMM 高级适配器按原程序处理全零动态费状态，使用静态费并保留限价单、奖励和扩展 bitmap。Solana 主网 Raydium CPMM、Raydium CLMM 和 Orca 三个池同时入图。初始 slot `475968987` 和刷新后 slot `475969023` 共通过八份免地址双向两跳报价，一跳限制均返回 `NO_ROUTE`。单跳四份报价通过于 slot `475969095`。Parser 定向测试 46 项、Router 定向测试 29 项、原程序订单及高级状态差分 2 项、Python 定向测试 36 项通过。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
 Raydium CLMM 的单批 finalized HTTP 读取可在价格移出配置窗口时重新选择 tick 数组。Parser 使用首批池账户确定窗口，随后重新读取全部账户并复核新 Bank。离线 WAL 回放还原相同快照，负例拒绝倒退的账户上下文。Parser 定向测试 107 项通过、3 项忽略。主网以偏离当前价格的七数组窗口启动，slot `475972877` 通过三池入图和免地址双向两跳 ExactIn、ExactOut。 [窗口恢复回归](chain-parser-rust/crates/solana-ingest/tests/rayclmm_decode.rs)

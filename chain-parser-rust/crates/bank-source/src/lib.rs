@@ -194,6 +194,7 @@ pub struct Observer {
     catalog: Catalog,
     scope: BTreeSet<String>,
     scope_bytes: BTreeSet<[u8; 32]>,
+    scope_expires_ms: u64,
     genesis: Option<String>,
     notifier_live: bool,
     writes: BTreeMap<u64, Writes>,
@@ -222,6 +223,7 @@ impl Observer {
             catalog,
             scope,
             scope_bytes: BTreeSet::new(),
+            scope_expires_ms: 0,
             genesis: None,
             notifier_live: false,
             writes: BTreeMap::new(),
@@ -249,9 +251,14 @@ impl Observer {
         // also be reachable before this Observer has ever admitted a scope.
         self.clean_expired_requests(now)?;
         let requests = self.sessions(now)?;
-        self.scope_from_requests(&requests)
+        self.scope_from_requests(&requests, now)
     }
-    fn scope_from_requests(&mut self, requests: &[SessionRequest]) -> Result<()> {
+    fn scope_from_requests(&mut self, requests: &[SessionRequest], now: u64) -> Result<()> {
+        // Keep observing the admitted accounts through a transport reconnect
+        // within the original lease. Only active requests receive manifests.
+        if requests.is_empty() && now < self.scope_expires_ms {
+            return Ok(());
+        }
         let mut scope = BTreeSet::new();
         for r in requests {
             for id in &r.scope_accounts {
@@ -267,6 +274,11 @@ impl Observer {
             .map(|id| key(id))
             .collect::<Result<BTreeSet<_>>>()?;
         self.scope = scope;
+        self.scope_expires_ms = requests
+            .iter()
+            .map(|r| r.expires_ms)
+            .min()
+            .map_or(0, |expires| expires.min(now.saturating_add(5_000)));
         Ok(())
     }
     pub fn observe(&mut self, row: ManifestAccount) -> Result<()> {
@@ -365,6 +377,9 @@ impl Observer {
         {
             return Err(err("NATIVE_SOURCE_CATALOG_FENCE"));
         }
+        if fresh.revision != self.catalog.revision {
+            self.scope_expires_ms = 0;
+        }
         self.catalog = fresh;
         let control_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -374,7 +389,7 @@ impl Observer {
         // former directory scans; neither the scan nor per-file byte cap grows.
         self.clean_expired_requests(control_now)?;
         let requests = self.sessions(control_now)?;
-        self.scope_from_requests(&requests)?;
+        self.scope_from_requests(&requests, control_now)?;
         let parent = id.parent_bank_id.and_then(|p| self.banks.get(&p)).cloned();
         let updates = self.writes.remove(&id.bank_id).unwrap_or(Writes {
             rows: BTreeMap::new(),
