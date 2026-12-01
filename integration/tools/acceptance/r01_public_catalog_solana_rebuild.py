@@ -68,8 +68,8 @@ def b58encode(raw):
 
 def on_ed25519_curve(raw):
     # Compressed Edwards Y decompression, matching Solana's PDA curve check.
-    prime=2**255-19;y=int.from_bytes(raw,'little')&((1<<255)-1)
-    if y>=prime:return False
+    prime = 2**255 - 19
+    y = (int.from_bytes(raw, 'little') & ((1 << 255) - 1)) % prime
     d=-121665*pow(121666,-1,prime)%prime
     denominator=(d*y*y+1)%prime
     if not denominator:return False
@@ -77,13 +77,22 @@ def on_ed25519_curve(raw):
     return square==0 or pow(square,(prime-1)//2,prime)==1
 
 
+def find_pda(seeds, program):
+    owner = b58decode(program)
+    require(len(owner) == 32, 'invalid-public-key')
+    require(len(seeds) < 16 and all(len(seed) <= 32 for seed in seeds), 'invalid-pda-seeds')
+    prefix = b''.join(seeds)
+    for bump in range(255, 0, -1):
+        candidate = hashlib.sha256(prefix + bytes([bump]) + owner + b'ProgramDerivedAddress').digest()
+        if not on_ed25519_curve(candidate):
+            return b58encode(candidate)
+    raise VerificationError('no-program-derived-address')
+
+
 def programdata_pda(program):
-    seed=b58decode(program);owner=b58decode(LOADER)
-    require(len(seed)==len(owner)==32,'invalid-public-key')
-    for bump in range(255,-1,-1):
-        candidate=hashlib.sha256(seed+bytes([bump])+owner+b'ProgramDerivedAddress').digest()
-        if not on_ed25519_curve(candidate):return b58encode(candidate)
-    raise VerificationError('no-programdata-pda')
+    seed = b58decode(program)
+    require(len(seed) == 32, 'invalid-public-key')
+    return find_pda([seed], LOADER)
 
 
 def inspect_elf(data):

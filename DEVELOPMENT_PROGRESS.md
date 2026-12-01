@@ -38,6 +38,8 @@ Orca Whirlpools 与分片读取也支持恢复过期 tick 窗口。16 池回归�
 
 分片恢复在两轮读取的 slot 相同时核对完整区块锚点。负例先复现了旧逻辑接纳冲突区块，修复后在区块哈希或父 slot 变化时拒绝发布。正常分片重读仍恢复全部 16 个池。Parser、WAL 及 Yellowstone 定向回归 145 项通过、7 项忽略，Rust 格式与 Clippy 检查通过。该轮临时编译目录、日志和测试输出已清理，未生成 Docker 资源。 [分片锚点回归](chain-parser-rust/crates/solana-ingest/tests/rpc_shards.rs)
 
+Solana 主网报价复验默认从两份入库归档校验部署身份和固定账户，使用现有的 PDA 推导逻辑，无需提取输入到源码树或安装 LiteSVM。384 组 PDA 派生和 38 组非规范曲线编码与锁定的原生实现一致。Python 优化模式下 81 项通过、2 项跳过。用同一干净检出编译的 Parser 和 Router，在 slot `475990516` 和刷新后的 `475990615` 复验 Raydium CPMM、Raydium CLMM、Orca 三池同图及八份免地址双向两跳报价。临时输入、编译目录和报告已清理，未生成 Docker 资源。 [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
 七条 EVM 链的固定块浏览器回归覆盖 12 个已发布池、28 份免地址双向单跳 ExactIn 和 ExactOut 报价，以及 Ethereum 双向两跳。测试核对池表、报价所用池与代币路径、完整快照引用、页面区块号及 Router 的跳数上限。 [浏览器复验](frontend/README.md#七链固定区块联调)
 
 Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `475923706` 的 USDT ↔ USDC 两跳均通过 Chrome 复验。两个方向、两种模式共 8 份免地址报价与相同快照的 API 验收结果一致。两跳用例的四种报价均验证了限制一跳时的提示。两个区块头由 PublicNode 独立复核。 [主网浏览器复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)

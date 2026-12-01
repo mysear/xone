@@ -7,7 +7,7 @@ repair, transaction submission, typed-pool injection, or quote result fallback.
 """
 import argparse
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +19,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -36,6 +37,47 @@ BANK_DIRECTORY = BASE / 'solana-rebuild'
 SPECS={'cpmm':('cpmm-sourcebank-correct','raydium-cpmm-creator','raydium_cpmm'),
        'clmm':('clmm-sourcebank','raydium-clmm-rewards','raydium_clmm'),
        'orca':('orca-sourcebank','orca-whirlpools-rewards','orca_whirlpool')}
+
+@contextmanager
+def archived_live_bank_inputs():
+    def open_archive(name, sha256):
+        path = BASE / 'evidence' / name
+        require(digest(path.read_bytes()) == sha256, 'live-sourcebank-archive-hash:' + name)
+        return tarfile.open(path, 'r:gz')
+
+    def member_bytes(archive, path):
+        member = archive.getmember(path.as_posix())
+        require(member.isfile(), 'live-sourcebank-archive-member:' + path.as_posix())
+        with archive.extractfile(member) as source:
+            return source.read()
+
+    with tempfile.TemporaryDirectory(prefix='xone-solana-live-inputs-') as directory, ExitStack() as stack:
+        root = Path(directory)
+        deployment = stack.enter_context(open_archive(
+            'eight-chain-deployments-2026-11-28.tar.gz',
+            'd7dfea4ce9388f7be14c7555501b72577486f31a525a17e45ea03eec1e419b23',
+        ))
+        snapshots = stack.enter_context(open_archive(
+            'solana-bank-recapture-2026-11-28.tar.gz',
+            '22f4bc4c5f749078a3e47276b8237bcef3761385406066c226408bebb2f6d4aa',
+        ))
+        relative_base = BASE.relative_to(ROOT)
+        recapture = relative_base / 'solana-rebuild/recapture-2026-11-28'
+        catalog = root / 'catalog.json'
+        catalog.write_bytes(member_bytes(deployment, relative_base / 'recapture-2026-11-28.JK5g7GVQ/catalog.json'))
+        for folder, _, _ in SPECS.values():
+            destination = root / folder / 'sourcebank.json'
+            destination.parent.mkdir()
+            destination.write_bytes(member_bytes(snapshots, recapture / folder / destination.name))
+
+        def read_reference(ref):
+            path = Path(ref['path'])
+            require(path.is_relative_to(recapture) and '..' not in path.parts, 'live-sourcebank-reference-scope')
+            raw = member_bytes(snapshots, path)
+            require(digest(raw) == ref['sha256'] and len(raw) == ref['bytes'], 'live-sourcebank-reference-hash')
+            return json.loads(raw)
+
+        yield {'bank_directory': root, 'catalog': catalog, 'reference_reader': read_reference}
 
 
 def sourcebank_block(record, slot):
@@ -55,17 +97,18 @@ def sourcebank_block(record, slot):
 
 
 class FixedBankRPC:
-    def __init__(self,label,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG):
+    def __init__(self,label,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG,reference_reader=None):
         require(clmm_window in CLMM_WINDOWS,'unsupported-clmm-window')
         self.clmm_window=clmm_window
         require(label in SPECS,'unsupported-process-case')
         self.label=label;folder,_,_=SPECS[label]
         self.sourcebank=bank_directory/folder/'sourcebank.json'
         self.manifest=json.loads(self.sourcebank.read_text())
-        self.accounts,self.binding,self.clock=validate_capture(self.manifest,catalog=catalog)
+        read_reference = reference_reader or load_reference
+        self.accounts,self.binding,self.clock=validate_capture(self.manifest,catalog=catalog,reference_reader=reference_reader)
         self.slot=self.binding['observed_context_slot']
-        self.block=sourcebank_block(load_reference(self.manifest['block']), self.slot)
-        self.genesis=verify_rpc_record(load_reference(self.manifest['genesis']))['response']['result']
+        self.block=sourcebank_block(read_reference(self.manifest['block']), self.slot)
+        self.genesis=verify_rpc_record(read_reference(self.manifest['genesis']))['response']['result']
         require(self.genesis==GENESIS,'fixed-bank-genesis')
         require(self.manifest['pool']['mint_a']==WSOL,'bounded-case-requires-WSOL-input')
         self.trace=[];self.lock=threading.Lock()
@@ -628,10 +671,10 @@ def live_block_witness(snapshot, endpoint):
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
-                   advanced_clmm=False):
+                   advanced_clmm=False, reference_reader=None):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
-                             catalog=catalog) for label in labels]
+                             catalog=catalog, reference_reader=reference_reader) for label in labels]
     pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex, advanced_clmm=advanced_clmm)
     expected = {pool['id']: pool['protocol'] for pool in pools}
 
@@ -777,18 +820,23 @@ def main():
     for command in (prepare, run, verify, live):
         command.add_argument('--bank-directory', type=Path, default=BANK_DIRECTORY)
         command.add_argument('--catalog', type=Path, default=CATALOG)
+    live.set_defaults(bank_directory=None, catalog=None)
     args=parser.parse_args()
-    bank_inputs = {'bank_directory': args.bank_directory.resolve(), 'catalog': args.catalog.resolve()}
+    bank_inputs = {'bank_directory': (args.bank_directory or BANK_DIRECTORY).resolve(),
+                   'catalog': (args.catalog or CATALOG).resolve()}
     if args.command == 'live-quote':
         if args.refresh_count < 0:
             live.error('--refresh-count must be non-negative')
         if args.advanced_clmm and args.cross_dex == 'orca':
             live.error('--advanced-clmm requires Raydium CLMM in the selected scope')
-        report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
-                                cross_dex=args.cross_dex, refresh_count=args.refresh_count,
-                                advanced_clmm=args.advanced_clmm,
-                                restart_parser=args.restart_parser,
-                                witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
+        with ExitStack() as stack:
+            if args.bank_directory is None and args.catalog is None:
+                bank_inputs = stack.enter_context(archived_live_bank_inputs())
+            report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
+                                    cross_dex=args.cross_dex, refresh_count=args.refresh_count,
+                                    advanced_clmm=args.advanced_clmm,
+                                    restart_parser=args.restart_parser,
+                                    witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
         print(json.dumps(report, indent=2))
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return

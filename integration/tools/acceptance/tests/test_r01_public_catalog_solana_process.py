@@ -15,6 +15,22 @@ import r01_public_catalog_solana_bank as bank
 from r01_public_catalog_solana_rebuild import VerificationError
 from test_r01_public_catalog_solana_bank import RECAPTURE, RecapturedBankTests
 
+class ArchivedLiveInputTests(unittest.TestCase):
+    def test_bundled_live_inputs_bind_all_pool_identities_and_cleanup(self):
+        with (
+            patch.object(bank, 'native_imports', side_effect=AssertionError('live quote loaded LiteSVM')),
+            process.archived_live_bank_inputs() as inputs,
+        ):
+            directory = inputs['bank_directory']
+            for label, (_, protocol, _) in process.SPECS.items():
+                with self.subTest(label=label):
+                    fixture = process.FixedBankRPC(label, clmm_window='nearest-three', **inputs)
+                    self.assertEqual(process.pool_config(fixture)['protocol'], protocol)
+                    with self.assertRaisesRegex(VerificationError, 'live-sourcebank-reference-hash'):
+                        inputs['reference_reader'](dict(fixture.manifest['block'], sha256='0' * 64))
+        self.assertFalse(directory.exists())
+
+
 class RecapturedProcessTests(RecapturedBankTests):
     @classmethod
     def setUpClass(cls):

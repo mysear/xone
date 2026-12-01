@@ -19,6 +19,7 @@ import sys
 import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode,bind_programdata,token_delta,programdata_pda,inspect_elf
+from r01_public_catalog_solana_rebuild import find_pda as pda
 
 TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 TOKEN22='TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
@@ -105,11 +106,6 @@ def parse_pool(protocol,address,account):
     return result
 
 
-def pda(seeds,program):
-    _,Pubkey,*_=native_imports()
-    return str(Pubkey.find_program_address(seeds,Pubkey.from_string(program))[0])
-
-
 def pool_extra_keys(pool,program):
     protocol=pool['protocol'];keys={}
     if protocol=='raydium-cpmm':keys['authority']=pda([b'vault_and_lp_mint_auth_seed'],program)
@@ -174,10 +170,11 @@ def capture(protocol,pool_address,output,endpoint,*,catalog=CATALOG):
     (output/'sourcebank.json').write_text(json.dumps(manifest,indent=2)+'\n');return manifest
 
 
-def validate_capture(manifest,*,catalog=CATALOG):
+def validate_capture(manifest,*,catalog=CATALOG,reference_reader=None):
+    read_reference = reference_reader or load_reference
     require(manifest.get('schema_version')==1 and manifest.get('bank_kind')=='rpc-account-snapshot-for-local-new-bank','native-sourcebank-required')
-    require(verify_rpc_record(load_reference(manifest['genesis']))['response'].get('result')==GENESIS,'capture-genesis')
-    snapshot=verify_rpc_record(load_reference(manifest['accounts']));result=snapshot['response']['result'];addresses=snapshot['params'][0];accounts=result['value']
+    require(verify_rpc_record(read_reference(manifest['genesis']))['response'].get('result')==GENESIS,'capture-genesis')
+    snapshot=verify_rpc_record(read_reference(manifest['accounts']));result=snapshot['response']['result'];addresses=snapshot['params'][0];accounts=result['value']
     require(snapshot['method']=='getMultipleAccounts' and len(addresses)==len(accounts) and len(set(addresses))==len(addresses),'snapshot-address-inventory')
     # Authenticate the unmodified original catalog row, including ProgramData and
     # source payload identity. A fixture cannot substitute its own deployment.

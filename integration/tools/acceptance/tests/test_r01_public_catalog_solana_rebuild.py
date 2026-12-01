@@ -88,6 +88,11 @@ class DeploymentBindingTests(unittest.TestCase):
             cls.row = next(row for row in rows if row['id'] == 'solana-raydium-cpmm')
             cls.observation = read_member(archive, cls.row['runtime']['observation']['path'])
 
+    def test_pda_curve_check_reduces_noncanonical_y(self):
+        prime = 2**255 - 19
+        self.assertTrue(subject.on_ed25519_curve(prime.to_bytes(32, 'little')))
+        self.assertFalse(subject.on_ed25519_curve((prime + 2).to_bytes(32, 'little')))
+
     def test_actual_programdata_and_pda_bind(self):
         result = subject.bind_programdata(self.row, self.observation)
         self.assertEqual(result['payload_sha256'],self.row['runtime']['sha256'])
