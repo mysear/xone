@@ -330,9 +330,23 @@ func TestNativePancakeBscLmHistory(t *testing.T) {
 			if err != nil || block.Hash != row.hash || i == 2 && block.ParentHash != rows[1].hash {
 				t.Fatalf("historical block identity: %s %v", block.Hash, err)
 			}
-			block, receipts, err := a.ReadQualifiedReceipts(ctx, block, false)
+			block, receipts, err := a.ReadQualifiedReceipts(ctx, block, i != 0)
 			if err != nil || len(receipts) != row.receipts {
 				t.Fatalf("native receipts: %d %v", len(receipts), err)
+			}
+			if i != 0 {
+				var reads map[string]struct {
+					BlockHash, StateRoot, Slot, Value string
+				}
+				if err := json.Unmarshal(fixture["lm_storage_observations"], &reads); err != nil {
+					t.Fatal(err)
+				}
+				for _, source := range []string{"https://docs-demo.bsc.quiknode.pro", "https://bsc-mainnet.gateway.tatum.io"} {
+					read := reads[source]
+					if read.BlockHash != block.Hash || read.StateRoot != block.CurrentStateAnchor.StateRoot || read.Slot != "0x10008" || read.Value != pointer {
+						t.Fatalf("LM storage observation from %s does not match the historical block and pointer: %+v", source, read)
+					}
+				}
 			}
 			runtime := nativeServiceCatalog(t, f)
 			proof := factoryHTTPProof{Header: block, Receipts: receipts}
