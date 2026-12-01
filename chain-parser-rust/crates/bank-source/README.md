@@ -89,19 +89,26 @@ frames durable and waits for a qualified current manifest on the same session.
 Build `solana-test-validator` from the patched `agave-validator` package and the
 `yellowstone-grpc-geyser` library from the commit pinned in `agave-4.3.0/source-pin.json`.
 Use the pinned Rust toolchain for both builds. Start the ignored integration test
-from the repository root with absolute paths and a fresh output directory.
+from the repository root with absolute binary paths. The subshell keeps the test
+build, ledger, manifests and logs in one temporary directory and removes it on exit.
 The Agave patch also counts the leader's PoH entries before the final tick
 completes the bank. Geyser uses that count for locally produced banks and the
 existing replay count for banks replayed from blockstore. Yellowstone's full
 block entry count check stays enabled on both paths.
 
 ```sh
-XONE_LIVE_YELLOWSTONE_VALIDATOR=/path/to/solana-test-validator \
-XONE_LIVE_YELLOWSTONE_PLUGIN=/path/to/libyellowstone_grpc_geyser.so \
-XONE_LIVE_YELLOWSTONE_OUTPUT=/path/to/new/run-directory \
-cargo test --locked --manifest-path chain-parser-rust/Cargo.toml \
-  -p xone-solana-ingest --test normal_yellowstone \
-  live_validator::native_validator_stream_publishes_consecutive_frozen_banks -- --ignored
+(
+  set -eu
+  native_run=$(mktemp -d "${TMPDIR:-/tmp}/xone-native.XXXXXXXX")
+  trap 'rm -rf -- "$native_run"' EXIT
+  XONE_LIVE_YELLOWSTONE_VALIDATOR=/path/to/solana-test-validator \
+  XONE_LIVE_YELLOWSTONE_PLUGIN=/path/to/libyellowstone_grpc_geyser.so \
+  XONE_LIVE_YELLOWSTONE_OUTPUT="$native_run/run" \
+  CARGO_TARGET_DIR="$native_run/target" \
+  cargo +1.90.0 test --locked --manifest-path chain-parser-rust/Cargo.toml \
+    -p xone-solana-ingest --test normal_yellowstone \
+    live_validator::native_validator_stream_publishes_consecutive_frozen_banks -- --ignored
+)
 ```
 
 The test creates a local ledger with six Raydium CPMM pool accounts and three
