@@ -6726,3 +6726,9 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 ## Solana 三协议连续 Bank 报价（2026-12-01，P0-1）
 
 使用打过本原观察补丁的 Agave v4.3.0 和固定版本 Yellowstone 插件，从同一验证器发布连续 slot 1–3。正常 Router 对 Raydium CPMM、Raydium CLMM 和 Orca 共返回 12 份免地址报价，覆盖双向 ExactIn、ExactOut 及 CPMM 和 Orca 的双向两跳。Raydium CLMM 两个方向的 ExactIn 输出为 997 和 996，固定输出 17 时分别需要 18 和 19 个最小单位。三协议用例覆盖初次发布。独立的双协议恢复回归在快照切换时收到 `QUOTE_STATE_CHANGED`，该次复跑未通过。临时源码、编译产物、报告和日志均已清理，测试未创建 Docker 资源。 [联验入口](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
+
+## Solana finalized HTTP 账户批量上限（2026-12-01，P0-1）
+
+官方 RPC 的三池基线请求包含 41 个账户，诊断复现了响应体截断。PublicNode 的匿名接口明确限制每批 10 个账户。新增 `solana_rpc_account_batch_size`，允许在 finalized 模式从 2–100 地址选择批量上限；每批保留一个 Clock 地址，沿用同 slot、Clock、块锚点和总响应预算检查。小于 100 地址的池范围在配置较低上限后能完成分片解析，并可从 WAL 原样回放。
+
+分片、CPMM 和源 WAL 共 30 项通过，Rust 和 Go 配置检查及 39 项 Python 回归通过。用新编译的 Parser 分别复验官方 RPC 和 PublicNode，两个端点都因分片 slot 不一致拒绝发布。主网三池组装仍待完成。该轮隔离构建、测试数据和日志已清理。 [配置说明](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-http-account-batching)

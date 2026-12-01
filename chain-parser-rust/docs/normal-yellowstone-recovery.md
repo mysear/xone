@@ -48,6 +48,17 @@ exporter with support for `from_slot` before enabling the updated Parser.
 The consumer independently checks dependency coverage, final fingerprints,
 source/session, parent ancestry, transaction assembly and finalized barrier.
 
+## Finalized HTTP account batching
+
+For a Solana chain configured with `confirmation_tag: "finalized"`, the
+optional `solana_rpc_account_batch_size` bounds each `getMultipleAccounts`
+request to 2–100 addresses. The default is 100. Each shard reserves one
+address for Clock. The Parser qualifies the result only when all shards
+have the same finalized context and Clock, and the closing block anchor
+matches the initial block anchor. Each attempt stays on one RPC endpoint
+and shares the existing account response and shard-count budgets.
+Keep the same batch size when replaying that capture from the source WAL.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing

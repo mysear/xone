@@ -258,6 +258,12 @@ fn decode_reply(b: &[u8]) -> Result<Value> {
 }
 
 fn check_confirmation(ch: &Chain) -> Result<()> {
+    if ch
+        .solana_rpc_account_batch_size
+        .is_some_and(|size| ch.confirmation_tag != "finalized" || !(2..=100).contains(&size))
+    {
+        return Err(err("CONFIG_SOLANA_RPC_ACCOUNT_BATCH_SIZE"));
+    }
     if ch.pools.iter().any(|p| {
         matches!(
             p.protocol.as_str(),
@@ -456,6 +462,7 @@ impl BaselineReader<'_> {
         &mut self,
         ch: &Chain,
         required: &BTreeSet<String>,
+        batch_size: usize,
     ) -> Result<(u64, BTreeMap<String, Value>, Option<Value>)> {
         if ch.confirmation_tag != "finalized" {
             return Err(err("ACCOUNT_SHARDS_REQUIRES_FINALIZED"));
@@ -467,7 +474,8 @@ impl BaselineReader<'_> {
             .cloned()
             .collect::<Vec<_>>();
         // 32 account requests plus genesis and two anchors: at most 35 calls.
-        if ids.len() > MAX_ACCOUNT_SHARDS * 99 {
+        let keys_per_shard = batch_size - 1;
+        if ids.len() > MAX_ACCOUNT_SHARDS * keys_per_shard {
             return Err(err("ACCOUNT_SHARD_COUNT_LIMIT"));
         }
         let mut remaining = self.max_bytes;
@@ -475,7 +483,7 @@ impl BaselineReader<'_> {
         let mut guard = None;
         let mut anchor = None;
         let mut accounts = BTreeMap::new();
-        for part in ids.chunks(99) {
+        for part in ids.chunks(keys_per_shard) {
             let mut requested = part.to_vec();
             requested.push(clock.into());
             let (result, bytes) = self
@@ -635,9 +643,10 @@ impl BaselineReader<'_> {
         ids.extend(clmm_ids.iter().cloned());
         ids.extend(archived_ids.iter().cloned());
         ids.extend(orca_ids.iter().cloned());
-        let sharded = ids.len() > 100;
+        let batch_size = ch.solana_rpc_account_batch_size.unwrap_or(100);
+        let sharded = ids.len() > batch_size;
         let (slot, values, initial_anchor) = if sharded {
-            self.sharded_accounts(ch, &ids).await?
+            self.sharded_accounts(ch, &ids, batch_size).await?
         } else {
             let ids = ids.into_iter().collect::<Vec<_>>();
             let result = self

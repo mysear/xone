@@ -22,6 +22,7 @@ fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
         confirmation_tag: "latest".into(),
         auto_reorg_window: 32,
         analysis_interval_ms: 0,
+        solana_rpc_account_batch_size: None,
     }];
     for tag in ["latest", "safe", "finalized"] {
         snapshot.config.chains[0].confirmation_tag = tag.into();

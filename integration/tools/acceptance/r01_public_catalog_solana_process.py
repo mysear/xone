@@ -671,7 +671,7 @@ def live_block_witness(snapshot, endpoint):
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
-                   advanced_clmm=False, reference_reader=None):
+                   advanced_clmm=False, account_batch_size=None, reference_reader=None):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
@@ -693,6 +693,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         token = secrets.token_urlsafe(32)
         configs = make_configs(fixtures[0], root, 'http://127.0.0.1:1', parser_port, router_port, token)
         configs['parser']['chains'][0].update(rpc_urls=[endpoint], pools=pools)
+        if account_batch_size is not None:
+            configs['parser']['chains'][0]['solana_rpc_account_batch_size'] = account_batch_size
         configs['parser']['startup']['max_baseline_age_ms'] = 120000
         configs['parser']['journal']['request_timeout_ms'] = 60000
         configs['parser']['journal']['poll_interval_ms'] = 30000
@@ -812,6 +814,8 @@ def main():
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
     live.add_argument('--advanced-clmm', action='store_true',
                       help='use the Raydium CLMM profile for rewards, orders and bitmap extension')
+    live.add_argument('--account-batch-size', type=int, choices=range(2, 101), metavar='2..100',
+                      help='maximum accounts per finalized RPC batch, including the Clock guard')
     live.add_argument('--browser-check', action='store_true', help='also verify quotes using Chrome at the local frontend')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
@@ -834,7 +838,7 @@ def main():
                 bank_inputs = stack.enter_context(archived_live_bank_inputs())
             report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
                                     cross_dex=args.cross_dex, refresh_count=args.refresh_count,
-                                    advanced_clmm=args.advanced_clmm,
+                                    advanced_clmm=args.advanced_clmm, account_batch_size=args.account_batch_size,
                                     restart_parser=args.restart_parser,
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
         print(json.dumps(report, indent=2))

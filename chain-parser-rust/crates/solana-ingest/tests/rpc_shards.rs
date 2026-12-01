@@ -320,6 +320,29 @@ async fn different_shard_context_fails_the_whole_snapshot() {
 }
 
 #[tokio::test]
+async fn configured_account_batch_limit_shards_small_finalized_scopes() {
+    let (mut chain, accounts) = scope(4);
+    assert!((11..=100).contains(&accounts.len()));
+    chain.solana_rpc_account_batch_size = Some(10);
+    let (result, calls) = execute(chain.clone(), accounts.clone(), "", 4_000_000, None).await;
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.pools.len(), 4);
+    assert_eq!(snapshot.source, "RPC_SAME_FINALIZED_CONTEXT_SHARDS");
+    let batches = calls
+        .iter()
+        .filter(|call| call["method"] == "getMultipleAccounts")
+        .map(|call| call["params"][0].as_array().unwrap())
+        .collect::<Vec<_>>();
+    assert!(batches.len() > 1);
+    assert!(batches
+        .iter()
+        .all(|keys| keys.len() <= 10 && keys.contains(&json!(CLOCK))));
+
+    let (result, _) = execute(chain, accounts, "slot", 4_000_000, None).await;
+    assert_eq!(result.unwrap_err().0, "ACCOUNT_SHARD_CONTEXT_MISMATCH");
+}
+
+#[tokio::test]
 async fn shard_clock_completeness_and_bank_barriers_reject_partial_snapshots() {
     for (fault, expected) in [
         ("old-slot", "ACCOUNT_SHARD_CONTEXT_MISMATCH"),
@@ -644,8 +667,9 @@ async fn offline_replay_consumes_the_exact_successful_provider_reads() {
         source_wal::{Recorder, SourceWal, WalLimits},
     };
 
-    for count in [1, 16] {
+    for (count, batch_size) in [(1, None), (4, Some(10)), (16, None)] {
         let (mut chain, accounts) = scope(count);
+        chain.solana_rpc_account_batch_size = batch_size;
         let (bad, bad_task, _) = start(accounts.clone(), "anchor").await;
         let (good, good_task, calls) = start(accounts, "").await;
         chain.rpc_urls = vec![bad, good.clone()];

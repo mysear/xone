@@ -426,6 +426,8 @@ pub struct Chain {
     pub assignment_version: u64,
     pub genesis_hash: String,
     pub rpc_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_rpc_account_batch_size: Option<usize>,
     pub pools: Vec<PoolConfig>,
     pub confirmation_tag: String,
     pub auto_reorg_window: u64,
@@ -1118,6 +1120,13 @@ impl Config {
         }
         let mut seen = std::collections::BTreeSet::new();
         for c in &self.chains {
+            if c.solana_rpc_account_batch_size.is_some_and(|size| {
+                !c.key.starts_with("solana:")
+                    || c.confirmation_tag != "finalized"
+                    || !(2..=100).contains(&size)
+            }) {
+                return Err(err("CONFIG_SOLANA_RPC_ACCOUNT_BATCH_SIZE"));
+            }
             if c.key.starts_with("evm:")
                 && !matches!(c.confirmation_tag.as_str(), "latest" | "safe" | "finalized")
             {

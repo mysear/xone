@@ -345,6 +345,8 @@ type Chain struct {
 	Pools              []PoolConfig          `json:"pools"`
 	Confirmation       string                `json:"confirmation_tag"`
 	ReorgWindow        uint64                `json:"auto_reorg_window"`
+
+	SolanaRPCAccountBatchSize *int `json:"solana_rpc_account_batch_size,omitempty"`
 }
 type Config struct {
 	Control    Control    `json:"control"`
@@ -647,6 +649,10 @@ func (c Config) Validate(expected string) error {
 	}
 	seen := map[string]bool{}
 	for _, ch := range c.Chains {
+		if size := ch.SolanaRPCAccountBatchSize; size != nil &&
+			(!strings.HasPrefix(ch.Key, "solana:") || ch.Confirmation != "finalized" || *size < 2 || *size > 100) {
+			return errors.New("CONFIG_SOLANA_RPC_ACCOUNT_BATCH_SIZE")
+		}
 		// HEAD_FIRST selects a current provider head, never a historical height
 		// or pending/earliest alias disguised as a confirmation policy.
 		if strings.HasPrefix(ch.Key, "evm:") && ch.Confirmation != "latest" && ch.Confirmation != "safe" && ch.Confirmation != "finalized" {
