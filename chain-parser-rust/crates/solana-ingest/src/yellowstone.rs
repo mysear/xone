@@ -114,7 +114,7 @@ impl TransportConfig {
 }
 pub struct Subscription {
     stream: tonic::Streaming<Vec<u8>>,
-    _sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    requests: tokio::sync::mpsc::Sender<Vec<u8>>,
     source: SourceSession,
     sequence: u64,
     idle: Duration,
@@ -297,7 +297,7 @@ impl Subscription {
         .map_err(|_| err("YELLOWSTONE_SUBSCRIBE"))?;
         Ok(Self {
             stream: response.into_inner(),
-            _sender: sender,
+            requests: sender,
             source: SourceSession {
                 source_id: config.source_id,
                 session_id,
@@ -322,9 +322,13 @@ impl Subscription {
         let update = Probe::decode(receipt.frame.protobuf.as_slice())
             .map_err(|_| err("YELLOWSTONE_PING_FORMAT"))?;
         if update.ping.is_some() {
-            self._sender
-                .try_send(vec![0x4a, 0x02, 0x08, 0x01])
-                .map_err(|_| err("YELLOWSTONE_PING_BACKPRESSURE"))?;
+            use tokio::sync::mpsc::error::TrySendError;
+            match self.requests.try_send(vec![0x4a, 0x02, 0x08, 0x01]) {
+                // The initial subscription occupies at most one queue slot.
+                // A full queue already contains the same keepalive request.
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Closed(_)) => return Err(err("YELLOWSTONE_REQUEST")),
+            }
         }
         Ok(())
     }

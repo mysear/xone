@@ -363,11 +363,18 @@ async fn grpc_heartbeat_reply_keeps_capture_running_after_durable_projection() {
     };
 
     let ping = vec![0x32, 0x00];
-    frames.send(Ok(ping.clone())).await.unwrap();
-    let captured = stream.capture_next(&writer).await.unwrap();
-    assert_eq!(captured.cursor.sequence, 1);
-    project_yellowstone(&captured, limits).unwrap();
-    stream.respond_to_ping(&captured).unwrap();
+    let mut pings = Vec::new();
+    for sequence in 1..=4 {
+        frames.send(Ok(ping.clone())).await.unwrap();
+        let captured = stream.capture_next(&writer).await.unwrap();
+        assert_eq!(captured.cursor.sequence, sequence);
+        project_yellowstone(&captured, limits).unwrap();
+        pings.push(captured);
+    }
+    // Poll no network tasks between these replies so the outbound queue fills.
+    for captured in &pings {
+        stream.respond_to_ping(captured).unwrap();
+    }
     let reply = tokio::time::timeout(Duration::from_secs(2), received)
         .await
         .unwrap()
@@ -377,12 +384,14 @@ async fn grpc_heartbeat_reply_keeps_capture_running_after_durable_projection() {
     let pong = vec![0x4a, 0x02, 0x08, 0x01];
     frames.send(Ok(pong.clone())).await.unwrap();
     let captured = stream.capture_next(&writer).await.unwrap();
-    assert_eq!(captured.cursor.sequence, 2);
+    assert_eq!(captured.cursor.sequence, 5);
     project_yellowstone(&captured, limits).unwrap();
     writer.close().await.unwrap();
     let wal = directory.open();
-    assert_eq!(wal.read(1).unwrap().frame.protobuf, ping);
-    assert_eq!(wal.read(2).unwrap().frame.protobuf, pong);
+    for sequence in 1..=4 {
+        assert_eq!(wal.read(sequence).unwrap().frame.protobuf, ping);
+    }
+    assert_eq!(wal.read(5).unwrap().frame.protobuf, pong);
     drop(stream);
     fixture.finish().await;
 }
