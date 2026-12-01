@@ -431,7 +431,9 @@ impl RaydiumCLMMState {
         {
             return Err(err("RAYCLMM_SEED_PROFILE"));
         }
-        if supports_dynamic_fee(&p.protocol) != self.dynamic_fee.is_some() {
+        if self.dynamic_fee.is_some() && !supports_dynamic_fee(&p.protocol)
+            || self.dynamic_fee.is_none() && p.protocol == "raydium-clmm-dynamic"
+        {
             return Err(err("RAYCLMM_DYNAMIC_PROFILE"));
         }
         if crate::validate_chain(&p.chain_key).is_err()

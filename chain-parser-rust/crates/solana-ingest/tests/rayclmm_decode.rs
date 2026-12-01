@@ -675,11 +675,6 @@ async fn advanced_rpc_preserves_orders_dynamic_fee_rewards_and_extension() {
     f.accounts
         .insert(address.clone(), account(PROGRAM, extension, false));
     let data = f.state();
-    data[1096..1098].copy_from_slice(&10u16.to_le_bytes());
-    data[1098..1100].copy_from_slice(&120u16.to_le_bytes());
-    data[1100..1102].copy_from_slice(&5000u16.to_le_bytes());
-    data[1102..1106].copy_from_slice(&10_000u32.to_le_bytes());
-    data[1106..1110].copy_from_slice(&1_000_000u32.to_le_bytes());
     data[397] = 2;
     put64(data, 398, 990);
     put64(data, 406, 1500);
@@ -694,6 +689,33 @@ async fn advanced_rpc_preserves_orders_dynamic_fee_rewards_and_extension() {
     put128(tick, 44 + 68, 23);
     put64(tick, 44 + 116, 9);
     put64(tick, 44 + 124, 40);
+
+    let static_pool = f.decode().unwrap();
+    let static_state = static_pool.raydium_clmm.as_ref().unwrap();
+    assert!(static_state.dynamic_fee.is_none());
+    assert_eq!(static_state.reward_infos[0].reward_total_emitted, 50);
+    assert_eq!(
+        static_state.tick_arrays[1].ticks[0]
+            .limit_orders
+            .as_ref()
+            .unwrap()
+            .orders_amount,
+        40
+    );
+    assert_eq!(
+        &RaydiumCLMMState::from_proto(static_state.to_proto().unwrap()).unwrap(),
+        static_state
+    );
+
+    f.state()[1122] = 1;
+    assert_eq!(f.decode().unwrap_err().0, "RAYCLMM_DYNAMIC_PARAMETERS");
+    let data = f.state();
+    data[1122] = 0;
+    data[1096..1098].copy_from_slice(&10u16.to_le_bytes());
+    data[1098..1100].copy_from_slice(&120u16.to_le_bytes());
+    data[1100..1102].copy_from_slice(&5000u16.to_le_bytes());
+    data[1102..1106].copy_from_slice(&10_000u32.to_le_bytes());
+    data[1106..1110].copy_from_slice(&1_000_000u32.to_le_bytes());
 
     let (snapshot, calls) = run_rpc(f, false).await;
     let snapshot = snapshot.unwrap();

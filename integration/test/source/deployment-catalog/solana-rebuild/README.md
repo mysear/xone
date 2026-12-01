@@ -47,6 +47,8 @@ python3.11 -B "$tool" live-quote --catalog "$catalog" --bank-directory "$bank_di
 
 使用 `--cross-dex both` 可将 CLMM 与 Orca 同时入图。两个方向和两种报价模式均校验 `quality.candidatePoolIds` 覆盖三个池，并核对最终选择的两跳池顺序。
 
+添加 `--advanced-clmm --cross-dex both --refresh-count 1` 可复验同时包含奖励、限价单和扩展 bitmap 的 CLMM 池。验收使用七个相邻 tick 数组，并在刷新前后核对三个池及双向两跳报价。单独添加 `--advanced-clmm` 可复验同币对的双向单跳报价。
+
 启动本地前端后，给 `live-quote` 添加 `--browser-check` 可用 Chrome 复验同一 finalized 快照的池表、池路径、金额和双向免地址请求。与 `--cross-dex both` 一起使用时，还会验证一跳限制在两个方向和两种报价模式下的页面提示。Node 可通过 `PLAYWRIGHT_MODULE` 加载 Playwright。
 
 添加 `--refresh-count N` 可让同一个 Parser 进程等待指定次数的定时 HTTP RPC 刷新，并在每个新快照校验报价、在线代次、journal 游标与 writer epoch。`--verify-refresh` 等同于 `--refresh-count 2`。两种写法均可与重启和独立区块头复验一起使用。

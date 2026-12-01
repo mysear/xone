@@ -512,7 +512,7 @@ def same_binary_freeze(records):
     return len(set(fingerprints))==1
 
 
-def live_pool_configs(fixtures, endpoint, *, cross_dex=False):
+def live_pool_configs(fixtures, endpoint, *, cross_dex=False, advanced_clmm=False):
     pools = [pool_config(fixture) for fixture in fixtures]
     if cross_dex:
         # This Raydium CPMM pool connects USDT to the WSOL/USDC pool.
@@ -542,7 +542,9 @@ def live_pool_configs(fixtures, endpoint, *, cross_dex=False):
             span = (60 if fixture.label == 'clmm' else 88) * current['tick_spacing']
             require(span > 0, 'live-pool-tick-spacing')
             center = current['tick_current'] // span * span
-            radius = 1 if fixture.label == 'clmm' else 3
+            if advanced_clmm and fixture.label == 'clmm':
+                pool['protocol'] = 'raydium-clmm-advanced'
+            radius = 1 if fixture.label == 'clmm' and not advanced_clmm else 3
             pool[SPECS[fixture.label][2]]['tick_array_starts'] = [
                 center + offset * span for offset in range(-radius, radius + 1)
             ]
@@ -625,11 +627,12 @@ def live_block_witness(snapshot, endpoint):
 
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
-                   refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False):
+                   refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
+                   advanced_clmm=False):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog) for label in labels]
-    pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex)
+    pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex, advanced_clmm=advanced_clmm)
     expected = {pool['id']: pool['protocol'] for pool in pools}
 
     def stop(child):
@@ -764,6 +767,8 @@ def main():
     refresh.add_argument('--refresh-count', type=int, help='number of finalized RPC refreshes to verify')
     live.set_defaults(refresh_count=0)
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
+    live.add_argument('--advanced-clmm', action='store_true',
+                      help='use the Raydium CLMM profile for rewards, orders and bitmap extension')
     live.add_argument('--browser-check', action='store_true', help='also verify quotes using Chrome at the local frontend')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
@@ -777,8 +782,11 @@ def main():
     if args.command == 'live-quote':
         if args.refresh_count < 0:
             live.error('--refresh-count must be non-negative')
+        if args.advanced_clmm and args.cross_dex == 'orca':
+            live.error('--advanced-clmm requires Raydium CLMM in the selected scope')
         report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
                                 cross_dex=args.cross_dex, refresh_count=args.refresh_count,
+                                advanced_clmm=args.advanced_clmm,
                                 restart_parser=args.restart_parser,
                                 witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
         print(json.dumps(report, indent=2))

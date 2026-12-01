@@ -195,6 +195,9 @@ pub fn decode_raydium_clmm(
     discriminator(cfg, [218, 244, 33, 104, 203, 203, 43, 111])?;
     let seed_index = u16_at(state, 391);
     let dynamic_profile = supports_dynamic_fee(&p.protocol);
+    // The original program uses static fees when the entire DynamicFeeInfo is default.
+    let decode_dynamic_fee = dynamic_profile
+        && (p.protocol != xone_domain::raydium_clmm::ADVANCED_PROFILE || !zero(&state[1096..1130]));
     if !dynamic_profile && (p.protocol == "raydium-clmm-custom-seed") != (seed_index > 0) {
         return Err(err("RAYCLMM_SEED_PROFILE"));
     }
@@ -344,7 +347,7 @@ pub fn decode_raydium_clmm(
     }
     let mut s = RaydiumCLMMState {
         reward_infos,
-        dynamic_fee: dynamic_profile.then(|| RaydiumCLMMDynamicFee {
+        dynamic_fee: decode_dynamic_fee.then(|| RaydiumCLMMDynamicFee {
             filter_period: u16_at(state, 1096).into(),
             decay_period: u16_at(state, 1098).into(),
             reduction_factor: u16_at(state, 1100).into(),
