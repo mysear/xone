@@ -102,6 +102,16 @@ class PublicWindow(unittest.TestCase):
         self.assertIsNone(heads.find(target))
         self.assertEqual(heads.successor(target), witness)
 
+    def test_ethereum_successor_can_cover_a_skipped_finalized_height(self):
+        chain = dict(key='evm:1', rpc_urls=[], native_proof=dict(max_lookahead=0))
+        heads = FinalizedObservations(Path('/unused'), chain, {})
+        target = snapshot(block(12, chain['key']), 3)
+        witness = dict(block=block(33, chain['key']), provider_id='provider',
+                       record_sha256='a' * 64, captured_at='2026-12-01T00:00:00Z')
+        heads.finalized[33].append(witness)
+        self.assertIsNone(heads.find(target))
+        self.assertEqual(heads.successor(target), witness)
+
     def test_l2_successor_and_numbered_headers_for_skipped_finalized_height(self):
         chain = dict(key='evm:8453', rpc_urls=['https://one.example'],
                      native_proof=dict(max_lookahead=0))
@@ -218,6 +228,23 @@ class PublicWindow(unittest.TestCase):
         self.assertEqual((report['max_baseline_age_ms'], report['max_tail_blocks'], report['block_stage_workers'],
                           report['poll_interval_ms']), (2400000, 512, 4, 10300))
         self.assertEqual(report['raw_evidence_max_bytes'], 2 << 30)
+
+    def test_ethereum_uniswap_v3_probe_is_selected_for_capture_and_replay(self):
+        args = ['--chain', 'ethereum', '--pool-protocol', 'uniswap-v3']
+        with patch('public_evm_window.capture', return_value=({}, {}, [], {}, None, None)) as capture_window, \
+                patch('public_evm_window.check_window_pool', return_value={}), \
+                patch('public_evm_window.replay', return_value={}), redirect_stdout(StringIO()):
+            self.assertEqual(main(args), 0)
+        config, target = capture_window.call_args.args[1:3]
+        pool, = config['chains'][0]['pools']
+        self.assertEqual(pool['id'], target['public_pool_probe']['pool'])
+        self.assertEqual(pool['protocol'], 'uniswap-v3')
+        self.assertTrue(pool['v3']['tick_read_multicall'])
+        self.assertNotIn('tick_read_batch_size', pool['v3'])
+        self.assertEqual(state_witness(config['chains'][0])['pools'][0]['v3']['multicall_witness'], 'evm:1')
+        with patch('public_evm_window.replay_retained', return_value={}) as replay, redirect_stdout(StringIO()):
+            self.assertEqual(main([*args, '--replay-directory', '.']), 0)
+        self.assertEqual(replay.call_args.args[2], target)
 
     def test_raw_archive_budget_must_fit_both_owner_and_replay(self):
         for budget in ('1', '4097'):

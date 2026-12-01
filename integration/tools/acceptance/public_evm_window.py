@@ -134,7 +134,7 @@ class FinalizedObservations:
     def successor(self, snapshot):
         if self.chain in L2_FINALIZED_ANCESTRY_CHAINS:
             limit = MAX_L2_FINALIZED_ANCESTRY_HEADERS
-        elif self.chain in ('evm:56', 'evm:43114'):
+        elif self.chain in ('evm:1', 'evm:56', 'evm:43114'):
             limit = MAX_FINALIZED_ANCESTRY_HEADERS
         else:
             return None
@@ -194,12 +194,11 @@ def config_for(target, rpc_urls=None):
         chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000, attempt_timeout_ms=5000)
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
-    if chain['key'] in V3_MULTICALL:
-        chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000)
-        for pool in chain['pools']:
-            if 'v3' in pool:
-                pool['v3'].pop('tick_read_batch_size', None)
-                pool['v3']['tick_read_multicall'] = True
+    pool, = chain['pools']
+    if chain['key'] in V3_MULTICALL and 'v3' in pool:
+        chain.setdefault('rpc_retry', dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000))
+        pool['v3'].pop('tick_read_batch_size', None)
+        pool['v3']['tick_read_multicall'] = True
     if chain['key'] == 'evm:43114':
         chain['rpc_urls'] = ['https://avalanche-c-chain-rpc.publicnode.com',
                              'https://api.avax.network/ext/bc/C/rpc']
@@ -225,7 +224,7 @@ def state_witness(chain):
     # check_snapshot tries the URLs in reverse order and reports the one used.
     v3_witness = {'evm:10': (OP_STATE_WITNESS, 4), 'evm:8453': (BASE_STATE_WITNESS, 1),
                   'evm:43114': ('https://avalanche.gateway.tenderly.co', 1)}.get(chain['key'])
-    if v3_witness is not None or chain['key'] in V3_MULTICALL:
+    if (v3_witness is not None or chain['key'] in V3_MULTICALL) and 'v3' in chain['pools'][0]:
         scope = copy.deepcopy(chain)
         scope['rpc_urls'] = [secondary]
         config = scope['pools'][0]['v3']
@@ -955,6 +954,7 @@ def main(argv=None):
     eligible = [name for name, target in targets.items() if target['family'] == 'evm' and 'public_pool_probe' in target]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--chain', choices=eligible, default='bsc')
+    parser.add_argument('--pool-protocol', help='select a pinned public pool by protocol on this chain')
     parser.add_argument('--commits', type=int, default=3, help='minimum consecutive commits after the baseline')
     parser.add_argument('--require-swaps', action='store_true',
                         help='require public RPC logs matching the pinned Ethereum or BSC V2 pool')
@@ -983,6 +983,12 @@ def main(argv=None):
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
     target = targets[args.chain]
+    default_probe = target['public_pool_probe']
+    if args.pool_protocol is not None and args.pool_protocol != default_probe['protocol']:
+        alternative = target.get('additional_public_pool_probes', {}).get(args.pool_protocol)
+        if alternative is None:
+            parser.error(f'no pinned {args.pool_protocol} public pool on {args.chain}')
+        target = dict(target, public_pool_probe=alternative)
     quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
     if args.quote_binary is not None and (args.replay_directory is not None or
             quote_scope not in V2_SWAP_WITNESSES and

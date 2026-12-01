@@ -110,6 +110,12 @@ func TestFinalizedAncestryRequiresEveryNativeHeaderAndBothAnchors(t *testing.T) 
 	if err != nil || report.Headers != 3 || report.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) {
 		t.Fatalf("unexpected path result: %+v %v", report, err)
 	}
+	ethereum := bounds
+	ethereum.First.ChainKey = "evm:1"
+	ethereum.Last.ChainKey = "evm:1"
+	if report, err := verifyFinalizedAncestry(context.Background(), path, ethereum); err != nil || report.Headers != 3 {
+		t.Fatalf("unexpected Ethereum path result: %+v %v", report, err)
+	}
 	wrongEndpoint := bounds
 	wrongEndpoint.Last.TimestampMS += 1000
 	if _, err := verifyFinalizedAncestry(context.Background(), path, wrongEndpoint); err == nil || err.Error() != "FINALIZED_ANCESTRY_ENDPOINT" {

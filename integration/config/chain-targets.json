@@ -34,6 +34,18 @@
         "runtime_sha256": "8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4",
         "fee_numerator": 3,
         "fee_denominator": 1000
+      },
+      "additional_public_pool_probes": {
+        "uniswap-v3": {
+          "protocol": "uniswap-v3",
+          "pool": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+          "factory": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+          "token0": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "token1": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+          "runtime_sha256": "92ba07e5b9a121271e3cb6ff1984114eab00dd64f05bd5701682da1a0f3d6afb",
+          "fee_numerator": 500,
+          "fee_denominator": 1000000
+        }
       }
     },
     "base": {

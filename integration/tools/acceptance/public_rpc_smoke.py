@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[3]
 SOL_BLOCK = {"commitment": "finalized", "transactionDetails": "none", "rewards": False,
              "maxSupportedTransactionVersion": 0}
 V3_MULTICALL = {
+    "evm:1": ("0xca11bde05977b3631167028862be2a173976ca11",
+              "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
     "evm:8453": ("0xca11bde05977b3631167028862be2a173976ca11",
                  "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
     "evm:43114": ("0xca11bde05977b3631167028862be2a173976ca11",
