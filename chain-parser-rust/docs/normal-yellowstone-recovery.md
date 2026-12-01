@@ -57,6 +57,11 @@ address for Clock. The Parser qualifies the result only when all shards
 have the same finalized context and Clock, and the closing block anchor
 matches the initial block anchor. Each attempt stays on one RPC endpoint
 and shares the existing account response and shard-count budgets.
+With an explicit batch size, the Parser reads up to eight shards concurrently.
+If the finalized context differs across shards, it may retry the entire read
+twice within the provider deadline. Only a complete successful read becomes
+the baseline record. The WAL retains raw responses already recorded during
+earlier attempts.
 Keep the same batch size when replaying that capture from the source WAL.
 
 ## Same owner RocksDB transaction

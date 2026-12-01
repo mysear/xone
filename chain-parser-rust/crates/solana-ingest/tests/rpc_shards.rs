@@ -103,7 +103,17 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
                         .unwrap_or(Value::Null)
                 })
                 .collect::<Vec<_>>();
-            let slot = if n > 1 && matches!(s.fault, "slot" | "parallel-slot") {
+            let reads_since_genesis = calls
+                .iter()
+                .rev()
+                .take_while(|call| call["method"] != "getGenesisHash")
+                .filter(|call| call["method"] == "getMultipleAccounts")
+                .count();
+            let parallel_drift = reads_since_genesis > 1
+                && (s.fault == "parallel-slot"
+                    || (s.fault == "parallel-slot-once"
+                        && n <= (s.accounts.len() - 1).div_ceil(9)));
+            let slot = if (n > 1 && s.fault == "slot") || parallel_drift {
                 101
             } else if n > 1 && s.fault == "old-slot" {
                 99
@@ -112,7 +122,7 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
             };
             if n > 1 {
                 match s.fault {
-                    "parallel-slot" => {
+                    _ if parallel_drift => {
                         let clock = values.last_mut().unwrap();
                         let mut bytes =
                             STANDARD.decode(clock["data"][0].as_str().unwrap()).unwrap();
@@ -361,8 +371,15 @@ async fn configured_account_batch_limit_shards_small_finalized_scopes() {
         .iter()
         .all(|keys| keys.len() <= 10 && keys.contains(&json!(CLOCK))));
 
-    let (result, _) = execute(chain, accounts, "parallel-slot", 4_000_000, None).await;
+    let (result, calls) = execute(chain, accounts, "parallel-slot", 4_000_000, None).await;
     assert_eq!(result.unwrap_err().0, "ACCOUNT_SHARD_CONTEXT_MISMATCH");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["method"] == "getGenesisHash")
+            .count(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -696,7 +713,12 @@ async fn offline_replay_consumes_the_exact_successful_provider_reads() {
         let (mut chain, accounts) = scope(count);
         chain.solana_rpc_account_batch_size = batch_size;
         let (bad, bad_task, _) = start(accounts.clone(), "anchor").await;
-        let (good, good_task, calls) = start(accounts, "").await;
+        let fault = if batch_size.is_some() {
+            "parallel-slot-once"
+        } else {
+            ""
+        };
+        let (good, good_task, calls) = start(accounts, fault).await;
         chain.rpc_urls = vec![bad, good.clone()];
         let path = std::env::temp_dir().join(format!(
             "xone-solana-baseline-replay-{}-{count}",
@@ -715,7 +737,21 @@ async fn offline_replay_consumes_the_exact_successful_provider_reads() {
             .current_baseline_recorded(&chain, Some(&recorder))
             .await
             .unwrap();
-        let expected_calls = calls.lock().unwrap().len();
+        let calls = calls.lock().unwrap().clone();
+        if batch_size.is_some() {
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call["method"] == "getGenesisHash")
+                    .count(),
+                2
+            );
+        }
+        let start = calls
+            .iter()
+            .rposition(|call| call["method"] == "getGenesisHash")
+            .unwrap();
+        let expected_calls = calls.len() - start;
         drop(recorder);
         bad_task.abort();
         good_task.abort();

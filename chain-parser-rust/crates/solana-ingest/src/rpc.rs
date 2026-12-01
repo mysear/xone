@@ -207,7 +207,7 @@ impl Rpc {
                     sequences: vec![],
                 },
             };
-            match reader.baseline_at(ch).await {
+            match reader.current_baseline(ch).await {
                 Ok((snapshot, parent_slot)) => {
                     if let Err(error) = admit(&snapshot, parent_slot) {
                         last = error;
@@ -397,6 +397,26 @@ pub async fn replay_baseline(
 }
 
 impl BaselineReader<'_> {
+    async fn current_baseline(&mut self, ch: &Chain) -> Result<(Snapshot, Option<u64>)> {
+        let mut result = self.baseline_at(ch).await;
+        if ch.solana_rpc_account_batch_size.is_none() {
+            return result;
+        }
+        // A finalized head can advance while the requests are in flight. Read
+        // the entire scope again and bind only that attempt to the baseline.
+        for _ in 0..2 {
+            if !matches!(&result, Err(error) if error.0 == "ACCOUNT_SHARD_CONTEXT_MISMATCH") {
+                break;
+            }
+            let BaselineInput::Network { sequences, .. } = &mut self.input else {
+                break;
+            };
+            sequences.clear();
+            result = self.baseline_at(ch).await;
+        }
+        result
+    }
+
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.call_capped(method, params, self.max_bytes, "RPC_RESPONSE_LIMIT")
             .await

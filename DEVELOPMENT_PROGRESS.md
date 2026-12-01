@@ -36,6 +36,8 @@ Solana RPC 启用 HTTP gzip。主网实测 Raydium CLMM ProgramData 的同一账
 
 显式配置 Solana HTTP 账户批量上限时，同源账户分片最多八个并发请求。每轮账户响应共用解压后的字节预算，WAL 沿用原顺序。同 slot、Clock 和区块锚点核验均通过后才发布。分片与源 WAL 回归 18 项通过，覆盖并发同步屏障、跨 slot 拒绝、总预算边界和离线回放。主网三池验证中，官方 RPC 和 PublicNode 均出现分片 slot 不一致，Parser 拒绝发布。 [分片回归](chain-parser-rust/crates/solana-ingest/tests/rpc_shards.rs)
 
+遇到 finalized slot 漂移时，启用显式批量上限的 Parser 在同源期限内最多重读完整范围两次。持续漂移到达上限后拒绝发布。18 项定向回归通过，包含漂移后成功读到同一 Bank 的离线 WAL 复验。PublicNode 主网以每批 10 地址发布 slots `476086009`、`476086022`，常规 Router 在启动和刷新后各通过四份免地址双向两跳 ExactIn 与 ExactOut。两次报价图均包含 Raydium CPMM、Raydium CLMM 和 Orca，USDT → USDC 经 Orca，反向经 CLMM。官方 RPC 已发布快照，后续刷新因 HTTP 状态异常撤回报价。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
 Raydium CLMM 高级适配器按原程序处理全零动态费状态，使用静态费并保留限价单、奖励和扩展 bitmap。Solana 主网 Raydium CPMM、Raydium CLMM 和 Orca 三个池同时入图。初始 slot `475968987` 和刷新后 slot `475969023` 共通过八份免地址双向两跳报价，一跳限制均返回 `NO_ROUTE`。单跳四份报价通过于 slot `475969095`。Parser 定向测试 46 项、Router 定向测试 29 项、原程序订单及高级状态差分 2 项、Python 定向测试 36 项通过。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
 Raydium CLMM 的单批 finalized HTTP 读取可在价格移出配置窗口时重新选择 tick 数组。Parser 使用首批池账户确定窗口，随后重新读取全部账户并复核新 Bank。离线 WAL 回放还原相同快照，负例拒绝倒退的账户上下文。Parser 定向测试 107 项通过、3 项忽略。主网以偏离当前价格的七数组窗口启动，slot `475972877` 通过三池入图和免地址双向两跳 ExactIn、ExactOut。 [窗口恢复回归](chain-parser-rust/crates/solana-ingest/tests/rayclmm_decode.rs)
