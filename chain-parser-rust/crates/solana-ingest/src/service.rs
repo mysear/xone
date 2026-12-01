@@ -284,15 +284,18 @@ impl Parser {
             source(chain)?
         } else {
             let mut stop = self.stream_stop.subscribe();
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(self.config.config.journal.request_timeout_ms);
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|closed| *closed) => return Err(err("PARSER_ALREADY_STARTED_OR_CLOSED")),
-                result = tokio::time::timeout(
-                    Duration::from_millis(self.config.config.journal.request_timeout_ms),
+                result = tokio::time::timeout_at(
+                    deadline,
                     self.rpc.select_current_baseline(
                         chain,
                         self.source_wals.get(&chain.key),
                         previous_finalized.as_ref(),
+                        Some(deadline),
                         admit,
                     ),
                 ) => result.map_err(|_| err("BASELINE_DEADLINE"))??,
@@ -839,24 +842,28 @@ async fn quote_head(
     if s.source.is_some() || config.service.mode != "rpc" {
         return Err(failure(err("QUOTE_HEAD_UNAVAILABLE")));
     }
-    tokio::time::timeout(
-        Duration::from_millis(config.journal.request_timeout_ms),
-        async {
-            let before = s.checked_current(&key).await?.reference;
-            let head = s
-                .rpc
-                .quote_head(chain, &before.block, config.startup.max_baseline_age_ms)
-                .await?;
-            if s.checked_current(&key).await?.reference != before {
-                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
-            }
-            Ok(Json(json!({
-                "snapshotRef": before,
-                "observedHead": head,
-                "observedAtMs": now_ms(),
-            })))
-        },
-    )
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(config.journal.request_timeout_ms);
+    tokio::time::timeout_at(deadline, async {
+        let before = s.checked_current(&key).await?.reference;
+        let head = s
+            .rpc
+            .quote_head(
+                chain,
+                &before.block,
+                config.startup.max_baseline_age_ms,
+                deadline,
+            )
+            .await?;
+        if s.checked_current(&key).await?.reference != before {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        Ok(Json(json!({
+            "snapshotRef": before,
+            "observedHead": head,
+            "observedAtMs": now_ms(),
+        })))
+    })
     .await
     .map_err(|_| failure(err("QUOTE_HEAD_UNAVAILABLE")))?
     .map_err(failure)

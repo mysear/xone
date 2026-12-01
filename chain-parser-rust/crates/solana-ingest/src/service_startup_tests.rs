@@ -433,22 +433,38 @@ async fn head_first_skips_stale_rpc_baselines_and_rejects_all_stale() {
 
 #[tokio::test]
 async fn finalized_refresh_advances_on_backup_after_primary_http_failure() {
+    finalized_refresh_uses_backup(1).await;
+}
+
+#[tokio::test]
+async fn finalized_refresh_advances_on_backup_after_primary_timeout() {
+    finalized_refresh_uses_backup(3).await;
+}
+
+async fn finalized_refresh_uses_backup(primary_fault: u8) {
     let (mut chain, primary, primary_task) = provider("finalized-failover", 0, 70).await;
     let (backup_chain, backup, backup_task) = provider("finalized-failover", 0, 70).await;
     chain.rpc_urls.extend(backup_chain.rpc_urls);
     backup.slot.store(101, Ordering::Release);
-    let (cfg, path) = configuration(vec![chain.clone()]);
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    cfg.config.journal.request_timeout_ms = 5000;
+    cfg.token = "failover-fixture".into();
     let (wal_path, limits) = configured_wal(&cfg, &chain.key);
     let parser = Parser::new(cfg).unwrap();
     parser.start().await.unwrap();
     let initial = parser.current(&chain.key).unwrap().reference;
     assert_eq!(initial.block.number_or_slot, 100);
+    assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 1);
     assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 0);
 
-    primary.fault.store(1, Ordering::Release);
+    primary.fault.store(primary_fault, Ordering::Release);
     parser.tick().await;
     let current = parser.current(&chain.key).unwrap().reference;
-    assert!(primary.unavailable_calls.load(Ordering::Acquire) > 0);
+    if primary_fault == 1 {
+        assert!(primary.unavailable_calls.load(Ordering::Acquire) > 0);
+    } else {
+        assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 2);
+    }
     assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 1);
     assert_eq!(current.block.number_or_slot, 101);
     assert_eq!(current.block.parent_hash, initial.block.hash);
@@ -456,7 +472,30 @@ async fn finalized_refresh_advances_on_backup_after_primary_http_failure() {
     assert_eq!(current.canonical_epoch, initial.canonical_epoch);
     assert_eq!(current.online_generation, initial.online_generation + 1);
     assert_eq!(current.journal_seq, initial.journal_seq + 1);
-    assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::OK);
+    backup.head_slot.store(103, Ordering::Release);
+    backup.parent_of_103.store(101, Ordering::Release);
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer failover-fixture".parse().unwrap());
+    assert_eq!(
+        status(
+            State(parser.clone()),
+            headers.clone(),
+            Path(chain.key.clone())
+        )
+        .await
+        .into_response()
+        .status(),
+        StatusCode::OK
+    );
+    let Json(observation) = quote_head(State(parser.clone()), headers, Path(chain.key.clone()))
+        .await
+        .unwrap();
+    assert_eq!(observation["snapshotRef"], json!(current));
+    assert_eq!(observation["observedHead"]["number_or_slot"], 103);
+    assert_eq!(
+        observation["observedHead"]["parent_hash"],
+        current.block.hash
+    );
 
     parser.close().await;
     primary_task.abort();

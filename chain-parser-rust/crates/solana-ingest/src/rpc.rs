@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use tokio::time::Instant;
 use xone_config::Chain;
 use xone_domain::{err, hash, scope_hash, Amount, BlockRef, Result, Snapshot, SnapshotRef};
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -13,6 +14,17 @@ pub struct Rpc {
     pub http: reqwest::Client,
     pub max_bytes: usize,
 }
+
+fn provider_deadline(deadline: Instant, remaining_providers: usize) -> Instant {
+    if remaining_providers == 1 {
+        return deadline;
+    }
+    // Reserve time for fallback and pass unused time to subsequent providers.
+    let now = Instant::now();
+    let remaining = u32::try_from(remaining_providers).unwrap_or(u32::MAX);
+    now + deadline.saturating_duration_since(now) / remaining
+}
+
 impl Rpc {
     pub async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value> {
         let body = self
@@ -62,9 +74,14 @@ impl Rpc {
         chain: &Chain,
         bank: &BlockRef,
         max_age_ms: u64,
+        deadline: Instant,
     ) -> Result<BlockRef> {
-        for url in &chain.rpc_urls {
-            if let Ok(head) = self.quote_head_at(url, chain, bank, max_age_ms).await {
+        for (index, url) in chain.rpc_urls.iter().enumerate() {
+            let attempt = provider_deadline(deadline, chain.rpc_urls.len() - index);
+            if let Ok(Ok(head)) =
+                tokio::time::timeout_at(attempt, self.quote_head_at(url, chain, bank, max_age_ms))
+                    .await
+            {
                 return Ok(head);
             }
         }
@@ -128,7 +145,7 @@ impl Rpc {
         ch: &Chain,
         recorder: Option<&Recorder>,
     ) -> Result<Snapshot> {
-        self.select_current_baseline(ch, recorder, None, |_, _| Ok(()))
+        self.select_current_baseline(ch, recorder, None, None, |_, _| Ok(()))
             .await
     }
     pub(crate) async fn select_current_baseline(
@@ -136,17 +153,23 @@ impl Rpc {
         ch: &Chain,
         recorder: Option<&Recorder>,
         previous_finalized: Option<&BlockRef>,
+        deadline: Option<Instant>,
         admit: impl Fn(&Snapshot, Option<u64>) -> Result<()>,
     ) -> Result<Snapshot> {
         check_confirmation(ch)?;
         let mut last = err("NO_HEALTHY_PROVIDER");
-        for url in &ch.rpc_urls {
+        for (index, url) in ch.rpc_urls.iter().enumerate() {
+            let remaining_providers = ch.rpc_urls.len() - index;
+            let attempt_deadline = deadline
+                .filter(|_| remaining_providers > 1)
+                .map(|end| provider_deadline(end, remaining_providers));
             let mut reader = BaselineReader {
                 max_bytes: self.max_bytes,
                 input: BaselineInput::Network {
                     rpc: self,
                     url,
                     recorder,
+                    attempt_deadline,
                     sequences: vec![],
                 },
             };
@@ -264,6 +287,7 @@ enum BaselineInput<'a> {
         rpc: &'a Rpc,
         url: &'a str,
         recorder: Option<&'a Recorder>,
+        attempt_deadline: Option<Instant>,
         sequences: Vec<u64>,
     },
     Archive {
@@ -337,11 +361,16 @@ impl BaselineReader<'_> {
                 rpc,
                 url,
                 recorder,
+                attempt_deadline,
                 sequences,
             } => {
-                let body = rpc
-                    .response(url, method, &params, limit, limit_error)
-                    .await?;
+                let response = rpc.response(url, method, &params, limit, limit_error);
+                let body = match attempt_deadline {
+                    Some(deadline) => tokio::time::timeout_at(*deadline, response)
+                        .await
+                        .map_err(|_| err("RPC_PROVIDER_DEADLINE"))??,
+                    None => response.await?,
+                };
                 if let Some(recorder) = recorder {
                     sequences.push(recorder.capture_async(url, method, &params, &body).await?);
                 }

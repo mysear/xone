@@ -26,6 +26,8 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 2026-12-01，Solana finalized HTTP 主备切换通过本地 Parser 回归。主源发布 slot 100 后返回 503，备用源接续发布父块匹配的 slot 101。writer epoch 和 canonical epoch 保持，在线代次与 journal 游标各前进 1，源 WAL 可离线回放新快照。启动与故障隔离共 15 项通过、2 项忽略。公开 RPC 的主网主备联验仍待通过，本轮完整池快照在启动时超时。 [主备切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
+同日修复 Solana HTTP 慢主源耗尽整轮预算的问题。finalized 快照和报价头读取按剩余服务端分配时间，快速失败会把剩余时间留给后续服务端。修复前已复现 `BASELINE_DEADLINE` 和链暂时失去就绪，修复后备用源发布 slot 101，报价头核验返回 slot 103，WAL 可离线回放。Parser 单测、账户分片和源 WAL 共 78 项通过、3 项忽略。 [超时切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
+
 七条 EVM 链的固定块浏览器回归覆盖 12 个已发布池、28 份免地址双向单跳 ExactIn 和 ExactOut 报价，以及 Ethereum 双向两跳。测试核对池表、报价所用池与代币路径、完整快照引用、页面区块号及 Router 的跳数上限。 [浏览器复验](frontend/README.md#七链固定区块联调)
 
 Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `475923706` 的 USDT ↔ USDC 两跳均通过 Chrome 复验。两个方向、两种模式共 8 份免地址报价与相同快照的 API 验收结果一致。两跳用例的四种报价均验证了限制一跳时的提示。两个区块头由 PublicNode 独立复核。 [主网浏览器复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
@@ -35,6 +37,10 @@ Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `47592
 Raydium CLMM 静态费通过受控 Yellowstone 连续 slots `123456–123457` 到常规 Parser 和 Router 的联验。AmmConfig 费率从 2500 降为 0，在线代次和 journal 游标各前进 1。八份免地址 ExactIn 和 ExactOut 报价匹配对应的原程序参考金额，受控正常流及 Router 联验共 22 项通过。 [复验入口](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 独立工作目录可从固定 npm 包恢复 93 份 EVM 参考输入。复验覆盖完整文件清单、重复恢复和损坏缓存拒绝。Uniswap V2 原始字节码的 10 个场景完成精确复算，50 个证据篡改反例通过。Singleton 的 Go Parser、Rust Parser 和 Router 差分验收也通过。 [EVM 参考复验](integration/tools/reference/evm-execution/README.md)
+
+Stable 差分在独立源码目录通过。按两个已入库的 npm 锁文件恢复 stable-reference 和 singleton-reference 的 Node 依赖，并校验 93 份固定 EVM 参考输入。Go Parser、Router 和 Rust Parser 三段均通过，覆盖报告中的 180 个定价向量、16 个分配向量和 12 项 CPMM 版本准入测试。 [Stable 差分](integration/tools/acceptance/stable_differential.py)
+
+Router 独立目录全量测试首跑 1,367 项通过、21 项失败、105 项忽略。失败集中在缺少生成 SBF 运行件的 6 个 Solana 下单准备和资金核对套件。补齐运行件后，三个定向兼容性用例通过。六套件并行复跑仍出现 SBF worker 超时及隔离目录被清理后的路径错误，Router 全量回归仍待通过。
 
 本地 Agave → Yellowstone → Parser → Router 已通过 Raydium CPMM 联验。初次同步 slot 1–3，账户写入发生在 slot 35，断线后从 slot 49 回放并补齐至 slot 62，同账本重启后在 slot 146 恢复解析。初次同步、回放、重启三阶段共 12 份免地址报价逐项绑定 Parser 的已提交日志。输入 1,000 时，双向 ExactIn 输出为 1,816 和 473。目标输出 100 时，双向 ExactOut 所需输入为 52 和 204，均为最小单位。停机期间四种报价均返回 `503 CHAIN_NOT_READY`。另有 36 项正常流和 CPMM 解析测试及 Clippy 通过。 [复验命令](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
 
