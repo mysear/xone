@@ -509,7 +509,7 @@ async fn rpc_recenters_moved_tick_and_replays_the_complete_second_bank() {
     let mut f = Fixture::new();
     f.pool.raydium_clmm.as_mut().unwrap().tick_array_starts = vec![120, 180, 240];
     let (result, calls, _) = run_rpc_with_wal(f, false, 101, None).await;
-    assert_eq!(result.unwrap_err().0, "RAYCLMM_WINDOW_CONTEXT_REGRESSED");
+    assert_eq!(result.unwrap_err().0, "TICK_WINDOW_CONTEXT_REGRESSED");
     assert_eq!(calls.len(), 3);
 }
 #[tokio::test]

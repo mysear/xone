@@ -97,16 +97,21 @@ pub fn decode_rpc_account(id: &str, oracle: &str, v: &Value) -> Result<RpcAccoun
     })
 }
 
-pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
-    if !matches!(
-        p.protocol.as_str(),
+pub(crate) fn supports_profile(protocol: &str) -> bool {
+    matches!(
+        protocol,
         PROFILE
             | "orca-whirlpools-rewards"
             | "orca-whirlpools-adaptive"
             | "orca-whirlpools-adaptive-rewards"
             | "orca-whirlpools-adaptive-dynamic"
             | orca_token_2022::PROFILE
-    ) || p.program_id != PROGRAM_ID
+    )
+}
+
+pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
+    if !supports_profile(&p.protocol)
+        || p.program_id != PROGRAM_ID
         || p.accounts.len() != 6
         || p.accounts[0] != p.id
         || p.accounts[4] != p.token0
@@ -203,6 +208,39 @@ pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
         }
     }
     Ok(ids)
+}
+
+pub(crate) fn refreshed_tick_window(
+    pool: &PoolConfig,
+    account: &RpcAccount,
+) -> Result<Option<Vec<i32>>> {
+    let config = pool
+        .orca_whirlpool
+        .as_ref()
+        .ok_or_else(|| err("ORCA_CONFIG_REQUIRED"))?;
+    if account.executable || account.owner != PROGRAM_ID || account.data.len() != 653 {
+        return Err(err("ACCOUNT_OWNER_OR_LAYOUT"));
+    }
+    let state = &account.data;
+    if state[..8] != discriminator("Whirlpool") {
+        return Err(err("ORCA_CONFIG_LAYOUT_OR_FLAGS"));
+    }
+    let span = 88 * i32::from(u16_at(state, 41));
+    if span == 0 || config.tick_array_starts[1] - config.tick_array_starts[0] != span {
+        return Err(err("ORCA_ARRAY_SEQUENCE"));
+    }
+    let tick = i32_at(state, 81);
+    if !(MIN_TICK - 1..=MAX_TICK).contains(&tick) {
+        return Err(err("ORCA_TICK_RANGE"));
+    }
+    let index = tick.div_euclid(span);
+    if config.tick_array_starts.contains(&(index * span)) {
+        return Ok(None);
+    }
+    let range = MIN_TICK.div_euclid(span)..=MAX_TICK.div_euclid(span);
+    crate::rpc::center_tick_window(index, span, config.tick_array_starts.len(), range)
+        .map(Some)
+        .ok_or_else(|| err("ORCA_CURRENT_TICK_UNPROVEN"))
 }
 
 fn decode_array(

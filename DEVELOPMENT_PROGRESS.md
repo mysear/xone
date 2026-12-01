@@ -34,6 +34,8 @@ Raydium CLMM 高级适配器按原程序处理全零动态费状态，使用静�
 
 Raydium CLMM 的单批 finalized HTTP 读取可在价格移出配置窗口时重新选择 tick 数组。Parser 使用首批池账户确定窗口，随后重新读取全部账户并复核新 Bank。离线 WAL 回放还原相同快照，负例拒绝倒退的账户上下文。Parser 定向测试 107 项通过、3 项忽略。主网以偏离当前价格的七数组窗口启动，slot `475972877` 通过三池入图和免地址双向两跳 ExactIn、ExactOut。 [窗口恢复回归](chain-parser-rust/crates/solana-ingest/tests/rayclmm_decode.rs)
 
+Orca Whirlpools 与分片读取也支持恢复过期 tick 窗口。16 池回归覆盖两轮分片重读及同一 finalized Bank 发布。Solana 主网从偏离当前价格八个数组的 Orca 窗口启动，在 slot `475977926` 恢复 Orca 与 Raydium CPMM 两池入图，刷新至 slot `475978060` 后再次验证。两轮共通过八份 USDT ↔ WSOL ↔ USDC 免地址双向两跳 ExactIn、ExactOut。定向回归 116 项通过、3 项忽略，Rust 格式与 Clippy 检查通过。临时源码、编译目录、日志和主网测试数据已清理，本轮未生成 Docker 资源。 [分片恢复回归](chain-parser-rust/crates/solana-ingest/tests/rpc_shards.rs)
+
 七条 EVM 链的固定块浏览器回归覆盖 12 个已发布池、28 份免地址双向单跳 ExactIn 和 ExactOut 报价，以及 Ethereum 双向两跳。测试核对池表、报价所用池与代币路径、完整快照引用、页面区块号及 Router 的跳数上限。 [浏览器复验](frontend/README.md#七链固定区块联调)
 
 Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `475923706` 的 USDT ↔ USDC 两跳均通过 Chrome 复验。两个方向、两种模式共 8 份免地址报价与相同快照的 API 验收结果一致。两跳用例的四种报价均验证了限制一跳时的提示。两个区块头由 PublicNode 独立复核。 [主网浏览器复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)

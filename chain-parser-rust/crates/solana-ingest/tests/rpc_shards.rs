@@ -200,6 +200,54 @@ async fn run(
     let (chain, accounts) = scope(count);
     execute(chain, accounts, fault, 4_000_000, None).await
 }
+
+#[tokio::test]
+async fn moved_orca_windows_refetch_the_complete_scope_in_fresh_shards() {
+    let (mut chain, accounts) = scope(16);
+    let configured = chain.pools[0]
+        .orca_whirlpool
+        .as_ref()
+        .unwrap()
+        .tick_array_starts
+        .clone();
+    let span = configured[1] - configured[0];
+    for pool in &mut chain.pools {
+        let config = pool.orca_whirlpool.as_mut().unwrap();
+        for start in &mut config.tick_array_starts {
+            *start += 4 * span;
+        }
+    }
+    let (result, calls) = execute(chain, accounts, "", 4_000_000, None).await;
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.pools.len(), 16);
+    assert_eq!(snapshot.source, "RPC_SAME_FINALIZED_CONTEXT_SHARDS");
+    for pool in snapshot.pools {
+        let state = pool.orca_whirlpool.unwrap();
+        assert_eq!(state.bank_slot, 100);
+        assert_eq!(
+            state
+                .tick_arrays
+                .iter()
+                .map(|array| array.start_tick_index)
+                .collect::<Vec<_>>(),
+            configured
+        );
+    }
+    let shards = calls
+        .iter()
+        .filter(|call| call["method"] == "getMultipleAccounts")
+        .collect::<Vec<_>>();
+    assert_eq!(shards.len(), 4);
+    assert_ne!(shards[0]["params"][0], shards[2]["params"][0]);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["method"] == "getBlock")
+            .count(),
+        3
+    );
+}
+
 #[tokio::test]
 async fn same_finalized_context_shards_decode_all_pools_without_cross_slot_stitching() {
     let (chain, accounts) = scope(16);

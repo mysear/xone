@@ -168,12 +168,9 @@ pub(crate) fn refreshed_tick_window(
     };
     let lower = min_index.max(MIN_TICK.div_euclid(span));
     let upper = max_index.min(MAX_TICK.div_euclid(span));
-    let count = config.tick_array_starts.len() as i32;
-    if !(lower..=upper).contains(&index) || upper - lower + 1 < count {
-        return Err(err("RAYCLMM_CURRENT_TICK_UNPROVEN"));
-    }
-    let first = (index - count / 2).clamp(lower, upper - count + 1);
-    Ok(Some((first..first + count).map(|i| i * span).collect()))
+    crate::rpc::center_tick_window(index, span, config.tick_array_starts.len(), lower..=upper)
+        .map(Some)
+        .ok_or_else(|| err("RAYCLMM_CURRENT_TICK_UNPROVEN"))
 }
 
 pub fn decode_raydium_clmm(

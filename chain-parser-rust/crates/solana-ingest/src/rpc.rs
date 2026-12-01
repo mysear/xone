@@ -3,12 +3,29 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use tokio::time::Instant;
 use xone_config::Chain;
 use xone_domain::{err, hash, scope_hash, Amount, BlockRef, Result, Snapshot, SnapshotRef};
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+pub(crate) const MAX_ACCOUNT_SHARDS: usize = 32;
+
+pub(crate) fn center_tick_window(
+    index: i32,
+    span: i32,
+    count: usize,
+    range: RangeInclusive<i32>,
+) -> Option<Vec<i32>> {
+    let (lower, upper) = range.into_inner();
+    let count = count as i32;
+    if !(lower..=upper).contains(&index) || upper - lower + 1 < count {
+        return None;
+    }
+    let first = (index - count / 2).clamp(lower, upper - count + 1);
+    Some((first..first + count).map(|i| i * span).collect())
+}
 #[derive(Clone)]
 pub struct Rpc {
     pub http: reqwest::Client,
@@ -303,7 +320,7 @@ struct BaselineReader<'a> {
 
 enum BaselineAttempt {
     Complete(Snapshot, Option<u64>),
-    RecenterRaydium { chain: Chain, observed_slot: u64 },
+    Recenter { chain: Chain, observed_slot: u64 },
 }
 
 /// Reconstruct a completed provider read in an existing WAL, defaulting to the latest. The archive
@@ -442,7 +459,7 @@ impl BaselineReader<'_> {
             .cloned()
             .collect::<Vec<_>>();
         // 32 account requests plus genesis and two anchors: at most 35 calls.
-        if ids.len() > 32 * 99 {
+        if ids.len() > MAX_ACCOUNT_SHARDS * 99 {
             return Err(err("ACCOUNT_SHARD_COUNT_LIMIT"));
         }
         let mut remaining = self.max_bytes;
@@ -522,7 +539,7 @@ impl BaselineReader<'_> {
         }
         let attempt = self.read_baseline(ch, None).await?;
         let attempt = match attempt {
-            BaselineAttempt::RecenterRaydium {
+            BaselineAttempt::Recenter {
                 chain,
                 observed_slot,
             } => self.read_baseline(&chain, Some(observed_slot)).await?,
@@ -530,7 +547,7 @@ impl BaselineReader<'_> {
         };
         match attempt {
             BaselineAttempt::Complete(snapshot, parent) => Ok((snapshot, parent)),
-            BaselineAttempt::RecenterRaydium { .. } => Err(err("RAYCLMM_CURRENT_TICK_UNPROVEN")),
+            BaselineAttempt::Recenter { .. } => Err(err("TICK_WINDOW_UNPROVEN")),
         }
     }
 
@@ -647,28 +664,42 @@ impl BaselineReader<'_> {
             .collect::<Result<BTreeMap<_, _>>>()?;
         if let Some(observed) = observed_slot {
             if slot < observed {
-                return Err(err("RAYCLMM_WINDOW_CONTEXT_REGRESSED"));
+                return Err(err("TICK_WINDOW_CONTEXT_REGRESSED"));
             }
-        } else if !sharded && !clmm_ids.is_empty() {
+        } else if !clmm_ids.is_empty() || !orca_ids.is_empty() {
             // Re-read the complete scope at one bank after changing any tick PDA.
             // The initial account response remains in the WAL for deterministic replay.
             let mut updated = None;
             for (index, pool) in ch.pools.iter().enumerate() {
-                if xone_domain::raydium_clmm::supports_classic_profile(&pool.protocol) {
-                    let state = crate::raydium::RpcAccount::decode(&values[&pool.id])?;
-                    if let Some(starts) = crate::raydium_clmm::refreshed_tick_window(pool, &state)?
-                    {
-                        let adjusted_chain = updated.get_or_insert_with(|| ch.clone());
-                        let config = adjusted_chain.pools[index]
+                let raydium = xone_domain::raydium_clmm::supports_classic_profile(&pool.protocol);
+                let orca = crate::orca::supports_profile(&pool.protocol);
+                if !raydium && !orca {
+                    continue;
+                }
+                let state = crate::raydium::RpcAccount::decode(&values[&pool.id])?;
+                let starts = if raydium {
+                    crate::raydium_clmm::refreshed_tick_window(pool, &state)?
+                } else {
+                    crate::orca::refreshed_tick_window(pool, &state)?
+                };
+                if let Some(starts) = starts {
+                    let adjusted = &mut updated.get_or_insert_with(|| ch.clone()).pools[index];
+                    let window = if raydium {
+                        adjusted
                             .raydium_clmm
                             .as_mut()
-                            .ok_or_else(|| err("RAYCLMM_CONFIG_REQUIRED"))?;
-                        config.tick_array_starts = starts;
-                    }
+                            .map(|cfg| &mut cfg.tick_array_starts)
+                    } else {
+                        adjusted
+                            .orca_whirlpool
+                            .as_mut()
+                            .map(|cfg| &mut cfg.tick_array_starts)
+                    };
+                    *window.ok_or_else(|| err("TICK_WINDOW_CONFIG_REQUIRED"))? = starts;
                 }
             }
             if let Some(chain) = updated {
-                return Ok(BaselineAttempt::RecenterRaydium {
+                return Ok(BaselineAttempt::Recenter {
                     chain,
                     observed_slot: slot,
                 });

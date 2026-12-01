@@ -68,7 +68,8 @@ pub struct BaselineRead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalized_ancestor: Option<BlockRef>,
 }
-const MAX_BASELINE_CALLS: usize = 35; // genesis, up to 32 account shards and two block checks
+// Genesis, two bounded account reads, the discovery anchor, and two final anchors.
+const MAX_BASELINE_CALLS: usize = 4 + 2 * crate::rpc::MAX_ACCOUNT_SHARDS;
 
 impl BaselineRead {
     fn valid_at(&self, session: u64, sequence: u64) -> bool {
