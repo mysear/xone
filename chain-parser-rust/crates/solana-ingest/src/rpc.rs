@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use tokio::time::Instant;
 use xone_config::Chain;
 use xone_domain::{err, hash, scope_hash, Amount, BlockRef, Result, Snapshot, SnapshotRef};
@@ -57,7 +61,18 @@ impl Rpc {
         limit: usize,
         limit_error: &'static str,
     ) -> Result<Vec<u8>> {
-        if limit == 0 {
+        self.response_with_budget(url, method, params, &AtomicUsize::new(limit), limit_error)
+            .await
+    }
+    async fn response_with_budget(
+        &self,
+        url: &str,
+        method: &str,
+        params: &Value,
+        remaining: &AtomicUsize,
+        limit_error: &'static str,
+    ) -> Result<Vec<u8>> {
+        if remaining.load(Ordering::Relaxed) == 0 {
             return Err(err(limit_error));
         }
         let mut response = self
@@ -72,9 +87,11 @@ impl Rpc {
         }
         let mut b = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| err("RPC_NETWORK"))? {
-            if b.len()
-                .checked_add(chunk.len())
-                .is_none_or(|size| size > limit)
+            if remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
+                    size.checked_sub(chunk.len())
+                })
+                .is_err()
             {
                 return Err(err(limit_error));
             }
@@ -396,9 +413,8 @@ impl BaselineReader<'_> {
             BaselineInput::Network {
                 rpc,
                 url,
-                recorder,
                 attempt_deadline,
-                sequences,
+                ..
             } => {
                 let response = rpc.response(url, method, &params, limit, limit_error);
                 let body = match attempt_deadline {
@@ -407,10 +423,7 @@ impl BaselineReader<'_> {
                         .map_err(|_| err("RPC_PROVIDER_DEADLINE"))??,
                     None => response.await?,
                 };
-                if let Some(recorder) = recorder {
-                    sequences.push(recorder.capture_async(url, method, &params, &body).await?);
-                }
-                body
+                return self.record_response(method, &params, body).await;
             }
             BaselineInput::Archive {
                 wal,
@@ -437,6 +450,69 @@ impl BaselineReader<'_> {
             }
         };
         Ok((decode_reply(&body)?, body.len()))
+    }
+    async fn record_response(
+        &mut self,
+        method: &str,
+        params: &Value,
+        body: Vec<u8>,
+    ) -> Result<(Value, usize)> {
+        if let BaselineInput::Network {
+            url,
+            recorder: Some(recorder),
+            sequences,
+            ..
+        } = &mut self.input
+        {
+            sequences.push(recorder.capture_async(url, method, params, &body).await?);
+        }
+        Ok((decode_reply(&body)?, body.len()))
+    }
+
+    async fn prefetch_account_shards(
+        &self,
+        requests: &[Value],
+    ) -> Result<BTreeMap<usize, Result<Vec<u8>>>> {
+        let BaselineInput::Network {
+            rpc,
+            url,
+            attempt_deadline,
+            ..
+        } = &self.input
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let remaining = Arc::new(AtomicUsize::new(self.max_bytes));
+        let mut replies = BTreeMap::new();
+        for (wave, batch) in requests.chunks(8).enumerate() {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (offset, params) in batch.iter().cloned().enumerate() {
+                let (rpc, url, deadline) = ((*rpc).clone(), (*url).to_owned(), *attempt_deadline);
+                let remaining = remaining.clone();
+                tasks.spawn(async move {
+                    let read = rpc.response_with_budget(
+                        &url,
+                        "getMultipleAccounts",
+                        &params,
+                        &remaining,
+                        "ACCOUNT_SHARD_RESPONSE_BUDGET",
+                    );
+                    let reply = match deadline {
+                        Some(deadline) => match tokio::time::timeout_at(deadline, read).await {
+                            Ok(reply) => reply,
+                            Err(_) => Err(err("RPC_PROVIDER_DEADLINE")),
+                        },
+                        None => read.await,
+                    };
+                    (wave * 8 + offset, reply)
+                });
+            }
+            while let Some(task) = tasks.join_next().await {
+                let (index, reply) = task.map_err(|_| err("RPC_ACCOUNT_SHARD_TASK"))?;
+                replies.insert(index, reply);
+            }
+        }
+        Ok(replies)
     }
     async fn block_at(&mut self, ch: &Chain, slot: u64) -> Result<Value> {
         self.call("getBlock", block_params(slot, &ch.confirmation_tag))
@@ -483,17 +559,36 @@ impl BaselineReader<'_> {
         let mut guard = None;
         let mut anchor = None;
         let mut accounts = BTreeMap::new();
-        for part in ids.chunks(keys_per_shard) {
-            let mut requested = part.to_vec();
-            requested.push(clock.into());
-            let (result, bytes) = self
-                .call_capped(
+        let parts = ids.chunks(keys_per_shard);
+        let requests = parts
+            .clone()
+            .map(|part| {
+                let requested = part
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(clock))
+                    .collect::<Vec<_>>();
+                json!([requested,{"encoding":"base64","commitment":"finalized"}])
+            })
+            .collect::<Vec<_>>();
+        let mut prefetched = BTreeMap::new();
+        if ch.solana_rpc_account_batch_size.is_some() {
+            prefetched = self.prefetch_account_shards(&requests).await?;
+        }
+        for (index, (part, params)) in parts.zip(requests).enumerate() {
+            let (result, bytes) = if let Some(reply) = prefetched.remove(&index) {
+                // Preserve the WAL order used by sequential acquisition and legacy replays.
+                self.record_response("getMultipleAccounts", &params, reply?)
+                    .await?
+            } else {
+                self.call_capped(
                     "getMultipleAccounts",
-                    json!([requested,{"encoding":"base64","commitment":"finalized"}]),
+                    params,
                     remaining,
                     "ACCOUNT_SHARD_RESPONSE_BUDGET",
                 )
-                .await?;
+                .await?
+            };
             remaining = remaining
                 .checked_sub(bytes)
                 .ok_or_else(|| err("ACCOUNT_SHARD_RESPONSE_BUDGET"))?;
@@ -507,7 +602,7 @@ impl BaselineReader<'_> {
                 .as_array()
                 .ok_or_else(|| err("ACCOUNT_DATA_MISSING"))?
                 .clone();
-            if values.len() != requested.len() {
+            if values.len() != part.len() + 1 {
                 return Err(err("ACCOUNT_BATCH_INCOMPLETE"));
             }
             let clock_value = values

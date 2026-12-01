@@ -74,8 +74,14 @@ struct Mock {
     accounts: Arc<BTreeMap<String, Value>>,
     calls: Arc<Mutex<Vec<Value>>>,
     fault: &'static str,
+    account_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
+    if q["method"] == "getMultipleAccounts" {
+        if let Some(barrier) = &s.account_barrier {
+            barrier.wait().await;
+        }
+    }
     let mut calls = s.calls.lock().unwrap();
     calls.push(q.clone());
     let n = calls
@@ -97,7 +103,7 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
                         .unwrap_or(Value::Null)
                 })
                 .collect::<Vec<_>>();
-            let slot = if n > 1 && s.fault == "slot" {
+            let slot = if n > 1 && matches!(s.fault, "slot" | "parallel-slot") {
                 101
             } else if n > 1 && s.fault == "old-slot" {
                 99
@@ -106,6 +112,13 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
             };
             if n > 1 {
                 match s.fault {
+                    "parallel-slot" => {
+                        let clock = values.last_mut().unwrap();
+                        let mut bytes =
+                            STANDARD.decode(clock["data"][0].as_str().unwrap()).unwrap();
+                        bytes[..8].copy_from_slice(&101u64.to_le_bytes());
+                        clock["data"][0] = json!(STANDARD.encode(bytes));
+                    }
                     "short" => {
                         values.pop();
                     }
@@ -165,10 +178,13 @@ async fn start(
     fault: &'static str,
 ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let account_barrier = (fault == "parallel-required")
+        .then(|| Arc::new(tokio::sync::Barrier::new((accounts.len() - 1).div_ceil(9))));
     let mock = Mock {
         accounts: Arc::new(accounts),
         calls: calls.clone(),
         fault,
+        account_barrier,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -324,7 +340,14 @@ async fn configured_account_batch_limit_shards_small_finalized_scopes() {
     let (mut chain, accounts) = scope(4);
     assert!((11..=100).contains(&accounts.len()));
     chain.solana_rpc_account_batch_size = Some(10);
-    let (result, calls) = execute(chain.clone(), accounts.clone(), "", 4_000_000, None).await;
+    let (result, calls) = execute(
+        chain.clone(),
+        accounts.clone(),
+        "parallel-required",
+        4_000_000,
+        None,
+    )
+    .await;
     let snapshot = result.unwrap();
     assert_eq!(snapshot.pools.len(), 4);
     assert_eq!(snapshot.source, "RPC_SAME_FINALIZED_CONTEXT_SHARDS");
@@ -338,7 +361,7 @@ async fn configured_account_batch_limit_shards_small_finalized_scopes() {
         .iter()
         .all(|keys| keys.len() <= 10 && keys.contains(&json!(CLOCK))));
 
-    let (result, _) = execute(chain, accounts, "slot", 4_000_000, None).await;
+    let (result, _) = execute(chain, accounts, "parallel-slot", 4_000_000, None).await;
     assert_eq!(result.unwrap_err().0, "ACCOUNT_SHARD_CONTEXT_MISMATCH");
 }
 
@@ -374,23 +397,25 @@ async fn shard_clock_completeness_and_bank_barriers_reject_partial_snapshots() {
 }
 #[tokio::test]
 async fn aggregate_account_wire_budget_is_not_multiplied_by_the_number_of_shards() {
-    let (result, calls) = run(16, "").await;
-    result.unwrap();
-    let sizes = calls
-        .iter()
-        .filter(|q| q["method"] == "getMultipleAccounts")
-        .map(|q| q["response_bytes"].as_u64().unwrap() as usize)
-        .collect::<Vec<_>>();
-    let total = sizes.iter().sum::<usize>();
-    let largest = *sizes.iter().max().unwrap();
-    assert!(total > largest);
-    for budget in [largest, total - 1] {
-        let (chain, accounts) = scope(16);
-        let (result, _) = execute(chain, accounts, "", budget, None).await;
-        assert_eq!(result.unwrap_err().0, "ACCOUNT_SHARD_RESPONSE_BUDGET");
+    for batch_size in [None, Some(10)] {
+        let (mut chain, accounts) = scope(16);
+        chain.solana_rpc_account_batch_size = batch_size;
+        let (result, calls) = execute(chain.clone(), accounts.clone(), "", 4_000_000, None).await;
+        result.unwrap();
+        let sizes = calls
+            .iter()
+            .filter(|q| q["method"] == "getMultipleAccounts")
+            .map(|q| q["response_bytes"].as_u64().unwrap() as usize)
+            .collect::<Vec<_>>();
+        let total = sizes.iter().sum::<usize>();
+        let largest = *sizes.iter().max().unwrap();
+        assert!(total > largest);
+        for budget in [largest, total - 1] {
+            let (result, _) = execute(chain.clone(), accounts.clone(), "", budget, None).await;
+            assert_eq!(result.unwrap_err().0, "ACCOUNT_SHARD_RESPONSE_BUDGET");
+        }
+        assert!(execute(chain, accounts, "", total, None).await.0.is_ok());
     }
-    let (chain, accounts) = scope(16);
-    assert!(execute(chain, accounts, "", total, None).await.0.is_ok());
 }
 #[tokio::test]
 async fn single_batch_compatibility_is_retained_and_nonfinalized_shards_rejected() {

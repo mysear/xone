@@ -34,6 +34,8 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 Solana RPC 启用 HTTP gzip。主网实测 Raydium CLMM ProgramData 的同一账户读取为 748,256 传输字节，解压后为 2,267,203 字节。响应预算按解压后的字节数校验。Parser、账户分片及源 WAL 共 87 项通过、3 项忽略。Raydium CPMM 和 Orca 的八份免地址双向两跳报价通过启动及刷新验收，刷新后发布 slot `475963122`。包含高级 Raydium CLMM 的四池复验已读到主网账户，解码在 `RAYCLMM_DYNAMIC_PARAMETERS` 处拒绝。 [响应预算回归](chain-parser-rust/crates/solana-ingest/tests/source_wal_rpc.rs)
 
+显式配置 Solana HTTP 账户批量上限时，同源账户分片最多八个并发请求。每轮账户响应共用解压后的字节预算，WAL 沿用原顺序。同 slot、Clock 和区块锚点核验均通过后才发布。分片与源 WAL 回归 18 项通过，覆盖并发同步屏障、跨 slot 拒绝、总预算边界和离线回放。主网三池验证中，官方 RPC 和 PublicNode 均出现分片 slot 不一致，Parser 拒绝发布。 [分片回归](chain-parser-rust/crates/solana-ingest/tests/rpc_shards.rs)
+
 Raydium CLMM 高级适配器按原程序处理全零动态费状态，使用静态费并保留限价单、奖励和扩展 bitmap。Solana 主网 Raydium CPMM、Raydium CLMM 和 Orca 三个池同时入图。初始 slot `475968987` 和刷新后 slot `475969023` 共通过八份免地址双向两跳报价，一跳限制均返回 `NO_ROUTE`。单跳四份报价通过于 slot `475969095`。Parser 定向测试 46 项、Router 定向测试 29 项、原程序订单及高级状态差分 2 项、Python 定向测试 36 项通过。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
 Raydium CLMM 的单批 finalized HTTP 读取可在价格移出配置窗口时重新选择 tick 数组。Parser 使用首批池账户确定窗口，随后重新读取全部账户并复核新 Bank。离线 WAL 回放还原相同快照，负例拒绝倒退的账户上下文。Parser 定向测试 107 项通过、3 项忽略。主网以偏离当前价格的七数组窗口启动，slot `475972877` 通过三池入图和免地址双向两跳 ExactIn、ExactOut。 [窗口恢复回归](chain-parser-rust/crates/solana-ingest/tests/rayclmm_decode.rs)
