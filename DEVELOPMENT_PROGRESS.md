@@ -24,6 +24,8 @@
 
 Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过连续冻结 Bank、账户写入、断线补洞及同账本重启。修复后，Parser 将回放起始 slot 写入注册请求，导出器从该 slot 起生成证明并沿用原父 Bank。实测请求从 slot 49 回放，服务端最早保留 slot 45，WAL 代次 2，最终状态为 `LIVE` 且 `replay_sufficient=true`。另外通过 15 项 Bank 证明测试、57 项 Parser 单测、18 项 Yellowstone 正常流测试和 10 项传输测试。主网三个协议组合仍待历史 Bank 与 Router 联验。 [部署与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
+2026-12-01，本地 Agave 连续流将 Raydium CPMM 和 Orca Whirlpools 发布到同一 Router 图。Parser 连续发布 slots `1–3` 并验证 slot `35` 的账户写入。初次报价锚定 slot `36`，从 slot `40` 回放后锚定 `63` 和 `65`，同账本重启后锚定 `148`。三阶段各通过 8 份免地址双向 ExactIn 和 ExactOut，覆盖 CPMM 单跳、跨 DEX 两跳和一跳限制。停机期间 8 份请求均返回 `503 CHAIN_NOT_READY`。账户范围写入复用配额检查已生成的序列化数据。原生联验、常规流、显式报价、账户状态和传输定向回归共 133 项通过、6 项忽略。隔离源码、编译件、账本、报告和日志已删除，本轮未生成 Docker 资源。 [原生联验](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
+
 2026-12-01，Solana finalized HTTP 主备切换通过本地 Parser 回归。主源发布 slot 100 后返回 503，备用源接续发布父块匹配的 slot 101。writer epoch 和 canonical epoch 保持，在线代次与 journal 游标各前进 1，源 WAL 可离线回放新快照。启动与故障隔离共 15 项通过、2 项忽略。公开 RPC 的主网主备联验仍待通过，本轮完整池快照在启动时超时。 [主备切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
 同日修复 Solana HTTP 慢主源耗尽整轮预算的问题。finalized 快照和报价头读取按剩余服务端分配时间，快速失败会把剩余时间留给后续服务端。修复前已复现 `BASELINE_DEADLINE` 和链暂时失去就绪，修复后备用源发布 slot 101，报价头核验返回 slot 103，WAL 可离线回放。Parser 单测、账户分片和源 WAL 共 78 项通过、3 项忽略。 [超时切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)

@@ -111,9 +111,9 @@ block entry count check stays enabled on both paths.
 )
 ```
 
-The test creates a local ledger with six Raydium CPMM pool accounts and three
-program accounts. The validator writes the Clock sysvar. The test starts the
-patched validator and pinned plugin in one process, then runs the normal Parser
+The test creates a local ledger with Raydium CPMM and Orca Whirlpools fixtures
+that share an intermediate mint. The validator writes the Clock sysvar. The test
+starts the patched validator and pinned plugin in one process, then runs the normal Parser
 against the loopback Yellowstone endpoint. It checks three consecutive
 published banks in one stream session, compares the native manifests with each
 published proof hash and the validator's finalized RPC history, and records
@@ -130,9 +130,10 @@ On macOS, use the plugin's `.dylib` path.
 
 Set `XONE_LIVE_YELLOWSTONE_ROUTER` to the absolute path of a `dex-router`
 binary built from the same checkout to include the public quote API in this
-test. The Router reads the Parser's HTTP development journal. Both directions
-of ExactIn and ExactOut must return the Raydium CPMM fixture amounts and
-reference a committed Parser block during initial streaming, after retained
-replay, and after validator restart. All four requests must return HTTP 503
-with `CHAIN_NOT_READY` while the validator is down. The test writes its
-temporary quote responses to `XONE_LIVE_YELLOWSTONE_OUTPUT`.
+test. The Router reads the Parser's HTTP development journal. The test checks
+eight address-free quotes at each stage of initial streaming, retained replay,
+and validator restart. It verifies ExactIn and ExactOut in both directions on
+Raydium CPMM and across both DEXs, checks the committed Parser reference, and
+requires `NO_ROUTE` for the cross-DEX pair with a one-hop limit. During the
+validator outage, all eight requests must return HTTP 503 with `CHAIN_NOT_READY`.
+The test writes temporary quote responses to `XONE_LIVE_YELLOWSTONE_OUTPUT`.

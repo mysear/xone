@@ -1,4 +1,4 @@
-use super::{api, baseline, write_json};
+use super::{api, orca_support, write_json};
 #[path = "raydium_fixture.rs"]
 mod raydium_fixture;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -204,6 +204,9 @@ impl Router {
     ) -> Vec<Value> {
         let pool = &chain.pools[0];
         let pools = [pool.id.as_str()];
+        let orca = &chain.pools[1];
+        let forward = [pool.id.as_str(), orca.id.as_str()];
+        let reverse = [orca.id.as_str(), pool.id.as_str()];
         self.check_routes(
             parser_url,
             &chain.key,
@@ -224,6 +227,22 @@ impl Router {
                     exact_in: "473",
                     target_buy: "100",
                     exact_out: "204",
+                },
+                ExpectedRoute {
+                    sell: &pool.token0,
+                    buy: &orca.token1,
+                    pools: &forward,
+                    exact_in: "1806",
+                    target_buy: "100",
+                    exact_out: "53",
+                },
+                ExpectedRoute {
+                    sell: &orca.token1,
+                    buy: &pool.token0,
+                    pools: &reverse,
+                    exact_in: "471",
+                    target_buy: "100",
+                    exact_out: "206",
                 },
             ],
         )
@@ -256,12 +275,12 @@ impl Router {
         .expect("Router did not publish quote options for the Parser snapshot")
     }
 
-    pub(super) async fn check_routes(
+    pub(super) async fn check_routes<const N: usize>(
         &mut self,
         parser_url: &str,
         chain_key: &str,
         min_seq: Option<u64>,
-        expected: [ExpectedRoute<'_>; 2],
+        expected: [ExpectedRoute<'_>; N],
     ) -> Vec<Value> {
         let mut results = Vec::new();
         for route in expected {
@@ -285,21 +304,6 @@ impl Router {
                 request["slippageBps"] = json!(50);
                 request["verification"] = json!("FAST");
                 request["constraints"] = json!({"maxHops":route.pools.len()});
-                if route.pools.len() == 2 {
-                    let mut one_hop = request.clone();
-                    one_hop["constraints"]["maxHops"] = json!(1);
-                    let response = self
-                        .client
-                        .post(format!("{}{path}", self.url))
-                        .json(&one_hop)
-                        .send()
-                        .await
-                        .unwrap();
-                    let status = response.status();
-                    let body: Value = response.json().await.unwrap();
-                    assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
-                    assert_eq!(body["error"], "NO_ROUTE", "{body}");
-                }
                 let quote = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         assert!(
@@ -334,6 +338,21 @@ impl Router {
                 .await
                 .unwrap_or_else(|_| panic!("Router quote did not reach expected state: {request}"));
                 if min_seq.is_some() {
+                    if route.pools.len() == 2 {
+                        let mut one_hop = request.clone();
+                        one_hop["constraints"]["maxHops"] = json!(1);
+                        let response = self
+                            .client
+                            .post(format!("{}{path}", self.url))
+                            .json(&one_hop)
+                            .send()
+                            .await
+                            .unwrap();
+                        let status = response.status();
+                        let body: Value = response.json().await.unwrap();
+                        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
+                        assert_eq!(body["error"], "NO_ROUTE", "{body}");
+                    }
                     assert_eq!(quote["estimateOnly"], true);
                     assert_eq!(quote[amount_field], expected);
                     let routes = quote["routes"].as_array().unwrap();
@@ -431,17 +450,28 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
         4,
         0,
     );
-    fixture
-        .pool
-        .raydium_cpmm
-        .as_mut()
-        .unwrap()
-        .expected_deployed_slot = 0;
+    let raydium_config = fixture.pool.raydium_cpmm.as_mut().unwrap();
+    raydium_config.expected_deployed_slot = 0;
+    let mut orca =
+        orca_support::Fixture::with_pair(false, fixture.pool.token1.clone(), orca_support::key(24));
+    let orca_config = orca.pool.orca_whirlpool.as_mut().unwrap();
+    orca_config.expected_deployed_slot = 0;
+    orca_config.expected_token_program_code_sha256 =
+        raydium_config.expected_token_program_code_sha256.clone();
+    put_u64(
+        &mut orca.accounts.get_mut(orca_support::PD).unwrap().data,
+        4,
+        0,
+    );
+    // The two pools share a mint and the SPL Token executable.
+    for (key, account) in orca.accounts {
+        fixture.accounts.entry(key).or_insert(account);
+    }
     fixture.accounts.remove(CLOCK).unwrap();
     let mut chain = fixture.chain;
     chain.key = "solana:localnet".into();
     chain.owner_service = "chain-parser-rust".into();
-    chain.pools = vec![fixture.pool];
+    chain.pools = vec![fixture.pool, orca.pool];
     let accounts = fixture.accounts;
     for (key, account) in &accounts {
         write_json(
@@ -540,6 +570,8 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     );
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
+    let baseline_url = format!("{url}/internal/chains/{}/baseline", chain.key);
+    let baseline = || async { rpc.http.get(&baseline_url).send().await.unwrap() };
     let mut router = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
         .map(|binary| Router::start(Path::new(&binary), &output, &url, &chain));
 
@@ -547,7 +579,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     let slots = tokio::time::timeout(Duration::from_secs(90), async {
         let mut slots: Vec<u64> = Vec::new();
         loop {
-            let response = baseline(&url).await;
+            let response = baseline().await;
             if response.status().is_success() {
                 let snapshot: Value = response.json().await.unwrap();
                 let slot = snapshot["reference"]["block"]["number_or_slot"]
@@ -580,7 +612,13 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     let mut session = None;
     let mut blocks = Vec::with_capacity(slots.len());
     for (slot, snapshot) in slots.iter().zip(&snapshots) {
-        assert_eq!(snapshot["pools"].as_array().unwrap().len(), 1);
+        let pools = snapshot["pools"].as_array().unwrap();
+        assert_eq!(pools.len(), chain.pools.len());
+        for pool in &chain.pools {
+            assert!(pools.iter().any(|decoded| {
+                decoded["pool_id"] == pool.id && decoded["protocol"] == pool.protocol
+            }));
+        }
         let (evidence, manifest) = snapshot_proof(snapshot, &manifests);
         assert_eq!(evidence.source_id, "local-agave-geyser");
         assert_eq!(evidence.proto_commit, PROJECTION_SCHEMA_COMMIT);
@@ -637,11 +675,6 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     write_json(&output.join("accepted-snapshots.json"), &snapshots);
     write_json(&output.join("rpc-blocks.json"), &blocks);
     write_json(&output.join("rpc-accounts.json"), &rpc_accounts);
-    if let Some(router) = &mut router {
-        let min_seq = snapshots[0]["reference"]["journal_seq"].as_u64().unwrap();
-        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
-        write_json(&output.join("initial-quotes.json"), &quotes);
-    }
 
     let changed_key = keys[0];
     let original_lamports = returned[0]["lamports"].as_u64().unwrap();
@@ -669,13 +702,14 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     .unwrap();
     let snapshot = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            let response = baseline(&url).await;
+            let response = baseline().await;
             if response.status().is_success() {
                 let snapshot: Value = response.json().await.unwrap();
                 if let Some(slot) = snapshot["reference"]["block"]["number_or_slot"].as_u64() {
                     assert!(
                         slot <= write_slot,
-                        "parser skipped changed bank {write_slot}"
+                        "parser skipped changed bank {write_slot}, most recent slot {slot}: {:?}",
+                        parser.stream_status(&chain.key)
                     );
                     if slot == write_slot {
                         break snapshot;
@@ -748,6 +782,11 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     write_json(&output.join("changed-snapshot.json"), &snapshot);
     write_json(&output.join("changed-rpc-block.json"), &block);
     write_json(&output.join("changed-rpc-account.json"), &updated);
+    if let Some(router) = &mut router {
+        let min_seq = snapshot["reference"]["journal_seq"].as_u64().unwrap();
+        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
+        write_json(&output.join("initial-quotes.json"), &quotes);
+    }
 
     tokio::time::timeout(Duration::from_secs(5), relay.pause())
         .await
@@ -854,7 +893,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
         loop {
             let status = parser.stream_status(&chain.key).unwrap();
             if status.session_id != replay_status.session_id && !status.session_committed {
-                assert!(!baseline(&url).await.status().is_success());
+                assert!(!baseline().await.status().is_success());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -879,7 +918,7 @@ async fn native_validator_stream_publishes_consecutive_frozen_banks() {
     );
     let recovered = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            let response = baseline(&url).await;
+            let response = baseline().await;
             if response.status().is_success() {
                 let snapshot: Value = response.json().await.unwrap();
                 let recovered: StreamEvidence =

@@ -96,10 +96,7 @@ fn encoded(l: &Ledger, max: u64) -> ScopeResult<Vec<u8>> {
 // Charge future Publication bytes before admitting work. JSON Vec<u8> needs
 // at most four encoded bytes per input byte; no account payload is allocated.
 // Exact prepared/committed shapes are checked again with the actual owner Unit.
-fn reserved_ledger_bytes(l: &Ledger) -> ScopeResult<u64> {
-    let mut total = serde_json::to_vec(l)
-        .map_err(|_| ScopeError::StoreCorrupt)?
-        .len() as u64;
+fn reserved_ledger_bytes(l: &Ledger, mut total: u64) -> ScopeResult<u64> {
     for (id, entry) in &l.jobs {
         let j = &entry.job;
         if j.phase.terminal() || l.intent.as_ref().is_some_and(|i| i.job_id == *id) {
@@ -218,7 +215,7 @@ fn trim_ledger(
     l: &mut Ledger,
     limits: &FileScopeLimits,
     prepared: Option<&Unit>,
-) -> ScopeResult<()> {
+) -> ScopeResult<Vec<u8>> {
     let current = db.persisted_snapshot().map_err(io)?.map(|s| s.reference);
     let retained_prepared = db.prepared().map_err(io)?;
     let prepared_ref = retained_prepared.as_ref().map(|u| &u.snapshot.reference);
@@ -235,17 +232,22 @@ fn trim_ledger(
         .map(|(id, _)| id.clone())
         .collect::<std::collections::BTreeSet<_>>();
     loop {
-        let fits = l.jobs.len() as u64 <= limits.max_retained_jobs
-            && reserved_ledger_bytes(l)? <= limits.max_snapshot_bytes
-            && match prepared {
-                Some(u) if l.intent.is_some() => {
-                    reserved_ledger_bytes(&committed_projection(l, u)?)?
-                        <= limits.max_snapshot_bytes
-                }
-                _ => true,
-            };
-        if fits {
-            return Ok(());
+        if l.jobs.len() as u64 <= limits.max_retained_jobs {
+            let bytes = serde_json::to_vec(l).map_err(|_| ScopeError::StoreCorrupt)?;
+            let fits = reserved_ledger_bytes(l, bytes.len() as u64)? <= limits.max_snapshot_bytes
+                && match prepared {
+                    Some(u) if l.intent.is_some() => {
+                        let committed = committed_projection(l, u)?;
+                        let bytes =
+                            serde_json::to_vec(&committed).map_err(|_| ScopeError::StoreCorrupt)?;
+                        reserved_ledger_bytes(&committed, bytes.len() as u64)?
+                            <= limits.max_snapshot_bytes
+                    }
+                    _ => true,
+                };
+            if fits {
+                return Ok(bytes);
+            }
         }
         let retired = l
             .jobs
@@ -390,10 +392,10 @@ impl OwnerScopeStore {
     }
     fn write(&self, db: &mut Store, l: &mut Ledger) -> ScopeResult<()> {
         let prepared = db.prepared().map_err(io)?;
-        trim_ledger(db, l, &self.limits, prepared.as_ref())?;
+        let bytes = trim_ledger(db, l, &self.limits, prepared.as_ref())?;
         active(db, l, &l.fence, (self.now)())?;
         let mut batch = WriteBatch::default();
-        batch.put(KEY, encoded(l, self.limits.max_snapshot_bytes)?);
+        batch.put(KEY, bytes);
         db.owner_write(batch).map_err(io)?;
         active(db, l, &l.fence, (self.now)())
     }
@@ -465,9 +467,9 @@ impl OwnerScopeStore {
         });
         // Reserve the exact post-commit ledger shape BEFORE external publish.
         // A quota error must not first appear after Kafka has committed.
-        trim_ledger(&db, &mut l, &self.limits, Some(u))?;
+        let bytes = trim_ledger(&db, &mut l, &self.limits, Some(u))?;
         let mut batch = WriteBatch::default();
-        batch.put(KEY, encoded(&l, self.limits.max_snapshot_bytes)?);
+        batch.put(KEY, bytes);
         batch.put(
             b"online/prepared",
             serde_json::to_vec(u).map_err(|_| ScopeError::Data)?,
