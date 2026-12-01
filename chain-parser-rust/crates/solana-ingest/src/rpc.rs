@@ -504,6 +504,7 @@ impl BaselineReader<'_> {
         };
         let remaining = Arc::new(AtomicUsize::new(self.max_bytes));
         let mut replies = BTreeMap::new();
+        let mut next = 0;
         for (wave, batch) in requests.chunks(8).enumerate() {
             let mut tasks = tokio::task::JoinSet::new();
             for (offset, params) in batch.iter().cloned().enumerate() {
@@ -530,6 +531,14 @@ impl BaselineReader<'_> {
             while let Some(task) = tasks.join_next().await {
                 let (index, reply) = task.map_err(|_| err("RPC_ACCOUNT_SHARD_TASK"))?;
                 replies.insert(index, reply);
+                // Keep the same reply prefix for WAL capture. Once the next
+                // ordered read has failed, dropping the task set cancels the rest.
+                while let Some(reply) = replies.get(&next) {
+                    if reply.is_err() {
+                        return Ok(replies);
+                    }
+                    next += 1;
+                }
             }
         }
         Ok(replies)

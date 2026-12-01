@@ -383,6 +383,73 @@ async fn configured_account_batch_limit_shards_small_finalized_scopes() {
 }
 
 #[tokio::test]
+async fn failed_shard_releases_other_requests_before_provider_fallback() {
+    use axum::{http::StatusCode, response::IntoResponse};
+    use std::{future::pending, time::Duration};
+    use tokio::sync::Barrier;
+
+    let (mut chain, accounts) = scope(4);
+    chain.solana_rpc_account_batch_size = Some(10);
+    let first_account = accounts
+        .keys()
+        .find(|id| id.as_str() != CLOCK)
+        .unwrap()
+        .clone();
+    let shards = (accounts.len() - 1).div_ceil(9);
+    assert!((2..=8).contains(&shards));
+    let barrier = Arc::new(Barrier::new(shards));
+    let primary = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let first_account = first_account.clone();
+            let barrier = barrier.clone();
+            async move {
+                match request["method"].as_str().unwrap() {
+                    "getGenesisHash" => {
+                        Json(json!({"jsonrpc":"2.0","id":1,"result":"test-genesis"}))
+                            .into_response()
+                    }
+                    "getMultipleAccounts" => {
+                        barrier.wait().await;
+                        if request["params"][0][0] != first_account {
+                            pending::<()>().await;
+                        }
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    method => panic!("unexpected {method}"),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let primary_task = tokio::spawn(async move { axum::serve(listener, primary).await.unwrap() });
+    let (fallback, fallback_task, calls) = start(accounts, "ok").await;
+    chain.rpc_urls = vec![format!("http://{address}/"), fallback];
+    let rpc = Rpc {
+        http: reqwest::Client::new(),
+        max_bytes: 4_000_000,
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), rpc.current_baseline(&chain)).await;
+    primary_task.abort();
+    fallback_task.abort();
+    let snapshot = result
+        .expect("fallback waited for a failed provider's other shards")
+        .unwrap();
+    assert_eq!(snapshot.pools.len(), 4);
+    assert_eq!(snapshot.source, "RPC_SAME_FINALIZED_CONTEXT_SHARDS");
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q["method"] == "getMultipleAccounts")
+            .count(),
+        shards
+    );
+}
+
+#[tokio::test]
 async fn shard_clock_completeness_and_bank_barriers_reject_partial_snapshots() {
     for (fault, expected) in [
         ("old-slot", "ACCOUNT_SHARD_CONTEXT_MISMATCH"),
