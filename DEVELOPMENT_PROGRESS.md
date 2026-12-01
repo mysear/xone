@@ -30,6 +30,8 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 2026-12-01，Solana finalized HTTP 主备切换通过本地 Parser 回归。主源发布 slot 100 后返回 503，备用源接续发布父块匹配的 slot 101。writer epoch 和 canonical epoch 保持，在线代次与 journal 游标各前进 1，源 WAL 可离线回放新快照。启动与故障隔离共 15 项通过、2 项忽略。公开 RPC 的主网主备联验仍待通过，本轮完整池快照在启动时超时。 [主备切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
+同日重建常规 Parser 和 Router，以两个独立的主网 RPC 验证真实数据上的双池切换。QuickNode 发布 slot `476123322`，随后测试代理对该主源返回 HTTP 503，Solana 官方 RPC 接续发布 `476123416`、`476123521`。writer epoch 和 canonical epoch 均为 1，在线代次及 journal 游标从 1 进到 3。三个快照均通过 Raydium CPMM 和 Orca 的四份免地址双向两跳 ExactIn 与 ExactOut 报价，限制一跳时返回 `NO_ROUTE`。三池试验加上 Raydium CLMM 后在 slot `476123989` 发布并通过初始两跳报价，切换后备用 RPC 大账户读取超时，Parser 撤销报价。本轮约 1.8 GB 的临时编译件、测试驱动、数据和日志已清理，未创建 Docker 资源。 [联验入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
 同日修复 Solana HTTP 慢主源耗尽整轮预算的问题。finalized 快照和报价头读取按剩余服务端分配时间，快速失败会把剩余时间留给后续服务端。修复前已复现 `BASELINE_DEADLINE` 和链暂时失去就绪，修复后备用源发布 slot 101，报价头核验返回 slot 103，WAL 可离线回放。Parser 单测、账户分片和源 WAL 共 78 项通过、3 项忽略。 [超时切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
 Solana RPC 启用 HTTP gzip。主网实测 Raydium CLMM ProgramData 的同一账户读取为 748,256 传输字节，解压后为 2,267,203 字节。响应预算按解压后的字节数校验。Parser、账户分片及源 WAL 共 87 项通过、3 项忽略。Raydium CPMM 和 Orca 的八份免地址双向两跳报价通过启动及刷新验收，刷新后发布 slot `475963122`。包含高级 Raydium CLMM 的四池复验已读到主网账户，解码在 `RAYCLMM_DYNAMIC_PARAMETERS` 处拒绝。 [响应预算回归](chain-parser-rust/crates/solana-ingest/tests/source_wal_rpc.rs)
