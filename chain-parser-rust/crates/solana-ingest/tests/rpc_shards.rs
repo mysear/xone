@@ -141,7 +141,17 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
             json!({"context":{"slot":slot},"value":values})
         }
         "getBlock" => {
-            json!({"blockTime":1000,"blockhash":key(if s.fault=="anchor"&&block_n>1{72}else{70}),"previousBlockhash":key(71),"parentSlot":if s.fault=="initial-anchor"{100}else{99}})
+            let hash = key(if s.fault == "anchor" && block_n > 1 {
+                72
+            } else {
+                70
+            });
+            let parent_slot = match s.fault {
+                "initial-anchor" => 100,
+                "parent-slot" if block_n > 1 => 98,
+                _ => 99,
+            };
+            json!({"blockTime":1000,"blockhash":hash,"previousBlockhash":key(71),"parentSlot":parent_slot})
         }
         _ => panic!("unexpected {q}"),
     };
@@ -217,6 +227,15 @@ async fn moved_orca_windows_refetch_the_complete_scope_in_fresh_shards() {
             *start += 4 * span;
         }
     }
+    for fault in ["anchor", "parent-slot"] {
+        let (conflict, _) = execute(chain.clone(), accounts.clone(), fault, 4_000_000, None).await;
+        assert_eq!(
+            conflict.as_ref().err().map(|error| error.0.as_str()),
+            Some("TICK_WINDOW_BANK_CONFLICT"),
+            "{fault}"
+        );
+    }
+
     let (result, calls) = execute(chain, accounts, "", 4_000_000, None).await;
     let snapshot = result.unwrap();
     assert_eq!(snapshot.pools.len(), 16);

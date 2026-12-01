@@ -320,7 +320,15 @@ struct BaselineReader<'a> {
 
 enum BaselineAttempt {
     Complete(Snapshot, Option<u64>),
-    Recenter { chain: Chain, observed_slot: u64 },
+    Recenter {
+        chain: Chain,
+        observation: TickWindowObservation,
+    },
+}
+
+struct TickWindowObservation {
+    slot: u64,
+    anchor: Option<Value>,
 }
 
 /// Reconstruct a completed provider read in an existing WAL, defaulting to the latest. The archive
@@ -539,10 +547,9 @@ impl BaselineReader<'_> {
         }
         let attempt = self.read_baseline(ch, None).await?;
         let attempt = match attempt {
-            BaselineAttempt::Recenter {
-                chain,
-                observed_slot,
-            } => self.read_baseline(&chain, Some(observed_slot)).await?,
+            BaselineAttempt::Recenter { chain, observation } => {
+                self.read_baseline(&chain, Some(observation)).await?
+            }
             complete => complete,
         };
         match attempt {
@@ -554,7 +561,7 @@ impl BaselineReader<'_> {
     async fn read_baseline(
         &mut self,
         ch: &Chain,
-        observed_slot: Option<u64>,
+        observation: Option<TickWindowObservation>,
     ) -> Result<BaselineAttempt> {
         let mut ids = BTreeSet::new();
         let mut creator_ids = BTreeSet::new();
@@ -662,8 +669,8 @@ impl BaselineReader<'_> {
             .iter()
             .map(|id| Ok((id.clone(), Account::decode(&values[id])?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        if let Some(observed) = observed_slot {
-            if slot < observed {
+        if let Some(observed) = &observation {
+            if slot < observed.slot {
                 return Err(err("TICK_WINDOW_CONTEXT_REGRESSED"));
             }
         } else if !clmm_ids.is_empty() || !orca_ids.is_empty() {
@@ -701,7 +708,10 @@ impl BaselineReader<'_> {
             if let Some(chain) = updated {
                 return Ok(BaselineAttempt::Recenter {
                     chain,
-                    observed_slot: slot,
+                    observation: TickWindowObservation {
+                        slot,
+                        anchor: initial_anchor,
+                    },
                 });
             }
         }
@@ -750,6 +760,14 @@ impl BaselineReader<'_> {
             Some(block) => block,
             None => self.block_at(ch, slot).await?,
         };
+        if observation.is_some_and(|observed| {
+            observed.slot == slot
+                && observed
+                    .anchor
+                    .is_some_and(|anchor| !same_bank_anchor(&anchor, &block))
+        }) {
+            return Err(err("TICK_WINDOW_BANK_CONFLICT"));
+        }
         let timestamp = block["blockTime"]
             .as_u64()
             .ok_or_else(|| err("BLOCK_TIME_MISSING"))?
@@ -814,11 +832,7 @@ impl BaselineReader<'_> {
                     }]),
                 )
                 .await?;
-            if after["blockhash"] != block["blockhash"]
-                || after["previousBlockhash"] != block["previousBlockhash"]
-                || after["parentSlot"] != block["parentSlot"]
-                || after["blockTime"] != block["blockTime"]
-            {
+            if !same_bank_anchor(&block, &after) {
                 return Err(err("ACCOUNT_BANK_ANCHOR_CHANGED"));
             }
         }
@@ -863,6 +877,12 @@ impl BaselineReader<'_> {
         ))
     }
 }
+fn same_bank_anchor(left: &Value, right: &Value) -> bool {
+    ["blockhash", "previousBlockhash", "parentSlot", "blockTime"]
+        .into_iter()
+        .all(|field| left[field] == right[field])
+}
+
 fn validate_bank_anchor(block: &Value, slot: u64) -> Result<(&str, &str, u64)> {
     let timestamp_ms = block["blockTime"]
         .as_u64()
