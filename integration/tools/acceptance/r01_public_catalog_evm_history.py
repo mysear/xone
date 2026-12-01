@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Additive, read-only multichain original-pool public-state fork captures."""
 import argparse
+from contextlib import ExitStack
 import copy
 import json
 import os
 import re
 from pathlib import Path
+from shutil import rmtree
 import subprocess
 import sys
 import tempfile
@@ -252,48 +254,57 @@ def capture_catalog(chain, directory):
             'CATALOG_ANCHOR_BLOCK')
     catalog_path = directory / 'deployments.json'
     require(not catalog_path.exists(), 'IMMUTABLE_EVM_CATALOG_EXISTS')
-    attempt = Path(tempfile.mkdtemp(prefix='deployment-capture-', dir=directory))
-    rows = []
-    for seed in load_json(DEPLOYMENTS)['deployments']:
-        if seed['chain'] != chain:
-            continue
-        row = {key: seed[key] for key in ('id', 'chain', 'protocol', 'address')}
-        source = fetch_document(DOCUMENTS[seed['document']], attempt / (row['id'] + '.txt'))
-        row.update(chain_key=target['chain_key'], genesis_hash=target['genesis_hash'],
-                   role='factory', profiles=[], capture_height=anchor['height'], sources=[source])
-        if row['protocol'] == 'lfj-liquidity-book':
-            row['require_lfj_clone_binding'] = True
-        validate_sources(ROOT, row)
-        rows.append(row)
-    require(rows, 'CATALOG_CHAIN_DEPLOYMENTS_MISSING')
+    with ExitStack() as cleanup:
+        attempt = Path(tempfile.mkdtemp(prefix='deployment-capture-', dir=directory))
+        cleanup.callback(rmtree, attempt)
+        rows = []
+        for seed in load_json(DEPLOYMENTS)['deployments']:
+            if seed['chain'] != chain:
+                continue
+            row = {key: seed[key] for key in ('id', 'chain', 'protocol', 'address')}
+            source = fetch_document(DOCUMENTS[seed['document']], attempt / (row['id'] + '.txt'))
+            row.update(chain_key=target['chain_key'], genesis_hash=target['genesis_hash'],
+                       role='factory', profiles=[], capture_height=anchor['height'], sources=[source])
+            if row['protocol'] == 'lfj-liquidity-book':
+                row['require_lfj_clone_binding'] = True
+            validate_sources(ROOT, row)
+            rows.append(row)
+        require(rows, 'CATALOG_CHAIN_DEPLOYMENTS_MISSING')
 
-    errors = []
-    for index, endpoint in enumerate(saved['endpoints'], 1):
-        endpoint_dir = attempt / str(index)
-        try:
-            captured = capture_evm(chain, target | {'rpc_urls': [endpoint]}, copy.deepcopy(rows),
-                                   endpoint_dir, fixed_hash=anchor['hash'])
-            witness_ref = saved['witness']
-            if index != 1:
-                witness_ref, observed = fetch_rpc(saved['endpoints'][0], 'eth_getBlockByNumber', [tag, False],
-                                                  endpoint_dir / 'fixed-primary-header.json')
-                require(observed and observed['number'] == tag and observed['hash'] == anchor['hash'] and
-                        observed['stateRoot'] == anchor['state_root'], 'CATALOG_PRIMARY_WITNESS')
-            for row in captured:
-                require(row['anchor']['height'] == anchor['height'] and row['anchor']['hash'] == anchor['hash'],
-                        'CATALOG_CAPTURE_MOVED')
-                row['anchor']['witnesses'] = [witness_ref]
-                capture_samples(row, endpoint_dir / 'samples')
-                row['version'] = 'runtime-sha256:' + row['runtime']['sha256']
-                validate_evm(ROOT, row, target)
-            chain_plan({'deployments': captured}, chain, catalog_path=None)
-        except (CatalogError, OSError) as error:
-            errors.append(f'{endpoint}: {error}')
-            continue
-        catalog = {'schema_version': 1, 'deployments': captured}
-        write_new(catalog_path, (json.dumps(catalog, indent=2) + '\n').encode())
-        return {row['id']: len(row['sample_pools']) for row in captured}
-    raise CatalogError('FIXED_H_DEPLOYMENT_CAPTURE_FAILED: ' + '; '.join(errors))
+        errors = []
+        for index, endpoint in enumerate(saved['endpoints'], 1):
+            endpoint_dir = attempt / str(index)
+            try:
+                captured = capture_evm(chain, target | {'rpc_urls': [endpoint]}, copy.deepcopy(rows),
+                                       endpoint_dir, fixed_hash=anchor['hash'])
+                witness_ref = saved['witness']
+                if index != 1:
+                    witness_ref, observed = fetch_rpc(saved['endpoints'][0], 'eth_getBlockByNumber', [tag, False],
+                                                      endpoint_dir / 'fixed-primary-header.json')
+                    require(observed and observed['number'] == tag and observed['hash'] == anchor['hash'] and
+                            observed['stateRoot'] == anchor['state_root'], 'CATALOG_PRIMARY_WITNESS')
+                for row in captured:
+                    require(row['anchor']['height'] == anchor['height'] and row['anchor']['hash'] == anchor['hash'],
+                            'CATALOG_CAPTURE_MOVED')
+                    row['anchor']['witnesses'] = [witness_ref]
+                    capture_samples(row, endpoint_dir / 'samples')
+                    row['version'] = 'runtime-sha256:' + row['runtime']['sha256']
+                    validate_evm(ROOT, row, target)
+                chain_plan({'deployments': captured}, chain, catalog_path=None)
+            except (CatalogError, OSError) as error:
+                errors.append(f'{endpoint}: {error}')
+                if endpoint_dir.exists():
+                    rmtree(endpoint_dir)
+                continue
+            catalog = {'schema_version': 1, 'deployments': captured}
+            with tempfile.NamedTemporaryFile(dir=attempt) as candidate:
+                candidate.write((json.dumps(catalog, indent=2) + '\n').encode())
+                candidate.flush()
+                # Publish the complete manifest without replacing another capture.
+                os.link(candidate.name, catalog_path)
+                cleanup.pop_all()
+            return {row['id']: len(row['sample_pools']) for row in captured}
+        raise CatalogError('FIXED_H_DEPLOYMENT_CAPTURE_FAILED: ' + '; '.join(errors))
 
 def chain_plan(catalog,chain,catalog_path=BASE/'catalog.json'):
     require(chain in CHAINS,'EVM_CHAIN_UNSUPPORTED');cases=[];ids=[]

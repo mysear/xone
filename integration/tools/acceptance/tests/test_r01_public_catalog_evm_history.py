@@ -162,6 +162,67 @@ const {evidence, wrongHeight, wrongProvider, wrongAccount, corruptProof, wrongVa
         queries = [params[0] for method, params in calls if method == 'eth_getBlockByNumber']
         self.assertEqual(queries, ['0x0', '0x64', '0x0', '0x64'])
 
+    def test_fixed_catalog_discards_unpublished_capture_files(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import r01_public_catalog_evm_history as evm
+
+        primary, fallback = 'https://primary.invalid', 'https://fallback.invalid'
+        header = {'number': '0x64', 'hash': 'block', 'stateRoot': 'root'}
+        saved = {'anchor': {'chain_key': 'evm:56', 'height': 100, 'hash': 'block', 'state_root': 'root'},
+                 'endpoints': [primary, fallback], 'header': primary, 'witness': fallback}
+        seed = {'chain': 'bsc', 'protocol': 'pancake-v3', 'address': 'pool', 'id': 'factory', 'document': 'source'}
+
+        def write_source(_url, path):
+            path.write_text('source evidence')
+            return {'path': str(path)}
+
+        for outcome in ('fallback', 'all_failed', 'existing_manifest'):
+            with self.subTest(outcome=outcome), TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                manifest = directory / 'deployments.json'
+                inventory = directory / 'inventory.json'
+                inventory.write_text(json.dumps({'deployments': [seed]}))
+                (directory / 'anchor.json').write_text(json.dumps(saved))
+
+                def capture(_chain, target, rows, endpoint_dir, *, fixed_hash):
+                    endpoint_dir.mkdir()
+                    evidence = endpoint_dir / 'runtime.json'
+                    evidence.write_text('runtime evidence')
+                    if target['rpc_urls'] == [primary] or outcome == 'all_failed':
+                        raise evm.CatalogError('provider unavailable')
+                    if outcome == 'existing_manifest':
+                        manifest.write_text('published by another capture')
+                    return [rows[0] | {'anchor': {'height': 100, 'hash': fixed_hash},
+                                       'runtime': {'path': str(evidence), 'sha256': 'digest'},
+                                       'sample_pools': ['pool']}]
+
+                with patch.multiple(evm, DEPLOYMENTS=inventory, DOCUMENTS={'source': 'source'},
+                                    rpc=lambda *_args: header, fetch_document=write_source,
+                                    capture_evm=capture, fetch_rpc=lambda *_args: ({}, header),
+                                    validate_sources=lambda *_args: None, validate_evm=lambda *_args: None,
+                                    capture_samples=lambda *_args: None, chain_plan=lambda *_args, **_kwargs: None):
+                    if outcome == 'all_failed':
+                        with self.assertRaisesRegex(evm.CatalogError, 'FIXED_H_DEPLOYMENT_CAPTURE_FAILED'):
+                            evm.capture_catalog('bsc', directory)
+                        self.assertFalse(manifest.exists())
+                    elif outcome == 'existing_manifest':
+                        with self.assertRaises(FileExistsError):
+                            evm.capture_catalog('bsc', directory)
+                        self.assertEqual(manifest.read_text(), 'published by another capture')
+                    else:
+                        self.assertEqual(evm.capture_catalog('bsc', directory), {'factory': 1})
+
+                attempts = list(directory.glob('deployment-capture-*'))
+                if outcome == 'fallback':
+                    [attempt] = attempts
+                    self.assertEqual({path.name for path in attempt.iterdir()}, {'2', 'factory.txt'})
+                    [row] = evm.load_json(manifest)['deployments']
+                    self.assertEqual(Path(row['sources'][0]['path']).read_text(), 'source evidence')
+                    self.assertEqual(Path(row['runtime']['path']).read_text(), 'runtime evidence')
+                else:
+                    self.assertEqual(attempts, [])
+
     def test_recorder_appends_after_interrupted_initial_reads(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch

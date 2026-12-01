@@ -196,6 +196,8 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 ### 首批链迭代目标
 
+固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)
+
 2026-12-01，BSC 的 QuickNode 和 Tatum 在 `29,238,255` 与 `29,238,256` 返回相同的区块哈希、父哈希及状态根。两家按区块哈希读取 USDT/WBNB 池 `0x10008` 槽，确认 LM 指针从 `0x841382c950a9d3b369520ddba38faa84a2aba24f` 切换为 `0x4d67dc640f5327d0e1c7c6537ed8542aaf46cf99`。Go 回归对照已验证的原生区块、回执和迁移日志，4 项定向测试通过。QuickNode 和 Tatum 的历史 `eth_getProof` 超出公开端点范围，这两个高度仍缺账户及存储证明。两次隔离编译和测试目录已删除，本轮未创建 Docker 资源。 [历史回归](chain-parser-go/internal/service/catalog_runtime_native_test.go)
 
 Ethereum `26514150–26514151`、Arbitrum One `527279495–527279496`、Polygon PoS `98088500–98088501`、OP Mainnet `160079822–160079823` 和 Base `63467858–63467859` 均通过 Uniswap V3 单池双向报价复验。五条链从同一状态库重启后，在两个连续子块共校验 40 份免地址 ExactIn 和 ExactOut。每份报价匹配两家 RPC 的同块 QuoterV2，核对动态发现的池、报价快照和逐块递增的 journal 游标。原两跳报价和 Pancake V3 重启回归通过，另有 28 项 Python 窗口测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
