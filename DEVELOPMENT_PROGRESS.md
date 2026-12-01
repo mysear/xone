@@ -6718,3 +6718,7 @@ Polygon 高度 98,087,772 通过新高度准入。Arbitrum 高度 528,150,486 �
 [父块观察归档](integration/test/source/deployment-catalog/evidence/fresh-getter-parents-2026-11-30.tar.gz) · [Getter 回归](integration/tools/acceptance/tests/test_r01_getter_proofs.py)
 
 Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补证和 11 份池存储补证。准入检查原有账户与区块承诺，离线执行器读取按路径和 SHA-256 固定的状态输入。两种 Python 模式的原合约执行结果一致，覆盖 264 次 getter、256 个初始化 tick 和 1,027 个 MPT 存储键，公网请求为零。 [复验命令](integration/test/source/deployment-catalog/README.md#op-mainnet-与-arbitrum-one-固定块报价)
+
+## Solana 已终结块组装超时恢复（2026-12-01，P0-1）
+
+已发布过快照的 Yellowstone 会话遇到待组装 Bank 时撤销旧报价。若一个 `idle_timeout_ms` 周期内仍无新 Bank 提交，即使 Pong 持续到达，解析器也从最后提交的 slot 之后请求回放。原实现的回归因未发起回放而超时。修复后回归确认 slot 100 发布、slot 101 缺块时旧报价撤销、重连请求 `from_slot=101`，以及完整块和本原 Bank 证明到齐后恢复 `LIVE`。`normal_yellowstone` 共 20 项通过，4 项需独立环境的联验按默认配置跳过。本轮隔离源码副本、编译产物、测试数据和日志已清理。 [回归入口](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)

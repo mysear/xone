@@ -329,6 +329,7 @@ impl Parser {
             let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
             let mut published_in_session = false;
             let mut replay_sufficient = false;
+            let mut finalized_block_deadline = None;
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -343,6 +344,13 @@ impl Parser {
                         tokio::select! {
                             biased;
                             _ = stop.changed() => { return Ok(()); }
+                            _ = async {
+                                if let Some(deadline) = finalized_block_deadline {
+                                    tokio::time::sleep_until(deadline).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => return Err(err("STREAM_FINALIZED_BLOCK_DEADLINE")),
                             _ = refresh.tick() => native_request.refresh()?,
                             result = &mut capture => break result?,
                         }
@@ -470,6 +478,7 @@ impl Parser {
                     self.stream_update(&chain.key, |s| s.phase = "ASSEMBLING_UNCERTAIN".into());
                 }
                 while let Some(committed) = a.commit_next()? {
+                    finalized_block_deadline = None;
                     let proof = proofs
                         .remove(&committed.bank)
                         .ok_or_else(|| err("BANK_MANIFEST_REQUIRED"))?;
@@ -599,6 +608,10 @@ impl Parser {
                     }
                 }
                 if published_in_session && !a.ready() {
+                    // A ping keeps the transport open but cannot complete the pending Bank.
+                    finalized_block_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + Duration::from_millis(cfg.idle_timeout_ms)
+                    });
                     let _actor = self.chain_actors[&chain.key].lock().await;
                     self.revoke_scope(&admitted).await?;
                 }

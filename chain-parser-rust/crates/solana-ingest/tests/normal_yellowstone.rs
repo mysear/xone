@@ -1413,6 +1413,46 @@ async fn normal_higher_finalized_incomplete_bank_revokes_previous_scope_until_co
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+
+    h.save_manifest(&h.manifest(&first, 101));
+    first.send.send(Ok(finalized(101))).await.unwrap();
+    wait(&parser, |s| s.phase == "ASSEMBLING_UNCERTAIN").await;
+    assert!(!baseline(&url).await.status().is_success());
+    let heartbeats = tokio::spawn(async move {
+        loop {
+            if first.send.send(Ok(bytes(9, &[8, 1]))).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+    let retry = h.connection().await;
+    assert_eq!(retry.request.from_slot, Some(101));
+    assert_eq!(
+        parser.stream_status("solana:localnet").unwrap().last_error,
+        "STREAM_FINALIZED_BLOCK_DEADLINE"
+    );
+    assert!(!baseline(&url).await.status().is_success());
+    h.save_manifest(&h.manifest(&retry, 101));
+    h.send_block(&retry, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.replay_sufficient).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 101);
+    heartbeats.abort();
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_finalized_owner_does_not_request_unfinalized_bank_manifests() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
