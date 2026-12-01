@@ -22,6 +22,8 @@
 
 七条 EVM 链均有代表性主网窗口通过双源解析、动态池发现、两种 DEX 入图、Parser 重启恢复和重启后逐块免地址双向两跳 ExactIn 与 ExactOut。完整验收仍需扩展到各协议版本、连续生产数据和独立故障域。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
+2026-12-01，七条 EVM 链的本地预览通过 Chromium 报价回归。校验了前端池列表、报价快照、路由和两个方向的免地址 ExactIn 与 ExactOut。Ethereum 的两跳路径通过，限制一跳时返回 `NO_ROUTE`，反向卖出数量过小时显示代币最小单位提示。预览的最大跳数为 3，Solana 链状态为 `ready=false`。前端单测 26 项通过，临时浏览器配置、检出目录和日志已清理。[浏览器回归](frontend/test/evm-quote-playground-browser.mjs)
+
 Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过连续冻结 Bank、账户写入、断线补洞及同账本重启。修复后，Parser 将回放起始 slot 写入注册请求，导出器从该 slot 起生成证明并沿用原父 Bank。实测请求从 slot 49 回放，服务端最早保留 slot 45，WAL 代次 2，最终状态为 `LIVE` 且 `replay_sufficient=true`。另外通过 15 项 Bank 证明测试、57 项 Parser 单测、18 项 Yellowstone 正常流测试和 10 项传输测试。主网三个协议组合仍待历史 Bank 与 Router 联验。 [部署与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 2026-12-01，本地 Agave 连续流将 Raydium CPMM 和 Orca Whirlpools 发布到同一 Router 图。Parser 连续发布 slots `1–3` 并验证 slot `35` 的账户写入。初次报价锚定 slot `36`，从 slot `40` 回放后锚定 `63` 和 `65`，同账本重启后锚定 `148`。三阶段各通过 8 份免地址双向 ExactIn 和 ExactOut，覆盖 CPMM 单跳、跨 DEX 两跳和一跳限制。停机期间 8 份请求均返回 `503 CHAIN_NOT_READY`。账户范围写入复用配额检查已生成的序列化数据。原生联验、常规流、显式报价、账户状态和传输定向回归共 133 项通过、6 项忽略。隔离源码、编译件、账本、报告和日志已删除，本轮未生成 Docker 资源。 [原生联验](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
