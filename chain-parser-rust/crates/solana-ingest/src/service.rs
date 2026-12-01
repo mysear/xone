@@ -703,7 +703,7 @@ impl Parser {
                 .iter()
                 .find(|c| c.key == chain)
                 .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-            let (_, identity) = self.admitted_chain(original)?;
+            let identity = self.stream_catalog_identity(original)?;
             if identity.as_deref() != Some(&status.catalog_identity) {
                 return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
             }

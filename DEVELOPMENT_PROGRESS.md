@@ -6738,3 +6738,7 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 官方 RPC 的三池基线请求包含 41 个账户，诊断复现了响应体截断。PublicNode 的匿名接口明确限制每批 10 个账户。新增 `solana_rpc_account_batch_size`，允许在 finalized 模式从 2–100 地址选择批量上限；每批保留一个 Clock 地址，沿用同 slot、Clock、块锚点和总响应预算检查。小于 100 地址的池范围在配置较低上限后能完成分片解析，并可从 WAL 原样回放。
 
 分片、CPMM 和源 WAL 共 30 项通过，Rust 和 Go 配置检查及 39 项 Python 回归通过。用新编译的 Parser 分别复验官方 RPC 和 PublicNode，两个端点都因分片 slot 不一致拒绝发布。主网三池组装仍待完成。该轮隔离构建、测试数据和日志已清理。 [配置说明](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-http-account-batching)
+
+## Solana 连续流池目录校验（2026-12-01，P0-1）
+
+建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

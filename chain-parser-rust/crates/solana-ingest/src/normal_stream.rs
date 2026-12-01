@@ -55,17 +55,26 @@ struct SourceRegistration {
 impl SourceRegistration {
     fn open(
         parser: &Parser,
-        chain: &Chain,
+        target: &Chain,
         cfg: &YellowstoneConfig,
+        catalog: (&AdmittedCatalog, &str),
         session: &str,
         from_slot: Option<u64>,
     ) -> Result<Self> {
-        let catalog = AdmittedCatalog::load(&parser.config.resolve(&cfg.catalog_file), chain, cfg)?;
         let directory = parser.config.resolve(&cfg.manifest_directory);
         std::fs::create_dir_all(&directory).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
-        let admitted = parser.validate_admitted_catalog(chain, &catalog)?;
-        let target = parser.scope_target(chain, &admitted)?;
-        let mut body = json!({"version":1,"chain_key":chain.key,"genesis_hash":chain.genesis_hash,"source_id":cfg.source_id,"session_id":session,"catalog_identity":catalog.identity()?,"catalog_revision":catalog.revision,"scope_accounts":crate::rpc::required_scope(&target)?,"expires_ms":0});
+        let (catalog, identity) = catalog;
+        let mut body = json!({
+            "version": 1,
+            "chain_key": target.key,
+            "genesis_hash": target.genesis_hash,
+            "source_id": cfg.source_id,
+            "session_id": session,
+            "catalog_identity": identity,
+            "catalog_revision": catalog.revision,
+            "scope_accounts": crate::rpc::required_scope(target)?,
+            "expires_ms": 0,
+        });
         if let Some(slot) = from_slot {
             body["from_slot"] = json!(slot);
         }
@@ -122,6 +131,17 @@ impl Parser {
         let admitted = self.validate_admitted_catalog(chain, &catalog)?;
         Ok((admitted, Some(catalog.identity()?)))
     }
+    pub(super) fn stream_catalog_identity(&self, chain: &Chain) -> Result<Option<String>> {
+        self.config
+            .config
+            .yellowstone
+            .get(&chain.key)
+            .map(|cfg| {
+                AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?
+                    .identity()
+            })
+            .transpose()
+    }
     fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
         let mut validated = self.config.config.clone();
@@ -144,7 +164,7 @@ impl Parser {
         }
         let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
             .map_err(|_| err("STREAM_OWNER_EVIDENCE_REQUIRED"))?;
-        let (_, identity) = self.admitted_chain(chain)?;
+        let identity = self.stream_catalog_identity(chain)?;
         if evidence.version != 1
             || evidence.proto_commit != PROJECTION_SCHEMA_COMMIT
             || evidence.wal_cursor == 0
@@ -304,7 +324,14 @@ impl Parser {
         let writer = StreamWalWriter::open(wal, cfg.wal_ack_timeout_ms)?;
         let mut rotation = None;
         let result = async {
-            let mut native_request = SourceRegistration::open(self, chain, cfg, &session_id, from)?;
+            let catalog_path = self.config.resolve(&cfg.catalog_file);
+            let catalog = AdmittedCatalog::load(&catalog_path, chain, cfg)?;
+            let identity = catalog.identity()?;
+            let admitted = self.validate_admitted_catalog(chain, &catalog)?;
+            let target = self.scope_target(chain, &admitted)?;
+            let mut native_request = SourceRegistration::open(
+                self, &target, cfg, (&catalog, &identity), &session_id, from,
+            )?;
             let token = read_optional_token(self, cfg)?;
             let transport = TransportConfig {
                 endpoint: cfg.endpoint.clone(),
@@ -364,12 +391,9 @@ impl Parser {
                 // The only projector input comes from a durable live ACK.
                 let event = project_yellowstone(&record, limits)?;
                 subscription.respond_to_ping(&record)?;
-                let catalog = AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
-                let identity = catalog.identity()?;
-                if native_request.body["catalog_identity"].as_str() != Some(identity.as_str()) {
+                if AdmittedCatalog::load(&catalog_path, chain, cfg)?.identity()? != identity {
                     return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
                 }
-                let admitted = self.validate_admitted_catalog(chain, &catalog)?;
                 let target = self.scope_target(chain, &admitted)?;
                 let requested_accounts = crate::rpc::required_scope(&target)?;
                 let requested_scope = requested_accounts.iter()
@@ -516,7 +540,7 @@ impl Parser {
                     if *stop.borrow() {
                         return Ok(());
                     }
-                    let (_, current_identity) = self.admitted_chain(chain)?;
+                    let current_identity = self.stream_catalog_identity(chain)?;
                     if current_identity != Some(identity.clone()) {
                         return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
                     }
