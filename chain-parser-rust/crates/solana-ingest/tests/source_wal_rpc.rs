@@ -1,6 +1,8 @@
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{extract::State, http::header, routing::post, Json, Router};
+use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
 use std::{
+    io::Write,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex},
@@ -10,6 +12,48 @@ use xone_solana_ingest::{
     rpc::Rpc,
     source_wal::{Recorder, SourceWal, WalLimits},
 };
+
+#[tokio::test]
+async fn rpc_applies_response_budget_after_http_gzip_decoding() {
+    let result = json!("x".repeat(4096));
+    let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":result})).unwrap();
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&body).unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert!(compressed.len() < body.len());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/",
+        post(move |headers: axum::http::HeaderMap| {
+            let compressed = compressed.clone();
+            async move {
+                assert_eq!(headers[header::ACCEPT_ENCODING], "gzip");
+                ([(header::CONTENT_ENCODING, "gzip")], compressed)
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut rpc = Rpc {
+        http: reqwest::Client::new(),
+        max_bytes: body.len(),
+    };
+    assert_eq!(
+        rpc.call(&url, "getGenesisHash", json!([])).await.unwrap(),
+        result
+    );
+    rpc.max_bytes -= 1;
+    assert_eq!(
+        rpc.call(&url, "getGenesisHash", json!([]))
+            .await
+            .unwrap_err()
+            .0,
+        "RPC_RESPONSE_LIMIT"
+    );
+    task.abort();
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 fn directory() -> PathBuf {
     std::env::temp_dir().join(format!(

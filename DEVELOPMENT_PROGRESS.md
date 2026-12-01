@@ -28,6 +28,8 @@ Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过�
 
 同日修复 Solana HTTP 慢主源耗尽整轮预算的问题。finalized 快照和报价头读取按剩余服务端分配时间，快速失败会把剩余时间留给后续服务端。修复前已复现 `BASELINE_DEADLINE` 和链暂时失去就绪，修复后备用源发布 slot 101，报价头核验返回 slot 103，WAL 可离线回放。Parser 单测、账户分片和源 WAL 共 78 项通过、3 项忽略。 [超时切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
+Solana RPC 启用 HTTP gzip。主网实测 Raydium CLMM ProgramData 的同一账户读取为 748,256 传输字节，解压后为 2,267,203 字节。响应预算按解压后的字节数校验。Parser、账户分片及源 WAL 共 87 项通过、3 项忽略。Raydium CPMM 和 Orca 的八份免地址双向两跳报价通过启动及刷新验收，刷新后发布 slot `475963122`。包含高级 Raydium CLMM 的四池复验已读到主网账户，解码在 `RAYCLMM_DYNAMIC_PARAMETERS` 处拒绝。 [响应预算回归](chain-parser-rust/crates/solana-ingest/tests/source_wal_rpc.rs)
+
 七条 EVM 链的固定块浏览器回归覆盖 12 个已发布池、28 份免地址双向单跳 ExactIn 和 ExactOut 报价，以及 Ethereum 双向两跳。测试核对池表、报价所用池与代币路径、完整快照引用、页面区块号及 Router 的跳数上限。 [浏览器复验](frontend/README.md#七链固定区块联调)
 
 Solana 主网 finalized slot `475923891` 的 WSOL ↔ USDC 单跳和 slot `475923706` 的 USDT ↔ USDC 两跳均通过 Chrome 复验。两个方向、两种模式共 8 份免地址报价与相同快照的 API 验收结果一致。两跳用例的四种报价均验证了限制一跳时的提示。两个区块头由 PublicNode 独立复核。 [主网浏览器复验](integration/test/source/deployment-catalog/solana-rebuild/README.md)
