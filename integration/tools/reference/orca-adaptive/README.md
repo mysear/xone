@@ -83,30 +83,24 @@ export, parser, domain/protobuf file or online profile is modified by this sidec
 
 ## Verification
 
-Use the actual pinned compiler binaries first on PATH; `rustup run` alone can
-still select an older `rustc` from this machine's `/usr/local/bin`.
+Use Python 3.11 or newer.
 
 ```sh
-export PATH="$HOME/.rustup/toolchains/1.90.0-x86_64-apple-darwin/bin:$PATH"
-cargo build --locked --offline \
-  --manifest-path integration/tools/reference/orca-adaptive/Cargo.toml \
-  --target-dir /tmp/xone-orca-adaptive-native
-python3 integration/tools/ci/orca-adaptive-golden.py --check
-cargo test --locked --offline --manifest-path dex-router/Cargo.toml \
-  -p xone-protocol-math --test orca_adaptive \
-  --target-dir /tmp/xone-orca-adaptive-router
+python3 integration/tools/ci/orca-adaptive-check.py
 ```
 
-`python3 integration/tools/ci/orca-adaptive-check.py --startup-guard-test` runs
-these together and additionally proves a modified sidecar lock is rejected before
-output, then restores its exact original bytes. This probe modifies only the NEW
-reference's own lock. `--standalone` instead compiles the same assigned test file
+The script builds the pinned native oracle, checks the stored corpus, runs the
+Router kernel tests, and removes both build directories on exit.
+`--startup-guard-test` additionally checks that the oracle rejects a modified
+sidecar lock before output, then restores its exact original bytes.
+`--standalone` compiles the same assigned test file
 and production kernel with the same existing Q64 source plus a minimal test-only
 error boundary. It is useful during concurrent edits to the full domain crate;
 it is not the oracle or a substitute for the primary crate test.
 
-To deliberately regenerate native evidence after a reviewed harness change, run
-`python3 integration/tools/ci/orca-adaptive-golden.py` without `--check`. This writes
+To regenerate native evidence after a reviewed harness change, build the oracle
+with the pinned Rust 1.90.0 compiler and pass its path to
+`python3 integration/tools/ci/orca-adaptive-golden.py --binary PATH`. This writes
 only the new integration corpus and byte-identical router copy. Check mode
 requires the stored source/dependency/compiler closure, full dependency list,
 and every observation to match the currently executed native oracle exactly.
