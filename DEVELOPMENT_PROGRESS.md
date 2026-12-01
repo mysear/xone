@@ -6742,3 +6742,9 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+
+## Solana 三协议连续流和故障恢复（2026-12-01，P0-1）
+
+重连后首个已终结 Bank 缺帧时，心跳无法延长组装期限。回归覆盖回放 slot 101 超时、从 slot 102 重建以及持久记录缺口。RocksDB 使用 Base64 存储当前 Bank 的账户数据，兼容旧数字数组，替换在线快照时清理过期账户副本并保留任务、提交证明及原生清单。WAL checkpoint 复用一次账本读取和一致性检查。
+
+从同一台本地 Agave v4.3.0 签发的 Yellowstone 流与 RPC 核对 slots 1–3、slot 36 的账户写入、slots 60–70 的连续回放和重启后的 slot 164。Raydium CPMM、Raydium CLMM 和 Orca 通过正常 Router 初始、回放和重启各 12 份免地址双向 ExactIn、ExactOut 及跨 DEX 两跳报价。停机期间 12 项要求返回 HTTP 503 和 `CHAIN_NOT_READY`。库与连续流测试共 104 项通过，另有一项独立节点三协议联验通过。前序剖析复跑曾在 Router 报价处超时，通过轮的回放日志记录了一次 Ping 背压后自动重连。临时源码、编译文件、账本、测试报告与日志均已清理，本轮未创建 Docker 资源。主网 Yellowstone 和原生历史 Bank 联验仍待完成。 [联验入口](chain-parser-rust/crates/solana-ingest/tests/support/live_validator.rs)

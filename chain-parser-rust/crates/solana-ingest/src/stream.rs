@@ -602,7 +602,7 @@ impl StreamAssembler {
             && matches!(self.mode, Some(Admission::Live { .. }))
             && !self.pending_barrier()
     }
-    fn pending_barrier(&self) -> bool {
+    pub(crate) fn pending_barrier(&self) -> bool {
         self.skipped.is_some()
             || self.tip.as_ref().is_some_and(|tip| {
                 self.slots.iter().any(|(bank, b)| {

@@ -498,7 +498,7 @@ impl Parser {
                 };
                 a.admit_captured(&record, event)?;
                 if proofs.values().map(|p|p.retained_bytes).sum::<usize>().checked_add(a.usage().bytes).is_none_or(|n|n>cfg.max_stream_bytes){return Err(err("STREAM_COMBINED_BUFFER_LIMIT"));}
-                if published_in_session && !a.ready() {
+                if a.pending_barrier() {
                     self.stream_update(&chain.key, |s| s.phase = "ASSEMBLING_UNCERTAIN".into());
                 }
                 while let Some(committed) = a.commit_next()? {
@@ -631,13 +631,15 @@ impl Parser {
                         rotation=Some(committed_wal);return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
                     }
                 }
-                if published_in_session && !a.ready() {
+                if a.pending_barrier() {
                     // A ping keeps the transport open but cannot complete the pending Bank.
                     finalized_block_deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now() + Duration::from_millis(cfg.idle_timeout_ms)
                     });
-                    let _actor = self.chain_actors[&chain.key].lock().await;
-                    self.revoke_scope(&admitted).await?;
+                    if published_in_session {
+                        let _actor = self.chain_actors[&chain.key].lock().await;
+                        self.revoke_scope(&admitted).await?;
+                    }
                 }
             }
         }.await;

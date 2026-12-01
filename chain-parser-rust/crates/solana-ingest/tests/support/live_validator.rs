@@ -771,18 +771,6 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     write_json(&output.join("accepted-snapshots.json"), &snapshots);
     write_json(&output.join("rpc-blocks.json"), &blocks);
     write_json(&output.join("rpc-accounts.json"), &rpc_accounts);
-    if three_protocol_quotes {
-        let min_seq = snapshots.last().unwrap()["reference"]["journal_seq"]
-            .as_u64()
-            .unwrap();
-        let router = router.as_mut().unwrap();
-        let quotes = router.check_quotes(&url, &chain, Some(min_seq)).await;
-        write_json(&output.join("initial-quotes.json"), &quotes);
-        parser.close().await;
-        http.close().await;
-        return;
-    }
-
     let changed_key = keys[0];
     let original_lamports = returned[0]["lamports"].as_u64().unwrap();
     let increment = 1_234_567;

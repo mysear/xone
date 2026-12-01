@@ -1453,6 +1453,56 @@ async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_first_replayed_bank_times_out_even_while_heartbeats_arrive() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    drop(first);
+
+    let replay = h.connection().await;
+    assert_eq!(replay.request.from_slot, Some(101));
+    h.save_manifest(&h.manifest(&replay, 101));
+    replay.send.send(Ok(finalized(101))).await.unwrap();
+    assert!(!baseline(&url).await.status().is_success());
+    let heartbeats = tokio::spawn(async move {
+        loop {
+            if replay.send.send(Ok(bytes(9, &[8, 1]))).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    let head = h.connection().await;
+    assert_eq!(head.request.from_slot, None);
+    assert_eq!(
+        parser.stream_status("solana:localnet").unwrap().last_error,
+        "STREAM_FINALIZED_BLOCK_DEADLINE"
+    );
+    assert!(!baseline(&url).await.status().is_success());
+    h.save_manifest(&h.manifest(&head, 102));
+    h.send_block(&head, 102, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && !s.replay_sufficient).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 102);
+    assert_eq!(
+        snapshot["history_gaps"],
+        json!([
+            {"from": 1, "to": 99, "reason": "HEAD_FIRST_CURRENT_BANK_BASELINE"},
+            {"from": 101, "to": 101, "reason": "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"}
+        ])
+    );
+    heartbeats.abort();
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_finalized_owner_does_not_request_unfinalized_bank_manifests() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

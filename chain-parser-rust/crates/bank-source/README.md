@@ -140,7 +140,9 @@ The test writes temporary quote responses to `XONE_LIVE_YELLOWSTONE_OUTPUT`.
 
 With `XONE_LIVE_YELLOWSTONE_ROUTER` set, use the same command with the filter
 `live_validator::native_validator_publishes_three_protocol_quotes` to verify
-startup with Raydium CPMM, Raydium CLMM and Orca Whirlpools in the same graph.
-The test checks three consecutive native Banks and 12 address-free quotes.
-The four CLMM quotes cover both directions for ExactIn and ExactOut. The
-account fixtures use the local genesis epoch and the shared SPL Token program.
+Raydium CPMM, Raydium CLMM and Orca Whirlpools in the same graph. The test
+checks three consecutive native Banks, an account write, retained replay and
+restart from the same ledger. Each live stage checks 12 address-free quotes.
+The four CLMM quotes cover both directions for ExactIn and ExactOut. All 12
+requests return `CHAIN_NOT_READY` while the validator is stopped. The account
+fixtures use the local genesis epoch and the shared SPL Token program.

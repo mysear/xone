@@ -93,8 +93,8 @@ fn encoded(l: &Ledger, max: u64) -> ScopeResult<Vec<u8>> {
     }
     Ok(b)
 }
-// Charge future Publication bytes before admitting work. JSON Vec<u8> needs
-// at most four encoded bytes per input byte; no account payload is allocated.
+// Charge future Publication bytes before admitting work. Four encoded bytes
+// per input byte cover both base64 and the legacy JSON arrays.
 // Exact prepared/committed shapes are checked again with the actual owner Unit.
 fn reserved_ledger_bytes(l: &Ledger, mut total: u64) -> ScopeResult<u64> {
     for (id, entry) in &l.jobs {
@@ -519,6 +519,9 @@ fn committed_projection(l: &Ledger, u: &Unit) -> ScopeResult<Ledger> {
             reference: u.snapshot.reference.clone(),
         },
     );
+    // Execution-bank reads are pinned to the current committed snapshot.
+    // Retain older jobs and commit proofs for audit without their account payloads.
+    projected.data.clear();
     projected.data.insert(j.id.clone(), intent.publication);
     if let Ok(e) = serde_json::from_str::<crate::service::StreamEvidence>(&u.snapshot.source) {
         let filename = format!(
@@ -870,6 +873,7 @@ pub(crate) fn apply_scope_batch(
             reference: s.reference.clone(),
         },
     );
+    l.data.clear();
     l.data.insert(intent.job_id, intent.publication);
     batch.put(
         KEY,
@@ -1010,6 +1014,9 @@ impl Store {
         keys: &std::collections::BTreeSet<&str>,
     ) -> xone_domain::Result<serde_json::Value> {
         let reference = &snapshot.reference;
+        if self.current().as_ref().map(|s| &s.reference) != Some(reference) {
+            return Err(err("BANK_REFERENCE_CHANGED"));
+        }
         let evidence: crate::service::StreamEvidence = serde_json::from_str(&snapshot.source)
             .map_err(|_| err("SCOPE_RAW_PROVENANCE_REQUIRED"))?;
         let ledger = load(self)
@@ -1083,17 +1090,12 @@ impl Store {
         let snapshot = self
             .persisted_snapshot()?
             .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
-        self.check_scope_snapshot(&snapshot.reference)?;
         let evidence: crate::service::StreamEvidence = serde_json::from_str(&snapshot.source)
             .map_err(|_| err("SCOPE_RAW_PROVENANCE_REQUIRED"))?;
         let l = load(self)
             .map_err(|e| err(&e.to_string()))?
             .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
-        let proof = l
-            .commits
-            .values()
-            .find(|c| c.reference == snapshot.reference && c.session == self.scope_session)
-            .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
+        let proof = self.checked_scope_commit(&l, &snapshot.reference)?;
         if proof.proof.cursor != evidence.wal_cursor {
             return Err(err("SCOPE_WAL_CURSOR_MISMATCH"));
         }
@@ -1289,6 +1291,25 @@ impl Store {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    #[test]
+    fn scope_account_payload_reads_legacy_arrays_and_writes_base64() {
+        let mut stored = serde_json::json!({
+            "id": "account",
+            "data": [0, 1, 255],
+            "anchor": {"height": 1, "hash": "block", "timestamp_ms": 2, "cursor": 3},
+        });
+        let old: ScopeAccount = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(old.data, [0, 1, 255]);
+        let compact = serde_json::to_value(&old).unwrap();
+        assert_eq!(compact["data"], "AAH/");
+        let new: ScopeAccount = serde_json::from_value(compact).unwrap();
+        assert_eq!(new.data, old.data);
+        for malformed in [serde_json::json!([256]), serde_json::json!("^")] {
+            stored["data"] = malformed;
+            assert!(serde_json::from_value::<ScopeAccount>(stored.clone()).is_err());
+        }
+    }
+
     #[test]
     fn byte_and_row_gc_preserve_current_prepared_active_and_intent() {
         let path = std::env::temp_dir().join(format!(
