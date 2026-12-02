@@ -155,6 +155,7 @@ pub struct HistoryClaim {
 pub struct RpcReceipt {
     pub method: String,
     pub params: serde_json::Value,
+    #[serde(with = "crate::storage_bytes")]
     pub response: Vec<u8>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

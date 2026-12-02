@@ -82,6 +82,14 @@ archives remain readable and can still anchor adjacent pages. This comparison
 checks consistency between RPC responses. Bank and transaction metadata
 authority still depend on the configured source.
 
+History fetches the full and signatures-only views for up to two slots per
+batch, with at most four concurrent RPC requests. These requests share the
+same decoded-response budget. Receipts are retained in slot order, and the
+queue verifies the page before the durable write. New receipts store the exact
+response bytes as Base64. Readers also accept the numeric-byte arrays stored by
+older versions. Transfer limits use decoded bytes and storage quotas use the
+serialized page size.
+
 An ordinary finalized HTTP refresh with a checked previous anchor can advance
 the online generation while an existing history page continues under its
 admitted finalized head and lease. The refresh queues any new uncovered

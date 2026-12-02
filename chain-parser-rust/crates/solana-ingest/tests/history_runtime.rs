@@ -383,6 +383,7 @@ struct PublicHistoryRpc {
     head: std::sync::atomic::AtomicU64,
     calls: std::sync::Mutex<Vec<Value>>,
     pending: tokio::sync::watch::Sender<bool>,
+    block_wave: tokio::sync::Barrier,
 }
 async fn public_history_rpc(
     axum::extract::State(s): axum::extract::State<std::sync::Arc<PublicHistoryRpc>>,
@@ -436,6 +437,12 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
+            if mode == 15 && (98..=99).contains(&slot) && matches!(details, "full" | "signatures") {
+                s.block_wave.wait().await;
+                if slot == 98 && details == "full" {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
             if mode == 3 && slot == 98 {
                 Value::Null
             } else {
@@ -507,6 +514,7 @@ async fn setup(
         head: std::sync::atomic::AtomicU64::new(100),
         calls: std::sync::Mutex::new(Vec::new()),
         pending,
+        block_wave: tokio::sync::Barrier::new(4),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     h.cfg.config.chains[0].rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
@@ -551,7 +559,7 @@ async fn wait_history(url: &str, predicate: impl Fn(&Value) -> bool) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_tonic_history_http_commits_facts_without_changing_online_reference() {
-    let (mut h, source, server) = setup(0).await;
+    let (mut h, source, server) = setup(15).await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
@@ -627,15 +635,23 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
         assert_eq!(pages[0].skipped[0].to, 97);
         assert_eq!(pages[0].produced[0].transactions[0]["meta"]["fee"], 5000);
         assert_eq!(pages[0].produced[0].transactions[0]["version"], 1);
+        let block_reads = pages[0]
+            .raw
+            .iter()
+            .filter_map(|receipt| {
+                let details = receipt.params[1]["transactionDetails"].as_str()?;
+                (receipt.method == "getBlock" && matches!(details, "full" | "signatures"))
+                    .then(|| (receipt.params[0].as_u64().unwrap(), details))
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            pages[0]
-                .raw
-                .iter()
-                .filter(
-                    |r| r.method == "getBlock" && r.params[1]["transactionDetails"] == "signatures"
-                )
-                .count(),
-            pages[0].produced.len()
+            block_reads,
+            [
+                (98, "full"),
+                (98, "signatures"),
+                (99, "full"),
+                (99, "signatures")
+            ]
         );
         assert_eq!(
             pages[0].produced[0].transactions[0]["transaction"]["message"]["transactionConfig"]

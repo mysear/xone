@@ -315,7 +315,16 @@ fn adjacent_pages_compare_both_block_hashes_after_reopen_in_either_order() {
                     "history_replay/v1/{namespace}/{:020}/{:020}-{:020}",
                     first.canonical_revision, first.from, first.to
                 );
-                db.put(key, serde_json::to_vec(&archived).unwrap()).unwrap();
+                let mut legacy = serde_json::to_value(&archived).unwrap();
+                for (row, receipt) in legacy["raw"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .zip(archived.raw)
+                {
+                    row["response"] = serde_json::json!(receipt.response);
+                }
+                db.put(key, serde_json::to_vec(&legacy).unwrap()).unwrap();
             }
         }
         let db = Arc::new(Mutex::new(
@@ -372,6 +381,70 @@ fn adjacent_pages_compare_both_block_hashes_after_reopen_in_either_order() {
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+#[test]
+fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
+    use serde_json::json;
+
+    let limits = HistoryLimits {
+        max_response_bytes: 32 << 10,
+        max_batch_bytes: 48 << 10,
+        ..HistoryLimits::default()
+    };
+    let (path, db, q) = fixture(limits.clone());
+    baseline(
+        &db,
+        1,
+        1,
+        "scope",
+        2,
+        vec![xone_domain::Gap {
+            from: 1,
+            to: 1,
+            reason: "gap".into(),
+        }],
+    );
+    let now = xone_observability::now_ms();
+    let claim = q.claim(now).unwrap().unwrap();
+    let mut block = history_block(1, 1, 0, 0);
+    block.hash = claim.head.parent_hash.clone();
+    block.transactions = json!([{
+        "version":"legacy",
+        "meta":{"err":null,"fee":5000,"logMessages":["S".repeat(16 << 10)]},
+        "transaction":{"signatures":[bs58::encode([9; 64]).into_string()],"message":{}},
+    }]);
+    let mut successor = history_block(2, 2, 1, 1);
+    successor.hash = claim.head.hash.clone();
+    successor.parent_hash = block.hash.clone();
+    let page = linked_page(&claim, block, successor);
+
+    let compact = serde_json::to_vec(&page).unwrap();
+    let mut legacy = serde_json::to_value(&page).unwrap();
+    for (row, receipt) in legacy["raw"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(&page.raw)
+    {
+        assert!(row["response"].is_string());
+        row["response"] = json!(receipt.response);
+    }
+    assert!(serde_json::to_vec(&legacy).unwrap().len() > limits.max_batch_bytes);
+    assert!(compact.len() <= limits.max_batch_bytes);
+    let legacy: HistoryPage = serde_json::from_value(legacy).unwrap();
+    q.complete(&claim, page, now).unwrap();
+    let stored = q.pages(1).unwrap().pop().unwrap();
+    assert!(stored
+        .raw
+        .iter()
+        .map(|r| &r.response)
+        .eq(legacy.raw.iter().map(|r| &r.response)));
+    assert_eq!(q.status().unwrap().records, 1);
+
+    drop(q);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

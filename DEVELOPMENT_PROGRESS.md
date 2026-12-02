@@ -6905,6 +6905,12 @@ Solana 官方 RPC、PublicNode 和 QuickNode 对固定 slot `476473874` 返回�
 
 最终版本使用 PublicNode、8 秒刷新周期。13 个在线代次共享一个历史 epoch，轮询观察到同一进行中领取凭证跨代次持续有效。Parser 写入覆盖 slots `476547827–476547828` 的两个相邻历史页。常规 Router 在首次快照 `476547827` 与补扫后的 `476548245` 通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut。QuickNode 复核后一个 finalized 锚。读取期限及历史页容量仍会触发缩页，长期吞吐与原生历史 Bank 验收继续开放。
 
+## Solana finalized 历史页并行读取与归档体积（2026-12-02，P0-1）
+
+历史补扫一次并行读取最多两个产出块的完整交易和签名列表。最多四个 RPC 请求共用原有解压字节预算，按槽位顺序归档。队列在持久化前集中验证原始证据。原始响应以 Base64 无损保存，旧数字数组仍可读。定向回归验证了四个响应同时在途、乱序响应按槽位落盘、并发请求共用字节上限、旧页重开和相邻页衔接。Rust 127 项通过，3 项独立环境用例按默认配置跳过。 [历史读取](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+PublicNode 在 8 秒在线刷新下提交了两个相邻页，覆盖 `476549561–476549564`，13 个在线代次共享一个历史 epoch。停机后重开 RocksDB，首个三块页的 15 份原始响应逐项匹配 761 笔交易的主签名与父块身份。同一页按旧编码需 27,905,937 字节，新编码实存 14,884,898 字节，符合 16 MiB 的原页预算。常规 Router 在 `476549561` 与 `476549986` 共通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut。QuickNode 复核后一个 finalized 锚。较大的页面仍会触发响应或存储上限，长期吞吐和原生历史 Bank 继续待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

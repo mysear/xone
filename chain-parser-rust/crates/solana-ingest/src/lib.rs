@@ -21,6 +21,7 @@ pub mod manifest_recovery;
 
 pub mod owner_scope;
 
+mod storage_bytes;
 mod wal_segments;
 
 #[cfg(test)]

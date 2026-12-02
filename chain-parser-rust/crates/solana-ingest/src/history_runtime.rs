@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -175,11 +175,11 @@ fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()
 }
 
 fn value(r: &RpcReceipt) -> Result<Value> {
-    let v: Value = serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?;
+    let mut v: Value = serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?;
     if v["jsonrpc"] != "2.0" || v["id"] != 1 || !v["error"].is_null() || v["result"].is_null() {
         return Err(err("HISTORY_RPC_UNKNOWN"));
     }
-    Ok(v["result"].clone())
+    Ok(v["result"].take())
 }
 fn hash32(s: &str) -> bool {
     bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
@@ -548,10 +548,23 @@ struct PublicSource {
     url: String,
     limits: HistoryLimits,
     raw: Vec<RpcReceipt>,
-    remaining: usize,
+    remaining: AtomicUsize,
 }
 impl PublicSource {
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    fn charge(&self, bytes: usize) -> Result<()> {
+        self.remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .map(|_| ())
+            .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))
+    }
+
+    async fn receipt(&self, method: &str, params: Value) -> Result<RpcReceipt> {
+        let cost = serde_json::to_vec(&params)
+            .map_err(|_| err("HISTORY_ENCODING"))?
+            .len();
+        self.charge(cost)?;
         let mut response = self
             .rpc
             .http
@@ -576,29 +589,40 @@ impl PublicSource {
                 .len()
                 .checked_add(chunk.len())
                 .is_none_or(|n| n > self.limits.max_response_bytes)
-                || chunk.len() > self.remaining
             {
                 return Err(err("HISTORY_RESPONSE_BUDGET"));
             }
-            self.remaining -= chunk.len();
+            self.charge(chunk.len())?;
             bytes.extend(chunk);
         }
-        let r = RpcReceipt {
+        Ok(RpcReceipt {
             method: method.into(),
             params,
             response: bytes,
-        };
-        let cost = serde_json::to_vec(&r.params)
-            .map_err(|_| err("HISTORY_ENCODING"))?
-            .len();
-        self.remaining = self
-            .remaining
-            .checked_sub(cost)
-            .ok_or_else(|| err("HISTORY_RESPONSE_BUDGET"))?;
+        })
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let r = self.receipt(method, params).await?;
         let v = value(&r)?;
         self.raw.push(r);
         Ok(v)
     }
+
+    async fn block_receipts(&self, slot: u64) -> Result<[RpcReceipt; 2]> {
+        let params = |details| {
+            json!([slot, {
+                "encoding":"json", "transactionDetails":details, "rewards":false,
+                "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
+            }])
+        };
+        let (full, signatures) = tokio::try_join!(
+            self.receipt("getBlock", params("full")),
+            self.receipt("getBlock", params("signatures")),
+        )?;
+        Ok([full, signatures])
+    }
+
     async fn fetch(mut self, c: &HistoryClaim) -> Result<HistoryPage> {
         let genesis = self.call("getGenesisHash", json!([])).await?;
         if genesis.as_str() != Some(&c.dataset.genesis_hash) {
@@ -624,30 +648,37 @@ impl PublicSource {
         if listed.len() > self.limits.page_slots as usize {
             return Err(err("HISTORY_ENUMERATION"));
         }
-        let mut produced = Vec::new();
-        let mut last = None;
+        let mut slots = Vec::with_capacity(listed.len());
         for row in listed {
             let slot = row.as_u64().ok_or_else(|| err("HISTORY_ENUMERATION"))?;
-            if slot < c.from || slot > c.to || last.is_some_and(|p| p >= slot) {
+            if slot < c.from || slot > c.to || slots.last().is_some_and(|p| *p >= slot) {
                 return Err(err("HISTORY_ENUMERATION"));
             }
-            last = Some(slot);
-            let b = self.call("getBlock", json!([slot, {
-                "encoding":"json", "transactionDetails":"full", "rewards":false,
-                "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-            }])).await?;
-            let (hash, parent_slot, parent_hash) = header(slot, &b, xone_observability::now_ms())?;
-            produced.push(HistoryBlock {
-                slot,
-                hash,
-                parent_slot,
-                parent_hash,
-                transactions: b["transactions"].clone(),
-            });
-            self.call("getBlock", json!([slot, {
-                "encoding":"json", "transactionDetails":"signatures", "rewards":false,
-                "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-            }])).await?;
+            slots.push(slot);
+        }
+        let mut produced = Vec::with_capacity(slots.len());
+        // Two slots at a time, with both views of each slot sharing the
+        // response budget. Retain RPC evidence in slot order.
+        for batch in slots.chunks(2) {
+            let (first, second) = tokio::try_join!(self.block_receipts(batch[0]), async {
+                match batch.get(1) {
+                    Some(&slot) => self.block_receipts(slot).await.map(Some),
+                    None => Ok(None),
+                }
+            })?;
+            for (&slot, receipts) in batch.iter().zip(std::iter::once(first).chain(second)) {
+                let mut block = value(&receipts[0])?;
+                let (hash, parent_slot, parent_hash) =
+                    header(slot, &block, xone_observability::now_ms())?;
+                produced.push(HistoryBlock {
+                    slot,
+                    hash,
+                    parent_slot,
+                    parent_hash,
+                    transactions: block["transactions"].take(),
+                });
+                self.raw.extend(receipts);
+            }
         }
         if h["parentSlot"].as_u64().is_none_or(|p| p > c.to) {
             let next = self
@@ -676,8 +707,7 @@ impl PublicSource {
         self.call("getSlot", json!([{"commitment":"finalized"}]))
             .await?;
         self.call("getGenesisHash", json!([])).await?;
-        let slots = produced.iter().map(|b| b.slot).collect::<Vec<_>>();
-        let page = HistoryPage {
+        Ok(HistoryPage {
             dataset: c.dataset.clone(),
             canonical_revision: c.canonical_revision,
             history_epoch: c.epoch.clone(),
@@ -691,11 +721,50 @@ impl PublicSource {
             head: c.head.clone(),
             produced,
             raw: self.raw,
-        };
-        validate_page(c, &page, &self.limits, xone_observability::now_ms())?;
-        Ok(page)
+        })
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn parallel_block_receipts_share_the_decoded_response_budget() {
+    use axum::{routing::post, Json, Router};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            post(|| async { Json(json!({"jsonrpc":"2.0","id":1,"result":"x".repeat(320)})) }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let source = PublicSource {
+        rpc: Rpc {
+            http: reqwest::Client::new(),
+            max_bytes: 512,
+        },
+        url,
+        limits: HistoryLimits {
+            max_response_bytes: 512,
+            max_batch_bytes: 1024,
+            ..HistoryLimits::default()
+        },
+        raw: Vec::new(),
+        remaining: AtomicUsize::new(1024),
+    };
+    let [full, signatures] = source.block_receipts(123).await.unwrap();
+    assert_eq!(full.response, signatures.response);
+    assert!(full.response.len() + signatures.response.len() > 640);
+    source.remaining.store(640, Ordering::Relaxed);
+    let budget_error = tokio::time::timeout(Duration::from_secs(2), source.block_receipts(123))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(budget_error.0, "HISTORY_RESPONSE_BUDGET");
+    server.abort();
+}
+
 /// One scheduler per Parser, shared by all its chains. A bounded step can
 /// overshoot a duty-cycle window by one step; measured work is repaid before
 /// another step. This is not a physical CPU/IO isolation or hard-realtime claim.
@@ -934,7 +1003,7 @@ impl HistoryRuntime {
                 url: self.urls[key].clone(),
                 limits: self.limits.clone(),
                 raw: Vec::new(),
-                remaining: self.limits.max_batch_bytes,
+                remaining: AtomicUsize::new(self.limits.max_batch_bytes),
             };
             let mut cancelled = false;
             let deadline = tokio::time::Instant::now() + self.timeout;
