@@ -10,6 +10,7 @@ import base64
 from contextlib import ExitStack, contextmanager
 import copy
 import hashlib
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -669,10 +670,79 @@ def live_block_witness(snapshot, endpoint):
     return {'slot': slot, 'hash': witness['blockhash'], 'parent_slot': witness['parentSlot']}
 
 
+@contextmanager
+def live_rpc_switch(endpoint, enabled):
+    rejected = threading.Event()
+    methods = {'getGenesisHash', 'getMultipleAccounts', 'getBlock', 'getSlot'}
+    response_limit = 64 * 1024 * 1024
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            if not enabled.is_set():
+                rejected.set()
+                self.send_error(503)
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 65536:
+                    self.send_error(400)
+                    return
+                body = self.rfile.read(length)
+                request = json.loads(body)
+                if not isinstance(request, dict) or request.get('method') not in methods:
+                    self.send_error(400)
+                    return
+            except (ValueError, TypeError):
+                self.send_error(400)
+                return
+            headers = {'Content-Type': 'application/json',
+                       'Accept-Encoding': self.headers.get('Accept-Encoding', 'identity')}
+            try:
+                with urllib.request.urlopen(urllib.request.Request(endpoint, data=body, headers=headers),
+                                            timeout=25) as response:
+                    payload = response.read(response_limit + 1)
+                    encoding = response.headers.get('Content-Encoding')
+            except urllib.error.HTTPError as error:
+                error.close()
+                self.send_error(error.code)
+                return
+            except (OSError, HTTPException):
+                self.send_error(502)
+                return
+            if len(payload) > response_limit:
+                self.send_error(502)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            if encoding:
+                self.send_header('Content-Encoding', encoding)
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}', rejected
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
-                   fallback_endpoint=None):
+                   fallback_endpoint=None, verify_rpc_failover=False):
+    if verify_rpc_failover:
+        require(fallback_endpoint and fallback_endpoint.rstrip('/') != endpoint.rstrip('/'),
+                'live-rpc-failover-requires-distinct-endpoints')
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
@@ -696,6 +766,12 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         rpc_urls = [endpoint]
         if fallback_endpoint:
             rpc_urls.append(fallback_endpoint)
+        if verify_rpc_failover:
+            primary_enabled, fallback_enabled = threading.Event(), threading.Event()
+            primary_enabled.set()
+            primary_url, primary_rejected = stack.enter_context(live_rpc_switch(endpoint, primary_enabled))
+            fallback_url, fallback_rejected = stack.enter_context(live_rpc_switch(fallback_endpoint, fallback_enabled))
+            rpc_urls = [primary_url, fallback_url]
         configs['parser']['chains'][0].update(rpc_urls=rpc_urls, pools=pools)
         if account_batch_size is not None:
             configs['parser']['chains'][0]['solana_rpc_account_batch_size'] = account_batch_size
@@ -750,8 +826,40 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                           for alias in children}
             raise VerificationError(f'live-solana-pool-scope-unavailable: {diagnostic}')
 
+        def withdrawn_quotes(markets, timeout):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not scope().get('ready'):
+                    break
+                time.sleep(1)
+            withdrawn = []
+            for market in markets:
+                sell, buy = market['sell'], market['buy']
+                for path, request in live_quote_requests(sell, buy, len(market['exact_in_pools'])):
+                    reply = read_http(router_url + path, token, request)
+                    require(reply['http_status'] == 503 and reply['body'].get('error') == 'CHAIN_NOT_READY',
+                            f'live-quote-not-withdrawn:{request["kind"]}:{sell}')
+                    withdrawn.append({'kind': request['kind'], 'sell': sell, 'buy': buy, 'http_status': 503})
+            return withdrawn
+
         result = qualified()
         latest = result
+        if verify_rpc_failover:
+            fallback_rejected.clear()
+            primary_enabled.clear()
+            withdrawn = withdrawn_quotes(result['quotes'], 75)
+            require(primary_rejected.is_set() and fallback_rejected.is_set()
+                    and children['parser'].poll() is None, 'live-rpc-outage-not-observed')
+            fallback_enabled.set()
+            previous = latest['snapshot']
+            latest = qualified(after=previous)
+            current = latest['snapshot']
+            require(current['writer_epoch'] == previous['writer_epoch']
+                    and current['canonical_epoch'] == previous['canonical_epoch']
+                    and current['online_generation'] > previous['online_generation']
+                    and current['journal_seq'] > previous['journal_seq'] + 1
+                    and children['parser'].poll() is None, 'live-rpc-failover-fence')
+            result['rpc_failover'] = {'withdrawn_quotes': withdrawn, 'recovered': latest}
         if refresh_count:
             result['refreshed'] = []
             for _ in range(refresh_count):
@@ -765,20 +873,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 result['refreshed'].append(latest)
         if restart_parser:
             stop(children['parser'])
-            deadline = time.monotonic() + 30
-            while scope().get('ready') and time.monotonic() < deadline:
-                time.sleep(1)
-            withdrawn_quotes = []
-            for market in latest['quotes']:
-                sell, buy = market['sell'], market['buy']
-                for path, request in live_quote_requests(sell, buy, len(market['exact_in_pools'])):
-                    withdrawn = read_http(router_url + path, token, request)
-                    require(withdrawn['http_status'] == 503
-                            and withdrawn['body'].get('error') == 'CHAIN_NOT_READY',
-                            f'live-quote-not-withdrawn:{request["kind"]}:{sell}')
-                    withdrawn_quotes.append({'kind': request['kind'], 'sell': sell,
-                                             'buy': buy, 'http_status': withdrawn['http_status']})
-            result['withdrawn_quotes'] = withdrawn_quotes
+            result['withdrawn_quotes'] = withdrawn_quotes(latest['quotes'], 30)
             start('parser')
             previous = latest['snapshot']
             recovered = qualified(after=previous)
@@ -808,6 +903,8 @@ def main():
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
     live.add_argument('--fallback-endpoint', help='secondary finalized HTTP RPC for the Parser')
+    live.add_argument('--verify-rpc-failover', action='store_true',
+                      help='verify quote withdrawal during RPC outage and recovery on the secondary')
     live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm', 'both'),
                       help='verify two-hop routing through Raydium CPMM with Orca, Raydium CLMM or both')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
@@ -838,13 +935,15 @@ def main():
             live.error('--refresh-count must be non-negative')
         if args.advanced_clmm and args.cross_dex == 'orca':
             live.error('--advanced-clmm requires Raydium CLMM in the selected scope')
+        if args.verify_rpc_failover and not args.fallback_endpoint:
+            live.error('--verify-rpc-failover requires --fallback-endpoint')
         with ExitStack() as stack:
             if args.bank_directory is None and args.catalog is None:
                 bank_inputs = stack.enter_context(archived_live_bank_inputs())
             report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
                                     cross_dex=args.cross_dex, refresh_count=args.refresh_count,
                                     advanced_clmm=args.advanced_clmm, account_batch_size=args.account_batch_size,
-                                    fallback_endpoint=args.fallback_endpoint,
+                                    fallback_endpoint=args.fallback_endpoint, verify_rpc_failover=args.verify_rpc_failover,
                                     restart_parser=args.restart_parser,
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
         print(json.dumps(report, indent=2))

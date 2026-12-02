@@ -6757,6 +6757,17 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 
 主备联验由 QuickNode 发布 slot `476387397`，之后本地代理对主源返回 HTTP 503。Solana 官方备用 RPC 的首次大账户响应被截断，Parser 撤销旧范围，随后发布 slots `476387575` 和 `476387716`。writer epoch 和 canonical epoch 保持为 1，在线代次从 1 进到 3，journal 游标为 1、3、4。三个快照各通过四份免地址双向两跳 ExactIn、ExactOut 及一跳限制检查。主网 Yellowstone 同源连续流和原生历史 Bank 验收仍待完成。
 
+验收入口可用 `--verify-rpc-failover` 注入双源不可用并验证撤价。QuickNode 发布 slot `476389018` 后，两个回环代理均拒绝 Parser 读取。USDT ↔ USDC 双向 ExactIn 和 ExactOut 的四个请求均返回 `503 CHAIN_NOT_READY`。只恢复官方备用源后，同一个 Parser 进程发布 slot `476389195`，四份免地址两跳报价恢复，一跳限制仍返回 `NO_ROUTE`。writer epoch 和 canonical epoch 均保持 1，在线代次从 1 到 2，journal 游标从 1 到 3。Python 普通和优化模式各通过 38 项、跳过 2 项。
+
+最终版本以 slots `476389313` 和 `476389490` 复跑通过。恢复后的双向 ExactIn 输出为 954647 和 962276 个最小单位，ExactOut 目标均为 15000，所需输入分别为 15122 和 15000。临时二进制副本、服务配置和日志已清理。
+
+```sh
+python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py live-quote \
+  --cross-dex both --advanced-clmm --verify-rpc-failover \
+  --endpoint https://docs-demo.solana-mainnet.quiknode.pro/ \
+  --fallback-endpoint https://api.mainnet-beta.solana.com
+```
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

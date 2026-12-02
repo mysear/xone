@@ -1,19 +1,60 @@
 """Fixed public-bank input and normal-process differential counterexamples."""
 import base64
 import copy
+import gzip
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import sys
 import unittest
 import tempfile
+import threading
 import urllib.request
+from urllib.parse import urlsplit
+from unittest.mock import MagicMock
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import r01_public_catalog_solana_process as process
 import r01_public_catalog_solana_bank as bank
 from r01_public_catalog_solana_rebuild import VerificationError
 from test_r01_public_catalog_solana_bank import RECAPTURE, RecapturedBankTests
+
+
+class LiveRPCSwitchTests(unittest.TestCase):
+    def test_only_reads_are_forwarded_until_provider_is_disabled(self):
+        enabled = threading.Event()
+        enabled.set()
+        payload = gzip.compress(b'{"jsonrpc":"2.0","id":1,"result":"fixture"}')
+        upstream = MagicMock()
+        response = upstream.__enter__.return_value
+        response.read.return_value = payload
+        response.headers = {'Content-Encoding': 'gzip'}
+
+        with (patch.object(process.urllib.request, 'urlopen', return_value=upstream) as forward,
+              process.live_rpc_switch('https://solana.invalid', enabled) as (url, rejected)):
+            address = urlsplit(url)
+
+            def post(method):
+                conn = HTTPConnection(address.hostname, address.port, timeout=3)
+                try:
+                    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method})
+                    conn.request('POST', '/', body, {'Accept-Encoding': 'gzip'})
+                    reply = conn.getresponse()
+                    return reply.status, reply.getheader('Content-Encoding'), reply.read()
+                finally:
+                    conn.close()
+
+            self.assertEqual(post('sendTransaction')[0], 400)
+            forward.assert_not_called()
+            self.assertEqual(post('getGenesisHash'), (200, 'gzip', payload))
+            self.assertEqual(forward.call_args.args[0].get_header('Accept-encoding'), 'gzip')
+            self.assertFalse(rejected.is_set())
+            enabled.clear()
+            self.assertEqual(post('getGenesisHash')[0], 503)
+            self.assertTrue(rejected.is_set())
+            forward.assert_called_once()
+
 
 class ArchivedLiveInputTests(unittest.TestCase):
     def test_bundled_live_inputs_bind_all_pool_identities_and_cleanup(self):
