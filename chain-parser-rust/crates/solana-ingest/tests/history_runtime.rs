@@ -468,6 +468,7 @@ async fn public_history_rpc(
                 };
                 let previous = if (mode == 11 && slot == 129)
                     || (mode == 13 && slot == 98 && details == "signatures")
+                    || (mode == 16 && slot == 100)
                 {
                     blockhash(77)
                 } else {
@@ -873,6 +874,209 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     let after: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(source_reference["reference"], after["reference"]);
     recovered.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(recovered);
+    drop(c);
+
+    // Rebuild the history index in a fresh state directory using only object-store pins.
+    let mut pins = store
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.ends_with("/manifest.json"))
+        .map(|(_, raw)| {
+            let manifest: Value = serde_json::from_slice(raw).unwrap();
+            json!({"page_sha256":manifest["page_sha256"],
+                   "manifest_sha256":hex::encode(Sha256::digest(raw))})
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pins.len(), 2);
+    pins.reverse();
+    h.cfg.config.state.path = h.directory.0.join("cold-state").to_string_lossy().into();
+    h.cfg.config.history.max_worker_share = 0.0;
+    h.cfg.token = "cold-history-restore-test-token".into();
+    source.head.store(102, Ordering::SeqCst);
+
+    let cold = Parser::new(h.cfg.clone()).unwrap();
+    cold.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 102));
+    h.send_block(&c, 102, true).await;
+    wait(&cold, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&cold).await;
+    let restore_url = format!("{url}/internal/chains/solana:localnet/history-restore");
+    let status_url = format!("{url}/internal/chains/solana:localnet/history-status");
+    let initial = client
+        .get(&status_url)
+        .bearer_auth(&h.cfg.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(initial["queue"]["records"], 0);
+    assert!(initial["queue"]["covered_ranges"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let restore = |pages: Vec<Value>| {
+        client
+            .post(&restore_url)
+            .bearer_auth(&h.cfg.token)
+            .json(&json!({"pages":pages}))
+    };
+    assert_eq!(
+        client
+            .post(&restore_url)
+            .json(&json!({"pages":pins}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let not_paused = restore(pins.clone())
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(not_paused["error"], "HISTORY_RESTORE_REQUIRES_PAUSED");
+    client
+        .post(&status_url)
+        .bearer_auth(&h.cfg.token)
+        .json(&json!({"paused":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut incorrect = pins.clone();
+    incorrect[1]["manifest_sha256"] = "0".repeat(64).into();
+    let rejected = restore(incorrect)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(rejected["error"], "HISTORY_ARCHIVE_DIGEST");
+    source.mode.store(16, Ordering::SeqCst);
+    let conflicting = restore(pins.clone())
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(conflicting["error"], "HISTORY_RESTORE_CANONICAL_CONFLICT");
+    let still_empty = client
+        .get(&status_url)
+        .bearer_auth(&h.cfg.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(still_empty["queue"]["records"], 0);
+    assert_eq!(still_empty["queue"]["covered_ranges"], json!([]));
+
+    source.mode.store(0, Ordering::SeqCst);
+    let result = restore(pins.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["restored"], 2);
+    assert_eq!(result["covered_ranges"][0]["from"], 1);
+    assert_eq!(result["covered_ranges"][0]["to"], 100);
+    let repeated = restore(pins)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(repeated["restored"], 0);
+    let rebuilt = client
+        .get(format!("{url}{receipt_path}"))
+        .bearer_auth(&h.cfg.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, receipt);
+    let paused = client
+        .get(&status_url)
+        .bearer_auth(&h.cfg.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(paused["queue"]["local_records"], 0);
+    assert_eq!(paused["queue"]["missing_ranges"][0]["from"], 101);
+    assert_eq!(paused["queue"]["head"]["slot"], 102);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
+    client
+        .post(&status_url)
+        .bearer_auth(&h.cfg.token)
+        .json(&json!({"paused":false}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    cold.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(cold);
+    drop(c);
+
+    let call_count = source.calls.lock().unwrap().len();
+    source.head.store(103, Ordering::SeqCst);
+    h.cfg.config.history.max_worker_share = 0.15;
+    h.cfg.token.clear();
+    let resumed = Parser::new(h.cfg.clone()).unwrap();
+    resumed.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 103));
+    h.send_block(&c, 103, true).await;
+    wait(&resumed, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&resumed).await;
+    let state = wait_history(&url, |s| s["queue"]["covered_ranges"][0]["to"] == 102).await;
+    assert_eq!(state["queue"]["covered_ranges"][0]["from"], 1);
+    let ranges = source.calls.lock().unwrap()[call_count..]
+        .iter()
+        .filter(|r| r["method"] == "getBlocks")
+        .map(|r| r["params"][0].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ranges.first(), Some(&101));
+    assert!(ranges.iter().all(|&from| from >= 101));
+    resumed.close().await;
     http.abort();
     objects.abort();
     server.abort();

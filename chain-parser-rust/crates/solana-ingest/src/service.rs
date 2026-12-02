@@ -622,6 +622,10 @@ impl Parser {
                 "/internal/chains/{chain}/history-archive/{dataset}/{revision}/{from}/{to}",
                 get(history_archive_receipt),
             )
+            .route(
+                "/internal/chains/{chain}/history-restore",
+                post(history_restore),
+            )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
             .route("/internal/chains/{chain}/quote-head", get(quote_head))
@@ -1376,6 +1380,29 @@ async fn history_archive_receipt(
         Err(e) if e.0 == "HISTORY_ARCHIVE_NOT_FOUND" => {
             (StatusCode::NOT_FOUND, Json(json!({"error":e.0})))
         }
+        Err(e) => failure(e),
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRestore {
+    pages: Vec<crate::history_queue::HistoryArchivePin>,
+}
+
+async fn history_restore(
+    State(s): State<Parser>,
+    Path(chain): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<HistoryRestore>,
+) -> impl IntoResponse {
+    if s.config.token.is_empty() {
+        return failure(err("UNAUTHORIZED"));
+    }
+    if let Err(e) = s.authorize(&headers) {
+        return failure(e);
+    }
+    match s.history.restore_archive(&chain, body.pages).await {
+        Ok(result) => (StatusCode::OK, Json(json!(result))),
         Err(e) => failure(e),
     }
 }

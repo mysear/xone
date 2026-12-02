@@ -15,6 +15,8 @@ use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
+const RESTORE_MAX_PAGES: usize = 8;
+const RESTORE_MAX_BYTES: usize = 64 << 20;
 
 fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
     match transaction.get("version") {
@@ -272,15 +274,26 @@ pub(crate) fn validate_page(
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
         || p.history_epoch != c.epoch
-        || p.verification != PAGE_VERIFICATION
-        || p.historical_accounts_complete
-        || p.genesis_hash != c.dataset.genesis_hash
-        || p.source_fingerprint != c.dataset.source_fingerprint
         || p.head != c.head
         || p.from != c.from
         || p.to != c.to
+    {
+        return Err(err("HISTORY_PAGE_IDENTITY_OR_FUTURE"));
+    }
+    validate_page_evidence(p, l, now)
+}
+
+pub(crate) fn validate_page_evidence(
+    p: &HistoryPage,
+    l: &HistoryLimits,
+    now: u64,
+) -> Result<(HistoryEdge, HistoryEdge, usize)> {
+    if p.verification != PAGE_VERIFICATION
+        || p.historical_accounts_complete
+        || p.genesis_hash != p.dataset.genesis_hash
+        || p.source_fingerprint != p.dataset.source_fingerprint
         || p.from > p.to
-        || p.to >= c.head.slot
+        || p.to >= p.head.slot
         || p.to - p.from >= l.page_slots
         || p.head.timestamp_ms > now.saturating_add(30000)
         || p.raw.len() > 2 * l.page_slots as usize + 9
@@ -308,14 +321,14 @@ pub(crate) fn validate_page(
         let v = value(r)?;
         match r.method.as_str() {
             "getGenesisHash" => {
-                if v.as_str() != Some(c.dataset.genesis_hash.as_str()) {
+                if v.as_str() != Some(p.dataset.genesis_hash.as_str()) {
                     return Err(err("HISTORY_GENESIS_MISMATCH"));
                 }
                 identities += 1;
             }
             "getSlot" => {
                 if r.params[0]["commitment"] != "finalized"
-                    || v.as_u64().is_none_or(|s| s < c.head.slot)
+                    || v.as_u64().is_none_or(|s| s < p.head.slot)
                 {
                     return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
                 }
@@ -374,9 +387,9 @@ pub(crate) fn validate_page(
                     return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
                 }
                 let (h, parent, previous) = header(slot, &v, now)?;
-                if slot == c.head.slot && r.params[1]["transactionDetails"] == "none" {
-                    if h != c.head.hash
-                        || previous != c.head.parent_hash
+                if slot == p.head.slot && r.params[1]["transactionDetails"] == "none" {
+                    if h != p.head.hash
+                        || previous != p.head.parent_hash
                         || head_parent.is_some_and(|p| p != parent)
                     {
                         return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
@@ -384,7 +397,7 @@ pub(crate) fn validate_page(
                     head_parent = Some(parent);
                     heads += 1;
                 } else if slot > p.to
-                    && slot < c.head.slot
+                    && slot < p.head.slot
                     && r.params[1]["transactionDetails"] == "none"
                 {
                     if successor_headers
@@ -826,6 +839,7 @@ pub struct HistoryRuntime {
     status: Mutex<(u64, u64, String)>,
     archive: Option<Remote>,
     archive_errors: Mutex<BTreeMap<String, String>>,
+    restore_gate: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     started: AtomicBool,
     control: watch::Sender<u64>,
@@ -896,6 +910,7 @@ impl HistoryRuntime {
             status: Mutex::new((0, 0, String::new())),
             archive,
             archive_errors: Mutex::new(BTreeMap::new()),
+            restore_gate: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
             control,
@@ -955,6 +970,157 @@ impl HistoryRuntime {
             .get(key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?
             .archive_receipt(dataset, revision, from, to)
+    }
+    pub(crate) async fn restore_archive(
+        &self,
+        key: &str,
+        pins: Vec<HistoryArchivePin>,
+    ) -> Result<HistoryRestoreResult> {
+        let _gate = self
+            .restore_gate
+            .try_lock()
+            .map_err(|_| err("HISTORY_RESTORE_BUSY"))?;
+        if pins.is_empty() || pins.len() > RESTORE_MAX_PAGES {
+            return Err(err("HISTORY_RESTORE_LIMIT"));
+        }
+        let mut digests = BTreeSet::new();
+        for pin in &pins {
+            pin.validate()?;
+            if !digests.insert(&pin.page_sha256) {
+                return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+            }
+        }
+        let remote = self
+            .archive
+            .as_ref()
+            .ok_or_else(|| err("HISTORY_ARCHIVE_DISABLED"))?;
+        let queue = self
+            .queues
+            .get(key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+            .clone();
+        let reader = queue.clone();
+        let target = tokio::task::spawn_blocking(move || reader.restore_target())
+            .await
+            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        let pages = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.prepare_restore(key, remote, &target, &pins),
+        )
+        .await
+        .map_err(|_| err("HISTORY_RESTORE_DEADLINE"))??;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(err("HISTORY_RESTORE_STALE"));
+        }
+        tokio::task::spawn_blocking(move || {
+            queue.restore_archives(&target, pages, xone_observability::now_ms())
+        })
+        .await
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))?
+    }
+
+    async fn prepare_restore(
+        &self,
+        key: &str,
+        remote: &Remote,
+        target: &RestoreTarget,
+        pins: &[HistoryArchivePin],
+    ) -> Result<Vec<RestorePage>> {
+        let mut remaining = RESTORE_MAX_BYTES;
+        let mut pages = Vec::with_capacity(pins.len());
+        let mut anchors = vec![(
+            target.head.slot,
+            target.head.hash.clone(),
+            None,
+            target.head.parent_hash.clone(),
+        )];
+        for pin in pins {
+            let (receipt, bytes) = remote
+                .load_history_page(pin, remaining.min(self.limits.max_batch_bytes))
+                .await?;
+            remaining -= bytes.len();
+            let limits = self.limits.clone();
+            let expected_dataset = target.dataset.clone();
+            let latest = target.head.slot;
+            let (page_head, restored) = tokio::task::spawn_blocking(move || {
+                let page: HistoryPage =
+                    serde_json::from_slice(&bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
+                let manifest = &receipt.manifest;
+                if page.dataset != expected_dataset
+                    || manifest.dataset != page.dataset
+                    || manifest.canonical_revision != page.canonical_revision
+                    || (manifest.from, manifest.to) != (page.from, page.to)
+                    || page.head.slot > latest
+                {
+                    return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+                }
+                let (left, right, _) =
+                    validate_page_evidence(&page, &limits, xone_observability::now_ms())?;
+                Ok((
+                    page.head,
+                    RestorePage {
+                        receipt,
+                        left,
+                        right,
+                    },
+                ))
+            })
+            .await
+            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+            anchors.push((page_head.slot, page_head.hash, None, page_head.parent_hash));
+            let (slot, block) = restored
+                .right
+                .successor
+                .as_ref()
+                .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
+            let (parent, parent_hash) = &restored.right.predecessor;
+            anchors.push((*slot, block.clone(), Some(*parent), parent_hash.clone()));
+            pages.push(restored);
+        }
+        let mut source = PublicSource {
+            rpc: self.rpc.clone(),
+            url: self.urls[key].clone(),
+            limits: self.limits.clone(),
+            raw: Vec::new(),
+            remaining: AtomicUsize::new(self.limits.max_batch_bytes),
+        };
+        if source.call("getGenesisHash", json!([])).await?.as_str()
+            != Some(&target.dataset.genesis_hash)
+        {
+            return Err(err("HISTORY_GENESIS_MISMATCH"));
+        }
+        if source
+            .call("getSlot", json!([{"commitment":"finalized"}]))
+            .await?
+            .as_u64()
+            .is_none_or(|slot| slot < target.head.slot)
+        {
+            return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
+        }
+        let mut verified = BTreeMap::new();
+        for (slot, block, parent_slot, parent_hash) in anchors {
+            if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(slot) {
+                let v = source
+                    .call(
+                        "getBlock",
+                        json!([slot,{
+                            "encoding":"json","transactionDetails":"none","rewards":false,
+                            "commitment":"finalized","maxSupportedTransactionVersion":0
+                        }]),
+                    )
+                    .await?;
+                entry.insert(header(slot, &v, xone_observability::now_ms())?);
+            }
+            let (observed, parent, previous) = &verified[&slot];
+            if *observed != block
+                || *previous != parent_hash
+                || parent_slot.is_some_and(|s| s != *parent)
+            {
+                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+            }
+        }
+        pages.sort_unstable_by_key(|p| p.receipt.manifest.from);
+        Ok(pages)
     }
     pub async fn pause(&self, key: &str, paused: bool) -> Result<()> {
         let q = self

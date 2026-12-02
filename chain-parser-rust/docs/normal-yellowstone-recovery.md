@@ -158,6 +158,22 @@ returns the receipt for an exact archived range. Use the supplied page and
 manifest SHA-256 digests to check the downloaded objects. The worker retains
 coverage and boundary checks across locally retained and offloaded pages.
 
+To rebuild a lost local history index, start an owner with the same history
+dataset and object store, publish its current finalized baseline, and pause
+history through `POST /internal/chains/{chain}/history-status`. With the
+configured API bearer token, send `POST /internal/chains/{chain}/history-restore`
+with `{"pages":[{"page_sha256":"…","manifest_sha256":"…"}]}`. Supply the pins
+from a retained receipt or a verified object inventory. Each request accepts
+up to eight pages and 64 MiB of original page data from one canonical revision.
+
+The owner verifies both digests, replays the stored RPC evidence, and
+rechecks the live head, the archived heads and the pages' terminal slot
+links against its configured finalized RPC source. All receipts, boundaries
+and coverage for one request commit together. Repeating a completed import
+is idempotent. When history resumes, the queue fills holes from the first
+recovered slot through the current finalized head and skips recovered
+coverage. Online readiness continues to come from the live baseline.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing

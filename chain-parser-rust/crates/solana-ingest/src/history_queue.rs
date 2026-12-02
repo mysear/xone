@@ -206,6 +206,48 @@ pub struct HistoryArchiveReceipt {
     pub manifest_url: String,
     pub manifest_sha256: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryArchivePin {
+    pub page_sha256: String,
+    pub manifest_sha256: String,
+}
+
+impl HistoryArchivePin {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let hex = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        if !hex(&self.page_sha256) || !hex(&self.manifest_sha256) {
+            return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct RestoreTarget {
+    pub dataset: HistoryDataset,
+    pub head: HistoryHead,
+    epoch: String,
+    revision: u64,
+}
+
+pub(crate) struct RestorePage {
+    pub receipt: HistoryArchiveReceipt,
+    pub left: history_runtime::HistoryEdge,
+    pub right: history_runtime::HistoryEdge,
+}
+
+#[derive(Serialize)]
+pub struct HistoryRestoreResult {
+    pub restored: usize,
+    pub canonical_revision: u64,
+    pub covered_ranges: Vec<Gap>,
+}
+
 pub(crate) struct HistoryArchivePage {
     suffix: String,
     pub payload: Vec<u8>,
@@ -904,6 +946,196 @@ impl HistoryQueue {
             return Err(err("HISTORY_CORRUPT"));
         }
         Ok(receipt)
+    }
+
+    pub(crate) fn restore_target(&self) -> Result<RestoreTarget> {
+        let db = self.lock()?;
+        let state = self.state(&db)?;
+        if !state.paused || state.revoked {
+            return Err(err("HISTORY_RESTORE_REQUIRES_PAUSED"));
+        }
+        if state.dataset.genesis_hash != self.registration.genesis_hash
+            || state.dataset.source_fingerprint != self.registration.source_fingerprint
+        {
+            return Err(err("HISTORY_DATASET_CHANGED"));
+        }
+        Ok(RestoreTarget {
+            dataset: state.dataset,
+            head: state.head,
+            epoch: state.epoch,
+            revision: state.canonical_revision,
+        })
+    }
+
+    pub(crate) fn restore_archives(
+        &self,
+        target: &RestoreTarget,
+        pages: Vec<RestorePage>,
+        now: u64,
+    ) -> Result<HistoryRestoreResult> {
+        let mut db = self.lock()?;
+        let mut state = self.state(&db)?;
+        if !state.paused
+            || state.revoked
+            || state.epoch != target.epoch
+            || state.dataset != target.dataset
+            || state.canonical_revision != target.revision
+            || state.head.slot < target.head.slot
+            || (state.head.slot == target.head.slot && state.head != target.head)
+        {
+            return Err(err("HISTORY_RESTORE_STALE"));
+        }
+        let revision = pages
+            .first()
+            .ok_or_else(|| err("HISTORY_RESTORE_LIMIT"))?
+            .receipt
+            .manifest
+            .canonical_revision;
+        if revision != state.canonical_revision
+            && (state.records != 0 || revision < state.canonical_revision)
+        {
+            return Err(err("HISTORY_RESTORE_REVISION"));
+        }
+        let dataset_revision = format!("{}/{revision:020}", hash(&state.dataset)?);
+        let page_prefix = format!("{PAGE_PREFIX}{dataset_revision}/");
+        let mut batch = WriteBatch::default();
+        let mut staged_edges = BTreeMap::<u64, history_runtime::HistoryEdge>::new();
+        let mut restored = 0;
+        let mut added_bytes = 0u64;
+
+        for page in pages {
+            let manifest = &page.receipt.manifest;
+            if manifest.dataset != state.dataset
+                || manifest.canonical_revision != revision
+                || manifest.from > manifest.to
+                || manifest.to >= target.head.slot
+            {
+                return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+            }
+            let suffix = format!(
+                "{dataset_revision}/{:020}-{:020}",
+                manifest.from, manifest.to
+            );
+            let key = format!("{ARCHIVE_PREFIX}{suffix}");
+            let bytes = serde_json::to_vec(&page.receipt).map_err(|_| err("HISTORY_ENCODING"))?;
+            if let Some(row) = db
+                .db
+                .get_pinned(key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?
+            {
+                if row.as_ref() != bytes
+                    || !state
+                        .covered
+                        .iter()
+                        .any(|r| r.from <= manifest.from && r.to >= manifest.to)
+                {
+                    return Err(err("HISTORY_ARCHIVE_CONFLICT"));
+                }
+                continue;
+            }
+            if state
+                .covered
+                .iter()
+                .any(|r| r.from <= manifest.to && r.to >= manifest.from)
+            {
+                return Err(err("HISTORY_ARCHIVE_OVERLAP"));
+            }
+            for (boundary, edge, previous_page) in [
+                (manifest.from, page.left, true),
+                (manifest.to + 1, page.right, false),
+            ] {
+                if let Some(staged) = staged_edges.get(&boundary) {
+                    if staged != &edge {
+                        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                    }
+                    continue;
+                }
+                let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
+                if let Some(row) = db
+                    .db
+                    .get_pinned(edge_key.as_bytes())
+                    .map_err(|_| err("HISTORY_READ"))?
+                {
+                    let stored: history_runtime::HistoryEdge =
+                        serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+                    if stored.predecessor != edge.predecessor
+                        || (stored.successor.is_some() && stored.successor != edge.successor)
+                    {
+                        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                    }
+                    continue;
+                }
+                if state.covered.iter().any(|r| {
+                    if previous_page {
+                        r.to + 1 == boundary
+                    } else {
+                        r.from == boundary
+                    }
+                }) {
+                    let stored =
+                        archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
+                    if stored.predecessor != edge.predecessor
+                        || (stored.successor.is_some() && stored.successor != edge.successor)
+                    {
+                        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                    }
+                }
+                let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
+                added_bytes += encoded.len() as u64;
+                staged_edges.insert(boundary, edge);
+                batch.put(edge_key, encoded);
+            }
+            added_bytes += bytes.len() as u64;
+            batch.put(key, bytes);
+            merge_covered(&mut state.covered, manifest.from, manifest.to);
+            restored += 1;
+        }
+        if restored != 0 {
+            let limits = &self.registration.limits;
+            state.canonical_revision = revision;
+            state.bytes = state
+                .bytes
+                .checked_add(added_bytes)
+                .filter(|bytes| *bytes <= limits.max_history_bytes)
+                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
+            state.records = state
+                .records
+                .checked_add(restored as u64)
+                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
+            state.archived_records += restored as u64;
+            let mut pending = state
+                .jobs
+                .values()
+                .filter_map(|job| {
+                    job.next.map(|from| Gap {
+                        from,
+                        to: job.to,
+                        reason: "ARCHIVE_RESTORE".into(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            // A fresh owner has no prior tail cursor. Rebuild gaps from the
+            // recovered coverage through the current finalized head.
+            pending.push(Gap {
+                from: state.covered[0].from,
+                to: state.head.slot - 1,
+                reason: "ARCHIVE_RESTORE".into(),
+            });
+            state.jobs.clear();
+            add_ranges(&mut state, &pending, limits)?;
+            state.epoch = hash(&(
+                &state.epoch,
+                "solana-history-archive-restore/1",
+                state.records,
+            ))?;
+            batch.put(KEY, encode(&state, limits)?);
+            write(&mut db, batch)?;
+        }
+        Ok(HistoryRestoreResult {
+            restored,
+            canonical_revision: state.canonical_revision,
+            covered_ranges: state.covered,
+        })
     }
 
     pub(crate) fn archive_candidate(&self, now: u64) -> Result<Option<HistoryArchivePage>> {

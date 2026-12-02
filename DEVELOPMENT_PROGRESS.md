@@ -6931,6 +6931,14 @@ PublicNode 主网验收以 24 MiB 配额启动，触发 `HISTORY_REMAINING_BYTES
 
 PublicNode 主网验收使用一页本地配额以及本地独立进程提供的对象 HTTP 服务。两份已归档页覆盖 `476557220–476557227`，分别保存 13,593,178 和 15,693,222 字节。复核对象数据与 Parser 回执的 SHA-256；RocksDB 内本地原页计数为 0，归档回执及边界记录计费 2,221 字节。常规 Router 在 `476557220` 和 `476557855` 共通过 8 份双向 ExactIn、ExactOut，QuickNode 复核后一个 finalized 锚。跨故障域部署、丢失本地索引后的冷恢复与原生历史 Bank 仍待验收。
 
+## Solana finalized 历史归档索引冷恢复（2026-12-02，P0-1）
+
+带 API 令牌且暂停历史 worker 时，可提交同一规范修订的归档页和清单 SHA-256。Parser 从已配置对象服务读取两种对象，逐页复验原始 finalized RPC 证据，并向已配置 RPC 核对在线头、归档头和页尾后继块。每批最多八页和 64 MiB 原页数据。回执、边界、覆盖及补扫任务在一个 RocksDB 批次重建。重复导入幂等，重新启用补扫后从首个未覆盖的槽位继续。
+
+受控常规 Parser 使用空状态目录，将已归档两页恢复到覆盖 `1–100`，拒绝无令牌、未暂停、清单摘要错误和 finalized 边界冲突的请求。失败批次保持零覆盖，重复导入增加零页，重启后的补扫从 `101` 接续至 `102`。117 项 Rust 检查通过，3 项独立环境用例按默认配置跳过。 [恢复接口与运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–476560559` 恢复到空 RocksDB，逐项核对归档回执，补扫游标从 `476560560` 开始。首次补扫观察窗口触发读期限及页预算，沿用同一数据库和原配置重启后补扫至 `476560563`，与恢复页形成连续覆盖。常规 Router 在原目录、空目录启动和续扫后共通过 12 份 Raydium CPMM 免地址双向 ExactIn、ExactOut。QuickNode 复核续扫后的报价锚 `476561878`。跨故障域冷恢复、原生历史 Bank 和长期追赶吞吐仍待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
