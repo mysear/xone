@@ -714,6 +714,17 @@ impl PublicSource {
         Ok([full, signatures])
     }
 
+    async fn block_receipts_before(
+        &self,
+        slot: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<[RpcReceipt; 2]>> {
+        tokio::time::timeout_at(deadline, self.block_receipts(slot))
+            .await
+            .ok()
+            .transpose()
+    }
+
     async fn head_receipts(&self, c: &HistoryClaim) -> Result<([RpcReceipt; 3], u64)> {
         let (genesis, finalized, block) = tokio::try_join!(
             self.receipt("getGenesisHash", json!([])),
@@ -845,7 +856,9 @@ impl PublicSource {
         let (opening, head_parent) = self.head_receipts(c).await?;
         let mut to = c.to;
         let mut range = self.range_evidence(c, to, head_parent).await?;
-        let metadata_time = start.elapsed();
+        // Prefix finalization needs an exact listing, its successor, and a
+        // second head check. Keep time for those requests before reading bodies.
+        let metadata_reserve = start.elapsed().max(deadline.duration_since(start) / 10);
         let metadata_bytes = initial_budget - self.remaining.load(Ordering::Relaxed);
         if range.slots.is_empty() && range.right_parent >= c.from {
             return Err(err("HISTORY_COVERAGE_UNKNOWN"));
@@ -858,13 +871,32 @@ impl PublicSource {
         // response budget. Retain RPC evidence in slot order.
         for batch in range.slots.chunks(2) {
             let wave_started = tokio::time::Instant::now();
-            let (first, second) = tokio::try_join!(self.block_receipts(batch[0]), async {
-                match batch.get(1) {
-                    Some(&slot) => self.block_receipts(slot).await.map(Some),
-                    None => Ok(None),
+            let block_deadline = if batch.len() > 1 || !produced.is_empty() {
+                deadline
+                    .checked_sub(metadata_reserve)
+                    .filter(|end| *end > wave_started)
+                    .unwrap_or(deadline)
+            } else {
+                deadline
+            };
+            let (first, second) = tokio::try_join!(
+                self.block_receipts_before(batch[0], block_deadline),
+                async {
+                    match batch.get(1) {
+                        Some(&slot) => self.block_receipts_before(slot, block_deadline).await,
+                        None => Ok(None),
+                    }
                 }
-            })?;
+            )?;
+            let Some(first) = first else {
+                if produced.is_empty() {
+                    return Err(err("HISTORY_SOURCE_DEADLINE"));
+                }
+                to = batch[0] - 1;
+                break;
+            };
             longest_wave = longest_wave.max(wave_started.elapsed());
+            let incomplete_wave = batch.len() > 1 && second.is_none();
             for (&slot, receipts) in batch.iter().zip(std::iter::once(first).chain(second)) {
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
                 let mut block = value(&receipts[0])?;
@@ -888,11 +920,12 @@ impl PublicSource {
             let remaining = self.remaining.load(Ordering::Relaxed);
             let page_left =
                 (self.limits.max_batch_bytes / 4 * 3).saturating_sub(initial_budget - remaining);
-            if largest_block
-                .saturating_mul(unread.min(2))
-                .saturating_add(metadata_bytes)
-                > remaining.min(page_left)
-                || longest_wave + metadata_time
+            if incomplete_wave
+                || largest_block
+                    .saturating_mul(unread.min(2))
+                    .saturating_add(metadata_bytes)
+                    > remaining.min(page_left)
+                || longest_wave + metadata_reserve
                     >= deadline.saturating_duration_since(tokio::time::Instant::now())
             {
                 to = range.slots[produced.len()] - 1;

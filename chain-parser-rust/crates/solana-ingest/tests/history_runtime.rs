@@ -493,6 +493,9 @@ async fn public_history_rpc(
             if mode == 27 && details == "full" {
                 tokio::time::sleep(Duration::from_millis(550)).await;
             }
+            if details == "full" && ((mode == 28 && slot == 99) || (mode == 29 && slot == 98)) {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
             if mode == 17 && slot == 98 && details == "full" {
                 return (
                     axum::http::StatusCode::OK,
@@ -1619,6 +1622,59 @@ async fn history_reproves_the_prefix_before_committing_already_read_blocks() {
             assert!(requests
                 .iter()
                 .any(|r| r["method"] == "getBlocksWithLimit" && r["params"][0] == 100));
+        }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_out() {
+    for mode in [28, 29] {
+        let (mut h, source, server) = setup(mode).await;
+        source.head.store(103, Ordering::SeqCst);
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        h.cfg.config.journal.request_timeout_ms = 900;
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 5000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 103));
+        h.send_block(&c, 103, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let state = wait_history(&url, |s| {
+            s["queue"]["records"] == 1 || s["queue"]["last_error"] == "HISTORY_SOURCE_DEADLINE"
+        })
+        .await;
+        let queue = &state["queue"];
+        let requests = source.calls.lock().unwrap().clone();
+        let enumerations: Vec<_> = requests
+            .iter()
+            .filter(|r| r["method"] == "getBlocks")
+            .map(|r| r["params"][1].as_u64().unwrap())
+            .collect();
+        if mode == 28 {
+            assert_eq!(queue["records"], 1, "{queue}");
+            assert_eq!(queue["covered_ranges"][0]["to"], 98);
+            assert_eq!(queue["jobs"][0]["next"], 99);
+            assert_eq!(queue["jobs"][0]["attempt"], 1);
+            assert_eq!(enumerations, [102, 98]);
+            assert!(requests
+                .iter()
+                .any(|r| { r["method"] == "getBlocksWithLimit" && r["params"][0] == 99 }));
+        } else {
+            assert_eq!(queue["last_error"], "HISTORY_SOURCE_DEADLINE");
+            assert_eq!(queue["records"], 0);
+            assert_eq!(queue["jobs"][0]["next"], 1);
+            assert_eq!(enumerations, [102]);
         }
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
