@@ -28,6 +28,12 @@ struct Provider {
     accounts: Arc<BTreeMap<String, Value>>,
 }
 
+fn later_block_hash(slot: u64) -> String {
+    let mut bytes = [0; 32];
+    bytes[..8].copy_from_slice(&slot.to_be_bytes());
+    bs58::encode(bytes).into_string()
+}
+
 async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::response::Response {
     if p.fault.load(Ordering::Acquire) == 1 {
         p.unavailable_calls.fetch_add(1, Ordering::AcqRel);
@@ -104,6 +110,12 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                     (orca_support::key(80), parent, parent_slot)
                 }
                 105 => (orca_support::key(81), orca_support::key(80), 103),
+                106 => (later_block_hash(106), orca_support::key(81), 105),
+                height if height > 106 => (
+                    later_block_hash(height),
+                    later_block_hash(height - 1),
+                    height - 1,
+                ),
                 _ => panic!("unknown fixture block {height}"),
             };
             let mut block = json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot});
@@ -718,6 +730,67 @@ async fn finalized_refresh_checks_the_committed_block_across_a_gap_and_replays_i
     assert_eq!(number, 2);
     assert_eq!(latest.reference.block, recovered);
     assert_eq!(read.finalized_ancestor, Some(previous));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn head_first_keeps_long_outages_and_new_finalized_slots_in_one_unclaimed_range() {
+    let (chain, source, server) = provider("history-long-gap", 0, 70).await;
+    let (mut config, path) = configuration(vec![chain.clone()]);
+    config.config.history.enabled = true;
+    config.config.history.max_worker_share = 0.0;
+    config.config.startup.max_baseline_age_ms = 120_000;
+    let was_online = Parser::new(config.clone()).unwrap();
+    was_online.start().await.unwrap();
+    let old = was_online.current(&chain.key).unwrap().reference;
+    assert_eq!(old.block.number_or_slot, 100);
+    was_online.close().await;
+    drop(was_online);
+
+    let mut head = old.block.number_or_slot;
+    for gap in [9_000, 216_000, 6_480_000] {
+        head += gap;
+        source.slot.store(head, Ordering::Release);
+        let started = std::time::Instant::now();
+        let parser = Parser::new(config.clone()).unwrap();
+        parser.start().await.unwrap();
+        assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::OK);
+        let snapshot = parser.current(&chain.key).unwrap();
+        assert_eq!(snapshot.reference.block.number_or_slot, head);
+        assert_eq!(snapshot.reference.canonical_epoch, old.canonical_epoch);
+        assert!(snapshot
+            .history_gaps
+            .iter()
+            .any(|range| range.to == head - 1 && range.reason == "HEAD_FIRST_HISTORY_DECOUPLED"));
+        eprintln!(
+            "controlled history outage: {gap} slots, online parser ready in {} ms",
+            started.elapsed().as_millis()
+        );
+
+        if gap == 6_480_000 {
+            for _ in 0..160 {
+                head += 1;
+                source.slot.store(head, Ordering::Release);
+                parser.reanchor(&chain, false).await.unwrap();
+            }
+        }
+        let queue = parser.history.status(&chain.key).unwrap().queue.unwrap();
+        assert_eq!(queue.head.unwrap().slot, head);
+        assert_eq!(queue.next_tail_to_enqueue, head);
+        assert!(!queue.gap_sync_pending);
+        assert_eq!(queue.records, 0);
+        assert_eq!(queue.jobs.len(), 1);
+        let range = &queue.jobs[0];
+        assert_eq!(
+            (range.from, range.to, range.next),
+            (100, head - 1, Some(100))
+        );
+        assert_eq!(range.bound_head.slot, head);
+        assert_eq!(source.history_reads.load(Ordering::Acquire), 0);
+        assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::OK);
+        parser.close().await;
+    }
+    server.abort();
     std::fs::remove_dir_all(path).unwrap();
 }
 

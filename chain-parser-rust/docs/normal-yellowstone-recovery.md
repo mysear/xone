@@ -116,6 +116,13 @@ it can qualify. Owner restart, source session changes, scope revocation, and
 canonical or dataset changes still invalidate stale claims. A HEAD_FIRST
 replacement with an unresolved gap also starts a new history epoch.
 
+The queue coalesces contiguous ranges that have never been claimed. The
+combined interval uses the latest admitted finalized head. An attempt that
+has already been issued retains its range, head, cursor, and retry state.
+A stalled worker therefore does not need one pending job for each online
+refresh. The queue continues to report unadmitted ranges through its
+existing tail watermark when the job budget is genuinely exhausted.
+
 New pages verify the link to the first finalized block after the page, even
 when the page ends at a produced slot. The bound head supplies the evidence
 when its parent is within or before the page. Otherwise the worker retains

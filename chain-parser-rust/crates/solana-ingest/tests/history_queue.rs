@@ -1008,6 +1008,116 @@ fn full_count_queue_defers_tail_then_retires_terminal_jobs_without_losing_waterm
 }
 
 #[test]
+fn a_declared_gap_can_join_two_unclaimed_ranges_at_capacity() {
+    let (path, db, q) = fixture(HistoryLimits {
+        max_jobs: 2,
+        ..HistoryLimits::default()
+    });
+    let gap = |from, to| xone_domain::Gap {
+        from,
+        to,
+        reason: "declared".into(),
+    };
+    baseline(&db, 1, 1, "scope", 40, vec![gap(1, 9), gap(20, 29)]);
+    assert_eq!(q.status().unwrap().jobs.len(), 2);
+    baseline(&db, 2, 1, "scope", 40, vec![gap(10, 19)]);
+    let status = q.status().unwrap();
+    assert!(!status.gap_sync_pending);
+    assert_eq!(status.jobs.len(), 1);
+    assert_eq!((status.jobs[0].from, status.jobs[0].to), (1, 29));
+    assert_eq!(status.jobs[0].attempt, 0);
+    assert!(status.covered_ranges.is_empty());
+    drop(q);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn contiguous_tail_stays_bounded_without_rebinding_a_leased_history_page() {
+    let limits = HistoryLimits {
+        max_jobs: 2,
+        page_slots: 4,
+        ..HistoryLimits::default()
+    };
+    let (path, db, q) = fixture(limits.clone());
+    let recovery_head = 6_480_100;
+    baseline(
+        &db,
+        1,
+        1,
+        "scope",
+        recovery_head,
+        vec![xone_domain::Gap {
+            from: 100,
+            to: recovery_head - 1,
+            reason: "HEAD_FIRST".into(),
+        }],
+    );
+    let now = xone_observability::now_ms();
+    let inflight = q.claim(now).unwrap().unwrap();
+    for generation in 2..=161 {
+        baseline(
+            &db,
+            generation,
+            1,
+            "scope",
+            recovery_head + generation - 1,
+            vec![],
+        );
+    }
+    let status = q.status().unwrap();
+    let current_head = recovery_head + 160;
+    assert_eq!(status.head.unwrap().slot, current_head);
+    assert_eq!(status.next_tail_to_enqueue, current_head);
+    assert!(!status.gap_sync_pending);
+    assert_eq!(status.jobs.len(), 2);
+    let held = status.jobs.iter().find(|j| j.id == inflight.id).unwrap();
+    assert_eq!(held.attempt, inflight.attempt);
+    assert_eq!(held.lease_until_ms, inflight.lease_until_ms);
+    assert_eq!(held.claim_head.as_ref(), Some(&inflight.head));
+    assert_eq!(held.to, recovery_head - 1);
+    let tail = status.jobs.iter().find(|j| j.attempt == 0).unwrap();
+    assert_eq!(
+        (tail.from, tail.next, tail.to),
+        (recovery_head, Some(recovery_head), current_head - 1)
+    );
+    assert_eq!(tail.bound_head.slot, current_head);
+    q.complete(
+        &inflight,
+        empty_page(&inflight),
+        xone_observability::now_ms(),
+    )
+    .unwrap();
+    let live = db.lock().unwrap().persisted_snapshot().unwrap().unwrap();
+    drop(q);
+    drop(db);
+
+    let db = Arc::new(Mutex::new(
+        Store::open(&path, "chain-parser-rust", 1).unwrap(),
+    ));
+    let reg = HistoryRegistration::new(
+        "solana:localnet",
+        "localnet",
+        "http://127.0.0.1:1",
+        true,
+        limits,
+    )
+    .unwrap();
+    let q = HistoryQueue::open(db.clone(), reg).unwrap();
+    let next = q.claim(xone_observability::now_ms()).unwrap().unwrap();
+    assert_eq!((next.from, next.to), (104, 107));
+    assert_eq!(next.head.slot, recovery_head);
+    assert_eq!(q.status().unwrap().next_tail_to_enqueue, current_head);
+    assert_eq!(
+        db.lock().unwrap().persisted_snapshot().unwrap().unwrap(),
+        live
+    );
+    drop(q);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn head_first_baseline_fences_old_attempt_but_keeps_canonical_history_revision() {
     let (path, db, q) = fixture(HistoryLimits::default());
     baseline(

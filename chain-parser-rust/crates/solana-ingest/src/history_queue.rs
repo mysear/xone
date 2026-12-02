@@ -146,6 +146,10 @@ impl HistoryJob {
         let width = self.page_slots.unwrap_or(limit).min(limit);
         self.to.min(from.saturating_add(width - 1))
     }
+
+    fn unclaimed(&self) -> bool {
+        self.phase == HistoryPhase::Pending && self.attempt == 0 && self.next == Some(self.from)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryClaim {
@@ -571,7 +575,21 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
             }
         }
         for (from, to) in todo {
-            while s.jobs.len() >= limits.max_jobs {
+            // Only untouched work can be rebound to the newer finalized head.
+            // Keep the interval and anchor of any issued attempt intact.
+            let mut before = None;
+            let mut after = None;
+            for job in s.jobs.values().filter(|job| job.unclaimed()) {
+                if job.to + 1 == from {
+                    before = Some(job);
+                } else if to + 1 == job.from {
+                    after = Some(job);
+                }
+            }
+            let from = before.map_or(from, |job| job.from);
+            let to = after.map_or(to, |job| job.to);
+            let neighbors = [before, after].map(|job| job.map(|job| job.id.clone()));
+            while neighbors.iter().all(Option::is_none) && s.jobs.len() >= limits.max_jobs {
                 let Some(id) = s
                     .jobs
                     .values()
@@ -585,6 +603,9 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
                 s.jobs.remove(&id);
             }
             let id = hash(&(&s.dataset, s.canonical_revision, from, to))?;
+            for neighbor in neighbors.into_iter().flatten() {
+                s.jobs.remove(&neighbor);
+            }
             s.jobs.insert(
                 id.clone(),
                 HistoryJob {

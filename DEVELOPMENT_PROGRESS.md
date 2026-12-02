@@ -6955,6 +6955,14 @@ PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–4765605
 
 主网进程以 QuickNode 代理为首选、PublicNode 为备用。代理对首选源的三次 `getBlocks` 注入 HTTP 429，PublicNode 从原游标提交 `476566638–476566639`。重启同一 RocksDB 后，数据集摘要不变，读取沿用 PublicNode 并接续到 `476566641`，期间首选源未收到新的历史区间请求。常规 Router 在重启前后通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut，QuickNode 独立复核最终报价锚 `476567182`。持续限流、长期回补吞吐、独立生产故障域和原生历史 Bank 继续待验收。
 
+## Solana 长停机缺口及连续尾部任务合并（2026-12-02，P0-1）
+
+相邻且从未领取的历史作业可合并，以最新已准入 finalized 头绑定合并范围。已领取作业继续使用原区间、锚点、租约和重试状态。旧逻辑在两项队列的回归里自第二次连续追加起停住队列水位。修复后，6,480,000 槽位的待补范围在 160 次在线刷新期间保留一项已领取工作和一项待领尾部工作，原租约仍可提交。重开 RocksDB 后从下一个未覆盖槽位继续。定向回归也覆盖在满队列内用新缺口合并前后两个待领范围。
+
+常规 Parser 用同一 RocksDB 分别模拟 9,000、216,000 和 6,480,000 槽位的停机缺口，按每槽 400 ms 折算为 1 小时、1 天和 30 天。隔离测试的首次在线基线用时分别为 346、370 和 326 ms。模拟 30 天的恢复随后通过 160 次 finalized 刷新，队列保持一个待领范围，收到零次历史读取。122 项 Rust 检查通过，3 项独立环境用例按默认配置跳过。 [队列回归](chain-parser-rust/crates/solana-ingest/tests/history_queue.rs) · [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+主网 PublicNode 常规进程以零历史 worker 份额启动，5.382 秒内给出首批 Raydium CPMM 报价。随后十次在线代次推进将 `476568897–476569241` 合并为一个待领任务，包含 345 槽且零页提交。开启历史 worker 并重启同一 RocksDB 后，数据集保持一致，从原游标提交 `476568897–476568904`。三阶段的 12 份免地址双向 ExactIn、ExactOut 通过，QuickNode 独立复核最终报价锚 `476569903`。真实长停机、持续追赶速率及原生历史 Bank 仍待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
