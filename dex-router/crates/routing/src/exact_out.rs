@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V1";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -700,6 +700,7 @@ pub fn search(
     let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()])]);
     let mut next_tokens = Vec::new();
     let mut next_labels = BTreeMap::<String, Vec<ExactOutPathQuote>>::new();
+    let mut full_order_suffixes = BTreeMap::<String, ExactOutPathQuote>::new();
     let mut dropped_labels = 0;
     let label_limit = budget.max_candidates.max(4);
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
@@ -736,17 +737,13 @@ pub fn search(
             let mut trial = state.clone();
             evaluations += 1;
             let proposed = evaluate_path_context(&mut trial, &next_edges, &probe, funds).ok();
-            // Pair settlement can reject the split-sized probe even when the
-            // whole target is feasible. This also matters for a partial suffix:
-            // dropping it here would hide valid multi-hop full-order paths.
+            // A low input rate at split size can hide poor or absent full-order capacity.
             let full = if &probe == output {
                 proposed.clone()
-            } else if from == sell || proposed.is_none() {
+            } else {
                 let mut full_state = state.clone();
                 evaluations += 1;
                 evaluate_path_context(&mut full_state, &next_edges, output, funds).ok()
-            } else {
-                None
             };
             if from == sell {
                 if let Some(q) = &full {
@@ -760,7 +757,15 @@ pub fn search(
                 if let Some(candidate) = proposed.or(full) {
                     candidates.push(candidate);
                 }
-            } else if let Some(label) = proposed.or(full) {
+            } else if let Some(label) = proposed.or_else(|| full.clone()) {
+                if let Some(full) = full {
+                    if full_order_suffixes
+                        .get(from)
+                        .is_none_or(|best| full.amount_in < best.amount_in)
+                    {
+                        full_order_suffixes.insert(from.clone(), full);
+                    }
+                }
                 let labels = next_labels.entry(from.clone()).or_insert_with(|| {
                     next_tokens.push(from.clone());
                     Vec::new()
@@ -784,7 +789,14 @@ pub fn search(
         }
         if queue.is_empty() {
             for token in next_tokens.drain(..) {
-                let labels = next_labels.remove(&token).unwrap_or_default();
+                let mut labels = next_labels.remove(&token).unwrap_or_default();
+                if let Some(full) = full_order_suffixes.remove(&token) {
+                    if !labels.iter().any(|label| label.edges == full.edges) {
+                        // This suffix was scored but fell outside the split-probe beam.
+                        labels.pop();
+                        labels.push(full);
+                    }
+                }
                 queue.extend(
                     labels
                         .into_iter()

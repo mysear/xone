@@ -272,7 +272,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V1";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V2";
 
 struct PathPrefix {
     tokens: Vec<String>,
@@ -843,6 +843,7 @@ pub fn search_bounded_with_funds(
                 let mut scored = Vec::with_capacity(labels.len());
                 for prefix in labels {
                     let mut rate: Option<(Amount, &Amount)> = None;
+                    let mut full_order_output = None;
                     for amount in &probes {
                         if control.as_ref().is_some_and(|c| {
                             c.cancel.load(Ordering::Relaxed) || Instant::now() >= c.deadline
@@ -860,6 +861,9 @@ pub fn search_bounded_with_funds(
                             amount,
                             prefix_funds,
                         ) {
+                            if amount == input {
+                                full_order_output = Some(output.clone());
+                            }
                             if rate.as_ref().is_none_or(|(out, input)| {
                                 compare_output_rates((&output, amount), (out, input)).is_lt()
                             }) {
@@ -870,7 +874,7 @@ pub fn search_bounded_with_funds(
                             }
                         }
                     }
-                    scored.push((prefix, rate));
+                    scored.push((prefix, rate, full_order_output));
                 }
                 scored.sort_by(|a, b| match (&a.1, &b.1) {
                     (Some((out_a, in_a)), Some((out_b, in_b))) => {
@@ -879,11 +883,27 @@ pub fn search_bounded_with_funds(
                     _ => b.1.is_some().cmp(&a.1.is_some()),
                 });
                 dropped_labels += scored.len().saturating_sub(label_limit);
+                if scored.len() > label_limit {
+                    // Leave one slot for the strongest full-size prefix when split probes outrank it.
+                    let full_order_index = scored
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, (_, _, output))| {
+                            output
+                                .as_ref()
+                                .map(|amount| (amount, std::cmp::Reverse(index)))
+                        })
+                        .max()
+                        .map(|(_, std::cmp::Reverse(index))| index);
+                    if let Some(index) = full_order_index.filter(|&index| index >= label_limit) {
+                        scored.swap(label_limit - 1, index);
+                    }
+                }
                 queue.extend(
                     scored
                         .into_iter()
                         .take(label_limit)
-                        .map(|(prefix, _)| prefix),
+                        .map(|(prefix, _, _)| prefix),
                 );
             }
         }

@@ -11,6 +11,10 @@ const FUNDS: Funds<'_> = Funds {
 };
 
 fn pool(id: u8, token0: &str, token1: &str, reserve1: u64) -> Pool {
+    pool_with_reserves(id, token0, token1, 1_000_000, reserve1)
+}
+
+fn pool_with_reserves(id: u8, token0: &str, token1: &str, reserve0: u64, reserve1: u64) -> Pool {
     serde_json::from_value(serde_json::json!({
         "chain_key": "evm:31337",
         "pool_id": format!("0x{id:040x}"),
@@ -18,7 +22,7 @@ fn pool(id: u8, token0: &str, token1: &str, reserve1: u64) -> Pool {
         "adapter_version": v2_swap::ADAPTER,
         "token0": token0,
         "token1": token1,
-        "reserve0": "1000000",
+        "reserve0": reserve0.to_string(),
         "reserve1": reserve1.to_string(),
         "fee_numerator": 3,
         "fee_denominator": 1000,
@@ -27,7 +31,7 @@ fn pool(id: u8, token0: &str, token1: &str, reserve1: u64) -> Pool {
             "factory": "0x00000000000000000000000000000000000000fa",
             "code_sha256": v2_swap::PAIR_CODE_SHA256,
             "swap": {
-                "raw_balance0": "1000000",
+                "raw_balance0": reserve0.to_string(),
                 "raw_balance1": reserve1.to_string(),
                 "block_timestamp_last": 999,
                 "price0_cumulative_last": "0",
@@ -41,6 +45,126 @@ fn pool(id: u8, token0: &str, token1: &str, reserve1: u64) -> Pool {
         }
     }))
     .unwrap()
+}
+
+#[test]
+fn exact_in_split_probes_preserve_the_best_full_order_prefix() {
+    let mut pools = (10..14)
+        .map(|id| pool_with_reserves(id, SELL, MID, 5_000, 5_000))
+        .collect::<Vec<_>>();
+    pools.push(pool(14, SELL, MID, 150_000));
+    pools.push(pool(15, MID, BUY, 1_000_000));
+    let graph = Graph::build(&pools).unwrap();
+    let state = pools
+        .iter()
+        .map(|p| (p.pool_id.clone(), p.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let input = "100000".parse().unwrap();
+    let suffix = graph.adjacency[MID]
+        .iter()
+        .find(|edge| edge.to == BUY)
+        .unwrap();
+    let (expected, path) = graph.adjacency[SELL]
+        .iter()
+        .map(|prefix| {
+            let path = [prefix.clone(), suffix.clone()];
+            let amount =
+                xone_routing::evaluate_path_with_funds(&mut state.clone(), &path, &input, FUNDS)
+                    .unwrap();
+            (amount, path)
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .unwrap();
+    assert_eq!(path[0].pool_id, pools[4].pool_id);
+
+    let result = xone_routing::search_bounded_with_funds(
+        &graph,
+        &pools,
+        SELL,
+        BUY,
+        &input,
+        Budget {
+            split_parts: 10,
+            max_hops: 2,
+            max_candidates: 2,
+            max_expansions: 100,
+        },
+        SearchExecution {
+            control: None,
+            funds: Some(FUNDS),
+        },
+    )
+    .unwrap();
+    assert!(result.budget_exhausted);
+    assert_eq!(result.dropped_labels, 1);
+    assert!(result
+        .candidates
+        .iter()
+        .any(|p| p.edges == path && p.amount_out == expected));
+    assert!(result
+        .candidates
+        .iter()
+        .any(|p| p.edges[0].pool_id != pools[4].pool_id));
+}
+
+#[test]
+fn exact_out_split_probes_preserve_a_full_order_suffix() {
+    let mut pools = vec![pool(10, SELL, MID, 1_000_000)];
+    for id in 11..15 {
+        pools.push(pool_with_reserves(id, MID, BUY, 5_000, 20_000));
+    }
+    pools.push(pool(15, MID, BUY, 1_000_000));
+    let graph = Graph::build(&pools).unwrap();
+    let state = pools
+        .iter()
+        .map(|p| (p.pool_id.clone(), p.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let output = "100000".parse().unwrap();
+    let prefix = &graph.adjacency[SELL][0];
+    let feasible = graph.adjacency[MID]
+        .iter()
+        .filter(|edge| edge.to == BUY)
+        .filter_map(|suffix| {
+            exact_out::evaluate_path(
+                &mut state.clone(),
+                &[prefix.clone(), suffix.clone()],
+                &output,
+                FUNDS,
+            )
+            .ok()
+        })
+        .collect::<Vec<_>>();
+    let [expected] = feasible.as_slice() else {
+        panic!("expected one full-order path")
+    };
+
+    let result = exact_out::search(
+        &graph,
+        &pools,
+        SELL,
+        BUY,
+        &output,
+        Budget {
+            split_parts: 10,
+            max_hops: 2,
+            max_candidates: 2,
+            max_expansions: 100,
+        },
+        SearchExecution {
+            control: None,
+            funds: Some(FUNDS),
+        },
+    )
+    .unwrap();
+    assert!(result.budget_exhausted);
+    assert_eq!(result.dropped_labels, 1);
+    assert!(result.candidates.iter().any(|p| p.edges == expected.edges
+        && p.amount_in == expected.amount_in
+        && p.output_target() == &output));
+    assert!(result
+        .candidates
+        .iter()
+        .any(|p| p.output_target() < &output));
 }
 
 #[test]
