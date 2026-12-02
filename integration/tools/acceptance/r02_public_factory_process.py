@@ -21,7 +21,7 @@ import urllib.request
 
 from configuration import ROOT, config_for, save_config, service_command
 from public_evm_window import V3_QUOTERS
-from public_rpc_smoke import rpc, rpc_reply
+from public_rpc_smoke import pool_amount_out, rpc, rpc_reply, volatile_minimum_input
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port, read_http
 
@@ -751,13 +751,6 @@ def quote(router, token, case, sell, buy, amount, expected, pool_path=None):
     return result
 
 
-def pool_amount_out(call, pool, amount, sell):
-    result = call(pool, f'0xf140a35a{amount:064x}{sell[2:].zfill(64)}')
-    require(isinstance(result, str) and len(result) == 66,
-            'POOL_AMOUNT_OUT')
-    return int(result, 16)
-
-
 def uses_stable_curve(pool):
     return pool['protocol'] in ('velodrome-v2-stable', 'aerodrome-v2-stable')
 
@@ -897,10 +890,7 @@ def volatile_required_input(call, pool, output, sell):
     reserve0, reserve1 = int(reserves[2:66], 16), int(reserves[66:130], 16)
     reserve_in, reserve_out = (reserve0, reserve1) if sell == pool['token0'] else (reserve1, reserve0)
     fee = int(call(pool['stable']['expected_factory'], f"0xcc56b2c5{pool['id'][2:].zfill(64)}{0:064x}"), 16)
-    require(0 < output < reserve_out and 0 <= fee <= 300, 'VOLATILE_EXACT_OUT_PARAMETERS')
-    remaining = reserve_out - output
-    net = (reserve_in * output + remaining - 1) // remaining
-    gross = (net - 1) * 10000 // (10000 - fee) + 1
+    gross = volatile_minimum_input(reserve_in, reserve_out, output, fee)
     require(pool_amount_out(call, pool['id'], gross - 1, sell) < output
             <= pool_amount_out(call, pool['id'], gross, sell), 'VOLATILE_EXACT_OUT_BOUNDARY')
     return gross

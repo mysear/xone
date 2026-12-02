@@ -1,6 +1,7 @@
 import base64
 import copy
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import gzip
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -13,14 +14,16 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
+from public_rpc_smoke import check_public_pool
 from public_evm_window import (AVALANCHE_RECEIPT_WITNESS, BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS,
-                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, PANCAKE_V3_SWAP_TOPIC,
+                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STACK_V2_SWAP_TOPIC, OP_STATE_WITNESS, PANCAKE_V3_SWAP_TOPIC,
                                SWAP_WITNESS_FALLBACKS,
                                UNISWAP_V3_SWAP_TOPIC, UNISWAP_V3_SWAP_WITNESSES, V2_SWAP_TOPIC,
                                FinalizedObservations,
                                NumberedArchiveRPC, avalanche_node_rpc, capture, capture_finalized_ancestry, capture_time_key,
                                check_window_pool, config_for,
-                               main, replay_report, replay_v3_quoter, state_witness, v3_quote_amounts, verify_journal,
+                               main, op_stack_v2_quote_amounts, replay_quote_observations, replay_report, replay_retained,
+                               replay_v3_quoter, state_witness, v3_quote_amounts, verify_journal,
                                verify_pool_witness, verify_quotes, verify_replay, verify_swap_witness, witness_swaps)
 
 
@@ -82,6 +85,104 @@ class PublicWindow(unittest.TestCase):
         words = words[:5]
         log['data'] = '0x' + ''.join(f'{word:064x}' for word in words)
         self.assertEqual(verify_swap_witness(target, records, observed)['first_swap'], swap)
+
+        probe['protocol'] = 'aerodrome-v2-volatile'
+        for row in records[1:]:
+            row['normalized_facts']['decoder_version'] = 'op-stack-v2-v3-swaps/1'
+        log['topics'][0] = OP_STACK_V2_SWAP_TOPIC
+        log['data'] = '0x' + ''.join(f'{word:064x}' for word in (0, 13, 8, 0))
+        self.assertEqual(verify_swap_witness(target, records, observed)['first_swap'], swap)
+        log['topics'][0] = V2_SWAP_TOPIC
+        with self.assertRaisesRegex(ValueError, 'V2_SWAP_WITNESS_LOG'):
+            verify_swap_witness(target, records, observed)
+
+    def test_op_stack_v2_contract_quotes_prove_minimum_input_and_replay_at_exact_hash(self):
+        targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']
+        for name, protocol in (('base', 'aerodrome-v2-volatile'), ('optimism', 'velodrome-v2-volatile')):
+            with self.subTest(chain=name):
+                target = targets[name]
+                probe = target['additional_public_pool_probes'][protocol]
+                target = dict(target, public_pool_probe=probe)
+                _, chain = config_for(target)
+                self.assertTrue(chain['op_stack_swap_journal'])
+                self.assertEqual(chain['pools'][0]['stable']['expected_implementation'], probe['implementation'])
+                ref = block(22, chain['key'])
+                anchor = dict(blockHash=ref['hash'], requireCanonical=True)
+                quotes = [{}, dict(requiredSellAmount='5'), {}, dict(requiredSellAmount='8')]
+                buy0, buy1 = (10**16, 10**6) if name == 'base' else (10**6, 10**15)
+                results = iter([11, buy1 - 1, buy1, 12, buy0 - 1, buy0])
+                observed = []
+
+                def read(method, params):
+                    self.assertEqual((method, params[0]['to'], params[1]), ('eth_call', probe['pool'], anchor))
+                    self.assertTrue(params[0]['data'].startswith('0xf140a35a'))
+                    result = f'0x{next(results):064x}'
+                    observed.append(dict(request=dict(jsonrpc='2.0', id=1, method=method, params=params),
+                                         response=dict(jsonrpc='2.0', id=1, result=result)))
+                    return result
+
+                verify = lambda rpc: op_stack_v2_quote_amounts(target, ref, quotes, rpc)
+                self.assertEqual(verify(read), [11, 5, 12, 8])
+                self.assertEqual(replay_quote_observations(observed, 6, verify), [11, 5, 12, 8])
+                wrong_hash = copy.deepcopy(observed)
+                wrong_hash[0]['request']['params'][1]['blockHash'] = '0x' + '00' * 32
+                with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_QUOTER_REQUEST'):
+                    replay_quote_observations(wrong_hash, 6, verify)
+                observed[1]['response']['result'] = f'0x{buy1:064x}'
+                with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_OP_STACK_V2_INPUT_BOUNDARY'):
+                    replay_quote_observations(observed, 6, verify)
+
+    def test_op_stack_v2_pool_witness_reads_the_pinned_clone_and_state(self):
+        targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']
+        target = targets['base']
+        probe = target['additional_public_pool_probes']['aerodrome-v2-volatile']
+        target = dict(target, public_pool_probe=probe)
+        path = ROOT / 'chain-parser-go/test/fixtures/native-catalog-replay/base-v2-swaps-65027083.json.gz'
+        evidence = json.loads(gzip.decompress(path.read_bytes()))
+        state = evidence['state']
+        header = evidence['block']
+        ref = dict(chain_key=target['chain_key'], number_or_slot=int(header['number'], 16),
+                   hash=header['hash'], parent_hash=header['parentHash'], timestamp_ms=int(header['timestamp'], 16) * 1000)
+        tokens = {'0x0dfe1681': probe['token0'], '0xd21220a7': probe['token1']}
+
+        def exchange(_url, request, method):
+            params = request['params']
+            if method == 'eth_chainId':
+                result = '0x2105'
+            elif method == 'eth_getBlockByNumber':
+                self.assertIn(params, [['0x0', False], [header['number'], False]])
+                result = evidence['genesis'] if params[0] == '0x0' else header
+            else:
+                self.assertEqual(params[1], dict(blockHash=ref['hash'], requireCanonical=True))
+                if method == 'eth_getCode':
+                    result = state[f'{method}:{params[0]}']
+                else:
+                    call = params[0]
+                    data = call['data']
+                    result = ('0x' + tokens[data][2:].zfill(64) if data in tokens else
+                              state[f"{method}:{call['to']}:{data}"])
+            return dict(result=result, id=request['id'], jsonrpc='2.0')
+
+        checked = check_public_pool(target, ref, ['https://state.example'], exchange=exchange)
+        self.assertEqual(checked['contract_state'], dict(reserve0='193653115921722515089',
+            reserve1='322729444864', rate0='1000000000000000000', rate1='1000000', fee_numerator=30))
+        state[f"eth_call:{probe['factory']}:0xb187bd26"] = f'0x{1:064x}'
+        with self.assertRaisesRegex(RuntimeError, 'OP_STACK_POOL_FACTORY'):
+            check_public_pool(target, ref, ['https://state.example'], exchange=exchange)
+
+    def test_relayed_window_requires_two_public_finalized_observations(self):
+        target = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']['base']
+        target = dict(target, public_pool_probe=target['additional_public_pool_probes']['aerodrome-v2-volatile'])
+        config, chain = config_for(target)
+        chain['rpc_urls'] = ['http://127.0.0.1:3001', 'http://127.0.0.1:3002']
+        online = dict(first={}, last=snapshot(block(20, chain['key']), 3), records=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'config-dev.yaml').write_bytes(encoded(config))
+            for relay in (None, dict(rpc_urls=['https://one.example', 'https://two.example'], observed_finalized=[20, 19])):
+                (directory / 'online-window.json').write_bytes(encoded(dict(online, historical_relay=relay)))
+                with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_RETAINED_RELAY_SOURCE'):
+                    replay_retained(Path('unused'), directory, target, 2, True)
 
     def test_l2_swap_witness_keeps_sources_pinned_and_disagreements_terminal(self):
         for chain in ('evm:10', 'evm:42161'):

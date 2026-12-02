@@ -77,6 +77,21 @@
         "runtime_sha256": "0d14cff6e9be9c1cf4ff7a4856a44e5d17b8a92db7e1f41f2fb5e73ad8b5419a",
         "fee_numerator": 500,
         "fee_denominator": 1000000
+      },
+      "additional_public_pool_probes": {
+        "aerodrome-v2-volatile": {
+          "protocol": "aerodrome-v2-volatile",
+          "pool": "0xcdac0d6c6c59727a65f871236188350531885c43",
+          "factory": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+          "token0": "0x4200000000000000000000000000000000000006",
+          "token1": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+          "runtime_sha256": "286e41d55e4b2dfea60a0917e82134b7c2922c11a17bd93fa43943c26ef0f7a5",
+          "factory_runtime_sha256": "103dcf0119df9222aef2686cc14b8377beb9593cd36d0c1f21bc823293044935",
+          "implementation": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+          "implementation_runtime_sha256": "20f608a4646c1646912f6051cf6622a6f4cad87bad987324d755f105799788df",
+          "fee_numerator": 30,
+          "fee_denominator": 10000
+        }
       }
     },
     "bsc": {
@@ -203,6 +218,21 @@
         "runtime_sha256": "c3799de2bd3cb0d8257a3e404aebd5be954cdb5bcf9cb05d056cb31de3efbd49",
         "fee_numerator": 500,
         "fee_denominator": 1000000
+      },
+      "additional_public_pool_probes": {
+        "velodrome-v2-volatile": {
+          "protocol": "velodrome-v2-volatile",
+          "pool": "0xf4f2657ae744354baca871e56775e5083f7276ab",
+          "factory": "0xf1046053aa5682b4f9a81b5481394da16be5ff5a",
+          "token0": "0x0b2c639c533813f4aa9d7837caf62653d097ff85",
+          "token1": "0x4200000000000000000000000000000000000006",
+          "runtime_sha256": "0d8ec699b570e458378e593547d814ae86037f5f895b09963c778325b8b607cc",
+          "factory_runtime_sha256": "c8271e0cebe020b6892186a40b8a948058aff8232f2f077a3e6528efaec2d292",
+          "implementation": "0x95885af5492195f0754be71ad1545fe81364e531",
+          "implementation_runtime_sha256": "da15bb43edf6258b3b5e6a1a2ff807736b79e213901e9b76bb4851d5fa6835b3",
+          "fee_numerator": 30,
+          "fee_denominator": 10000
+        }
       }
     },
     "polygon": {

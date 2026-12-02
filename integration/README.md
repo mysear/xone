@@ -114,6 +114,36 @@ go test -race -count=1 ./internal/service \
   -run '^TestNative(BaseHistoryReplaysAerodromeV2Swap|OptimismHistoryReplaysVelodromeV2Swap)$'
 ```
 
+连续窗口验收可选 `--chain base --pool-protocol aerodrome-v2-volatile` 或 `--chain optimism --pool-protocol velodrome-v2-volatile`。`--require-swaps` 将窗口内每个区块的 journal 与公开 `eth_getLogs` 对照。Router 的末块双向 ExactIn 与 ExactOut 由 `--quoter-rpc-urls` 指定的两家来源在相同块哈希下调用原池 `getAmountOut` 核对。ExactOut 还核对少一个输入单位时达不到目标。
+
+```sh
+python3.11 -B integration/tools/acceptance/public_evm_window.py \
+  --chain optimism --pool-protocol velodrome-v2-volatile --commits 12 \
+  --require-swaps --window-timeout 460 --max-finalized-age-seconds 2500 \
+  --max-tail-blocks 4096 --block-stage-workers 2 --poll-interval-ms 7000 \
+  --rpc-urls https://optimism-rpc.publicnode.com https://optimism.gateway.tenderly.co \
+  --quoter-rpc-urls https://optimism-rpc.publicnode.com https://optimism.gateway.tenderly.co \
+  --quote-binary dex-router/target/debug/dex-router --capture-directory "$xone_window"
+```
+
+使用同一 `--chain` 和 `--pool-protocol`、`--replay-directory "$xone_window"`、`--require-swaps` 及 `--quote-binary` 可对留存窗口逐块复验。Go 在空状态目录重建 journal，Router 从基线开始逐条消费。每个区块的四份报价核对各自快照、池和整数金额，末块同时复核留存的双源原合约响应。离线 Router 保留原始区块时间戳，临时进程的状态年龄上限覆盖该归档。
+
+两份归档使用本地转发器依次呈现已最终化的两个固定高度，保留公开 RPC 的区块、回执及状态响应。报告中的 `historical_relay` 记录原始来源及现场观察的 finalized 高度。
+
+| 归档 | SHA-256 |
+|---|---|
+| [Base Aerodrome V2](test/source/deployment-catalog/evidence/base-v2-historical-window-65027077.tar.gz) | `d437d8737244e6cbba6628059ea80c7c0966478651f8461b7aaa4e23e532fc7a` |
+| [OP Mainnet Velodrome V2](test/source/deployment-catalog/evidence/optimism-v2-historical-window-160298303.tar.gz) | `d0add3e82d673b51dd0fab735f442d60bb14a8f7d7c2074d084324bd71e9681f` |
+
+```sh
+xone_replay=$(mktemp -d)
+tar -xzf integration/test/source/deployment-catalog/evidence/base-v2-historical-window-65027077.tar.gz -C "$xone_replay"
+python3.11 -O -B integration/tools/acceptance/public_evm_window.py \
+  --chain base --pool-protocol aerodrome-v2-volatile --commits 6 --require-swaps \
+  --replay-directory "$xone_replay/base-v2-historical-window-65027077" \
+  --quote-binary dex-router/target/debug/dex-router
+```
+
 <a id="ethereum-uniswap-v3-swap-window"></a>
 
 Ethereum 的标准 Uniswap V3 池可沿用相同入口。使用 `--chain ethereum --pool-protocol uniswap-v3 --commits 32 --require-swaps`，两个解析 RPC 设为 `https://eth.drpc.org` 与 `https://mainnet.gateway.tenderly.co`，两个 QuoterV2 来源设为 `https://mainnet.gateway.tenderly.co` 与 `https://ethereum-rpc.publicnode.com`。主网复验使用 `--window-timeout 820 --max-finalized-age-seconds 1800 --max-tail-blocks 384 --block-stage-workers 2 --poll-interval-ms 12000`。封存回放允许在两个来源之间复用完全匹配的哈希固定状态请求，每一笔复用计入报告的 `rerouted_state_requests`。区块正文和回执仍从各自来源核验。

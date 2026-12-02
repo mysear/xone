@@ -18,12 +18,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from current_v2_evidence import pairs
+from current_v2_evidence import pairs, require
 
 ROOT = Path(__file__).resolve().parents[3]
 SOL_BLOCK = {"commitment": "finalized", "transactionDetails": "none", "rewards": False,
              "maxSupportedTransactionVersion": 0}
 V3_PROBE_PROTOCOLS = {'uniswap-v3', 'pancake-v3'}
+OP_STACK_V2_PROBE_CHAINS = {'aerodrome-v2-volatile': 'evm:8453', 'velodrome-v2-volatile': 'evm:10'}
 V3_MULTICALL = {
     "evm:1": ("0xca11bde05977b3631167028862be2a173976ca11",
               "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
@@ -198,6 +199,48 @@ def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None):
     return dict(tick_spacing=spacing, tick_words=words, ticks=ticks)
 
 
+def op_stack_v2_identity(probe):
+    return dict(expected_factory=probe['factory'], expected_code_sha256=probe['runtime_sha256'],
+                expected_factory_code_sha256=probe['factory_runtime_sha256'],
+                expected_implementation=probe['implementation'],
+                expected_implementation_code_sha256=probe['implementation_runtime_sha256'])
+
+
+def pool_amount_out(call, pool, amount, sell):
+    require(type(amount) is int and 0 <= amount < 1 << 256, 'POOL_AMOUNT_OUT_INPUT')
+    result = call(pool, f'0xf140a35a{amount:064x}{sell[2:].zfill(64)}')
+    require(isinstance(result, str) and re.fullmatch(r'0x[0-9a-fA-F]{64}', result), 'POOL_AMOUNT_OUT')
+    return int(result, 16)
+
+
+def volatile_minimum_input(reserve_in, reserve_out, output, fee):
+    require(reserve_in > 0 and 0 < output < reserve_out and 0 <= fee <= 300, 'VOLATILE_EXACT_OUT_PARAMETERS')
+    remaining = reserve_out - output
+    net = (reserve_in * output + remaining - 1) // remaining
+    return (net - 1) * 10000 // (10000 - fee) + 1
+
+
+def op_stack_v2_pool_state(read, url, probe, anchor, code):
+    implementation = probe['implementation']
+    require(code == '0x363d3d373d3d3d363d73' + implementation[2:] + '5af43d82803e903d91602b57fd5bf3',
+            'OP_STACK_POOL_IMPLEMENTATION')
+    for address, digest in ((implementation, probe['implementation_runtime_sha256']),
+                            (probe['factory'], probe['factory_runtime_sha256'])):
+        runtime = read(url, 'eth_getCode', [address, anchor])
+        require(isinstance(runtime, str) and re.fullmatch(r'0x(?:[0-9a-f]{2})+', runtime)
+                and hashlib.sha256(bytes.fromhex(runtime[2:])).hexdigest() == digest,
+                'OP_STACK_POOL_RUNTIME')
+    scale0, scale1, reserve0, reserve1, stable, token0, token1 = abi_words(
+        url, probe['pool'], '0x392f37e9', anchor, 7, read=read)
+    require(stable == 0 and (token0, token1) == (int(probe['token0'], 16), int(probe['token1'], 16))
+            and min(scale0, scale1, reserve0, reserve1) > 0, 'OP_STACK_POOL_METADATA')
+    paused, = abi_words(url, probe['factory'], '0xb187bd26', anchor, 1, read=read)
+    fee, = abi_words(url, probe['factory'], f"0xcc56b2c5{probe['pool'][2:].zfill(64)}{0:064x}", anchor, 1, read=read)
+    require(paused == 0 and 0 <= fee <= 300, 'OP_STACK_POOL_FACTORY')
+    return dict(reserve0=str(reserve0), reserve1=str(reserve1), rate0=str(scale0), rate1=str(scale1),
+                fee_numerator=fee)
+
+
 def check_public_pool(target, expected=None, urls=None, v3_config=None, *, exchange=None):
     """Pin the deployed contracts and read their state on one finalized block."""
     probe = target["public_pool_probe"]
@@ -211,13 +254,15 @@ def check_public_pool(target, expected=None, urls=None, v3_config=None, *, excha
             if expected is not None and ref != expected:
                 raise RuntimeError(f"parser block differs from {url} at {expected['number_or_slot']}")
             height = hex(ref["number_or_slot"])
-            code = read(url, "eth_getCode", [pool, height])
+            op_stack = probe['protocol'] in OP_STACK_V2_PROBE_CHAINS
+            anchor = dict(blockHash=ref['hash'], requireCanonical=True) if op_stack else height
+            code = read(url, "eth_getCode", [pool, anchor])
             if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
                 raise RuntimeError("missing deployed pool code")
             if hashlib.sha256(bytes.fromhex(code[2:])).hexdigest() != probe["runtime_sha256"]:
                 raise RuntimeError(f"pool runtime differs at {height} on {url}")
             for key, selector in (("token0", "0x0dfe1681"), ("token1", "0xd21220a7"), ("factory", "0xc45a0155")):
-                value, = abi_words(url, pool, selector, height, 1, read=read)
+                value, = abi_words(url, pool, selector, anchor, 1, read=read)
                 if value != int(probe[key], 16):
                     raise RuntimeError(f"pool {key} differs at {height} on {url}")
             if probe["protocol"] in {"pancake-v2", "uniswap-v2-complete"}:
@@ -225,6 +270,9 @@ def check_public_pool(target, expected=None, urls=None, v3_config=None, *, excha
                 if r0 >= 1 << 112 or r1 >= 1 << 112 or stamp >= 1 << 32:
                     raise RuntimeError("invalid V2 reserve encoding")
                 state = dict(reserve0=str(r0), reserve1=str(r1))
+            elif op_stack:
+                require(OP_STACK_V2_PROBE_CHAINS[probe['protocol']] == target['chain_key'], 'OP_STACK_POOL_CHAIN')
+                state = op_stack_v2_pool_state(read, url, probe, anchor, code)
             elif probe["protocol"] in V3_PROBE_PROTOCOLS:
                 slot = abi_words(url, pool, "0x3850c7bd", height, 7, read=read)
                 liquidity, = abi_words(url, pool, "0x1a686502", height, 1, read=read)
@@ -327,6 +375,9 @@ def probe_owner_chain(base, target):
                           max_initialized_ticks=256, max_steps=8192)
         if pool['protocol'] == 'pancake-v3':
             pool['v3']['expected_factory_code_sha256'] = probe['factory_runtime_sha256']
+    elif pool["protocol"] in OP_STACK_V2_PROBE_CHAINS:
+        require(OP_STACK_V2_PROBE_CHAINS[pool['protocol']] == target['chain_key'], 'OP_STACK_POOL_CHAIN')
+        pool['stable'] = op_stack_v2_identity(probe)
     elif pool["protocol"] in {"pancake-v2", "uniswap-v2-complete"}:
         pool["v2"] = identity
     else:
@@ -444,6 +495,8 @@ def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False
         values = pool["v3"] if pool["protocol"] in V3_PROBE_PROTOCOLS else pool
         if pool['protocol'] == 'pancake-v3':
             values = dict(values, fee_protocol=values.get('fee_protocol', 0))
+        if pool['protocol'] in OP_STACK_V2_PROBE_CHAINS:
+            values = dict(pool, rate0=pool['stable']['rate0'], rate1=pool['stable']['rate1'])
         if any(values[key] != observed for key, observed in row["contract_state"].items()):
             raise ValueError("parser pool state differs from the same-block contract reads")
         if pool["protocol"] in V3_PROBE_PROTOCOLS:

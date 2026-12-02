@@ -236,6 +236,10 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 双源固定块复验覆盖 Base `65027083` 的 10 条回执和 OP Mainnet `160298309` 的 96 条回执。Base 的 Tenderly 与 Alchemy 核对交易索引 `7`、日志 `17`，USDC 输入 `5070000`，WETH 输出 `3033163479232262`。OP 的 PublicNode 与 Tenderly 核对交易索引 `76`、日志 `318`，WETH 输入 `95935729884686`，USDC 输出 `159533`，金额均为最小单位。两组各七项按块哈希读取的状态响应在各自两家 RPC 一致。复验覆盖完整区块读取、工厂和实现代码准入、journal 事实范围及历史原样重放。Go 配置、领域、journal 全包及 EVM 和服务定向竞态通过，Rust 两套领域契约各 5 项通过。首次 OP 样本的双源验证超过测试的 16 MiB 证明预算，本次保留预算内样本。两协议的连续实时 journal 与 Router 逐块报价联验仍待完成。 [两链固定块回归](chain-parser-go/internal/service/catalog_runtime_native_test.go)
 
+2026-12-02，连续窗口验收加入 Aerodrome V2 与 Velodrome V2 的 volatile 池。Base `65027077–65027083` 与 OP Mainnet `160298303–160298309` 分别通过 6 个同代提交和 1 条独立日志核对的 Swap。两轮用本地转发器呈现已经公开 RPC 交叉核对的固定起点和末块。Base 官方 RPC 与 Tenderly、OP PublicNode 与 Tenderly 分别提供区块和回执。Base 和 OP 冷复验各读取 89 和 97 份封存记录，重建完整 journal 并逐块通过 28 份免地址 ExactIn、ExactOut。末块各有两家 RPC 在同一块哈希下调用 `getAmountOut`，核对正反向输出和 ExactOut 最小输入。普通与优化模式的报告逐字节一致，SHA-256 分别为 `663cb05e631e95f96b0270340e84b81542599736e81cf6c256e79eafc8cbf650` 和 `7246210202f77ebe0a7d436bd4a110bad5fc4cc4198329425260cdfb60a6d0b7`。 [归档和复验命令](integration/README.md#base-aerodrome-v2-与-op-mainnet-velodrome-v2)
+
+实际跟随 finalized 头的试跑中，OP Mainnet 同代发布 54 个提交，首 13 个快照经冷启动 Router 逐块通过 52 份报价。Base 首轮在 `65031372` 限流后换代，以另一组 RPC 和单 worker 复跑后同代发布 25 个提交。两个实时试跑均未在观察期限内取得包含目标池 Swap 的完整窗口。定向 Python 测试普通和优化模式各 59 项通过。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
+
 ### 首批链迭代目标
 
 固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)

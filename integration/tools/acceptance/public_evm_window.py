@@ -6,13 +6,16 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 import json
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 from urllib.parse import urlsplit
@@ -20,12 +23,14 @@ from urllib.parse import urlsplit
 from beacon_owner_archive import LIMITS as REPLAY_LIMITS
 from configuration import config_for as service_config
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
-from public_rpc_smoke import (ROOT, V3_MULTICALL, V3_PROBE_PROTOCOLS, check_public_pool, check_snapshot, owner_process,
-                              probe_owner_chain, rpc, rpc_wire)
+from public_rpc_smoke import (OP_STACK_V2_PROBE_CHAINS, ROOT, V3_MULTICALL, V3_PROBE_PROTOCOLS, check_public_pool,
+                              check_snapshot, op_stack_v2_identity, owner_process, pool_amount_out, probe_owner_chain,
+                              rpc, rpc_wire, volatile_minimum_input)
 from r01_public_catalog_evm_process import read_http
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
 
 V2_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
+OP_STACK_V2_SWAP_TOPIC = '0xb3e2773606abfd36b5bd91394b3a54d1398336c65005baf7bf7a05efeffaf75b'
 UNISWAP_V3_SWAP_TOPIC = '0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67'
 PANCAKE_V3_SWAP_TOPIC = '0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83'
 BSC_SWAP_WITNESS = 'https://bsc-rpc.publicnode.com'
@@ -41,6 +46,8 @@ SWAP_WITNESSES = {
     ('evm:1', 'uniswap-v2-complete'): (ETHEREUM_SWAP_WITNESS, 'ethereum-uniswap-v2-swap/1', V2_SWAP_TOPIC),
     ('evm:56', 'pancake-v2'): (BSC_SWAP_WITNESS, 'evm-v2-swap/2', V2_SWAP_TOPIC),
     ('evm:56', 'pancake-v3'): (BSC_SWAP_WITNESS, 'bsc-pancake-swaps/1', PANCAKE_V3_SWAP_TOPIC),
+    **{(chain, protocol): (UNISWAP_V3_SWAP_WITNESSES[chain], 'op-stack-v2-v3-swaps/1', OP_STACK_V2_SWAP_TOPIC)
+       for protocol, chain in OP_STACK_V2_PROBE_CHAINS.items()},
     **{(chain, 'uniswap-v3'): (endpoint, 'uniswap-v2-v3-swaps/1', UNISWAP_V3_SWAP_TOPIC)
        for chain, endpoint in UNISWAP_V3_SWAP_WITNESSES.items()},
 }
@@ -54,12 +61,15 @@ V3_QUOTERS = {
     'evm:42161': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**15, 10**6)),
     'evm:43114': ('0xbe0f5544ec67e9b3b2d979aaa43f18fd87e6257f', (10**15, 10**6)),
 }
+OP_STACK_V2_QUOTE_AMOUNTS = {'evm:8453': (10**16, 10**6), 'evm:10': (10**6, 10**15)}
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
 SWAP_WITNESS_FALLBACKS = {
     ('evm:10', 'uniswap-v3'): OP_STATE_WITNESS,
     ('evm:42161', 'uniswap-v3'): 'https://arbitrum.drpc.org',
+    ('evm:10', 'velodrome-v2-volatile'): OP_STATE_WITNESS,
+    ('evm:8453', 'aerodrome-v2-volatile'): BASE_STATE_WITNESS,
 }
 AVALANCHE_RECEIPT_WITNESS = 'https://avalanche-c-chain-rpc.publicnode.com'
 MAX_WINDOW_SECONDS = 1800
@@ -258,6 +268,9 @@ def config_for(target, rpc_urls=None, *, node_rpc_url=None):
         chain['pancake_v3_journal'] = True
     if pool['protocol'] == 'uniswap-v3' and chain['key'] in UNISWAP_V3_SWAP_WITNESSES:
         chain['uniswap_v3_journal'] = True
+    if pool['protocol'] in OP_STACK_V2_PROBE_CHAINS:
+        chain['op_stack_swap_journal'] = True
+        chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000, attempt_timeout_ms=6000)
     if chain['key'] in V3_MULTICALL and 'v3' in pool:
         chain.setdefault('rpc_retry', dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000))
         pool['v3'].pop('tick_read_batch_size', None)
@@ -441,6 +454,8 @@ def quote_requests(target, *, exact_out=True):
     amounts = (10**18, 10**18)
     if pool['protocol'] in V3_PROBE_PROTOCOLS:
         _, amounts = V3_QUOTERS[target['chain_key']]
+    elif pool['protocol'] in OP_STACK_V2_PROBE_CHAINS:
+        amounts = OP_STACK_V2_QUOTE_AMOUNTS[target['chain_key']]
     tokens = (pool['token0'], pool['token1'])
     for direction in range(2):
         sell, buy = tokens[direction], tokens[1 - direction]
@@ -459,7 +474,8 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
     scale = probe['fee_denominator']
     fee_factor = scale - probe['fee_numerator']
     reserves = {probe['token0']: int(pool['reserve0']), probe['token1']: int(pool['reserve1'])}
-    require((quoter_amounts is not None) == (probe['protocol'] in V3_PROBE_PROTOCOLS), 'PUBLIC_WINDOW_QUOTER_REQUIRED')
+    requires_contract = probe['protocol'] in V3_PROBE_PROTOCOLS or probe['protocol'] in OP_STACK_V2_PROBE_CHAINS
+    require((quoter_amounts is not None) == requires_contract, 'PUBLIC_WINDOW_QUOTER_REQUIRED')
     for index, (request, quote) in enumerate(zip(requests, quotes)):
         kind = request['kind']
         require(quote['snapshotRef'] == record['reference'] and quote['chainKey'] == target['chain_key']
@@ -521,7 +537,35 @@ def v3_quote_amounts(target, block, read, *, bind_pool=False):
     return amounts
 
 
-def capture_v3_quoter(target, block, endpoint, *, bind_pool=False):
+def op_stack_v2_quote_amounts(target, block, quotes, read):
+    requests = list(quote_requests(target))
+    require(len(quotes) == len(requests), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
+    pool = target['public_pool_probe']['pool']
+    anchor = dict(blockHash=block['hash'], requireCanonical=True)
+
+    def call(address, data):
+        return read('eth_call', [dict(to=address, data=data), anchor])
+
+    amounts = []
+    for request, quote in zip(requests, quotes):
+        sell = request['sellToken']
+        if request['kind'] == 'EXACT_IN':
+            gross = pool_amount_out(call, pool, int(request['sellAmount']), sell)
+            require(gross > 0, 'PUBLIC_WINDOW_OP_STACK_V2_QUOTE_AMOUNT')
+            amounts.append(gross)
+        else:
+            required = quote.get('requiredSellAmount')
+            require(isinstance(required, str) and re.fullmatch(r'[1-9][0-9]{0,77}', required),
+                    'PUBLIC_WINDOW_OP_STACK_V2_QUOTE_INPUT')
+            required = int(required)
+            target_out = int(request['buyAmount'])
+            require(pool_amount_out(call, pool, required - 1, sell) < target_out
+                    <= pool_amount_out(call, pool, required, sell), 'PUBLIC_WINDOW_OP_STACK_V2_INPUT_BOUNDARY')
+            amounts.append(required)
+    return amounts
+
+
+def capture_quote_observations(endpoint, verify):
     records = []
 
     def exchange(url, request, method):
@@ -531,13 +575,11 @@ def capture_v3_quoter(target, block, endpoint, *, bind_pool=False):
         records.append(dict(request=request, response=response))
         return response
 
-    v3_quote_amounts(target, block, lambda method, params: rpc(endpoint, method, params, exchange=exchange),
-                     bind_pool=bind_pool)
+    verify(lambda method, params: rpc(endpoint, method, params, exchange=exchange))
     return records
 
 
-def replay_v3_quoter(target, block, observations, *, bind_pool=False):
-    count = 8 if bind_pool or target['public_pool_probe']['protocol'] == 'pancake-v3' else 7
+def replay_quote_observations(observations, count, verify):
     require(isinstance(observations, list) and len(observations) == count, 'PUBLIC_WINDOW_QUOTER_COVERAGE')
     records = iter(observations)
 
@@ -546,8 +588,17 @@ def replay_v3_quoter(target, block, observations, *, bind_pool=False):
         require(observation['request'] == request, 'PUBLIC_WINDOW_QUOTER_REQUEST')
         return observation['response']
 
-    return v3_quote_amounts(target, block, lambda method, params: rpc('', method, params, exchange=exchange),
-                            bind_pool=bind_pool)
+    return verify(lambda method, params: rpc('', method, params, exchange=exchange))
+
+
+def capture_v3_quoter(target, block, endpoint, *, bind_pool=False):
+    return capture_quote_observations(endpoint, lambda read: v3_quote_amounts(target, block, read, bind_pool=bind_pool))
+
+
+def replay_v3_quoter(target, block, observations, *, bind_pool=False):
+    count = 8 if bind_pool or target['public_pool_probe']['protocol'] == 'pancake-v3' else 7
+    return replay_quote_observations(observations, count, lambda read: v3_quote_amounts(
+        target, block, read, bind_pool=bind_pool))
 
 
 def valid_quoter_sources(urls):
@@ -589,7 +640,7 @@ def observe_quotes(target, record, router, log, api):
     for request in quote_requests(target):
         path = '/v1/quote' if request['kind'] == 'EXACT_IN' else '/v1/quote-exact-out'
         reply = read_http(f"http://{api['listen']}{path}", api['auth_token'], request)
-        if reply['status'] == 503:
+        if reply['status'] in (None, 503):
             return None
         require(reply['status'] == 200, f"PUBLIC_WINDOW_QUOTE_REJECTED {request['kind']} {str(reply)[:400]}")
         quote = reply['body']
@@ -597,6 +648,83 @@ def observe_quotes(target, record, router, log, api):
             return None
         quotes.append(quote)
     return quotes
+
+
+def op_stack_v2_replay_amounts(target, record):
+    pool, = record['pools']
+    reserves = {pool['token0']: int(pool['reserve0']), pool['token1']: int(pool['reserve1'])}
+    fee = pool['fee_numerator']
+    require(pool['fee_denominator'] == 10000 and 0 <= fee <= 300 and min(reserves.values()) > 0,
+            'PUBLIC_WINDOW_OP_STACK_V2_REPLAY_RESERVES')
+    amounts = []
+    for request in quote_requests(target):
+        reserve_in, reserve_out = reserves[request['sellToken']], reserves[request['buyToken']]
+        if request['kind'] == 'EXACT_IN':
+            amount = int(request['sellAmount'])
+            net = amount - amount * fee // 10000
+            amounts.append(net * reserve_out // (reserve_in + net))
+        else:
+            amounts.append(volatile_minimum_input(reserve_in, reserve_out, int(request['buyAmount']), fee))
+    return amounts
+
+
+def replay_op_stack_v2_router(binary, target, config, online):
+    records = online['records']
+    require(len(records) <= MAX_SWAP_WINDOW_BLOCKS + 1 and 'quotes' in online,
+            'PUBLIC_WINDOW_ROUTER_REPLAY_SCOPE')
+    path = f"/internal/chains/{target['chain_key']}"
+    token = secrets.token_urlsafe(32)
+    visible = 0
+
+    class JournalHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.headers.get('Authorization') != f'Bearer {token}':
+                self.send_error(401)
+                return
+            index = visible
+            if self.path == f'{path}/baseline':
+                record = records[index]
+                payload = dict(online['first'], reference=record['reference'], pools=record['pools'])
+            elif match := re.fullmatch(re.escape(path) + r'/journal\?after=([0-9]{1,4})', self.path):
+                payload = records[int(match[1]):index + 1]
+            else:
+                self.send_error(404)
+                return
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, _format, *_args):
+            pass
+
+    with ExitStack() as stack:
+        server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), JournalHandler))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        stack.callback(worker.join)
+        stack.callback(server.shutdown)
+        oldest = records[0]['reference']['block']['timestamp_ms']
+        # Keep the archived timestamps and allow enough time for the isolated replay.
+        age = max(config['startup']['max_baseline_age_ms'], int(time.time() * 1000) - oldest + 60000)
+        owner = dict(config, startup=dict(config['startup'], max_baseline_age_ms=age),
+                     api=dict(listen=f'127.0.0.1:{server.server_port}', auth_token=token))
+        router = start_quote_router(stack, binary, owner)
+        total = 0
+        for visible, record in enumerate(records):
+            deadline = time.monotonic() + 10
+            while True:
+                quotes = observe_quotes(target, record, *router)
+                if quotes is not None:
+                    break
+                require(time.monotonic() < deadline,
+                        f"PUBLIC_WINDOW_ROUTER_REPLAY_TIMEOUT seq={record['reference']['journal_seq']}")
+                time.sleep(0.1)
+            verify_quotes(target, record, quotes, quoter_amounts=op_stack_v2_replay_amounts(target, record))
+            total += len(quotes)
+    return dict(blocks=len(records), quotes=total)
 
 
 def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None):
@@ -762,7 +890,7 @@ def verify_swap_witness(target, records, observations):
                 == (number, anchor['hash'], anchor['parent_hash'], anchor['timestamp_ms']), 'V2_SWAP_WITNESS_BLOCK')
     expected = defaultdict(list)
     events = set()
-    data_words = {V2_SWAP_TOPIC: 4, UNISWAP_V3_SWAP_TOPIC: 5, PANCAKE_V3_SWAP_TOPIC: 7}[topic]
+    data_words = {V2_SWAP_TOPIC: 4, OP_STACK_V2_SWAP_TOPIC: 4, UNISWAP_V3_SWAP_TOPIC: 5, PANCAKE_V3_SWAP_TOPIC: 7}[topic]
     for log in logs:
         require(log['address'] == probe['pool'] and log['removed'] is False and len(log['topics']) == 3
                 and log['topics'][0] == topic
@@ -777,7 +905,7 @@ def verify_swap_witness(target, records, observations):
                 'V2_SWAP_WITNESS_LOG_IDENTITY')
         events.add((height, index))
         words = [bytes.fromhex(log['data'][offset:offset+64]) for offset in range(2, len(log['data']), 64)]
-        if topic != V2_SWAP_TOPIC:
+        if topic in (UNISWAP_V3_SWAP_TOPIC, PANCAKE_V3_SWAP_TOPIC):
             tick_sign = bytes([255 if words[4][29] & 128 else 0])
             require(not any(words[2][:12]) and not any(words[3][:16])
                     and words[4][:29] == tick_sign * 29 and all(not any(word[:16]) for word in words[5:]),
@@ -914,10 +1042,12 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
         pool['protocol'] in ('pancake-v3', 'pancake-v3-lm-context', 'pancake-v3-bsc-lm-v4') for pool in chain['pools']))
     staged_swaps = staged_swaps or (chain.get('uniswap_v3_journal') and any(
         pool['protocol'] == 'uniswap-v3' for pool in chain['pools']))
+    staged_swaps = staged_swaps or (chain.get('op_stack_swap_journal') and any(
+        OP_STACK_V2_PROBE_CHAINS.get(pool['protocol']) == chain['key'] for pool in chain['pools']))
     staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if staged_swaps else STAGED_V1
     sources, staged = read_window(archive, chain['rpc_urls'], chain['key'], rpc_type=NumberedArchiveRPC,
                                   staged_provider=staged_provider)
-    if chain['key'] in ('evm:56', 'evm:43114') or chain.get('uniswap_v3_journal'):
+    if chain['key'] in ('evm:56', 'evm:43114') or chain.get('uniswap_v3_journal') or chain.get('op_stack_swap_journal'):
         primary, secondary = sources.values()
         primary.state_peer, secondary.state_peer = secondary, primary
     loopback = copy.deepcopy(config)
@@ -982,6 +1112,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         pool, = chain['pools']
         scope = SWAP_WITNESSES.get((chain['key'], pool['protocol']))
         require(scope is not None, 'V2_SWAP_WITNESS_SCOPE')
+        require(pool['protocol'] not in OP_STACK_V2_PROBE_CHAINS, 'PUBLIC_WINDOW_SWAP_WITNESS_REQUIRED')
         swaps = [
             swap
             for record in online['records'][1:]
@@ -1030,6 +1161,18 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
                 result['quoter_rpc_urls'] = sources
             else:
                 quoter_amounts = replay_v3_quoter(target, block, observations)
+        elif pool['protocol'] in OP_STACK_V2_PROBE_CHAINS:
+            block = last_record['reference']['block']
+            sources = online['quoter_rpc_urls']
+            observations = online['quoter_observations']
+            require(valid_quoter_sources(sources) and isinstance(observations, dict)
+                    and set(observations) == set(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
+            first_amounts, second_amounts = (
+                replay_quote_observations(observations[url], 6, lambda read: op_stack_v2_quote_amounts(
+                    target, block, quotes, read)) for url in sources)
+            require(first_amounts == second_amounts, 'PUBLIC_WINDOW_QUOTER_DISAGREEMENT')
+            quoter_amounts = first_amounts
+            result['quoter_rpc_urls'] = sources
         verify_quotes(target, last_record, quotes, exact_out=exact_out, quoter_amounts=quoter_amounts)
         result['quote_checks'] = [
             dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
@@ -1040,19 +1183,21 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
     return result
 
 
-def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia=None):
+def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia=None, quote_binary=None):
     config_path = directory / 'config-dev.yaml'
     require(config_path.stat().st_size <= 1 << 20, 'PUBLIC_WINDOW_CONFIG_FILE_BUDGET')
     config = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
     chain, = config['chains']
-    require(chain['key'] == target['chain_key'] and len(set(chain['rpc_urls'])) == 2
-            and all(url.startswith('https://') for url in chain['rpc_urls']) and not chain.get('proof_rpc_url'),
-            'PUBLIC_WINDOW_RETAINED_SCOPE')
     probe = target['public_pool_probe']
     protocol = probe['protocol']
     identity_fields = ('protocol', 'token0', 'token1')
     pool, = chain['pools']
-    profile = pool['v3' if protocol in V3_PROBE_PROTOCOLS else 'v2']
+    op_stack = protocol in OP_STACK_V2_PROBE_CHAINS
+    relayed = op_stack and len(chain['rpc_urls']) == 2 and all(loopback_rpc(url) for url in chain['rpc_urls'])
+    require(chain['key'] == target['chain_key'] and len(set(chain['rpc_urls'])) == 2
+            and (relayed or all(url.startswith('https://') for url in chain['rpc_urls']))
+            and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_RETAINED_SCOPE')
+    profile = pool['v3' if protocol in V3_PROBE_PROTOCOLS else 'stable' if op_stack else 'v2']
     require(chain['genesis_hash'] == target['genesis_hash'] and pool['id'] == probe['pool']
             and all(pool[key] == probe[key] for key in (*identity_fields, 'fee_numerator', 'fee_denominator'))
             and profile['expected_factory'] == probe['factory']
@@ -1060,12 +1205,26 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
     if protocol == 'pancake-v3':
         require(profile.get('expected_factory_code_sha256') == probe['factory_runtime_sha256'],
                 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
+    if op_stack:
+        require(chain.get('op_stack_swap_journal') is True and profile == op_stack_v2_identity(probe),
+                'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
     config['state']['path'] = str(directory / 'state')
     online_path = directory / 'online-window.json'
     require(online_path.stat().st_size <= 512 << 20, 'PUBLIC_WINDOW_JOURNAL_FILE_BUDGET')
     with online_path.open() as data:
         online = json.load(data, object_pairs_hook=pairs)
     first, last, records = online['first'], online['last'], online['records']
+    historical = online.get('historical_relay')
+    if relayed:
+        height = last['reference']['block']['number_or_slot']
+        require(isinstance(historical, dict) and set(historical) == {'rpc_urls', 'observed_finalized'}
+                and valid_quoter_sources(historical['rpc_urls'])
+                and isinstance(historical['observed_finalized'], list)
+                and len(historical['observed_finalized']) == 2
+                and all(type(h) is int and h >= height for h in historical['observed_finalized']),
+                'PUBLIC_WINDOW_RETAINED_RELAY_SOURCE')
+    else:
+        require(historical is None, 'PUBLIC_WINDOW_RETAINED_RELAY_SOURCE')
     require(2 <= minimum <= len(records) - 1 <= config['startup']['max_tail_blocks'], 'PUBLIC_WINDOW_TAIL_BOUND')
     verify_journal(first, last, records, minimum)
     first_check, last_check = online['pool_checks']
@@ -1084,15 +1243,19 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         else:
             state = published
             fields = ('reserve0', 'reserve1')
+            if op_stack:
+                state = dict(published, rate0=published['stable']['rate0'], rate1=published['stable']['rate1'])
+                fields += ('rate0', 'rate1', 'fee_numerator')
         require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key']
                 and check['pool'] == probe['pool'] and check.get('protocol', protocol) == protocol
                 and check['contract_state'] == {key: state[key] for key in fields}, 'PUBLIC_WINDOW_RETAINED_WITNESS')
-    if protocol == 'pancake-v3':
+    if protocol == 'pancake-v3' or op_stack:
         require('pool_witness_records' in online, 'PUBLIC_WINDOW_POOL_WITNESS_REQUIRED')
     if 'pool_witness_records' in online:
         first_records, last_records = online['pool_witness_records']
-        verify_pool_witness(target, chain, first_check, first_records)
-        verify_pool_witness(target, chain, last_check, last_records)
+        witness_chain = dict(chain, rpc_urls=historical['rpc_urls']) if relayed else chain
+        verify_pool_witness(target, witness_chain, first_check, first_records)
+        verify_pool_witness(target, witness_chain, last_check, last_records)
     require(not require_swaps or 'swap_witness' in online, 'PUBLIC_WINDOW_SWAP_WITNESS_REQUIRED')
     ancestry = None
     if 'finalized_ancestry_head' in online:
@@ -1100,7 +1263,13 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest), 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_WITNESS')
         ancestry = directory / 'finalized-ancestry.ndjson', digest
     with tempfile.TemporaryDirectory(prefix='xone-public-evm-replay-') as workspace:
-        return replay_report(binary, Path(workspace), config, chain, online, ancestry=ancestry, parlia=parlia)
+        result = replay_report(binary, Path(workspace), config, chain, online, ancestry=ancestry, parlia=parlia)
+        if relayed:
+            result['historical_relay'] = historical
+        if quote_binary is not None:
+            require(op_stack, 'PUBLIC_WINDOW_ROUTER_REPLAY_SCOPE')
+            result['replayed_router'] = replay_op_stack_v2_router(quote_binary, target, config, online)
+        return result
 
 
 def main(argv=None):
@@ -1111,7 +1280,7 @@ def main(argv=None):
     parser.add_argument('--pool-protocol', help='select a pinned public pool by protocol on this chain')
     parser.add_argument('--commits', type=int, default=3, help='minimum consecutive commits after the baseline')
     parser.add_argument('--require-swaps', action='store_true',
-                        help='require public RPC logs matching a supported pinned Uniswap or Pancake pool')
+                        help='require public RPC logs matching journal facts for the pinned pool')
     parser.add_argument('--window-timeout', type=int, default=120, help='seconds to observe the owner after startup')
     parser.add_argument('--max-finalized-age-seconds', type=int,
                         help='override the development baseline age limit for this finalized capture and replay')
@@ -1134,9 +1303,9 @@ def main(argv=None):
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     parser.add_argument('--quote-binary', type=Path,
-                        help='check address-free quotes in both directions through a live Router')
+                        help='check address-free quotes through Router, or each retained OP Stack V2 block in replay')
     parser.add_argument('--quoter-rpc-urls', nargs=2, metavar=('FIRST', 'SECOND'),
-                        help='use two archival HTTPS QuoterV2 sources for the selected V3 quote window')
+                        help='use two HTTPS sources for the selected pool\'s original contract quotes')
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
@@ -1151,14 +1320,16 @@ def main(argv=None):
             parser.error(f'no pinned {args.pool_protocol} public pool on {args.chain}')
         target = dict(target, public_pool_probe=alternative)
     quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
-    if args.quote_binary is not None and (args.replay_directory is not None or
+    op_stack = OP_STACK_V2_PROBE_CHAINS.get(quote_scope[1]) == quote_scope[0]
+    if args.quote_binary is not None and (args.replay_directory is not None and not op_stack or
             quote_scope not in SWAP_WITNESSES and
             not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
-        parser.error('--quote-binary requires a live capture of a pinned V2 or V3 pool')
-    if args.quoter_rpc_urls is not None and (quote_scope[1] not in V3_PROBE_PROTOCOLS or quote_scope[0] not in V3_QUOTERS
-                                             or args.quote_binary is None
+        parser.error('--quote-binary requires a supported live window or a retained OP Stack V2 window')
+    contract_quotes = quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS or op_stack
+    if args.quoter_rpc_urls is not None and (not contract_quotes or args.quote_binary is None
+                                             or args.replay_directory is not None
                                              or not valid_quoter_sources(args.quoter_rpc_urls)):
-        parser.error('--quoter-rpc-urls requires a live V3 Router capture and two distinct HTTPS hosts')
+        parser.error('--quoter-rpc-urls requires a live contract quote capture and two distinct HTTPS hosts')
     parlia = None
     if args.parlia_headers is not None or args.parlia_anchor is not None:
         if (args.chain != 'bsc' or args.replay_directory is None or args.parlia_headers is None
@@ -1167,7 +1338,7 @@ def main(argv=None):
         parlia = args.parlia_headers.resolve(), args.parlia_anchor
     if args.require_swaps:
         if (target['chain_key'], target['public_pool_probe']['protocol']) not in SWAP_WITNESSES:
-            parser.error('--require-swaps requires a supported pinned Uniswap or Pancake pool')
+            parser.error('--require-swaps requires a supported pinned pool')
         if args.commits > MAX_SWAP_WINDOW_BLOCKS:
             parser.error(f'--require-swaps supports at most {MAX_SWAP_WINDOW_BLOCKS} commits')
     try:
@@ -1176,8 +1347,9 @@ def main(argv=None):
                                                     args.block_stage_workers, args.poll_interval_ms,
                                                     args.raw_evidence_max_mib, args.rpc_urls)):
                 parser.error('--replay-directory uses the retained capture configuration')
+            quote_binary = args.quote_binary.resolve() if args.quote_binary is not None else None
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
-                                     target, args.commits, args.require_swaps, parlia=parlia)
+                                     target, args.commits, args.require_swaps, parlia=parlia, quote_binary=quote_binary)
             print(json.dumps(result), flush=True)
             return 0
         node_rpc_url = avalanche_node_rpc(args.avalanche_node) if args.avalanche_node is not None else None
@@ -1223,12 +1395,19 @@ def main(argv=None):
             if quotes is not None:
                 online['quotes'] = quotes
                 protocol = chain['pools'][0]['protocol']
-                if protocol == 'pancake-v3' or args.quoter_rpc_urls is not None:
+                if protocol == 'pancake-v3' or protocol in OP_STACK_V2_PROBE_CHAINS or args.quoter_rpc_urls is not None:
                     block = last['reference']['block']
                     sources = args.quoter_rpc_urls or chain['rpc_urls']
                     require(valid_quoter_sources(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
+                    if protocol in OP_STACK_V2_PROBE_CHAINS:
+                        def capture_quotes(url):
+                            return capture_quote_observations(url, lambda read: op_stack_v2_quote_amounts(
+                                target, block, quotes, read))
+                    else:
+                        def capture_quotes(url):
+                            return capture_v3_quoter(target, block, url, bind_pool=True)
                     with ThreadPoolExecutor(max_workers=2) as workers:
-                        observations = workers.map(lambda url: capture_v3_quoter(target, block, url, bind_pool=True), sources)
+                        observations = workers.map(capture_quotes, sources)
                         online['quoter_observations'] = dict(zip(sources, observations))
                     online['quoter_rpc_urls'] = sources
                 elif protocol in V3_PROBE_PROTOCOLS:
