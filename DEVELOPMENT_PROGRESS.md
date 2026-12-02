@@ -230,6 +230,10 @@ Ethereum 的 `ethereum-v3-follow --restart-owner` 同样通过 Uniswap V2 单池
 
 BSC 的 `bsc-v3-follow --restart-owner` 已完成逐块双源报价参考读取。正常 Parser 在代次 4、journal 游标 6 恢复后，于高度 `136279233` 的区块准备阶段返回 `RPC_NETWORK`。整轮达到 450 秒时限，Pancake V2 的全窗口正常进程复验待补。本轮临时 Parser 和验收目录已清理。
 
+2026-12-02，固定块验收代理复用同一 RPC 来源的已预取批量回执，并按各自的请求 ID 返回完整批量响应。没有完整记录的批次继续交给原来源。两项定向回归在 Python 普通和优化模式均通过，另有 30 项连续窗口回归通过。Base 以 `slipstream-follow --restart-owner` 复跑，恢复后的三个块及初次同步共通过 16 份 Aerodrome V2 volatile 单池双向免地址报价。后继块 `48157127–48157128` 保持代次 4，journal 游标为 7、8。末块双向 ExactIn 输出 `17307893`、`5743071095411`，ExactOut 最小输入 `9999999946392119`、`9999`，均按最小单位计。原 Slipstream 单池和双向两跳报价检查同轮通过。
+
+BSC 以 `bsc-v3-follow --restart-owner` 复跑通过。Pancake V2 单池在初次同步、重启恢复及九个连续子块共通过 44 份双向免地址 ExactIn 和 ExactOut。后继块 `136279228–136279236` 保持代次 4，journal 游标从 7 推进至 15。末块双向 ExactIn 输出 `18065431444906`、`5507787617783877556`，ExactOut 最小输入 `9999999999999638`、`10000000000000000`，均按最小单位计。Pancake V3 单池和两跳检查同轮通过。两次复跑使用同一新构建的 Go Parser 和本地 Router 二进制，临时 Parser、状态、日志和报告已删除。
+
 Ethereum 在主网块 `26514149` 动态发现 Uniswap V3 WETH 池，并与 Uniswap V2 USDC/WETH 一起发布。Tenderly 和 dRPC 核对同块储备及 QuoterV2。双向两跳免地址 ExactIn 输出为 `44405304559479778283` 和 `1634`，对应 ExactOut 输入为 `1000` 和 `73010217178351191361`，全部按最小单位计。Ethereum 和 Polygon PoS 均验证了 Parser 停机撤回报价，并在同一状态库重启后以代次 4 恢复两池和四个两跳报价。限制一跳时，两种报价均返回 `NO_ROUTE`。6 项 Rust 路由回归和 28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Ethereum 在 `26514149` 恢复报价后继续处理真实后继块 `26514150`、`26514151`。Tenderly 与 dRPC 同时提供两块的正文和完整回执，并分别核对同块 V2 储备、V3 QuoterV2、中间金额及末跳金额。Router 在代次 4 依次发布 journal 游标 7、8。两个方向的两跳 ExactIn 输出从 `44220490619643088167`、`1641` 更新到 `30348472534581161741`、`2391`。对应 ExactOut 输入从 `1000`、`73017821727002089658` 更新到 `1000`、`73015180126645358873`。两块限制一跳时均返回 `NO_ROUTE`。以 `--case ethereum-v3-follow --restart-owner` 复验。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)

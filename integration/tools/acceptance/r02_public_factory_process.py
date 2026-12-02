@@ -581,8 +581,11 @@ def prefetch_receipts(case):
                         for row in capture_rpc_batch(endpoint, receipt_calls[start:start + 10])]
         require(all(row['blockHash'] == block['hash'] and row['transactionHash'] == tx
                     for tx, row in zip(txs, receipts, strict=True)), 'FACTORY_RECEIPT_CAPTURE_IDENTITY')
-        return {rpc_request_key(method, params): value
-                for (method, params), value in zip(block_calls + receipt_calls, [block, full] + receipts, strict=True)}
+        recorded = {rpc_request_key(method, params): value
+                    for (method, params), value in zip(block_calls + receipt_calls, [block, full] + receipts, strict=True)}
+        if bulk_receipts:
+            recorded[rpc_request_key('eth_getBlockReceipts', [block['hash']])] = receipts
+        return recorded
 
     def read_source(endpoint, bulk_receipts):
         identity_calls = [('eth_chainId', []), ('eth_getBlockByNumber', ['0x0', False])]
@@ -624,14 +627,16 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                 if (request['method'] == 'eth_getBlockByNumber'
                         and request['params'][0] in ('latest', 'safe', 'finalized')):
                     request['params'][0] = hex(height)
+            keys = [rpc_request_key(request['method'], request.get('params', [])) for request in requests]
             if len(requests) == 1 and requests[0]['method'] == 'eth_blockNumber':
-                payload = json.dumps(dict(jsonrpc='2.0', id=requests[0]['id'], result=hex(height))).encode()
+                replies = [dict(jsonrpc='2.0', id=requests[0]['id'], result=hex(height))]
                 status = 200
-            elif recorded is not None and not isinstance(query, list) and (
-                    key := rpc_request_key(query['method'], query['params'])) in recorded:
-                payload = json.dumps(dict(jsonrpc='2.0', id=query['id'], result=recorded[key])).encode()
+            elif recorded is not None and keys and all(key in recorded for key in keys):
+                replies = [dict(jsonrpc='2.0', id=request['id'], result=recorded[key])
+                           for request, key in zip(requests, keys, strict=True)]
                 status = 200
             else:
+                replies = None
                 upstream = subprocess.run(
                     ['curl', '-sS', '--max-time', '9', '--max-filesize', str(16 << 20),
                      '-H', 'content-type: application/json', '--data-binary', '@-', '--write-out', '%{http_code}', source],
@@ -662,7 +667,9 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                     if (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == query['id']
                             and 'error' not in reply and isinstance(reply.get('result'), str)
                             and reply['result'].startswith('0x')):
-                        recorded.setdefault(key, reply['result'])
+                        recorded.setdefault(keys[0], reply['result'])
+            if replies is not None:
+                payload = json.dumps(replies if isinstance(query, list) else replies[0]).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(payload)))
