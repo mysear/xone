@@ -20,6 +20,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -609,7 +610,7 @@ def live_quote_requests(sell, buy, hops):
     )
 
 
-def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
+def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False, on_first_quote=None):
     ids = {pool['id'] for pool in pools}
     mint_a, mint_b = pools[0]['token0'], pools[0]['token1']
     hops = 1
@@ -634,6 +635,9 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False):
             require(response['http_status'] == 200,
                     f'live-solana-quote-rejected:{request["kind"]}:{sell}:'
                     f'{response["http_status"]}:{str(response.get("body", response.get("error")))[:300]}')
+            if on_first_quote is not None:
+                on_first_quote()
+                on_first_quote = None
             quotes.append(response['body'])
         q_in, q_out = quotes
         require(all(q['estimateOnly'] and q['snapshotRef'] == snapshot for q in (q_in, q_out)),
@@ -1150,6 +1154,36 @@ def verify_live_history_restore(parser_url, token, archive_url, pages, qualified
             'before': before, 'after': after, 'withdrawn_quotes': withdrawn, 'recovered': recovered}
 
 
+def validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_pages):
+    require(offline_seconds >= 0, 'live-outage-duration')
+    if not offline_seconds:
+        return
+    require(not history_pages, 'live-outage-requires-paused-history')
+    def hostname(url):
+        return (urllib.parse.urlsplit(url).hostname or '').rstrip('.')
+
+    sources = {hostname(url) for url in (endpoint, fallback_endpoint) if url}
+    witness_host = hostname(witness_endpoint or '')
+    require(witness_host and witness_host not in sources, 'live-outage-requires-independent-witness')
+
+
+def live_outage_gap(previous, recovered, gaps, history):
+    old_slot, new_slot = (ref['block']['number_or_slot'] for ref in (previous, recovered))
+    require(recovered['canonical_epoch'] == previous['canonical_epoch']
+            and all(recovered[key] > previous[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
+            'live-outage-recovery-fence')
+    matching = [gap for gap in gaps if gap['reason'] == 'HEAD_FIRST_HISTORY_DECOUPLED'
+                and old_slot < gap['from'] <= gap['to'] == new_slot - 1]
+    require(len(matching) == 1, 'live-outage-missing-gap')
+    gap = matching[0]
+    queue = history.get('queue') or {}
+    require(history.get('max_worker_share') == 0 and queue.get('enabled') and queue.get('history_independent')
+            and not queue.get('revoked') and queue.get('records') == 0, 'live-outage-history-worked')
+    require(any(row['from'] <= gap['from'] and row['to'] >= gap['to']
+                for row in queue['missing_ranges']), 'live-outage-gap-not-in-queue')
+    return gap
+
+
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
@@ -1157,7 +1191,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    history_pages=0, history_endpoints=(), history_parallel_pages=1,
                    history_capacity_seconds=None, history_rpc_read_timeout_ms=None,
                    history_archive_max_bytes=None, history_capacity_backlog_slots=None,
-                   history_dedicated_rpc_pacing=False, verify_history_restore=False):
+                   history_dedicated_rpc_pacing=False, verify_history_restore=False, offline_seconds=0):
+    validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_pages)
     require(not verify_history_restore or history_pages, 'live-history-restore-requires-archives')
     require(history_parallel_pages == 1 or (
         history_pages and 2 <= history_parallel_pages <= MAX_HISTORY_PARALLEL_PAGES),
@@ -1190,6 +1225,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
     binaries = {'parser': parser_bin, 'router': router_bin}
     capacity_binaries = ({alias: capacity_binary(path) for alias, path in binaries.items()}
                          if history_capacity_seconds is not None else None)
+    outage_binaries = ({alias: capacity_binary(path) for alias, path in binaries.items()}
+                       if offline_seconds else None)
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
@@ -1244,6 +1281,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 checkpoint_store={'base_url': archive_url, 'allow_plaintext_development': True},
                 source_auth_tokens={archive_url: token},
             )
+        if offline_seconds:
+            configs['parser']['history'].update(enabled=True, max_worker_share=0.0)
         configs['router']['routing']['max_state_age_ms'] = 120000
         if cross_dex:
             configs['router']['routing']['max_hops'] = 2
@@ -1261,9 +1300,10 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
 
         def start(alias, processes=stack):
             log = processes.enter_context((root / (alias + '.log')).open('a'))
-            if capacity_binaries is not None:
-                require(capacity_binary(commands[alias][0]) == capacity_binaries[alias.removeprefix('cold-')],
-                        'live-history-capacity-binary-changed-before-start:' + alias)
+            measured = capacity_binaries or outage_binaries
+            if measured is not None:
+                require(capacity_binary(commands[alias][0]) == measured[alias.removeprefix('cold-')],
+                        'live-evidence-binary-changed-before-start:' + alias)
             child = subprocess.Popen(commands[alias], stdout=log, stderr=subprocess.STDOUT)
             processes.callback(stop, child)
             children[alias] = child
@@ -1279,14 +1319,29 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             return next((row for row in reply.get('body', {}).get('chains', [])
                          if row['chainKey'] == CHAIN), {})
 
-        def qualified(after=None, *, prefix='', writer_after=None):
+        def qualified(after=None, *, prefix='', writer_after=None, recovery_started=None):
             parser_alias, router_alias = prefix + 'parser', prefix + 'router'
             owner = 'http://' + configs[parser_alias]['api']['listen']
             address = 'http://' + configs[router_alias]['api']['listen']
             tracked = not prefix and source_evidence_bin is not None
             deadline = time.monotonic() + 75
+            timings = {}
+
+            def measure(key):
+                timings.setdefault(key, round((time.monotonic() - recovery_started) * 1000, 3))
+
             while time.monotonic() < deadline and all(
                     children[alias].poll() is None for alias in (parser_alias, router_alias)):
+                if recovery_started is not None:
+                    reply = read_http(f'{owner}/internal/chains/{CHAIN}/baseline', token)
+                    published = reply.get('body') or {}
+                    if reply['http_status'] == 200:
+                        ref = published['reference']
+                        if (ref['writer_epoch'] > writer_after
+                                and ref['canonical_epoch'] == after['canonical_epoch']
+                                and ref['block']['number_or_slot'] > after['block']['number_or_slot']
+                                and {pool['pool_id'] for pool in published['pools']} == expected.keys()):
+                            measure('first_qualified_baseline_ms')
                 chain = scope(address)
                 if chain.get('ready'):
                     available = {pool['poolId']: pool['protocol'] for pool in chain['pools'] if pool['available']}
@@ -1294,14 +1349,23 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                         snapshot = chain['snapshotRef']
                         if ((after is None or snapshot['block']['number_or_slot'] > after['block']['number_or_slot'])
                                 and (writer_after is None or snapshot['writer_epoch'] > writer_after)):
-                            if tracked or prefix:
-                                reply = read_http(f'{owner}/internal/chains/{CHAIN}/baseline', token)
-                                published = reply.get('body') or {}
+                            if tracked or prefix or recovery_started is not None:
+                                if recovery_started is None:
+                                    reply = read_http(f'{owner}/internal/chains/{CHAIN}/baseline', token)
+                                    published = reply.get('body') or {}
                                 if reply['http_status'] != 200 or published.get('reference') != snapshot:
                                     time.sleep(1)
                                     continue
-                            quotes = live_scope_quotes(address, token, snapshot, pools, cross_dex=cross_dex)
+                            if recovery_started is not None:
+                                measure('first_qualified_scope_ms')
+                            quotes = live_scope_quotes(
+                                address, token, snapshot, pools, cross_dex=cross_dex,
+                                on_first_quote=(lambda: measure('first_fast_quote_ms'))
+                                if recovery_started is not None else None,
+                            )
                             observed = {'snapshot': snapshot, 'pools': available, 'quotes': quotes}
+                            if recovery_started is not None:
+                                observed.update(timings=timings, history_gaps=published['history_gaps'])
                             if witness_endpoint:
                                 observed['block_witness'] = live_block_witness(snapshot, witness_endpoint)
                             if tracked and (
@@ -1434,6 +1498,48 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                     'live-parser-restart-fence')
             result['recovered'] = recovered
             latest = recovered
+        if offline_seconds:
+            previous = latest['snapshot']
+            stop(children['router'])
+            stop(children['parser'])
+            offline_started = time.monotonic()
+            stopped_at = int(time.time() * 1000)
+            print(json.dumps({'state': 'SERVICES_OFFLINE', 'planned_offline_seconds': offline_seconds,
+                              'all_services_stopped_at_unix_ms': stopped_at,
+                              'before_slot': previous['block']['number_or_slot']}), file=sys.stderr, flush=True)
+            while time.monotonic() - offline_started < offline_seconds:
+                time.sleep(max(0, offline_seconds - (time.monotonic() - offline_started)))
+            observed_offline_ms = int((time.monotonic() - offline_started) * 1000)
+            require(observed_offline_ms >= offline_seconds * 1000, 'live-outage-interval-too-short')
+            cold_path = root / 'outage-cold-router-state'
+            require(not cold_path.exists(), 'live-outage-router-state-already-exists')
+            configs['router']['state']['path'] = str(cold_path)
+            configure('router', router_bin)
+            start('router')
+            deadline = time.monotonic() + 20
+            while children['router'].poll() is None and time.monotonic() < deadline:
+                if read_http(router_url + '/health/live', token)['http_status'] == 200:
+                    break
+                time.sleep(0.05)
+            else:
+                raise VerificationError('live-outage-cold-router-did-not-start')
+            refused = withdrawn_quotes(latest['quotes'], 10)
+            recovery_started = time.monotonic()
+            start('parser')
+            recovered = qualified(after=previous, writer_after=previous['writer_epoch'],
+                                  recovery_started=recovery_started)
+            history = read_http(f'http://127.0.0.1:{parser_port}/internal/chains/{CHAIN}/history-status', token)
+            require(history['http_status'] == 200, 'live-outage-history-status')
+            gap = live_outage_gap(previous, recovered['snapshot'], recovered.pop('history_gaps'), history['body'])
+            require(outage_binaries == {alias: capacity_binary(path) for alias, path in binaries.items()},
+                    'live-outage-binary-changed-during-run')
+            result['outage'] = {
+                'passed': True, 'planned_offline_seconds': offline_seconds, 'observed_offline_ms': observed_offline_ms,
+                'all_services_stopped_at_unix_ms': stopped_at, 'before_snapshot': previous,
+                'history_gap': gap, 'history_records': history['body']['queue']['records'],
+                'cold_quote_refusals': refused, 'recovered': recovered, 'executables': outage_binaries,
+            }
+            latest = recovered
         if browser_check:
             browser_input = dict(router=router_url, token=token, chain=CHAIN, pools=latest['pools'],
                                  markets=latest['quotes'], snapshot=latest['snapshot'],
@@ -1463,6 +1569,8 @@ def main():
     live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm', 'both'),
                       help='verify two-hop routing through Raydium CPMM with Orca, Raydium CLMM or both')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
+    live.add_argument('--offline-seconds', type=int, default=0,
+                      help='stop both services, then verify cold live recovery with history work paused')
     refresh = live.add_mutually_exclusive_group()
     refresh.add_argument('--verify-refresh', dest='refresh_count', action='store_const', const=2,
                          help='verify two finalized RPC refreshes without restarting')
@@ -1506,6 +1614,11 @@ def main():
     bank_inputs = {'bank_directory': (args.bank_directory or BANK_DIRECTORY).resolve(),
                    'catalog': (args.catalog or CATALOG).resolve()}
     if args.command == 'live-quote':
+        try:
+            validate_outage_options(args.endpoint, args.fallback_endpoint, args.witness_endpoint,
+                                    args.offline_seconds, args.history_pages)
+        except VerificationError as error:
+            live.error(str(error))
         if args.refresh_count < 0:
             live.error('--refresh-count must be non-negative')
         if args.advanced_clmm and args.cross_dex == 'orca':
@@ -1546,6 +1659,7 @@ def main():
                                     advanced_clmm=args.advanced_clmm, account_batch_size=args.account_batch_size,
                                     fallback_endpoint=args.fallback_endpoint, verify_rpc_failover=args.verify_rpc_failover,
                                     restart_parser=args.restart_parser,
+                                    offline_seconds=args.offline_seconds,
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check,
                                     history_pages=args.history_pages,
                                     history_endpoints=args.history_endpoint,

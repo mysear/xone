@@ -7077,6 +7077,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 主网双进程停机恢复计时（2026-12-03，P0-1）
+
+正常主网验收新增 `live-quote --offline-seconds`。Parser 和 Router 都退出后开始单调时钟计时，期满先用空状态启动 Router，核对 FAST 报价因链未就绪返回 `503 CHAIN_NOT_READY`。随后保留 Parser 原状态启动，测量首个合格基线、首个 Router 合格范围和首笔 FAST。验收要求 writer、在线代次和 journal 序号推进，canonical epoch 保持一致。历史 worker 配额为零，停机缺口必须仍在队列，历史记录必须为零。不同主机的见证 RPC 核对停机前后 finalized 块。两次进程启动和报告生成前均核对二进制摘要。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [运行说明](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网停机恢复)
+
+QuickNode 在线与 Solana 官方 RPC 见证的第二轮主网烟测实际同时停机 60,007 毫秒，从槽位 `476737366` 恢复到 `476737667`。writer、在线代次和 journal 序号均从 1 推至 2，canonical epoch 为 1。保留 `476737367–476737666` 的 300 槽缺口。启动 Parser 后 4,120.016 毫秒观察到首个合格基线，4,121.840 毫秒观察到合格报价范围，4,125.119 毫秒收到首笔 FAST。停机前和恢复后各通过四份双向两跳 ExactIn、ExactOut 报价，冷 Router 的四份请求均返回 503。首轮实际停机 60,001 毫秒，从 `476736987` 恢复到 `476737289`，首笔 FAST 用时 4,115.298 毫秒。
+
+Parser SHA-256 为 `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f`，Router 为 `8bfa38fd53dd5f320e103f5350c43bf4141cd9eb94e81a1d8d83cc38ea020770`。Python 验收 64 项通过、2 项跳过。当前范围覆盖真实主网短停机与 FAST，完整时长、可信 Bank 和 VERIFIED 继续验收。
+
+1 小时主网演练已于 2026-12-03 06:33:59（UTC+8）确认两个服务均已退出并开始实际计时，起始槽位为 `476737792`，最早恢复时间为同日 07:33:59（UTC+8）。运行时已核对两个单独保存的二进制摘要；进程、启动标记与最终结果保存在本机验收目录。目前尚待恢复阶段。 [运行记录](integration/artifacts/local/r04-solana-live-outage-3600s.ioqrh33t/run.json) · [停机标记](integration/artifacts/local/r04-solana-live-outage-3600s.ioqrh33t/status.log)
+
 ## Solana 长缺口冷启动与首笔报价（2026-12-03，P0-1）
 
 使用封存的 Raydium CPMM 池账户启动正式 Rust Parser 与 Router，确认停机前的基线和双向 FAST 报价，再同时关闭两服务。独立场景按 400 毫秒每槽构造三种槽位跨度，用同一池账户提供新固定锚点并更新时间及 Clock。恢复时保留 Parser 旧状态，Router 使用空状态目录，当前基线时效设为 120 秒，历史 worker 执行配额设为零。冷 Router 在 owner 恢复前均拒绝报价并返回 `503 CHAIN_NOT_READY`。 [验收入口](integration/tools/acceptance/r04_solana_head_first_recovery.py) · [复验用法](integration/README.md)

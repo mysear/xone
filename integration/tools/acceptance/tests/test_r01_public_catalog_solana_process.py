@@ -241,6 +241,48 @@ class LiveHistoryTests(unittest.TestCase):
             self.assertEqual(read.call_count, 3)
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
 
+    def test_live_outage_requires_an_independent_witness_and_paused_history(self):
+        for seconds, pages, witness, error in (
+            (-1, 0, 'https://witness.invalid', 'live-outage-duration'),
+            (60, 2, 'https://witness.invalid', 'live-outage-requires-paused-history'),
+            (60, 0, None, 'live-outage-requires-independent-witness'),
+            (60, 0, 'https://online.invalid/witness', 'live-outage-requires-independent-witness'),
+            (60, 0, 'https://online.invalid./witness', 'live-outage-requires-independent-witness'),
+            (60, 0, 'https://backup.invalid/witness', 'live-outage-requires-independent-witness'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(VerificationError, error):
+                process.validate_outage_options('https://online.invalid', 'https://backup.invalid',
+                                                witness, seconds, pages)
+
+    def test_live_outage_carries_cold_recovery_duration_from_cli(self):
+        with (
+            patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
+                                      '--offline-seconds', '3600', '--witness-endpoint', 'https://witness.invalid']),
+            patch.object(process, 'run_live_quote', return_value={'outage': {'passed': True}}) as run,
+            patch('builtins.print'),
+        ):
+            process.main()
+        self.assertEqual(run.call_args.kwargs['offline_seconds'], 3600)
+
+    def test_live_outage_preserves_the_pending_gap_across_a_new_generation(self):
+        before = {'block': {'number_or_slot': 100}, 'canonical_epoch': 1,
+                  'online_generation': 1, 'writer_epoch': 1, 'journal_seq': 4}
+        after = dict(before, block={'number_or_slot': 700}, online_generation=2, writer_epoch=2, journal_seq=5)
+        gap = {'from': 102, 'to': 699, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}
+        queue = {'enabled': True, 'history_independent': True, 'revoked': False,
+                 'records': 0, 'missing_ranges': [{'from': 100, 'to': 705}]}
+        history_status = {'max_worker_share': 0, 'queue': queue}
+        self.assertEqual(process.live_outage_gap(before, after, [gap], history_status), gap)
+        with self.assertRaisesRegex(VerificationError, 'live-outage-recovery-fence'):
+            process.live_outage_gap(before, dict(after, canonical_epoch=2), [gap], history_status)
+        with self.assertRaisesRegex(VerificationError, 'live-outage-missing-gap'):
+            process.live_outage_gap(before, after, [dict(gap, to=698)], history_status)
+        with self.assertRaisesRegex(VerificationError, 'live-outage-gap-not-in-queue'):
+            process.live_outage_gap(before, after, [gap],
+                                    dict(history_status, queue=dict(queue, missing_ranges=[])))
+        with self.assertRaisesRegex(VerificationError, 'live-outage-history-worked'):
+            process.live_outage_gap(before, after, [gap], dict(history_status, queue=dict(queue, records=1)))
+
     def test_dedicated_history_endpoint_cannot_witness_its_own_archive(self):
         with self.assertRaisesRegex(VerificationError, 'live-history-requires-independent-witness'):
             process.run_live_quote(
