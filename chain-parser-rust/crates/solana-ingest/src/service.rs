@@ -238,17 +238,16 @@ impl Parser {
             return Err(err("STREAM_RECOVERY_OWNS_CHAIN"));
         }
         self.recover_revocation(chain).await?;
-        let previous_finalized = if chain.confirmation_tag == "finalized" {
-            self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?
-                .previous()
-                .map(|reference| reference.block)
-        } else {
-            None
-        };
+        let previous = self.stores[&chain.key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .previous()
+            .map(|reference| reference.block);
+        let previous_finalized = previous
+            .as_ref()
+            .filter(|_| chain.confirmation_tag == "finalized");
         let admit = |snapshot: &Snapshot, parent_slot: Option<u64>| {
-            if let Some(previous) = &previous_finalized {
+            if let Some(previous) = previous_finalized {
                 let block = &snapshot.reference.block;
                 if block.number_or_slot < previous.number_or_slot {
                     return Err(err("FINALIZED_BASELINE_REGRESSION"));
@@ -275,7 +274,7 @@ impl Parser {
             }
             Ok(())
         };
-        let snapshot: Snapshot = if let Some(source) = &self.source {
+        let mut snapshot: Snapshot = if let Some(source) = &self.source {
             source(chain)?
         } else {
             let mut stop = self.stream_stop.subscribe();
@@ -289,7 +288,7 @@ impl Parser {
                     self.rpc.select_current_baseline(
                         chain,
                         self.source_wals.get(&chain.key),
-                        previous_finalized.as_ref(),
+                        previous_finalized,
                         Some(deadline),
                         admit,
                     ),
@@ -305,6 +304,22 @@ impl Parser {
             return Err(err("EMPTY_POOL_SCOPE"));
         }
         admit(&snapshot, None)?;
+        if let Some(old) = &previous {
+            let slot = snapshot.reference.block.number_or_slot;
+            if slot > old.number_or_slot.saturating_add(1) {
+                // A steady finalized RPC refresh rechecks the previous anchor.
+                let reason = if !startup && self.source.is_none() && previous_finalized.is_some() {
+                    "FINALIZED_RPC_HISTORY_GAP"
+                } else {
+                    "HEAD_FIRST_HISTORY_DECOUPLED"
+                };
+                snapshot.history_gaps.push(Gap {
+                    from: old.number_or_slot + 1,
+                    to: slot - 1,
+                    reason: reason.into(),
+                });
+            }
+        }
         self.commit_snapshot(chain, snapshot, startup, None).await?;
         Ok(())
     }
@@ -426,28 +441,6 @@ impl Parser {
                     && snapshot.reference.block.hash != old.block.hash
                 {
                     snapshot.reference.canonical_epoch += 1;
-                }
-                // The stream assembler has already classified gaps in a
-                // certified scope snapshot against the source's bank proofs.
-                if scope.is_none()
-                    && snapshot.reference.block.number_or_slot
-                        > old.block.number_or_slot.saturating_add(1)
-                {
-                    // A steady finalized RPC refresh rechecks the previous anchor.
-                    // Its skipped history interval can be queued in the existing epoch.
-                    let reason = if !startup
-                        && self.source.is_none()
-                        && chain.confirmation_tag == "finalized"
-                    {
-                        "FINALIZED_RPC_HISTORY_GAP"
-                    } else {
-                        "HEAD_FIRST_HISTORY_DECOUPLED"
-                    };
-                    snapshot.history_gaps.push(Gap {
-                        from: old.block.number_or_slot + 1,
-                        to: snapshot.reference.block.number_or_slot - 1,
-                        reason: reason.into(),
-                    });
                 }
             }
             self.validate_stream_publication(chain, &snapshot)?;

@@ -138,9 +138,9 @@ def stalled_owner_bootstrap():
             thread.join()
 
 
-def owner_cursor(base, token):
+def owner_cursor(base, token, *, chain='evm:31337', topic=TOPIC):
     request = urllib.request.Request(
-        base + '/internal/chains/evm:31337/bootstrap',
+        f'{base}/internal/chains/{chain}/bootstrap',
         headers={'Authorization': 'Bearer ' + token},
     )
     with urllib.request.urlopen(request, timeout=3) as response:
@@ -153,25 +153,25 @@ def owner_cursor(base, token):
         input=raw, capture_output=True, check=True,
     ).stdout.decode()
     cursor = re.search(r'^cursor \{\n  topic: "([^"]+)"\n  next_offset: ([0-9]+)\n\}', decoded, re.M)
-    require(cursor and cursor[1] == TOPIC, 'missing partition-zero owner cursor')
+    require(cursor and cursor[1] == topic, 'missing partition-zero owner cursor')
     return int(cursor[2])
 
-def topic_offset(infra, time_option):
+def topic_offset(infra, time_option, *, topic=TOPIC):
     output = infra.kafka_command([
         'kafka-get-offsets.sh', '--bootstrap-server', infra.broker,
-        '--topic', TOPIC, '--time', time_option,
+        '--topic', topic, '--time', time_option,
     ])
-    match = re.search(rf'^{re.escape(TOPIC)}:0:([0-9]+)$', output, re.M)
+    match = re.search(rf'^{re.escape(topic)}:0:([0-9]+)$', output, re.M)
     require(match, f'Kafka offset missing for {time_option}: {output}')
     return int(match[1])
 
-def expire_owner_cursor(infra, root, cursor):
-    low_before = topic_offset(infra, 'earliest')
-    end = topic_offset(infra, 'latest')
+def expire_owner_cursor(infra, root, cursor, *, topic=TOPIC):
+    low_before = topic_offset(infra, 'earliest', topic=topic)
+    end = topic_offset(infra, 'latest', topic=topic)
     require(low_before <= cursor < end, (low_before, cursor, end))
     offsets = root / 'retention-offsets.json'
     offsets.write_text(json.dumps({
-        'partitions': [{'topic': TOPIC, 'partition': 0, 'offset': end}],
+        'partitions': [{'topic': topic, 'partition': 0, 'offset': end}],
         'version': 1,
     }))
     path = str(offsets)
@@ -182,7 +182,7 @@ def expire_owner_cursor(infra, root, cursor):
         'kafka-delete-records.sh', '--bootstrap-server', infra.broker,
         '--offset-json-file', path,
     ])
-    low_after = topic_offset(infra, 'earliest')
+    low_after = topic_offset(infra, 'earliest', topic=topic)
     require(low_after == end and low_after > cursor, (cursor, low_after, end))
     return low_before, low_after
 

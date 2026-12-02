@@ -7077,6 +7077,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana PostgreSQL/Kafka 恢复发布历史缺口（2026-12-03，P0-1）
+
+实际 PostgreSQL/Kafka 进程首轮已从当前 owner 恢复报价，但新基线缺少长停机历史缺口。将缺口计算移入共用的 RPC 基线流程，保留 finalized 旧锚点复核以及稳态刷新的缺口原因。随后使用同一份基线写入本地 HTTP journal 或 PostgreSQL 租约保护的 Kafka 事务。 [Parser 实现](chain-parser-rust/crates/solana-ingest/src/service.rs) · [验收入口](integration/tools/acceptance/r04_solana_head_first_recovery.py)
+
+使用封存 Raydium CPMM 账户、实际 PostgreSQL 16 和 Kafka 4.2.0，分别验证相当于 1 小时、1 天、30 天的受控槽位跨度。三个场景均先停止 Parser 和 Router，再删除日志使最早可读游标从 0 升至 8，淘汰旧 owner 游标 3。空状态 Router 在 owner 不可用时拒绝四份双向 ExactIn 和 ExactOut 请求。重启后新 owner 游标均为 11，首笔 FAST 分别为 2,372.627、1,970.847、1,757.163 毫秒。12 份双向报价及 Chromium 显示均与新基线的缺口一致，历史记录仍为零。调试构建 Parser SHA-256 为 `d1d9e31a38a76d4e6248c0f08e4266f04ed60891ce4a320e89d2ce7d2f992adb`，Router 为 `a30a7241a7231609c9085255cad4f4106b435991f424947b87b7e874dd997ef8`。
+
+HTTP development journal 三个跨度复验、EVM Kafka 过期游标恢复并接续到下一块均通过。Rust 服务定向 40 项通过、3 项可选测试未运行，Clippy 与格式校验通过。Python Solana 定向 67 项通过、2 项跳过，基础设施测试 2 项通过。前一版 `d931c33` 的全量 Python discovery 共 1,159 项，9 项失败、169 项错误、5 项跳过。尾部输出确认有缺失的 OP 参考产物，也有 Raydium 校验错误码与断言不符。总体全量验收仍未通过。
+
 ## 恢复报价披露快照历史缺口（2026-12-03，P0-1）
 
 免地址 ExactIn 和 ExactOut 在 `quality` 中返回当前快照记录的 `historyGaps`、`historyIndependent` 及排除池原因。ExactOut 保留图层已确认的排除原因，例如无可达流动性的 LFJ 池。前端在报价详情显示快照对应的槽位或区块范围。有缺口的快照推进到新代次后，报价按新快照披露，空缺口返回空列表。 [报价接口](dex-router/README.md#接口) · [HTTP 回归](dex-router/crates/quote-api/tests/exact_out.rs)
