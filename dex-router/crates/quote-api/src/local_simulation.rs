@@ -23,7 +23,7 @@ use xone_domain::{err, hash, Amount, Result};
 use xone_execution_plan::ExecutorIdentity;
 use xone_execution_plan::{
     ordered_v2::{self, SplitPlan},
-    Transaction,
+    BoundEvmExactOutExecution, BoundEvmExecution, Transaction,
 };
 use xone_simulation::{
     evm_fixture::{
@@ -91,6 +91,18 @@ impl Failure {
 pub(crate) enum Selection {
     ExactIn(Cached),
     ExactOut(ExactOutCached),
+}
+enum DirectBinding {
+    ExactIn(BoundEvmExecution),
+    ExactOut(BoundEvmExactOutExecution),
+}
+impl DirectBinding {
+    fn transaction(&self) -> (&Transaction, &str) {
+        match self {
+            Self::ExactIn(bound) => (&bound.transaction, &bound.binding_hash),
+            Self::ExactOut(bound) => (&bound.transaction, &bound.binding_hash),
+        }
+    }
 }
 impl From<Cached> for Selection {
     fn from(c: Cached) -> Self {
@@ -847,27 +859,31 @@ impl LocalSimulation {
         if let Some(split) = self.split_binding(cached, allowed)? {
             return Ok(split.bound.binding_hash);
         }
+        Ok(self
+            .direct_binding(cached, allowed)?
+            .transaction()
+            .1
+            .to_owned())
+    }
+
+    fn direct_binding(&self, cached: &Selection, allowed: &[String]) -> Result<DirectBinding> {
+        let executor = self
+            .bundle
+            .executor
+            .as_ref()
+            .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
         match cached {
-            Selection::ExactIn(c) => Ok(xone_execution_plan::bind_v2_execution(
+            Selection::ExactIn(c) => {
+                xone_execution_plan::bind_v2_execution(&c.plan, &c.view.pools, executor, allowed)
+                    .map(DirectBinding::ExactIn)
+            }
+            Selection::ExactOut(c) => xone_execution_plan::bind_v2_exact_out_execution(
                 &c.plan,
                 &c.view.pools,
-                self.bundle
-                    .executor
-                    .as_ref()
-                    .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?,
+                executor,
                 allowed,
-            )?
-            .binding_hash),
-            Selection::ExactOut(c) => Ok(xone_execution_plan::bind_v2_exact_out_execution(
-                &c.plan,
-                &c.view.pools,
-                self.bundle
-                    .executor
-                    .as_ref()
-                    .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?,
-                allowed,
-            )?
-            .binding_hash),
+            )
+            .map(DirectBinding::ExactOut),
         }
     }
 
@@ -1076,117 +1092,7 @@ impl LocalSimulation {
             .map_err(|_| Failure::new("SIMULATION_BUSY", "admission"))?;
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if Instant::now() >= deadline {
-                return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
-            }
-            let request = self.worker_request(
-                &config,
-                &cached,
-                None,
-                None,
-                None,
-                config.config.simulation.timeout_ms.min(60_000),
-            )?;
-            let (transaction, binding) = match (&request.bound, &request.exact_out_bound) {
-                (Some(b), None) => (&b.transaction, &b.binding_hash),
-                (None, Some(b)) => (&b.transaction, &b.binding_hash),
-                _ => return Err(Failure::new("SIMULATION_WORKER_BINDING", "build")),
-            };
-            let fork = self
-                .bundle
-                .fixture
-                .validate_historical_op_environment(cached.snapshot())
-                .map_err(|_| Failure::new("SIMULATION_ENVIRONMENT_MISMATCH", "build"))?;
-            let tx = &request.transaction_context;
-            let env = &request.fixture.execution_environment;
-            let caller = request
-                .fixture
-                .accounts
-                .iter()
-                .find(|a| a.address.eq_ignore_ascii_case(&transaction.from))
-                .filter(|a| a.exists)
-                .ok_or_else(|| Failure::new("SIMULATION_OBSERVATION_UNAVAILABLE", "build"))?;
-            let bytes = hex::decode(
-                transaction
-                    .data
-                    .strip_prefix("0x")
-                    .ok_or_else(|| Failure::new("SIMULATION_WORKER_BINDING", "build"))?,
-            )
-            .map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "build"))?;
-            let intrinsic = 21000u64
-                + bytes
-                    .iter()
-                    .map(|n| if *n == 0 { 4u64 } else { 16u64 })
-                    .sum::<u64>();
-            if tx.chain_id != env.chain_id
-                || tx.nonce != caller.nonce
-                || tx.gas_limit < intrinsic
-                || tx.gas_limit > self.budget.max_transaction_gas
-                || tx.gas_limit > env.gas_limit
-                || tx.gas_price < env.base_fee
-                || tx
-                    .max_priority_fee_per_gas
-                    .as_ref()
-                    .is_some_and(|tip| tip > &tx.gas_price)
-            {
-                return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
-            }
-            let mut rpc = json!({"from":transaction.from,"to":transaction.to,"data":transaction.data,
-                "value":format!("0x{:x}",transaction.value.0),"chainId":format!("0x{:x}",tx.chain_id),
-                "nonce":format!("0x{:x}",tx.nonce),"gas":format!("0x{:x}",tx.gas_limit)});
-            if let Some(tip) = &tx.max_priority_fee_per_gas {
-                rpc["type"] = "0x2".into();
-                rpc["maxFeePerGas"] = format!("0x{:x}", tx.gas_price.0).into();
-                rpc["maxPriorityFeePerGas"] = format!("0x{:x}", tip.0).into();
-                rpc["accessList"] = json!([]);
-            } else {
-                rpc["type"] = "0x0".into();
-                rpc["gasPrice"] = format!("0x{:x}", tx.gas_price.0).into();
-            }
-            if transaction.value != Amount::zero() {
-                return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
-            }
-            let attributes = self
-                .bundle
-                .op_attributes_calldata
-                .as_deref()
-                .ok_or_else(|| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
-            let attributes = xone_simulation::worker::historical_op_attributes(env, attributes)
-                .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
-            let max_signed_bytes =
-                xone_simulation::op_transaction::max_signed_zero_value_call_bytes(tx, bytes.len())
-                    .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
-            let reserve = xone_simulation::revm_backend::unsigned_op_fee_reserve(
-                fork,
-                env.timestamp,
-                tx,
-                &attributes,
-                max_signed_bytes,
-            )
-            .map_err(|_| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
-            let max_execution = &reserve.maximum_execution_fee_native;
-            if &caller.balance < max_execution {
-                return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
-            }
-            let mut fee_reserve = serde_json::to_value(&reserve)
-                .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "fee_reserve"))?;
-            fee_reserve["scope"] = "UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS".into();
-            fee_reserve["bindingHash"] = binding.clone().into();
-            fee_reserve["sourceBalanceCoversUpperBound"] =
-                (caller.balance >= reserve.maximum_total_fee_native).into();
-            if Instant::now() >= deadline {
-                return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
-            }
-            Ok(
-                json!({"bindingHash":binding,"bundleHash":self.bundle_sha256,
-                "purpose":"LOCAL_HISTORICAL_OP_SIGNED_SIMULATION","authority":"PROVIDED_LOCAL_STATE",
-                "transaction":transaction,"transactionContext":tx,"rpcTransaction":rpc,
-                "sourceAnchor":self.bundle.fixture.state_anchor,"executionEnvironment":env,
-                "requiredSigners":[transaction.from],"requiresSignature":true,"signed":false,"submitted":false,
-                "ready":false,"blockers":["SIGNED_OP_CHAIN_COST_AND_FUNDING_VALIDATION_REQUIRED"],
-                "maximumExecutionReserveNative":max_execution,"preSignatureFeeReserve":fee_reserve,"completeChainFeeNative":Value::Null,
-                "chainFeeCompleteness":"AWAITING_SIGNED_ENVELOPE","verified":false}),
-            )
+            self.op_template(&config, &cached, deadline)
         });
         tokio::time::timeout_at(deadline.into(), task)
             .await
@@ -1194,15 +1100,134 @@ impl LocalSimulation {
             .map_err(|_| Failure::new("SIMULATION_PREPARE_FAILED", "build"))?
     }
 
-    fn worker_request(
+    pub(crate) fn op_template(
         &self,
         config: &ConfigSnapshot,
         cached: &Selection,
-        prepared: Option<WorkerPreparation>,
-        signed: Option<SignedOpRequest>,
-        shared_candidate: Option<&SharedCandidate>,
-        timeout_ms: u64,
-    ) -> std::result::Result<WorkerRequest, Failure> {
+        deadline: Instant,
+    ) -> std::result::Result<Value, Failure> {
+        if Instant::now() >= deadline {
+            return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
+        }
+        self.validate_price_identity(cached)?;
+        let bound = self
+            .direct_binding(cached, &config.config.simulation.allowed_targets)
+            .map_err(|e| Failure::new(&e.0, "binding"))?;
+        let (transaction, binding) = bound.transaction();
+        self.checked_genesis(config, cached)?;
+        let fixture = &self.bundle.fixture;
+        let fork = fixture
+            .validate_historical_op_environment(cached.snapshot())
+            .map_err(|_| Failure::new("SIMULATION_ENVIRONMENT_MISMATCH", "build"))?;
+        let tx = self
+            .wrap_model(cached, false)
+            .map_or(&self.bundle.transaction_context, |wrap| &wrap.swap_context);
+        let env = &fixture.execution_environment;
+        let caller = fixture
+            .accounts
+            .iter()
+            .find(|a| a.address.eq_ignore_ascii_case(&transaction.from))
+            .filter(|a| a.exists)
+            .ok_or_else(|| Failure::new("SIMULATION_OBSERVATION_UNAVAILABLE", "build"))?;
+        let bytes = hex::decode(
+            transaction
+                .data
+                .strip_prefix("0x")
+                .ok_or_else(|| Failure::new("SIMULATION_WORKER_BINDING", "build"))?,
+        )
+        .map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "build"))?;
+        let intrinsic = 21000u64
+            + bytes
+                .iter()
+                .map(|n| if *n == 0 { 4u64 } else { 16u64 })
+                .sum::<u64>();
+        if tx.chain_id != env.chain_id
+            || tx.nonce != caller.nonce
+            || tx.gas_limit < intrinsic
+            || tx.gas_limit > self.budget.max_transaction_gas
+            || tx.gas_limit > env.gas_limit
+            || tx.gas_price < env.base_fee
+            || tx
+                .max_priority_fee_per_gas
+                .as_ref()
+                .is_some_and(|tip| tip > &tx.gas_price)
+        {
+            return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
+        }
+        let mut rpc = json!({"from":transaction.from,"to":transaction.to,"data":transaction.data,
+                "value":format!("0x{:x}",transaction.value.0),"chainId":format!("0x{:x}",tx.chain_id),
+                "nonce":format!("0x{:x}",tx.nonce),"gas":format!("0x{:x}",tx.gas_limit)});
+        if let Some(tip) = &tx.max_priority_fee_per_gas {
+            rpc["type"] = "0x2".into();
+            rpc["maxFeePerGas"] = format!("0x{:x}", tx.gas_price.0).into();
+            rpc["maxPriorityFeePerGas"] = format!("0x{:x}", tip.0).into();
+            rpc["accessList"] = json!([]);
+        } else {
+            rpc["type"] = "0x0".into();
+            rpc["gasPrice"] = format!("0x{:x}", tx.gas_price.0).into();
+        }
+        if transaction.value != Amount::zero() {
+            return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
+        }
+        let attributes = self
+            .bundle
+            .op_attributes_calldata
+            .as_deref()
+            .ok_or_else(|| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
+        let attributes = xone_simulation::worker::historical_op_attributes(env, attributes)
+            .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
+        let max_signed_bytes =
+            xone_simulation::op_transaction::max_signed_zero_value_call_bytes(tx, bytes.len())
+                .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
+        let reserve = xone_simulation::revm_backend::unsigned_op_fee_reserve(
+            fork,
+            env.timestamp,
+            tx,
+            &attributes,
+            max_signed_bytes,
+        )
+        .map_err(|_| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
+        let max_execution = &reserve.maximum_execution_fee_native;
+        if &caller.balance < max_execution {
+            return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
+        }
+        let mut fee_reserve = serde_json::to_value(&reserve)
+            .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "fee_reserve"))?;
+        fee_reserve["scope"] = "UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS".into();
+        fee_reserve["bindingHash"] = binding.into();
+        fee_reserve["transactionTemplateHash"] = hash(&rpc)
+            .map_err(|e| Failure::new(&e.0, "fee_reserve"))?
+            .into();
+        fee_reserve["sourceBalanceCoversUpperBound"] =
+            (caller.balance >= reserve.maximum_total_fee_native).into();
+        let quoted =
+            &cached.response()["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"];
+        if !quoted.is_null()
+            && (quoted["preSignatureFeeReserve"] != fee_reserve
+                || quoted["bundleHash"] != self.bundle_sha256
+                || quoted["sourceAnchor"] != json!(self.bundle.fixture.state_anchor))
+        {
+            return Err(Failure::new(
+                "OP_FEE_RESERVE_BINDING_MISMATCH",
+                "fee_reserve",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
+        }
+        Ok(
+            json!({"bindingHash":binding,"bundleHash":self.bundle_sha256,
+                "purpose":"LOCAL_HISTORICAL_OP_SIGNED_SIMULATION","authority":"PROVIDED_LOCAL_STATE",
+                "transaction":transaction,"transactionContext":tx,"rpcTransaction":rpc,
+                "sourceAnchor":self.bundle.fixture.state_anchor,"executionEnvironment":env,
+                "requiredSigners":[transaction.from],"requiresSignature":true,"signed":false,"submitted":false,
+                "ready":false,"blockers":["SIGNED_OP_CHAIN_COST_AND_FUNDING_VALIDATION_REQUIRED"],
+                "maximumExecutionReserveNative":max_execution,"preSignatureFeeReserve":fee_reserve,"completeChainFeeNative":Value::Null,
+                "chainFeeCompleteness":"AWAITING_SIGNED_ENVELOPE","verified":false}),
+        )
+    }
+
+    fn validate_price_identity(&self, cached: &Selection) -> std::result::Result<(), Failure> {
         if let Some(expected) =
             cached.response()["quality"]["costRanking"]["priceBookHash"].as_str()
         {
@@ -1224,6 +1249,37 @@ impl LocalSimulation {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn checked_genesis<'a>(
+        &self,
+        config: &'a ConfigSnapshot,
+        cached: &Selection,
+    ) -> std::result::Result<&'a str, Failure> {
+        let genesis = &config
+            .config
+            .chains
+            .iter()
+            .find(|c| c.key == cached.context().chain_key)
+            .ok_or_else(|| Failure::new("SIMULATION_STATE_CHAIN_MISMATCH", "anchor"))?
+            .genesis_hash;
+        if !self.matches_snapshot(cached.snapshot(), genesis) {
+            return Err(Failure::new("SIMULATION_ANCHOR_MISMATCH", "anchor"));
+        }
+        Ok(genesis)
+    }
+
+    fn worker_request(
+        &self,
+        config: &ConfigSnapshot,
+        cached: &Selection,
+        prepared: Option<WorkerPreparation>,
+        signed: Option<SignedOpRequest>,
+        shared_candidate: Option<&SharedCandidate>,
+        timeout_ms: u64,
+    ) -> std::result::Result<WorkerRequest, Failure> {
+        self.validate_price_identity(cached)?;
         let allowed = &config.config.simulation.allowed_targets;
         let singleton = self
             .uses_singleton_cancun()
@@ -1275,57 +1331,15 @@ impl LocalSimulation {
                 }
                 (None, None)
             } else {
-                let executor = self
-                    .bundle
-                    .executor
-                    .as_ref()
-                    .ok_or_else(|| Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"))?;
-                match &cached {
-                    Selection::ExactIn(c) => (
-                        Some(
-                            xone_execution_plan::bind_v2_execution(
-                                &c.plan,
-                                &c.view.pools,
-                                executor,
-                                allowed,
-                            )
-                            .map_err(|e| Failure::new(&e.0, "binding"))?,
-                        ),
-                        None,
-                    ),
-                    Selection::ExactOut(c) => (
-                        None,
-                        Some(
-                            xone_execution_plan::bind_v2_exact_out_execution(
-                                &c.plan,
-                                &c.view.pools,
-                                executor,
-                                allowed,
-                            )
-                            .map_err(|e| Failure::new(&e.0, "binding"))?,
-                        ),
-                    ),
+                match self
+                    .direct_binding(cached, allowed)
+                    .map_err(|e| Failure::new(&e.0, "binding"))?
+                {
+                    DirectBinding::ExactIn(bound) => (Some(bound), None),
+                    DirectBinding::ExactOut(bound) => (None, Some(bound)),
                 }
             };
-        let genesis = config
-            .config
-            .chains
-            .iter()
-            .find(|c| c.key == cached.context().chain_key)
-            .ok_or_else(|| Failure::new("SIMULATION_STATE_CHAIN_MISMATCH", "anchor"))?
-            .genesis_hash
-            .clone();
-        let anchor = &self.bundle.fixture.state_anchor;
-        let block = &cached.snapshot().block;
-        if anchor.chain_key != block.chain_key
-            || anchor.genesis_hash != genesis
-            || anchor.block_number != block.number_or_slot
-            || anchor.block_hash != block.hash
-            || anchor.parent_hash != block.parent_hash
-            || anchor.timestamp.checked_mul(1000) != Some(block.timestamp_ms)
-        {
-            return Err(Failure::new("SIMULATION_ANCHOR_MISMATCH", "anchor"));
-        }
+        let genesis = self.checked_genesis(config, cached)?;
         let op_user = match (&self.bundle.op_attributes_calldata, signed) {
             (Some(attributes), Some(signed)) if prepared.is_none() => Some(WorkerOpUser {
                 transaction_hash: signed.transaction_hash,
@@ -1398,7 +1412,7 @@ impl LocalSimulation {
             transaction_context,
             prepared,
             budget: self.budget.clone(),
-            expected_genesis_hash: genesis,
+            expected_genesis_hash: genesis.into(),
             timeout_ms,
         };
         Ok(request)
@@ -3241,7 +3255,12 @@ mod tests {
             body::Body,
             http::{Request, StatusCode},
         };
+        use ring::signature::{Ed25519KeyPair, KeyPair};
         use tower::ServiceExt;
+        use xone_domain::native_valuation::{NativeValuationConfig, PricePolicy};
+        use xone_execution_preparation::native_valuation::{
+            signing_message, PriceAnchor, PriceBook, PriceObservation, PriceSignature, SignedPrice,
+        };
 
         let (bound, mut pools, rpc, original) = super::execution_source::fixture();
         let mut anchor = original["state_anchor"].clone();
@@ -3280,12 +3299,72 @@ mod tests {
             "op_attributes_calldata":format!("0x{}",hex::encode(&attributes))});
         let temporary = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(temporary.path(), serde_json::to_vec(&state).unwrap()).unwrap();
+        let price_file = tempfile::NamedTempFile::new().unwrap();
+        let signers = [
+            (
+                "fixture-a",
+                Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap(),
+            ),
+            (
+                "fixture-b",
+                Ed25519KeyPair::from_seed_unchecked(&[29; 32]).unwrap(),
+            ),
+        ];
+        let policy = PricePolicy {
+            source_id: "historical-op-fee-reserve-fixture".into(),
+            chain_key: chain.into(),
+            genesis_hash: rpc.genesis_hash.clone(),
+            token: bound.plan.context.buy_token.clone(),
+            signers: signers
+                .iter()
+                .map(|(id, signer)| ((*id).into(), hex::encode(signer.public_key())))
+                .collect(),
+            threshold: signers.len(),
+            max_age_ms: 10_000,
+            max_validity_ms: 10_000,
+            market_feed: None,
+        };
+        let observation = PriceObservation {
+            schema_version: 1,
+            publication_revision: 0,
+            policy_hash: policy.identity().unwrap(),
+            anchor: PriceAnchor {
+                chain_key: chain.into(),
+                genesis_hash: rpc.genesis_hash.clone(),
+                block_number: anchor["block_number"].as_u64().unwrap(),
+                block_hash: anchor["block_hash"].as_str().unwrap().into(),
+                parent_hash: anchor["parent_hash"].as_str().unwrap().into(),
+                timestamp_ms: timestamp * 1000,
+            },
+            token: policy.token.clone(),
+            token_atoms: "1".parse().unwrap(),
+            native_atoms: "1".parse().unwrap(),
+            observed_at_ms: timestamp * 1000,
+            valid_until_ms: timestamp * 1000 + 10_000,
+            market_feed: None,
+        };
+        let message = signing_message(&observation).unwrap();
+        let book = PriceBook {
+            schema_version: 1,
+            prices: vec![SignedPrice {
+                observation,
+                signatures: signers
+                    .iter()
+                    .map(|(id, signer)| PriceSignature {
+                        key_id: (*id).into(),
+                        signature: hex::encode(signer.sign(&message)),
+                    })
+                    .collect(),
+            }],
+        };
+        serde_json::to_writer(price_file.as_file(), &book).unwrap();
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         config.token = "historical-op-fee-reserve-test-token".into();
         config.config.chains.truncate(1);
         config.config.chains[0].key = chain.into();
         config.config.chains[0].genesis_hash = rpc.genesis_hash;
         config.config.routing.max_state_age_ms = 315_360_000_000;
+        config.config.routing.max_splits = 2;
         let simulation = &mut config.config.simulation;
         simulation.backend = "revm-fixture".into();
         simulation.rpc_url.clear();
@@ -3296,6 +3375,12 @@ mod tests {
         simulation.max_memory_bytes = 16 << 20;
         simulation.concurrency = 1;
         simulation.max_gas = 15_000_000;
+        simulation.candidate_cost_max_plans = 1;
+        simulation.native_valuation = Some(NativeValuationConfig {
+            observations_file: price_file.path().to_str().unwrap().into(),
+            publication_journal: None,
+            policies: vec![policy],
+        });
         let api = crate::Api::new(config).unwrap();
         let mut reference = bound.plan.snapshot.clone();
         reference.block.chain_key = chain.into();
@@ -3351,7 +3436,31 @@ mod tests {
             .unwrap();
             assert_eq!(status, StatusCode::OK, "{built}");
             let amounts = &built["preSignatureFeeReserve"];
+            let ranking = &quote["quality"]["costRanking"];
+            assert_eq!(ranking["costAdjustmentApplied"], false);
+            assert_eq!(ranking["simulationAttempts"], 0);
+            assert_eq!(
+                ranking["unavailableReasons"],
+                json!({"OP_SIGNED_ENVELOPE_REQUIRED":1})
+            );
+            let reserves = &ranking["preSignatureFeeReserves"];
+            assert_eq!(reserves["quoteViewId"], quote["quoteViewId"]);
+            assert_eq!(reserves["maxPlans"], 1);
+            assert_eq!(reserves["attemptedPlans"], 1);
+            assert_eq!(reserves["budgetExhausted"], false);
+            assert_eq!(reserves["unavailableReasons"], json!({}));
+            assert_eq!(
+                reserves["selected"],
+                reserves["byPlanHash"][ranking["selectedPlanHash"].as_str().unwrap()]
+            );
+            assert_eq!(reserves["selected"]["preSignatureFeeReserve"], *amounts);
+            assert_eq!(reserves["selected"]["bundleHash"], built["bundleHash"]);
+            assert_eq!(reserves["selected"]["sourceAnchor"], built["sourceAnchor"]);
             assert_eq!(amounts["bindingHash"], built["bindingHash"]);
+            assert_eq!(
+                amounts["transactionTemplateHash"],
+                hash(&built["rpcTransaction"]).unwrap()
+            );
             assert_eq!(
                 amounts["scope"],
                 "UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS"
@@ -3395,6 +3504,20 @@ mod tests {
             assert_eq!(built["ready"], false);
             assert!(built["completeChainFeeNative"].is_null());
         }
+        let mut cached = api.cache.lock().unwrap().values().next().unwrap().clone();
+        cached.response["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"]
+            ["preSignatureFeeReserve"]["transactionTemplateHash"] = "other-template".into();
+        let failure = api
+            .local_simulation
+            .as_ref()
+            .unwrap()
+            .op_template(
+                &api.config,
+                &Selection::from(cached),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, "OP_FEE_RESERVE_BINDING_MISMATCH");
     }
 
     #[tokio::test]

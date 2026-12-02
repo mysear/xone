@@ -24,9 +24,18 @@ def main(binary,sources,signer,modern,output,candidate_cost_max_plans=None):
         prefix,mode=row['id'].rsplit('-',1);book,config=books[prefix]
         audit_result(output/'execution'/prefix/mode,book,config,'priced')
         if candidate_cost_max_plans is not None:
-            q=json.loads((output/'execution'/prefix/mode/'quote.json').read_bytes())
+            directory=output/'execution'/prefix/mode
+            q=json.loads((directory/'quote.json').read_bytes())
+            built=json.loads((directory/'build.json').read_bytes())
             ranking=q['quality']['costRanking']
             require(ranking['costAdjustmentApplied'] is False and ranking['simulationAttempts']==0 and ranking['unavailableReasons']=={'OP_SIGNED_ENVELOPE_REQUIRED':1},'Unsigned OP candidate fabricated complete fee/ranking')
+            reserves=ranking['preSignatureFeeReserves']
+            require(reserves['attemptedPlans']==1 and not reserves['budgetExhausted'] and not reserves['unavailableReasons'],'Expected one unsigned candidate fee reserve')
+            selected=reserves['byPlanHash'][ranking['selectedPlanHash']]
+            require(selected==reserves['selected'] and selected['sourceAnchor']==built['sourceAnchor']
+                    and selected['bundleHash']==built['bundleHash']
+                    and selected['preSignatureFeeReserve']==built['preSignatureFeeReserve'],
+                    'Unsigned candidate fee reserve differs from the selected transaction template')
 
     report=dict(passed=True,actual_worker_executions=4,rejected_requests=24,sources_sha256=digest(Path(sources)),
         artifacts={str(p.relative_to(output)):digest(p) for p in sorted(output.rglob('*')) if p.is_file()},

@@ -20,6 +20,14 @@ use xone_execution_plan::{exact_out::ExactOutPlan, Context, Plan};
 use xone_optimizer::cost_scoring::{fee_adjusted_objective, CostRanking};
 use xone_state_replica::QuoteView;
 
+#[derive(Default)]
+struct OpFeeReserves {
+    attempts: usize,
+    exhausted: bool,
+    unavailable: BTreeMap<String, usize>,
+    by_plan: BTreeMap<String, Value>,
+}
+
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
     backend: Option<Arc<LocalSimulation>>,
@@ -30,6 +38,7 @@ pub(crate) struct Model {
     attempts: usize,
     unavailable: BTreeMap<String, usize>,
     evidence: BTreeMap<String, Value>,
+    op_fee_reserves: Option<OpFeeReserves>,
 }
 impl Model {
     pub(crate) fn new(
@@ -39,6 +48,10 @@ impl Model {
         cancelled: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Self {
+        let op_fee_reserves = backend
+            .as_ref()
+            .filter(|backend| backend.has_op_source())
+            .map(|_| OpFeeReserves::default());
         Self {
             config: api.config.clone(),
             backend,
@@ -49,6 +62,7 @@ impl Model {
             attempts: 0,
             unavailable: BTreeMap::new(),
             evidence: BTreeMap::new(),
+            op_fee_reserves,
         }
     }
     fn missing(&mut self, reason: &str) -> Result<Option<Amount>> {
@@ -106,9 +120,6 @@ impl Model {
         let Some(backend) = self.backend.clone() else {
             return self.missing("LOCAL_BACKEND_UNAVAILABLE");
         };
-        if backend.has_op_source() {
-            return self.missing("OP_SIGNED_ENVELOPE_REQUIRED");
-        }
         let genesis = &self
             .config
             .config
@@ -119,6 +130,41 @@ impl Model {
             .genesis_hash;
         if !backend.matches_snapshot(&self.view.reference, genesis) {
             return self.missing("LOCAL_SOURCE_MISMATCH");
+        }
+        let plan_hash = match &selection {
+            Selection::ExactIn(c) => &c.plan.plan_hash,
+            Selection::ExactOut(c) => &c.plan.plan_hash,
+        };
+        if let Some(reserves) = &mut self.op_fee_reserves {
+            if !reserves.by_plan.contains_key(plan_hash) {
+                if reserves.attempts >= self.config.config.simulation.candidate_cost_max_plans {
+                    reserves.exhausted = true;
+                } else {
+                    reserves.attempts += 1;
+                    match backend.op_template(&self.config, &selection, self.deadline) {
+                        Ok(template) => {
+                            reserves.by_plan.insert(
+                                plan_hash.clone(),
+                                json!({"input":input,"output":output,
+                                    "sourceAnchor":template["sourceAnchor"],
+                                    "bundleHash":template["bundleHash"],
+                                    "preSignatureFeeReserve":template["preSignatureFeeReserve"]}),
+                            );
+                        }
+                        Err(failure) => *reserves.unavailable.entry(failure.code).or_default() += 1,
+                    }
+                }
+            }
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(err("CANCELLED"));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
+            if !self.view.is_valid() {
+                return Err(err("STALE_VIEW"));
+            }
+            return self.missing("OP_SIGNED_ENVELOPE_REQUIRED");
         }
         let binding = match backend.candidate_binding(&self.config, &selection) {
             Ok(binding) => binding,
@@ -131,10 +177,7 @@ impl Model {
             return self.missing("MAX_SIMULATION_PLANS");
         }
         self.attempts += 1;
-        let plan_hash = match &selection {
-            Selection::ExactIn(c) => c.plan.plan_hash.clone(),
-            Selection::ExactOut(c) => c.plan.plan_hash.clone(),
-        };
+        let plan_hash = plan_hash.clone();
         let context = selection.context().clone();
         let execution_deadline = self.deadline.min(
             Instant::now()
@@ -178,6 +221,18 @@ impl Model {
             "simulationAttempts":self.attempts,"simulationBudgetExhausted":self.unavailable.contains_key("MAX_SIMULATION_PLANS"),"unavailableReasons":self.unavailable,
             "selectedPlanHash":selected_hash,"selectedExecution":self.evidence.get(selected_hash),
             "candidateExecutions":self.evidence});
+        if let Some(reserves) = self.op_fee_reserves {
+            value["preSignatureFeeReserves"] = json!({
+                "scope":"HISTORICAL_LOCAL_OP_UNSIGNED_CALL_TEMPLATES",
+                "quoteViewId":self.view.view_id,
+                "maxPlans":self.config.config.simulation.candidate_cost_max_plans,
+                "attemptedPlans":reserves.attempts,
+                "budgetExhausted":reserves.exhausted,
+                "unavailableReasons":reserves.unavailable,
+                "selected":reserves.by_plan.get(selected_hash),
+                "byPlanHash":reserves.by_plan,
+            });
+        }
         if self.evidence.values().any(|e| {
             matches!(
                 e["costs"]["scope"].as_str(),

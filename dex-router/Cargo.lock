@@ -3924,6 +3924,7 @@ dependencies = [
  "prost",
  "rdkafka",
  "reqwest",
+ "ring",
  "secp256k1",
  "serde",
  "serde_json",
