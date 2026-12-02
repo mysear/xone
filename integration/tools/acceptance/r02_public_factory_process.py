@@ -74,6 +74,11 @@ AVALANCHE_FACTORY = '0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad'
 AVALANCHE_CREATION = '0xd4c8000698e4051df7b50773c5e5ea7012ea935fbe4a7ec6c44509bab2d5d60a'
 LFJ_LIQUIDITY_BLOCK = 29155735
 LFJ_LIQUIDITY_HASH = '0x280da44631e42c808643ce14a6e3fef90571dc942ea5531219aa0debfd8ad24a'
+LFJ_SETTLED_WINDOW = (
+    (98608164, 98608172, '0xda8d0d6ffc7a3c56c02bbc5ccb6c28fbce53c673bc3dbb838052682d29bfde48'),
+    (98608170, 98608173, '0xd6d4f660a8c205ddb2a2b66975997124edd1932b8fe2909897f7eb7cf3daad36'),
+    (98608171, 98608174, '0x9cd0ab92770ae0fc04dcee000e3a88dad0559c22fa08155ebd2670aa2629f133'),
+)
 LFJ_POOL = dict(
     id='0xd446eb1660f766d533beceef890df7a69d26f7d1', protocol='lfj-lb-v21',
     token0='0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7', token1='0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e',
@@ -1270,35 +1275,77 @@ def check_lfj_quotes(router, token, case, references):
     return dict(exact_in=quotes, exact_out=check_exact_out(router, token, case, snapshot, orders))
 
 
-def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False):
+def lfj_window_swaps(endpoint, case, first):
+    topic = '0xad7d6f97abf51ce18e17a38f4d70e975be9c0708474987bb3e26ad21bd93ca70'
+    pool = LFJ_POOL['id']
+    logs = rpc(endpoint, 'eth_getLogs', [dict(address=pool, topics=[topic],
+                                             fromBlock=hex(first), toBlock=hex(case.quote_height))])
+    result = []
+    for log in logs:
+        require(log['address'] == pool and log['topics'][0] == topic and not log.get('removed', False),
+                'LFJ_WINDOW_LOG_SCOPE')
+        data = bytes.fromhex(log['data'][2:])
+        require(len(data) == 192, 'LFJ_WINDOW_LOG_LAYOUT')
+        amount = lambda start: int.from_bytes(data[start:start + 16], 'big')
+        block, tx, index = (int(log[key], 16) for key in ('blockNumber', 'transactionIndex', 'logIndex'))
+        result.append((block, dict(event_id=f"{case.chain}/{log['blockHash']}/{tx}/{index}",
+                                   tx_hash=log['transactionHash'], tx_index=tx, log_index=index, pool_id=pool,
+                                   token0=LFJ_POOL['token0'], token1=LFJ_POOL['token1'],
+                                   amount0_in=str(amount(48) + amount(176)), amount1_in=str(amount(32) + amount(160)),
+                                   amount0_out=str(amount(80)), amount1_out=str(amount(64)))))
+    return result
+
+
+def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False, settled=False):
     case = replace(CASES['avalanche'], new_pool=LFJ_POOL['id'])
-    pools = [dict(LFJ_POOL, lfj=dict(LFJ_POOL['lfj'], bin_read_multicall=True))
-             if os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1' else LFJ_POOL]
+    pools = [LFJ_POOL]
+    if settled or os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1':
+        pools[0] = dict(LFJ_POOL, lfj=dict(LFJ_POOL['lfj'], bin_read_multicall=True, bin_read_tree=settled))
     if mixed:
         case = replace(case,
                        sources=('https://avalanche-mainnet.gateway.tenderly.co', case.sources[1]),
                        quote_height=33000000, quote_hash='0xbb88edda33c3cbb82b5e6d48b844ccd20e8ce80d854bcc7cf41279ebe103765f',
                        static_pool=AVALANCHE_USDT_USDC)
         pools.append(case.static_pool)
+    elif settled:
+        height, _, block_hash = LFJ_SETTLED_WINDOW[0]
+        case = replace(case, sources=('https://api.avax.network/ext/bc/C/rpc',
+                                      'https://avalanche-c-chain-rpc.publicnode.com'),
+                       quote_height=height, quote_hash=block_hash)
     else:
         case = replace(case, quote_height=LFJ_LIQUIDITY_BLOCK, quote_hash=LFJ_LIQUIDITY_HASH)
-    witnesses = [lfj_reference(endpoint, case, mixed) for endpoint in case.sources]
-    require(all(values == witnesses[0] for values in witnesses), 'LFJ_REFERENCE_DISAGREEMENT')
+    quote_sources = (case.sources[0], 'https://avalanche-mainnet.gateway.tenderly.co') if settled else case.sources
+    reference = checked_reference(case, quote_sources, lambda block, endpoint: lfj_reference(endpoint, block, mixed))
     token = secrets.token_urlsafe(32)
     parser_port, router_port = free_port(), free_port()
     parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
     base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
-                genesis_hash=case.genesis, confirmation_tag='safe', auto_reorg_window=8)
+                genesis_hash=case.genesis, confirmation_tag='finalized' if settled else 'safe', auto_reorg_window=8)
     recorded = lfj_recorded_state(replay_path, case.quote_hash) if replay_path else None
+    recorded_sources = {case.sources[0]: recorded}
+    head = case.quote_height
+    if settled:
+        head = LFJ_SETTLED_WINDOW[0][1]
+        receipt_case = replace(case, probe_height=98608156, quote_height=LFJ_SETTLED_WINDOW[-1][1],
+                               prefetch_bulk_receipts=(False, True))
+        recorded_sources = prefetch_receipts(receipt_case)
     with ExitStack() as stack:
-        readers = [proxy(stack, endpoint, lambda: case.quote_height, recorded if i == 0 else None)
-                   for i, endpoint in enumerate(case.sources)]
+        readers = [proxy(stack, endpoint, lambda: head, recorded_sources.get(endpoint)) for endpoint in case.sources]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
         parser_cfg['journal'].update(poll_interval_ms=5000, request_timeout_ms=60000)
         parser_cfg['chains'] = [dict(base, rpc_urls=readers, pools=pools)]
+        if settled:
+            parser_cfg['chains'][0].update(
+                block_integrity='known-evm-native-commitments-v2', lfj_v21_journal=True, receipts_mode='per-tx',
+                native_proof=dict(max_bytes=64 << 20, max_headers=64, max_window_blocks=16,
+                                  max_transactions=4096, max_lookahead=32),
+                rpc_retry=dict(max_attempts=4, base_backoff_ms=250, max_backoff_ms=1200, attempt_timeout_ms=7000),
+            )
+        started = time.monotonic()
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         wait(owner, parser + '/health/ready', token, lambda _: True, timeout=90)
+        startup_seconds = round(time.monotonic() - started, 3)
         router_cfg = config_for('dex-router', out / 'router', token, router_port)
         router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
         router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
@@ -1306,9 +1353,43 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         wait(router_process, router + '/v1/quote-options', token, lambda state:
              any(chain.get('ready') and chain['snapshotRef']['block']['hash'] == case.quote_hash
                  for chain in state.get('chains', [])), timeout=180)
-        quotes = check_lfj_quotes(router, token, case, witnesses[0])
+        quotes = check_lfj_quotes(router, token, case, reference)
         report = dict(block=case.quote_height, **quotes,
-                      quote_reference_source_count=len(witnesses), recorded_state_calls=len(recorded or {}))
+                      quote_reference_source_count=len(quote_sources), recorded_state_calls=len(recorded or {}))
+        if settled:
+            report.update(startup_seconds=startup_seconds, successors=[])
+            previous = quotes['exact_in'][0]['snapshotRef']
+            for execution, finalized, block_hash in LFJ_SETTLED_WINDOW[1:]:
+                successor = replace(case, quote_height=execution, quote_hash=block_hash)
+                first = previous['block']['number_or_slot'] + 1
+                reference = checked_reference(successor, quote_sources, lambda block, endpoint: lfj_reference(endpoint, block, False))
+                expected_swaps = checked_reference(successor, quote_sources,
+                                                   lambda block, endpoint: lfj_window_swaps(endpoint, block, first))
+                started = time.monotonic()
+                head = finalized
+                wait(router_process, router + '/v1/quote-options', token, lambda state:
+                     any(chain.get('ready') and chain['snapshotRef']['block']['hash'] == block_hash
+                         for chain in state.get('chains', [])), timeout=140)
+                ready_seconds = round(time.monotonic() - started, 3)
+                current_quotes = check_lfj_quotes(router, token, successor, reference)
+                current = current_quotes['exact_in'][0]['snapshotRef']
+                reply = read_http(f"{parser}/internal/chains/{case.chain}/journal?after={previous['journal_seq']}", token)
+                require(reply['status'] == 200 and len(reply['body']) == 1
+                        and reply['body'][0]['reference'] == current and current['journal_seq'] == previous['journal_seq'] + 1
+                        and current['online_generation'] == previous['online_generation'], 'LFJ_WINDOW_CURSOR')
+                record, = reply['body']
+                batch = record['normalized_facts']
+                pool, = record['pools']
+                require(pool['pool_id'] == LFJ_POOL['id'] and len(pool['lfj']['bins']) == 1209, 'LFJ_WINDOW_POOL')
+                require(batch['decoder_version'] == 'avalanche-lfj-v21-settled-swaps/1'
+                        and [b['block']['number_or_slot'] for b in batch['blocks']] == list(range(first, execution + 1))
+                        and [(b['block']['number_or_slot'], swap) for b in batch['blocks'] for swap in b['swaps']] == expected_swaps,
+                        'LFJ_WINDOW_FACTS')
+                if execution == LFJ_SETTLED_WINDOW[-1][0]:
+                    require([f['log_index'] for _, f in expected_swaps] == [36, 37, 38], 'LFJ_WINDOW_SWAP_BINS')
+                report['successors'].append(dict(snapshot=current, facts=batch, ready_seconds=ready_seconds,
+                                                 initialized_bins=len(pool['lfj']['bins']), **current_quotes))
+                previous = current
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
@@ -1708,7 +1789,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
 
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
-    lfj_cases = ('avalanche-lfj-quote', 'avalanche-lfj-v3')
+    lfj_cases = ('avalanche-lfj-quote', 'avalanche-lfj-v3', 'avalanche-lfj-settled-window')
     args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
@@ -1717,7 +1798,7 @@ if __name__ == '__main__':
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     args.add_argument('--lfj-rpc-replay', type=Path, help='replay fixed-block LFJ state calls captured by the Go acceptance test')
     opts = args.parse_args()
-    if opts.lfj_rpc_replay and opts.case not in lfj_cases:
+    if opts.lfj_rpc_replay and opts.case not in lfj_cases[:2]:
         args.error('--lfj-rpc-replay requires an Avalanche LFJ quote case')
     quote_sources = None
     if opts.case in ('bsc', 'bsc-v3'):
@@ -1751,7 +1832,7 @@ if __name__ == '__main__':
         router_binary = opts.router_bin and opts.router_bin.resolve()
         if opts.case in lfj_cases:
             run_lfj_quote(Path(output), parser_binary, router_binary, opts.lfj_rpc_replay,
-                          mixed=opts.case == 'avalanche-lfj-v3')
+                          mixed=opts.case == 'avalanche-lfj-v3', settled=opts.case == 'avalanche-lfj-settled-window')
         else:
             run(Path(output), parser_binary, router_binary, case, restart_owner=opts.restart_owner, quote_sources=quote_sources)
     print(f'Passed public factory process acceptance for {opts.case}')

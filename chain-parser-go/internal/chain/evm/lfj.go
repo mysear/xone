@@ -30,6 +30,9 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	if len(anchor) != 2 || anchor["blockHash"] != block.Hash || anchor["requireCanonical"] != true {
 		return fail("LFJ_FIXED_BLOCK_BINDING")
 	}
+	if v.BinReadTree && !v.SupportsBinTree(a.Chain.Key) {
+		return fail("LFJ_BIN_TREE_CONFIG")
+	}
 	runtime, e := a.verifyCode(ctx, p.ID, v.ExpectedCodeSHA256, anchor)
 	if e != nil {
 		return domain.Pool{}, e
@@ -57,14 +60,7 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	}
 	addressWord := func(address string) string { return strings.Repeat("0", 24) + address[2:] }
 	readSlot := func(index uint64) (domain.Amount, error) {
-		var text string
-		if e := a.Client.Call(ctx, "eth_getStorageAt", []any{p.ID, fmt.Sprintf("0x%x", index), anchor}, &text); e != nil {
-			return "", e
-		}
-		if len(text) != 66 || !strings.HasPrefix(text, "0x") {
-			return "", errors.New("LFJ_STORAGE_WORD")
-		}
-		raw, e := hex.DecodeString(text[2:])
+		raw, e := a.readLfjStorageWord(ctx, p.ID, fmt.Sprintf("0x%x", index), anchor)
 		if e != nil {
 			return "", e
 		}
@@ -191,7 +187,11 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 		}
 		multicall = &pinnedMulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: block.Number}
 	}
-	state.Bins, e = a.readLfjBins(ctx, p.ID, anchor, int(v.MaxBins), v.ParallelBinTraversal, multicall)
+	if v.BinReadTree {
+		state.Bins, e = a.readLfjIndexedBins(ctx, *multicall, int(v.MaxBins))
+	} else {
+		state.Bins, e = a.readLfjBins(ctx, p.ID, anchor, int(v.MaxBins), v.ParallelBinTraversal, multicall)
+	}
 	if e != nil {
 		return domain.Pool{}, e
 	}
@@ -217,6 +217,17 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	}
 	pool := domain.Pool{Lfj: state, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: domain.LfjProtocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: 0, FeeDenominator: 1000000000000000000, AdapterVersion: domain.LfjAdapter, TokenBehavior: "standard"}
 	return pool, pool.Validate()
+}
+
+func (a *Adapter) readLfjStorageWord(ctx context.Context, pool, slot string, anchor map[string]any) ([]byte, error) {
+	var text string
+	if err := a.Client.Call(ctx, "eth_getStorageAt", []any{pool, slot, anchor}, &text); err != nil {
+		return nil, err
+	}
+	if len(text) != 66 || !strings.HasPrefix(text, "0x") {
+		return nil, errors.New("LFJ_STORAGE_WORD")
+	}
+	return hex.DecodeString(text[2:])
 }
 
 func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[string]any, limit int, parallel bool, multicall *pinnedMulticallReader) ([]domain.LfjBin, error) {
@@ -252,15 +263,7 @@ func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[strin
 		if err != nil {
 			return domain.LfjBin{}, 0, 0, err
 		}
-		x, err := wordUint(values[1][:32], 128)
-		if err != nil {
-			return domain.LfjBin{}, 0, 0, err
-		}
-		y, err := wordUint(values[1][32:], 128)
-		if err != nil {
-			return domain.LfjBin{}, 0, 0, err
-		}
-		shares, err := wordUint(values[2], 256)
+		bin, err := lfjBinFromWords(uint32(id), values[1], values[2])
 		if err != nil {
 			return domain.LfjBin{}, 0, 0, err
 		}
@@ -272,8 +275,7 @@ func (a *Adapter) readLfjBins(ctx context.Context, pool string, anchor map[strin
 			}
 			next = link.Uint64()
 		}
-		return domain.LfjBin{ID: uint32(id), Reserve0: domain.Amount(x.String()), Reserve1: domain.Amount(y.String()),
-			TotalShares: domain.Amount(shares.String())}, reverse.Uint64(), next, nil
+		return bin, reverse.Uint64(), next, nil
 	}
 	readLink := func(requests context.Context, side, id uint64) (uint64, error) {
 		reply, err := a.stableCall(requests, pool, fmt.Sprintf("%s%064x%064x", nextSelector, side, id), anchor, 1)

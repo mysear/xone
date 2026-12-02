@@ -23,16 +23,32 @@ func TestLfjDiscoveryAcceptsVerifiedFactoryImplementations(t *testing.T) {
 			tokenY: "f493237b9d26fcb9d47fc3685d30e1e17c8302b5d84071394e77642cfa14cfcb",
 		}},
 	}
-	source.PoolImplementation = "0xee5a90098b270596ec35d637b30d908c862c86df"
-	source.PoolImplementationCodeSHA256 = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"
+	source.PoolImplementation = lfjV21AvalancheImplementation
+	source.PoolImplementationCodeSHA256 = lfjV21AvalancheImplementationDigest
 	if !source.validLfjDiscovery("evm:43114") {
 		t.Fatal("original implementation rejected")
+	}
+	source.Lfj.BinReadTree = true
+	if source.validLfjDiscovery("evm:43114") {
+		t.Fatal("indexed reads without multicall were admitted")
+	}
+	source.Lfj.BinReadMulticall = true
+	indexed, ok := source.LfjPool(poolID, tokenX, tokenY, 50)
+	if !source.validLfjDiscovery("evm:43114") || !ok || !indexed.Lfj.BinReadTree {
+		t.Fatal("indexed reads did not survive factory admission")
+	}
+	if indexed.validateLfj("evm:8453") {
+		t.Fatal("indexed Avalanche layout admitted on another chain")
 	}
 	source.PoolImplementation = "0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f"
 	if source.validLfjDiscovery("evm:43114") {
 		t.Fatal("old digest accepted for rotated implementation")
 	}
 	source.PoolImplementationCodeSHA256 = "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68"
+	if source.validLfjDiscovery("evm:43114") {
+		t.Fatal("indexed layout accepted on an unqualified implementation")
+	}
+	source.Lfj.BinReadTree = false
 	if !source.validLfjDiscovery("evm:43114") {
 		t.Fatal("rotated implementation rejected")
 	}

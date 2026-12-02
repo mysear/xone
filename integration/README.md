@@ -166,9 +166,14 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
   --case avalanche-lfj-follow --restart-owner \
   --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case avalanche-lfj-settled-window \
+  --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
 ```
 
 固定块回归比较双源原生承诺、第三源事件及 Go 历史回放，覆盖本块回执根和后继块提交的延迟回执根。工厂用例复验池准入、重启恢复、后继块的 LFJ journal 范围和同块双向 ExactIn、ExactOut。
+
+1209 档窗口以 `98608164` 为基线，依次验证以 `98608170` 和 `98608171` 结尾的结算提交。启用 `bin_read_tree` 时同时开启 `bin_read_multicall` 与 `parallel_bin_traversal`，配置要求 Avalanche LFJ V2.1 的已核验原始实现。区块及回执从 Avalanche 官方 RPC 和 PublicNode 预取，状态通过同块哈希读取。报价和 Swap 参考由 Avalanche 官方 RPC 与 Tenderly 分别核对。
 
 <a id="ethereum-uniswap-v3-swap-window"></a>
 

@@ -252,6 +252,8 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 `avalanche-lfj-follow --restart-owner` 由常规 Go Parser 和 Rust Router 验证另一处主网池。池准入后从 `32617461` 连续提交至 `32617508`，同为代次 2，游标 4–51。48 个提交均发布新 LFJ 事实范围，目标池在此段没有 Swap。注入流动性后通过同块报价。停机返回 `503 CHAIN_NOT_READY`，原目录重启后代次 4、游标 54 恢复两池，于 `32617509–32617510` 发布游标 55、56。末块 LFJ 单池双向 ExactIn 输出 `301828`、`329`，ExactOut 输入 `1000`、`99851`，并通过 Uniswap V3 单池及两协议混合两跳的双向同块比对。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+同轮为 Avalanche LFJ V2.1 的已核验实现增加 `bin_read_tree`。先读取固定块的三层价格档位图，再用固定代码的 Multicall 分批读取各档储备和总份额，核对边界、档位缺口、执行高度及全池储备守恒。主网 1209 档池在常规 Go Parser 中用 34.609 秒发布 `98608164` 基线。同代提交 `98608165–98608170` 六个执行块，再提交 `98608171`，游标为 1、2、3。两个后继快照的 Router 就绪耗时分别为 59.518 秒和 36.154 秒，公开 RPC 单次超时由有界重试处理。Avalanche 官方 RPC 与 Tenderly 核对三个已结算快照的 12 份双向 ExactIn、ExactOut 和末块三条逐档 Swap。末块双向 ExactIn 输出为 `887792` 和 `111744665712798301`，ExactOut 所需输入为 `99999946097417715` 和 `1000000`，金额均按最小单位计。 [复验命令](integration/README.md#avalanche-lfj-v21-swap)
+
 ### 首批链迭代目标
 
 固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)

@@ -8,10 +8,14 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+const lfjV21AvalancheImplementation = "0xee5a90098b270596ec35d637b30d908c862c86df"
+const lfjV21AvalancheImplementationDigest = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"
+
 type LfjDiscoveryConfig struct {
 	TokenCodeSHA256  map[string]string `json:"token_code_sha256"`
 	MaxBins          uint32            `json:"max_bins"`
 	BinReadMulticall bool              `json:"bin_read_multicall,omitempty"`
+	BinReadTree      bool              `json:"bin_read_tree,omitempty"`
 }
 
 func (s FactoryDeployment) validLfjDiscovery(chain string) bool {
@@ -24,14 +28,15 @@ func (s FactoryDeployment) validLfjDiscovery(chain string) bool {
 	}
 	var implementationDigest string
 	switch s.PoolImplementation {
-	case "0xee5a90098b270596ec35d637b30d908c862c86df":
-		implementationDigest = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"
+	case lfjV21AvalancheImplementation:
+		implementationDigest = lfjV21AvalancheImplementationDigest
 	case "0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f":
 		implementationDigest = "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68"
 	default:
 		return false
 	}
-	if s.PoolImplementationCodeSHA256 != implementationDigest {
+	if s.PoolImplementationCodeSHA256 != implementationDigest ||
+		d.BinReadTree && !lfjBinTreeSupported(chain, d.BinReadMulticall, s.PoolImplementation, s.PoolImplementationCodeSHA256) {
 		return false
 	}
 	for token, digest := range d.TokenCodeSHA256 {
@@ -65,6 +70,7 @@ func (s FactoryDeployment) LfjPool(id, tokenX, tokenY string, binStep uint32) (P
 			BinStep: binStep, TokenPolicy: "standard", MaxBins: d.MaxBins, MaxSteps: s.MaxSteps,
 			ParallelBinTraversal: true,
 			BinReadMulticall:     d.BinReadMulticall,
+			BinReadTree:          d.BinReadTree,
 		}}
 	return pool, pool.validateLfj("evm:43114")
 }
@@ -72,6 +78,7 @@ func (s FactoryDeployment) LfjPool(id, tokenX, tokenY string, binStep uint32) (P
 type LfjConfig struct {
 	ParallelBinTraversal             bool   `json:"parallel_bin_traversal,omitempty"`
 	BinReadMulticall                 bool   `json:"bin_read_multicall,omitempty"`
+	BinReadTree                      bool   `json:"bin_read_tree,omitempty"`
 	ExpectedCodeSHA256               string `json:"expected_code_sha256"`
 	ExpectedImplementation           string `json:"expected_implementation"`
 	ExpectedImplementationCodeSHA256 string `json:"expected_implementation_code_sha256"`
@@ -85,12 +92,24 @@ type LfjConfig struct {
 	MaxSteps                         uint32 `json:"max_steps"`
 }
 
+// The indexed reader uses the storage layout of this deployed implementation.
+func (v LfjConfig) SupportsBinTree(chain string) bool {
+	return lfjBinTreeSupported(chain, v.BinReadMulticall, v.ExpectedImplementation, v.ExpectedImplementationCodeSHA256)
+}
+
+func lfjBinTreeSupported(chain string, multicall bool, implementation, digest string) bool {
+	return chain == "evm:43114" && multicall && implementation == lfjV21AvalancheImplementation && digest == lfjV21AvalancheImplementationDigest
+}
+
 func (p PoolConfig) validateLfj(chain string) bool {
 	v := p.Lfj
 	if v == nil || p.Protocol != domain.LfjProtocol || !strings.HasPrefix(chain, "evm:") || domain.ValidateChain(chain) != nil || p.ProgramID != "" || len(p.Accounts) != 0 || p.FeeNumerator != 0 || p.FeeDenominator != 1000000000000000000 || v.TokenPolicy != "standard" || v.BinStep == 0 || v.BinStep > 65535 || v.MaxBins == 0 || v.MaxBins > 4096 || v.MaxSteps == 0 || v.MaxSteps > 8192 {
 		return false
 	}
 	if v.BinReadMulticall && (chain != "evm:43114" || !v.ParallelBinTraversal) {
+		return false
+	}
+	if v.BinReadTree && !v.SupportsBinTree(chain) {
 		return false
 	}
 	for _, present := range []bool{p.InfinityBin != nil, p.SlipstreamContext != nil || p.SingletonAdvanced != nil, p.MultiAsset != nil, p.Weighted != nil, p.RaydiumCLMM != nil, p.OrcaWhirlpool != nil, p.RaydiumCPMM != nil, p.SingletonCL != nil, p.Stable != nil, p.V2 != nil, p.V3 != nil} {
