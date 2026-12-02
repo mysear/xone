@@ -6,6 +6,28 @@ fn single_file_is_explicit_and_head_first() {
     assert!(!cfg.public_hash.is_empty());
 }
 #[test]
+fn solana_archive_limits_are_optional_and_bounded() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    let mut history = serde_json::to_value(&cfg.history).unwrap();
+    assert!(history.get("solana_archive_max_bytes").is_none());
+    assert!(history.get("solana_archive_max_pages").is_none());
+    history["solana_archive_max_bytes"] = (128u64 << 20).into();
+    history["solana_archive_max_pages"] = 8192.into();
+    cfg.history = serde_json::from_value(history).unwrap();
+    assert!(cfg.validate("chain-parser-rust").is_ok());
+    cfg.history.solana_archive_max_pages = Some(0);
+    assert!(cfg.validate("chain-parser-rust").is_err());
+    cfg.history.solana_archive_max_pages = Some(65_537);
+    assert!(cfg.validate("chain-parser-rust").is_err());
+    cfg.history.solana_archive_max_pages = None;
+    cfg.history.solana_archive_max_bytes = Some((4 << 30) + 1);
+    assert!(cfg.validate("chain-parser-rust").is_err());
+    cfg.history.solana_archive_max_bytes = Some(0);
+    assert!(cfg.validate("chain-parser-rust").is_err());
+}
+#[test]
 fn duplicate_alias_and_env_rejected() {
     for raw in ["a: 1\na: 2\n", "a: &x [1]\nb: *x\n", "a: ${HOME}\n"] {
         assert!(decode_document(raw.as_bytes()).is_err(), "{raw}");

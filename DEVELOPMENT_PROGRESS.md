@@ -6917,6 +6917,12 @@ PublicNode 在 8 秒在线刷新下提交了两个相邻页，覆盖 `476549561�
 
 PublicNode 在 8 秒刷新下记录读超时和页超限，页宽缩至 6、再缩至 3。随后提交三个相邻的三槽页，覆盖 `476551659–476551667`。重开 RocksDB 后核对页宽仍为 3，游标为 `476551668`，连续失败计数为 0。16 个在线代次共享同一历史 epoch，常规 Router 在首次快照 `476551659` 和补扫后的 `476552191` 通过 8 份双向免地址 ExactIn、ExactOut。QuickNode 独立复核后一个 finalized 锚。该窗口仍受 64 MiB 本地历史配额约束，长期追赶和原生历史 Bank 继续待验收。
 
+## Solana finalized 历史归档配额与续跑（2026-12-02，P0-1）
+
+Solana Parser 可配置本地归档的字节和页数上限，默认仍为 64 MiB 和 4,096 页。整页超过剩余字节预算时，从同一游标缩页，暂时的存储约束独立于 RPC 学到的页宽。单槽仍超限或页数用尽时记录 `QUOTA_PAUSED`，保留已存页和未完成游标。回归核对了缩页提交、保持原限额的重启、调高字节或页数上限后的续跑，以及旧领取凭证继续失效。118 项 Rust 检查通过，3 项独立环境用例按默认配置跳过。 [队列实现](chain-parser-rust/crates/solana-ingest/src/history_queue.rs) · [配置与运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+PublicNode 主网验收以 24 MiB 配额启动，触发 `HISTORY_REMAINING_BYTES` 后缩页，最终将 `476554080–476554086` 归入三页，共用 24,483,373 字节，停在尚未写入的 `476554087`。同一 RocksDB 用 52 MiB 配额重启后保留前三页，并从该槽提交第四页。常规 Router 在 `476554080` 和 `476554911` 共通过 8 份双向 ExactIn、ExactOut，QuickNode 复核恢复后的 finalized 锚。跨故障域长期归档及原生历史 Bank 仍待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

@@ -200,6 +200,8 @@ struct State {
     enabled: bool,
     #[serde(default)]
     page_slots_hint: Option<u64>,
+    #[serde(default)]
+    blocked_bytes_at: Option<u64>,
     jobs: BTreeMap<String, HistoryJob>,
     covered: Vec<Gap>,
     tail_from: u64,
@@ -268,6 +270,7 @@ fn validate_state(state: &State) -> Result<()> {
         || state.head.hash.is_empty()
         || state.head.parent_hash.is_empty()
         || state.tail_from > state.head.slot
+        || state.blocked_bytes_at == Some(0)
         || state
             .page_slots_hint
             .is_some_and(|width| !(1..=128).contains(&width))
@@ -600,6 +603,10 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             .as_ref()
             .filter(|_| same)
             .and_then(|s| s.page_slots_hint),
+        blocked_bytes_at: previous
+            .as_ref()
+            .filter(|_| same)
+            .and_then(|s| s.blocked_bytes_at),
         jobs: if same {
             previous.as_ref().unwrap().jobs.clone()
         } else {
@@ -832,12 +839,25 @@ impl HistoryQueue {
     pub fn claim(&self, now: u64) -> Result<Option<HistoryClaim>> {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
-        if !self.registration.enabled
-            || !s.enabled
-            || s.paused
-            || s.revoked
-            || s.last_error == "HISTORY_FACT_BUDGET"
+        if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
+            return Ok(None);
+        }
+        if s.dataset.genesis_hash != self.registration.genesis_hash
+            || s.dataset.source_fingerprint != self.registration.source_fingerprint
         {
+            return Err(err("HISTORY_DATASET_CHANGED"));
+        }
+        let limits = &self.registration.limits;
+        if s.records >= limits.max_records
+            || s.bytes >= limits.max_history_bytes
+            || s.blocked_bytes_at
+                .is_some_and(|limit| limits.max_history_bytes <= limit)
+        {
+            if s.last_error != "HISTORY_FACT_BUDGET" || s.source_status != "QUOTA_PAUSED" {
+                s.last_error = "HISTORY_FACT_BUDGET".into();
+                s.source_status = "QUOTA_PAUSED".into();
+                save(&mut db, &s, limits)?;
+            }
             return Ok(None);
         }
         if s.gap_sync_pending || s.tail_from < s.head.slot {
@@ -848,18 +868,21 @@ impl HistoryQueue {
                 s = self.state(&db)?;
             }
         }
-        if s.records >= self.registration.limits.max_records
-            || s.bytes >= self.registration.limits.max_history_bytes
-        {
-            s.last_error = "HISTORY_FACT_BUDGET".into();
-            s.source_status = "QUOTA_PAUSED".into();
-            save(&mut db, &s, &self.registration.limits)?;
-            return Ok(None);
-        }
-        if s.dataset.genesis_hash != self.registration.genesis_hash
-            || s.dataset.source_fingerprint != self.registration.source_fingerprint
-        {
-            return Err(err("HISTORY_DATASET_CHANGED"));
+        let resume = s.last_error == "HISTORY_FACT_BUDGET"
+            || s.source_status == "QUOTA_PAUSED"
+            || s.blocked_bytes_at.is_some();
+        if resume {
+            s.last_error.clear();
+            s.blocked_bytes_at = None;
+            s.source_status = "UNKNOWN".into();
+            for job in s.jobs.values_mut().filter(|job| {
+                job.phase != HistoryPhase::Running && job.last_error == "HISTORY_FACT_BUDGET"
+            }) {
+                job.phase = HistoryPhase::Pending;
+                job.due_ms = 0;
+                job.last_error.clear();
+                job.consecutive_failures = 0;
+            }
         }
         if s.session != db.scope_session {
             s.epoch = hash(&(&s.epoch, db.scope_session))?;
@@ -883,6 +906,9 @@ impl HistoryQueue {
             .min_by_key(|j| (j.next, j.from))
             .map(|j| j.id.clone());
         let Some(id) = id else {
+            if resume {
+                save(&mut db, &s, limits)?;
+            }
             return Ok(None);
         };
         let j = s.jobs.get_mut(&id).unwrap();
@@ -973,6 +999,7 @@ impl HistoryQueue {
                     | "HISTORY_PAGE_BUDGET"
                     | "HISTORY_SOURCE_DEADLINE"
                     | "HISTORY_HTTP_RATE_LIMIT"
+                    | "HISTORY_REMAINING_BYTES"
             ) {
             let reduced = width / 2;
             j.page_slots = Some(reduced);
@@ -990,13 +1017,21 @@ impl HistoryQueue {
         );
         j.last_error = reason.chars().take(128).collect();
         s.last_error = j.last_error.clone();
-        if let Some(reduced) = reduced {
+        if let Some(reduced) = reduced.filter(|_| reason != "HISTORY_REMAINING_BYTES") {
             s.page_slots_hint = Some(
                 s.page_slots_hint
                     .map_or(reduced, |width| width.min(reduced)),
             );
         }
-        s.source_status = "UNKNOWN_OR_UNAVAILABLE".into();
+        s.source_status = if reason == "HISTORY_FACT_BUDGET" {
+            if s.records < self.registration.limits.max_records {
+                s.blocked_bytes_at = Some(self.registration.limits.max_history_bytes);
+            }
+            "QUOTA_PAUSED"
+        } else {
+            "UNKNOWN_OR_UNAVAILABLE"
+        }
+        .into();
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn cancel(&self, c: &HistoryClaim, now: u64) -> Result<()> {
@@ -1075,12 +1110,18 @@ impl HistoryQueue {
             stored_bytes += encoded.len() as u64;
             batch.put(edge_key, encoded);
         }
-        if s.records >= self.registration.limits.max_records
-            || s.bytes
-                .checked_add(stored_bytes)
-                .is_none_or(|n| n > self.registration.limits.max_history_bytes)
-        {
+        if s.records >= self.registration.limits.max_records {
             return Err(err("HISTORY_FACT_BUDGET"));
+        }
+        if s.bytes
+            .checked_add(stored_bytes)
+            .is_none_or(|n| n > self.registration.limits.max_history_bytes)
+        {
+            return Err(err(if c.from < c.to {
+                "HISTORY_REMAINING_BYTES"
+            } else {
+                "HISTORY_FACT_BUDGET"
+            }));
         }
         let j = s.jobs.get_mut(&c.id).unwrap();
         let limit = self.registration.limits.page_slots;
@@ -1182,6 +1223,7 @@ mod state_tests {
             revoked: false,
             enabled: true,
             page_slots_hint: None,
+            blocked_bytes_at: None,
             jobs,
             covered: vec![],
             tail_from: 1,

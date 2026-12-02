@@ -841,6 +841,10 @@ impl HistoryRuntime {
         let mut queues = BTreeMap::new();
         let mut urls = BTreeMap::new();
         let mut limits = HistoryLimits::default();
+        limits.max_history_bytes = h
+            .solana_archive_max_bytes
+            .unwrap_or(limits.max_history_bytes);
+        limits.max_records = h.solana_archive_max_pages.unwrap_or(limits.max_records);
         limits.max_response_bytes = limits
             .max_response_bytes
             .min(config.config.journal.max_payload_bytes);

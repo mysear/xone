@@ -560,6 +560,7 @@ async fn wait_history(url: &str, predicate: impl Fn(&Value) -> bool) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_tonic_history_http_commits_facts_without_changing_online_reference() {
     let (mut h, source, server) = setup(15).await;
+    h.cfg.config.history.solana_archive_max_pages = Some(1);
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
@@ -572,7 +573,11 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
     wait(&parser, |s| s.phase == "LIVE").await;
     let (url, http) = api(&parser).await;
     let before: Value = baseline(&url).await.json().await.unwrap();
-    let state = wait_history(&url, |s| s["queue"]["records"] == 1).await;
+    let state = wait_history(&url, |s| {
+        s["queue"]["records"] == 1 && s["queue"]["source_status"] == "QUOTA_PAUSED"
+    })
+    .await;
+    assert_eq!(state["queue"]["limits"]["max_records"], 1);
     assert_eq!(state["queue"]["historical_accounts_complete"], false);
     assert_eq!(state["queue"]["jobs"][0]["phase"], "Complete");
     assert!(
@@ -679,6 +684,7 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
     let committed_range_requests = prior_range_requests();
     assert!(committed_range_requests > 0);
     source.head.store(101, Ordering::SeqCst);
+    h.cfg.config.history.solana_archive_max_pages = Some(2);
     let second = Parser::new(h.cfg.clone()).unwrap();
     second.start().await.unwrap();
     let c = h.connection().await;
@@ -687,6 +693,7 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
     wait(&second, |s| s.phase == "LIVE").await;
     let (url, http) = api(&second).await;
     let status = wait_history(&url, |s| s["queue"]["records"] == 2).await;
+    assert_eq!(status["queue"]["limits"]["max_records"], 2);
     assert_eq!(status["queue"]["covered_ranges"][0]["from"], 1);
     assert_eq!(status["queue"]["covered_ranges"][0]["to"], 100);
     assert_eq!(

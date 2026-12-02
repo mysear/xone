@@ -687,6 +687,7 @@ fn restart_cursor_lease_cancel_and_renew_are_persistent_and_fenced() {
 fn byte_quota_future_raw_identity_and_canonical_revision_reject_results() {
     let (path, db, q) = fixture(HistoryLimits {
         max_history_bytes: 1,
+        page_slots: 1,
         ..HistoryLimits::default()
     });
     baseline(
@@ -735,6 +736,114 @@ fn byte_quota_future_raw_identity_and_canonical_revision_reject_results() {
     assert!(q.status().unwrap().canonical_revision > claim.canonical_revision);
     assert!(db.lock().unwrap().current().is_some());
     drop(q);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn archive_quota_retries_wide_pages_and_resumes_after_a_larger_budget() {
+    let limits = HistoryLimits {
+        max_history_bytes: 8192,
+        page_slots: 2,
+        ..HistoryLimits::default()
+    };
+    let (path, db, q) = fixture(limits.clone());
+    let registration = |limits| {
+        HistoryRegistration::new(
+            "solana:localnet",
+            "localnet",
+            "http://127.0.0.1:1",
+            true,
+            limits,
+        )
+        .unwrap()
+    };
+    baseline(
+        &db,
+        1,
+        1,
+        "scope",
+        10,
+        vec![xone_domain::Gap {
+            from: 1,
+            to: 7,
+            reason: "gap".into(),
+        }],
+    );
+    let now = xone_observability::now_ms();
+    let first = q.claim(now).unwrap().unwrap();
+    q.complete(&first, empty_page(&first), now).unwrap();
+    let large_page = |claim| {
+        let mut page = empty_page(claim);
+        let raw = &mut page.raw[0].response;
+        raw.resize(raw.len() + 8192, b' ');
+        page
+    };
+    let wide = q.claim(now).unwrap().unwrap();
+    assert_eq!((wide.from, wide.to), (3, 4));
+    let reason = q.complete(&wide, large_page(&wide), now).unwrap_err().0;
+    assert_eq!(reason, "HISTORY_REMAINING_BYTES");
+    q.retry(&wide, now, &reason).unwrap();
+    let waiting = q.status().unwrap();
+    assert_eq!(waiting.records, 1);
+    assert_eq!(waiting.page_slots_hint, None);
+    let due = waiting.jobs[0].due_ms;
+    let narrower = q.claim(due).unwrap().unwrap();
+    assert_eq!((narrower.from, narrower.to), (3, 3));
+    q.complete(&narrower, empty_page(&narrower), due).unwrap();
+    let unfinished = q.claim(due).unwrap().unwrap();
+    assert_eq!((unfinished.from, unfinished.to), (4, 4));
+    let reason = q
+        .complete(&unfinished, large_page(&unfinished), due)
+        .unwrap_err()
+        .0;
+    assert_eq!(reason, "HISTORY_FACT_BUDGET");
+    q.retry(&unfinished, due, &reason).unwrap();
+    let paused = q.status().unwrap();
+    assert_eq!(paused.source_status, "QUOTA_PAUSED");
+    assert_eq!(paused.records, 2);
+    assert_eq!(paused.covered_ranges[0].to, 3);
+    assert!(paused.bytes < limits.max_history_bytes);
+    let old = q.pages(2).unwrap();
+    drop(q);
+    drop(db);
+
+    let db = Arc::new(Mutex::new(
+        Store::open(&path, "chain-parser-rust", 1).unwrap(),
+    ));
+    let unchanged = HistoryQueue::open(db.clone(), registration(limits.clone())).unwrap();
+    assert!(unchanged
+        .claim(due + limits.retry_max_ms)
+        .unwrap()
+        .is_none());
+    let enlarged = HistoryQueue::open(
+        db.clone(),
+        registration(HistoryLimits {
+            max_history_bytes: 64 << 10,
+            ..limits
+        }),
+    )
+    .unwrap();
+    let resumed = enlarged.claim(due).unwrap().unwrap();
+    assert_eq!((resumed.from, resumed.to), (4, 4));
+    assert_ne!(resumed.epoch, unfinished.epoch);
+    assert!(enlarged
+        .complete(&unfinished, large_page(&unfinished), due)
+        .is_err());
+    enlarged
+        .complete(&resumed, large_page(&resumed), due)
+        .unwrap();
+    let restored = enlarged.status().unwrap();
+    assert_eq!(restored.records, 3);
+    assert_eq!(restored.covered_ranges[0].to, 4);
+    assert_eq!(restored.source_status, "PUBLIC_FINALIZED_TRANSACTIONS_ONLY");
+    assert!(
+        serde_json::to_vec(&old).unwrap()
+            == serde_json::to_vec(&enlarged.pages(2).unwrap()).unwrap()
+    );
+
+    drop(enlarged);
+    drop(unchanged);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

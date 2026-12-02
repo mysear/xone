@@ -34,12 +34,18 @@ config_struct!(Startup {
     max_baseline_age_ms: u64,
     max_tail_blocks: u64
 });
-config_struct!(History {
-    enabled: bool,
-    namespace: String,
-    online_write_permission: bool,
-    max_worker_share: f64
-});
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    pub enabled: bool,
+    pub namespace: String,
+    pub online_write_permission: bool,
+    pub max_worker_share: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_archive_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_archive_max_pages: Option<u64>,
+}
 config_struct!(Logging {
     level: String,
     format: String,
@@ -886,6 +892,12 @@ impl Config {
             || h.online_write_permission
             || h.namespace != "history"
             || !(0.0..=0.25).contains(&h.max_worker_share)
+            || h.solana_archive_max_bytes.is_some_and(|bytes| {
+                expected != "chain-parser-rust" || !(1..=(4 << 30)).contains(&bytes)
+            })
+            || h.solana_archive_max_pages.is_some_and(|pages| {
+                expected != "chain-parser-rust" || !(1..=65_536).contains(&pages)
+            })
         {
             return Err(fail());
         }

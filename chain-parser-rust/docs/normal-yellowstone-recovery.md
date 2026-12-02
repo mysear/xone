@@ -129,6 +129,16 @@ oversized slot. The same source, finalized head, and global history quotas
 apply to all page widths. Stored transaction evidence carries
 `historical_accounts_complete: false`.
 
+The Solana parser accepts optional `history.solana_archive_max_bytes` and
+`history.solana_archive_max_pages` limits for its local history evidence.
+The defaults are 64 MiB and 4,096 pages. The supported ceilings are 4 GiB
+and 65,536 pages. A page that would exceed the remaining byte quota retries
+at a smaller width from the same slot. The source's learned width applies
+independently of this storage retry. When even one slot cannot fit or the
+page count is exhausted, the queue reports `QUOTA_PAUSED` and preserves the
+stored pages and cursor. Restarting with a larger applicable quota allows
+the queue to resume. Online readiness remains independent of the archive.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing
