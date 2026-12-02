@@ -431,6 +431,13 @@ async fn public_history_rpc(
         "getBlocks" => {
             let from = body["params"][0].as_u64().unwrap();
             let to = body["params"][1].as_u64().unwrap();
+            if mode == 23 && from == 129 {
+                s.pending
+                    .subscribe()
+                    .wait_for(|started| *started)
+                    .await
+                    .unwrap();
+            }
             let floor = s.first_available_block.load(Ordering::SeqCst);
             if mode == 19 && from < floor {
                 return (
@@ -450,7 +457,7 @@ async fn public_history_rpc(
                 json!([to + 1])
             } else if mode == 7 || (mode == 20 && from < floor) {
                 json!([])
-            } else if matches!(mode, 8 | 21) {
+            } else if matches!(mode, 8 | 21) || (mode == 23 && from < 98) {
                 json!([98, 99, 100])
             } else {
                 json!((from.max(98)..=to).collect::<Vec<_>>())
@@ -500,7 +507,7 @@ async fn public_history_rpc(
             } else {
                 let parent = if slot == 98 {
                     0
-                } else if (mode == 8 && slot == 150) || (mode == 21 && slot == 129) {
+                } else if (mode == 8 && slot == 150) || (matches!(mode, 21 | 23) && slot == 129) {
                     100
                 } else {
                     slot - 1
@@ -783,8 +790,14 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
 #[derive(Default)]
 struct ArchiveStore {
     manifest_writable: std::sync::atomic::AtomicBool,
+    manifest_gate: std::sync::Mutex<Option<ManifestGate>>,
     payload_puts: AtomicU64,
     objects: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+struct ManifestGate {
+    release: std::sync::Arc<tokio::sync::Semaphore>,
+    started: tokio::sync::watch::Sender<bool>,
 }
 
 async fn archive_object(
@@ -803,17 +816,24 @@ async fn archive_object(
     }
     assert!(matches!(file.as_str(), "page.json" | "manifest.json"));
     let key = format!("{digest}/{file}");
-    let mut objects = store.objects.lock().unwrap();
     if method == axum::http::Method::GET {
-        return match objects.get(&key) {
+        return match store.objects.lock().unwrap().get(&key) {
             Some(value) => (StatusCode::OK, value.clone()).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
     assert_eq!(headers["if-none-match"], "*");
-    if file == "manifest.json" && !store.manifest_writable.load(Ordering::SeqCst) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if file == "manifest.json" {
+        if !store.manifest_writable.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let gate = store.manifest_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.started.send_replace(true);
+            gate.release.acquire().await.unwrap().forget();
+        }
     }
+    let mut objects = store.objects.lock().unwrap();
     if objects.contains_key(&key) {
         return StatusCode::PRECONDITION_FAILED.into_response();
     }
@@ -824,39 +844,104 @@ async fn archive_object(
     StatusCode::CREATED.into_response()
 }
 
+async fn serve_history_archive(
+    cfg: &mut ConfigSnapshot,
+    store: std::sync::Arc<ArchiveStore>,
+    max_pages: u64,
+) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route(
+            "/solana-history/v1/{digest}/{file}",
+            axum::routing::get(archive_object).put(archive_object),
+        )
+        .with_state(store);
+    cfg.config.history.solana_archive_offload = true;
+    cfg.config.history.solana_archive_max_pages = Some(max_pages);
+    cfg.config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 5000;
+    cfg.config.journal.checkpoint_store = Some(
+        serde_json::from_value(json!({"base_url":address,"allow_plaintext_development":true}))
+            .unwrap(),
+    );
+    cfg.config
+        .journal
+        .source_auth_tokens
+        .insert(address, "local-history-object-test-token".into());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_commits_while_a_previous_page_waits_for_its_archive_manifest() {
+    use std::sync::Arc;
+
+    let (mut h, source, server) = setup(23).await;
+    source.head.store(130, Ordering::SeqCst);
+    h.cfg.config.journal.request_timeout_ms = 5_000;
+    let store = Arc::new(ArchiveStore::default());
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.manifest_gate.lock().unwrap() = Some(ManifestGate {
+        release: gate.clone(),
+        started: source.pending.clone(),
+    });
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 2).await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 130));
+    h.send_block(&c, 130, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let mut manifest_started = source.pending.subscribe();
+    let reached_manifest = tokio::time::timeout(
+        Duration::from_secs(3),
+        manifest_started.wait_for(|started| *started),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if !reached_manifest {
+        panic!(
+            "manifest did not reach the hold point: {}",
+            history_status(&url).await
+        );
+    }
+    let current: Value = baseline(&url).await.json().await.unwrap();
+    let state = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_history(&url, |s| s["queue"]["records"] == 2),
+    )
+    .await
+    .expect("the second page must commit before the held manifest is released");
+    assert_eq!(state["queue"]["archived_records"], 0);
+    assert_eq!(state["queue"]["local_records"], 2);
+    assert_eq!(state["queue"]["covered_ranges"][0]["to"], 129);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(store.objects.lock().unwrap().len(), 1);
+    gate.add_permits(1);
+    let archived = wait_history(&url, |s| s["queue"]["archived_records"] == 2).await;
+    assert_eq!(archived["queue"]["local_records"], 0);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
+    let after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(after["reference"], current["reference"]);
+    parser.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_resumes() {
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
     let (mut h, source, server) = setup(0).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
     let store = Arc::new(ArchiveStore::default());
-    let app = axum::Router::new()
-        .route(
-            "/solana-history/v1/{digest}/{file}",
-            axum::routing::get(archive_object).put(archive_object),
-        )
-        .with_state(store.clone());
-    let objects = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    h.cfg.config.history.solana_archive_offload = true;
-    h.cfg.config.history.solana_archive_max_pages = Some(1);
-    h.cfg
-        .config
-        .yellowstone
-        .get_mut("solana:localnet")
-        .unwrap()
-        .idle_timeout_ms = 5000;
-    h.cfg.config.journal.checkpoint_store = Some(
-        serde_json::from_value(json!({"base_url":address,"allow_plaintext_development":true}))
-            .unwrap(),
-    );
-    h.cfg
-        .config
-        .journal
-        .source_auth_tokens
-        .insert(address, "local-history-object-test-token".into());
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 1).await;
 
     let first = Parser::new(h.cfg.clone()).unwrap();
     first.start().await.unwrap();

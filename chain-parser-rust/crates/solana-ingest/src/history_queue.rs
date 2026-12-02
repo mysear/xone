@@ -10,6 +10,9 @@ use std::{
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
 const MAX_HISTORY_BATCH_BYTES: usize = 16 << 20;
+// An additional page can add two edges, each with two 32-byte block
+// identities in Base58, slot numbers, and JSON delimiters.
+const PAGE_BOUNDARY_RESERVE_BYTES: u64 = 512;
 const PAGE_PREFIX: &str = "history_replay/v1/";
 const ARCHIVE_PREFIX: &str = "history_archive/v1/";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -305,6 +308,7 @@ pub(crate) struct HistoryArchivePage {
     suffix: String,
     pub payload: Vec<u8>,
     pub manifest: HistoryArchiveManifest,
+    pub room_for_next_page: bool,
     edges: [history_runtime::HistoryEdge; 2],
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -897,7 +901,7 @@ impl HistoryQueue {
         Ok(s)
     }
 
-    fn lock_claim_write(&self, c: &HistoryClaim) -> Result<MutexGuard<'_, Store>> {
+    fn lock_history_operation(&self, lease_until_ms: Option<u64>) -> Result<MutexGuard<'_, Store>> {
         // Give a concurrent owner read a chance to finish without fetching
         // the same page again or waiting through a long online transaction.
         let wait = self.registration.limits.poll_ms.min(50);
@@ -907,7 +911,8 @@ impl HistoryQueue {
                 Err(e)
                     if e.0 == "HISTORY_OWNER_BUSY"
                         && std::time::Instant::now() < deadline
-                        && xone_observability::now_ms() < c.lease_until_ms =>
+                        && lease_until_ms
+                            .is_none_or(|lease| xone_observability::now_ms() < lease) =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -1232,11 +1237,20 @@ impl HistoryQueue {
     }
 
     pub(crate) fn archive_candidate(&self, now: u64) -> Result<Option<HistoryArchivePage>> {
-        let (suffix, payload) = {
-            let db = self.lock()?;
-            if read(&db)?.is_none_or(|state| state.paused || state.local_records() == 0) {
+        let (suffix, payload, room_for_next_page) = {
+            let db = self.lock_history_operation(None)?;
+            let Some(state) = read(&db)? else {
+                return Ok(None);
+            };
+            if state.paused || state.local_records() == 0 {
                 return Ok(None);
             }
+            let limits = &self.registration.limits;
+            let room_for_next_page = state.local_records() < limits.max_records
+                && state
+                    .bytes
+                    .checked_add(limits.max_batch_bytes as u64 + PAGE_BOUNDARY_RESERVE_BYTES)
+                    .is_some_and(|bytes| bytes <= limits.max_history_bytes);
             let mut iter = db.db.raw_iterator();
             iter.seek(PAGE_PREFIX.as_bytes());
             iter.status().map_err(|_| err("HISTORY_READ"))?;
@@ -1248,7 +1262,7 @@ impl HistoryQueue {
             if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
                 return Err(err("HISTORY_CORRUPT"));
             }
-            (suffix.to_owned(), raw.to_vec())
+            (suffix.to_owned(), raw.to_vec(), room_for_next_page)
         };
         let page: HistoryPage =
             serde_json::from_slice(&payload).map_err(|_| err("HISTORY_CORRUPT"))?;
@@ -1277,6 +1291,7 @@ impl HistoryQueue {
             suffix,
             payload,
             manifest,
+            room_for_next_page,
             edges,
         }))
     }
@@ -1292,7 +1307,7 @@ impl HistoryQueue {
         let bytes = serde_json::to_vec(receipt).map_err(|_| err("HISTORY_ENCODING"))?;
         let key = format!("{PAGE_PREFIX}{}", page.suffix);
         let receipt_key = format!("{ARCHIVE_PREFIX}{}", page.suffix);
-        let mut db = self.lock()?;
+        let mut db = self.lock_history_operation(None)?;
         let mut state = self.state(&db)?;
         if state.paused || state.local_records() == 0 {
             return Err(err("HISTORY_ARCHIVE_STALE"));
@@ -1576,7 +1591,7 @@ impl HistoryQueue {
         first_available: u64,
         now: u64,
     ) -> Result<()> {
-        let mut db = self.lock_claim_write(c)?;
+        let mut db = self.lock_history_operation(Some(c.lease_until_ms))?;
         let mut state = self.state(&db)?;
         let job = self.valid(&db, &mut state, c, now)?;
         if first_available <= c.from || first_available >= c.head.slot {
@@ -1641,7 +1656,7 @@ impl HistoryQueue {
             block.transactions = serde_json::Value::Null;
         }
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
-        let mut db = self.lock_claim_write(c)?;
+        let mut db = self.lock_history_operation(Some(c.lease_until_ms))?;
         let mut s = self.state(&db)?;
         self.valid(&db, &mut s, c, now)?;
         if bytes.len() > self.registration.limits.max_batch_bytes {

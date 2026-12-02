@@ -1405,22 +1405,14 @@ impl HistoryRuntime {
         &self,
         queue: &HistoryQueue,
         remote: &Remote,
+        page: HistoryArchivePage,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
-    ) -> Result<()> {
-        let reader = queue.clone();
-        let page = tokio::task::spawn_blocking(move || {
-            reader.archive_candidate(xone_observability::now_ms())
-        })
-        .await
-        .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        let Some(page) = page else {
-            return Ok(());
-        };
+    ) -> Result<bool> {
         let receipt = tokio::select! {
             biased;
-            _ = stop.changed() => return Ok(()),
-            _ = changes.changed() => return Ok(()),
+            _ = stop.changed() => return Ok(false),
+            _ = changes.changed() => return Ok(false),
             result = tokio::time::timeout(self.timeout, remote.archive_history(&page)) => {
                 result.map_err(|_| err("HISTORY_ARCHIVE_DEADLINE"))??
             }
@@ -1428,8 +1420,71 @@ impl HistoryRuntime {
         let owner = queue.clone();
         tokio::task::spawn_blocking(move || owner.finish_archive(&page, &receipt))
             .await
-            .map_err(|_| err("HISTORY_WORKER_JOIN"))?
+            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        Ok(true)
     }
+
+    async fn replay_one(
+        &self,
+        key: &str,
+        queue: &HistoryQueue,
+        stop: &mut watch::Receiver<bool>,
+        changes: &mut watch::Receiver<u64>,
+    ) -> Result<bool> {
+        let reader = queue.clone();
+        let claim = tokio::task::spawn_blocking(move || reader.claim(xone_observability::now_ms()))
+            .await
+            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        let Some(claim) = claim else {
+            return Ok(false);
+        };
+
+        let mut cancelled = false;
+        let source_started = tokio::time::Instant::now();
+        let deadline = source_started + self.timeout;
+        let mut outcome = tokio::select! {
+            biased;
+            _ = stop.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
+            _ = changes.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
+            result = self.read_history(key, &claim, deadline) => result,
+        };
+        if tokio::time::Instant::now() >= deadline {
+            outcome = Err(err("HISTORY_SOURCE_DEADLINE"));
+        }
+        if cancelled || self.closed.load(Ordering::SeqCst) {
+            self.settle(queue, &claim, true, "HISTORY_CANCELLED")
+                .await?;
+            return Ok(true);
+        }
+
+        let result = match outcome {
+            Ok(read) => {
+                let owner = queue.clone();
+                let job = claim.clone();
+                let source_has_headroom = source_started.elapsed() <= self.timeout / 2;
+                tokio::task::spawn_blocking(move || match read {
+                    HistoryRead::Page(page) => owner.complete_with_source_headroom(
+                        &job,
+                        *page,
+                        xone_observability::now_ms(),
+                        source_has_headroom,
+                    ),
+                    HistoryRead::RetentionFloor(floor) => {
+                        owner.defer_retention(&job, floor, xone_observability::now_ms())
+                    }
+                })
+                .await
+                .map_err(|_| err("HISTORY_WORKER_JOIN"))
+                .and_then(|result| result)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            let _ = self.settle(queue, &claim, false, &e.0).await;
+        }
+        result.map(|_| true)
+    }
+
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut scheduler = HistoryScheduler::new(self.share).unwrap();
         let mut changes = self.control.subscribe();
@@ -1455,100 +1510,93 @@ impl HistoryRuntime {
             let key = &keys[turn % keys.len()];
             turn = turn.wrapping_add(1);
             let started = Instant::now();
-            let q = self.queues[key].clone();
-            if let Some(remote) = self.archive.as_ref().filter(|_| {
+            let queue = &self.queues[key];
+            let remote = self.archive.as_ref().filter(|_| {
                 archive_retry_at
                     .get(key)
                     .is_none_or(|retry| started >= *retry)
-            }) {
-                let result = self.archive_one(&q, remote, &mut stop, &mut changes).await;
+            });
+            let candidate = if remote.is_some() {
+                let reader = queue.clone();
+                tokio::task::spawn_blocking(move || {
+                    reader.archive_candidate(xone_observability::now_ms())
+                })
+                .await
+                .map_err(|_| err("HISTORY_WORKER_JOIN"))
+                .and_then(|result| result)
+            } else {
+                Ok(None)
+            };
+            if *stop.borrow() || self.closed.load(Ordering::SeqCst) {
+                break;
+            }
+
+            // Choose an already durable page before claiming work. Only its
+            // remote transfer overlaps the next page's replay.
+            let wait_for_archive = candidate
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some_and(|page| !page.room_for_next_page);
+            let mut archive_stop = stop.clone();
+            let mut archive_changes = changes.clone();
+            let (archived, mut replayed) = tokio::join!(
+                async {
+                    match (remote, candidate?) {
+                        (Some(remote), Some(page)) => {
+                            self.archive_one(
+                                queue,
+                                remote,
+                                page,
+                                &mut archive_stop,
+                                &mut archive_changes,
+                            )
+                            .await
+                        }
+                        _ => Ok(false),
+                    }
+                },
+                async {
+                    if wait_for_archive {
+                        Ok(false)
+                    } else {
+                        self.replay_one(key, queue, &mut stop, &mut changes).await
+                    }
+                },
+            );
+            if remote.is_some() {
                 if let Ok(mut errors) = self.archive_errors.lock() {
-                    match result {
-                        Ok(()) => {
+                    match &archived {
+                        Ok(_) => {
                             errors.remove(key);
+                            archive_retry_at.remove(key);
                         }
                         Err(error) => {
-                            errors.insert(key.clone(), error.0);
+                            errors.insert(key.clone(), error.0.clone());
                             archive_retry_at
                                 .insert(key.clone(), Instant::now() + Duration::from_secs(1));
                         }
                     }
                 }
-                if *stop.borrow() || self.closed.load(Ordering::SeqCst) {
-                    break;
-                }
             }
-            let claim_q = q.clone();
-            let claim =
-                tokio::task::spawn_blocking(move || claim_q.claim(xone_observability::now_ms()))
-                    .await;
-            let claim = match claim {
-                Ok(Ok(Some(c))) => c,
-                Ok(Ok(None)) => {
-                    scheduler.finish(started, Instant::now());
-                    continue;
-                }
-                other => {
-                    scheduler.finish(started, Instant::now());
-                    if let Ok(mut s) = self.status.lock() {
-                        s.2 = match other {
-                            Ok(Err(e)) => e.0,
-                            _ => "HISTORY_WORKER_JOIN".into(),
-                        };
-                    }
-                    continue;
-                }
-            };
-            let mut cancelled = false;
-            let source_started = tokio::time::Instant::now();
-            let deadline = source_started + self.timeout;
-            let mut outcome = tokio::select! {
-                biased;
-                _ = stop.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
-                _ = changes.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
-                result = self.read_history(key, &claim, deadline) => result,
-            };
-            if tokio::time::Instant::now() >= deadline {
-                outcome = Err(err("HISTORY_SOURCE_DEADLINE"));
+            // A full local quota may have prevented a claim. Try once after
+            // the durable archive receipt frees capacity.
+            if (wait_for_archive || matches!(archived, Ok(true)))
+                && matches!(replayed, Ok(false))
+                && !*stop.borrow()
+                && !self.closed.load(Ordering::SeqCst)
+                && !changes.has_changed().unwrap_or(true)
+            {
+                replayed = self.replay_one(key, queue, &mut stop, &mut changes).await;
             }
-            let result = if cancelled || self.closed.load(Ordering::SeqCst) {
-                self.settle(&q, &claim, true, "HISTORY_CANCELLED").await
-            } else {
-                match outcome {
-                    Ok(read) => {
-                        let queue = q.clone();
-                        let job = claim.clone();
-                        let source_has_headroom = source_started.elapsed() <= self.timeout / 2;
-                        let result = tokio::task::spawn_blocking(move || match read {
-                            HistoryRead::Page(page) => queue.complete_with_source_headroom(
-                                &job,
-                                *page,
-                                xone_observability::now_ms(),
-                                source_has_headroom,
-                            ),
-                            HistoryRead::RetentionFloor(floor) => {
-                                queue.defer_retention(&job, floor, xone_observability::now_ms())
-                            }
-                        })
-                        .await
-                        .map_err(|_| err("HISTORY_WORKER_JOIN"))
-                        .and_then(|r| r);
-                        if let Err(e) = &result {
-                            let _ = self.settle(&q, &claim, false, &e.0).await;
-                        }
-                        result
-                    }
-                    Err(e) => {
-                        let _ = self.settle(&q, &claim, false, &e.0).await;
-                        Err(e)
-                    }
-                }
-            };
+
             scheduler.finish(started, Instant::now());
-            if let Ok(mut s) = self.status.lock() {
-                s.0 = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
-                s.1 = scheduler.cooldown.as_millis().min(u64::MAX as u128) as u64;
-                s.2 = result.err().map_or_else(String::new, |e| e.0);
+            if !matches!(replayed, Ok(false)) || matches!(archived, Ok(true)) {
+                if let Ok(mut s) = self.status.lock() {
+                    s.0 = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
+                    s.1 = scheduler.cooldown.as_millis().min(u64::MAX as u128) as u64;
+                    s.2 = replayed.err().map_or_else(String::new, |e| e.0);
+                }
             }
         }
     }

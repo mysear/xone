@@ -189,6 +189,14 @@ local page. The receipt, needed boundary records, and quota accounting
 commit in one RocksDB batch. Upload failures leave the local evidence available,
 and retrying across a restart reuses identical remote objects.
 
+A scheduler turn can transfer one durable archive page while replaying the
+next page. The overlap requires room for a full page and its two boundary
+records, under both the local count and byte limits. With less room, the
+worker waits for the archive attempt before claiming more work. A page still
+leaves RocksDB only after both remote objects pass readback verification and
+the receipt commits locally. The turn charges elapsed wall time from both
+operations to the existing history duty cycle.
+
 The history status reports total, local, and archived page counts, along
 with the dataset hash and any archive error. A local quota counts retained
 pages and the bytes of retained history evidence, including receipts and
