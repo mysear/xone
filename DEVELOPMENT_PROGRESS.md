@@ -7119,7 +7119,7 @@ QuickNode 在线、PublicNode 专用补扫及 Solana 官方 RPC 见证的两次�
 
 Python 验收回归 67 项通过、2 项跳过，覆盖缺口前的归档不足以通过门槛、在线回退和同快照报价漂移拒绝，以及忙态重读期间不重复执行已提交的暂停命令。真实长时间恢复、全缺口填补、持续追赶、可信 Bank 与 VERIFIED 仍待验收。
 
-24 小时主网演练已在 2026-12-03 06:45:11（UTC+8）确认 Parser 和 Router 同时停止，从槽 `476740933` 开始计时，最早恢复时间为次日 06:45:11（UTC+8）。该轮将先恢复报价，再启用历史补扫及独立归档见证。此前的 1 小时主网演练仍在计时。 [24 小时运行记录](integration/artifacts/local/r04-solana-live-outage-backfill-86400s.94yl6a3n/run.json) · [停机标记](integration/artifacts/local/r04-solana-live-outage-backfill-86400s.94yl6a3n/status.log)
+24 小时主网演练已在 2026-12-03 06:45:11（UTC+8）确认 Parser 和 Router 同时停止，从槽 `476740933` 开始计时，最早恢复时间为次日 06:45:11（UTC+8）。该轮将先恢复报价，再启用历史补扫及独立归档见证。 [24 小时运行记录](integration/artifacts/local/r04-solana-live-outage-backfill-86400s.94yl6a3n/run.json) · [停机标记](integration/artifacts/local/r04-solana-live-outage-backfill-86400s.94yl6a3n/status.log)
 
 ## Solana 主网双进程停机恢复计时（2026-12-03，P0-1）
 
@@ -7129,7 +7129,7 @@ QuickNode 在线与 Solana 官方 RPC 见证的第二轮主网烟测实际同时
 
 Parser SHA-256 为 `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f`，Router 为 `8bfa38fd53dd5f320e103f5350c43bf4141cd9eb94e81a1d8d83cc38ea020770`。Python 验收 64 项通过、2 项跳过。当前范围覆盖真实主网短停机与 FAST，完整时长、可信 Bank 和 VERIFIED 继续验收。
 
-1 小时主网演练已于 2026-12-03 06:33:59（UTC+8）确认两个服务均已退出并开始实际计时，起始槽位为 `476737792`，最早恢复时间为同日 07:33:59（UTC+8）。运行时已核对两个单独保存的二进制摘要；进程、启动标记与最终结果保存在本机验收目录。目前尚待恢复阶段。 [运行记录](integration/artifacts/local/r04-solana-live-outage-3600s.ioqrh33t/run.json) · [停机标记](integration/artifacts/local/r04-solana-live-outage-3600s.ioqrh33t/status.log)
+1 小时主网演练从 2026-12-03 06:33:59（UTC+8）开始，实际停机 3,600,012 毫秒。冷 Router 拒绝四份双向 ExactIn、ExactOut，均返回 503。启动 Parser 后 4,108.356 毫秒出现首个合格基线，4,110.153 毫秒观察到合格报价范围，4,113.435 毫秒取得首笔 FAST。从 `476737792` 恢复到独立 RPC 见证的 finalized 槽 `476754534`，复核四份双向两跳报价及缺口 `476737793–476754533`。writer、在线代次和 journal 序号均从 1 推进到 2，canonical epoch 保持 1，历史记录仍为零。最终报告的二进制摘要与停机前绑定一致。本轮覆盖冻结发布构建在 HTTP development journal 上的实际主网停机恢复。24 小时主网演练仍在计时。 [最终报告](integration/artifacts/local/r04-solana-live-outage-3600s.ioqrh33t/report.json) · [运行记录](integration/artifacts/local/r04-solana-live-outage-3600s.ioqrh33t/run.json)
 
 ## Solana 长缺口冷启动与首笔报价（2026-12-03，P0-1）
 
