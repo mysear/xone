@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新：2026-12-02。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新：2026-12-03。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -7064,6 +7064,18 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 以入库的主网槽位 `476473874` 原始 `getBlock` 回执做前后对照，原回执为 1,483,673 字节。四份回执的 Base64 JSON 共 7,913,073 字节。在优化构建中交错运行前后各 31 次，序列化中位数从 9.070 降到 8.718 毫秒，累计分配从 37,587,046 降到 17,333,342 字节。解码中位数从 4.340 降到 4.115 毫秒，累计分配从 13,847,848 降到 5,934,920 字节。单份旧数字数组的解码中位数从 54.903 降到 18.391 毫秒，累计分配从 137,363,659 降到 4,194,496 字节。这些数据覆盖本地编解码阶段。 [固定主网回执](chain-parser-rust/test/fixtures/solana/mainnet-get-block-v1-476473874.json.gz)
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+## Solana 历史首次枚举与持续容量验收（2026-12-03，P0-1）
+
+常规 Parser 将首次 `getBlocks` 枚举与三项开页锚点读取并行，单页最多仍为四个在途请求。只有创世哈希、finalized 水位和选定块头核验通过后，枚举结果才可用于后续边界及交易读取。结束锚点保留原核验顺序和归档格式。定向回归让锚点请求与首次枚举互相等待，旧版超时且覆盖为零，新版首次领取即连续提交 `1–128`。另有枚举先返回 HTTP 503、随后发现创世哈希错误的负例，保持原游标并拒绝后续边界及交易读取。 [Parser 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+主网复验新增 `--history-capacity-seconds`。样本窗口从存在积压且无预先完成的离散覆盖时开始。只有连续前缀在整个窗口保持落后、finalized 水位继续推进、且独立核对的连续归档推进量高于同期 finalized 增量时通过。容量报告分别给出已提交和已核对的速率，按两者满足门槛后的已核对净追赶速率估算清空剩余积压的时间。窗口不完整、已追平、finalized 停滞和速率不足各有独立失败状态。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+PublicNode 补扫、QuickNode 在线读取和 Solana 官方 RPC 独立核对的 90.973 秒主网窗口中，finalized 水位推进 417 槽，连续持久化 14 槽，独立核对 8 槽，速率分别为 4.584、0.154 和 0.088 槽每秒。三份连续归档覆盖 `476628930–476628937`，共 25,562,028 字节和 2,965 笔有序交易主签名。容量判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`，连续积压从 27 增至 430 槽，另有 2 个离散槽已覆盖。首、中、末共通过 12 份免地址双向两跳 ExactIn 和 ExactOut，所有样本均未观察到在线状态撤回。试跑生成报告后发现部分结果的命令行退出分支引用了未导入的 `sys`，已修正并增加 JSON 报告与退出码 1 的回归。持续追赶及原生历史 Bank 仍待验收。
+
+修正后复跑的 30.281 秒窗口，finalized 推进 137 槽，连续持久化 4 槽。独立核对 `476629819–476629820` 的归档与 1,056 笔有序交易主签名。在线 12 份报价通过，容量未通过，命令行输出 JSON 报告并以状态码 1 结束。
+
+Rust 定向回归 171 项通过、3 项独立环境用例跳过。Python 普通和优化模式各 49 项通过、2 项跳过，进度文档检查 17 项通过。Rust 格式和定向 Clippy 检查通过。
 
 ## Solana 历史补扫的双页领取与顺序提交（2026-12-02，P0-1）
 

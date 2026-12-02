@@ -1052,18 +1052,22 @@ impl PublicSource {
         Ok((vec![lookup, block], parent))
     }
 
+    async fn enumerate_range(&self, from: u64, to: u64) -> Result<RpcReceipt> {
+        self.receipt("getBlocks", json!([from,to,{"commitment":"finalized"}]))
+            .await
+    }
+
     async fn range_evidence(
         &self,
         c: &HistoryClaim,
         to: u64,
         head_parent: u64,
         expected_successor: Option<u64>,
+        listing: impl Future<Output = Result<RpcReceipt>>,
     ) -> Result<RangeEvidence> {
         let ((enumeration, enumerated), (successor, right_parent)) = tokio::try_join!(
             async {
-                let enumeration = self
-                    .receipt("getBlocks", json!([c.from,to,{"commitment":"finalized"}]))
-                    .await?;
+                let enumeration = listing.await?;
                 let enumerated = value(&enumeration)?;
                 Ok((enumeration, enumerated))
             },
@@ -1098,8 +1102,26 @@ impl PublicSource {
     ) -> Result<HistoryPage> {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
-        let (opening, head_parent) = self.head_receipts(c).await?;
-        let mut range = self.range_evidence(c, c.to, head_parent, None).await?;
+        let ((opening, head_parent), mut range) = {
+            let mut head = std::pin::pin!(self.head_receipts(c));
+            let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
+            // Start enumeration as the fourth opening request. Its result
+            // cannot select a fallback or start block reads before the head
+            // has been verified, even when the listing returns first.
+            let (anchor, early_listing) = tokio::select! {
+                result = &mut head => (result?, None),
+                result = &mut listing => (head.await?, Some(result)),
+            };
+            let range = self
+                .range_evidence(c, c.to, anchor.1, None, async {
+                    match early_listing {
+                        Some(result) => result,
+                        None => listing.await,
+                    }
+                })
+                .await?;
+            (anchor, range)
+        };
         // Prefix finalization needs an exact listing, its successor, and a
         // second head check. Keep time for those requests before reading bodies.
         let metadata_reserve = start.elapsed().max(deadline.duration_since(start) / 10);
@@ -1181,7 +1203,15 @@ impl PublicSource {
         let mut to = c.to;
         if let Some(&next) = range.slots.get(produced.len()) {
             to = next - 1;
-            let prefix = self.range_evidence(c, to, head_parent, Some(next)).await?;
+            let prefix = self
+                .range_evidence(
+                    c,
+                    to,
+                    head_parent,
+                    Some(next),
+                    self.enumerate_range(c.from, to),
+                )
+                .await?;
             if prefix.slots != range.slots[..produced.len()] {
                 return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
             }

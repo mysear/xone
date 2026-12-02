@@ -82,6 +82,11 @@ archives remain readable and can still anchor adjacent pages. This comparison
 checks consistency between RPC responses. Bank and transaction metadata
 authority still depend on the configured source.
 
+The initial slot enumeration shares the opening head round. Its result is
+held until genesis, finalized height, and the pinned header all pass. Only
+then can the worker read the successor and use the enumeration. The closing
+head round still follows range and transaction receipt collection.
+
 History fetches the full and signatures-only views for up to two slots per
 page wave, with at most four concurrent RPC requests per page. These requests
 share the page's decoded-response budget. Receipts are retained in slot order, and the

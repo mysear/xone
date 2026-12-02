@@ -416,6 +416,11 @@ async fn public_history_rpc(
         s.pending.send_replace(true);
     }
     if mode == 21 {
+        if method == "getBlocks"
+            || (reads_bound_head && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) == 0)
+        {
+            s.parallel_page_wave.wait().await;
+        }
         if reads_bound_head || matches!(method, "getGenesisHash" | "getSlot") {
             s.head_wave.wait().await;
         } else if matches!(method, "getBlocks" | "getBlocksWithLimit") {
@@ -431,6 +436,23 @@ async fn public_history_rpc(
     {
         s.boundary_wave.wait().await;
     }
+    if mode == 47 {
+        if method == "getBlocks" {
+            s.pending.send_replace(true);
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":503}})),
+            );
+        }
+        if method == "getGenesisHash" {
+            s.pending
+                .subscribe()
+                .wait_for(|listed| *listed)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let changed_closing_head =
         mode == 22 && reads_bound_head && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) > 0;
     if mode == 18 {
@@ -444,7 +466,7 @@ async fn public_history_rpc(
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
     let result = match method {
-        "getGenesisHash" => json!(if mode == 1 {
+        "getGenesisHash" => json!(if matches!(mode, 1 | 47) {
             blockhash(77)
         } else {
             s.genesis.clone()
@@ -753,7 +775,14 @@ async fn history_status(url: &str) -> Value {
         .unwrap()
 }
 async fn wait_history(url: &str, predicate: impl Fn(&Value) -> bool) -> Value {
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    wait_history_within(url, Duration::from_secs(5), predicate).await
+}
+async fn wait_history_within(
+    url: &str,
+    timeout: Duration,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    let result = tokio::time::timeout(timeout, async {
         loop {
             let status = history_status(url).await;
             if predicate(&status) {
@@ -1074,13 +1103,15 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     let (mut h, source, server) = setup(24).await;
     let store = Arc::new(ArchiveStore::default());
     let objects = serve_history_archive(&mut h.cfg, store.clone(), 1).await;
-    h.cfg.config.startup.max_baseline_age_ms = 15_000;
+    let baseline_window_ms = 15_000;
+    let archive_window = Duration::from_millis(baseline_window_ms);
+    h.cfg.config.startup.max_baseline_age_ms = baseline_window_ms;
     h.cfg
         .config
         .yellowstone
         .get_mut("solana:localnet")
         .unwrap()
-        .idle_timeout_ms = 15_000;
+        .idle_timeout_ms = baseline_window_ms;
 
     let first = Parser::new(h.cfg.clone()).unwrap();
     first.start().await.unwrap();
@@ -1089,7 +1120,8 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     h.send_block(&c, 100, true).await;
     wait(&first, |s| s.phase == "LIVE").await;
     let (url, http) = api(&first).await;
-    let blocked = wait_history(&url, |s| {
+    // The dense page's measured worker cooldown can outlast the default wait.
+    let blocked = wait_history_within(&url, archive_window, |s| {
         s["archive_error"] == "CHECKPOINT_REMOTE_PUT_STATUS"
             && s["queue"]["source_status"] == "QUOTA_PAUSED"
     })
@@ -1138,7 +1170,10 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     wait(&recovered, |s| s.phase == "LIVE").await;
     let (url, http) = api(&recovered).await;
     let source_reference: Value = baseline(&url).await.json().await.unwrap();
-    let state = wait_history(&url, |s| s["queue"]["archived_records"] == 2).await;
+    let state = wait_history_within(&url, archive_window, |s| {
+        s["queue"]["archived_records"] == 2
+    })
+    .await;
     let q = &state["queue"];
     assert_eq!(q["records"], 2);
     assert_eq!(q["local_records"], 0);
@@ -2081,7 +2116,7 @@ async fn dense_block_history_respects_the_configured_payload_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_page_waits_for_both_head_waves_and_reads_the_boundary_with_enumeration() {
+async fn a_page_overlaps_opening_enumeration_and_checks_both_head_waves() {
     let (mut h, source, server) = setup(21).await;
     h.cfg.config.history.solana_archive_max_pages = Some(1);
     source.head.store(130, Ordering::SeqCst);
@@ -2098,9 +2133,9 @@ async fn a_page_waits_for_both_head_waves_and_reads_the_boundary_with_enumeratio
     {
         let calls = source.calls.lock().unwrap();
         assert_eq!(calls.len(), 15);
-        assert!(calls[..3].iter().all(|r| matches!(
+        assert!(calls[..4].iter().all(|r| matches!(
             r["method"].as_str().unwrap(),
-            "getGenesisHash" | "getSlot"
+            "getGenesisHash" | "getSlot" | "getBlocks"
         ) || r["params"][0] == 130));
         assert!(calls[3..6]
             .iter()
@@ -2122,8 +2157,8 @@ async fn a_page_waits_for_both_head_waves_and_reads_the_boundary_with_enumeratio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_identity_future_and_unknown_history_never_advance_or_block_online() {
-    for mode in [1, 2, 3, 6, 7, 9, 12, 13, 14, 22] {
-        let (mut h, _, server) = setup(mode).await;
+    for mode in [1, 2, 3, 6, 7, 9, 12, 13, 14, 22, 47] {
+        let (mut h, source, server) = setup(mode).await;
         let parser = Parser::new(h.cfg.clone()).unwrap();
         parser.start().await.unwrap();
         let c = h.connection().await;
@@ -2137,7 +2172,15 @@ async fn wrong_identity_future_and_unknown_history_never_advance_or_block_online
         .await;
         assert_eq!(state["queue"]["records"], 0);
         assert_eq!(state["queue"]["jobs"][0]["next"], 1);
-        if mode == 12 || mode == 13 {
+        if matches!(mode, 1 | 47) {
+            assert_eq!(state["queue"]["last_error"], "HISTORY_GENESIS_MISMATCH");
+            assert!(source.calls.lock().unwrap().iter().all(|request| {
+                !matches!(
+                    request["params"][1]["transactionDetails"].as_str(),
+                    Some("full" | "signatures")
+                ) && request["method"] != "getBlocksWithLimit"
+            }));
+        } else if mode == 12 || mode == 13 {
             assert_eq!(
                 state["queue"]["last_error"],
                 "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"

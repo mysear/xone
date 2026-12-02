@@ -177,6 +177,69 @@ class LiveHistoryTests(unittest.TestCase):
                 self.assertEqual(report['quote_error'], 'live-history-online-revoked' if revoked else None)
                 self.assertEqual(verify.call_args.args[-2], 1)
 
+    def test_history_capacity_requires_a_full_window_and_verified_contiguous_progress(self):
+        def online(slot):
+            return {'snapshot': {'block': {'number_or_slot': slot}, 'writer_epoch': 1, 'canonical_epoch': 1}}
+
+        initial, during, later = (online(slot) for slot in (100, 110, 112))
+        initial_queue = dict(enabled=True, history_independent=True, historical_accounts_complete=False,
+                             revoked=False, dataset={'genesis_hash': process.GENESIS}, dataset_hash='dataset',
+                             canonical_revision=1, records=0, head={'slot': 100})
+        opening = dict(archive_enabled=True, queue=initial_queue, runtime_error='', archive_error='',
+                       max_worker_share=0.15)
+
+        def observed(head, frontier, records, ranges):
+            queue = dict(initial_queue, head={'slot': head}, jobs=[{'next': frontier}],
+                         covered_ranges=ranges, records=records, archived_records=records,
+                         source_status='PUBLIC_FINALIZED_TRANSACTIONS_ONLY', last_error='')
+            return dict(opening, queue=queue)
+
+        first = observed(110, 101, 1, [{'from': 100, 'to': 100}])
+        for frontier, witnessed, reason in ((104, 103, None), (104, 101, 'VERIFIED_RATE_NOT_ABOVE_HEAD'),
+                                            (102, 101, 'COMMITTED_RATE_NOT_ABOVE_HEAD'),
+                                            (110, 109, 'BACKLOG_NOT_CONTINUOUS')):
+            with self.subTest(frontier=frontier, witnessed=witnessed):
+                final = observed(112, frontier, 2, [{'from': 100, 'to': frontier - 1}])
+                receipt = {'manifest': {}}
+                responses = [{'http_status': 200, 'body': body} for body in
+                             (opening, first, receipt, final, receipt, receipt)]
+                first_page = {'from': 100, 'to': 100}
+                second_page = {'from': 101, 'to': witnessed}
+                with (
+                    patch.object(process, 'read_http', side_effect=responses),
+                    patch.object(process, 'archive_prefix', side_effect=[
+                        [(None, b'', first_page)], [(None, b'', first_page), (None, b'', second_page)],
+                    ]),
+                    patch.object(process, 'verify_archived_pages', return_value=[first_page, second_page]),
+                    patch.object(process.time, 'monotonic', side_effect=[0] * 5 + [30] * 4),
+                    patch.object(process.time, 'sleep') as sleep,
+                ):
+                    latest, report = process.observe_live_history(
+                        'parser', 'token', initial, MagicMock(side_effect=[during, later]),
+                        Path('/archive'), 'archive', 2, 'witness', capacity_seconds=30,
+                    )
+                sleep.assert_called_once_with(1)
+                self.assertEqual(latest, later)
+                self.assertEqual(report['passed'], reason is None)
+                self.assertEqual(report['capacity']['reason'], reason)
+                self.assertEqual(report['capacity']['head_slots_advanced'], 2)
+                self.assertEqual(report['capacity']['estimated_remaining_seconds'], 240 if reason is None else None)
+
+    def test_failed_history_capacity_prints_the_report_and_exits_one(self):
+        report = {'history_backfill': {'passed': False, 'capacity': {'passed': False}}}
+        with (
+            patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
+                                      '--history-pages', '2', '--witness-endpoint', 'witness',
+                                      '--history-capacity-seconds', '90']),
+            patch.object(process, 'run_live_quote', return_value=report) as run,
+            patch('builtins.print') as output,
+            self.assertRaises(SystemExit) as result,
+        ):
+            process.main()
+        self.assertEqual(run.call_args.kwargs['history_capacity_seconds'], 90)
+        self.assertEqual(result.exception.code, 1)
+        self.assertEqual(json.loads(output.call_args.args[0]), report)
+
     def test_archive_requires_conditional_authenticated_writes_with_the_exact_page_digest(self):
         with tempfile.TemporaryDirectory() as directory:
             with history.serve_archive(Path(directory), 'archive-key') as endpoint:
