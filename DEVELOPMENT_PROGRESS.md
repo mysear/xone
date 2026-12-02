@@ -224,6 +224,12 @@ Arbitrum One 在主网块 `527279494` 将 SushiSwap V2 与动态发现的 Uniswa
 
 Polygon PoS 与 Arbitrum One 在 Parser 重启后各处理两个连续主网块，分别为 `98088500–98088501` 和 `527279495–527279496`。Router 在代次 4 依次发布 journal 游标 7、8。两路 RPC 合约参考值与各块的双向两跳 ExactIn、ExactOut 一致，金额与重启恢复块相同。一跳限制在两个报价模式均返回 `NO_ROUTE`。复验使用 `polygon-follow` 或 `arbitrum-sushi-v2-follow`，并启用 `--restart-owner`。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+2026-12-02，上述两个窗口补齐 QuickSwap V2 和 SushiSwap V2 单池报价。初次同步、重启恢复和两个后继区块共通过 32 份免地址双向 ExactIn、ExactOut。两家 RPC 核对各块的 Pair 工厂、代币顺序和储备，再按原池手续费规则检查最小输入及少一个单位时的输出。每个方向的 ExactIn 输入为对应代币的 0.01 单位。Polygon 末块双向输出为 `772`、`128660312470182922`，ExactOut 输入为 `9993226709718802`、`10000`。Arbitrum 末块对应输出为 `16566540`、`5979795326410`，输入为 `9999999924993219`、`10000`，均按最小单位计。
+
+Ethereum 的 `ethereum-v3-follow --restart-owner` 同样通过 Uniswap V2 单池的 16 份报价。首轮参考请求返回 HTTP 429，复跑通过。末块 `26514151` 的双向 ExactIn 输出为 `6079611286216`、`16349845`，ExactOut 输入为 `10000`、`9999999966814459`，金额均按最小单位计。Base Slipstream 窗口的三个主网块通过两源 Aerodrome V2 参考值复核。该窗口的正常进程复跑在重启后报告 `RPC_IDENTITY_NO_HEALTHY_PROVIDER` 并达到本次 315 秒时限，逐块报价复验待补。Base 稳定池三个区块的参考值与已记录的金额一致，Python 优化模式窗口回归 30 项通过。
+
+BSC 的 `bsc-v3-follow --restart-owner` 已完成逐块双源报价参考读取。正常 Parser 在代次 4、journal 游标 6 恢复后，于高度 `136279233` 的区块准备阶段返回 `RPC_NETWORK`。整轮达到 450 秒时限，Pancake V2 的全窗口正常进程复验待补。本轮临时 Parser 和验收目录已清理。
+
 Ethereum 在主网块 `26514149` 动态发现 Uniswap V3 WETH 池，并与 Uniswap V2 USDC/WETH 一起发布。Tenderly 和 dRPC 核对同块储备及 QuoterV2。双向两跳免地址 ExactIn 输出为 `44405304559479778283` 和 `1634`，对应 ExactOut 输入为 `1000` 和 `73010217178351191361`，全部按最小单位计。Ethereum 和 Polygon PoS 均验证了 Parser 停机撤回报价，并在同一状态库重启后以代次 4 恢复两池和四个两跳报价。限制一跳时，两种报价均返回 `NO_ROUTE`。6 项 Rust 路由回归和 28 项 Python 优化模式回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Ethereum 在 `26514149` 恢复报价后继续处理真实后继块 `26514150`、`26514151`。Tenderly 与 dRPC 同时提供两块的正文和完整回执，并分别核对同块 V2 储备、V3 QuoterV2、中间金额及末跳金额。Router 在代次 4 依次发布 journal 游标 7、8。两个方向的两跳 ExactIn 输出从 `44220490619643088167`、`1641` 更新到 `30348472534581161741`、`2391`。对应 ExactOut 输入从 `1000`、`73017821727002089658` 更新到 `1000`、`73015180126645358873`。两块限制一跳时均返回 `NO_ROUTE`。以 `--case ethereum-v3-follow --restart-owner` 复验。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
