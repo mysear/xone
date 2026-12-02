@@ -1,6 +1,8 @@
 use super::{exact_out::ExactOutRequest, *};
 use std::collections::BTreeSet;
-use xone_optimizer::{constant_product_bound, OptimizationExecution, OptimizationLimits};
+use xone_optimizer::{
+    constant_product_bound::Objective, OptimizationExecution, OptimizationLimits,
+};
 use xone_routing::{Budget, SearchControl, SearchExecution};
 
 pub(super) fn validate_addresses(
@@ -135,7 +137,17 @@ fn calculate(
         budget: Some((cancelled, deadline)),
         funds: None,
     };
-    let (mut response, objective_bound) = match request.amounts {
+    let graph_search = |truncated: bool| {
+        truncated.then_some((
+            budget,
+            SearchControl {
+                cancel: cancelled,
+                deadline,
+            },
+        ))
+    };
+    let endpoints = (request.sell_token.as_str(), request.buy_token.as_str());
+    let (mut response, objective_bounds) = match request.amounts {
         Amounts::ExactIn { sell } => {
             let candidates = xone_routing::search_bounded_with_funds(
                 &view.graph,
@@ -155,16 +167,18 @@ fn calculate(
                 optimize,
             )?;
             let allocation = result.allocation;
-            let bound = constant_product_bound::evaluate(
-                &view.pools,
+            let bounds = objective_bounds::evaluate(
+                view,
+                endpoints,
                 candidates
                     .candidates
                     .iter()
                     .map(|path| path.edges.as_slice()),
-                constant_product_bound::Objective::ExactIn {
+                Objective::ExactIn {
                     input: &sell,
                     selected_output: &allocation.gross_buy_amount,
                 },
+                graph_search(candidates.budget_exhausted),
             )?;
             let bindings = view.protocol_bindings(
                 allocation
@@ -184,7 +198,7 @@ fn calculate(
                         .collect::<BTreeSet<_>>()
                 }
             });
-            (response, bound)
+            (response, bounds)
         }
         Amounts::ExactOut { buy, max_sell } => {
             let candidates = xone_routing::exact_out::search(
@@ -205,16 +219,18 @@ fn calculate(
                 optimize,
             )?;
             let allocation = result.allocation;
-            let bound = constant_product_bound::evaluate(
-                &view.pools,
+            let bounds = objective_bounds::evaluate(
+                view,
+                endpoints,
                 candidates
                     .candidates
                     .iter()
                     .map(|path| path.edges.as_slice()),
-                constant_product_bound::Objective::ExactOut {
+                Objective::ExactOut {
                     output: &buy,
                     selected_input: &allocation.required_input,
                 },
+                graph_search(candidates.budget_exhausted),
             )?;
             let bindings = view.protocol_bindings(
                 allocation
@@ -236,12 +252,10 @@ fn calculate(
                         .collect::<BTreeSet<_>>()
                 }
             });
-            (response, bound)
+            (response, bounds)
         }
     };
-    if let Some(bound) = objective_bound {
-        response["quality"]["objectiveBound"] = json!(bound);
-    }
+    objective_bounds.publish(&mut response["quality"]);
     response["chainKey"] = json!(view.reference.block.chain_key);
     response["snapshotRef"] = json!(view.reference);
     response["quoteViewId"] = json!(view.view_id);

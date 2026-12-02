@@ -307,6 +307,166 @@ async fn pancake_v2_estimates_publish_a_gross_amount_bound_in_both_directions() 
 }
 
 #[tokio::test]
+async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
+    use xone_domain::{protocols::V2State, v2_swap, Amount};
+
+    let mut cfg = config();
+    cfg.config.routing.max_candidates = 1;
+    let api = Api::new(cfg).unwrap();
+    let mut snapshot = baseline();
+    let pools = [
+        (1_000_000u128, 1_000_000u128),
+        (1_500_000, 1_505_000),
+        (100, 150),
+        (2_000_000, 2_000_000),
+    ];
+    let tokens = [(31, 32), (32, 33), (31, 33), (31, 33)];
+    for ((pool, (reserve0, reserve1)), (token0, token1)) in
+        snapshot.pools.iter_mut().zip(pools).zip(tokens)
+    {
+        pool.token0 = format!("0x{token0:040x}");
+        pool.token1 = format!("0x{token1:040x}");
+        pool.reserve0 = Amount(reserve0.into());
+        pool.reserve1 = Amount(reserve1.into());
+        pool.protocol = v2_swap::PROFILE.into();
+        pool.adapter_version = v2_swap::ADAPTER.into();
+        pool.v2 = Some(V2State {
+            factory: format!("0x{:040x}", 41),
+            code_sha256: v2_swap::PAIR_CODE_SHA256.into(),
+            swap: Some(v2_swap::V2SwapState {
+                raw_balance0: pool.reserve0.clone(),
+                raw_balance1: pool.reserve1.clone(),
+                block_timestamp_last: (snapshot.reference.block.timestamp_ms / 1000) as u32,
+                price0_cumulative_last: Amount::zero(),
+                price1_cumulative_last: Amount::zero(),
+                unlocked: true,
+                factory_code_sha256: v2_swap::FACTORY_CODE_SHA256.into(),
+                bank_block_number: snapshot.reference.block.number_or_slot,
+                bank_block_hash: snapshot.reference.block.hash.clone(),
+                bank_unix_timestamp: snapshot.reference.block.timestamp_ms / 1000,
+            }),
+        });
+    }
+    snapshot.reference.adapter_set_hash = xone_domain::hash(&[v2_swap::ADAPTER]).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+
+    let swap = |(rin, rout): (u128, u128), amount, exact_out| {
+        if amount == 0 {
+            return Some(0);
+        }
+        if exact_out {
+            (amount < rout).then(|| 1 + rin * amount * 1000 / ((rout - amount) * 997))
+        } else {
+            let output = amount * 997 * rout / (rin * 1000 + amount * 997);
+            (output > 0).then_some(output)
+        }
+    };
+    let amount = 403u128;
+    for exact_out in [false, true] {
+        // Independent enumeration of all integer splits among two direct
+        // paths and a third path with two disjoint hops.
+        let possibilities =
+            (0..=amount).flat_map(|via| (0..=amount - via).map(move |shallow| (via, shallow)));
+        let values = possibilities.filter_map(|(via, shallow)| {
+            let [first, second] = if exact_out {
+                [pools[1], pools[0]]
+            } else {
+                [pools[0], pools[1]]
+            };
+            Some(
+                swap(second, swap(first, via, exact_out)?, exact_out)?
+                    + swap(pools[2], shallow, exact_out)?
+                    + swap(pools[3], amount - via - shallow, exact_out)?,
+            )
+        });
+        let true_optimum = if exact_out {
+            values.min()
+        } else {
+            values.max()
+        }
+        .unwrap();
+        for funded in [false, true] {
+            let mut body = request();
+            body["sellToken"] = json!(format!("0x{:040x}", 31));
+            body["buyToken"] = json!(format!("0x{:040x}", 33));
+            body["constraints"] = json!({"maxHops": 2});
+            if funded {
+                body["caller"] = json!(format!("0x{:040x}", 51));
+                body["recipient"] = json!(format!("0x{:040x}", 52));
+            } else {
+                body.as_object_mut().unwrap().remove("caller");
+                body.as_object_mut().unwrap().remove("recipient");
+            }
+            let (uri, selected_key, expected_objective, limit) = if exact_out {
+                body["kind"] = json!("EXACT_OUT");
+                body.as_object_mut().unwrap().remove("sellAmount");
+                body["buyAmount"] = json!(amount.to_string());
+                body["maxSellAmount"] = json!("1000");
+                (
+                    "/v1/quote-exact-out",
+                    "requiredSellAmount",
+                    "REQUIRED_INPUT_LOWER_BOUND",
+                    (amount * 100_000).div_ceil(149_550),
+                )
+            } else {
+                body["sellAmount"] = json!(amount.to_string());
+                (
+                    "/v1/quote",
+                    "grossBuyAmount",
+                    "GROSS_OUTPUT_UPPER_BOUND",
+                    amount * 149_550 / 100_000,
+                )
+            };
+            let response = api
+                .handler()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {}", api.config.token))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let quote: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "funded={funded}, exact_out={exact_out}, response={quote}"
+            );
+            let selected: u128 = quote[selected_key].as_str().unwrap().parse().unwrap();
+            assert_eq!(quote["quality"]["budgetExhausted"], true);
+            assert_eq!(quote["quality"]["objectiveBound"]["candidatePaths"], 1);
+            let gap = if exact_out {
+                assert!(limit <= true_optimum && true_optimum < selected);
+                selected - limit
+            } else {
+                assert!(selected < true_optimum && true_optimum <= limit);
+                limit - selected
+            };
+            let bound = &quote["quality"]["graphObjectiveBound"];
+            assert_eq!(
+                bound["scope"],
+                "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH"
+            );
+            assert_eq!(bound["objective"], expected_objective);
+            assert_eq!(bound["candidatePaths"], 3);
+            assert_eq!(bound["maxHops"], 2);
+            assert_eq!(bound["examinedEdges"], 5);
+            assert_eq!(bound["limitAtoms"], limit.to_string());
+            assert_eq!(bound["gapAtoms"], gap.to_string());
+        }
+    }
+}
+
+#[tokio::test]
 async fn allocation_work_limit_is_visible_even_when_candidate_search_finishes() {
     let mut cfg = config();
     cfg.config.routing.max_splits = 4;

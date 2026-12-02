@@ -1,14 +1,19 @@
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::Serialize;
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::{
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+    time::Instant,
+};
 use xone_domain::{
     err, infinity_bin, lfj, managed_v2_bpt_state, managed_v2_circuit_state, managed_v2_schedule,
     managed_v2_state, meteora, orca, pancake_bsc_lm, pancake_lm, pump, pump_amm, raydium,
     raydium_clmm, slipstream_context, v2_swap, Amount, Pool, Result,
 };
-use xone_routing::Edge;
+use xone_routing::{Budget, Edge, Graph, SearchControl};
 
+#[derive(Clone, Copy)]
 pub enum Objective<'a> {
     ExactIn {
         input: &'a Amount,
@@ -28,6 +33,141 @@ pub struct Bound {
     candidate_paths: usize,
     limit_atoms: String,
     gap_atoms: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphBound {
+    #[serde(flatten)]
+    bound: Bound,
+    max_hops: usize,
+    examined_edges: usize,
+    max_examined_edges: usize,
+}
+
+pub struct PoolIndex<'a> {
+    by_id: BTreeMap<&'a str, &'a Pool>,
+}
+
+impl<'a> PoolIndex<'a> {
+    pub fn new(pools: &'a [Pool]) -> Option<Self> {
+        let by_id: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.as_str(), p)).collect();
+        (by_id.len() == pools.len()).then_some(Self { by_id })
+    }
+
+    pub fn evaluate<'path>(
+        &self,
+        paths: impl IntoIterator<Item = &'path [Edge]>,
+        objective: Objective<'_>,
+    ) -> Result<Option<Bound>> {
+        evaluate_index(&self.by_id, paths, objective)
+    }
+
+    /// Enumerate simple paths independently of the amount-specific search. The
+    /// certificate is optional: incomplete traversal, unsupported paths, and
+    /// conflicting use of the same physical pool suppress it.
+    pub fn evaluate_graph(
+        &self,
+        graph: &Graph,
+        endpoints: (&str, &str),
+        budget: Budget,
+        control: SearchControl<'_>,
+        objective: Objective<'_>,
+    ) -> Result<Option<GraphBound>> {
+        let max_examined_edges = budget.max_expansions.min(128);
+        let (sell, buy) = endpoints;
+        if sell == buy || budget.max_hops == 0 {
+            return Ok(None);
+        }
+        let mut scan = SimplePaths {
+            graph,
+            buy,
+            examined_edges: 0,
+            max_examined_edges,
+            control,
+            paths: Vec::new(),
+        };
+        if !scan.visit(sell, budget.max_hops, &mut vec![sell], &mut Vec::new())
+            || scan.interrupted()
+        {
+            return Ok(None);
+        }
+        let bound = self.evaluate(scan.paths.iter().map(Vec::as_slice), objective)?;
+        if scan.interrupted() {
+            return Ok(None);
+        }
+        Ok(bound.map(|mut bound| {
+            bound.scope = "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH";
+            GraphBound {
+                bound,
+                max_hops: budget.max_hops,
+                examined_edges: scan.examined_edges,
+                max_examined_edges,
+            }
+        }))
+    }
+}
+
+struct SimplePaths<'a> {
+    graph: &'a Graph,
+    buy: &'a str,
+    examined_edges: usize,
+    max_examined_edges: usize,
+    control: SearchControl<'a>,
+    paths: Vec<Vec<Edge>>,
+}
+
+impl<'a> SimplePaths<'a> {
+    fn interrupted(&self) -> bool {
+        self.control.cancel.load(Ordering::Relaxed) || Instant::now() >= self.control.deadline
+    }
+
+    fn visit(
+        &mut self,
+        from: &'a str,
+        remaining_hops: usize,
+        tokens: &mut Vec<&'a str>,
+        prefix: &mut Vec<&'a Edge>,
+    ) -> bool {
+        for edge in self
+            .graph
+            .adjacency
+            .get(from)
+            .into_iter()
+            .flat_map(|edges| edges.iter())
+        {
+            if self.examined_edges == self.max_examined_edges || self.interrupted() {
+                return false;
+            }
+            self.examined_edges += 1;
+            if tokens.contains(&edge.to.as_str())
+                || prefix.iter().any(|p| p.pool_id == edge.pool_id)
+            {
+                continue;
+            }
+            prefix.push(edge);
+            if edge.to == self.buy {
+                if prefix.iter().any(|hop| {
+                    !matches!(
+                        hop.protocol.as_str(),
+                        "uniswap-v2" | "sushiswap-v2" | v2_swap::PROFILE
+                    )
+                }) {
+                    return false;
+                }
+                self.paths
+                    .push(prefix.iter().map(|&hop| hop.clone()).collect());
+            } else if remaining_hops > 1 {
+                tokens.push(&edge.to);
+                if !self.visit(&edge.to, remaining_hops - 1, tokens, prefix) {
+                    return false;
+                }
+                tokens.pop();
+            }
+            prefix.pop();
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,7 +207,18 @@ struct PathRates {
 /// admitted rate bounds execution from above, including after prior swaps in
 /// the same direction. All paths quote the same pair of endpoint tokens.
 pub fn evaluate<'a>(
-    pools: &'a [Pool],
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+    objective: Objective<'_>,
+) -> Result<Option<Bound>> {
+    let Some(index) = PoolIndex::new(pools) else {
+        return Ok(None);
+    };
+    index.evaluate(paths, objective)
+}
+
+fn evaluate_index<'a>(
+    pools: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
 ) -> Result<Option<Bound>> {
@@ -174,14 +325,10 @@ pub fn evaluate<'a>(
 }
 
 fn max_path_rate<'a>(
-    pools: &'a [Pool],
+    by_id: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
     exact_out: bool,
 ) -> Option<PathRates> {
-    let by_id: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.as_str(), p)).collect();
-    if by_id.len() != pools.len() {
-        return None;
-    }
     let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
     let mut scope = Scope::StandardUniswapV2;
@@ -670,6 +817,86 @@ mod tests {
     }
 
     #[test]
+    fn graph_bound_requires_complete_traversal_and_model_coverage() {
+        use std::{sync::atomic::AtomicBool, time::Duration};
+
+        let mut pools: Vec<Pool> = [
+            ("ab", "a", "b"),
+            ("ac", "a", "c"),
+            ("bc", "b", "c"),
+            ("bd", "b", "d"),
+            ("cd", "c", "d"),
+        ]
+        .into_iter()
+        .map(|(id, from, to)| {
+            let mut pool = pool();
+            pool.pool_id = id.into();
+            pool.token0 = from.into();
+            pool.token1 = to.into();
+            pool.protocol = "uniswap-v2".into();
+            pool.adapter_version = "uniswap-v2/1".into();
+            pool.v2 = None;
+            pool
+        })
+        .collect();
+        let cancel = AtomicBool::new(false);
+        let scan = |pools: &[Pool], hops, expansions, deadline| {
+            PoolIndex::new(pools)
+                .unwrap()
+                .evaluate_graph(
+                    &Graph::build(pools).unwrap(),
+                    ("a", "d"),
+                    Budget {
+                        split_parts: 1,
+                        max_hops: hops,
+                        max_candidates: 1,
+                        max_expansions: expansions,
+                    },
+                    SearchControl {
+                        cancel: &cancel,
+                        deadline,
+                    },
+                    Objective::ExactIn {
+                        input: &"15".parse().unwrap(),
+                        selected_output: &"15".parse().unwrap(),
+                    },
+                )
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // At two hops, both paths reach the target through a separate middle token.
+        let graph_bound = scan(&pools, 2, 8, deadline).unwrap();
+        assert_eq!(graph_bound.bound.candidate_paths, 2);
+        assert_eq!(graph_bound.examined_edges, 8);
+        assert_eq!(graph_bound.max_examined_edges, 8);
+        assert!(scan(&pools, 2, 7, deadline).is_none());
+        assert!(scan(&pools, 2, 8, Instant::now()).is_none());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(scan(&pools, 2, 8, deadline).is_none());
+        cancel.store(false, Ordering::Relaxed);
+
+        // The third hop enables two paths that trade B/C in opposite directions.
+        assert!(scan(&pools, 3, 128, deadline).is_none());
+        pools[2].protocol = "fixture-cpmm".into();
+        pools[2].adapter_version = "fixture-cpmm/1".into();
+        assert!(scan(&pools, 2, 8, deadline).is_some());
+        pools[1].protocol = "fixture-cpmm".into();
+        pools[1].adapter_version = "fixture-cpmm/1".into();
+        assert!(scan(&pools, 2, 8, deadline).is_none());
+        pools[1].protocol = "uniswap-v2".into();
+        pools[1].adapter_version = "uniswap-v2/1".into();
+        let disconnected = pools[2].clone();
+        for n in 0..130 {
+            let mut pool = disconnected.clone();
+            pool.pool_id = format!("disconnected-{n}");
+            pool.token0 = "separate-0".into();
+            pool.token1 = "separate-1".into();
+            pools.push(pool);
+        }
+        assert_eq!(scan(&pools, 2, 8, deadline).unwrap().examined_edges, 8);
+    }
+
+    #[test]
     fn bounds_round_outward_and_allow_same_direction_sharing() {
         let pools = [pool()];
         let forward = [edge(&pools[0], true)];
@@ -713,7 +940,12 @@ mod tests {
         let mut pools = [pool()];
         let forward = [edge(&pools[0], true)];
         let reverse = [edge(&pools[0], false)];
-        assert!(max_path_rate(&pools, [forward.as_slice(), reverse.as_slice()], false).is_none());
+        assert!(max_path_rate(
+            &PoolIndex::new(&pools).unwrap().by_id,
+            [forward.as_slice(), reverse.as_slice()],
+            false
+        )
+        .is_none());
         pools[0]
             .v2
             .as_mut()
@@ -722,7 +954,12 @@ mod tests {
             .as_mut()
             .unwrap()
             .raw_balance0 = "2001".parse().unwrap();
-        assert!(max_path_rate(&pools, [forward.as_slice()], false).is_none());
+        assert!(max_path_rate(
+            &PoolIndex::new(&pools).unwrap().by_id,
+            [forward.as_slice()],
+            false
+        )
+        .is_none());
     }
 
     #[test]
@@ -801,7 +1038,8 @@ mod tests {
             };
 
             let path_slices = paths.each_ref().map(|path| path.as_slice());
-            let rates = max_path_rate(&pools, path_slices, false).unwrap();
+            let rates =
+                max_path_rate(&PoolIndex::new(&pools).unwrap().by_id, path_slices, false).unwrap();
             let mut tighter_in = false;
             let mut tighter_out = false;
             for amount in 1u128..=45 {

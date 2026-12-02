@@ -207,22 +207,23 @@ impl Api {
                 sender: &req.caller,
                 recipient: &req.recipient,
             };
+            let search_budget = xone_routing::Budget {
+                split_parts: if routing.max_splits > 1 {
+                    routing.split_parts
+                } else {
+                    1
+                },
+                max_hops,
+                max_candidates: routing.max_candidates,
+                max_expansions: routing.max_expansions,
+            };
             let candidates = xone_routing::exact_out::search(
                 &worker_view.graph,
                 &worker_view.pools,
                 &req.sell_token,
                 &req.buy_token,
                 &req.buy_amount,
-                xone_routing::Budget {
-                    split_parts: if routing.max_splits > 1 {
-                        routing.split_parts
-                    } else {
-                        1
-                    },
-                    max_hops,
-                    max_candidates: routing.max_candidates,
-                    max_expansions: routing.max_expansions,
-                },
+                search_budget,
                 xone_routing::SearchExecution {
                     control: Some(xone_routing::SearchControl {
                         cancel: &cancelled,
@@ -297,8 +298,9 @@ impl Api {
                 &worker_view.reference,
                 &policy,
             )?;
-            let objective_bound = xone_optimizer::constant_product_bound::evaluate(
-                &worker_view.pools,
+            let objective_bounds = crate::objective_bounds::evaluate(
+                &worker_view,
+                (&req.sell_token, &req.buy_token),
                 candidates
                     .candidates
                     .iter()
@@ -307,6 +309,13 @@ impl Api {
                     output: &req.buy_amount,
                     selected_input: &commitment.allocation.required_input,
                 },
+                candidates.budget_exhausted.then_some((
+                    search_budget,
+                    xone_routing::SearchControl {
+                        cancel: &cancelled,
+                        deadline,
+                    },
+                )),
             )?;
             let shared_suffix = xone_optimizer::shared_v2::quote_suffix_exact_out(
                 &worker_view.pools,
@@ -335,7 +344,7 @@ impl Api {
                 optimized,
                 expires,
                 cost_ranking,
-                objective_bound,
+                objective_bounds,
                 shared_suffix,
                 shared_prefix,
                 shared_dag,
@@ -347,7 +356,7 @@ impl Api {
             optimized,
             expires,
             cost_ranking,
-            objective_bound,
+            objective_bounds,
             shared_suffix,
             shared_prefix,
             shared_dag,
@@ -420,9 +429,7 @@ impl Api {
                     "gridParts": self.config.config.routing.split_parts, "maxSplits": self.config.config.routing.max_splits,
                     "eachCandidateAtMostOnce": true},
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
-        if let Some(bound) = objective_bound {
-            quality["objectiveBound"] = json!(bound);
-        }
+        objective_bounds.publish(&mut quality);
         if let Some(candidate) = shared_suffix {
             quality["sharedSuffix"] = candidate;
         }
