@@ -38,6 +38,7 @@ from solana_finalized_history import (
 CLMM_WINDOWS=('full-captured','nearest-three')
 CHAIN='solana:mainnet-beta'
 FRESHNESS=315360000000
+MAX_HISTORY_PARALLEL_PAGES = 32
 BANK_DIRECTORY = BASE / 'solana-rebuild'
 SPECS={'cpmm':('cpmm-sourcebank-correct','raydium-cpmm-creator','raydium_cpmm'),
        'clmm':('clmm-sourcebank','raydium-clmm-rewards','raydium_clmm'),
@@ -1137,7 +1138,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    history_archive_max_bytes=None, history_capacity_backlog_slots=None,
                    history_dedicated_rpc_pacing=False, verify_history_restore=False):
     require(not verify_history_restore or history_pages, 'live-history-restore-requires-archives')
-    require(history_parallel_pages == 1 or (history_pages and 2 <= history_parallel_pages <= 8),
+    require(history_parallel_pages == 1 or (
+        history_pages and 2 <= history_parallel_pages <= MAX_HISTORY_PARALLEL_PAGES),
             'live-history-parallel-pages-requires-history')
     require(history_archive_max_bytes is None or (history_pages and 1 <= history_archive_max_bytes <= (4 << 30)),
             'live-history-archive-bytes-requires-history-and-valid-budget')
@@ -1454,7 +1456,8 @@ def main():
                       help='restore witnessed history pages into an empty Parser and verify restart and quotes')
     live.add_argument('--history-endpoint', action='append', default=[],
                       help='finalized history-only RPC, repeat in failover order')
-    live.add_argument('--history-parallel-pages', type=int, choices=range(1, 9), default=1,
+    live.add_argument('--history-parallel-pages', type=int, choices=range(1, MAX_HISTORY_PARALLEL_PAGES + 1),
+                      metavar=f'1..{MAX_HISTORY_PARALLEL_PAGES}', default=1,
                       help='maximum number of finalized history pages read together')
     live.add_argument('--history-dedicated-rpc-pacing', action='store_true',
                       help='account replay work separately from waits on explicitly dedicated history RPCs')

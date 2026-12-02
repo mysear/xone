@@ -369,7 +369,7 @@ class LiveHistoryTests(unittest.TestCase):
                                       '--history-endpoint', 'https://history.invalid', '--history-dedicated-rpc-pacing',
                                       '--history-capacity-seconds', '90', '--history-rpc-read-timeout-ms', '15000',
                                       '--history-capacity-backlog-slots', '150',
-                                      '--history-parallel-pages', '8', '--history-archive-max-bytes', '150994944']),
+                                      '--history-parallel-pages', '16', '--history-archive-max-bytes', '335544320']),
             patch.object(process, 'run_live_quote', return_value=report) as run,
             patch('builtins.print') as output,
             self.assertRaises(SystemExit) as result,
@@ -378,9 +378,9 @@ class LiveHistoryTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['history_capacity_seconds'], 90)
         self.assertEqual(run.call_args.kwargs['history_capacity_backlog_slots'], 150)
         self.assertEqual(run.call_args.kwargs['history_rpc_read_timeout_ms'], 15000)
-        self.assertEqual(run.call_args.kwargs['history_parallel_pages'], 8)
+        self.assertEqual(run.call_args.kwargs['history_parallel_pages'], 16)
         self.assertTrue(run.call_args.kwargs['history_dedicated_rpc_pacing'])
-        self.assertEqual(run.call_args.kwargs['history_archive_max_bytes'], 150994944)
+        self.assertEqual(run.call_args.kwargs['history_archive_max_bytes'], 335544320)
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(json.loads(output.call_args.args[0]), report)
 

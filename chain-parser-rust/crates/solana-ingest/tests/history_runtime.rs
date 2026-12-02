@@ -405,7 +405,7 @@ async fn public_history_rpc(
     let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58 | 64..=66);
     let last_parallel_slot = match mode {
         45 | 46 | 58 => 3,
-        55 => 5,
+        55 => 17,
         _ => 0,
     };
     let head = s.head.load(Ordering::SeqCst);
@@ -820,7 +820,7 @@ async fn history_rpc(
         bound_head_reads: AtomicU64::new(0),
         retry_after_responses: AtomicU64::new(0),
         parallel_seed_failed: std::sync::atomic::AtomicBool::new(false),
-        parallel_page_wave: tokio::sync::Barrier::new(if mode == 55 { 4 } else { 2 }),
+        parallel_page_wave: tokio::sync::Barrier::new(if mode == 55 { 16 } else { 2 }),
         release_first_page: tokio::sync::Semaphore::new(0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2500,16 +2500,18 @@ async fn parallel_history_pages_read_together_and_check_the_boundary_in_commit_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
     let (mut h, source, server) = setup(55).await;
-    h.cfg.config.history.solana_parallel_pages = Some(8);
-    h.cfg.config.history.solana_archive_max_pages = Some(5);
-    h.cfg.config.history.solana_archive_max_bytes = Some(80 << 20);
-    h.cfg.config.journal.request_timeout_ms = 5000;
+    h.cfg.config.history.solana_parallel_pages = Some(32);
+    h.cfg.config.history.solana_archive_max_pages = Some(17);
+    h.cfg.config.history.solana_archive_max_bytes = Some(272 << 20);
+    h.cfg.config.history.solana_rpc_read_timeout_ms = Some(15_000);
+    h.cfg.config.journal.request_timeout_ms = 15_000;
+    h.cfg.config.startup.max_baseline_age_ms = 20_000;
     h.cfg
         .config
         .yellowstone
         .get_mut("solana:localnet")
         .unwrap()
-        .idle_timeout_ms = 8000;
+        .idle_timeout_ms = 20_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
@@ -2518,14 +2520,14 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
     wait(&parser, |s| s.phase == "LIVE").await;
     let (url, http) = api(&parser).await;
     tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(10),
         source.pending.subscribe().wait_for(|read| *read),
     )
     .await
-    .expect("the fourth page must read its closing anchor while the first is held")
+    .expect("the sixteenth page must read its closing anchor while the first is held")
     .unwrap();
     let held = history_status(&url).await;
-    assert_eq!(held["parallel_pages"], 8);
+    assert_eq!(held["parallel_pages"], 32);
     assert_eq!(held["queue"]["records"], 1);
     assert_eq!(held["queue"]["covered_ranges"][0]["to"], 1);
     let mut running: Vec<_> = held["queue"]["jobs"]
@@ -2536,11 +2538,14 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
         .map(|job| job["next"].as_u64().unwrap())
         .collect();
     running.sort_unstable();
-    assert_eq!(running, [2, 3, 4, 5]);
+    assert!(running.into_iter().eq(2..=17));
     source.release_first_page.add_permits(1);
-    let complete = wait_history(&url, |s| s["queue"]["records"] == 5).await;
-    assert_eq!(complete["queue"]["covered_ranges"][0]["to"], 5);
-    assert_eq!(complete["queue"]["missing_ranges"][0]["from"], 6);
+    let complete = wait_history_within(&url, Duration::from_secs(10), |s| {
+        s["queue"]["records"] == 17
+    })
+    .await;
+    assert_eq!(complete["queue"]["covered_ranges"][0]["to"], 17);
+    assert_eq!(complete["queue"]["missing_ranges"][0]["from"], 18);
     let calls = source.calls.lock().unwrap().clone();
     for method in ["getGenesisHash", "getSlot", "getBlock"] {
         let count = calls
@@ -2552,8 +2557,8 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
                             && call["params"][1]["transactionDetails"] == "none"))
             })
             .count();
-        // Two seed checks, one opening for the four pages, and four closes.
-        assert_eq!(count, 7, "{method} anchor reads");
+        // Two seed checks, one shared opening, and sixteen closes.
+        assert_eq!(count, 19, "{method} anchor reads");
     }
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;

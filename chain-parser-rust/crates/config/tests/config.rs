@@ -20,7 +20,9 @@ fn solana_parallel_history_pages_are_optional_and_bounded() {
         (2, true),
         (4, true),
         (8, true),
-        (9, false),
+        (16, true),
+        (32, true),
+        (33, false),
     ] {
         cfg.history.solana_parallel_pages = Some(pages);
         assert_eq!(cfg.validate("chain-parser-rust").is_ok(), valid);

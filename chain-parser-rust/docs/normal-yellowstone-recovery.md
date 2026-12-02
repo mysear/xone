@@ -97,7 +97,7 @@ older versions. The codec streams Base64 into the serialized page and decodes
 each receipt directly to bytes. Transfer limits use decoded bytes and storage
 quotas use the serialized page size.
 
-`history.solana_parallel_pages` accepts 1–8 and defaults to 1. A scheduler
+`history.solana_parallel_pages` accepts 1–32 and defaults to 1. A scheduler
 turn can read independently leased ranges together. The queue reserves room
 for maximum-sized pages and their boundary records under the local byte and
 record quotas, and saves the leases together. It uses ready disjoint jobs,
