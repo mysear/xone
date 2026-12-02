@@ -63,7 +63,7 @@ func TestPancakeV3FactABIAndMixedScope(t *testing.T) {
 	}
 	chain.PancakeV3Journal = true
 	version := swapDecoderVersion(chain)
-	if version != domain.NativeBNBPancakeSwapDecoder || !swapFactPool(v2, version) || !swapFactPool(v3, version) {
+	if version != domain.NativeBNBPancakeSwapDecoder || !swapFactPool(chain.Key, v2, version) || !swapFactPool(chain.Key, v3, version) {
 		t.Fatal("mixed V2/V3 coverage", version)
 	}
 	if swap := SwapJournalDecoder(chain, []domain.Pool{{ChainKey: chain.Key, Protocol: v2.Protocol, V2: &domain.V2State{}}, {ChainKey: chain.Key, Protocol: v3.Protocol, V3: &domain.V3State{}}}); swap != version {
@@ -105,7 +105,7 @@ func TestUniswapV3JournalPreservesLegacyScopeAndIncludesCompleteV2(t *testing.T)
 	}
 	chain.UniswapV3Journal = true
 	version := HistorySwapDecoderVersion(chain)
-	if version != domain.NativeUniswapV3SwapDecoder || !swapFactPool(v3, version) || !swapFactPool(chain.Pools[0], version) {
+	if version != domain.NativeUniswapV3SwapDecoder || !swapFactPool(chain.Key, v3, version) || !swapFactPool(chain.Key, chain.Pools[0], version) {
 		t.Fatal("new scope did not cover both admitted protocols", version)
 	}
 	facts := []domain.FactBlock{{Swaps: []domain.SwapFact{{PoolID: "v2"}, {PoolID: "v3"}}}}
@@ -118,6 +118,36 @@ func TestUniswapV3JournalPreservesLegacyScopeAndIncludesCompleteV2(t *testing.T)
 	chain.Key = "evm:43114"
 	if got := HistorySwapDecoderVersion(chain); got != domain.NativeAvalancheV3HistoryDecoder {
 		t.Fatal("settlement history version changed", got)
+	}
+}
+
+func TestOPStackSwapJournalPreservesUniswapV3InMixedPoolScope(t *testing.T) {
+	identity := "0x420dd381b31aef6683db6b902084cb0ffece40da"
+	code := strings.Repeat("a", 64)
+	stable := config.PoolConfig{Protocol: "aerodrome-v2-stable", Stable: &config.StablePoolConfig{
+		ExpectedFactory: identity, ExpectedCodeSHA256: code,
+	}}
+	v3 := config.PoolConfig{Protocol: "uniswap-v3", V3: &config.V3PoolConfig{
+		ExpectedFactory: identity, ExpectedCodeSHA256: code,
+	}}
+	chain := config.Chain{Key: "evm:8453", BlockIntegrity: ChainNativeCommitmentsV2,
+		UniswapV3Journal: true, Pools: []config.PoolConfig{v3, stable}}
+	pools := []domain.Pool{
+		{ChainKey: chain.Key, PoolID: "v3", Protocol: v3.Protocol, V3: &domain.V3State{}},
+		{ChainKey: chain.Key, PoolID: "aerodrome", Protocol: stable.Protocol, Stable: &domain.StableState{}},
+	}
+	if got := SwapJournalDecoder(chain, pools); got != domain.NativeUniswapV3SwapDecoder {
+		t.Fatalf("existing decoder changed without explicit admission: %s", got)
+	}
+	chain.OPStackSwapJournal = true
+	version := HistorySwapDecoderVersion(chain)
+	if version != domain.NativeOPStackSwapDecoder || SwapJournalDecoder(chain, pools) != version ||
+		!swapFactPool(chain.Key, stable, version) || !swapFactPool(chain.Key, v3, version) ||
+		swapFactPool("evm:10", stable, version) {
+		t.Fatalf("unexpected combined scope: %s", version)
+	}
+	if got := SwapJournalDecoder(chain, pools[:1]); got != domain.NativeUniswapV3SwapDecoder {
+		t.Fatalf("nonadmitted Aerodrome pool changed the published decoder: %s", got)
 	}
 }
 

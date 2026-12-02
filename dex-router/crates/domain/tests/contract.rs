@@ -165,4 +165,27 @@ fn http_record_checks_legacy_and_native_swap_fact_scopes() {
     );
     snapshot.pools[0].v3 = None;
     assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+
+    facts.decoder_version = "op-stack-v2-v3-swaps/1".into();
+    snapshot.pools[0].protocol = "aerodrome-v2-volatile".into();
+    snapshot.pools[0].stable = Some(
+        serde_json::from_value(serde_json::json!({
+            "code_sha256":"ab".repeat(32), "rate0":"1", "rate1":"1",
+            "amplification":"0", "admin_fee":0, "max_iterations":255
+        }))
+        .unwrap(),
+    );
+    facts.validate("BLOCK_COMMIT", &snapshot).unwrap();
+    assert_eq!(
+        facts::FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
+        facts
+    );
+    snapshot.pools[0].protocol = "velodrome-v2-volatile".into();
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+    snapshot.reference.block.chain_key = "evm:10".into();
+    snapshot.pools[0].chain_key = "evm:10".into();
+    let block = &mut facts.blocks[0];
+    block.block = snapshot.reference.block.clone();
+    block.swaps[0].event_id = format!("evm:10/{}/1/2", block.block.hash);
+    facts.validate("BLOCK_COMMIT", &snapshot).unwrap();
 }

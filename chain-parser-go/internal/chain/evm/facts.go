@@ -14,6 +14,10 @@ import (
 // keccak256("Swap(address,uint256,uint256,uint256,uint256,address)").
 const V2SwapTopic = "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"
 
+// Aerodrome and Velodrome index the recipient before the four amounts.
+// keccak256("Swap(address,address,uint256,uint256,uint256,uint256)").
+const opStackV2SwapTopic = "0xb3e2773606abfd36b5bd91394b3a54d1398336c65005baf7bf7a05efeffaf75b"
+
 // keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)").
 const v3SwapTopic = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"
 
@@ -46,6 +50,13 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
+	if nativeOPStackSwapScope(chain) {
+		for _, p := range chain.Pools {
+			if opStackV2FactPool(chain.Key, p) {
+				return domain.NativeOPStackSwapDecoder
+			}
+		}
+	}
 	if nativeUniswapV3SwapScope(chain) {
 		for _, p := range chain.Pools {
 			if uniswapV3FactPool(p) {
@@ -88,15 +99,32 @@ func nativeUniswapV3SwapScope(chain config.Chain) bool {
 	return chain.UniswapV3Journal && chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.NativeUniswapV3FactChain(chain.Key)
 }
 
-func swapFactPool(pool config.PoolConfig, version string) bool {
+func nativeOPStackSwapScope(chain config.Chain) bool {
+	return chain.OPStackSwapJournal && chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.NativeOPStackSwapChain(chain.Key)
+}
+
+func opStackV2FactPool(chain string, pool config.PoolConfig) bool {
+	return domain.NativeOPStackV2FactProtocol(chain, pool.Protocol) && pool.Stable != nil &&
+		domain.ValidateEVMIdentity(pool.Stable.ExpectedFactory, pool.Stable.ExpectedCodeSHA256) == nil
+}
+
+func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
 	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && version != domain.AvalancheSettlementDecoder ||
 		(version == domain.NativeBNBV2SwapDecoder || version == domain.NativeBNBPancakeSwapDecoder) && pancakeV2FactPool(pool) ||
 		version == domain.NativeBNBPancakeSwapDecoder && pancakeV3FactPool(pool) ||
-		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
+		version == domain.NativeOPStackSwapDecoder && opStackV2FactPool(chain, pool) ||
+		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
 }
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
 func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
+	if nativeOPStackSwapScope(chain) {
+		for _, p := range pools {
+			if p.ChainKey == chain.Key && domain.NativeOPStackV2FactPool(p) {
+				return domain.NativeOPStackSwapDecoder
+			}
+		}
+	}
 	var legacy, nativeBNB, nativeEthereumV2 bool
 	for _, p := range pools {
 		if nativeUniswapV3SwapScope(chain) && p.ChainKey == chain.Key && domain.NativeUniswapV3FactPool(p) {
@@ -130,7 +158,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	switch version {
 	case "":
 		return nil
-	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder:
+	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder:
 		return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 	}
 	// Legacy journal decoders exclude the complete V2 projection.
@@ -157,7 +185,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
 	scope := map[string]config.PoolConfig{}
 	for _, p := range pools {
-		if swapFactPool(p, version) {
+		if swapFactPool(block.ChainKey, p, version) {
 			scope[strings.ToLower(p.ID)] = p
 		}
 	}
@@ -173,6 +201,8 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 				topic = v3SwapTopic
 			} else if pancakeV3FactPool(p) {
 				topic = pancakeV3SwapTopic
+			} else if opStackV2FactPool(block.ChainKey, p) {
+				topic = opStackV2SwapTopic
 			}
 			if len(log.Topics) == 0 || strings.ToLower(log.Topics[0]) != topic {
 				continue
@@ -211,7 +241,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 
 func decodeSwapAmounts(raw []byte, topic string) ([4]domain.Amount, error) {
 	var amounts [4]domain.Amount
-	if topic == V2SwapTopic {
+	if topic == V2SwapTopic || topic == opStackV2SwapTopic {
 		if len(raw) != 128 {
 			return amounts, errors.New("SWAP_ABI_AMOUNTS")
 		}

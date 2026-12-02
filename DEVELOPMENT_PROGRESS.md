@@ -232,6 +232,10 @@ Base 主网从 finalized 高度 `64340311` 连续发布至少 24 个同代提交
 
 OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–160230915` 各通过 24 个同代连续提交。两轮分别以 Tenderly 和 PublicNode 为首选 RPC，并以另一家见证区块和回执。Tenderly 首选时的批量请求出现 HTTP 429，备用源接续了采集。两轮末块的四项 Uniswap V3 USDC/WETH 免地址报价与 QuoterV2 一致。485 条和 443 条采集记录分别通过优化模式离线重放，报告与现场逐字节一致。两轮沿用 2,400 秒开发验收时效，分别使用 2 个和 4 个 staging worker。编译产物和临时采集、日志及报告已清理。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
+2026-12-02，Base 的 Aerodrome V2 和 OP Mainnet 的 Velodrome V2 接入原生回执验证后的 Swap 事实。启用链配置 `op_stack_swap_journal` 后，已准入的 stable 和 volatile 池使用 `op-stack-v2-v3-swaps/1`，同范围的 Uniswap V2 和标准 Uniswap V3 事实继续发布。Go 的区块提交、历史回补和原生证据重放使用同一事件布局，Rust 两套领域契约核对链和池协议。 [Aerodrome 合约接口](https://raw.githubusercontent.com/aerodrome-finance/contracts/main/contracts/interfaces/IPool.sol) · [Velodrome 合约接口](https://raw.githubusercontent.com/velodrome-finance/contracts/main/contracts/interfaces/IPool.sol)
+
+双源固定块复验覆盖 Base `65027083` 的 10 条回执和 OP Mainnet `160298309` 的 96 条回执。Base 的 Tenderly 与 Alchemy 核对交易索引 `7`、日志 `17`，USDC 输入 `5070000`，WETH 输出 `3033163479232262`。OP 的 PublicNode 与 Tenderly 核对交易索引 `76`、日志 `318`，WETH 输入 `95935729884686`，USDC 输出 `159533`，金额均为最小单位。两组各七项按块哈希读取的状态响应在各自两家 RPC 一致。复验覆盖完整区块读取、工厂和实现代码准入、journal 事实范围及历史原样重放。Go 配置、领域、journal 全包及 EVM 和服务定向竞态通过，Rust 两套领域契约各 5 项通过。首次 OP 样本的双源验证超过测试的 16 MiB 证明预算，本次保留预算内样本。两协议的连续实时 journal 与 Router 逐块报价联验仍待完成。 [两链固定块回归](chain-parser-go/internal/service/catalog_runtime_native_test.go)
+
 ### 首批链迭代目标
 
 固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)

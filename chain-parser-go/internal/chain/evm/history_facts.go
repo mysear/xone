@@ -160,7 +160,7 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 	pools := []config.PoolConfig{}
 	seen := map[string]bool{}
 	for _, p := range chain.Pools {
-		if !swapFactPool(p, version) {
+		if !swapFactPool(chain.Key, p, version) {
 			continue
 		}
 		key := strings.ToLower(p.ID)

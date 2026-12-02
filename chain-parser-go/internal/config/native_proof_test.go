@@ -30,6 +30,30 @@ func TestUniswapV3JournalRequiresSupportedNativeChain(t *testing.T) {
 	}
 }
 
+func TestOPStackSwapJournalRequiresBaseOrOptimismWithNativeCommitments(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.OPStackSwapJournal = true
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	const native = "known-evm-native-commitments-v2"
+	for _, tc := range []struct{ chain, integrity, wantError string }{
+		{chain: "evm:10", integrity: native},
+		{chain: "evm:8453", integrity: native},
+		{chain: "evm:1", integrity: native, wantError: "CONFIG_OP_STACK_SWAP_JOURNAL"},
+		{chain: "evm:10", integrity: "", wantError: "CONFIG_OP_STACK_SWAP_JOURNAL"},
+	} {
+		chain.Key, chain.BlockIntegrity = tc.chain, tc.integrity
+		err := c.Validate("chain-parser-go")
+		if (err == nil && tc.wantError != "") || (err != nil && err.Error() != tc.wantError) {
+			t.Errorf("chain=%s integrity=%s got=%v want=%q", tc.chain, tc.integrity, err, tc.wantError)
+		}
+	}
+}
+
 func TestNativeProofConfigurationRequiresKnownChainAndFiniteExplicitLimits(t *testing.T) {
 	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {

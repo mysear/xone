@@ -104,6 +104,16 @@ python3.11 -B integration/tools/acceptance/public_evm_window.py \
   --quote-binary dex-router/target/debug/dex-router
 ```
 
+### Base Aerodrome V2 与 OP Mainnet Velodrome V2
+
+在这两条链的 Go Parser 配置中，`op_stack_swap_journal` 为 `true` 时，原生区块及回执校验后的已准入 Aerodrome V2 或 Velodrome V2 池使用 `op-stack-v2-v3-swaps/1`。该版本保留同范围内的标准 Uniswap V2 和 V3 事实。至少有一个对应的 V2 池准入后，常规提交才开始使用新版本。固定块回归用两组 RPC 的正文、回执和按块哈希读取的池状态重建 Swap。
+
+```sh
+cd chain-parser-go
+go test -race -count=1 ./internal/service \
+  -run '^TestNative(BaseHistoryReplaysAerodromeV2Swap|OptimismHistoryReplaysVelodromeV2Swap)$'
+```
+
 <a id="ethereum-uniswap-v3-swap-window"></a>
 
 Ethereum 的标准 Uniswap V3 池可沿用相同入口。使用 `--chain ethereum --pool-protocol uniswap-v3 --commits 32 --require-swaps`，两个解析 RPC 设为 `https://eth.drpc.org` 与 `https://mainnet.gateway.tenderly.co`，两个 QuoterV2 来源设为 `https://mainnet.gateway.tenderly.co` 与 `https://ethereum-rpc.publicnode.com`。主网复验使用 `--window-timeout 820 --max-finalized-age-seconds 1800 --max-tail-blocks 384 --block-stage-workers 2 --poll-interval-ms 12000`。封存回放允许在两个来源之间复用完全匹配的哈希固定状态请求，每一笔复用计入报告的 `rerouted_state_requests`。区块正文和回执仍从各自来源核验。

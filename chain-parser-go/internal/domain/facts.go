@@ -12,6 +12,7 @@ const NativeBNBV2SwapDecoder = "evm-v2-swap/2"
 const NativeBNBPancakeSwapDecoder = "bsc-pancake-swaps/1"
 const NativeEthereumV2SwapDecoder = "ethereum-uniswap-v2-swap/1"
 const NativeUniswapV3SwapDecoder = "uniswap-v2-v3-swaps/1"
+const NativeOPStackSwapDecoder = "op-stack-v2-v3-swaps/1"
 const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
 
@@ -37,6 +38,25 @@ func NativeUniswapV3FactChain(chain string) bool {
 
 func NativeUniswapV3FactPool(pool Pool) bool {
 	return NativeUniswapV3FactChain(pool.ChainKey) && pool.Protocol == "uniswap-v3" && pool.V3 != nil
+}
+
+func NativeOPStackSwapChain(chain string) bool {
+	return chain == "evm:10" || chain == "evm:8453"
+}
+
+func NativeOPStackV2FactProtocol(chain, protocol string) bool {
+	switch chain {
+	case "evm:10":
+		return protocol == "velodrome-v2-stable" || protocol == "velodrome-v2-volatile"
+	case "evm:8453":
+		return protocol == "aerodrome-v2-stable" || protocol == "aerodrome-v2-volatile"
+	default:
+		return false
+	}
+}
+
+func NativeOPStackV2FactPool(pool Pool) bool {
+	return NativeOPStackV2FactProtocol(pool.ChainKey, pool.Protocol) && pool.Stable != nil
 }
 
 type SwapFact struct {
@@ -77,9 +97,10 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeBNB := (f.DecoderVersion == NativeBNBV2SwapDecoder || f.DecoderVersion == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
 	nativeEthereum := f.DecoderVersion == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
 	nativeUniswapV3 := f.DecoderVersion == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
+	nativeOPStack := f.DecoderVersion == NativeOPStackSwapDecoder && NativeOPStackSwapChain(tip.ChainKey)
 	nativeAvalanche := f.DecoderVersion == NativeAvalancheV3HistoryDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
 	settlement := f.DecoderVersion == AvalancheSettlementDecoder && tip.ChainKey == "evm:43114"
-	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
+	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if kind != "BLOCK_COMMIT" && kind != "REORG_COMMIT" {

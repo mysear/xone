@@ -162,7 +162,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		}
 		if version == RawStagedDecoderVersion && unit.NormalizedFacts != nil {
 			switch unit.NormalizedFacts.DecoderVersion {
-			case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder:
+			case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder:
 				continue
 			}
 		}
@@ -188,6 +188,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 			chain.V2CompleteJournal = chain.Key == "evm:1"
 			chain.PancakeV3Journal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeBNBPancakeSwapDecoder
 			chain.UniswapV3Journal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeUniswapV3SwapDecoder
+			chain.OPStackSwapJournal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeOPStackSwapDecoder
 		}
 		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{{Block: staged.Block, Swaps: staged.Swaps}}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)

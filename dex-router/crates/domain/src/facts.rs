@@ -61,6 +61,8 @@ impl FactBatch {
                 tip.chain_key.as_str(),
                 "evm:1" | "evm:10" | "evm:137" | "evm:8453" | "evm:42161"
             );
+        let op_stack = self.decoder_version == "op-stack-v2-v3-swaps/1"
+            && matches!(tip.chain_key.as_str(), "evm:10" | "evm:8453");
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
         if self.schema_version != 1
             || (self.decoder_version != "uniswap-v2/1"
@@ -68,6 +70,7 @@ impl FactBatch {
                 && !pancake_v3
                 && !native_ethereum
                 && !uniswap_v3
+                && !op_stack
                 && !settlement)
             || self.blocks.len() + self.reverted_blocks.len() > 100000
         {
@@ -104,10 +107,20 @@ impl FactBatch {
         let uniswap_v3_scope = |pool: &Pool| {
             pool.chain_key == tip.chain_key && pool.protocol == "uniswap-v3" && pool.v3.is_some()
         };
+        let op_stack_v2_scope = |pool: &Pool| {
+            pool.chain_key == tip.chain_key
+                && pool.stable.is_some()
+                && matches!(
+                    (pool.chain_key.as_str(), pool.protocol.as_str()),
+                    ("evm:10", "velodrome-v2-stable" | "velodrome-v2-volatile")
+                        | ("evm:8453", "aerodrome-v2-stable" | "aerodrome-v2-volatile")
+                )
+        };
         if (native_bnb && !pools.iter().any(pancake_scope))
             || (pancake_v3 && !pools.iter().any(pancake_v3_scope))
             || (native_ethereum && !pools.iter().any(ethereum_scope))
             || (uniswap_v3 && !pools.iter().any(uniswap_v3_scope))
+            || (op_stack && !pools.iter().any(op_stack_v2_scope))
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
@@ -157,7 +170,8 @@ impl FactBatch {
                     || ((native_bnb || pancake_v3) && pancake_scope(pool))
                     || (pancake_v3 && pancake_v3_scope(pool))
                     || (native_ethereum && ethereum_scope(pool))
-                    || (uniswap_v3
+                    || (op_stack && op_stack_v2_scope(pool))
+                    || ((uniswap_v3 || op_stack)
                         && (uniswap_v3_scope(pool)
                             || (pool.chain_key == tip.chain_key
                                 && pool.protocol == crate::v2_swap::PROFILE
