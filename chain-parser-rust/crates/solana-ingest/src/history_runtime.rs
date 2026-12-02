@@ -1,6 +1,7 @@
 //! Normal public history RPC worker. Network I/O never holds the online actor.
 use crate::{
     checkpoint_remote::Remote,
+    history_projection,
     history_queue::*,
     rpc::{build_client, provider_deadline},
     store::Store,
@@ -66,6 +67,18 @@ mod transaction_version_tests {
         let transactions =
             block_transactions(&json!({"maxSupportedTransactionVersion": 1}), block).unwrap();
         assert_eq!(transactions.len(), 207);
+        let compact = rpc_result(history_projection::block_reply(&receipt.response).unwrap())
+            .expect("decode the compact proof from the same receipt");
+        let compact_transactions = block_transactions(&receipt.params[1], &compact).unwrap();
+        assert_eq!(compact_transactions.len(), transactions.len());
+        for (small, full) in compact_transactions.iter().zip(transactions) {
+            assert_eq!(small["version"], full["version"]);
+            assert_eq!(
+                small["transaction"]["signatures"],
+                full["transaction"]["signatures"]
+            );
+            assert_eq!(small["meta"]["fee"], full["meta"]["fee"]);
+        }
         for (version, count) in [(json!("legacy"), 62), (json!(0), 66), (json!(1), 79)] {
             assert_eq!(
                 transactions
@@ -89,6 +102,7 @@ mod transaction_version_tests {
             "signatures"
         );
         let expected_header = header(slot, block, u64::MAX).unwrap();
+        assert_eq!(header(slot, &compact, u64::MAX).unwrap(), expected_header);
         let fetched = fetched_block_header(slot, &receipt, u64::MAX).unwrap();
         assert_eq!(
             (fetched.hash, fetched.parent_slot, fetched.parent_hash),
@@ -107,6 +121,7 @@ mod transaction_version_tests {
             .unwrap();
             assert_eq!(header(slot, &witnessed, u64::MAX).unwrap(), expected_header);
             verify_block_signatures(transactions, &witnessed["signatures"]).unwrap();
+            verify_block_signatures(compact_transactions, &witnessed["signatures"]).unwrap();
         }
         let mut reordered: Vec<_> = transactions
             .iter()
@@ -143,6 +158,69 @@ mod transaction_version_tests {
                 "HISTORY_TRANSACTION_VERSION"
             );
         }
+    }
+
+    #[test]
+    fn compact_and_full_block_validation_match_for_invalid_facts() {
+        let signature = bs58::encode([9u8; 64]).into_string();
+        let tx = json!({
+            "version": 1,
+            "transaction": {
+                "message": {"transactionConfig": {"computeUnitLimit": 300000}},
+                "signatures": [signature],
+            },
+            "meta": {"err": null, "fee": 5000, "logMessages": ["keep the exact raw receipt"]},
+        });
+        for (path, bad) in [
+            ("/version", json!(2)),
+            ("/version", Value::Null),
+            ("/transaction/message", json!([])),
+            (
+                "/transaction/message/transactionConfig",
+                json!("not an object"),
+            ),
+            ("/transaction/signatures", json!([])),
+            ("/transaction/signatures/0", json!("too short")),
+            ("/meta", Value::Null),
+            ("/meta/fee", json!("5000")),
+        ] {
+            let mut bad_tx = tx.clone();
+            *bad_tx.pointer_mut(path).unwrap() = bad;
+            let reply = serde_json::to_vec(&json!({
+                "jsonrpc":"2.0", "id":1, "result":{"transactions":[bad_tx]},
+            }))
+            .unwrap();
+            let full = rpc_result(serde_json::from_slice(&reply).unwrap()).unwrap();
+            let compact = rpc_result(history_projection::block_reply(&reply).unwrap()).unwrap();
+            let options = json!({"maxSupportedTransactionVersion":1});
+            assert_eq!(
+                block_transactions(&options, &full).unwrap_err().0,
+                block_transactions(&options, &compact).unwrap_err().0,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_decoder_validates_discarded_json() {
+        let base = br#"{"jsonrpc":"2.0","id":1,"result":{"end":"#;
+        let nesting = "[".repeat(150) + "0" + &"]".repeat(150) + "}}";
+        for tail in [
+            br#"{"n":1e400}}}"#.as_slice(),
+            br#""\uD800"}}"#,
+            &[b'"', 255, b'"', b'}', b'}'],
+            br#"null}} false"#,
+            nesting.as_bytes(),
+        ] {
+            let mut reply = base.to_vec();
+            reply.extend(tail);
+            assert!(serde_json::from_slice::<Value>(&reply).is_err());
+            assert!(history_projection::block_reply(&reply).is_err());
+        }
+        let duplicate = br#"{"jsonrpc":"2.0","id":1,"result":{"parentSlot":"bad","parentSlot":2}}"#;
+        let full = rpc_result(serde_json::from_slice(duplicate).unwrap()).unwrap();
+        let compact = rpc_result(history_projection::block_reply(duplicate).unwrap()).unwrap();
+        assert_eq!(compact["parentSlot"], full["parentSlot"]);
     }
 }
 
@@ -200,7 +278,10 @@ fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()
 }
 
 fn value(r: &RpcReceipt) -> Result<Value> {
-    let mut v: Value = serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?;
+    rpc_result(serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?)
+}
+
+fn rpc_result(mut v: Value) -> Result<Value> {
     if v["jsonrpc"] == "2.0"
         && v["id"] == 1
         && (v["error"]["code"].as_i64().is_some() || v.get("result").is_some_and(Value::is_null))
@@ -454,6 +535,9 @@ pub(crate) fn validate_page_evidence(
     let mut blocks = BTreeMap::new();
     let mut signature_witnesses = BTreeMap::new();
     let mut transferred = 0usize;
+    // Older pages can contain expanded facts that must match all the data
+    // in the receipts. Compact pages compare header identities and evidence.
+    let compact = p.produced.iter().all(|block| block.transactions.is_null());
     for r in &p.raw {
         transferred = transferred
             .checked_add(r.response.len())
@@ -464,7 +548,15 @@ pub(crate) fn validate_page_evidence(
         {
             return Err(err("HISTORY_RESPONSE_BUDGET"));
         }
-        let mut v = value(r)?;
+        let mut v =
+            if compact && r.method == "getBlock" && r.params[1]["transactionDetails"] == "full" {
+                rpc_result(
+                    history_projection::block_reply(&r.response)
+                        .map_err(|_| err("HISTORY_RPC_JSON"))?,
+                )?
+            } else {
+                value(r)?
+            };
         match r.method.as_str() {
             "getGenesisHash" => {
                 if v.as_str() != Some(p.dataset.genesis_hash.as_str()) {

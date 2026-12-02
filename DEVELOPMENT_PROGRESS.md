@@ -7077,6 +7077,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 历史回执的验证字段解码（2026-12-03，P0-1）
+
+验证紧凑历史页时，Serde 逐项读取区块 JSON，只构建用于核对的区块身份、交易版本、签名和必要的元数据字段。其余字段经过同一解码器的语法、数字、字符串和深度校验。页中保留原始回执字节。带完整交易事实的旧页仍逐项比较完整内容，按需读取时从原始回执恢复完整交易。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+固定主网槽位 `476473874` 的完整回执为 1,483,673 字节，包含 207 笔 legacy、v0 和 v1 交易。两个解码器各交错运行 41 次，执行相同的交易检查并逐笔核对有序主签名。优化构建的中位数从 13.133 降至 3.141 毫秒，调试构建从 46.872 降至 29.138 毫秒。回归还核对两条路径对异常版本、元数据、签名、UTF-8、数值溢出和过深嵌套的处理。 [验证入口](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+
+主网复验使用 QuickNode 在线、PublicNode 专用补扫、Solana 官方 RPC 独立见证。90.123 秒内观测到八页并发，连续落盘 17 槽，独立核对前 11 槽。五份连续归档覆盖 `476680970–476680980`，共 33,307,076 字节和 3,780 笔有序交易主签名。在线前、中、后的 12 份双向两跳报价通过。同期 finalized 推进 278 槽，连续积压从 168 增至 429 槽，观测到 `HISTORY_SOURCE_DEADLINE`，容量判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。持续追赶与原生历史 Bank 仍待验收。 [主网验收入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 库 80 项和历史回补联验 32 项通过，3 项独立环境用例按默认配置跳过。常规 Parser 使用锁定依赖构建，Rust 格式和定向 Clippy 通过。
+
 ## Solana 历史页按实际提交范围核验后继块（2026-12-03，P0-1）
 
 历史 worker 先校验开页 finalized 锚点和槽位列表，再读取完整区块及签名。正文超出页预算时，按可保留的连续前缀重新查询槽位列表和后继块。完整页沿用原列表并核验原范围的后继块。范围和正文证据到齐后再读取结束锚点。所有请求共用读取期限和字节预算，证据落盘前复核。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

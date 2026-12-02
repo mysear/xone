@@ -128,10 +128,11 @@ The page keeps the same receipt order for replay, and a changed bound head
 or parent invalidates the page.
 
 During collection, the worker reads the block identities from both views and
-requires them to agree. It keeps the exact response bytes and builds the
-transaction arrays during blocking page verification, which checks the full
-receipts and ordered signatures before the durable write. New pages store the
-identities under
+requires them to agree. During blocking verification of compact pages, the
+normal JSON decoder walks the full receipt and retains the block identity,
+transaction version, required metadata and ordered signatures for comparison.
+Expanded facts use the complete decoded transactions for comparison. New
+pages store the identities under
 `produced` and the transaction arrays and metadata in the Base64 `raw` receipt
 for each slot with `transactionDetails: full`. `HistoryPage::decode`
 reconstructs the arrays and accepts earlier pages with inline
