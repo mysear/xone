@@ -1,0 +1,900 @@
+{
+  "v3": {
+    "sqrt_price_x96": "228158419058667928272824",
+    "tick": -255169,
+    "liquidity": "3479090976380319647",
+    "tick_spacing": 10,
+    "factory": "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad",
+    "code_sha256": "c1df88e5f52f9cec10ef7881b4d75c8bce5cebc06d528cc2aa9d91eadbf38eaa",
+    "max_steps": 256,
+    "tick_words": [
+      {
+        "word_pos": -100,
+        "bitmap": "107154276939635644577750777097949234128728552657118017217592138847755880153831"
+      }
+    ],
+    "ticks": [
+      {
+        "tick": -256000,
+        "liquidity_gross": "2226298230848498",
+        "liquidity_net": "2226298230848498"
+      },
+      {
+        "tick": -255990,
+        "liquidity_gross": "384517929663322",
+        "liquidity_net": "384517929663322"
+      },
+      {
+        "tick": -255980,
+        "liquidity_gross": "1029103778539147",
+        "liquidity_net": "1029103778539147"
+      },
+      {
+        "tick": -255950,
+        "liquidity_gross": "451658494501575",
+        "liquidity_net": "451658494501575"
+      },
+      {
+        "tick": -255940,
+        "liquidity_gross": "1077552284432639",
+        "liquidity_net": "1077552284432639"
+      },
+      {
+        "tick": -255930,
+        "liquidity_gross": "298139705326950",
+        "liquidity_net": "298139705326950"
+      },
+      {
+        "tick": -255910,
+        "liquidity_gross": "17869009964627",
+        "liquidity_net": "17869009964627"
+      },
+      {
+        "tick": -255860,
+        "liquidity_gross": "85458094498598858",
+        "liquidity_net": "85458094498598858"
+      },
+      {
+        "tick": -255850,
+        "liquidity_gross": "1130858423596443",
+        "liquidity_net": "-767094910877941"
+      },
+      {
+        "tick": -255810,
+        "liquidity_gross": "6292047324879013",
+        "liquidity_net": "6292047324879013"
+      },
+      {
+        "tick": -255800,
+        "liquidity_gross": "4827216912026833",
+        "liquidity_net": "4827216912026833"
+      },
+      {
+        "tick": -255790,
+        "liquidity_gross": "1423874709815930",
+        "liquidity_net": "1423874709815930"
+      },
+      {
+        "tick": -255780,
+        "liquidity_gross": "300817931349145",
+        "liquidity_net": "300817931349145"
+      },
+      {
+        "tick": -255770,
+        "liquidity_gross": "6298119450834329",
+        "liquidity_net": "6298119450834329"
+      },
+      {
+        "tick": -255740,
+        "liquidity_gross": "4519762456611666",
+        "liquidity_net": "4519762456611666"
+      },
+      {
+        "tick": -255730,
+        "liquidity_gross": "665309701837743",
+        "liquidity_net": "665309701837743"
+      },
+      {
+        "tick": -255670,
+        "liquidity_gross": "2238312156464098",
+        "liquidity_net": "2238312156464098"
+      },
+      {
+        "tick": -255640,
+        "liquidity_gross": "2550111656303",
+        "liquidity_net": "2550111656303"
+      },
+      {
+        "tick": -255610,
+        "liquidity_gross": "314446633718122",
+        "liquidity_net": "314446633718122"
+      },
+      {
+        "tick": -255590,
+        "liquidity_gross": "486724893934",
+        "liquidity_net": "486724893934"
+      },
+      {
+        "tick": -255580,
+        "liquidity_gross": "11905610563391605",
+        "liquidity_net": "11905610563391605"
+      },
+      {
+        "tick": -255570,
+        "liquidity_gross": "9899086506542336",
+        "liquidity_net": "9871100476005648"
+      },
+      {
+        "tick": -255540,
+        "liquidity_gross": "547706488033647",
+        "liquidity_net": "547706488033647"
+      },
+      {
+        "tick": -255530,
+        "liquidity_gross": "2161145859723546706",
+        "liquidity_net": "2161041685392648356"
+      },
+      {
+        "tick": -255520,
+        "liquidity_gross": "5678804633635971",
+        "liquidity_net": "5678804633635971"
+      },
+      {
+        "tick": -255510,
+        "liquidity_gross": "1253409000166429",
+        "liquidity_net": "1253409000166429"
+      },
+      {
+        "tick": -255500,
+        "liquidity_gross": "1776142909887453",
+        "liquidity_net": "1776142909887453"
+      },
+      {
+        "tick": -255470,
+        "liquidity_gross": "1200139437068336",
+        "liquidity_net": "1200139437068336"
+      },
+      {
+        "tick": -255460,
+        "liquidity_gross": "6546763501301352",
+        "liquidity_net": "6546763501301352"
+      },
+      {
+        "tick": -255450,
+        "liquidity_gross": "35505726130695678",
+        "liquidity_net": "35505726130695678"
+      },
+      {
+        "tick": -255440,
+        "liquidity_gross": "3475988114599179",
+        "liquidity_net": "3475988114599179"
+      },
+      {
+        "tick": -255430,
+        "liquidity_gross": "26786389649292003",
+        "liquidity_net": "26786389649292003"
+      },
+      {
+        "tick": -255410,
+        "liquidity_gross": "12343448795406631",
+        "liquidity_net": "12343448795406631"
+      },
+      {
+        "tick": -255400,
+        "liquidity_gross": "2509591390976063",
+        "liquidity_net": "2509591390976063"
+      },
+      {
+        "tick": -255390,
+        "liquidity_gross": "4403033649314130",
+        "liquidity_net": "4403033649314130"
+      },
+      {
+        "tick": -255370,
+        "liquidity_gross": "77706872313268",
+        "liquidity_net": "77706872313268"
+      },
+      {
+        "tick": -255360,
+        "liquidity_gross": "134390134751946",
+        "liquidity_net": "134390134751946"
+      },
+      {
+        "tick": -255350,
+        "liquidity_gross": "1471985905074235",
+        "liquidity_net": "-1471985905074235"
+      },
+      {
+        "tick": -255340,
+        "liquidity_gross": "1493207457567124",
+        "liquidity_net": "1493207457567124"
+      },
+      {
+        "tick": -255330,
+        "liquidity_gross": "12576702330151228",
+        "liquidity_net": "12576702330151228"
+      },
+      {
+        "tick": -255320,
+        "liquidity_gross": "22381246776987088",
+        "liquidity_net": "22381246776987088"
+      },
+      {
+        "tick": -255310,
+        "liquidity_gross": "618635616442966",
+        "liquidity_net": "618635616442966"
+      },
+      {
+        "tick": -255290,
+        "liquidity_gross": "7834256111562004",
+        "liquidity_net": "7834256111562004"
+      },
+      {
+        "tick": -255280,
+        "liquidity_gross": "5483369816425495",
+        "liquidity_net": "5483369427930895"
+      },
+      {
+        "tick": -255270,
+        "liquidity_gross": "430189295512348",
+        "liquidity_net": "430189295512348"
+      },
+      {
+        "tick": -255260,
+        "liquidity_gross": "801582603126595",
+        "liquidity_net": "801582603126595"
+      },
+      {
+        "tick": -255250,
+        "liquidity_gross": "76991739820893525",
+        "liquidity_net": "76991739820893525"
+      },
+      {
+        "tick": -255240,
+        "liquidity_gross": "7979571494210785",
+        "liquidity_net": "7979571494210785"
+      },
+      {
+        "tick": -255220,
+        "liquidity_gross": "2316014338653984",
+        "liquidity_net": "2316014338653984"
+      },
+      {
+        "tick": -255210,
+        "liquidity_gross": "26786442995838",
+        "liquidity_net": "26786442995838"
+      },
+      {
+        "tick": -255180,
+        "liquidity_gross": "14222550019843975",
+        "liquidity_net": "14222550019843975"
+      },
+      {
+        "tick": -255170,
+        "liquidity_gross": "4246204609295641",
+        "liquidity_net": "4246204609295641"
+      },
+      {
+        "tick": -255160,
+        "liquidity_gross": "3118885844283",
+        "liquidity_net": "3118885844283"
+      },
+      {
+        "tick": -255140,
+        "liquidity_gross": "221779968471416",
+        "liquidity_net": "221779968471416"
+      },
+      {
+        "tick": -255120,
+        "liquidity_gross": "163825686610221",
+        "liquidity_net": "163825686610221"
+      },
+      {
+        "tick": -255110,
+        "liquidity_gross": "332411277439231",
+        "liquidity_net": "332411277439231"
+      },
+      {
+        "tick": -255100,
+        "liquidity_gross": "3162863027598011",
+        "liquidity_net": "3162863027598011"
+      },
+      {
+        "tick": -255090,
+        "liquidity_gross": "3002469615189154",
+        "liquidity_net": "2988201635266504"
+      },
+      {
+        "tick": -255080,
+        "liquidity_gross": "155561585174",
+        "liquidity_net": "155561585174"
+      },
+      {
+        "tick": -255070,
+        "liquidity_gross": "851476308993509",
+        "liquidity_net": "851476308993509"
+      },
+      {
+        "tick": -255050,
+        "liquidity_gross": "158929386112673",
+        "liquidity_net": "158929386112673"
+      },
+      {
+        "tick": -255040,
+        "liquidity_gross": "972746499273680",
+        "liquidity_net": "972746499273680"
+      },
+      {
+        "tick": -255000,
+        "liquidity_gross": "986684084878225",
+        "liquidity_net": "986684084878225"
+      },
+      {
+        "tick": -254970,
+        "liquidity_gross": "601024032343042",
+        "liquidity_net": "601024032343042"
+      },
+      {
+        "tick": -254950,
+        "liquidity_gross": "326378888834939",
+        "liquidity_net": "-302514378601305"
+      },
+      {
+        "tick": -254940,
+        "liquidity_gross": "469401813541913",
+        "liquidity_net": "469401813541913"
+      },
+      {
+        "tick": -254930,
+        "liquidity_gross": "2663364827369614",
+        "liquidity_net": "2663364827369614"
+      },
+      {
+        "tick": -254920,
+        "liquidity_gross": "8319721910619699",
+        "liquidity_net": "8319721910619699"
+      },
+      {
+        "tick": -254910,
+        "liquidity_gross": "735990643982194",
+        "liquidity_net": "735990643982194"
+      },
+      {
+        "tick": -254880,
+        "liquidity_gross": "94518016886646",
+        "liquidity_net": "94518016886646"
+      },
+      {
+        "tick": -254870,
+        "liquidity_gross": "288937623457066",
+        "liquidity_net": "288937623457066"
+      },
+      {
+        "tick": -254860,
+        "liquidity_gross": "32370482315994",
+        "liquidity_net": "32370482315994"
+      },
+      {
+        "tick": -254840,
+        "liquidity_gross": "3011417206684935",
+        "liquidity_net": "3011417206684935"
+      },
+      {
+        "tick": -254830,
+        "liquidity_gross": "64307856839325863",
+        "liquidity_net": "64307855749171433"
+      },
+      {
+        "tick": -254800,
+        "liquidity_gross": "6987485563934361",
+        "liquidity_net": "-5596609085823665"
+      },
+      {
+        "tick": -254770,
+        "liquidity_gross": "149391515875432",
+        "liquidity_net": "149391515875432"
+      },
+      {
+        "tick": -254750,
+        "liquidity_gross": "3186741767638084",
+        "liquidity_net": "3186741767638084"
+      },
+      {
+        "tick": -254740,
+        "liquidity_gross": "28296631422364",
+        "liquidity_net": "28296631422364"
+      },
+      {
+        "tick": -254730,
+        "liquidity_gross": "4002160890459921",
+        "liquidity_net": "3750669735137737"
+      },
+      {
+        "tick": -254720,
+        "liquidity_gross": "255606739822004470",
+        "liquidity_net": "255606739822004470"
+      },
+      {
+        "tick": -254710,
+        "liquidity_gross": "1248744628063747",
+        "liquidity_net": "-1248744628063747"
+      },
+      {
+        "tick": -254700,
+        "liquidity_gross": "69247768893035",
+        "liquidity_net": "69247768893035"
+      },
+      {
+        "tick": -254690,
+        "liquidity_gross": "95803814172",
+        "liquidity_net": "95803814172"
+      },
+      {
+        "tick": -254680,
+        "liquidity_gross": "1077361258933909",
+        "liquidity_net": "1077361258933909"
+      },
+      {
+        "tick": -254670,
+        "liquidity_gross": "3544692225639453",
+        "liquidity_net": "-1700967946615387"
+      },
+      {
+        "tick": -254660,
+        "liquidity_gross": "437812301221502",
+        "liquidity_net": "-437812301221502"
+      },
+      {
+        "tick": -254650,
+        "liquidity_gross": "3330926616804393",
+        "liquidity_net": "3330926616804393"
+      },
+      {
+        "tick": -254640,
+        "liquidity_gross": "782685445311983",
+        "liquidity_net": "656759557776795"
+      },
+      {
+        "tick": -254630,
+        "liquidity_gross": "24651846710627605",
+        "liquidity_net": "24651846710627605"
+      },
+      {
+        "tick": -254620,
+        "liquidity_gross": "1728609845949410",
+        "liquidity_net": "1728609845949410"
+      },
+      {
+        "tick": -254610,
+        "liquidity_gross": "7440919005387465",
+        "liquidity_net": "7440919005387465"
+      },
+      {
+        "tick": -254600,
+        "liquidity_gross": "3988656862035815",
+        "liquidity_net": "478782484534173"
+      },
+      {
+        "tick": -254590,
+        "liquidity_gross": "85368777565899717",
+        "liquidity_net": "-85368777565899717"
+      },
+      {
+        "tick": -254580,
+        "liquidity_gross": "12878253819233716",
+        "liquidity_net": "-9861265905591660"
+      },
+      {
+        "tick": -254570,
+        "liquidity_gross": "1423874709815930",
+        "liquidity_net": "-1423874709815930"
+      },
+      {
+        "tick": -254560,
+        "liquidity_gross": "113855493005258632",
+        "liquidity_net": "94919486223443380"
+      },
+      {
+        "tick": -254540,
+        "liquidity_gross": "12377084000924475",
+        "liquidity_net": "-12309813589888787"
+      },
+      {
+        "tick": -254530,
+        "liquidity_gross": "11562861351773860",
+        "liquidity_net": "-11562861351773860"
+      },
+      {
+        "tick": -254520,
+        "liquidity_gross": "33635205517844",
+        "liquidity_net": "-33635205517844"
+      },
+      {
+        "tick": -254500,
+        "liquidity_gross": "3139067948755639",
+        "liquidity_net": "3138225807642179"
+      },
+      {
+        "tick": -254480,
+        "liquidity_gross": "915867698200506",
+        "liquidity_net": "915867698200506"
+      },
+      {
+        "tick": -254470,
+        "liquidity_gross": "356275790238193",
+        "liquidity_net": "356275790238193"
+      },
+      {
+        "tick": -254460,
+        "liquidity_gross": "177195828853103",
+        "liquidity_net": "-177195828853103"
+      },
+      {
+        "tick": -254450,
+        "liquidity_gross": "44819360363740",
+        "liquidity_net": "-44819360363740"
+      },
+      {
+        "tick": -254430,
+        "liquidity_gross": "109709188556",
+        "liquidity_net": "109709188556"
+      },
+      {
+        "tick": -254420,
+        "liquidity_gross": "16812887301502",
+        "liquidity_net": "16812887301502"
+      },
+      {
+        "tick": -254410,
+        "liquidity_gross": "81661954303951",
+        "liquidity_net": "81661954303951"
+      },
+      {
+        "tick": -254390,
+        "liquidity_gross": "1446764258803758",
+        "liquidity_net": "1446764258803758"
+      },
+      {
+        "tick": -254370,
+        "liquidity_gross": "591291477317645",
+        "liquidity_net": "-591291477317645"
+      },
+      {
+        "tick": -254360,
+        "liquidity_gross": "2866541369863485",
+        "liquidity_net": "1411173830035677"
+      },
+      {
+        "tick": -254350,
+        "liquidity_gross": "24091595587677258",
+        "liquidity_net": "-2097683629641466"
+      },
+      {
+        "tick": -254340,
+        "liquidity_gross": "523101922478255008",
+        "liquidity_net": "-511899730725052254"
+      },
+      {
+        "tick": -254330,
+        "liquidity_gross": "2694692613247052",
+        "liquidity_net": "2661066838644048"
+      },
+      {
+        "tick": -254310,
+        "liquidity_gross": "31903791840",
+        "liquidity_net": "31903791840"
+      },
+      {
+        "tick": -254300,
+        "liquidity_gross": "255833448130435868",
+        "liquidity_net": "-255375153393528144"
+      },
+      {
+        "tick": -254270,
+        "liquidity_gross": "3851573786923",
+        "liquidity_net": "3851573786923"
+      },
+      {
+        "tick": -254260,
+        "liquidity_gross": "340607427738289",
+        "liquidity_net": "340607427738289"
+      },
+      {
+        "tick": -254250,
+        "liquidity_gross": "390662556082743",
+        "liquidity_net": "390662556082743"
+      },
+      {
+        "tick": -254240,
+        "liquidity_gross": "4614197244403",
+        "liquidity_net": "-4614197244403"
+      },
+      {
+        "tick": -254230,
+        "liquidity_gross": "6298119450834329",
+        "liquidity_net": "-6298119450834329"
+      },
+      {
+        "tick": -254220,
+        "liquidity_gross": "989383298352906",
+        "liquidity_net": "-702112800933424"
+      },
+      {
+        "tick": -254200,
+        "liquidity_gross": "143635248709741",
+        "liquidity_net": "-143635248709741"
+      },
+      {
+        "tick": -254190,
+        "liquidity_gross": "24651846710627605",
+        "liquidity_net": "-24651846710627605"
+      },
+      {
+        "tick": -254180,
+        "liquidity_gross": "1930095479266467",
+        "liquidity_net": "1930095479266467"
+      },
+      {
+        "tick": -254170,
+        "liquidity_gross": "696544449579875",
+        "liquidity_net": "-288642999574703"
+      },
+      {
+        "tick": -254160,
+        "liquidity_gross": "396152721720242",
+        "liquidity_net": "-395926643688660"
+      },
+      {
+        "tick": -254150,
+        "liquidity_gross": "828959261146273",
+        "liquidity_net": "421057811141101"
+      },
+      {
+        "tick": -254140,
+        "liquidity_gross": "370150382139480520",
+        "liquidity_net": "370150156061448938"
+      },
+      {
+        "tick": -254130,
+        "liquidity_gross": "625008536143687",
+        "liquidity_net": "-625008536143687"
+      },
+      {
+        "tick": -254100,
+        "liquidity_gross": "1955096601460215",
+        "liquidity_net": "-935538233214897"
+      },
+      {
+        "tick": -254090,
+        "liquidity_gross": "831489892781121",
+        "liquidity_net": "-295880822264161"
+      },
+      {
+        "tick": -254080,
+        "liquidity_gross": "6950694830096284",
+        "liquidity_net": "-6950694830096284"
+      },
+      {
+        "tick": -254070,
+        "liquidity_gross": "267804535258480",
+        "liquidity_net": "-267804535258480"
+      },
+      {
+        "tick": -254060,
+        "liquidity_gross": "46372339696519",
+        "liquidity_net": "46372339696519"
+      },
+      {
+        "tick": -254050,
+        "liquidity_gross": "25273648762168",
+        "liquidity_net": "25270993099190"
+      },
+      {
+        "tick": -254040,
+        "liquidity_gross": "1150852031330930",
+        "liquidity_net": "-886596444275324"
+      },
+      {
+        "tick": -254030,
+        "liquidity_gross": "25272320930679",
+        "liquidity_net": "-25272320930679"
+      },
+      {
+        "tick": -254020,
+        "liquidity_gross": "65928141771426",
+        "liquidity_net": "65928141771426"
+      },
+      {
+        "tick": -254010,
+        "liquidity_gross": "6616847858417811",
+        "liquidity_net": "-6476679144184893"
+      },
+      {
+        "tick": -254000,
+        "liquidity_gross": "10107248366447365",
+        "liquidity_net": "-8288454150346099"
+      },
+      {
+        "tick": -253990,
+        "liquidity_gross": "1059429792684939",
+        "liquidity_net": "-1054107091304429"
+      },
+      {
+        "tick": -253970,
+        "liquidity_gross": "1022446631591",
+        "liquidity_net": "1022446631591"
+      },
+      {
+        "tick": -253960,
+        "liquidity_gross": "370149568960917218",
+        "liquidity_net": "-370149568960917218"
+      },
+      {
+        "tick": -253930,
+        "liquidity_gross": "21939175335339219",
+        "liquidity_net": "-21913327865412715"
+      },
+      {
+        "tick": -253920,
+        "liquidity_gross": "200759721536186",
+        "liquidity_net": "-115348775242664"
+      },
+      {
+        "tick": -253910,
+        "liquidity_gross": "9759051163155744",
+        "liquidity_net": "9244231246851286"
+      },
+      {
+        "tick": -253900,
+        "liquidity_gross": "14850025899340",
+        "liquidity_net": "-14850025899340"
+      },
+      {
+        "tick": -253880,
+        "liquidity_gross": "115644755218628",
+        "liquidity_net": "115644755218628"
+      },
+      {
+        "tick": -253870,
+        "liquidity_gross": "1199452059949563",
+        "liquidity_net": "1199452059949563"
+      },
+      {
+        "tick": -253810,
+        "liquidity_gross": "8634119313604922",
+        "liquidity_net": "-8377230463982272"
+      },
+      {
+        "tick": -253800,
+        "liquidity_gross": "10012248359356531",
+        "liquidity_net": "-5656263863767477"
+      },
+      {
+        "tick": -253790,
+        "liquidity_gross": "19338306941625708",
+        "liquidity_net": "-19338306941625708"
+      },
+      {
+        "tick": -253780,
+        "liquidity_gross": "3734615491167396",
+        "liquidity_net": "3083243040130574"
+      },
+      {
+        "tick": -253770,
+        "liquidity_gross": "1555954180881788",
+        "liquidity_net": "-1075088284603958"
+      },
+      {
+        "tick": -253750,
+        "liquidity_gross": "1170947610366893",
+        "liquidity_net": "-1170947610366893"
+      },
+      {
+        "tick": -253740,
+        "liquidity_gross": "295428743994102",
+        "liquidity_net": "295428743994102"
+      },
+      {
+        "tick": -253710,
+        "liquidity_gross": "281861827295554",
+        "liquidity_net": "-281861827295554"
+      },
+      {
+        "tick": -253700,
+        "liquidity_gross": "35859861839442263",
+        "liquidity_net": "-35151590421949093"
+      },
+      {
+        "tick": -253690,
+        "liquidity_gross": "11703777539019",
+        "liquidity_net": "11703777539019"
+      },
+      {
+        "tick": -253680,
+        "liquidity_gross": "6435206462655155",
+        "liquidity_net": "6435206462655155"
+      },
+      {
+        "tick": -253670,
+        "liquidity_gross": "1134283620209112",
+        "liquidity_net": "-1043846452736744"
+      },
+      {
+        "tick": -253650,
+        "liquidity_gross": "45218583736184",
+        "liquidity_net": "-45218583736184"
+      },
+      {
+        "tick": -253630,
+        "liquidity_gross": "32186883140779",
+        "liquidity_net": "27086659828173"
+      },
+      {
+        "tick": -253600,
+        "liquidity_gross": "262515530487840",
+        "liquidity_net": "-262515530487840"
+      },
+      {
+        "tick": -253590,
+        "liquidity_gross": "1049562680627096",
+        "liquidity_net": "1049562680627096"
+      },
+      {
+        "tick": -253580,
+        "liquidity_gross": "288937623457066",
+        "liquidity_net": "-288937623457066"
+      },
+      {
+        "tick": -253550,
+        "liquidity_gross": "11932255116817",
+        "liquidity_net": "-11932255116817"
+      },
+      {
+        "tick": -253540,
+        "liquidity_gross": "55853601004981",
+        "liquidity_net": "55542477834633"
+      },
+      {
+        "tick": -253530,
+        "liquidity_gross": "1071886351758",
+        "liquidity_net": "-1071886351758"
+      },
+      {
+        "tick": -253500,
+        "liquidity_gross": "1640953322517043",
+        "liquidity_net": "1640953322517043"
+      },
+      {
+        "tick": -253490,
+        "liquidity_gross": "2068990488547398",
+        "liquidity_net": "-941003369528182"
+      },
+      {
+        "tick": -253470,
+        "liquidity_gross": "31850548057269",
+        "liquidity_net": "30884884183395"
+      },
+      {
+        "tick": -253460,
+        "liquidity_gross": "1225428468984498",
+        "liquidity_net": "-1225428468984498"
+      },
+      {
+        "tick": -253450,
+        "liquidity_gross": "2257665946968830",
+        "liquidity_net": "-2257665946968830"
+      }
+    ]
+  },
+  "chain_key": "evm:43114",
+  "pool_id": "0xfae3f424a0a47706811521e3ee268f00cfb5c45e",
+  "protocol": "uniswap-v3",
+  "token0": "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7",
+  "token1": "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e",
+  "reserve0": "0",
+  "reserve1": "0",
+  "fee_numerator": 500,
+  "fee_denominator": 1000000,
+  "adapter_version": "uniswap-v3/core-1",
+  "token_behavior": "standard"
+}

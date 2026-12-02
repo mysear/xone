@@ -10,16 +10,20 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type avalancheHistoricalCapture map[string]struct {
@@ -360,6 +364,7 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 	if bytes.Compare(common.LeftPadBytes(prePacked[12:], 32), postPrice) >= 0 {
 		t.Fatal("proven pre-swap price did not increase in the USDC to WAVAX swap")
 	}
+	checkAvalancheHistoricalV3ParserState(t, pool, pinned, pre)
 	const quoter = "0xbe0f5544ec67e9b3b2d979aaa43f18fd87e6257f"
 	call := func(name, to, data string) string {
 		t.Helper()
@@ -392,6 +397,76 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 	out, err := wordUint(words[:32], 256)
 	if err != nil || out.String() != amountOut || !bytes.Equal(words[32:64], postPrice) {
 		t.Fatal("parent-block original QuoterV2 output or terminal price differs from the mined swap", out, err)
+	}
+}
+
+func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig, pinned map[string]any, proof VerifiedContractAccountCommitment) {
+	t.Helper()
+	type request struct {
+		ID     int
+		Method string
+		Params []any
+	}
+	capture := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-contract-storage/testdata/avalanche-99661975-v3-getters.json.gz")
+	key := func(method string, params []any) string {
+		data, _ := json.Marshal(params)
+		return method + ":" + string(data)
+	}
+	results := map[string]json.RawMessage{}
+	for name, record := range capture {
+		var req request
+		if json.Unmarshal(record.Request, &req) != nil || len(req.Params) != 2 || !reflect.DeepEqual(req.Params[1], pinned) {
+			t.Fatal("getter escaped historical block scope", name)
+		}
+		k := key(req.Method, req.Params)
+		if results[k] != nil {
+			t.Fatal("duplicate getter", name)
+		}
+		results[k] = capture.checkedResult(t, name, req.Method, req.Params)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		var result json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&req) == nil && len(req.Params) == 2 && reflect.DeepEqual(req.Params[1], pinned) {
+			result = results[key(req.Method, req.Params)]
+		}
+		if result == nil {
+			t.Error("unexpected request in the historical getter replay", req)
+			http.Error(w, "unrecorded request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer server.Close()
+	adapter := Adapter{Chain: config.Chain{Key: "evm:43114"}, Client: rpc.New([]string{server.URL}, time.Second, 1<<20)}
+	pool.FeeNumerator, pool.FeeDenominator = 500, 1_000_000
+	pool.V3.MaxInitializedTicks, pool.V3.MaxSteps = 256, 256
+	pool.V3.TickReadMulticall = true
+	parsed, err := adapter.readV3Context(context.Background(), pool, pinned, v3ReadContext{height: avalancheHistoryHeight - 1})
+	if err != nil || parsed.V3 == nil || len(parsed.V3.Ticks) != 174 || len(results) != 13 {
+		t.Fatal("historical pool getter replay did not publish its complete word", err)
+	}
+	slot0, err := proof.StorageValue("0x0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liquidity, err := proof.StorageValue("0x4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := common.HexToHash(slot0)
+	if !bytes.Equal(common.LeftPadBytes(parsed.V3.SqrtPriceX96.Big().Bytes(), 20), packed[12:]) ||
+		parsed.V3.Tick != -255169 || parsed.V3.Liquidity.Big().Cmp(new(big.Int).SetBytes(common.FromHex(liquidity))) != 0 {
+		t.Fatal("historical parser state differs from the native pool proof")
+	}
+	const wirePath = "../../../test/contracts/avalanche-99661975-v3-state.json"
+	got, err := json.MarshalIndent(parsed, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(wirePath)
+	if err != nil || !bytes.Equal(append(got, '\n'), want) {
+		t.Fatal("historical parser output differs from the Router fixture", err)
 	}
 }
 

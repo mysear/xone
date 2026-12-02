@@ -30,6 +30,30 @@ fn v3_range_and_segment_limits_do_not_fake_full_input() {
 }
 
 #[test]
+fn avalanche_historical_v3_pool_matches_mined_swap() {
+    let pool: Pool = serde_json::from_str(include_str!(
+        "../../../test/contracts/avalanche-99661975-v3-state.json"
+    ))
+    .unwrap();
+    let input: Amount = "206696".parse().unwrap();
+    let output: Amount = "24911487507242034".parse().unwrap();
+    assert_eq!(pool.v3.as_ref().unwrap().ticks.len(), 174);
+
+    let exact_in = quote_exact_in(&pool, &input, false).unwrap();
+    assert_eq!(exact_in.consumed_in, input);
+    assert_eq!(exact_in.remaining_in, Amount::zero());
+    assert_eq!(exact_in.amount_out, output);
+    let after = exact_in.next_pool.v3.unwrap();
+    assert_eq!(after.sqrt_price_x96.to_string(), "228158423763317694912794");
+    assert_eq!(after.tick, -255169);
+    assert_eq!(after.liquidity, pool.v3.as_ref().unwrap().liquidity);
+
+    let exact_out = xone_protocol_math::v3::quote_exact_out(&pool, &output, false).unwrap();
+    assert_eq!(exact_out.consumed_in, input);
+    assert_eq!(exact_out.amount_out, output);
+}
+
+#[test]
 fn official_sdk_integer_differential_all_cases() {
     let file: serde_json::Value =
         serde_json::from_str(include_str!("../../../test/contracts/v3-quotes.json")).unwrap();
