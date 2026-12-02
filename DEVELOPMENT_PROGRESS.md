@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 最早历史缺口的超时重试（2026-12-03，P0-1）
+
+并发补扫的最早未完成缺口首次遇到 `HISTORY_SOURCE_DEADLINE` 时，队列将下一批读取留给该缺口，仍等到原退避到期。该次领取只发一页，沿用该缺口的绑定锚点、已缩减的页宽和来源切换规则。连续第二次失败后，回到常规就绪顺序，较晚的区间可在旧缺口退避期间继续读取。此规则沿用已有持久化失败计数和到期时间。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归让槽位 `2` 在第一批超时，槽位 `3–5` 完成并形成离散覆盖。旧版再领取槽位 `2` 时同时领取三个较晚的窗口。新版单独读取槽位 `2`，落盘后将连续水位从 `1` 推进至 `5`，在线快照保持可用。队列回归核对首次退避到期前不领取较晚窗口，第二次仍遇期限后，较晚窗口可在旧缺口新退避期间读取。 [运行回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [队列回归](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
+QuickNode 在线、PublicNode 补扫、Solana 官方 RPC 见证的主网复验从 161 槽积压开始，观测到两批各八页同时在途。第一批结束与第二批开始的采样相隔约 92.5 秒。150.366 秒内，finalized 推进 686 槽，连续落盘推进 9 槽，积压增至 838 槽。独立核对两份连续归档 `476658457–476658459`，共 11,539,432 字节和 1,192 笔有序交易主签名。首、中、末共 12 份双向两跳报价通过。采样出现 `HISTORY_SOURCE_DEADLINE` 及短暂的归档 `HISTORY_OWNER_BUSY`，未观测到最早缺口的单独重试。容量判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`，持续追赶与原生历史 Bank 待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 定向回归 150 项通过、8 项独立环境用例跳过。常规 Parser 和 Router 以锁定依赖构建。Rust 格式、定向 Clippy 及进度文档 17 项检查通过。
+
 ## Solana 并发历史页共享同源开页锚点（2026-12-03，P0-1）
 
 同一批领取的并发页绑定同一 RPC、创世哈希和 finalized 锚点时，可共享一次成功的开页读取。每页保留并计入自己的原始回执和解码字节预算。每页读完证据后重新查询关闭锚点，继续独立校验区块身份及父块。共享数据只在当批有效，归档格式和跨页边界校验保持原契约。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

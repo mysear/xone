@@ -454,6 +454,18 @@ impl State {
             .map(|job| job.id.clone())
     }
 
+    fn oldest_deadline_retry(&self) -> Option<&HistoryJob> {
+        self.jobs
+            .values()
+            .filter(|job| job.next.is_some())
+            .min_by_key(|job| (job.next, job.from))
+            .filter(|job| {
+                job.phase == HistoryPhase::Backoff
+                    && job.consecutive_failures == 1
+                    && job.last_error == "HISTORY_SOURCE_DEADLINE"
+            })
+    }
+
     fn issue_claim(
         &mut self,
         id: String,
@@ -1605,7 +1617,19 @@ impl HistoryQueue {
                 }
             }
         }
-        let Some(id) = s.next_claim_id(now) else {
+        // Give the earliest gap one retry without fresh sibling reads. A
+        // second failure returns to ordinary scheduling and backoff.
+        let deadline_retry = if maximum > 1 {
+            s.oldest_deadline_retry()
+        } else {
+            None
+        };
+        let next = match deadline_retry {
+            Some(job) if job.due_ms <= now => Some(job.id.clone()),
+            Some(_) => None,
+            None => s.next_claim_id(now),
+        };
+        let Some(id) = next else {
             if resume {
                 save(&mut db, &s, limits)?;
             }
@@ -1616,7 +1640,7 @@ impl HistoryQueue {
             .jobs
             .values()
             .any(|job| job.phase == HistoryPhase::Running && job.lease_until_ms > now);
-        let concurrency = if running {
+        let concurrency = if running || deadline_retry.is_some() {
             1
         } else {
             u64::from(maximum)
@@ -2033,6 +2057,49 @@ mod state_tests {
             last_error: String::new(),
             source_status: "READY".into(),
         }
+    }
+
+    #[test]
+    fn a_second_deadline_releases_the_oldest_gap_reservation() {
+        let path =
+            std::env::temp_dir().join(format!("xone-oldest-deadline-{}", std::process::id()));
+        let db = Arc::new(Mutex::new(
+            Store::open(&path, "chain-parser-rust", 1).unwrap(),
+        ));
+        let limits = HistoryLimits::default();
+        let registration =
+            HistoryRegistration::new("solana:test", "genesis", "rpc", true, limits.clone())
+                .unwrap();
+        let mut initial = state();
+        initial.dataset.source_fingerprint = registration.source_fingerprint.clone();
+        initial.tail_from = initial.head.slot;
+        let later = HistoryJob::pending("later".into(), 5, 8, initial.head.clone());
+        initial.jobs.insert(later.id.clone(), later);
+        let queue = HistoryQueue::open(db.clone(), registration).unwrap();
+        {
+            let mut db = db.lock().unwrap();
+            initial.session = db.scope_session;
+            save(&mut db, &initial, &limits).unwrap();
+        }
+        let now = xone_observability::now_ms();
+        let first = queue.claim(now).unwrap().unwrap();
+        assert_eq!((first.from, first.to), (1, 2));
+        queue.retry(&first, now, "HISTORY_SOURCE_DEADLINE").unwrap();
+
+        let due = now + 2 * limits.retry_min_ms;
+        assert!(queue.claim_pages(due - 1, 4).unwrap().is_empty());
+        let retry = queue.claim_pages(due, 4).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!((retry[0].from, retry[0].to), (1, 1));
+        queue
+            .retry(&retry[0], due, "HISTORY_SOURCE_DEADLINE")
+            .unwrap();
+        let other = queue.claim_pages(due, 4).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!((other[0].from, other[0].to), (5, 5));
+        drop(queue);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

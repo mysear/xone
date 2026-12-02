@@ -157,6 +157,10 @@ starting with the normal preference for the earliest page.
 Each page can still retry on another endpoint within its own deadline and
 decoded-response budget. The later result still commits after the earlier
 attempt settles, with adjacent finalized block links checked at commit.
+When the earliest remaining range starts backoff after its first source
+deadline in parallel mode, the queue reserves its next batch for that range.
+The retry still waits for its due time. A second consecutive failure returns
+the range to ordinary scheduling, so later ranges can advance during backoff.
 
 Set `history.solana_rpc_read_timeout_ms` to 1–15000 ms to give each page and
 its source fallbacks a separate total deadline. The default inherits

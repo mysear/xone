@@ -401,7 +401,7 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
-    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55);
+    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56);
     let last_parallel_slot = match mode {
         45 | 46 => 3,
         55 => 5,
@@ -495,6 +495,21 @@ async fn public_history_rpc(
                     s.release_first_page.acquire().await.unwrap().forget();
                 }
             }
+            if mode == 56 && from == 2 {
+                let attempts = s
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call["method"] == "getBlocks" && call["params"][0] == 2)
+                    .count();
+                if attempts == 1 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                } else if attempts == 2 {
+                    s.pending.send_replace(true);
+                    s.release_first_page.acquire().await.unwrap().forget();
+                }
+            }
             if mode == 44
                 || (matches!(mode, 42 | 53)
                     && s.retry_after_responses.fetch_add(1, Ordering::SeqCst) == 0)
@@ -579,7 +594,7 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
-            if matches!(mode, 45 | 46 | 48 | 55)
+            if matches!(mode, 45 | 46 | 48 | 55 | 56)
                 && slot == 2
                 && details == "full"
                 && !s.parallel_seed_failed.swap(true, Ordering::SeqCst)
@@ -2126,6 +2141,55 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
         // Two seed checks, one opening for the four pages, and four closes.
         assert_eq!(count, 7, "{method} anchor reads");
     }
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() {
+    let (mut h, source, server) = setup(56).await;
+    h.cfg.config.history.solana_parallel_pages = Some(4);
+    h.cfg.config.history.solana_archive_max_bytes = Some(160 << 20);
+    h.cfg.config.history.solana_rpc_read_timeout_ms = Some(350);
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        source.pending.subscribe().wait_for(|retry| *retry),
+    )
+    .await
+    .expect("the earliest gap should retry after its first deadline")
+    .unwrap();
+
+    let held = history_status(&url).await;
+    assert_eq!(held["queue"]["records"], 4);
+    assert_eq!(held["queue"]["covered_ranges"][0]["to"], 1);
+    assert_eq!(held["queue"]["covered_ranges"][1]["from"], 3);
+    assert_eq!(held["queue"]["covered_ranges"][1]["to"], 5);
+    let running: Vec<_> = held["queue"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|job| job["phase"] == "Running")
+        .map(|job| job["next"].as_u64().unwrap())
+        .collect();
+    assert_eq!(running, [2]);
+    source.release_first_page.add_permits(1);
+    let repaired = wait_history(&url, |s| s["queue"]["records"] == 5).await;
+    assert_eq!(repaired["queue"]["covered_ranges"][0]["to"], 5);
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.abort();
