@@ -1507,6 +1507,51 @@ async fn intermediate_bank_does_not_extend_higher_finalized_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_manifest_wait_respects_pending_finalized_deadline() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.connect_timeout_ms = 3_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    drop(first);
+
+    let replay = h.connection().await;
+    assert_eq!(replay.request.from_slot, Some(101));
+    // The earlier Bank's manifest supplies the session anchor. Give the
+    // higher boundary its own proof, while withholding slot 103's proof.
+    h.save_manifest(&h.manifest(&replay, 101));
+    h.send_block(&replay, 101, false).await;
+    h.save_manifest(&h.manifest(&replay, 102));
+    replay.send.send(Ok(finalized(102))).await.unwrap();
+    wait(&parser, |s| s.phase == "ASSEMBLING_UNCERTAIN").await;
+    replay.send.send(Ok(finalized(103))).await.unwrap();
+    wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+    assert!(!baseline(&url).await.status().is_success());
+
+    let head = tokio::time::timeout(Duration::from_secs(2), h.connection())
+        .await
+        .expect("native manifest wait exceeded the finalized deadline");
+    assert_eq!(head.request.from_slot, None);
+    assert_eq!(
+        parser.stream_status("solana:localnet").unwrap().last_error,
+        "STREAM_FINALIZED_BLOCK_DEADLINE"
+    );
+    assert!(!baseline(&url).await.status().is_success());
+    h.save_manifest(&h.manifest(&head, 103));
+    h.send_block(&head, 103, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && !s.replay_sufficient).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 103);
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incomplete_first_replayed_bank_times_out_even_while_heartbeats_arrive() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

@@ -428,6 +428,12 @@ impl Parser {
                         let path = self.config.resolve(&cfg.manifest_directory).join(filename);
                         let manifest_deadline = tokio::time::Instant::now()
                             + Duration::from_millis(cfg.connect_timeout_ms);
+                        let (proof_deadline, proof_timeout) = match finalized_block_deadline {
+                            Some(deadline) if deadline <= manifest_deadline => {
+                                (deadline, "STREAM_FINALIZED_BLOCK_DEADLINE")
+                            }
+                            _ => (manifest_deadline, "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT"),
+                        };
                         let proof_result = loop {
                             let result = BankManifest::load(
                                 &path, cfg, &target, &catalog, &record.frame.source, &bank,
@@ -439,14 +445,15 @@ impl Parser {
                             }
                             // The provider's retained frames can arrive before the native
                             // observer has re-attested their banks for this new session.
-                            if tokio::time::Instant::now() >= manifest_deadline {
-                                return Err(err("STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT"));
+                            if tokio::time::Instant::now() >= proof_deadline {
+                                return Err(err(proof_timeout));
                             }
                             self.stream_update(&chain.key, |s| s.phase = "AWAITING_NATIVE_MANIFEST".into());
                             native_request.refresh()?;
                             tokio::select! {
                                 biased;
                                 _ = stop.changed() => return Ok(()),
+                                _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
                                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                             }
                         };
