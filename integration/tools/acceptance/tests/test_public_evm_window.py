@@ -13,9 +13,10 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
-from public_evm_window import (BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS, ETHEREUM_SWAP_WITNESS, ROOT,
-                               OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
-                               NumberedArchiveRPC, capture, capture_finalized_ancestry, capture_time_key, check_window_pool, config_for,
+from public_evm_window import (AVALANCHE_RECEIPT_WITNESS, BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS,
+                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
+                               NumberedArchiveRPC, avalanche_node_rpc, capture, capture_finalized_ancestry, capture_time_key,
+                               check_window_pool, config_for,
                                main, replay_report, replay_v3_quoter, state_witness, v3_quote_amounts, verify_journal,
                                verify_pool_witness, verify_quotes, verify_replay, witness_v2_swaps)
 
@@ -35,6 +36,49 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_avalanche_node_mode_uses_bootstrapped_mainnet_node_with_independent_witness(self):
+        base = 'http://127.0.0.1:9650'
+        node = base + '/ext/bc/C/rpc'
+        with patch('public_evm_window.rpc_wire') as wire:
+            replies = [{'networkID': '1'}, {'isBootstrapped': True}, {'isBootstrapped': True}, '0xa86a']
+            wire.side_effect = [encoded(dict(jsonrpc='2.0', id=1, result=result)) for result in replies]
+            self.assertEqual(avalanche_node_rpc(base + '/'), node)
+        self.assertEqual([(call.args[0], call.args[1]['method'], call.args[1]['params'], call.kwargs)
+                          for call in wire.call_args_list], [
+            (base + '/ext/info', 'info.getNetworkID', {}, {'loopback': True}),
+            (base + '/ext/info', 'info.isBootstrapped', {'chain': 'P'}, {'loopback': True}),
+            (base + '/ext/info', 'info.isBootstrapped', {'chain': 'C'}, {'loopback': True}),
+            (node, 'eth_chainId', [], {'loopback': True}),
+        ])
+        target = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']['avalanche']
+        _, chain = config_for(target, node_rpc_url=node)
+        self.assertEqual(chain['rpc_urls'], [node, AVALANCHE_RECEIPT_WITNESS])
+        with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_CONFIG'):
+            config_for(target, [node, AVALANCHE_RECEIPT_WITNESS])
+
+    def test_avalanche_node_mode_rejects_missing_c_bootstrap_before_launching_owner(self):
+        replies = [{'networkID': '1'}, {'isBootstrapped': True}, {'isBootstrapped': False}]
+        with (
+            patch('public_evm_window.window_rpc', side_effect=replies),
+            patch('public_evm_window.capture') as capture,
+            redirect_stderr(StringIO()) as errors,
+        ):
+            result = main(['--chain', 'avalanche', '--avalanche-node', 'http://127.0.0.1:9650'])
+        self.assertEqual(result, 1)
+        self.assertIn('AVALANCHE_NODE_NOT_BOOTSTRAPPED_C', errors.getvalue())
+        capture.assert_not_called()
+
+    def test_avalanche_node_mode_validates_origin_and_mainnet_before_any_chain_rpc(self):
+        with patch('public_evm_window.window_rpc') as read:
+            for url in ('http://192.0.2.10:9650', 'http://user@127.0.0.1', 'https://node.example/?query=1'):
+                with self.subTest(url=url), self.assertRaisesRegex(ValueError, 'AVALANCHE_NODE_URL'):
+                    avalanche_node_rpc(url)
+            read.assert_not_called()
+            read.return_value = {'networkID': '5'}
+            with self.assertRaisesRegex(ValueError, 'AVALANCHE_NODE_NETWORK'):
+                avalanche_node_rpc('https://node.example')
+            read.assert_called_once_with('https://node.example/ext/info', 'info.getNetworkID', {})
+
     def test_v3_quote_witness_binds_numbered_block_factory_and_all_calldata(self):
         chain = 'evm:137'
         ref = block(200, chain)

@@ -6,6 +6,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from datetime import datetime
+from ipaddress import ip_address
 import json
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+from urllib.parse import urlsplit
 
 from beacon_owner_archive import LIMITS as REPLAY_LIMITS
 from configuration import config_for as service_config
@@ -42,6 +44,7 @@ V3_QUOTERS = {
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
+AVALANCHE_RECEIPT_WITNESS = 'https://avalanche-c-chain-rpc.publicnode.com'
 MAX_WINDOW_SECONDS = 1800
 MAX_FINALIZED_ANCESTRY_HEADERS = 128
 L2_FINALIZED_ANCESTRY_CHAINS = {'evm:10', 'evm:8453', 'evm:42161'}
@@ -182,7 +185,44 @@ class NumberedArchiveRPC(ArchiveRPC):
         return super().response_http(method, params)
 
 
-def config_for(target, rpc_urls=None):
+def loopback_rpc(url):
+    parsed = urlsplit(url)
+    if parsed.scheme != 'http' or parsed.username is not None or parsed.hostname is None:
+        return False
+    try:
+        return ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def window_rpc(url, method, params):
+    if not loopback_rpc(url):
+        return rpc(url, method, params)
+
+    def exchange(url, request, method):
+        return json.loads(rpc_wire(url, request, method, loopback=True), object_pairs_hook=pairs)
+
+    return rpc(url, method, params, exchange=exchange)
+
+
+def avalanche_node_rpc(base):
+    parsed = urlsplit(base)
+    require(parsed.hostname and parsed.username is None and parsed.path in ('', '/') and not parsed.query
+            and not parsed.fragment and (parsed.scheme == 'https' or loopback_rpc(base)), 'AVALANCHE_NODE_URL')
+    base = f'{parsed.scheme}://{parsed.netloc}'
+    info = base + '/ext/info'
+    network = window_rpc(info, 'info.getNetworkID', {})
+    require(isinstance(network, dict) and str(network.get('networkID')) == '1', 'AVALANCHE_NODE_NETWORK')
+    for alias in ('P', 'C'):
+        status = window_rpc(info, 'info.isBootstrapped', {'chain': alias})
+        require(isinstance(status, dict) and status.get('isBootstrapped') is True,
+                f'AVALANCHE_NODE_NOT_BOOTSTRAPPED_{alias}')
+    endpoint = base + '/ext/bc/C/rpc'
+    require(window_rpc(endpoint, 'eth_chainId', []) == '0xa86a', 'AVALANCHE_NODE_CHAIN')
+    return endpoint
+
+
+def config_for(target, rpc_urls=None, *, node_rpc_url=None):
     config = json.loads((ROOT / target['owner'] / 'config/config-dev.yaml').read_bytes())
     base, = config['chains']
     chain = probe_owner_chain(base, target)
@@ -200,7 +240,7 @@ def config_for(target, rpc_urls=None):
         pool['v3'].pop('tick_read_batch_size', None)
         pool['v3']['tick_read_multicall'] = True
     if chain['key'] == 'evm:43114':
-        chain['rpc_urls'] = ['https://avalanche-c-chain-rpc.publicnode.com',
+        chain['rpc_urls'] = [AVALANCHE_RECEIPT_WITNESS,
                              'https://api.avax.network/ext/bc/C/rpc']
         chain['rpc_rate_limit'] = dict(requests_per_second=6, burst=3, max_wait_ms=3000)
         chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=250, max_backoff_ms=1200, attempt_timeout_ms=3500)
@@ -209,7 +249,11 @@ def config_for(target, rpc_urls=None):
                 pool['v3']['tick_read_concurrency'] = 2
     if rpc_urls is not None:
         chain['rpc_urls'] = rpc_urls
-    require(len(set(chain['rpc_urls'])) == 2 and all(url.startswith('https://') for url in chain['rpc_urls'])
+    if node_rpc_url is not None:
+        require(chain['key'] == 'evm:43114' and rpc_urls is None, 'AVALANCHE_NODE_SCOPE')
+        chain['rpc_urls'] = [node_rpc_url, AVALANCHE_RECEIPT_WITNESS]
+    require(len(set(chain['rpc_urls'])) == 2 and all(
+                url.startswith('https://') or (url == node_rpc_url and loopback_rpc(url)) for url in chain['rpc_urls'])
             and chain['confirmation_tag'] == 'finalized' and not chain.get('proof_rpc_url'), 'PUBLIC_WINDOW_CONFIG')
     config['chains'] = [chain]
     # Sample short finalized tails even on chains whose blocks arrive sub-second.
@@ -707,7 +751,7 @@ def capture_finalized_ancestry(directory, config, chain, last, successor):
         for url in urls:
             require(time.monotonic() < deadline, 'PUBLIC_WINDOW_FINALIZED_ANCESTRY_TIMEOUT')
             try:
-                header = rpc(url, method, [selector, False])
+                header = window_rpc(url, method, [selector, False])
             except (ValueError, subprocess.TimeoutExpired):
                 continue
             if not isinstance(header, dict):
@@ -970,6 +1014,8 @@ def main(argv=None):
                         help='override the capture archive byte budget within the offline replay limit')
     parser.add_argument('--rpc-urls', nargs=2, metavar=('PRIMARY', 'SECONDARY'),
                         help='use two public HTTPS RPC endpoints for this capture')
+    parser.add_argument('--avalanche-node', metavar='BASE_URL',
+                        help='use a bootstrapped AvalancheGo mainnet node with a PublicNode receipt witness')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--capture-directory', type=Path,
                       help='retain the online journal and raw evidence in a new private directory')
@@ -982,6 +1028,9 @@ def main(argv=None):
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
+    if args.avalanche_node is not None and (args.chain != 'avalanche' or args.rpc_urls is not None
+                                           or args.replay_directory is not None):
+        parser.error('--avalanche-node requires a live Avalanche capture')
     target = targets[args.chain]
     default_probe = target['public_pool_probe']
     if args.pool_protocol is not None and args.pool_protocol != default_probe['protocol']:
@@ -1015,7 +1064,8 @@ def main(argv=None):
                                      target, args.commits, args.require_swaps, parlia=parlia)
             print(json.dumps(result), flush=True)
             return 0
-        config, chain = config_for(target, args.rpc_urls)
+        node_rpc_url = avalanche_node_rpc(args.avalanche_node) if args.avalanche_node is not None else None
+        config, chain = config_for(target, args.rpc_urls, node_rpc_url=node_rpc_url)
         if args.max_finalized_age_seconds is not None:
             if not 1 <= args.max_finalized_age_seconds <= 315360000:
                 parser.error('--max-finalized-age-seconds must be between 1 and 315360000')

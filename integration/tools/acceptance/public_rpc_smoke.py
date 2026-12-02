@@ -49,9 +49,10 @@ def rpc_reply(url, request, method):
     return json.loads(rpc_wire(url, request, method), object_pairs_hook=pairs)
 
 
-def rpc_wire(url, request, method):
+def rpc_wire(url, request, method, *, loopback=False):
+    transport = ["--proto", "=http", "--noproxy", "*"] if loopback else ["--proto", "=https"]
     result = subprocess.run(
-        ["curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https",
+        ["curl", "-q", "--silent", "--show-error", "--fail", *transport,
          "--max-time", "15", "--max-filesize", "4194304", "--compressed",
          "-H", "Content-Type: application/json", "--data-binary", "@-", url],
         input=json.dumps(request).encode(), capture_output=True, timeout=18)
