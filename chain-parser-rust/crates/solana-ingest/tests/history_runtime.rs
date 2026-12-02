@@ -601,6 +601,24 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
+            if mode == 59 && (100..=102).contains(&slot) && details == "none" {
+                s.head_wave.wait().await;
+            }
+            if mode == 60 && slot == 101 && details == "none" {
+                s.pending.send_replace(true);
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({})),
+                );
+            }
+            if mode == 60 && slot == 100 && details == "none" {
+                s.pending
+                    .subscribe()
+                    .wait_for(|unavailable| *unavailable)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
             if matches!(mode, 45 | 46 | 48 | 55 | 56 | 58)
                 && slot == 2
                 && details == "full"
@@ -710,7 +728,7 @@ async fn public_history_rpc(
                 }
                 let previous = if (mode == 11 && slot == 129)
                     || (mode == 13 && slot == 98 && details == "signatures")
-                    || (mode == 16 && slot == 100)
+                    || (matches!(mode, 16 | 60) && slot == 100)
                     || changed_closing_head
                     || (mode == 46 && slot == 3 && matches!(details, "full" | "signatures"))
                 {
@@ -1008,6 +1026,8 @@ struct ArchiveStore {
     manifest_writable: std::sync::atomic::AtomicBool,
     manifest_gate: std::sync::Mutex<Option<ManifestGate>>,
     payload_puts: AtomicU64,
+    payload_gets: AtomicU64,
+    restore_wave: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Barrier>>>,
     objects: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
@@ -1034,6 +1054,13 @@ async fn archive_object(
     assert!(matches!(file.as_str(), "page.json" | "manifest.json"));
     let key = format!("{digest}/{file}");
     if method == axum::http::Method::GET {
+        if file == "page.json" {
+            store.payload_gets.fetch_add(1, Ordering::SeqCst);
+            let wave = store.restore_wave.lock().unwrap().clone();
+            if let Some(wave) = wave {
+                wave.wait().await;
+            }
+        }
         return match store.objects.lock().unwrap().get(&key) {
             Some(value) => (StatusCode::OK, value.clone()).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
@@ -1588,6 +1615,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
 
     let mut incorrect = pins.clone();
     incorrect[1]["manifest_sha256"] = "0".repeat(64).into();
+    let payload_gets = store.payload_gets.load(Ordering::SeqCst);
     let rejected = restore(incorrect)
         .send()
         .await
@@ -1596,7 +1624,39 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .await
         .unwrap();
     assert_eq!(rejected["error"], "HISTORY_ARCHIVE_DIGEST");
-    source.mode.store(16, Ordering::SeqCst);
+    assert_eq!(store.payload_gets.load(Ordering::SeqCst), payload_gets);
+    let oversized: Vec<_> = {
+        let mut objects = store.objects.lock().unwrap();
+        let real_digest = pins[0]["page_sha256"].as_str().unwrap();
+        let real =
+            serde_json::from_slice::<Value>(&objects[&format!("{real_digest}/manifest.json")])
+                .unwrap();
+        (0u64..5)
+            .map(|index| {
+                let digest = format!("{index:064x}");
+                let mut manifest = real.clone();
+                manifest["page_sha256"] = json!(digest);
+                manifest["page_bytes"] = json!(16 << 20);
+                let raw = serde_json::to_vec(&manifest).unwrap();
+                let pin = json!({"page_sha256":digest,
+                                 "manifest_sha256":hex::encode(Sha256::digest(&raw))});
+                objects.insert(format!("{digest}/manifest.json"), raw);
+                pin
+            })
+            .collect()
+    };
+    let rejected = restore(oversized)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(rejected["error"], "HISTORY_ARCHIVE_MANIFEST");
+    assert_eq!(store.payload_gets.load(Ordering::SeqCst), payload_gets);
+
+    source.pending.send_replace(false);
+    source.mode.store(60, Ordering::SeqCst);
     let conflicting = restore(pins.clone())
         .send()
         .await
@@ -1621,6 +1681,8 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(still_empty["queue"]["covered_ranges"], json!([]));
 
     source.mode.store(18, Ordering::SeqCst);
+    backup.mode.store(59, Ordering::SeqCst);
+    *store.restore_wave.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
     let result = restore(pins.clone())
         .send()
         .await
@@ -1633,12 +1695,18 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(result["restored"], 2);
     assert_eq!(result["covered_ranges"][0]["from"], 1);
     assert_eq!(result["covered_ranges"][0]["to"], 100);
-    assert!(backup
+    let mut slots: Vec<_> = backup
         .calls
         .lock()
         .unwrap()
         .iter()
-        .any(|r| r["method"] == "getBlock" && r["params"][0] == 102));
+        .filter(|r| r["method"] == "getBlock")
+        .map(|r| r["params"][0].as_u64().unwrap())
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(slots, [100, 101, 102]);
+    store.restore_wave.lock().unwrap().take();
+    backup.mode.store(0, Ordering::SeqCst);
     let repeated = restore(pins)
         .send()
         .await

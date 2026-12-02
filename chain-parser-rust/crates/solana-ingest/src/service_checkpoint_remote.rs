@@ -221,11 +221,11 @@ impl Remote {
         format!("{}/solana-history/v1/{page_sha256}", self.base)
     }
 
-    pub(crate) async fn load_history_page(
+    pub(crate) async fn load_history_manifest(
         &self,
         pin: &HistoryArchivePin,
         maximum: usize,
-    ) -> Result<(HistoryArchiveReceipt, Vec<u8>)> {
+    ) -> Result<HistoryArchiveReceipt> {
         pin.validate()?;
         let root = self.history_root(&pin.page_sha256);
         let manifest_url = format!("{root}/manifest.json");
@@ -247,24 +247,32 @@ impl Remote {
         {
             return Err(err("HISTORY_ARCHIVE_MANIFEST"));
         }
+        Ok(HistoryArchiveReceipt {
+            manifest,
+            page_url,
+            manifest_url,
+            manifest_sha256: pin.manifest_sha256.clone(),
+        })
+    }
+
+    pub(crate) async fn load_history_payload(
+        &self,
+        receipt: &HistoryArchiveReceipt,
+    ) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/page.json",
+            self.history_root(&receipt.manifest.page_sha256)
+        );
         let bytes = self
-            .get(&page_url, manifest.page_bytes)
+            .get(&url, receipt.manifest.page_bytes)
             .await?
             .ok_or_else(|| err("HISTORY_ARCHIVE_NOT_FOUND"))?;
-        if bytes.len() != manifest.page_bytes
-            || hex::encode(Sha256::digest(&bytes)) != pin.page_sha256
+        if bytes.len() != receipt.manifest.page_bytes
+            || hex::encode(Sha256::digest(&bytes)) != receipt.manifest.page_sha256
         {
             return Err(err("HISTORY_ARCHIVE_DIGEST"));
         }
-        Ok((
-            HistoryArchiveReceipt {
-                manifest,
-                page_url,
-                manifest_url,
-                manifest_sha256: pin.manifest_sha256.clone(),
-            },
-            bytes,
-        ))
+        Ok(bytes)
     }
 }
 

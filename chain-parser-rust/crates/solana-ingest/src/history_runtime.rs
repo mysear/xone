@@ -6,7 +6,7 @@ use crate::{
     rpc::{build_client, provider_deadline},
     store::Store,
 };
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -25,6 +25,7 @@ const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
 const RESTORE_MAX_PAGES: usize = 8;
 const RESTORE_MAX_BYTES: usize = 64 << 20;
+const RESTORE_PARALLEL_READS: usize = 4;
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
@@ -1975,19 +1976,49 @@ impl HistoryRuntime {
         pins: &[HistoryArchivePin],
         deadline: tokio::time::Instant,
     ) -> Result<Vec<RestorePage>> {
-        let mut remaining = RESTORE_MAX_BYTES;
-        let mut pages = Vec::with_capacity(pins.len());
-        let mut anchors = vec![(
-            target.head.slot,
-            target.head.hash.clone(),
-            None,
-            target.head.parent_hash.clone(),
-        )];
+        let mut manifests = Vec::with_capacity(pins.len());
         for pin in pins {
-            let (receipt, bytes) = remote
-                .load_history_page(pin, remaining.min(self.limits.max_batch_bytes))
-                .await?;
-            remaining -= bytes.len();
+            manifests.push(remote.load_history_manifest(pin, self.limits.max_batch_bytes));
+        }
+        let receipts: Vec<_> = stream::iter(manifests)
+            .buffered(RESTORE_PARALLEL_READS)
+            .try_collect()
+            .await?;
+        let mut remaining = RESTORE_MAX_BYTES;
+        let revision = receipts
+            .first()
+            .ok_or_else(|| err("HISTORY_RESTORE_LIMIT"))?
+            .manifest
+            .canonical_revision;
+        for receipt in &receipts {
+            let manifest = &receipt.manifest;
+            remaining = remaining
+                .checked_sub(manifest.page_bytes)
+                .ok_or_else(|| err("HISTORY_ARCHIVE_MANIFEST"))?;
+            if manifest.dataset != target.dataset
+                || manifest.canonical_revision != revision
+                || manifest.to >= target.head.slot
+            {
+                return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+            }
+        }
+        let mut pages = Vec::with_capacity(pins.len());
+        let mut anchors = BTreeMap::from([(
+            target.head.slot,
+            vec![(
+                target.head.hash.clone(),
+                None,
+                target.head.parent_hash.clone(),
+            )],
+        )]);
+        let downloads = stream::iter(receipts)
+            .map(|receipt| async move {
+                let bytes = remote.load_history_payload(&receipt).await?;
+                Ok((receipt, bytes))
+            })
+            .buffered(RESTORE_PARALLEL_READS);
+        tokio::pin!(downloads);
+        while let Some((receipt, bytes)) = downloads.try_next().await? {
             let limits = self.limits.clone();
             let expected_dataset = target.dataset.clone();
             let latest = target.head.slot;
@@ -2016,14 +2047,22 @@ impl HistoryRuntime {
             })
             .await
             .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-            anchors.push((page_head.slot, page_head.hash, None, page_head.parent_hash));
+            anchors.entry(page_head.slot).or_default().push((
+                page_head.hash,
+                None,
+                page_head.parent_hash,
+            ));
             let (slot, block) = restored
                 .right
                 .successor
                 .as_ref()
                 .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
             let (parent, parent_hash) = &restored.right.predecessor;
-            anchors.push((*slot, block.clone(), Some(*parent), parent_hash.clone()));
+            anchors.entry(*slot).or_default().push((
+                block.clone(),
+                Some(*parent),
+                parent_hash.clone(),
+            ));
             pages.push(restored);
         }
         let anchors = &anchors;
@@ -2043,29 +2082,37 @@ impl HistoryRuntime {
             {
                 return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
             }
-            let mut verified = BTreeMap::new();
-            for (slot, block, parent_slot, parent_hash) in anchors {
-                if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(*slot) {
-                    let v = source
-                        .call(
-                            "getBlock",
-                            json!([slot,{
-                                "encoding":"json","transactionDetails":"none","rewards":false,
-                                "commitment":"finalized","maxSupportedTransactionVersion":0
-                            }]),
-                        )
-                        .await?;
-                    entry.insert(header(*slot, &v, xone_observability::now_ms())?);
-                }
-                let (observed, parent, previous) = &verified[slot];
-                if observed != block
-                    || previous != parent_hash
-                    || parent_slot.is_some_and(|s| s != *parent)
-                {
-                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+            let mut checks = Vec::with_capacity(anchors.len());
+            for (&slot, expected) in anchors {
+                let source = &source;
+                checks.push(async move {
+                    let receipt = source.header_receipt(slot).await?;
+                    let (observed, parent, previous) =
+                        header(slot, &value(&receipt)?, xone_observability::now_ms())?;
+                    if expected.iter().any(|(block, parent_slot, parent_hash)| {
+                        observed != *block
+                            || previous != *parent_hash
+                            || parent_slot.is_some_and(|slot| slot != parent)
+                    }) {
+                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    }
+                    Ok(())
+                });
+            }
+            let reads = stream::iter(checks).buffer_unordered(RESTORE_PARALLEL_READS);
+            tokio::pin!(reads);
+            let mut unavailable = None;
+            while let Some(result) = reads.next().await {
+                if let Err(error) = result {
+                    // A conflicting reply must reject the import even if a
+                    // sibling request has already reported unavailability.
+                    if !source_read_unavailable(&error) {
+                        return Err(error);
+                    }
+                    unavailable.get_or_insert(error);
                 }
             }
-            Ok(())
+            unavailable.map_or(Ok(()), Err)
         })
         .await?;
         pages.sort_unstable_by_key(|p| p.receipt.manifest.from);

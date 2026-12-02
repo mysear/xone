@@ -350,11 +350,17 @@ with `{"pages":[{"page_sha256":"…","manifest_sha256":"…"}]}`. Supply the pin
 from a retained receipt or a verified object inventory. Each request accepts
 up to eight pages and 64 MiB of original page data from one canonical revision.
 
-The owner verifies both digests, replays the stored RPC evidence, and
-rechecks the live head, the archived heads and the pages' terminal slot
-links against one configured finalized RPC source. An unavailable source
+The owner verifies all pinned manifest digests and the aggregate declared
+page size before downloading payloads. Manifest reads and payload reads
+each run with up to four concurrent requests. Every page has an exact
+manifest byte bound and SHA-256 check. The owner replays the stored RPC
+evidence, then checks the live head, archived heads and terminal slot links
+against one configured finalized RPC source. Anchor reads run up to four
+at a time, with one header request per unique slot in each attempt.
+An unavailable source
 causes the entire anchor check to retry on a backup within the same deadline.
-An anchor conflict rejects the import. All receipts, boundaries
+An anchor conflict rejects the import even when another request in the
+same attempt reports unavailability. All receipts, boundaries
 and coverage for one request commit together. Repeating a completed import
 is idempotent. When history resumes, the queue fills holes from the first
 recovered slot through the current finalized head and skips recovered
