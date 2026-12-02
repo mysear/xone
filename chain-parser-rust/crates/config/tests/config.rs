@@ -6,6 +6,21 @@ fn single_file_is_explicit_and_head_first() {
     assert!(!cfg.public_hash.is_empty());
 }
 #[test]
+fn solana_parallel_history_pages_are_optional_and_bounded() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    assert!(serde_json::to_value(&cfg.history)
+        .unwrap()
+        .get("solana_parallel_pages")
+        .is_none());
+    for (pages, valid) in [(0, false), (1, true), (2, true), (3, false)] {
+        cfg.history.solana_parallel_pages = Some(pages);
+        assert_eq!(cfg.validate("chain-parser-rust").is_ok(), valid);
+    }
+}
+
+#[test]
 fn solana_archive_limits_are_optional_and_bounded() {
     let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
         .unwrap()

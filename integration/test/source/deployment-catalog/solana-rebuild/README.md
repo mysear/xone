@@ -88,6 +88,8 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 `--history-endpoint` 对本次运行设置 `history.solana_rpc_urls`，可按历史主备顺序重复传入。归档页的来源摘要须对应历史列表中的端点。`--fallback-endpoint` 可继续为在线 Parser 设置备用 RPC。
 
+加入 `--history-parallel-pages 2` 可启用双页读取。报告的 `parallel_pages` 为 Parser 实际配置，每次观察的 `running_pages` 为已领取的在途页数。使用 `--history-pages 3` 可覆盖学习页宽后继续领取的场景。持久化按领取顺序复核相邻边界。
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行

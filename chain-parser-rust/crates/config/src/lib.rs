@@ -44,6 +44,8 @@ pub struct History {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub solana_rpc_urls: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_parallel_pages: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_archive_max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_archive_max_pages: Option<u64>,
@@ -896,6 +898,8 @@ impl Config {
             || h.online_write_permission
             || h.namespace != "history"
             || !(0.0..=0.25).contains(&h.max_worker_share)
+            || h.solana_parallel_pages
+                .is_some_and(|pages| expected != "chain-parser-rust" || !(1..=2).contains(&pages))
             || h.solana_archive_max_bytes.is_some_and(|bytes| {
                 expected != "chain-parser-rust" || !(1..=(4 << 30)).contains(&bytes)
             })

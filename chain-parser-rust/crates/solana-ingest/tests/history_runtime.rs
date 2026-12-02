@@ -390,6 +390,9 @@ struct PublicHistoryRpc {
     boundary_wave: tokio::sync::Barrier,
     bound_head_reads: AtomicU64,
     retry_after_responses: AtomicU64,
+    parallel_seed_failed: std::sync::atomic::AtomicBool,
+    parallel_page_wave: tokio::sync::Barrier,
+    release_first_page: tokio::sync::Semaphore,
 }
 async fn public_history_rpc(
     axum::extract::State(s): axum::extract::State<std::sync::Arc<PublicHistoryRpc>>,
@@ -402,6 +405,16 @@ async fn public_history_rpc(
     let reads_bound_head = method == "getBlock"
         && body["params"][0] == head
         && body["params"][1]["transactionDetails"] == "none";
+    if matches!(mode, 45 | 46)
+        && reads_bound_head
+        && s.calls.lock().unwrap().iter().any(|r| {
+            r["method"] == "getBlock"
+                && r["params"][0] == 3
+                && r["params"][1]["transactionDetails"] == "full"
+        })
+    {
+        s.pending.send_replace(true);
+    }
     if mode == 21 {
         if reads_bound_head || matches!(method, "getGenesisHash" | "getSlot") {
             s.head_wave.wait().await;
@@ -441,6 +454,13 @@ async fn public_history_rpc(
         "getBlocks" => {
             let from = body["params"][0].as_u64().unwrap();
             let to = body["params"][1].as_u64().unwrap();
+            if matches!(mode, 45 | 46) && (2..=3).contains(&from) {
+                assert_eq!(from, to);
+                s.parallel_page_wave.wait().await;
+                if from == 2 {
+                    s.release_first_page.acquire().await.unwrap().forget();
+                }
+            }
             if mode == 44
                 || (mode == 42 && s.retry_after_responses.fetch_add(1, Ordering::SeqCst) == 0)
             {
@@ -474,7 +494,9 @@ async fn public_history_rpc(
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
                 );
             }
-            if mode == 2 {
+            if matches!(mode, 45 | 46) {
+                json!((from..=to).collect::<Vec<_>>())
+            } else if mode == 2 {
                 json!([to + 1])
             } else if mode == 7 || (mode == 20 && from < floor) {
                 json!([])
@@ -487,7 +509,9 @@ async fn public_history_rpc(
             }
         }
         "getBlocksWithLimit" => {
-            let slot = if mode == 8 {
+            let slot = if matches!(mode, 45 | 46) {
+                body["params"][0].as_u64().unwrap()
+            } else if mode == 8 {
                 150
             } else if matches!(mode, 21 | 43) {
                 129
@@ -513,6 +537,16 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
+            if matches!(mode, 45 | 46)
+                && slot == 2
+                && details == "full"
+                && !s.parallel_seed_failed.swap(true, Ordering::SeqCst)
+            {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({})),
+                );
+            }
             if mode == 27 && details == "full" {
                 tokio::time::sleep(Duration::from_millis(550)).await;
             }
@@ -572,7 +606,9 @@ async fn public_history_rpc(
             if mode == 3 && slot == 98 {
                 Value::Null
             } else {
-                let parent = if slot == 98 {
+                let parent = if matches!(mode, 45 | 46) {
+                    slot - 1
+                } else if slot == 98 {
                     0
                 } else if mode == 31 && slot == 100 {
                     98
@@ -606,6 +642,7 @@ async fn public_history_rpc(
                     || (mode == 13 && slot == 98 && details == "signatures")
                     || (mode == 16 && slot == 100)
                     || changed_closing_head
+                    || (mode == 46 && slot == 3 && matches!(details, "full" | "signatures"))
                 {
                     blockhash(77)
                 } else {
@@ -660,6 +697,9 @@ async fn history_rpc(
         boundary_wave: tokio::sync::Barrier::new(if mode == 30 { 3 } else { 2 }),
         bound_head_reads: AtomicU64::new(0),
         retry_after_responses: AtomicU64::new(0),
+        parallel_seed_failed: std::sync::atomic::AtomicBool::new(false),
+        parallel_page_wave: tokio::sync::Barrier::new(2),
+        release_first_page: tokio::sync::Semaphore::new(0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1742,6 +1782,77 @@ async fn cooling_history_source_leaves_the_backup_its_full_read_deadline() {
     http.abort();
     primary_task.abort();
     backup_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_history_pages_read_together_and_check_the_boundary_in_commit_order() {
+    for mode in [45, 46] {
+        let (mut h, source, server) = setup(mode).await;
+        h.cfg.config.history.solana_parallel_pages = Some(2);
+        h.cfg.config.history.solana_archive_max_pages = Some(3);
+        h.cfg.config.journal.request_timeout_ms = 5000;
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 8000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 100));
+        h.send_block(&c, 100, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            source.pending.subscribe().wait_for(|read| *read),
+        )
+        .await
+        .expect("the later page should read its closing anchor while the first is held")
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let before = wait_history(&url, |status| status["queue"].is_object()).await;
+        assert_eq!(before["parallel_pages"], 2);
+        assert_eq!(before["queue"]["records"], 1);
+        assert_eq!(before["queue"]["covered_ranges"][0]["to"], 1);
+        let mut running: Vec<_> = before["queue"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|job| job["phase"] == "Running")
+            .map(|job| job["next"].as_u64().unwrap())
+            .collect();
+        running.sort_unstable();
+        assert_eq!(running, [2, 3]);
+        source.release_first_page.add_permits(1);
+        let after = wait_history(&url, |status| {
+            status["queue"]["records"] == 3
+                || status["queue"]["last_error"] == "HISTORY_ADJACENT_PAGE_CONFLICT"
+        })
+        .await;
+        if mode == 46 {
+            assert_eq!(after["queue"]["records"], 2);
+            assert_eq!(after["queue"]["covered_ranges"][0]["to"], 2);
+            assert_eq!(
+                after["queue"]["last_error"],
+                "HISTORY_ADJACENT_PAGE_CONFLICT"
+            );
+            assert!(after["queue"]["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|job| job["next"] == 3));
+        } else {
+            assert_eq!(after["queue"]["records"], 3);
+            assert_eq!(after["queue"]["covered_ranges"][0]["from"], 1);
+            assert_eq!(after["queue"]["covered_ranges"][0]["to"], 3);
+        }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

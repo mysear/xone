@@ -420,6 +420,93 @@ impl State {
     fn local_records(&self) -> u64 {
         self.records - self.archived_records
     }
+
+    fn next_claim_id(&self, now: u64) -> Option<String> {
+        self.jobs
+            .values()
+            .filter(|job| {
+                job.next.is_some()
+                    && job.due_ms <= now
+                    && (job.phase != HistoryPhase::Running || job.lease_until_ms <= now)
+            })
+            .min_by_key(|job| (job.next, job.from))
+            .map(|job| job.id.clone())
+    }
+
+    fn issue_claim(
+        &mut self,
+        id: String,
+        now: u64,
+        limits: &HistoryLimits,
+    ) -> Result<HistoryClaim> {
+        let job = self
+            .jobs
+            .get_mut(&id)
+            .ok_or_else(|| err("HISTORY_RECONCILE_REQUIRED"))?;
+        job.page_slots = job.page_slots.or(self.page_slots_hint);
+        job.attempt = job
+            .attempt
+            .checked_add(1)
+            .ok_or_else(|| err("HISTORY_ATTEMPT_OVERFLOW"))?;
+        job.phase = HistoryPhase::Running;
+        job.lease_until_ms = now
+            .checked_add(limits.lease_ms)
+            .ok_or_else(|| err("HISTORY_LEASE"))?;
+        job.claim_head = Some(job.bound_head.clone());
+        let from = job.next.ok_or_else(|| err("HISTORY_RECONCILE_REQUIRED"))?;
+        Ok(HistoryClaim {
+            id,
+            epoch: self.epoch.clone(),
+            session: self.session,
+            attempt: job.attempt,
+            lease_until_ms: job.lease_until_ms,
+            dataset: self.dataset.clone(),
+            canonical_revision: self.canonical_revision,
+            from,
+            to: job.claim_end(from, limits.page_slots),
+            head: job.bound_head.clone(),
+            last_rpc_source_fingerprint: self.last_rpc_source_fingerprint.clone(),
+        })
+    }
+
+    fn split_claim_tail(
+        &mut self,
+        first: &HistoryClaim,
+        limits: &HistoryLimits,
+    ) -> Result<Option<String>> {
+        let job = self
+            .jobs
+            .get(&first.id)
+            .ok_or_else(|| err("HISTORY_RECONCILE_REQUIRED"))?;
+        if first.to >= job.to || job.page_slots.is_none() || self.covered.is_empty() {
+            return Ok(None);
+        }
+        let from = first.to + 1;
+        let to = job.to;
+        let id = hash(&(&self.dataset, self.canonical_revision, from, to))?;
+        let mut tail = HistoryJob::pending(id.clone(), from, to, job.bound_head.clone());
+        tail.page_slots = job.page_slots;
+        if self.jobs.len() >= limits.max_jobs {
+            let Some(completed) = self
+                .jobs
+                .values()
+                .filter(|job| job.phase == HistoryPhase::Complete)
+                .min_by_key(|job| job.from)
+                .map(|job| job.id.clone())
+            else {
+                return Ok(None);
+            };
+            self.jobs.remove(&completed);
+        }
+        self.jobs
+            .get_mut(&first.id)
+            .ok_or_else(|| err("HISTORY_RECONCILE_REQUIRED"))?
+            .to = first.to;
+        if self.jobs.insert(id.clone(), tail).is_some() {
+            return Err(err("HISTORY_RECONCILE_REQUIRED"));
+        }
+        Ok(Some(id))
+    }
 }
 
 fn validate_state(state: &State) -> Result<()> {
@@ -1424,10 +1511,14 @@ impl HistoryQueue {
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn claim(&self, now: u64) -> Result<Option<HistoryClaim>> {
+        Ok(self.claim_pages(now, false)?.pop())
+    }
+
+    pub(crate) fn claim_pages(&self, now: u64, parallel: bool) -> Result<Vec<HistoryClaim>> {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
         if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if s.dataset.genesis_hash != self.registration.genesis_hash
             || s.dataset.source_fingerprint != self.registration.source_fingerprint
@@ -1445,7 +1536,7 @@ impl HistoryQueue {
                 s.source_status = "QUOTA_PAUSED".into();
                 save(&mut db, &s, limits)?;
             }
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if s.gap_sync_pending || s.tail_from < s.head.slot {
             if let Some(snapshot) = db.persisted_snapshot()? {
@@ -1482,49 +1573,39 @@ impl HistoryQueue {
                 }
             }
         }
-        let id = s
-            .jobs
-            .values()
-            .filter(|j| {
-                j.next.is_some()
-                    && j.due_ms <= now
-                    && (j.phase != HistoryPhase::Running || j.lease_until_ms <= now)
-            })
-            .min_by_key(|j| (j.next, j.from))
-            .map(|j| j.id.clone());
-        let Some(id) = id else {
+        let Some(id) = s.next_claim_id(now) else {
             if resume {
                 save(&mut db, &s, limits)?;
             }
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let j = s.jobs.get_mut(&id).unwrap();
-        j.page_slots = j.page_slots.or(s.page_slots_hint);
-        j.attempt = j
-            .attempt
-            .checked_add(1)
-            .ok_or_else(|| err("HISTORY_ATTEMPT_OVERFLOW"))?;
-        j.phase = HistoryPhase::Running;
-        j.lease_until_ms = now
-            .checked_add(self.registration.limits.lease_ms)
-            .ok_or_else(|| err("HISTORY_LEASE"))?;
-        j.claim_head = Some(j.bound_head.clone());
-        let from = j.next.unwrap();
-        let claim = HistoryClaim {
-            id,
-            epoch: s.epoch.clone(),
-            session: db.scope_session,
-            attempt: j.attempt,
-            lease_until_ms: j.lease_until_ms,
-            dataset: s.dataset.clone(),
-            canonical_revision: s.canonical_revision,
-            from,
-            to: j.claim_end(from, self.registration.limits.page_slots),
-            head: j.bound_head.clone(),
-            last_rpc_source_fingerprint: s.last_rpc_source_fingerprint.clone(),
-        };
-        save(&mut db, &s, &self.registration.limits)?;
-        Ok(Some(claim))
+        let page_reserve = limits.max_batch_bytes as u64 + PAGE_BOUNDARY_RESERVE_BYTES;
+        let can_overlap = parallel
+            && limits.max_records.saturating_sub(s.local_records()) >= 2
+            && limits.max_history_bytes.saturating_sub(s.bytes) >= 2 * page_reserve
+            && !s
+                .jobs
+                .values()
+                .any(|job| job.phase == HistoryPhase::Running && job.lease_until_ms > now);
+
+        let first = s.issue_claim(id, now, limits)?;
+        if can_overlap {
+            let mut batch = s.clone();
+            let other = match batch.next_claim_id(now) {
+                Some(id) => Some(id),
+                None => batch.split_claim_tail(&first, limits)?,
+            };
+            if let Some(id) = other {
+                let second = batch.issue_claim(id, now, limits)?;
+                match save(&mut db, &batch, limits) {
+                    Ok(()) => return Ok(vec![first, second]),
+                    Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        save(&mut db, &s, limits)?;
+        Ok(vec![first])
     }
     fn valid<'a>(
         &self,

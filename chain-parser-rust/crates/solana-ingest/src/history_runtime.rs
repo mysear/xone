@@ -1298,6 +1298,7 @@ impl HistoryScheduler {
 #[derive(Clone, Serialize)]
 pub struct HistoryRuntimeStatus {
     pub max_worker_share: f64,
+    pub parallel_pages: u8,
     pub closed: bool,
     pub last_work_ms: u64,
     pub cooldown_ms: u64,
@@ -1311,6 +1312,7 @@ pub struct HistoryRuntime {
     sources: BTreeMap<String, Vec<HistorySource>>,
     http: reqwest::Client,
     share: f64,
+    parallel_pages: u8,
     enabled: bool,
     timeout: Duration,
     limits: HistoryLimits,
@@ -1327,6 +1329,11 @@ pub struct HistoryRuntime {
 enum HistoryRead {
     Page(Box<HistoryPage>),
     RetentionFloor(u64),
+}
+
+struct FetchedHistory {
+    read: HistoryRead,
+    source_has_headroom: bool,
 }
 impl HistoryRuntime {
     pub fn new(
@@ -1406,6 +1413,7 @@ impl HistoryRuntime {
             sources,
             http,
             share: scheduler.share,
+            parallel_pages: h.solana_parallel_pages.unwrap_or(1),
             enabled: h.enabled,
             timeout,
             limits,
@@ -1442,6 +1450,7 @@ impl HistoryRuntime {
         let s = self.status.lock().map_err(|_| err("HISTORY_STATUS_LOCK"))?;
         Ok(HistoryRuntimeStatus {
             max_worker_share: self.share,
+            parallel_pages: self.parallel_pages,
             closed: self.closed.load(Ordering::SeqCst),
             last_work_ms: s.0,
             cooldown_ms: s.1,
@@ -1799,7 +1808,7 @@ impl HistoryRuntime {
         Ok(true)
     }
 
-    async fn replay_one(
+    async fn replay_pages(
         &self,
         key: &str,
         queue: &HistoryQueue,
@@ -1812,36 +1821,86 @@ impl HistoryRuntime {
             return Ok(false);
         }
         let reader = queue.clone();
-        let claim = tokio::task::spawn_blocking(move || reader.claim(xone_observability::now_ms()))
-            .await
-            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        let Some(claim) = claim else {
+        let parallel = self.parallel_pages == 2;
+        let claims = tokio::task::spawn_blocking(move || {
+            reader.claim_pages(xone_observability::now_ms(), parallel)
+        })
+        .await
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        let mut claims = claims.into_iter();
+        let Some(first) = claims.next() else {
             return Ok(false);
         };
 
-        let mut cancelled = false;
+        let mut second_stop = stop.clone();
+        let mut second_changes = changes.clone();
+        let earlier = async {
+            let outcome = self.fetch_claim(key, &first, stop, changes).await;
+            self.finish_claim(queue, first, outcome).await
+        };
+        let Some(second) = claims.next() else {
+            return earlier.await;
+        };
+        let (first_result, mut second_outcome) = tokio::join!(
+            earlier,
+            self.fetch_claim(key, &second, &mut second_stop, &mut second_changes)
+        );
+        // The later page can finish its read early, but commits only after
+        // the first claim settles so adjacent evidence is checked in order.
+        if *second_stop.borrow()
+            || second_stop.has_changed().is_err()
+            || second_changes.has_changed().unwrap_or(true)
+        {
+            second_outcome = Ok(None);
+        }
+        let second_result = self.finish_claim(queue, second, second_outcome).await;
+        first_result.and(second_result)
+    }
+
+    async fn fetch_claim(
+        &self,
+        key: &str,
+        claim: &HistoryClaim,
+        stop: &mut watch::Receiver<bool>,
+        changes: &mut watch::Receiver<u64>,
+    ) -> Result<Option<FetchedHistory>> {
         let source_started = tokio::time::Instant::now();
         let deadline = source_started + self.timeout;
-        let mut outcome = tokio::select! {
+        let outcome = tokio::select! {
             biased;
-            _ = stop.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
-            _ = changes.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
-            result = self.read_history(key, &claim, deadline) => result,
+            _ = stop.changed() => return Ok(None),
+            _ = changes.changed() => return Ok(None),
+            result = self.read_history(key, claim, deadline) => result,
         };
         if tokio::time::Instant::now() >= deadline {
-            outcome = Err(err("HISTORY_SOURCE_DEADLINE"));
+            return Err(err("HISTORY_SOURCE_DEADLINE"));
         }
-        if cancelled || self.closed.load(Ordering::SeqCst) {
-            self.settle(queue, &claim, true, "HISTORY_CANCELLED")
-                .await?;
-            return Ok(true);
-        }
+        outcome.map(|read| {
+            Some(FetchedHistory {
+                read,
+                source_has_headroom: source_started.elapsed() <= self.timeout / 2,
+            })
+        })
+    }
 
+    async fn finish_claim(
+        &self,
+        queue: &HistoryQueue,
+        claim: HistoryClaim,
+        outcome: Result<Option<FetchedHistory>>,
+    ) -> Result<bool> {
+        let outcome = if self.closed.load(Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            outcome
+        };
         let result = match outcome {
-            Ok(read) => {
+            Ok(Some(FetchedHistory {
+                read,
+                source_has_headroom,
+            })) => {
                 let owner = queue.clone();
                 let job = claim.clone();
-                let source_has_headroom = source_started.elapsed() <= self.timeout / 2;
                 tokio::task::spawn_blocking(move || match read {
                     HistoryRead::Page(page) => owner.commit_page(
                         &job,
@@ -1858,6 +1917,11 @@ impl HistoryRuntime {
                 .await
                 .map_err(|_| err("HISTORY_WORKER_JOIN"))
                 .and_then(|result| result)
+            }
+            Ok(None) => {
+                self.settle(queue, &claim, true, "HISTORY_CANCELLED")
+                    .await?;
+                return Ok(true);
             }
             Err(e) => Err(e),
         };
@@ -1940,7 +2004,7 @@ impl HistoryRuntime {
                     if wait_for_archive {
                         Ok(false)
                     } else {
-                        self.replay_one(key, queue, &mut stop, &mut changes).await
+                        self.replay_pages(key, queue, &mut stop, &mut changes).await
                     }
                 },
             );
@@ -1967,7 +2031,7 @@ impl HistoryRuntime {
                 && !self.closed.load(Ordering::SeqCst)
                 && !changes.has_changed().unwrap_or(true)
             {
-                replayed = self.replay_one(key, queue, &mut stop, &mut changes).await;
+                replayed = self.replay_pages(key, queue, &mut stop, &mut changes).await;
             }
 
             scheduler.finish(started, Instant::now());

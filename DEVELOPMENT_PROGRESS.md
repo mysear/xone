@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史补扫的双页领取与顺序提交（2026-12-02，P0-1）
+
+Rust Parser 新增可选的 `history.solana_parallel_pages`，默认领取一页。显式设为 2 且本地剩余条数和字节预算足够时，一次持久化可领取两个独立窗口。没有第二个待办窗口时，已验证的历史前缀和已知页宽允许拆分剩余任务。两个窗口分别核对来源及关闭锚点，每个窗口最多四个在途 RPC 请求，同一批按槽位顺序提交并核对相邻块。调度仍按整轮墙钟时间计算后台占比。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归阻塞较早窗口，使后一窗口先完成 RPC 读取。此时两份领取凭证均已落盘，覆盖只到槽位 1。释放前页后顺序覆盖槽位 2 和 3。负例中后一页引用冲突父块，前页覆盖到 2，后一页在 `HISTORY_ADJACENT_PAGE_CONFLICT` 被拒绝，槽位 3 仍待补扫。 [并发回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+常规 Parser 在主网上同时领取两页，并在 108.710 秒内连续归档 `476626213–476626219` 三页，共 22,878,710 字节。PublicNode 提供历史回执，Solana 官方 RPC 独立核对 2,688 笔有序主签名。QuickNode 在线报价在起始、补扫中和结束共通过 12 份双向两跳 ExactIn 和 ExactOut。观察结束时共覆盖 8 个槽，在线 finalized 水位为 `476626659`，仍待补 438 槽。持续追赶和原生历史 Bank 仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通和优化模式各 47 项通过、2 项跳过，进度文档检查 17 项通过。Rust 格式和定向 Clippy 检查通过。
+
 ## Solana 历史前缀的后继块并发复核（2026-12-02，P0-1）
 
 缩页时根据原枚举中的首个未读槽位，同时请求精确枚举、后继槽位查询和该槽位的块头。重新查询必须返回同一个槽位，块头仍须链接到已读前缀。关闭锚点继续在全部边界回执收到后检查。字节和期限预算保持原配置，归档保留原回执格式和顺序。

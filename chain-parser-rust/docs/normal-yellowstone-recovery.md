@@ -83,13 +83,23 @@ checks consistency between RPC responses. Bank and transaction metadata
 authority still depend on the configured source.
 
 History fetches the full and signatures-only views for up to two slots per
-batch, with at most four concurrent RPC requests. These requests share the
-same decoded-response budget. Receipts are retained in slot order, and the
+page wave, with at most four concurrent RPC requests per page. These requests
+share the page's decoded-response budget. Receipts are retained in slot order, and the
 queue verifies the page before the durable write. New receipts store the exact
 response bytes as Base64. Readers also accept the numeric-byte arrays stored by
 older versions. The codec streams Base64 into the serialized page and decodes
 each receipt directly to bytes. Transfer limits use decoded bytes and storage
 quotas use the serialized page size.
+
+`history.solana_parallel_pages` accepts 1 or 2 and defaults to 1. Two-page
+mode can read up to two independently leased ranges in one scheduler turn.
+The queue admits two when local capacity covers both maximum pages and their
+boundary records. It uses ready disjoint jobs, or splits a tail once the
+queue has covered a range and learned a page width. The earlier lease settles
+before the later page is submitted. Each page checks its pinned finalized
+head, and the queue compares their shared boundary before extending coverage.
+The maximum is eight concurrent RPC requests and two decoded page budgets,
+within a single history duty-cycle turn.
 
 Full `getBlock` responses can use up to three quarters of the 16 MiB page
 budget before Base64 encoding, subject to `journal.max_payload_bytes`. The
@@ -243,7 +253,7 @@ and retrying across a restart reuses identical remote objects.
 
 A scheduler turn first selects one durable archive page and checks local
 capacity. Archive preparation, including decoding and hashing, can then run
-alongside replay of the next page and continue through upload. The overlap
+alongside the next replay turn and continue through upload. The overlap
 requires room for a full page and its two boundary records, under both the
 local count and byte limits. With less room, the worker waits for the archive
 attempt before claiming more work. A page leaves RocksDB after both remote

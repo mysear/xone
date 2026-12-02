@@ -839,6 +839,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
         sample = {'head': head, 'next_slot': next_slot, 'pages': queue['records'],
                   'archived_pages': queue['archived_records'], 'source_status': queue['source_status'],
                   'archived_prefix_pages': archived_prefix,
+                  'running_pages': sum(job.get('phase') == 'Running' for job in queue['jobs']),
                   'online_revoked': queue['revoked'],
                   'last_error': queue['last_error'], 'archive_error': runtime['archive_error']}
         if not observations or sample != {k: observations[-1][k] for k in sample}:
@@ -871,6 +872,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
             'live-history-receipts-outside-covered-prefix')
     return later or during, {'passed': archived_prefix == minimum_pages and quote_error is None,
                    'requested_pages': minimum_pages, 'quote_error': quote_error,
+                   'parallel_pages': runtime.get('parallel_pages', 1),
                    'from': start, 'finalized_head': head, 'next_slot': next_slot,
                    'missing_slots': head - start - covered, 'covered_slots': covered,
                    'prefix_slots': prefix_slots,
@@ -885,7 +887,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
                    fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None,
-                   history_pages=0, history_endpoints=()):
+                   history_pages=0, history_endpoints=(), history_parallel_pages=1):
+    require(history_parallel_pages == 1 or (history_pages and history_parallel_pages == 2),
+            'live-history-parallel-pages-requires-history')
     if verify_rpc_failover:
         require(fallback_endpoint and fallback_endpoint.rstrip('/') != endpoint.rstrip('/'),
                 'live-rpc-failover-requires-distinct-endpoints')
@@ -933,6 +937,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             archive_root = root / 'history-objects'
             archive_url = stack.enter_context(serve_archive(archive_root, token))
             configs['parser']['history'].update(enabled=True, solana_archive_offload=True)
+            if history_parallel_pages == 2:
+                configs['parser']['history']['solana_parallel_pages'] = history_parallel_pages
             if history_endpoints:
                 configs['parser']['history']['solana_rpc_urls'] = {CHAIN: list(history_endpoints)}
             configs['parser']['journal'].update(
@@ -1023,6 +1029,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 f'http://127.0.0.1:{parser_port}', token, result, qualified,
                 archive_root, archive_url, history_pages, witness_endpoint,
             )
+            require(result['history_backfill']['parallel_pages'] == history_parallel_pages,
+                    'live-history-parallel-pages-mismatch')
             allowed = {digest(json.dumps(['public-solana-rpc-history-v1', url], ensure_ascii=False,
                                          separators=(',', ':')).encode()) for url in history_endpoints or rpc_urls}
             require(all(page['rpc_source_fingerprint'] in allowed
@@ -1105,6 +1113,8 @@ def main():
                       help='observe finalized history catch-up and independently verify archived pages')
     live.add_argument('--history-endpoint', action='append', default=[],
                       help='finalized history-only RPC, repeat in failover order')
+    live.add_argument('--history-parallel-pages', type=int, choices=(1, 2), default=1,
+                      help='maximum number of finalized history pages read together')
     live.add_argument('--advanced-clmm', action='store_true',
                       help='use the Raydium CLMM profile for rewards, orders and bitmap extension')
     live.add_argument('--account-batch-size', type=int, choices=range(2, 101), metavar='2..100',
@@ -1133,6 +1143,8 @@ def main():
             live.error('--history-pages requires --witness-endpoint')
         if args.history_endpoint and not args.history_pages:
             live.error('--history-endpoint requires --history-pages')
+        if args.history_parallel_pages == 2 and not args.history_pages:
+            live.error('--history-parallel-pages 2 requires --history-pages')
         if args.source_evidence_bin is not None and not args.source_evidence_bin.is_file():
             live.error('--source-evidence-bin must point to the built source-evidence-rust binary')
         with ExitStack() as stack:
@@ -1146,6 +1158,7 @@ def main():
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check,
                                     history_pages=args.history_pages,
                                     history_endpoints=args.history_endpoint,
+                                    history_parallel_pages=args.history_parallel_pages,
                                     source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
                                     **bank_inputs)
         print(json.dumps(report, indent=2))
