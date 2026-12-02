@@ -7077,6 +7077,22 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 长缺口冷启动与首笔报价（2026-12-03，P0-1）
+
+使用封存的 Raydium CPMM 池账户启动正式 Rust Parser 与 Router，确认停机前的基线和双向 FAST 报价，再同时关闭两服务。独立场景按 400 毫秒每槽构造三种槽位跨度，用同一池账户提供新固定锚点并更新时间及 Clock。恢复时保留 Parser 旧状态，Router 使用空状态目录，当前基线时效设为 120 秒，历史 worker 执行配额设为零。冷 Router 在 owner 恢复前均拒绝报价并返回 `503 CHAIN_NOT_READY`。 [验收入口](integration/tools/acceptance/r04_solana_head_first_recovery.py) · [复验用法](integration/README.md)
+
+|等效停机|槽位推进|Parser 首个合格基线（毫秒）|Router 首个合格范围（毫秒）|首笔 FAST（毫秒）|
+|---|---:|---:|---:|---:|
+|1 小时|9,000|332.297|990.424|992.355|
+|1 天|216,000|365.494|987.522|989.429|
+|30 天|6,480,000|344.991|998.627|1,000.513|
+
+上表为第二轮样本，首轮三个场景的首笔 FAST 分别为 985.393、1,005.165 和 1,002.870 毫秒。各场景把在线代次和 writer 从 1 推至 2，保持 canonical epoch，每个缺口均保留一个待办任务和零历史记录。恢复阶段各观测到 2 次创世查询、2 次账户批次和 5 次块头读取，其中旧 finalized 锚点各复核一次，未枚举或读取缺口内的历史块。恢复后的双向 ExactIn、ExactOut 共 12 份报价均与停机前相同，绑定各自新的基线。发布 Parser SHA-256 为 `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f`，Router 为 `8bfa38fd53dd5f320e103f5350c43bf4141cd9eb94e81a1d8d83cc38ea020770`。 [验收代码](integration/tools/acceptance/r04_solana_head_first_recovery.py)
+
+当前证据覆盖受控槽位跨度、HTTP development journal 和 FAST。真实 Solana 长停机、可信 Bank 与 VERIFIED 仍待验收。另从实际 EVM VERIFIED 报告确认 1 小时和 1 天已通过受控 Geth 与 Kafka 恢复，实测停机 3,600,028 和 86,400,018 毫秒。30 天演练在 2026-12-03 复核时仍为 `SERVICES_OFFLINE`，验收进程及其 Geth 夹具、Kafka 进程仍运行，最早恢复时间为 2026-12-29 01:04:11（UTC+8）。
+
+Rust 长缺口及持续合并任务回归通过。Python 验收 61 项通过、2 项跳过，进度文档 17 项通过。
+
 ## Solana 双来源历史回补与归档来源分布（2026-12-03，P0-1）
 
 固定 finalized 槽 `476729410` 的压缩完整块从 PublicNode、Tatum 和 Solana 官方 RPC 都成功读取。三份结果的块哈希为 `2Za5wLvL1hNqfdrd6tVk9RP1aDj3mcsdD11kycanPLKW`，均含 686 笔主签名，有序签名列表的 SHA-256 前缀同为 `48628a6e774fb366`。单次完整块读取分别约 1.317、5.702 和 3.886 秒。同期未经认证的 OnFinality 创世查询返回 HTTP 429，dRPC 返回 HTTP 403。 [Tatum 接口](https://docs.tatum.io/reference/rpc-solana) · [OnFinality 端点](https://documentation.onfinality.io/support/deploy-a-solana-subquery-indexer-on-onfinality)

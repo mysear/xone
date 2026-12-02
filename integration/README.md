@@ -290,6 +290,14 @@ printf '%s  %s\n' 2cca847d8d1f8403ad16f223ca49beee4198c716afc0576d10a83f69c82234
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。
 
+Solana 长缺口的受控进程验收使用仓库封存的 Raydium CPMM 池数据。按每槽 400 毫秒构造相当于 1 小时、1 天和 30 天的槽位跨度，重新启动保留旧状态的正式 Parser 和空状态的 Router。历史 worker 的执行配额为零，报告记录旧锚点复核、缺口、首个合格基线、首个报价范围及首笔 FAST 报价耗时。测试使用本机 HTTP development journal 和可重复的槽位推进模型。
+
+```sh
+python3.11 -B integration/tools/acceptance/r04_solana_head_first_recovery.py \
+  --parser-bin chain-parser-rust/target/release/chain-parser-rust \
+  --router-bin dex-router/target/release/dex-router
+```
+
 Ethereum 连续窗口使用 `make -C integration public-signed-window-test`。从空目录启动，使用 Go 开发配置中的执行层 RPC 以及 PublicNode 信标接口，等待两个不同的签名最终化头。采集时限为 30 分钟。随后冻结响应，重新启动解析器，校验连续 journal、两个 Router 的整数报价、重启恢复和原始字节重放。命令退出时清除采集响应、状态目录和测试报告。仓库固定的信标检查点受七天时效约束；更新时通过 `BEACON_CHECKPOINT_ROOT` 指定经独立确认的主网检查点。整个过程只读。
 
 各服务单独构建和测试仍使用 `make -C <service> build/check/contract-test`。integration 不复制 Go/Cargo 的构建实现，也不是服务编译依赖。

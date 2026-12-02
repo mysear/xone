@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Measure HEAD_FIRST recovery across three controlled Solana slot gaps."""
+import argparse
+import base64
+from collections import Counter
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+
+from configuration import save_config
+from r01_public_catalog_solana_bank import CLOCK, account_bytes
+from r01_public_catalog_solana_process import (
+    CHAIN, FixedBankRPC, archived_live_bank_inputs,
+    capacity_binary, free_port, live_quote_requests, live_scope_quotes, make_configs,
+    read_http, router_scope_ready,
+)
+from r01_public_catalog_solana_rebuild import VerificationError, b58encode, require
+from r04_verified_recovery_process import stop
+
+
+OUTAGE_SECONDS = (3600, 86400, 2592000)
+SLOT_DURATION_MS = 400
+CURRENT_STATE_MAX_AGE_MS = 120000
+STARTUP_TIMEOUT_SECONDS = 20
+
+
+class RecoveryBankRPC(FixedBankRPC):
+    previous_anchor = None
+
+    def advance(self, slots):
+        self.previous_anchor = (self.slot, self.block)
+        self.slot += slots
+        timestamp = int(time.time())
+        parent = self.slot - 1
+
+        def blockhash(slot):
+            return b58encode(hashlib.sha256(f'controlled-recovery:{slot}'.encode()).digest())
+
+        self.block = {
+            'blockhash': blockhash(self.slot), 'parentSlot': parent,
+            'previousBlockhash': blockhash(parent), 'blockTime': timestamp,
+        }
+        clock = bytearray(account_bytes(self.accounts[CLOCK]))
+        clock[0:8] = self.slot.to_bytes(8, 'little')
+        clock[32:40] = timestamp.to_bytes(8, 'little', signed=True)
+        self.accounts[CLOCK]['data'][0] = base64.b64encode(clock).decode()
+
+    def dispatch(self, method, params):
+        if self.previous_anchor and method == 'getBlock' and params[0] == self.previous_anchor[0]:
+            require(params[1]['commitment'] == 'finalized' and params[1]['transactionDetails'] == 'none',
+                    'recovery-ancestor-header-only')
+            return self.previous_anchor[1]
+        return super().dispatch(method, params)
+
+
+@contextmanager
+def running(binary, directory, config):
+    path = save_config(directory, config)
+    log_path = directory / 'process.log'
+    with log_path.open('w') as log:
+        process = subprocess.Popen([binary, '--config', str(path)], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            yield process
+        except VerificationError as error:
+            if process.poll() not in (None, 0):
+                with log_path.open('rb') as output:
+                    output.seek(max(0, log_path.stat().st_size - 1200))
+                    tail = output.read(1200).decode(errors='replace').strip()
+                tail = tail.replace(config['api']['auth_token'], '[redacted]')
+                raise VerificationError(f'{directory.name}:{error}:{tail}') from error
+            raise
+        finally:
+            stop(process)
+
+
+def await_http(process, probe, ready, deadline, label):
+    last_status = None
+    while time.monotonic() < deadline:
+        require(process.poll() is None, f'{label}:process-exited:{process.returncode}')
+        response = probe()
+        last_status = response['http_status']
+        if ready(response) and time.monotonic() <= deadline:
+            return response['body']
+        time.sleep(0.02)
+    require(False, f'{label}:timeout:last-http-status:{last_status}')
+
+
+def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
+    old_slot = fixture.slot
+    gap_slots = outage_seconds * 1000 // SLOT_DURATION_MS
+    server = fixture.serve()
+    try:
+        token = secrets.token_urlsafe(32)
+        parser_port, router_port = free_port(), free_port()
+        parser_url, router_url = (f'http://127.0.0.1:{port}' for port in (parser_port, router_port))
+        configs = make_configs(
+            fixture, directory, f'http://127.0.0.1:{server.server_port}', parser_port, router_port, token,
+        )
+        parser, router = configs['parser'], configs['router']
+        parser['history'].update(enabled=True, max_worker_share=0.0)
+        pools = parser['chains'][0]['pools']
+        pool = pools[0]
+        quote_path, quote = live_quote_requests(pool['token0'], pool['token1'], 1)[0]
+        baseline_url = f'{parser_url}/internal/chains/{CHAIN}/baseline'
+        scope_url = f'{router_url}/internal/chains/{CHAIN}/status'
+
+        def baseline(process, deadline):
+            snapshot = await_http(process, lambda: read_http(baseline_url, token),
+                                  lambda response: response['http_status'] == 200, deadline, 'parser-baseline')
+            check = snapshot['reference']['block']
+            require(check['number_or_slot'] == fixture.slot and check['hash'] == fixture.block['blockhash'],
+                    'parser-baseline-anchor')
+            require([row['pool_id'] for row in snapshot['pools']] == [pool['id']], 'parser-target-scope')
+            return snapshot
+
+        def await_scope(process, ref, deadline):
+            return await_http(process, lambda: read_http(scope_url, token),
+                              lambda response: router_scope_ready(response, ref), deadline, 'router-scope')
+
+        with running(parser_bin, directory / 'initial-parser', parser) as owner:
+            initial = baseline(owner, time.monotonic() + STARTUP_TIMEOUT_SECONDS)
+            with running(router_bin, directory / 'initial-router', router) as replica:
+                await_scope(replica, initial['reference'], time.monotonic() + STARTUP_TIMEOUT_SECONDS)
+                initial_quotes = live_scope_quotes(router_url, token, initial['reference'], pools)
+
+        recovery_trace_start = len(fixture.trace)
+        fixture.advance(gap_slots)
+        require(initial['reference']['block']['timestamp_ms'] + CURRENT_STATE_MAX_AGE_MS
+                < fixture.block['blockTime'] * 1000, 'recovery-previous-anchor-must-be-stale')
+        parser['startup']['max_baseline_age_ms'] = CURRENT_STATE_MAX_AGE_MS
+        router['routing']['max_state_age_ms'] = CURRENT_STATE_MAX_AGE_MS
+        router['state']['path'] = str(directory / 'cold-router-state')
+        with running(router_bin, directory / 'cold-router', router) as replica:
+            await_http(replica, lambda: read_http(router_url + '/health/live', token),
+                       lambda response: response['http_status'] == 200,
+                       time.monotonic() + STARTUP_TIMEOUT_SECONDS, 'router-live')
+            unavailable = read_http(router_url + quote_path, token, quote)
+            require(unavailable['http_status'] == 503 and unavailable['body']['error'] == 'CHAIN_NOT_READY',
+                    'cold-quote-without-owner')
+            started = time.monotonic()
+            deadline = started + STARTUP_TIMEOUT_SECONDS
+            with running(parser_bin, directory / 'recovered-parser', parser) as owner:
+                recovered = baseline(owner, deadline)
+                baseline_ms = round((time.monotonic() - started) * 1000, 3)
+                ref = recovered['reference']
+                await_scope(replica, ref, deadline)
+                scope_ms = round((time.monotonic() - started) * 1000, 3)
+                first = await_http(replica, lambda: read_http(router_url + quote_path, token, quote),
+                                   lambda response: response['http_status'] == 200, deadline, 'router-fast-quote')
+                quote_ms = round((time.monotonic() - started) * 1000, 3)
+                require(first['snapshotRef'] == ref and first['grossBuyAmount'] == initial_quotes[0]['exact_in_output'],
+                        'recovered-first-quote-value-or-anchor')
+                quotes = live_scope_quotes(router_url, token, ref, pools)
+                require(quotes == initial_quotes, 'recovered-quote-values')
+                history = read_http(f'{parser_url}/internal/chains/{CHAIN}/history-status', token)
+                require(history['http_status'] == 200, 'recovered-history-status')
+                queue = history['body']['queue']
+                require(queue['enabled'] and queue['history_independent']
+                        and history['body']['max_worker_share'] == 0.0 and queue['records'] == 0,
+                        'history-disabled-work-during-recovery')
+                gap = {'from': old_slot + 1, 'to': fixture.slot - 1, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}
+                require(gap in recovered['history_gaps'], 'recovered-baseline-gap')
+                jobs = queue['jobs']
+                require(len(jobs) == 1, 'recovery-gap-job-count')
+                job = jobs[0]
+                require(job['from'] <= gap['from'] and job['to'] >= gap['to']
+                        and job['next'] is not None and job['next'] <= gap['from'], 'recovered-unworked-gap')
+                require(ref['online_generation'] > initial['reference']['online_generation']
+                        and ref['writer_epoch'] > initial['reference']['writer_epoch']
+                        and ref['canonical_epoch'] == initial['reference']['canonical_epoch'], 'recovered-generation-fence')
+
+        trace = fixture.trace[recovery_trace_start:]
+        methods = Counter(row['request']['method'] for row in trace)
+        require(not (methods.keys() & {'getBlocks', 'getBlocksWithLimit', 'getFirstAvailableBlock'}),
+                'head-first-issued-history-reads')
+        require(not any(row['error'] for row in trace), 'recovery-unserved-rpc-request')
+        block_requests = [row['request']['params'] for row in trace if row['request']['method'] == 'getBlock']
+        require(all(params[0] in (old_slot, fixture.slot) and params[1]['transactionDetails'] == 'none'
+                    for params in block_requests), 'recovery-block-header-only')
+        ancestor_headers = sum(params[0] == old_slot for params in block_requests)
+        require(ancestor_headers == 1, 'recovery-ancestor-header-count')
+        return {
+            'equivalent_offline_seconds': outage_seconds, 'slot_advance': gap_slots,
+            'initial_snapshot': initial['reference'], 'recovered_snapshot': ref, 'history_gap': gap,
+            'history_records': queue['records'], 'history_jobs': len(queue['jobs']),
+            'cold_quote_without_owner_http_status': unavailable['http_status'],
+            'first_qualified_baseline_ms': baseline_ms, 'first_qualified_scope_ms': scope_ms,
+            'first_fast_quote_ms': quote_ms, 'quotes': quotes, 'recovery_rpc_methods': dict(methods),
+            'previous_anchor_header_reads': ancestor_headers,
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--parser-bin', required=True, type=Path)
+    cli.add_argument('--router-bin', required=True, type=Path)
+    args = cli.parse_args()
+    parser_bin, router_bin = (str(path.resolve(strict=True)) for path in (args.parser_bin, args.router_bin))
+    binaries = {name: capacity_binary(path) for name, path in (('parser', Path(parser_bin)), ('router', Path(router_bin)))}
+    with tempfile.TemporaryDirectory(prefix='xone-solana-recovery-') as tmp, archived_live_bank_inputs() as inputs:
+        cases = []
+        for outage in OUTAGE_SECONDS:
+            fixture = RecoveryBankRPC('cpmm', **inputs)
+            cases.append(recover_case(Path(tmp) / str(outage), parser_bin, router_bin, fixture, outage))
+    require(binaries == {name: capacity_binary(path) for name, path in (
+        ('parser', Path(parser_bin)), ('router', Path(router_bin)),
+    )}, 'recovery-binary-changed')
+    print(json.dumps({
+        'passed': True, 'gap_model': 'controlled_slot_advance', 'slot_duration_ms': SLOT_DURATION_MS,
+        'measured_wallclock_outage': False, 'transport': 'http-development',
+        'quote_verification': 'FAST', 'binaries': binaries, 'cases': cases,
+    }, indent=2))
+
+
+if __name__ == '__main__':
+    main()
