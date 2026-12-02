@@ -45,6 +45,8 @@ pub struct History {
     pub solana_archive_max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_archive_max_pages: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solana_archive_offload: bool,
 }
 config_struct!(Logging {
     level: String,
@@ -910,6 +912,11 @@ impl Config {
             return Err(fail());
         }
         let j = &self.journal;
+        if h.solana_archive_offload
+            && (expected != "chain-parser-rust" || !h.enabled || j.checkpoint_store.is_none())
+        {
+            return Err(err("SOLANA_HISTORY_ARCHIVE_CONFIG"));
+        }
         if !j.checkpoint_peer_urls.is_empty() {
             if expected != "dex-router"
                 || j.transport != "kafka"

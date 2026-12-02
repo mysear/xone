@@ -1,13 +1,11 @@
 use super::{failure, Duration, HeaderMap, Json, Ordering, Parser, State, StatusCode, Value};
+use crate::checkpoint_remote::{Remote, RemotePublication};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64},
     Arc,
 };
 use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::checkpoint::local;
-#[path = "service_checkpoint_remote.rs"]
-mod remote;
-use remote::{Remote, RemotePublication};
 fn same_era(a: &SnapshotRef, b: &SnapshotRef) -> bool {
     a.block.chain_key == b.block.chain_key
         && a.owner_service == b.owner_service

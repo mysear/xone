@@ -618,6 +618,10 @@ impl Parser {
                 "/internal/chains/{chain}/history-status",
                 get(history_status).post(history_pause),
             )
+            .route(
+                "/internal/chains/{chain}/history-archive/{dataset}/{revision}/{from}/{to}",
+                get(history_archive_receipt),
+            )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
             .route("/internal/chains/{chain}/quote-head", get(quote_head))
@@ -1353,6 +1357,25 @@ async fn history_status(
     }
     match s.history.status(&chain) {
         Ok(status) => (StatusCode::OK, Json(json!(status))),
+        Err(e) => failure(e),
+    }
+}
+async fn history_archive_receipt(
+    State(s): State<Parser>,
+    Path((chain, dataset, revision, from, to)): Path<(String, String, u64, u64, u64)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(e) = s.authorize(&headers) {
+        return failure(e);
+    }
+    match s
+        .history
+        .archive_receipt(&chain, &dataset, revision, from, to)
+    {
+        Ok(receipt) => (StatusCode::OK, Json(json!(receipt))),
+        Err(e) if e.0 == "HISTORY_ARCHIVE_NOT_FOUND" => {
+            (StatusCode::NOT_FOUND, Json(json!({"error":e.0})))
+        }
         Err(e) => failure(e),
     }
 }

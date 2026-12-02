@@ -1,3 +1,4 @@
+use crate::history_queue::{HistoryArchivePage, HistoryArchiveReceipt};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use xone_domain::{err, Result};
@@ -154,6 +155,27 @@ impl Remote {
             manifest_url: url,
             manifest_sha256: pin.into(),
             manifest: m.clone(),
+        })
+    }
+
+    pub(crate) async fn archive_history(
+        &self,
+        page: &HistoryArchivePage,
+    ) -> Result<HistoryArchiveReceipt> {
+        let raw = serde_json::to_vec(&page.manifest).map_err(|_| err("HISTORY_ENCODING"))?;
+        let root = format!(
+            "{}/solana-history/v1/{}",
+            self.base, page.manifest.page_sha256
+        );
+        let page_url = format!("{root}/page.json");
+        let manifest_url = format!("{root}/manifest.json");
+        self.put(&page_url, &page.payload).await?;
+        self.put(&manifest_url, &raw).await?;
+        Ok(HistoryArchiveReceipt {
+            manifest: page.manifest.clone(),
+            page_url,
+            manifest_url,
+            manifest_sha256: hex::encode(Sha256::digest(raw)),
         })
     }
 }

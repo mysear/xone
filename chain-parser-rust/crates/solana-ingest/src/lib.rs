@@ -33,5 +33,7 @@ mod owner_baseline;
 
 mod token_program;
 
+#[path = "service_checkpoint_remote.rs"]
+mod checkpoint_remote;
 pub mod history_queue;
 pub mod history_runtime;

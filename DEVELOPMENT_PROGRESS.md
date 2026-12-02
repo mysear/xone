@@ -6923,6 +6923,14 @@ Solana Parser 可配置本地归档的字节和页数上限，默认仍为 64 Mi
 
 PublicNode 主网验收以 24 MiB 配额启动，触发 `HISTORY_REMAINING_BYTES` 后缩页，最终将 `476554080–476554086` 归入三页，共用 24,483,373 字节，停在尚未写入的 `476554087`。同一 RocksDB 用 52 MiB 配额重启后保留前三页，并从该槽提交第四页。常规 Router 在 `476554080` 和 `476554911` 共通过 8 份双向 ExactIn、ExactOut，QuickNode 复核恢复后的 finalized 锚。跨故障域长期归档及原生历史 Bank 仍待验收。
 
+## Solana finalized 历史页对象归档（2026-12-02，P0-1）
+
+显式启用 `history.solana_archive_offload` 后，历史 worker 向既有条件写入对象服务上传原页及内容寻址清单，并逐对象回读核验。RocksDB 在一个批次保存归档回执、边界和配额，同时移除本地页副本。归档失败继续保留本地证据。鉴权接口按数据集、规范修订与槽位范围读取回执，状态分别披露本地页数和已归档页数。
+
+受控常规 Parser 使用一页本地配额。对象服务只接收原页、暂拒清单时，归档计数为 0，第一份证据仍在本地，在线基线可读。恢复对象服务并重启 Parser 后，复用原对象，回读清单后释放本地页，并接续归档第二页。两页的共享边界与覆盖一致，清单及原页摘要独立复算通过。125 项 Rust 检查通过，3 项独立环境用例按默认配置跳过。 [历史 worker 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+PublicNode 主网验收使用一页本地配额以及本地独立进程提供的对象 HTTP 服务。两份已归档页覆盖 `476557220–476557227`，分别保存 13,593,178 和 15,693,222 字节。复核对象数据与 Parser 回执的 SHA-256；RocksDB 内本地原页计数为 0，归档回执及边界记录计费 2,221 字节。常规 Router 在 `476557220` 和 `476557855` 共通过 8 份双向 ExactIn、ExactOut，QuickNode 复核后一个 finalized 锚。跨故障域部署、丢失本地索引后的冷恢复与原生历史 Bank 仍待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

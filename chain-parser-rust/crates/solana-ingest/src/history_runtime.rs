@@ -1,5 +1,5 @@
 //! Normal public history RPC worker. Network I/O never holds the online actor.
-use crate::{history_queue::*, rpc::Rpc, store::Store};
+use crate::{checkpoint_remote::Remote, history_queue::*, rpc::Rpc, store::Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -811,6 +811,8 @@ pub struct HistoryRuntimeStatus {
     pub last_work_ms: u64,
     pub cooldown_ms: u64,
     pub runtime_error: String,
+    pub archive_enabled: bool,
+    pub archive_error: String,
     pub queue: Option<HistoryStatus>,
 }
 pub struct HistoryRuntime {
@@ -822,6 +824,8 @@ pub struct HistoryRuntime {
     timeout: Duration,
     limits: HistoryLimits,
     status: Mutex<(u64, u64, String)>,
+    archive: Option<Remote>,
+    archive_errors: Mutex<BTreeMap<String, String>>,
     closed: AtomicBool,
     started: AtomicBool,
     control: watch::Sender<u64>,
@@ -838,6 +842,22 @@ impl HistoryRuntime {
             return Err(err("HISTORY_NAMESPACE"));
         }
         let scheduler = HistoryScheduler::new(h.max_worker_share)?;
+        let timeout =
+            Duration::from_millis(config.config.journal.request_timeout_ms.clamp(1, 5000));
+        let archive = if h.solana_archive_offload {
+            let journal = &config.config.journal;
+            let store = journal
+                .checkpoint_store
+                .as_ref()
+                .ok_or_else(|| err("SOLANA_HISTORY_ARCHIVE_CONFIG"))?;
+            let token = journal
+                .source_auth_tokens
+                .get(&store.base_url)
+                .map_or("", String::as_str);
+            Some(Remote::new(store, token, timeout)?)
+        } else {
+            None
+        };
         let mut queues = BTreeMap::new();
         let mut urls = BTreeMap::new();
         let mut limits = HistoryLimits::default();
@@ -871,9 +891,11 @@ impl HistoryRuntime {
             rpc,
             share: scheduler.share,
             enabled: h.enabled,
-            timeout: Duration::from_millis(config.config.journal.request_timeout_ms.clamp(1, 5000)),
+            timeout,
             limits,
             status: Mutex::new((0, 0, String::new())),
+            archive,
+            archive_errors: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
             control,
@@ -910,8 +932,29 @@ impl HistoryRuntime {
                 .as_ref()
                 .err()
                 .map_or_else(|| s.2.clone(), |e| e.0.clone()),
+            archive_enabled: self.archive.is_some(),
+            archive_error: self
+                .archive_errors
+                .lock()
+                .map_err(|_| err("HISTORY_STATUS_LOCK"))?
+                .get(key)
+                .cloned()
+                .unwrap_or_default(),
             queue: queue.ok(),
         })
+    }
+    pub fn archive_receipt(
+        &self,
+        key: &str,
+        dataset: &str,
+        revision: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<HistoryArchiveReceipt> {
+        self.queues
+            .get(key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+            .archive_receipt(dataset, revision, from, to)
     }
     pub async fn pause(&self, key: &str, paused: bool) -> Result<()> {
         let q = self
@@ -956,11 +999,42 @@ impl HistoryRuntime {
             return result;
         }
     }
+
+    async fn archive_one(
+        &self,
+        queue: &HistoryQueue,
+        remote: &Remote,
+        stop: &mut watch::Receiver<bool>,
+        changes: &mut watch::Receiver<u64>,
+    ) -> Result<()> {
+        let reader = queue.clone();
+        let page = tokio::task::spawn_blocking(move || {
+            reader.archive_candidate(xone_observability::now_ms())
+        })
+        .await
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        let Some(page) = page else {
+            return Ok(());
+        };
+        let receipt = tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            _ = changes.changed() => return Ok(()),
+            result = tokio::time::timeout(self.timeout, remote.archive_history(&page)) => {
+                result.map_err(|_| err("HISTORY_ARCHIVE_DEADLINE"))??
+            }
+        };
+        let owner = queue.clone();
+        tokio::task::spawn_blocking(move || owner.finish_archive(&page, &receipt))
+            .await
+            .map_err(|_| err("HISTORY_WORKER_JOIN"))?
+    }
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut scheduler = HistoryScheduler::new(self.share).unwrap();
         let mut changes = self.control.subscribe();
         let keys = self.queues.keys().cloned().collect::<Vec<_>>();
         let mut turn = 0;
+        let mut archive_retry_at = BTreeMap::new();
         loop {
             if *stop.borrow() || stop.has_changed().is_err() || self.closed.load(Ordering::SeqCst) {
                 break;
@@ -981,6 +1055,28 @@ impl HistoryRuntime {
             turn = turn.wrapping_add(1);
             let started = Instant::now();
             let q = self.queues[key].clone();
+            if let Some(remote) = self.archive.as_ref().filter(|_| {
+                archive_retry_at
+                    .get(key)
+                    .is_none_or(|retry| started >= *retry)
+            }) {
+                let result = self.archive_one(&q, remote, &mut stop, &mut changes).await;
+                if let Ok(mut errors) = self.archive_errors.lock() {
+                    match result {
+                        Ok(()) => {
+                            errors.remove(key);
+                        }
+                        Err(error) => {
+                            errors.insert(key.clone(), error.0);
+                            archive_retry_at
+                                .insert(key.clone(), Instant::now() + Duration::from_secs(1));
+                        }
+                    }
+                }
+                if *stop.borrow() || self.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
             let claim_q = q.clone();
             let claim =
                 tokio::task::spawn_blocking(move || claim_q.claim(xone_observability::now_ms()))

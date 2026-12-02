@@ -139,6 +139,25 @@ page count is exhausted, the queue reports `QUOTA_PAUSED` and preserves the
 stored pages and cursor. Restarting with a larger applicable quota allows
 the queue to resume. Online readiness remains independent of the archive.
 
+Set `history.solana_archive_offload: true` alongside `history.enabled` and
+`journal.checkpoint_store` to offload committed history pages. The worker
+uses the configured conditional-write object service and the bearer token
+for its exact base URL in `journal.source_auth_tokens`, when configured.
+Each original page and its manifest are written beneath
+`solana-history/v1/<page-sha256>/` and read back before RocksDB removes the
+local page. The receipt, needed boundary records, and quota accounting
+commit in one RocksDB batch. Upload failures leave the local evidence available,
+and retrying across a restart reuses identical remote objects.
+
+The history status reports total, local, and archived page counts, along
+with the dataset hash and any archive error. A local quota counts retained
+pages and the bytes of retained history evidence, including receipts and
+boundaries. The authenticated endpoint
+`/internal/chains/{chain}/history-archive/{dataset}/{revision}/{from}/{to}`
+returns the receipt for an exact archived range. Use the supplied page and
+manifest SHA-256 digests to check the downloaded objects. The worker retains
+coverage and boundary checks across locally retained and offloaded pages.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing

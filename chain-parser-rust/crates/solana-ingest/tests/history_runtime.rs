@@ -705,6 +705,179 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
     http.abort();
     server.abort();
 }
+
+#[derive(Default)]
+struct ArchiveStore {
+    manifest_writable: std::sync::atomic::AtomicBool,
+    payload_puts: AtomicU64,
+    objects: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+async fn archive_object(
+    axum::extract::State(store): axum::extract::State<std::sync::Arc<ArchiveStore>>,
+    axum::extract::Path((digest, file)): axum::extract::Path<(String, String)>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some("Bearer local-history-object-test-token")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    assert!(matches!(file.as_str(), "page.json" | "manifest.json"));
+    let key = format!("{digest}/{file}");
+    let mut objects = store.objects.lock().unwrap();
+    if method == axum::http::Method::GET {
+        return match objects.get(&key) {
+            Some(value) => (StatusCode::OK, value.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    assert_eq!(headers["if-none-match"], "*");
+    if file == "manifest.json" && !store.manifest_writable.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if objects.contains_key(&key) {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    if file == "page.json" {
+        store.payload_puts.fetch_add(1, Ordering::SeqCst);
+    }
+    objects.insert(key, body.to_vec());
+    StatusCode::CREATED.into_response()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_resumes() {
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let (mut h, source, server) = setup(0).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let store = Arc::new(ArchiveStore::default());
+    let app = axum::Router::new()
+        .route(
+            "/solana-history/v1/{digest}/{file}",
+            axum::routing::get(archive_object).put(archive_object),
+        )
+        .with_state(store.clone());
+    let objects = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    h.cfg.config.history.solana_archive_offload = true;
+    h.cfg.config.history.solana_archive_max_pages = Some(1);
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 5000;
+    h.cfg.config.journal.checkpoint_store = Some(
+        serde_json::from_value(json!({"base_url":address,"allow_plaintext_development":true}))
+            .unwrap(),
+    );
+    h.cfg
+        .config
+        .journal
+        .source_auth_tokens
+        .insert(address, "local-history-object-test-token".into());
+
+    let first = Parser::new(h.cfg.clone()).unwrap();
+    first.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&first, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&first).await;
+    let blocked = wait_history(&url, |s| {
+        s["archive_error"] == "CHECKPOINT_REMOTE_PUT_STATUS"
+            && s["queue"]["source_status"] == "QUOTA_PAUSED"
+    })
+    .await;
+    let q = &blocked["queue"];
+    assert_eq!(q["local_records"], 1);
+    assert_eq!(q["archived_records"], 0);
+    assert_eq!(q["covered_ranges"][0]["to"], 99);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(store.objects.lock().unwrap().len(), 1);
+    assert!(baseline(&url).await.status().is_success());
+    let receipt_path = format!(
+        "/internal/chains/solana:localnet/history-archive/{}/{}/1/99",
+        q["dataset_hash"].as_str().unwrap(),
+        q["canonical_revision"]
+    );
+    let client = reqwest::Client::new();
+    let before = client
+        .get(format!("{url}{receipt_path}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(before.status(), reqwest::StatusCode::NOT_FOUND);
+
+    first.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(first);
+    drop(c);
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    source.head.store(101, Ordering::SeqCst);
+    let recovered = Parser::new(h.cfg.clone()).unwrap();
+    recovered.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 101));
+    h.send_block(&c, 101, true).await;
+    wait(&recovered, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&recovered).await;
+    let source_reference: Value = baseline(&url).await.json().await.unwrap();
+    let state = wait_history(&url, |s| s["queue"]["archived_records"] == 2).await;
+    let q = &state["queue"];
+    assert_eq!(q["records"], 2);
+    assert_eq!(q["local_records"], 0);
+    assert_eq!(q["limits"]["max_records"], 1);
+    assert_eq!(q["covered_ranges"][0]["from"], 1);
+    assert_eq!(q["covered_ranges"][0]["to"], 100);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
+    let receipt: Value = client
+        .get(format!("{url}{receipt_path}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manifest = &receipt["manifest"];
+    let digest = manifest["page_sha256"].as_str().unwrap();
+    {
+        let objects = store.objects.lock().unwrap();
+        assert_eq!(objects.len(), 4);
+        let payload = &objects[&format!("{digest}/page.json")];
+        let raw_manifest = &objects[&format!("{digest}/manifest.json")];
+        assert_eq!(hex::encode(Sha256::digest(payload)), digest);
+        assert_eq!(
+            hex::encode(Sha256::digest(raw_manifest)),
+            receipt["manifest_sha256"]
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(raw_manifest).unwrap(),
+            *manifest
+        );
+        let page: xone_solana_ingest::history_queue::HistoryPage =
+            serde_json::from_slice(payload).unwrap();
+        assert_eq!((page.from, page.to, page.produced.len()), (1, 99, 2));
+        assert!(!page.historical_accounts_complete);
+    }
+    let after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(source_reference["reference"], after["reference"]);
+    recovered.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     let (mut h, source, server) = setup(10).await;
@@ -966,6 +1139,12 @@ async fn sparse_page_tail_requires_a_real_public_successor_header() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dense_page_tail_rejects_a_conflicting_successor_before_advancing() {
     let (mut h, source, server) = setup(11).await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 5000;
     let head = 200;
     source.head.store(head, Ordering::SeqCst);
     let parser = Parser::new(h.cfg.clone()).unwrap();

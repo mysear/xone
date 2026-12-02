@@ -2,6 +2,7 @@
 use crate::{history_runtime, store::Store};
 use rocksdb::{WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -9,6 +10,8 @@ use std::{
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
 const MAX_HISTORY_BATCH_BYTES: usize = 16 << 20;
+const PAGE_PREFIX: &str = "history_replay/v1/";
+const ARCHIVE_PREFIX: &str = "history_archive/v1/";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryLimits {
     pub max_jobs: usize,
@@ -184,6 +187,31 @@ pub struct HistoryPage {
     pub produced: Vec<HistoryBlock>,
     pub raw: Vec<RpcReceipt>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryArchiveManifest {
+    pub version: u32,
+    pub dataset: HistoryDataset,
+    pub canonical_revision: u64,
+    pub from: u64,
+    pub to: u64,
+    pub page_sha256: String,
+    pub page_bytes: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryArchiveReceipt {
+    pub manifest: HistoryArchiveManifest,
+    pub page_url: String,
+    pub manifest_url: String,
+    pub manifest_sha256: String,
+}
+pub(crate) struct HistoryArchivePage {
+    suffix: String,
+    pub payload: Vec<u8>,
+    pub manifest: HistoryArchiveManifest,
+    edges: [history_runtime::HistoryEdge; 2],
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct State {
     version: u32,
@@ -207,6 +235,8 @@ struct State {
     tail_from: u64,
     gap_sync_pending: bool,
     records: u64,
+    #[serde(default)]
+    archived_records: u64,
     bytes: u64,
     last_error: String,
     source_status: String,
@@ -214,6 +244,7 @@ struct State {
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoryStatus {
     pub dataset: Option<HistoryDataset>,
+    pub dataset_hash: Option<String>,
     pub canonical_revision: u64,
     pub owner_canonical_epoch: u64,
     pub online_generation: u64,
@@ -228,6 +259,8 @@ pub struct HistoryStatus {
     pub next_tail_to_enqueue: u64,
     pub gap_sync_pending: bool,
     pub records: u64,
+    pub archived_records: u64,
+    pub local_records: u64,
     pub bytes: u64,
     pub last_error: String,
     pub source_status: String,
@@ -250,12 +283,18 @@ fn read(db: &Store) -> Result<Option<State>> {
     validate_state(&state)?;
     if limits.is_some_and(|l| {
         state.jobs.len() > l.max_jobs
-            || state.records > l.max_records
+            || state.local_records() > l.max_records
             || state.bytes > l.max_history_bytes
     }) {
         return Err(err("HISTORY_RECONCILE_REQUIRED"));
     }
     Ok(Some(state))
+}
+
+impl State {
+    fn local_records(&self) -> u64 {
+        self.records - self.archived_records
+    }
 }
 
 fn validate_state(state: &State) -> Result<()> {
@@ -276,6 +315,7 @@ fn validate_state(state: &State) -> Result<()> {
             .is_some_and(|width| !(1..=128).contains(&width))
         || (state.records == 0 && state.bytes != 0)
         || (state.records != 0 && state.bytes == 0)
+        || state.archived_records > state.records
         || state.covered.len() as u64 > state.records
     {
         return Err(err("HISTORY_RECONCILE_REQUIRED"));
@@ -624,6 +664,7 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             }),
         gap_sync_pending: false,
         records: previous.as_ref().map_or(0, |s| s.records),
+        archived_records: previous.as_ref().map_or(0, |s| s.archived_records),
         bytes: previous.as_ref().map_or(0, |s| s.bytes),
         last_error: if same {
             previous.as_ref().unwrap().last_error.clone()
@@ -751,6 +792,7 @@ impl HistoryQueue {
         let s = read(&db)?;
         Ok(HistoryStatus {
             dataset: s.as_ref().map(|s| s.dataset.clone()),
+            dataset_hash: s.as_ref().map(|s| hash(&s.dataset)).transpose()?,
             canonical_revision: s.as_ref().map_or(0, |s| s.canonical_revision),
             owner_canonical_epoch: s.as_ref().map_or(0, |s| s.owner_canonical_epoch),
             online_generation: s.as_ref().map_or(0, |s| s.generation),
@@ -778,6 +820,8 @@ impl HistoryQueue {
             next_tail_to_enqueue: s.as_ref().map_or(0, |s| s.tail_from),
             gap_sync_pending: s.as_ref().is_some_and(|s| s.gap_sync_pending),
             records: s.as_ref().map_or(0, |s| s.records),
+            archived_records: s.as_ref().map_or(0, |s| s.archived_records),
+            local_records: s.as_ref().map_or(0, State::local_records),
             bytes: s.as_ref().map_or(0, |s| s.bytes),
             last_error: s
                 .as_ref()
@@ -799,7 +843,7 @@ impl HistoryQueue {
         let db = self.lock()?;
         let state = self.state(&db)?;
         let prefix = format!(
-            "history_replay/v1/{}/{:020}/",
+            "{PAGE_PREFIX}{}/{:020}/",
             hash(&state.dataset)?,
             state.canonical_revision
         );
@@ -823,6 +867,175 @@ impl HistoryQueue {
         }
         Ok(out)
     }
+
+    pub fn archive_receipt(
+        &self,
+        dataset: &str,
+        revision: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<HistoryArchiveReceipt> {
+        if dataset.len() != 64
+            || !dataset
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || from > to
+        {
+            return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+        }
+        let db = self.lock()?;
+        let key = format!("{ARCHIVE_PREFIX}{dataset}/{revision:020}/{from:020}-{to:020}");
+        let row = db
+            .db
+            .get_pinned(key.as_bytes())
+            .map_err(|_| err("HISTORY_READ"))?
+            .ok_or_else(|| err("HISTORY_ARCHIVE_NOT_FOUND"))?;
+        if row.len() > 16 << 10 {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+        let receipt: HistoryArchiveReceipt =
+            serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+        let manifest = &receipt.manifest;
+        if manifest.version != 1
+            || manifest.dataset.chain_key != self.registration.chain_key
+            || hash(&manifest.dataset)? != dataset
+            || (manifest.canonical_revision, manifest.from, manifest.to) != (revision, from, to)
+        {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn archive_candidate(&self, now: u64) -> Result<Option<HistoryArchivePage>> {
+        let (suffix, payload) = {
+            let db = self.lock()?;
+            if read(&db)?.is_none_or(|state| state.paused || state.local_records() == 0) {
+                return Ok(None);
+            }
+            let mut iter = db.db.raw_iterator();
+            iter.seek(PAGE_PREFIX.as_bytes());
+            iter.status().map_err(|_| err("HISTORY_READ"))?;
+            let (key, raw) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
+            let suffix = key
+                .strip_prefix(PAGE_PREFIX.as_bytes())
+                .and_then(|key| std::str::from_utf8(key).ok())
+                .ok_or_else(|| err("HISTORY_CORRUPT"))?;
+            if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
+                return Err(err("HISTORY_CORRUPT"));
+            }
+            (suffix.to_owned(), raw.to_vec())
+        };
+        let page: HistoryPage =
+            serde_json::from_slice(&payload).map_err(|_| err("HISTORY_CORRUPT"))?;
+        let dataset_revision = format!("{}/{:020}", hash(&page.dataset)?, page.canonical_revision);
+        if page.dataset.chain_key != self.registration.chain_key
+            || page.from > page.to
+            || page.to >= page.head.slot
+            || suffix != format!("{dataset_revision}/{:020}-{:020}", page.from, page.to)
+        {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+        let edges = [
+            history_runtime::archived_edge(&page, true, now)?,
+            history_runtime::archived_edge(&page, false, now)?,
+        ];
+        let manifest = HistoryArchiveManifest {
+            version: 1,
+            dataset: page.dataset,
+            canonical_revision: page.canonical_revision,
+            from: page.from,
+            to: page.to,
+            page_sha256: hex::encode(Sha256::digest(&payload)),
+            page_bytes: payload.len(),
+        };
+        Ok(Some(HistoryArchivePage {
+            suffix,
+            payload,
+            manifest,
+            edges,
+        }))
+    }
+
+    pub(crate) fn finish_archive(
+        &self,
+        page: &HistoryArchivePage,
+        receipt: &HistoryArchiveReceipt,
+    ) -> Result<()> {
+        if receipt.manifest != page.manifest {
+            return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+        }
+        let bytes = serde_json::to_vec(receipt).map_err(|_| err("HISTORY_ENCODING"))?;
+        let key = format!("{PAGE_PREFIX}{}", page.suffix);
+        let receipt_key = format!("{ARCHIVE_PREFIX}{}", page.suffix);
+        let mut db = self.lock()?;
+        let mut state = self.state(&db)?;
+        if state.paused || state.local_records() == 0 {
+            return Err(err("HISTORY_ARCHIVE_STALE"));
+        }
+        {
+            let local = db
+                .db
+                .get_pinned(key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?;
+            if local.as_deref() != Some(page.payload.as_slice()) {
+                return Err(err("HISTORY_ARCHIVE_STALE"));
+            }
+        }
+        if db
+            .db
+            .get_pinned(receipt_key.as_bytes())
+            .map_err(|_| err("HISTORY_READ"))?
+            .is_some()
+        {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+
+        let mut batch = WriteBatch::default();
+        let mut added_bytes = bytes.len() as u64;
+        let revision = page
+            .suffix
+            .rsplit_once('/')
+            .ok_or_else(|| err("HISTORY_CORRUPT"))?
+            .0;
+        for (boundary, edge) in [page.manifest.from, page.manifest.to + 1]
+            .into_iter()
+            .zip(&page.edges)
+        {
+            let edge_key = format!("history_boundary/v1/{revision}/{boundary:020}");
+            if let Some(row) = db
+                .db
+                .get_pinned(edge_key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?
+            {
+                let stored: history_runtime::HistoryEdge =
+                    serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+                if stored.predecessor != edge.predecessor
+                    || (stored.successor.is_some()
+                        && edge.successor.is_some()
+                        && stored.successor != edge.successor)
+                {
+                    return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                }
+            } else {
+                let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
+                added_bytes += encoded.len() as u64;
+                batch.put(edge_key, encoded);
+            }
+        }
+        state.bytes = state
+            .bytes
+            .checked_sub(page.payload.len() as u64)
+            .and_then(|n| n.checked_add(added_bytes))
+            .filter(|n| *n <= self.registration.limits.max_history_bytes)
+            .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
+        state.archived_records += 1;
+        state.blocked_bytes_at = None;
+        batch.delete(key);
+        batch.put(receipt_key, bytes);
+        batch.put(KEY, encode(&state, &self.registration.limits)?);
+        write(&mut db, batch)
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
@@ -848,7 +1061,7 @@ impl HistoryQueue {
             return Err(err("HISTORY_DATASET_CHANGED"));
         }
         let limits = &self.registration.limits;
-        if s.records >= limits.max_records
+        if s.local_records() >= limits.max_records
             || s.bytes >= limits.max_history_bytes
             || s.blocked_bytes_at
                 .is_some_and(|limit| limits.max_history_bytes <= limit)
@@ -1024,7 +1237,7 @@ impl HistoryQueue {
             );
         }
         s.source_status = if reason == "HISTORY_FACT_BUDGET" {
-            if s.records < self.registration.limits.max_records {
+            if s.local_records() < self.registration.limits.max_records {
                 s.blocked_bytes_at = Some(self.registration.limits.max_history_bytes);
             }
             "QUOTA_PAUSED"
@@ -1063,13 +1276,24 @@ impl HistoryQueue {
             return Err(err("HISTORY_PAGE_BUDGET"));
         }
         let dataset_revision = format!("{}/{:020}", hash(&c.dataset)?, c.canonical_revision);
-        let page_prefix = format!("history_replay/v1/{dataset_revision}/");
+        let page_prefix = format!("{PAGE_PREFIX}{dataset_revision}/");
         let key = format!("{page_prefix}{:020}-{:020}", c.from, page.to);
         if db
             .db
             .get_pinned(key.as_bytes())
             .map_err(|_| err("HISTORY_READ"))?
             .is_some()
+            || db
+                .db
+                .get_pinned(
+                    format!(
+                        "{ARCHIVE_PREFIX}{dataset_revision}/{:020}-{:020}",
+                        c.from, page.to
+                    )
+                    .as_bytes(),
+                )
+                .map_err(|_| err("HISTORY_READ"))?
+                .is_some()
         {
             return Err(err("HISTORY_DUPLICATE"));
         }
@@ -1086,7 +1310,9 @@ impl HistoryQueue {
             {
                 let stored: history_runtime::HistoryEdge =
                     serde_json::from_slice(&stored).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if stored != edge {
+                if stored.predecessor != edge.predecessor
+                    || (stored.successor.is_some() && stored.successor != edge.successor)
+                {
                     return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
                 }
                 continue;
@@ -1110,7 +1336,7 @@ impl HistoryQueue {
             stored_bytes += encoded.len() as u64;
             batch.put(edge_key, encoded);
         }
-        if s.records >= self.registration.limits.max_records {
+        if s.local_records() >= self.registration.limits.max_records {
             return Err(err("HISTORY_FACT_BUDGET"));
         }
         if s.bytes
@@ -1154,9 +1380,6 @@ impl HistoryQueue {
         j.last_error.clear();
         j.consecutive_failures = 0;
         merge_covered(&mut s.covered, c.from, page.to);
-        if s.covered.len() > self.registration.limits.max_records as usize {
-            return Err(err("HISTORY_QUEUE_BUDGET"));
-        }
         s.records += 1;
         s.bytes += stored_bytes;
         s.last_error.clear();
@@ -1229,6 +1452,7 @@ mod state_tests {
             tail_from: 1,
             gap_sync_pending: false,
             records: 0,
+            archived_records: 0,
             bytes: 0,
             last_error: String::new(),
             source_status: "READY".into(),

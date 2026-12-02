@@ -27,6 +27,35 @@ fn solana_archive_limits_are_optional_and_bounded() {
     cfg.history.solana_archive_max_bytes = Some(0);
     assert!(cfg.validate("chain-parser-rust").is_err());
 }
+
+#[test]
+fn solana_offload_requires_an_explicit_object_store_and_history_worker() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    assert!(serde_json::to_value(&cfg.history)
+        .unwrap()
+        .get("solana_archive_offload")
+        .is_none());
+    cfg.history.enabled = true;
+    cfg.history.solana_archive_offload = true;
+    assert_eq!(
+        cfg.validate("chain-parser-rust").unwrap_err().0,
+        "SOLANA_HISTORY_ARCHIVE_CONFIG"
+    );
+    cfg.journal.checkpoint_store = Some(
+        serde_json::from_value(serde_json::json!({
+            "base_url":"http://127.0.0.1:9001", "allow_plaintext_development":true
+        }))
+        .unwrap(),
+    );
+    assert!(cfg.validate("chain-parser-rust").is_ok());
+    cfg.history.enabled = false;
+    assert_eq!(
+        cfg.validate("chain-parser-rust").unwrap_err().0,
+        "SOLANA_HISTORY_ARCHIVE_CONFIG"
+    );
+}
 #[test]
 fn duplicate_alias_and_env_rejected() {
     for raw in ["a: 1\na: 2\n", "a: &x [1]\nb: *x\n", "a: ${HOME}\n"] {
