@@ -7025,6 +7025,12 @@ PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–4765605
 
 受控常规 Parser 回归让槽位 98 等待槽位 99 返回 429 或 503。旧版在 429 场景保持零覆盖，修复后两种响应均在首次领取提交 `1–98`，下一游标为 `99`。第二批首槽位 100 返回 503 时首次提交 `1–99`，下一游标为 `100`。首批首槽位 98 返回 503 的负例保持零覆盖及游标 `1`。各场景继续提供原在线基线。主网上的持续补扫吞吐及原生历史 Bank 仍待验收。 [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
 
+## Solana 历史区块的 JSON-RPC 不可用与备用源接续（2026-12-02，P0-1）
+
+历史 worker 在纳入槽位前核对完整区块和主签名视图的响应身份、块哈希及父块引用。HTTP 200 下的有效 JSON-RPC 错误或空结果按来源不可用处理。后续槽位不可用时复核并提交已形成的前缀。首槽不可用或在分配的读取时间内未完成时，备用源在剩余期限和字节预算内从原游标重读。错误请求 ID 和两个视图的区块身份冲突均拒绝覆盖推进。 [运行实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归覆盖后续完整视图和主签名视图报错、空结果、错误请求 ID，以及首槽超时和首槽主签名视图报错后的同次领取切换。先前写入的回归复现了旧版零覆盖与内部截止后未切换。PublicNode 与 QuickNode 分别对超出 finalized 水位的槽位 `999999999` 返回 HTTP 200 及 `-32004`。两家同时复核了真实槽位 `476473874` 的区块哈希与 207 笔有序主签名，其签名数组摘要为 `10d2e4eac7351c8e271abd1b11af3a07f6467689d4d372bc127661f05d89437d`。主网持续吞吐与原生历史 Bank 仍待验收。 [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
 ## Solana 历史前缀的后继块并发复核（2026-12-02，P0-1）
 
 缩页时根据原枚举中的首个未读槽位，同时请求精确枚举、后继槽位查询和该槽位的块头。重新查询必须返回同一个槽位，块头仍须链接到已读前缀。关闭锚点继续在全部边界回执收到后检查。字节和期限预算保持原配置，归档保留原回执格式和顺序。

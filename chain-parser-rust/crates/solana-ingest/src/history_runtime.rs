@@ -212,6 +212,16 @@ fn value(r: &RpcReceipt) -> Result<Value> {
     Ok(v["result"].take())
 }
 
+fn source_read_unavailable(error: &xone_domain::Error) -> bool {
+    matches!(
+        error.0.as_str(),
+        "HISTORY_SOURCE_UNREACHABLE"
+            | "HISTORY_HTTP_RATE_LIMIT"
+            | "HISTORY_HTTP_STATUS"
+            | "HISTORY_RPC_UNAVAILABLE"
+    )
+}
+
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
     let mut missing = page
         .produced
@@ -711,6 +721,11 @@ struct RangeEvidence {
     right_parent: u64,
 }
 
+struct BlockEvidence {
+    block: HistoryBlock,
+    receipts: [RpcReceipt; 2],
+}
+
 impl PublicSource {
     fn charge(&self, bytes: usize) -> Result<()> {
         self.remaining
@@ -785,15 +800,26 @@ impl PublicSource {
         Ok([full, signatures])
     }
 
-    async fn block_receipts_before(
+    async fn block_evidence_before(
         &self,
         slot: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<[RpcReceipt; 2]>> {
-        tokio::time::timeout_at(deadline, self.block_receipts(slot))
-            .await
-            .ok()
-            .transpose()
+    ) -> Result<Option<BlockEvidence>> {
+        let Ok(receipts) = tokio::time::timeout_at(deadline, self.block_receipts(slot)).await
+        else {
+            return Ok(None);
+        };
+        let receipts = receipts?;
+        let now = xone_observability::now_ms();
+        let block = fetched_block_header(slot, &receipts[0], now)?;
+        let signatures = fetched_block_header(slot, &receipts[1], now)?;
+        if signatures.hash != block.hash
+            || signatures.parent_slot != block.parent_slot
+            || signatures.parent_hash != block.parent_hash
+        {
+            return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
+        }
+        Ok(Some(BlockEvidence { block, receipts }))
     }
 
     async fn head_receipts(&self, c: &HistoryClaim) -> Result<([RpcReceipt; 3], u64)> {
@@ -963,12 +989,6 @@ impl PublicSource {
         let mut block_evidence = Vec::with_capacity(2 * range.slots.len());
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
-        let interrupted_read = |error: &xone_domain::Error| {
-            matches!(
-                error.0.as_str(),
-                "HISTORY_SOURCE_UNREACHABLE" | "HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_STATUS"
-            )
-        };
         // Two slots at a time, with both views of each slot sharing the
         // response budget. Retain RPC evidence in slot order.
         for batch in range.slots.chunks(2) {
@@ -982,15 +1002,15 @@ impl PublicSource {
                 deadline
             };
             let reads = tokio::try_join!(
-                self.block_receipts_before(batch[0], block_deadline),
+                self.block_evidence_before(batch[0], block_deadline),
                 async {
                     match batch.get(1) {
                         Some(&slot) => {
-                            let read = self.block_receipts_before(slot, block_deadline).await;
+                            let read = self.block_evidence_before(slot, block_deadline).await;
                             // Let the earlier slot finish even if the later
                             // slot has already failed at the source.
                             match read {
-                                Err(error) if interrupted_read(&error) => Ok(None),
+                                Err(error) if source_read_unavailable(&error) => Ok(None),
                                 _ => read,
                             }
                         }
@@ -1000,7 +1020,7 @@ impl PublicSource {
             );
             let (first, second) = match reads {
                 Ok(receipts) => receipts,
-                Err(error) if !produced.is_empty() && interrupted_read(&error) => break,
+                Err(error) if !produced.is_empty() && source_read_unavailable(&error) => break,
                 Err(error) => return Err(error),
             };
             let Some(first) = first else {
@@ -1011,13 +1031,9 @@ impl PublicSource {
             };
             longest_wave = longest_wave.max(wave_started.elapsed());
             let incomplete_wave = batch.len() > 1 && second.is_none();
-            for (&slot, receipts) in batch.iter().zip(std::iter::once(first).chain(second)) {
+            for BlockEvidence { block, receipts } in std::iter::once(first).chain(second) {
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
-                produced.push(fetched_block_header(
-                    slot,
-                    &receipts[0],
-                    xone_observability::now_ms(),
-                )?);
+                produced.push(block);
                 block_evidence.extend(receipts);
             }
             let unread = range.slots.len() - produced.len();
@@ -1364,16 +1380,14 @@ impl HistoryRuntime {
             match tokio::time::timeout_at(end, read(reader, end)).await {
                 Ok(Ok(result)) => return Ok(result),
                 Ok(Err(e))
-                    if matches!(
-                        e.0.as_str(),
-                        "HISTORY_SOURCE_UNREACHABLE"
-                            | "HISTORY_HTTP_RATE_LIMIT"
-                            | "HISTORY_HTTP_STATUS"
-                            | "HISTORY_RPC_UNAVAILABLE"
-                            | "HISTORY_COVERAGE_UNKNOWN"
-                            | "HISTORY_RETENTION_UNKNOWN"
-                            | "HISTORY_FINALIZED_HEAD_UNKNOWN"
-                    ) =>
+                    if source_read_unavailable(&e)
+                        || matches!(
+                            e.0.as_str(),
+                            "HISTORY_COVERAGE_UNKNOWN"
+                                | "HISTORY_RETENTION_UNKNOWN"
+                                | "HISTORY_FINALIZED_HEAD_UNKNOWN"
+                                | "HISTORY_SOURCE_DEADLINE"
+                        ) =>
                 {
                     last = e
                 }

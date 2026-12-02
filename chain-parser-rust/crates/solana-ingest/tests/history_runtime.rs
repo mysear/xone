@@ -505,11 +505,12 @@ async fn public_history_rpc(
                 tokio::time::sleep(Duration::from_millis(550)).await;
             }
             if details == "full"
-                && ((matches!(mode, 28 | 30 | 31) && slot == 99) || (mode == 29 && slot == 98))
+                && ((matches!(mode, 28 | 30 | 31) && slot == 99)
+                    || (matches!(mode, 29 | 40) && slot == 98))
             {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            if matches!(mode, 32 | 34) && slot == 98 && details == "full" {
+            if matches!(mode, 32 | 34 | 36..=39) && slot == 98 && details == "full" {
                 s.pending
                     .subscribe()
                     .wait_for(|failed| *failed)
@@ -528,6 +529,19 @@ async fn public_history_rpc(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE
                 };
                 return (status, axum::Json(json!({})));
+            }
+            if (slot == 99
+                && ((matches!(mode, 36 | 38) && details == "full")
+                    || (matches!(mode, 37 | 39) && details == "signatures")))
+                || (mode == 41 && slot == 98 && details == "signatures")
+            {
+                s.pending.send_replace(true);
+                let reply = match mode {
+                    38 => json!({"jsonrpc":"2.0","id":1,"result":null}),
+                    39 => json!({"jsonrpc":"2.0","id":2,"error":{"code":-32004}}),
+                    _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32004}}),
+                };
+                return (axum::http::StatusCode::OK, axum::Json(reply));
             }
             if mode == 17 && slot == 98 && details == "full" {
                 return (
@@ -1330,7 +1344,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
 async fn history_failover_refetches_the_whole_page_and_retains_the_dataset() {
     use xone_solana_ingest::{history_queue::*, store::Store};
 
-    for mode in [10, 17, 4] {
+    for mode in [10, 17, 4, 40, 41] {
         let (mut h, primary, primary_server) = setup(mode).await;
         let (backup_url, backup, backup_server) =
             history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 0).await;
@@ -1731,8 +1745,17 @@ async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_preserves_only_the_proven_prefix_on_parallel_http_errors() {
-    for (mode, expected_end) in [(32, Some(98)), (34, Some(98)), (35, Some(99)), (33, None)] {
+async fn history_preserves_only_the_proven_prefix_on_parallel_read_errors() {
+    for (mode, expected_end, error) in [
+        (32, Some(98), "HISTORY_HTTP_RATE_LIMIT"),
+        (34, Some(98), "HISTORY_HTTP_STATUS"),
+        (35, Some(99), "HISTORY_HTTP_STATUS"),
+        (33, None, "HISTORY_HTTP_STATUS"),
+        (36, Some(98), "HISTORY_RPC_UNAVAILABLE"),
+        (37, Some(98), "HISTORY_RPC_UNAVAILABLE"),
+        (38, Some(98), "HISTORY_RPC_UNAVAILABLE"),
+        (39, None, "HISTORY_RPC_UNKNOWN"),
+    ] {
         let (mut h, source, server) = setup(mode).await;
         source.head.store(103, Ordering::SeqCst);
         h.cfg.config.history.solana_archive_max_pages = Some(1);
@@ -1744,11 +1767,7 @@ async fn history_preserves_only_the_proven_prefix_on_parallel_http_errors() {
         wait(&parser, |s| s.phase == "LIVE").await;
         let (url, http) = api(&parser).await;
         let state = wait_history(&url, |s| {
-            s["queue"]["records"] == 1
-                || matches!(
-                    s["queue"]["last_error"].as_str(),
-                    Some("HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_STATUS")
-                )
+            s["queue"]["records"] == 1 || s["queue"]["last_error"] == error
         })
         .await;
         let queue = &state["queue"];
@@ -1772,7 +1791,7 @@ async fn history_preserves_only_the_proven_prefix_on_parallel_http_errors() {
             }));
         } else {
             assert_eq!(queue["records"], 0);
-            assert_eq!(queue["last_error"], "HISTORY_HTTP_STATUS");
+            assert_eq!(queue["last_error"], error);
             assert_eq!(queue["jobs"][0]["next"], 1);
             assert_eq!(enumerations, [102]);
         }

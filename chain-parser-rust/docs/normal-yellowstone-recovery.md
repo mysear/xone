@@ -102,10 +102,11 @@ enumeration, and the closing check runs after all page evidence is read.
 Enumeration and successor lookup can overlap. The page keeps the same receipt
 order for replay, and a changed bound head or parent invalidates the page.
 
-During collection, the worker reads the block identity from each full receipt
-and keeps the exact response bytes. It builds the transaction arrays during
-blocking page verification, which checks the full receipts and ordered
-signatures before the durable write. New pages store the identities under
+During collection, the worker reads the block identities from both views and
+requires them to agree. It keeps the exact response bytes and builds the
+transaction arrays during blocking page verification, which checks the full
+receipts and ordered signatures before the durable write. New pages store the
+identities under
 `produced` and the transaction arrays and metadata in the Base64 `raw` receipt
 for each slot with `transactionDetails: full`. `HistoryPage::decode`
 reconstructs the arrays and accepts earlier pages with inline
@@ -168,14 +169,16 @@ history storage budget.
 Before a block wave that could yield a partial page, the worker reserves
 time for rechecking the range and head. The reserve is the greater of the
 observed opening metadata time and one tenth of the provider attempt.
-If a slot read reaches the cutoff or fails with a transport or HTTP error,
-the worker can retain the contiguous leading produced slots with both
-responses complete. The earlier read continues when the later slot fails.
-The worker discards evidence after the first incomplete slot. When
-the first slot fails before any complete block is available, the existing
-source failover and retry rules apply. After a complete wave, the worker
-estimates the next wave using the largest observed block and longest observed
-wave.
+If a slot read reaches the cutoff, fails with a transport or HTTP error, or
+returns a JSON-RPC error or null result with the expected reply identity, the
+worker can retain the contiguous leading produced slots with both responses
+complete. The earlier read continues when the later slot fails. The worker
+discards evidence after the first incomplete slot. If the first slot fails
+before any complete block is available, the next configured source retries the
+original range within the shared deadline and byte budget. An invalid reply
+identity or inconsistent block identities fail page verification. After a
+complete wave, the worker estimates the next wave using the largest observed
+block and longest observed wave.
 If another wave and the closing metadata are unlikely to fit the page budget
 or source deadline, it can finish a prefix of the original claim.
 
