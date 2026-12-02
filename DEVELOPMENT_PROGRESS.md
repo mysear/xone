@@ -272,6 +272,8 @@ Ethereum `26514150–26514151`、Arbitrum One `527279495–527279496`、Polygon 
 
 2026-12-02，在 BSC 高度 `29238255`、`29238256` 对历史池的 `0x10008` 槽请求 `eth_getProof`。dRPC、PublicNode 和 1RPC 均返回 HTTP 403，Ninicoin 和 BNB Chain 官方公开端点均返回 `-32005 limit exceeded`。Go 固定高度历史回归通过，双高度的账户与存储证明仍需可读取该范围的归档 RPC。
 
+同日继续查询两个高度。BlockReq 的公开端点仅提供最近 1,024 块，Triport 要求 API 密钥；OnFinality 返回证明窗口超限或限流，Alchemy 文档演示端点拒绝当前来源。两份证明仍待取得。 [BlockReq](https://blockreq.com/chains/bsc) · [Triport](https://triport.io/rpc-method/bsc-eth_getproof) · [Alchemy](https://www.alchemy.com/docs/chains/bnb-smart-chain/bnb-smart-chain-api-endpoints/eth-get-proof)
+
 Avalanche 在 `32617508` 初次同步及 Parser 重启后复验，并推进到 `32617509–32617510`，共校验 32 份 LFJ V2.1 和 Uniswap V3 免地址双向单池报价。两家 RPC 的 LFJ getter 和 Uniswap QuoterV2 与 Router 的金额一致。末块 LFJ ExactIn 输出为 `301828`、`329`，ExactOut 所需输入为 `1000`、`99851`。Uniswap V3 的对应输出为 `301644`、`100040`，输入为 `301828`、`100000`，均按最小单位计。现有两跳检查、48 块连续推进和 28 项 Python 窗口测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 每轮在独立临时目录编译和验收。记录结果后，清理该轮生成的二进制、临时测试数据、报告、日志及 Docker 容器、卷和镜像，删掉经验证无用的代码，再核对提交范围、提交并推送。复验仍需的固定输入属于源码验收材料。正在运行的预览或长时恢复演练使用各自的工作目录，结束后再清理。 [采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
@@ -1177,6 +1179,9 @@ Avalanche 恢复后继续提交 `32617509–32617510`。Router 在代次 4 的 j
 3. 接通多池 ExactOut 和拆单执行。在正常报价及构建入口校验精确到账、最大输入、限制回滚、完整费用和快照绑定。
 
 #### 共享 DAG 后续验收（2026-11-28）
+
+- 2026-12-02，标准 V2 共享 DAG 对同一处分流并在同一处汇合的两条独立分支重新分配整数金额。每个候选最多 256 次分支路径试算，预算内覆盖所有正整数拆分，大额以最多 32 份的网格比较并保留原比例候选。两种报价均复算完整图、共享池及整数守恒，只有最终毛输出增加或所需输入减少时才优先发布调整后的候选。候选哈希绑定 V2 策略和基础计划。正常 HTTP 独立穷举用例验证固定输入 41 得 27、固定输出 41 需 75；同图的大额网格分别验证输出 69,191 和所需输入 101,244，均为最小单位。范围为现有候选图内的标准 V2 金额比较，完整链费后的净额排名及跨图联合求解仍待验收。 [分支分配](dex-router/crates/optimizer/src/shared_v2/dag.rs) · [HTTP 整数对照](dex-router/crates/quote-api/tests/exact_out.rs)
+- 原版 Uniswap V2 Router02 对网格的每个分配调用合约金额 getter，再按胜出分配执行两种原子交易。Rust 绑定逐字节匹配交易 calldata，REVM 对照 2 笔成功和 8 笔回滚的 Gas、日志和声明后状态。常规模拟 Worker 复算两笔成功交易的实际扣款、实收和 Gas，并拒绝篡改中间币绑定。优化器和报价 API 共 45 项回归通过，另外通过 3 项合约绑定与独立仿真验收及 17 项文档检查。 [原合约验收](integration/tools/ci/ordered-v2-split-replay.cjs)
 
 - ExactIn 和 ExactOut 均已通过标准 V2 共享后缀的 Router02 对照、绑定检查、独立回放和正常 HTTP 仿真。ExactOut 另校验了最大输入回滚、精确到账、实际扣款和执行器中间代币余额恢复。
 - 正常构建已接入两种报价的共享后缀交易模板，覆盖构建成功、过期和候选替换。下一轮将资金预算和链费证据接入同快照候选竞争，并验证实时构建准入。

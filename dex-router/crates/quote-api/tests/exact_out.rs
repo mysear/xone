@@ -93,24 +93,29 @@ async fn call(
 
 #[tokio::test]
 async fn common_v2_prefix_replays_once_and_funds_both_branches() {
-    assert_shared_v2_flow(false).await;
+    assert_shared_v2_flow(false, false).await;
 }
 
 #[tokio::test]
 async fn shared_v2_dag_funds_branches_and_rejoins_before_the_last_swap() {
-    assert_shared_v2_flow(true).await;
+    assert_shared_v2_flow(true, false).await;
 }
 
-async fn assert_shared_v2_flow(dag: bool) {
+#[tokio::test]
+async fn shared_v2_dag_finds_the_best_atomic_split_of_two_branches() {
+    assert_shared_v2_flow(true, true).await;
+}
+
+async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
     let f = data();
     let mut snapshot = source(&f);
     let address = |i: u8| format!("0x{i:040x}");
     let template = snapshot.pools[0].clone();
     let mut definitions = vec![
         (10, 1, 2, "10000000"),
-        (11, 2, 4, "80000"),
-        (12, 2, 3, "150000"),
-        (13, 3, 4, "150000"),
+        (11, 2, 4, if atomic_split { "50" } else { "80000" }),
+        (12, 2, 3, if atomic_split { "100" } else { "150000" }),
+        (13, 3, 4, if atomic_split { "100" } else { "150000" }),
     ];
     if dag {
         definitions.push((14, 4, 5, "10000000"));
@@ -145,8 +150,18 @@ async fn assert_shared_v2_flow(dag: bool) {
     });
     let amount = |value: &Value| value.as_str().unwrap().parse::<u128>().unwrap();
     for (url, kind, key, total) in [
-        ("/v1/quote", "EXACT_IN", "sellAmount", "130005"),
-        ("/v1/quote-exact-out", "EXACT_OUT", "buyAmount", "60001"),
+        (
+            "/v1/quote",
+            "EXACT_IN",
+            "sellAmount",
+            if atomic_split { "41" } else { "130005" },
+        ),
+        (
+            "/v1/quote-exact-out",
+            "EXACT_OUT",
+            "buyAmount",
+            if atomic_split { "41" } else { "60001" },
+        ),
     ] {
         let mut body = request.clone();
         body["kind"] = json!(kind);
@@ -189,7 +204,7 @@ async fn assert_shared_v2_flow(dag: bool) {
             assert_eq!(tail["amountOut"], candidate["buyAmount"]);
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-dag/1", &quote["planHash"], candidate)).unwrap()
+                hash(&("xone-shared-v2-dag/2", &quote["planHash"], candidate)).unwrap()
             );
         } else {
             assert_eq!(steps.len(), 3);
@@ -229,6 +244,69 @@ async fn assert_shared_v2_flow(dag: bool) {
             assert_eq!(candidate["buyAmount"], total);
         } else {
             assert_eq!(candidate["sellAmount"], total);
+        }
+        if dag {
+            // Independent integer oracle using the test bank's reserves.
+            let forward =
+                |reserve: u128, input: u128| input * 997 * reserve / (reserve * 1000 + input * 997);
+            let reverse = |reserve: u128, output: u128| {
+                let remaining = reserve.checked_sub(output).filter(|n| *n > 0)?;
+                Some(reserve * output * 1000 / (remaining * 997) + 1)
+            };
+            let (direct, other) = if atomic_split {
+                (50, 100)
+            } else {
+                (80_000, 150_000)
+            };
+            let sell = total.parse::<u128>().unwrap();
+            let grid = |available| {
+                let parts = if atomic_split { available } else { 32 };
+                (1..parts).map(move |i| {
+                    let first = available * i / parts;
+                    if steps[1]["edges"][0]["pool_id"] == address(11) {
+                        first
+                    } else {
+                        available - first
+                    }
+                })
+            };
+            if kind == "EXACT_IN" {
+                let available = forward(10_000_000, sell);
+                let output = grid(available)
+                    .map(|left| {
+                        let a = forward(direct, left);
+                        let b = forward(other, forward(other, available - left));
+                        (a, b)
+                    })
+                    .filter(|(a, b)| *a > 0 && *b > 0)
+                    .map(|(a, b)| forward(10_000_000, a + b))
+                    .max()
+                    .unwrap();
+                if atomic_split {
+                    assert_eq!(output, 27);
+                    assert_eq!(candidate["buyAmount"], output.to_string());
+                } else {
+                    assert_eq!(output, 69_191);
+                    assert_eq!(candidate["buyAmount"], output.to_string());
+                }
+            } else {
+                let required = reverse(10_000_000, sell).unwrap();
+                let input = grid(required)
+                    .filter_map(|left| {
+                        let a = reverse(direct, left)?;
+                        let b = reverse(other, reverse(other, required - left)?)?;
+                        reverse(10_000_000, a + b)
+                    })
+                    .min()
+                    .unwrap();
+                if atomic_split {
+                    assert_eq!(input, 75);
+                    assert_eq!(candidate["sellAmount"], input.to_string());
+                } else {
+                    assert_eq!(input, 101_244);
+                    assert_eq!(candidate["sellAmount"], input.to_string());
+                }
+            }
         }
     }
 }

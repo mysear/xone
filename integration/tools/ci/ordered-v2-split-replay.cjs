@@ -122,9 +122,28 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
         return output;
       }
       const required = async (edge, output) => (await router.getAmountsIn(output, pairsToDeploy[edge].map(address)))[0];
+      const longBranch = [1, 2, 3].map(address);
+      const directBranch = [1, 3].map(address);
+      async function bestSplit(amount) {
+        const proportional = amount.mul(legs[0].amount).div(requested);
+        const ratios = [proportional, ...Array.from({length:31}, (_, i) => amount.mul(i + 1).div(32))];
+        let selected = proportional, best;
+        for (const long of ratios) {
+          const direct = amount.sub(long);
+          const within = exactOut
+            ? await Promise.all([router.getAmountsIn(long, longBranch), router.getAmountsIn(direct, directBranch)])
+            : await Promise.all([router.getAmountsOut(long, longBranch), router.getAmountsOut(direct, directBranch)]);
+          const score = exactOut ? within[0][0].add(within[1][0]) : within[0].at(-1).add(within[1].at(-1));
+          if (best === undefined || (exactOut ? score.lt(best) : score.gt(best))) {
+            best = score;
+            selected = long;
+          }
+        }
+        return selected;
+      }
       if (exactOut) {
         const join = await required(4, requested);
-        const long = join.mul(legs[0].amount).div(requested);
+        const long = await bestSplit(join);
         const direct = join.sub(long);
         const middle = await required(2, long);
         const fork = (await required(1, middle)).add(await required(3, direct));
@@ -135,7 +154,7 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
         await swap(4, requested, true);
       } else {
         const fork = await swap(0, requested);
-        const long = fork.mul(legs[0].amount).div(requested);
+        const long = await bestSplit(fork);
         const middle = await swap(1, long);
         const direct = await swap(3, fork.sub(long));
         const joined = (await swap(2, middle)).add(direct);
