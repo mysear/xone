@@ -72,6 +72,14 @@ transaction metadata and inline v1 resource configuration. Legacy and v0
 records remain supported. A full response that exceeds the advertised version
 or omits the v1 configuration fails validation.
 
+New pages verify the link to the first finalized block after the page, even
+when the page ends at a produced slot. The bound head supplies the evidence
+when its parent is within or before the page. Otherwise the worker retains
+`getBlocksWithLimit` and the successor header and validates the parent's slot
+and hash against the last produced block in the page. For an empty page, the
+successor's parent must precede the page. A conflicting link leaves the cursor
+at the same slot. Previously stored pages remain readable.
+
 When a page hits the response or storage budget, reaches the source deadline,
 or receives HTTP 429, the queue retries the same starting slot with half the
 failed width, down to one slot. The narrower width survives a restart. A failed

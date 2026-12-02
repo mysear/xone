@@ -458,7 +458,12 @@ async fn public_history_rpc(
                 } else {
                     json!([])
                 };
-                json!({"blockhash":blockhash(slot), "previousBlockhash":blockhash(parent),
+                let previous = if mode == 11 && slot == 129 {
+                    blockhash(77)
+                } else {
+                    blockhash(parent)
+                };
+                json!({"blockhash":blockhash(slot), "previousBlockhash":previous,
                        "parentSlot":parent, "blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0},
                        "transactions":transactions})
             }
@@ -890,6 +895,41 @@ async fn sparse_page_tail_requires_a_real_public_successor_header() {
         .any(|r| r["method"] == "getBlock"
             && r["params"][0] == 150
             && r["params"][1]["transactionDetails"] == "none"));
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dense_page_tail_rejects_a_conflicting_successor_before_advancing() {
+    let (mut h, source, server) = setup(11).await;
+    let head = 200;
+    source.head.store(head, Ordering::SeqCst);
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, head));
+    h.send_block(&c, head, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let status = wait_history(&url, |s| {
+        s["queue"]["source_status"] == "UNKNOWN_OR_UNAVAILABLE"
+            || s["queue"]["records"].as_u64().is_some_and(|n| n > 0)
+    })
+    .await;
+    assert_eq!(status["queue"]["records"], 0);
+    assert_eq!(status["queue"]["jobs"][0]["next"], 1);
+    assert_eq!(status["queue"]["last_error"], "HISTORY_COVERAGE_UNKNOWN");
+    assert!(baseline(&url).await.status().is_success());
+
+    source.mode.store(0, Ordering::SeqCst);
+    let status = wait_history(&url, |s| {
+        s["queue"]["records"].as_u64().is_some_and(|n| n > 0)
+    })
+    .await;
+    assert_eq!(status["queue"]["covered_ranges"][0]["from"], 1);
+    assert!(status["queue"]["covered_ranges"][0]["to"].as_u64().unwrap() >= 128);
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.abort();

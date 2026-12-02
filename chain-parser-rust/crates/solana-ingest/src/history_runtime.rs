@@ -320,7 +320,7 @@ pub(crate) fn validate_page(
     } else if parent < p.from && !blocks.is_empty() {
         return Err(err("HISTORY_ENUMERATION_HEAD_PARENT"));
     }
-    if parent > p.to && blocks.last_key_value().is_none_or(|(slot, _)| *slot < p.to) {
+    if parent > p.to {
         let slot = successor_slot.ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
         let (parent, hash) = if slot == p.head.slot {
             (parent, p.head.parent_hash.clone())
@@ -482,9 +482,7 @@ impl PublicSource {
                 transactions: b["transactions"].clone(),
             });
         }
-        if produced.last().is_none_or(|b| b.slot < c.to)
-            && h["parentSlot"].as_u64().is_none_or(|p| p > c.to)
-        {
+        if h["parentSlot"].as_u64().is_none_or(|p| p > c.to) {
             let next = self
                 .call(
                     "getBlocksWithLimit",

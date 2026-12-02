@@ -6845,6 +6845,10 @@ Solana 官方 RPC、PublicNode 和 Tatum 对 finalized slot `476473874` 的 `get
 
 PublicNode 和 QuickNode 的两次常规主网试跑在读取截止及存储预算触发后分别将页宽缩至 `4→2` 和 `5→2`，均提交 `476477431–476477432`。在线基线继续发布到 `476477807` 和 `476478066`。关闭进程后重开各自 RocksDB，两页各保留 9 个请求响应，两个区块哈希、父块引用、520 笔交易的签名顺序、消息和版本一致，其中 263 笔为 v1。`476477432` 的两笔 `meta.logMessages` 在 PublicNode 被截短，Solana 官方 RPC 重查与 QuickNode 一致。原始证据保留各自来源的字段和日志。 [Solana 交易版本说明](https://solana.com/developers/docs/core/transactions/versioned-transactions)
 
+## Solana finalized 历史页的后继区块（2026-12-02，P0-1）
+
+新提交的历史页即使末槽已有交易区块，也必须核对后继区块的父 slot 和父哈希。若绑定 finalized 头的父块已越过页尾，读取并保留 `getBlocksWithLimit` 及首个后继块头。受控常规 Parser 回归先复现旧逻辑在父哈希冲突时提交历史页，修复后拒绝提交并保留原游标，来源纠正后从原游标重试成功，在线基线在两次尝试后均可读。历史页存储格式沿用原有结构。库、历史队列及历史运行时回归共 86 项通过，3 项依赖独立 PostgreSQL 和 Kafka 的测试按默认配置跳过。此项覆盖 RPC 后继连接，主网同源 Yellowstone 和原生历史 Bank 验收继续开放。 [回归入口](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [历史页约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
