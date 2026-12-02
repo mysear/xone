@@ -6769,6 +6769,8 @@ Solana ingest 库串行回归 64 项通过、3 项忽略。常规 Yellowstone �
 
 后续回归覆盖重连回放中等待原生清单的情形。slot 102 已建立 finalized 组装期限时，slot 103 的清单仍未到达。旧实现等到证明等待超时，修复后以两个期限中先到者为准。测试验证组装到期返回 `STREAM_FINALIZED_BLOCK_DEADLINE`，旧快照仍不可读，重连取得 slot 103 的完整 Bank 证明后恢复发布。常规 Yellowstone 与传输共 33 项通过，另有 3 项启用常规 Router 的联验通过。两个需要原生验证节点的用例保持跳过。临时构建与日志已清理。
 
+以当前 Parser、重新构建的补丁版 Agave v4.3.0、固定提交 `10f0af69d150637d8e3eaaf83b179d640988dd3c` 的 Yellowstone 插件及本地常规 Router 单独启用三协议原生联验并通过。由同一验证节点的 RPC 核对连续 slots 1–3 和 slot 36 的实际账户写入。切断流后，从 slot 55 续订，服务端保留起点为 1，WAL 代次为 2，`replay_sufficient=true`，验收窗口持续发布至 slot 65。同账本重启后发布 slot 204。初次发布、续订和重启各通过 12 份免地址双向 ExactIn、ExactOut，覆盖 Raydium CPMM、Raydium CLMM 与 Orca，停机期间 12 份请求均返回 503。此次使用本地账本。 [原生联验入口](chain-parser-rust/crates/solana-ingest/tests/support/live_validator.rs)
+
 ## Solana 主网三池高级 CLMM 报价（2026-12-02，P0-1）
 
 当前 Raydium CLMM 样本在 rewards 配置下返回 `RAYCLMM_TICK_STATE_UNSUPPORTED`。启用已有的 `raydium-clmm-advanced` 配置后，常规 Parser 和 Router 在 finalized slot `476387588` 发布 Raydium CPMM、Raydium CLMM 和 Orca 三个池。USDT ↔ USDC 的四份免地址两跳报价共享该快照，方向分别选择 CLMM 或 Orca。一跳限制返回 `NO_ROUTE`。双向 ExactIn 的输出为 954675 和 962248，ExactOut 所需输入为 15122 和 15000，均按最小单位计。
