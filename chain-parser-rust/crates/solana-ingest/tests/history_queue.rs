@@ -171,6 +171,188 @@ fn empty_page(c: &HistoryClaim) -> HistoryPage {
     }
 }
 
+fn history_block(slot: u64, id: u8, parent_slot: u64, parent_id: u8) -> HistoryBlock {
+    HistoryBlock {
+        slot,
+        hash: bs58::encode([id; 32]).into_string(),
+        parent_slot,
+        parent_hash: bs58::encode([parent_id; 32]).into_string(),
+        transactions: serde_json::json!([]),
+    }
+}
+
+fn linked_page(c: &HistoryClaim, block: HistoryBlock, successor: HistoryBlock) -> HistoryPage {
+    use serde_json::{json, Value};
+    let mut page = empty_page(c);
+    page.skipped.clear();
+    assert_eq!(c.from, block.slot);
+    if c.to > block.slot {
+        page.skipped.push(xone_domain::Gap {
+            from: block.slot + 1,
+            to: c.to,
+            reason: "GETBLOCKS_FINALIZED_AT_BOUND_HEAD".into(),
+        });
+    }
+    let successor_is_head = successor.slot == c.head.slot;
+    let response = |result: Value| {
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":result})).unwrap()
+    };
+    for r in &mut page.raw {
+        if r.method == "getBlock" {
+            let mut v: Value = serde_json::from_slice(&r.response).unwrap();
+            v["result"]["parentSlot"] = if successor_is_head {
+                json!(successor.parent_slot)
+            } else {
+                json!(c.head.slot - 1)
+            };
+            r.response = serde_json::to_vec(&v).unwrap();
+        } else if r.method == "getBlocks" {
+            r.response = response(json!([block.slot]));
+        }
+    }
+    if !successor_is_head {
+        page.raw.push(RpcReceipt {
+            method: "getBlocksWithLimit".into(),
+            params: json!([c.to+1,1,{"commitment":"finalized"}]),
+            response: response(json!([successor.slot])),
+        });
+    }
+    for (b, details) in [(&block, "full"), (&successor, "none")] {
+        if details == "none" && successor_is_head {
+            continue;
+        }
+        page.raw.push(RpcReceipt {
+            method: "getBlock".into(),
+            params: json!([b.slot,{"encoding":"json","transactionDetails":details,"commitment":"finalized","maxSupportedTransactionVersion":1}]),
+            response: response(json!({"blockhash":b.hash,"previousBlockhash":b.parent_hash,"parentSlot":b.parent_slot,"blockTime":1,"transactions":b.transactions})),
+        });
+    }
+    page.produced = vec![block];
+    page
+}
+
+#[test]
+fn adjacent_pages_compare_both_block_hashes_after_reopen_in_either_order() {
+    enum Archive {
+        Indexed,
+        ReceiptOnly,
+        DenseWithoutSuccessor,
+    }
+    for (first_slot, second_slot, archived_format) in [
+        (1, 2, Archive::Indexed),
+        (2, 1, Archive::Indexed),
+        (1, 2, Archive::ReceiptOnly),
+        (2, 1, Archive::ReceiptOnly),
+        (1, 2, Archive::DenseWithoutSuccessor),
+    ] {
+        let limits = HistoryLimits::default();
+        let (path, db, q) = fixture(limits.clone());
+        let gap = |slot| xone_domain::Gap {
+            from: slot,
+            to: slot,
+            reason: "history evidence".into(),
+        };
+        // Both pages are valid in isolation, including the conflicting view below.
+        let page = |c: &HistoryClaim, first_hash, second_hash| match c.from {
+            1 => linked_page(
+                c,
+                history_block(1, first_hash, 0, 0),
+                history_block(2, second_hash, 1, first_hash),
+            ),
+            2 => linked_page(
+                c,
+                history_block(2, second_hash, 1, first_hash),
+                history_block(3, 3, 2, second_hash),
+            ),
+            _ => panic!("unexpected claim"),
+        };
+        baseline(&db, 1, 1, "scope", 10, vec![gap(first_slot)]);
+        let now = xone_observability::now_ms();
+        let first = q.claim(now).unwrap().unwrap();
+        q.complete(&first, page(&first, 1, 2), now).unwrap();
+        drop(q);
+        drop(db);
+
+        if !matches!(archived_format, Archive::Indexed) {
+            let db = rocksdb::DB::open_default(&path).unwrap();
+            let namespace = xone_domain::hash(&first.dataset).unwrap();
+            for boundary in [first.from, first.to + 1] {
+                db.delete(format!(
+                    "history_boundary/v1/{namespace}/{:020}/{boundary:020}",
+                    first.canonical_revision
+                ))
+                .unwrap();
+            }
+            if matches!(archived_format, Archive::DenseWithoutSuccessor) {
+                // The oldest dense pages proved the last block, before successor capture.
+                let mut archived = page(&first, 1, 2);
+                archived.raw.retain(|r| {
+                    r.method != "getBlocksWithLimit"
+                        && (r.method != "getBlock" || r.params[0] != second_slot)
+                });
+                let key = format!(
+                    "history_replay/v1/{namespace}/{:020}/{:020}-{:020}",
+                    first.canonical_revision, first.from, first.to
+                );
+                db.put(key, serde_json::to_vec(&archived).unwrap()).unwrap();
+            }
+        }
+        let db = Arc::new(Mutex::new(
+            Store::open(&path, "chain-parser-rust", 1).unwrap(),
+        ));
+        let registration = HistoryRegistration::new(
+            "solana:localnet",
+            "localnet",
+            "http://127.0.0.1:1",
+            true,
+            limits,
+        )
+        .unwrap();
+        let q = HistoryQueue::open(db.clone(), registration).unwrap();
+        assert_eq!(q.pages(1).unwrap()[0].from, first_slot);
+        baseline(&db, 2, 1, "scope", 10, vec![gap(second_slot)]);
+        let now = xone_observability::now_ms();
+        let second = q.claim(now).unwrap().unwrap();
+        assert_eq!(second.from, second_slot);
+        assert_eq!(first.canonical_revision, second.canonical_revision);
+        let hashes = if matches!(archived_format, Archive::DenseWithoutSuccessor) {
+            &[(99, 2)][..]
+        } else {
+            &[(99, 2), (1, 99)][..]
+        };
+        for &(first_hash, second_hash) in hashes {
+            assert_eq!(
+                q.complete(&second, page(&second, first_hash, second_hash), now)
+                    .unwrap_err()
+                    .0,
+                "HISTORY_ADJACENT_PAGE_CONFLICT"
+            );
+        }
+        let status = q.status().unwrap();
+        assert_eq!(status.records, 1);
+        assert_eq!(
+            status.covered_ranges,
+            vec![xone_domain::Gap {
+                reason: "PUBLIC_FINALIZED_TRANSACTIONS_META_RAW_V1".into(),
+                ..gap(first_slot)
+            }]
+        );
+        assert!(status.jobs.iter().any(|job| job.next == Some(second_slot)));
+        assert!(db.lock().unwrap().current().is_some());
+        q.complete(&second, page(&second, 1, 2), now).unwrap();
+        let status = q.status().unwrap();
+        assert_eq!(status.records, 2);
+        assert_eq!(status.covered_ranges.len(), 1);
+        assert_eq!(
+            (status.covered_ranges[0].from, status.covered_ranges[0].to),
+            (1, 2)
+        );
+        drop(q);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
 #[test]
 fn history_budget_retries_narrow_only_the_claim_and_restore_after_reopen() {
     let limits = HistoryLimits {
@@ -500,18 +682,14 @@ fn full_count_queue_defers_tail_then_retires_terminal_jobs_without_losing_waterm
         }],
     );
     let first = q.claim(xone_observability::now_ms()).unwrap().unwrap();
-    baseline(
-        &db,
-        2,
-        1,
-        "scope",
-        20,
-        vec![xone_domain::Gap {
-            from: 1,
-            to: 9,
-            reason: "old".into(),
-        }],
-    );
+    let mut advanced = db.lock().unwrap().persisted_snapshot().unwrap().unwrap();
+    let successor = history_block(20, 20, 10, 100);
+    advanced.reference.online_generation = 2;
+    advanced.reference.journal_seq = 2;
+    advanced.reference.block.number_or_slot = successor.slot;
+    advanced.reference.block.hash = successor.hash.clone();
+    advanced.reference.block.parent_hash = successor.parent_hash.clone();
+    db.lock().unwrap().publish_baseline(advanced).unwrap();
     assert!(q.status().unwrap().gap_sync_pending);
     assert_eq!(q.status().unwrap().jobs.len(), 1);
     q.complete(&first, empty_page(&first), xone_observability::now_ms())
@@ -520,8 +698,12 @@ fn full_count_queue_defers_tail_then_retires_terminal_jobs_without_losing_waterm
     assert_eq!(next.from, 10);
     assert_eq!(next.to, 19);
     assert_eq!(q.status().unwrap().jobs.len(), 1);
-    q.complete(&next, empty_page(&next), xone_observability::now_ms())
-        .unwrap();
+    q.complete(
+        &next,
+        linked_page(&next, history_block(10, 100, 0, 99), successor),
+        xone_observability::now_ms(),
+    )
+    .unwrap();
     assert_eq!(q.status().unwrap().covered_ranges[0].from, 1);
     assert_eq!(q.status().unwrap().covered_ranges[0].to, 19);
     assert_eq!(q.status().unwrap().records, 2);

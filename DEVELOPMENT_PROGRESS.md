@@ -6849,6 +6849,10 @@ PublicNode 和 QuickNode 的两次常规主网试跑在读取截止及存储预�
 
 新提交的历史页即使末槽已有交易区块，也必须核对后继区块的父 slot 和父哈希。若绑定 finalized 头的父块已越过页尾，读取并保留 `getBlocksWithLimit` 及首个后继块头。受控常规 Parser 回归先复现旧逻辑在父哈希冲突时提交历史页，修复后拒绝提交并保留原游标，来源纠正后从原游标重试成功，在线基线在两次尝试后均可读。历史页存储格式沿用原有结构。库、历史队列及历史运行时回归共 86 项通过，3 项依赖独立 PostgreSQL 和 Kafka 的测试按默认配置跳过。此项覆盖 RPC 后继连接，主网同源 Yellowstone 和原生历史 Bank 验收继续开放。 [回归入口](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [历史页约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
 
+相邻页的父块与后继块身份随历史页、覆盖范围和游标在同一 RocksDB 批次提交。新加入的相邻页即使独立校验通过，也必须与已写入页的边界证据一致。反例覆盖两种写入顺序、重启、旧页从原始响应读取边界，以及更早的满页仅有末块证据的情况。冲突页不改变已覆盖范围或游标，纠正后可继续合并。边界记录计入历史配额。库、历史队列及运行时共 87 项通过，3 项依赖独立 PostgreSQL 和 Kafka 的测试按默认配置跳过，常规 Parser 构建通过。 [队列回归](chain-parser-rust/crates/solana-ingest/tests/history_queue.rs)
+
+QuickNode 主网试跑在同一绑定头 `476482839` 下写入 `476482830–476482833` 和 `476482834–476482835`，在线基线继续推进到 `476483343`。关闭后重开 RocksDB，按单页读取预算核对两页的 13 和 11 份原始响应及持久化边界。`476482834` 的块哈希为 `ADoegqpmoRpbyTft8BqGJcuGjkHSaFRhVNKR2veU4KYt`，其父块 `476482833` 的哈希为 `EKd8GGqURqsKgqt4SUxCwcrJ2nfH2DbwdFrwzRRGv61d`。Solana 官方 RPC 和 PublicNode 独立重查结果一致。主网同源 Yellowstone 和原生历史 Bank 验收继续开放。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

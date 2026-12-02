@@ -143,13 +143,69 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     }
     Ok((h.into(), parent, p.into()))
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(crate) struct HistoryEdge {
+    pub predecessor: (u64, String),
+    // Only an archive written before successor checks covered dense pages can lack this.
+    pub successor: Option<(u64, String)>,
+}
+impl HistoryEdge {
+    fn from_block(block: &HistoryBlock) -> Self {
+        Self {
+            predecessor: (block.parent_slot, block.parent_hash.clone()),
+            successor: Some((block.slot, block.hash.clone())),
+        }
+    }
+}
+
+pub(crate) fn archived_edge(p: &HistoryPage, left: bool, now: u64) -> Result<HistoryEdge> {
+    if let (true, Some(first)) = (left, p.produced.first()) {
+        return Ok(HistoryEdge::from_block(first));
+    }
+    let lookup = p.raw.iter().find(|r| r.method == "getBlocksWithLimit");
+    let next = if let Some(lookup) = lookup {
+        value(lookup)?[0]
+            .as_u64()
+            .filter(|slot| p.to < *slot && *slot <= p.head.slot)
+            .ok_or_else(|| err("HISTORY_CORRUPT"))?
+    } else {
+        p.head.slot
+    };
+    let receipt = p
+        .raw
+        .iter()
+        .find(|r| {
+            r.method == "getBlock"
+                && r.params[0] == next
+                && r.params[1]["transactionDetails"] == "none"
+        })
+        .ok_or_else(|| err("HISTORY_CORRUPT"))?;
+    let (hash, parent, previous) = header(next, &value(receipt)?, now)?;
+    match p.produced.last() {
+        Some(last) if parent == last.slot && previous == last.hash => {}
+        None if parent < p.from => {}
+        Some(last) if lookup.is_none() && last.slot == p.to && parent > p.to => {
+            return Ok(HistoryEdge {
+                predecessor: (last.slot, last.hash.clone()),
+                successor: None,
+            });
+        }
+        _ => return Err(err("HISTORY_CORRUPT")),
+    }
+    Ok(HistoryEdge {
+        predecessor: (parent, previous),
+        successor: Some((next, hash)),
+    })
+}
+
 /// Revalidate retained raw receipts, not just caller-supplied parsed facts.
 pub(crate) fn validate_page(
     c: &HistoryClaim,
     p: &HistoryPage,
     l: &HistoryLimits,
     now: u64,
-) -> Result<()> {
+) -> Result<(HistoryEdge, HistoryEdge)> {
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
         || p.history_epoch != c.epoch
@@ -267,7 +323,9 @@ pub(crate) fn validate_page(
                     && slot < c.head.slot
                     && r.params[1]["transactionDetails"] == "none"
                 {
-                    if successor_headers.insert(slot, (parent, previous)).is_some()
+                    if successor_headers
+                        .insert(slot, (h, parent, previous))
+                        .is_some()
                         || successor_headers.len() > 1
                     {
                         return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
@@ -320,22 +378,30 @@ pub(crate) fn validate_page(
     } else if parent < p.from && !blocks.is_empty() {
         return Err(err("HISTORY_ENUMERATION_HEAD_PARENT"));
     }
-    if parent > p.to {
+    let right = if parent > p.to {
         let slot = successor_slot.ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-        let (parent, hash) = if slot == p.head.slot {
-            (parent, p.head.parent_hash.clone())
+        let (hash, parent, previous) = if slot == p.head.slot {
+            (p.head.hash.clone(), parent, p.head.parent_hash.clone())
         } else {
             successor_headers
-                .get(&slot)
-                .cloned()
+                .remove(&slot)
                 .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?
         };
         match blocks.last_key_value() {
-            Some((last, block)) if parent == *last && hash == block.hash => {}
+            Some((last, block)) if parent == *last && previous == block.hash => {}
             None if parent < p.from => {}
             _ => return Err(err("HISTORY_COVERAGE_UNKNOWN")),
         }
-    }
+        HistoryEdge {
+            predecessor: (parent, previous),
+            successor: Some((slot, hash)),
+        }
+    } else {
+        HistoryEdge {
+            predecessor: (parent, p.head.parent_hash.clone()),
+            successor: Some((p.head.slot, p.head.hash.clone())),
+        }
+    };
     let mut previous: Option<&HistoryBlock> = None;
     for (provided, slot) in p.produced.iter().zip(enumerated) {
         let b = &blocks[&slot];
@@ -356,7 +422,12 @@ pub(crate) fn validate_page(
         }
         previous = Some(b);
     }
-    Ok(())
+    let left = p
+        .produced
+        .first()
+        .map(HistoryEdge::from_block)
+        .unwrap_or_else(|| right.clone());
+    Ok((left, right))
 }
 pub(crate) fn skipped_ranges(from: u64, to: u64, produced: &[u64]) -> Vec<xone_domain::Gap> {
     let mut ranges = Vec::new();

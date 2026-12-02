@@ -80,6 +80,16 @@ and hash against the last produced block in the page. For an empty page, the
 successor's parent must precede the page. A conflicting link leaves the cursor
 at the same slot. Previously stored pages remain readable.
 
+Adjacent pages record the block identities on both sides of their shared
+boundary. The queue compares them under the owner lock before extending
+coverage, regardless of which page arrives first. A skipped-slot page records
+the same predecessor and successor at both ends. The page, new boundary
+records, and updated cursor commit in the same RocksDB batch. If an adjacent
+archive predates the boundary records, the queue compares the identities that
+the archived block headers actually supply. Some older dense pages retain only
+the preceding block at their right edge. Boundary records count toward the
+history storage budget.
+
 When a page hits the response or storage budget, reaches the source deadline,
 or receives HTTP 429, the queue retries the same starting slot with half the
 failed width, down to one slot. The narrower width survives a restart. A failed

@@ -1,5 +1,5 @@
 //! Owner-local history capability. All keys written here are history-only.
-use crate::store::Store;
+use crate::{history_runtime, store::Store};
 use rocksdb::{WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,6 +8,7 @@ use std::{
 };
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
+const MAX_HISTORY_BATCH_BYTES: usize = 16 << 20;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryLimits {
     pub max_jobs: usize,
@@ -31,7 +32,7 @@ impl Default for HistoryLimits {
             max_history_bytes: 64 << 20,
             page_slots: 128,
             max_response_bytes: 4 << 20,
-            max_batch_bytes: 16 << 20,
+            max_batch_bytes: MAX_HISTORY_BATCH_BYTES,
             lease_ms: 30000,
             retry_min_ms: 250,
             retry_max_ms: 30000,
@@ -52,7 +53,7 @@ impl HistoryLimits {
             || self.max_response_bytes == 0
             || self.max_response_bytes > 4 << 20
             || self.max_batch_bytes < self.max_response_bytes
-            || self.max_batch_bytes > 16 << 20
+            || self.max_batch_bytes > MAX_HISTORY_BATCH_BYTES
             || self.lease_ms == 0
             || self.lease_ms > 300000
             || self.retry_min_ms == 0
@@ -352,6 +353,35 @@ fn merge_covered(ranges: &mut Vec<Gap>, from: u64, to: u64) {
     }
     *ranges = merged;
 }
+
+fn archived_neighbor_edge(
+    db: &Store,
+    page_prefix: &str,
+    boundary: u64,
+    previous_page: bool,
+    now: u64,
+) -> Result<history_runtime::HistoryEdge> {
+    let search = format!("{page_prefix}{boundary:020}");
+    let mut iter = db.db.raw_iterator();
+    if previous_page {
+        iter.seek_for_prev(search.as_bytes());
+    } else {
+        iter.seek(search.as_bytes());
+    }
+    iter.status().map_err(|_| err("HISTORY_READ"))?;
+    let (key, bytes) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
+    if !key.starts_with(page_prefix.as_bytes()) || bytes.len() > MAX_HISTORY_BATCH_BYTES {
+        return Err(err("HISTORY_CORRUPT"));
+    }
+    let page: HistoryPage = serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
+    if (previous_page && page.to.checked_add(1) != Some(boundary))
+        || (!previous_page && page.from != boundary)
+    {
+        return Err(err("HISTORY_CORRUPT"));
+    }
+    history_runtime::archived_edge(&page, !previous_page, now)
+}
+
 fn prune_completed(s: &mut State, limits: &HistoryLimits) {
     while encode(s, limits).is_err() {
         let Some(id) = s
@@ -952,7 +982,8 @@ impl HistoryQueue {
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
-        crate::history_runtime::validate_page(c, &page, &self.registration.limits, now)?;
+        let (left, right) =
+            history_runtime::validate_page(c, &page, &self.registration.limits, now)?;
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
@@ -960,27 +991,60 @@ impl HistoryQueue {
         if bytes.len() > self.registration.limits.max_batch_bytes {
             return Err(err("HISTORY_PAGE_BUDGET"));
         }
-        if s.records >= self.registration.limits.max_records
-            || s.bytes
-                .checked_add(bytes.len() as u64)
-                .is_none_or(|n| n > self.registration.limits.max_history_bytes)
-        {
-            return Err(err("HISTORY_FACT_BUDGET"));
-        }
-        let key = format!(
-            "history_replay/v1/{}/{:020}/{:020}-{:020}",
-            hash(&c.dataset)?,
-            c.canonical_revision,
-            c.from,
-            page.to
-        );
+        let dataset_revision = format!("{}/{:020}", hash(&c.dataset)?, c.canonical_revision);
+        let page_prefix = format!("history_replay/v1/{dataset_revision}/");
+        let key = format!("{page_prefix}{:020}-{:020}", c.from, page.to);
         if db
             .db
-            .get(key.as_bytes())
+            .get_pinned(key.as_bytes())
             .map_err(|_| err("HISTORY_READ"))?
             .is_some()
         {
             return Err(err("HISTORY_DUPLICATE"));
+        }
+        let mut batch = WriteBatch::default();
+        let mut stored_bytes = bytes.len() as u64;
+        for (boundary, edge, previous_page) in
+            [(page.from, left, true), (page.to + 1, right, false)]
+        {
+            let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
+            if let Some(stored) = db
+                .db
+                .get_pinned(edge_key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?
+            {
+                let stored: history_runtime::HistoryEdge =
+                    serde_json::from_slice(&stored).map_err(|_| err("HISTORY_CORRUPT"))?;
+                if stored != edge {
+                    return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                }
+                continue;
+            }
+            if s.covered.iter().any(|range| {
+                if previous_page {
+                    range.to.checked_add(1) == Some(boundary)
+                } else {
+                    range.from == boundary
+                }
+            }) {
+                let stored =
+                    archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
+                if stored.predecessor != edge.predecessor
+                    || (stored.successor.is_some() && stored.successor != edge.successor)
+                {
+                    return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                }
+            }
+            let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
+            stored_bytes += encoded.len() as u64;
+            batch.put(edge_key, encoded);
+        }
+        if s.records >= self.registration.limits.max_records
+            || s.bytes
+                .checked_add(stored_bytes)
+                .is_none_or(|n| n > self.registration.limits.max_history_bytes)
+        {
+            return Err(err("HISTORY_FACT_BUDGET"));
         }
         let j = s.jobs.get_mut(&c.id).unwrap();
         j.next = if page.to >= j.to {
@@ -1002,11 +1066,10 @@ impl HistoryQueue {
             return Err(err("HISTORY_QUEUE_BUDGET"));
         }
         s.records += 1;
-        s.bytes += bytes.len() as u64;
+        s.bytes += stored_bytes;
         s.last_error.clear();
         s.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
         prune_completed(&mut s, &self.registration.limits);
-        let mut batch = WriteBatch::default();
         batch.put(key, bytes);
         batch.put(KEY, encode(&s, &self.registration.limits)?);
         if xone_observability::now_ms() >= c.lease_until_ms {
