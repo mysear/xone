@@ -299,8 +299,20 @@ and its receipt commits locally.
 Archive preparation and upload can also overlap the next replay. This
 requires room for a full page and its boundary records under the local count
 and byte limits. With less room, the worker waits for the archive attempts
-before claiming more work. The existing history duty cycle charges the
+before claiming more work. The default history duty cycle charges the
 turn's elapsed wall time.
+
+Set `history.solana_dedicated_rpc_pacing: true` to use work-based pacing with
+dedicated replay RPCs. Every configured chain must supply explicit
+`history.solana_rpc_urls`, with hostnames distinct from every online RPC and
+Yellowstone host. Deploy the history sources with a separate upstream resource
+budget. The history worker charges active replay polls, elapsed local queue
+operations, and the whole archive branch to `history.max_worker_share`.
+Time spent awaiting replay RPCs already contributes to the interval required
+by the charged work. The next batch waits only for the remaining interval.
+Decoded byte and page limits, request concurrency, timeouts, and Retry-After
+continue to apply. History status exposes `last_work_ms`,
+`last_turn_elapsed_ms`, and `cooldown_ms` for this calculation.
 
 The history status reports total, local, and archived page counts, along
 with the dataset hash and any archive error. A local quota counts retained

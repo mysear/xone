@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 专用历史 RPC 的工作量调度（2026-12-03，P0-1）
+
+可通过 `history.solana_dedicated_rpc_pacing` 为专用补扫 RPC 启用按工作量调度。每条链须配置独立的历史 RPC 主机名，校验同时覆盖在线主备 RPC 和 Yellowstone。调度计入补扫任务的实际轮询开销、本地队列读写和整条归档分支。冷却按计费时间除以现有份额，再扣除本轮已用时间，本轮无需等待时执行下一批。原有墙钟模式仍为默认。页数、字节预算、读取期限、来源退避和归档配额均继续生效。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [主网验收入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+受控 Parser 每次完整区块响应延迟 550 毫秒，正常入口在 1.41 秒的测试中连续提交两页，在线快照保持可用。确定性计费测试以 500 毫秒一轮为例，15% 份额下计费 90 毫秒时冷却 100 毫秒，计费 60 毫秒时即可继续。 [测试](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+QuickNode 在线、PublicNode 专用于补扫、Solana 官方 RPC 独立见证。主网报告确认专用模式和八页并发生效。一个 16.930 秒的批次计入 5.682 秒工作量，冷却 20.953 秒。同样耗时按默认墙钟公式计算需冷却约 95.9 秒。在 150.490 秒窗口内，连续落盘并独立核对 32 槽，finalized 推进 558 槽，积压从 166 增至 692 槽。19 份连续归档覆盖 `476661890–476661921`，共 111,621,850 字节与 12,380 笔有序交易主签名。首、中、末的 12 份双向两跳报价均通过。采样出现 `HISTORY_SOURCE_DEADLINE`，容量判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。持续追赶和原生历史 Bank 仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 定向回归 170 项通过、8 项独立环境用例跳过。Python 普通和优化模式各通过 55 项、跳过 2 项，进度文档检查 17 项。常规 Parser 和 Router 以锁定依赖构建，Rust 格式和定向 Clippy 检查通过。
+
 ## Solana 最早历史缺口的超时重试（2026-12-03，P0-1）
 
 并发补扫的最早未完成缺口首次遇到 `HISTORY_SOURCE_DEADLINE` 时，队列将下一批读取留给该缺口，仍等到原退避到期。该次领取只发一页，沿用该缺口的绑定锚点、已缩减的页宽和来源切换规则。连续第二次失败后，回到常规就绪顺序，较晚的区间可在旧缺口退避期间继续读取。此规则沿用已有持久化失败计数和到期时间。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

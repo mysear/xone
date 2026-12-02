@@ -2760,6 +2760,44 @@ fn all_chains_share_wallclock_quota_and_zero_share_is_disabled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dedicated_history_rpc_wait_does_not_delay_the_next_page() {
+    let (mut h, source, server) = setup(27).await;
+    source.head.store(103, Ordering::SeqCst);
+    let chain = &mut h.cfg.config.chains[0];
+    h.cfg.config.history.solana_rpc_urls.insert(
+        chain.key.clone(),
+        std::mem::replace(&mut chain.rpc_urls, vec!["http://127.0.0.2:8899/".into()]),
+    );
+    h.cfg.config.history.solana_dedicated_rpc_pacing = true;
+    h.cfg.config.history.solana_archive_max_pages = Some(2);
+    h.cfg.config.journal.request_timeout_ms = 900;
+    let stream = h.cfg.config.yellowstone.get_mut(&chain.key).unwrap();
+    stream.endpoint = stream.endpoint.replace("127.0.0.1", "localhost");
+    stream.idle_timeout_ms = 5000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 103));
+    h.send_block(&c, 103, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let status = wait_history_within(&url, Duration::from_secs(3), |s| {
+        s["queue"]["records"] == 2 && s["last_turn_elapsed_ms"].as_u64().unwrap_or(0) >= 500
+    })
+    .await;
+    assert_eq!(status["solana_dedicated_rpc_pacing"], true);
+    assert!(
+        status["last_work_ms"].as_u64().unwrap()
+            < status["last_turn_elapsed_ms"].as_u64().unwrap() / 2
+    );
+    assert!(status["cooldown_ms"].as_u64().unwrap() < 500);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_parent_stop_sender_releases_the_history_worker() {
     use xone_solana_ingest::{history_runtime::HistoryRuntime, store::Store};
     let (mut h, _, server) = setup(0).await;

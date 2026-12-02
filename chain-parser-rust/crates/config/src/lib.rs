@@ -43,6 +43,8 @@ pub struct History {
     pub max_worker_share: f64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub solana_rpc_urls: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solana_dedicated_rpc_pacing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_rpc_read_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -789,6 +791,51 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     })
 }
 impl Config {
+    pub fn validate_dedicated_history_rpc(&self) -> Result<()> {
+        let history = &self.history;
+        if !history.solana_dedicated_rpc_pacing {
+            return Ok(());
+        }
+        let invalid = || err("SOLANA_HISTORY_DEDICATED_RPC_CONFIG");
+        if self.service.name != "chain-parser-rust"
+            || !history.enabled
+            || self.chains.iter().any(|chain| {
+                history
+                    .solana_rpc_urls
+                    .get(&chain.key)
+                    .is_none_or(Vec::is_empty)
+            })
+        {
+            return Err(invalid());
+        }
+        let host = |endpoint: &str| {
+            url::Url::parse(endpoint)
+                .ok()
+                .and_then(|url| {
+                    url.host_str()
+                        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+                })
+                .ok_or_else(invalid)
+        };
+        let online_hosts = self
+            .chains
+            .iter()
+            .flat_map(|chain| chain.rpc_urls.iter().map(String::as_str))
+            .chain(
+                self.yellowstone
+                    .values()
+                    .map(|config| config.endpoint.as_str()),
+            )
+            .map(host)
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        for endpoint in history.solana_rpc_urls.values().flatten() {
+            if online_hosts.contains(&host(endpoint)?) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, expected: &str) -> Result<()> {
         let fail = || err("CONFIG_CONSTRAINT_VIOLATION");
         for (chain, stream) in &self.yellowstone {
@@ -937,6 +984,7 @@ impl Config {
                 }
             }
         }
+        self.validate_dedicated_history_rpc()?;
         let l = &self.logging;
         if l.format != "json"
             || !["debug", "info", "warn", "error"].contains(&l.level.as_str())

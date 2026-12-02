@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::Future,
+    future::{poll_fn, Future},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime},
@@ -1383,8 +1383,8 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
 }
 
 /// One scheduler per Parser, shared by all its chains. A bounded step can
-/// overshoot a duty-cycle window by one step; measured work is repaid before
-/// another step. This is not a physical CPU/IO isolation or hard-realtime claim.
+/// overshoot a duty-cycle window by one step. Time already spent waiting
+/// during that step contributes to the interval needed to repay its charge.
 #[derive(Debug)]
 pub struct HistoryScheduler {
     share: f64,
@@ -1413,21 +1413,92 @@ impl HistoryScheduler {
         }
     }
     pub fn finish(&mut self, started: Instant, finished: Instant) {
-        self.last_work = finished.saturating_duration_since(started);
-        self.cooldown = Duration::try_from_secs_f64(
-            self.last_work.as_secs_f64() * (1.0 / self.share.max(f64::MIN_POSITIVE) - 1.0),
-        )
-        .unwrap_or(Duration::MAX);
+        self.finish_charged(
+            started,
+            finished,
+            finished.saturating_duration_since(started),
+        );
+    }
+    fn finish_charged(&mut self, started: Instant, finished: Instant, work: Duration) {
+        self.last_work = work;
+        let interval =
+            Duration::try_from_secs_f64(work.as_secs_f64() / self.share.max(f64::MIN_POSITIVE))
+                .unwrap_or(Duration::MAX);
+        self.cooldown = interval.saturating_sub(finished.saturating_duration_since(started));
         self.next = finished.checked_add(self.cooldown);
     }
 }
+
+#[test]
+fn dedicated_rpc_wait_counts_toward_the_interval_required_by_the_worker_share() {
+    let started = Instant::now();
+    let finished = started + Duration::from_millis(500);
+    let mut scheduler = HistoryScheduler::new(0.15).unwrap();
+    scheduler.finish_charged(started, finished, Duration::from_millis(90));
+    assert_eq!(scheduler.last_work, Duration::from_millis(90));
+    assert_eq!(scheduler.delay(finished), Duration::from_millis(100));
+    scheduler.finish_charged(started, finished, Duration::from_millis(60));
+    assert_eq!(scheduler.delay(finished), Duration::ZERO);
+}
+
+#[derive(Default)]
+struct HistoryTurnWork(AtomicU64);
+
+impl HistoryTurnWork {
+    fn add_elapsed(&self, started: Instant) {
+        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                Some(total.saturating_add(elapsed))
+            });
+    }
+
+    fn charged(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+
+    async fn elapsed<F: Future>(meter: Option<&Self>, future: F) -> F::Output {
+        let started = meter.map(|_| Instant::now());
+        let result = future.await;
+        if let Some((meter, started)) = meter.zip(started) {
+            meter.add_elapsed(started);
+        }
+        result
+    }
+
+    async fn active<F: Future>(meter: Option<&Self>, future: F) -> F::Output {
+        let Some(meter) = meter else {
+            return future.await;
+        };
+        let mut future = std::pin::pin!(future);
+        poll_fn(|cx| {
+            let started = Instant::now();
+            let result = future.as_mut().poll(cx);
+            meter.add_elapsed(started);
+            result
+        })
+        .await
+    }
+}
+
+#[derive(Default)]
+struct LastHistoryTurn {
+    work_ms: u64,
+    elapsed_ms: u64,
+    cooldown_ms: u64,
+    error: String,
+}
+
 #[derive(Clone, Serialize)]
 pub struct HistoryRuntimeStatus {
     pub max_worker_share: f64,
+    pub solana_dedicated_rpc_pacing: bool,
     pub parallel_pages: u8,
     pub rpc_read_timeout_ms: u64,
     pub closed: bool,
     pub last_work_ms: u64,
+    pub last_turn_elapsed_ms: u64,
     pub cooldown_ms: u64,
     pub runtime_error: String,
     pub archive_enabled: bool,
@@ -1439,12 +1510,13 @@ pub struct HistoryRuntime {
     sources: BTreeMap<String, Vec<HistorySource>>,
     http: reqwest::Client,
     share: f64,
+    dedicated_rpc_pacing: bool,
     parallel_pages: u8,
     enabled: bool,
     timeout: Duration,
     rpc_read_timeout: Duration,
     limits: HistoryLimits,
-    status: Mutex<(u64, u64, String)>,
+    status: Mutex<LastHistoryTurn>,
     archive: Option<Remote>,
     archive_errors: Mutex<BTreeMap<String, String>>,
     restore_gate: tokio::sync::Mutex<()>,
@@ -1508,6 +1580,7 @@ impl HistoryRuntime {
         config: &ConfigSnapshot,
         stores: &BTreeMap<String, Arc<Mutex<Store>>>,
     ) -> Result<Arc<Self>> {
+        config.config.validate_dedicated_history_rpc()?;
         let h = &config.config.history;
         if h.namespace != "history" || h.online_write_permission {
             return Err(err("HISTORY_NAMESPACE"));
@@ -1584,12 +1657,13 @@ impl HistoryRuntime {
             sources,
             http,
             share: scheduler.share,
+            dedicated_rpc_pacing: h.solana_dedicated_rpc_pacing,
             parallel_pages: h.solana_parallel_pages.unwrap_or(1),
             enabled: h.enabled,
             timeout,
             rpc_read_timeout,
             limits,
-            status: Mutex::new((0, 0, String::new())),
+            status: Mutex::new(LastHistoryTurn::default()),
             archive,
             archive_errors: Mutex::new(BTreeMap::new()),
             restore_gate: tokio::sync::Mutex::new(()),
@@ -1622,15 +1696,17 @@ impl HistoryRuntime {
         let s = self.status.lock().map_err(|_| err("HISTORY_STATUS_LOCK"))?;
         Ok(HistoryRuntimeStatus {
             max_worker_share: self.share,
+            solana_dedicated_rpc_pacing: self.dedicated_rpc_pacing,
             parallel_pages: self.parallel_pages,
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
-            last_work_ms: s.0,
-            cooldown_ms: s.1,
+            last_work_ms: s.work_ms,
+            last_turn_elapsed_ms: s.elapsed_ms,
+            cooldown_ms: s.cooldown_ms,
             runtime_error: queue
                 .as_ref()
                 .err()
-                .map_or_else(|| s.2.clone(), |e| e.0.clone()),
+                .map_or_else(|| s.error.clone(), |e| e.0.clone()),
             archive_enabled: self.archive.is_some(),
             archive_error: self
                 .archive_errors
@@ -2048,6 +2124,7 @@ impl HistoryRuntime {
         queue: &HistoryQueue,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
+        meter: Option<&HistoryTurnWork>,
     ) -> Result<bool> {
         let sources = &self.sources[key];
         let now = tokio::time::Instant::now();
@@ -2056,8 +2133,11 @@ impl HistoryRuntime {
         }
         let reader = queue.clone();
         let parallel_pages = self.parallel_pages;
-        let claims = tokio::task::spawn_blocking(move || {
-            reader.claim_pages(xone_observability::now_ms(), parallel_pages)
+        let claims = HistoryTurnWork::elapsed(meter, async move {
+            tokio::task::spawn_blocking(move || {
+                reader.claim_pages(xone_observability::now_ms(), parallel_pages)
+            })
+            .await
         })
         .await
         .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
@@ -2098,7 +2178,7 @@ impl HistoryRuntime {
             } else {
                 outcome
             };
-            self.finish_claim(queue, claim, outcome).await
+            HistoryTurnWork::elapsed(meter, self.finish_claim(queue, claim, outcome)).await
         })
         .await
     }
@@ -2205,22 +2285,27 @@ impl HistoryRuntime {
             let key = &keys[turn % keys.len()];
             turn = turn.wrapping_add(1);
             let started = Instant::now();
+            let meter = self.dedicated_rpc_pacing.then(HistoryTurnWork::default);
+            let meter = meter.as_ref();
             let queue = &self.queues[key];
             let remote = self.archive.as_ref().filter(|_| {
                 archive_retry_at
                     .get(key)
                     .is_none_or(|retry| started >= *retry)
             });
-            let selection = if remote.is_some() {
-                let reader = queue.clone();
-                let parallel_pages = self.parallel_pages;
-                tokio::task::spawn_blocking(move || reader.archive_candidates(parallel_pages))
-                    .await
-                    .map_err(|_| err("HISTORY_WORKER_JOIN"))
-                    .and_then(|result| result)
-            } else {
-                Ok(None)
-            };
+            let selection = HistoryTurnWork::elapsed(meter, async {
+                if remote.is_some() {
+                    let reader = queue.clone();
+                    let parallel_pages = self.parallel_pages;
+                    tokio::task::spawn_blocking(move || reader.archive_candidates(parallel_pages))
+                        .await
+                        .map_err(|_| err("HISTORY_WORKER_JOIN"))
+                        .and_then(|result| result)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
             if *stop.borrow() || self.closed.load(Ordering::SeqCst) {
                 break;
             }
@@ -2235,7 +2320,7 @@ impl HistoryRuntime {
             let mut archive_stop = stop.clone();
             let mut archive_changes = changes.clone();
             let (archived, mut replayed) = tokio::join!(
-                async {
+                HistoryTurnWork::elapsed(meter, async {
                     match (remote, selection?) {
                         (Some(remote), Some(selection)) => {
                             self.archive_pages(
@@ -2249,12 +2334,16 @@ impl HistoryRuntime {
                         }
                         _ => Ok(false),
                     }
-                },
+                }),
                 async {
                     if wait_for_archive {
                         Ok(false)
                     } else {
-                        self.replay_pages(key, queue, &mut stop, &mut changes).await
+                        HistoryTurnWork::active(
+                            meter,
+                            self.replay_pages(key, queue, &mut stop, &mut changes, meter),
+                        )
+                        .await
                     }
                 },
             );
@@ -2281,15 +2370,28 @@ impl HistoryRuntime {
                 && !self.closed.load(Ordering::SeqCst)
                 && !changes.has_changed().unwrap_or(true)
             {
-                replayed = self.replay_pages(key, queue, &mut stop, &mut changes).await;
+                replayed = HistoryTurnWork::active(
+                    meter,
+                    self.replay_pages(key, queue, &mut stop, &mut changes, meter),
+                )
+                .await;
             }
 
-            scheduler.finish(started, Instant::now());
+            let finished = Instant::now();
+            if let Some(meter) = meter {
+                scheduler.finish_charged(started, finished, meter.charged());
+            } else {
+                scheduler.finish(started, finished);
+            }
             if !matches!(replayed, Ok(false)) || matches!(archived, Ok(true)) {
                 if let Ok(mut s) = self.status.lock() {
-                    s.0 = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
-                    s.1 = scheduler.cooldown.as_millis().min(u64::MAX as u128) as u64;
-                    s.2 = replayed.err().map_or_else(String::new, |e| e.0);
+                    s.work_ms = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
+                    s.elapsed_ms = finished
+                        .duration_since(started)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64;
+                    s.cooldown_ms = scheduler.cooldown.as_millis().min(u64::MAX as u128) as u64;
+                    s.error = replayed.err().map_or_else(String::new, |e| e.0);
                 }
             }
         }

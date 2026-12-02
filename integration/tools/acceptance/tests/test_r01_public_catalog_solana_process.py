@@ -161,6 +161,15 @@ class LiveHistoryTests(unittest.TestCase):
                 witness_endpoint='https://archive.invalid',
             )
 
+    def test_dedicated_history_pacing_rejects_an_online_fallback_host(self):
+        with self.assertRaisesRegex(VerificationError, 'live-history-pacing-requires-dedicated-rpc'):
+            process.run_live_quote(
+                'https://online.invalid', 'parser', 'router', bank_directory=None, catalog=None,
+                fallback_endpoint='https://example.invalid:8443/online',
+                history_pages=2, history_endpoints=['https://example.invalid./archive'],
+                witness_endpoint='https://witness.invalid', history_dedicated_rpc_pacing=True,
+            )
+
     def test_quote_block_witness_retries_http_500_and_verifies_the_original_record(self):
         block = {'blockhash': process.b58encode(bytes([1]) * 32),
                  'previousBlockhash': process.b58encode(bytes([2]) * 32), 'parentSlot': 99, 'blockTime': 3}
@@ -269,6 +278,7 @@ class LiveHistoryTests(unittest.TestCase):
         with (
             patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
                                       '--history-pages', '2', '--witness-endpoint', 'witness',
+                                      '--history-endpoint', 'https://history.invalid', '--history-dedicated-rpc-pacing',
                                       '--history-capacity-seconds', '90', '--history-rpc-read-timeout-ms', '15000',
                                       '--history-capacity-backlog-slots', '150',
                                       '--history-parallel-pages', '8', '--history-archive-max-bytes', '150994944']),
@@ -281,6 +291,7 @@ class LiveHistoryTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['history_capacity_backlog_slots'], 150)
         self.assertEqual(run.call_args.kwargs['history_rpc_read_timeout_ms'], 15000)
         self.assertEqual(run.call_args.kwargs['history_parallel_pages'], 8)
+        self.assertTrue(run.call_args.kwargs['history_dedicated_rpc_pacing'])
         self.assertEqual(run.call_args.kwargs['history_archive_max_bytes'], 150994944)
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(json.loads(output.call_args.args[0]), report)

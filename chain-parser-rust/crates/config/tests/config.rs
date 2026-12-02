@@ -44,6 +44,36 @@ fn solana_history_rpc_read_timeout_is_optional_and_bounded() {
 }
 
 #[test]
+fn dedicated_history_pacing_requires_separate_hosts_for_every_chain() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    let error = "SOLANA_HISTORY_DEDICATED_RPC_CONFIG";
+    assert!(serde_json::to_value(&cfg.history)
+        .unwrap()
+        .get("solana_dedicated_rpc_pacing")
+        .is_none());
+    cfg.history.solana_dedicated_rpc_pacing = true;
+    cfg.history.enabled = true;
+    assert_eq!(cfg.validate("chain-parser-rust").unwrap_err().0, error);
+
+    let chain = &mut cfg.chains[0];
+    let key = chain.key.clone();
+    chain.rpc_urls = vec!["https://online.example/rpc".into()];
+    cfg.history.solana_rpc_urls.insert(
+        key.clone(),
+        vec!["https://ONLINE.example.:8443/history".into()],
+    );
+    assert_eq!(cfg.validate("chain-parser-rust").unwrap_err().0, error);
+    cfg.history
+        .solana_rpc_urls
+        .insert(key, vec!["https://archive.example/history".into()]);
+    assert!(cfg.validate("chain-parser-rust").is_ok());
+    cfg.history.enabled = false;
+    assert_eq!(cfg.validate("chain-parser-rust").unwrap_err().0, error);
+}
+
+#[test]
 fn solana_archive_limits_are_optional_and_bounded() {
     let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
         .unwrap()

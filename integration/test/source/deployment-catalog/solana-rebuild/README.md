@@ -92,6 +92,8 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 配置多个可用历史 RPC 时，批内各页轮流选择首个来源，每页分别保留来源一致性和失败切换。可用 `--history-rpc-read-timeout-ms 15000` 为本次验收设置每页含备用源的总读取期限，报告核对 Parser 生效的 `rpc_read_timeout_ms`。在线报价与归档期限仍由各自配置约束。
 
+使用有独立资源配额、主机名与在线源不同的历史 RPC 时，可加 `--history-dedicated-rpc-pacing`。此模式同时要求 `--history-endpoint`。补扫中本地队列、处理工作和归档仍计入 worker 预算，等待读取历史 RPC 的时间可抵扣当轮工作所需的冷却。`dedicated_rpc_pacing` 和采样中的 `last_work_ms`、`last_turn_elapsed_ms`、`cooldown_ms` 记录实际生效的调度。
+
 加入 `--history-capacity-seconds 90` 可观察持续积压下的补扫速率。窗口从历史连续水位落后于 finalized 且没有预先完成的离散覆盖时开始，支持 30–300 秒。可加 `--history-capacity-backlog-slots 150`，先通过 Parser 的历史控制接口暂停补扫，在线水位继续推进。达到所设的最小积压后恢复补扫并开始计时。初始积压范围为 1–1,000 槽，达到门槛前最多等待 300 秒，等待时间不计入容量窗口。
 
 容量模式把 `--history-pages` 作为通过验收所需的最少归档页数。采样结束后，从最早槽位独立核对 Parser 已返回归档回执、且未超过结束时持久化水位的连续页。临时 HTTP 对象服务的总配额为 8 GiB，报告通过 `archive_object_max_bytes` 给出实际配额。`archive_max_bytes` 仍是 Parser 的本地配额。普通归档联验的对象服务配额为 256 MiB。
