@@ -387,7 +387,7 @@ struct PublicHistoryRpc {
 async fn public_history_rpc(
     axum::extract::State(s): axum::extract::State<std::sync::Arc<PublicHistoryRpc>>,
     axum::Json(body): axum::Json<Value>,
-) -> axum::Json<Value> {
+) -> (axum::http::StatusCode, axum::Json<Value>) {
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
@@ -405,6 +405,12 @@ async fn public_history_rpc(
         "getBlocks" => {
             let from = body["params"][0].as_u64().unwrap();
             let to = body["params"][1].as_u64().unwrap();
+            if mode == 10 && to - from >= 50 {
+                return (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
+                );
+            }
             if mode == 2 {
                 json!([to + 1])
             } else if mode == 7 {
@@ -439,12 +445,30 @@ async fn public_history_rpc(
                 } else {
                     slot - 1
                 };
-                json!({"blockhash":blockhash(slot),"previousBlockhash":blockhash(parent),"parentSlot":parent,"blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0},"transactions":if slot==98{json!([{"transaction":{"signatures":[bs58::encode([9u8;64]).into_string()],"message":{"accountKeys":[],"instructions":[],"recentBlockhash":blockhash(0)}},"meta":{"fee":5000,"err":null}}])}else{json!([])}})
+                let transactions = if slot == 98 {
+                    json!([{
+                        "version": if mode == 9 { 2 } else { 1 },
+                        "transaction": {
+                            "signatures": [bs58::encode([9u8; 64]).into_string()],
+                            "message": {"accountKeys":[], "instructions":[], "recentBlockhash":blockhash(0),
+                                        "transactionConfig":{"computeUnitLimit":300000}}
+                        },
+                        "meta": {"fee":5000,"err":null}
+                    }])
+                } else {
+                    json!([])
+                };
+                json!({"blockhash":blockhash(slot), "previousBlockhash":blockhash(parent),
+                       "parentSlot":parent, "blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0},
+                       "transactions":transactions})
             }
         }
         _ => panic!("history requested an account-state method: {method}"),
     };
-    axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result}))
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result})),
+    )
 }
 async fn setup(
     mode: usize,
@@ -530,6 +554,9 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
     {
         let calls = source.calls.lock().unwrap();
         assert!(calls.iter().any(|r| r["method"] == "getBlocks"));
+        assert!(calls.iter().any(|r| r["method"] == "getBlock"
+            && r["params"][1]["transactionDetails"] == "full"
+            && r["params"][1]["maxSupportedTransactionVersion"] == 1));
         assert!(calls.iter().all(|r| [
             "getGenesisHash",
             "getSlot",
@@ -573,6 +600,12 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
         assert_eq!(pages[0].skipped[0].from, 1);
         assert_eq!(pages[0].skipped[0].to, 97);
         assert_eq!(pages[0].produced[0].transactions[0]["meta"]["fee"], 5000);
+        assert_eq!(pages[0].produced[0].transactions[0]["version"], 1);
+        assert_eq!(
+            pages[0].produced[0].transactions[0]["transaction"]["message"]["transactionConfig"]
+                ["computeUnitLimit"],
+            300000
+        );
         assert_eq!(
             pages[0]
                 .raw
@@ -614,8 +647,47 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
     server.abort();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
+    let (mut h, source, server) = setup(10).await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let before: Value = baseline(&url).await.json().await.unwrap();
+    let status = wait_history(&url, |s| {
+        s["queue"]["records"].as_u64().is_some_and(|n| n > 0)
+    })
+    .await;
+    assert_eq!(status["queue"]["jobs"][0]["page_slots"], 49);
+    assert_eq!(status["queue"]["covered_ranges"][0]["from"], 1);
+    assert!(status["queue"]["covered_ranges"][0]["to"].as_u64().unwrap() >= 49);
+    let ranges = source
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] == "getBlocks")
+        .map(|r| {
+            (
+                r["params"][0].as_u64().unwrap(),
+                r["params"][1].as_u64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(ranges.starts_with(&[(1, 99), (1, 49)]));
+    let after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(before["reference"], after["reference"]);
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_identity_future_and_unknown_history_never_advance_or_block_online() {
-    for mode in [1, 2, 3, 6, 7] {
+    for mode in [1, 2, 3, 6, 7, 9] {
         let (mut h, _, server) = setup(mode).await;
         let parser = Parser::new(h.cfg.clone()).unwrap();
         parser.start().await.unwrap();

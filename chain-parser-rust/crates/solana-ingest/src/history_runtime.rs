@@ -13,6 +13,104 @@ use std::{
 use tokio::sync::watch;
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
+const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
+
+fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
+    match transaction.get("version") {
+        None => advertised == 0,
+        Some(version) if version == "legacy" => true,
+        Some(version) => version.as_u64().is_some_and(|n| {
+            n <= advertised
+                && (n != 1
+                    || transaction["transaction"]["message"]["transactionConfig"].is_object())
+        }),
+    }
+}
+
+#[cfg(test)]
+mod transaction_version_tests {
+    use super::*;
+
+    #[test]
+    fn public_mainnet_block_preserves_legacy_v0_and_v1_transactions() {
+        let source =
+            include_bytes!("../../../test/fixtures/solana/mainnet-get-block-v1-476473874.json.gz");
+        let response: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&source[..]))
+            .expect("decode the public getBlock response");
+        let block = &response["result"];
+        assert_eq!(
+            block["blockhash"],
+            "E8YDD3gXKBftB5DKgBaX9JHboUaurcVQTNzyeCgWZcZT"
+        );
+        assert_eq!(block["parentSlot"], 476473873);
+        let transactions =
+            block_transactions(&json!({"maxSupportedTransactionVersion": 1}), block).unwrap();
+        assert_eq!(transactions.len(), 207);
+        for (version, count) in [(json!("legacy"), 62), (json!(0), 66), (json!(1), 79)] {
+            assert_eq!(
+                transactions
+                    .iter()
+                    .filter(|tx| tx["version"] == version)
+                    .count(),
+                count
+            );
+        }
+        let mut legacy = transactions
+            .iter()
+            .find(|tx| tx["version"] == "legacy")
+            .unwrap()
+            .clone();
+        legacy.as_object_mut().unwrap().remove("version");
+        let old_block = json!({"transactions": [legacy]});
+        assert_eq!(block_transactions(&json!({}), &old_block).unwrap().len(), 1);
+        for version in [0, 2] {
+            assert_eq!(
+                block_transactions(&json!({"maxSupportedTransactionVersion": version}), block)
+                    .unwrap_err()
+                    .0,
+                "HISTORY_TRANSACTION_VERSION"
+            );
+        }
+    }
+}
+
+fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Value]> {
+    let tx = block["transactions"]
+        .as_array()
+        .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?;
+    let advertised = options
+        .get("maxSupportedTransactionVersion")
+        .map_or(Some(0), Value::as_u64)
+        .filter(|n| *n <= MAX_HISTORY_TRANSACTION_VERSION)
+        .ok_or_else(|| err("HISTORY_TRANSACTION_VERSION"))?;
+    if tx.len() > 4096
+        || tx.iter().any(|t| {
+            !t["meta"].is_object()
+                || !t["transaction"].is_object()
+                || t["meta"].get("err").is_none()
+                || t["meta"]["fee"].as_u64().is_none()
+                || !t["transaction"]["message"].is_object()
+                || t["transaction"]["signatures"].as_array().is_none_or(|s| {
+                    s.is_empty()
+                        || s.iter().any(|v| {
+                            v.as_str().is_none_or(|s| {
+                                !bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 64)
+                            })
+                        })
+                })
+        })
+    {
+        return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
+    }
+    if tx
+        .iter()
+        .any(|t| !supported_transaction_version(t, advertised))
+    {
+        return Err(err("HISTORY_TRANSACTION_VERSION"));
+    }
+    Ok(tx)
+}
+
 fn value(r: &RpcReceipt) -> Result<Value> {
     let v: Value = serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?;
     if v["jsonrpc"] != "2.0" || v["id"] != 1 || !v["error"].is_null() || v["result"].is_null() {
@@ -175,33 +273,10 @@ pub(crate) fn validate_page(
                         return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
                     }
                 } else {
-                    let tx = v["transactions"]
-                        .as_array()
-                        .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?;
-                    if slot < p.from
-                        || slot > p.to
-                        || r.params[1]["transactionDetails"] != "full"
-                        || tx.len() > 4096
-                        || tx.iter().any(|t| {
-                            !t["meta"].is_object()
-                                || !t["transaction"].is_object()
-                                || t["meta"].get("err").is_none()
-                                || t["meta"]["fee"].as_u64().is_none()
-                                || !t["transaction"]["message"].is_object()
-                                || t["transaction"]["signatures"].as_array().is_none_or(|s| {
-                                    s.is_empty()
-                                        || s.iter().any(|v| {
-                                            v.as_str().is_none_or(|s| {
-                                                !bs58::decode(s)
-                                                    .into_vec()
-                                                    .is_ok_and(|b| b.len() == 64)
-                                            })
-                                        })
-                                })
-                        })
-                    {
+                    if slot < p.from || slot > p.to || r.params[1]["transactionDetails"] != "full" {
                         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
                     }
+                    let tx = block_transactions(&r.params[1], &v)?;
                     if blocks
                         .insert(
                             slot,
@@ -210,7 +285,7 @@ pub(crate) fn validate_page(
                                 hash: h,
                                 parent_slot: parent,
                                 parent_hash: previous,
-                                transactions: v["transactions"].clone(),
+                                transactions: Value::Array(tx.to_vec()),
                             },
                         )
                         .is_some()
@@ -322,6 +397,9 @@ impl PublicSource {
             .send()
             .await
             .map_err(|_| err("HISTORY_SOURCE_UNREACHABLE"))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(err("HISTORY_HTTP_RATE_LIMIT"));
+        }
         if !response.status().is_success() {
             return Err(err("HISTORY_HTTP_STATUS"));
         }
@@ -391,7 +469,10 @@ impl PublicSource {
                 return Err(err("HISTORY_ENUMERATION"));
             }
             last = Some(slot);
-            let b=self.call("getBlock",json!([slot,{"encoding":"json","transactionDetails":"full","rewards":false,"commitment":"finalized","maxSupportedTransactionVersion":0}])).await?;
+            let b = self.call("getBlock", json!([slot, {
+                "encoding":"json", "transactionDetails":"full", "rewards":false,
+                "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
+            }])).await?;
             let (hash, parent_slot, parent_hash) = header(slot, &b, xone_observability::now_ms())?;
             produced.push(HistoryBlock {
                 slot,

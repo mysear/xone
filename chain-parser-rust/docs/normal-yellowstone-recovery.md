@@ -64,6 +64,22 @@ the baseline record. The WAL retains raw responses already recorded during
 earlier attempts.
 Keep the same batch size when replaying that capture from the source WAL.
 
+## Finalized RPC history
+
+The history worker requests full transaction JSON with
+`maxSupportedTransactionVersion: 1`. It retains the version, original response,
+transaction metadata and inline v1 resource configuration. Legacy and v0
+records remain supported. A full response that exceeds the advertised version
+or omits the v1 configuration fails validation.
+
+When a page hits the response or storage budget, reaches the source deadline,
+or receives HTTP 429, the queue retries the same starting slot with half the
+failed width, down to one slot. The narrower width survives a restart. A failed
+attempt leaves the coverage cursor at its existing slot, including a single
+oversized slot. The same lease, source, finalized head, and global history quotas
+apply to all page widths. Stored transaction evidence carries
+`historical_accounts_complete: false`.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing

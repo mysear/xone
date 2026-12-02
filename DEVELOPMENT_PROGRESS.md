@@ -6837,6 +6837,14 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
   --fallback-endpoint https://api.mainnet-beta.solana.com
 ```
 
+## Solana 主网 v1 历史交易与分页重试（2026-12-02，P0-1）
+
+Solana 官方 RPC、PublicNode 和 Tatum 对 finalized slot `476473874` 的 `getBlock` 在请求上限为 v0 时均返回 `-32015`，声明支持 v1 后三份交易明细逐项一致。区块哈希 `E8YDD3gXKBftB5DKgBaX9JHboUaurcVQTNzyeCgWZcZT`，包含 62 笔 legacy、66 笔 v0 和 79 笔 v1。历史读取现请求版本上限 1，并保留原响应、交易版本及 v1 的 `transactionConfig`。固定块测试直接读取公开原始响应，并验证 v0 上限和未知版本被拒绝。 [固定块夹具](chain-parser-rust/test/fixtures/solana/mainnet-get-block-v1-476473874.json.gz) · [Solana RPC JSON 规范](https://solana.com/developers/docs/rpc/json-structures)
+
+历史分页遇到响应字节上限、存储页上限、读取截止时间或 HTTP 429 时，从同一起始 slot 以半页重试，最小一块。重启后保留缩窄后的页宽，失败页保留原游标，累计历史配额及 finalized 头校验继续生效。受控常规服务收到 429 后将请求 `1–99` 缩至 `1–49` 并提交，在线快照引用保持一致。库与历史队列、运行时共 85 项通过，另有 3 项依赖 PostgreSQL 与 Kafka 的现有测试按默认配置跳过。此范围为 finalized RPC 交易及 meta，主网原生历史 Bank 仍待验收。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+PublicNode 和 QuickNode 的两次常规主网试跑在读取截止及存储预算触发后分别将页宽缩至 `4→2` 和 `5→2`，均提交 `476477431–476477432`。在线基线继续发布到 `476477807` 和 `476478066`。关闭进程后重开各自 RocksDB，两页各保留 9 个请求响应，两个区块哈希、父块引用、520 笔交易的签名顺序、消息和版本一致，其中 263 笔为 v1。`476477432` 的两笔 `meta.logMessages` 在 PublicNode 被截短，Solana 官方 RPC 重查与 QuickNode 一致。原始证据保留各自来源的字段和日志。 [Solana 交易版本说明](https://solana.com/developers/docs/core/transactions/versioned-transactions)
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

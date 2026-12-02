@@ -121,6 +121,8 @@ pub struct HistoryJob {
     pub from: u64,
     pub to: u64,
     pub next: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_slots: Option<u64>,
     pub phase: HistoryPhase,
     pub attempt: u64,
     pub lease_until_ms: u64,
@@ -128,6 +130,12 @@ pub struct HistoryJob {
     pub last_error: String,
     pub claim_head: Option<HistoryHead>,
     pub bound_head: HistoryHead,
+}
+impl HistoryJob {
+    fn claim_end(&self, from: u64, limit: u64) -> u64 {
+        let width = self.page_slots.unwrap_or(limit).min(limit);
+        self.to.min(from.saturating_add(width - 1))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryClaim {
@@ -276,6 +284,9 @@ fn validate_state(state: &State) -> Result<()> {
             || job.to >= state.head.slot
             || job.to >= job.bound_head.slot
             || job.bound_head.slot > state.head.slot
+            || job
+                .page_slots
+                .is_some_and(|width| !(1..=128).contains(&width))
             || job
                 .next
                 .is_some_and(|next| !(job.from..=job.to).contains(&next))
@@ -426,6 +437,7 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
                     from,
                     to,
                     next: Some(from),
+                    page_slots: None,
                     phase: HistoryPhase::Pending,
                     attempt: 0,
                     lease_until_ms: 0,
@@ -847,9 +859,7 @@ impl HistoryQueue {
             dataset: s.dataset.clone(),
             canonical_revision: s.canonical_revision,
             from,
-            to: j
-                .to
-                .min(from.saturating_add(self.registration.limits.page_slots - 1)),
+            to: j.claim_end(from, self.registration.limits.page_slots),
             head: j.bound_head.clone(),
         };
         save(&mut db, &s, &self.registration.limits)?;
@@ -881,11 +891,7 @@ impl HistoryQueue {
             || j.lease_until_ms != c.lease_until_ms
             || now.max(xone_observability::now_ms()) >= j.lease_until_ms
             || j.next != Some(c.from)
-            || c.to
-                != j.to.min(
-                    c.from
-                        .saturating_add(self.registration.limits.page_slots - 1),
-                )
+            || c.to != j.claim_end(c.from, self.registration.limits.page_slots)
             || j.claim_head.as_ref() != Some(&c.head)
         {
             return Err(err("HISTORY_STALE_CLAIM"));
@@ -912,6 +918,18 @@ impl HistoryQueue {
         j.phase = HistoryPhase::Backoff;
         j.lease_until_ms = 0;
         j.claim_head = None;
+        let width = c.to - c.from + 1;
+        if width > 1
+            && matches!(
+                reason,
+                "HISTORY_RESPONSE_BUDGET"
+                    | "HISTORY_PAGE_BUDGET"
+                    | "HISTORY_SOURCE_DEADLINE"
+                    | "HISTORY_HTTP_RATE_LIMIT"
+            )
+        {
+            j.page_slots = Some(width / 2);
+        }
         j.due_ms = now.saturating_add(
             self.registration
                 .limits
@@ -935,12 +953,14 @@ impl HistoryQueue {
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
         crate::history_runtime::validate_page(c, &page, &self.registration.limits, now)?;
+        let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
         self.valid(&db, &mut s, c, now)?;
-        let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
-        if bytes.len() > self.registration.limits.max_batch_bytes
-            || s.records >= self.registration.limits.max_records
+        if bytes.len() > self.registration.limits.max_batch_bytes {
+            return Err(err("HISTORY_PAGE_BUDGET"));
+        }
+        if s.records >= self.registration.limits.max_records
             || s.bytes
                 .checked_add(bytes.len() as u64)
                 .is_none_or(|n| n > self.registration.limits.max_history_bytes)
@@ -1023,6 +1043,7 @@ mod state_tests {
                 from: 1,
                 to: 2,
                 next: Some(1),
+                page_slots: None,
                 phase: HistoryPhase::Pending,
                 attempt: 0,
                 lease_until_ms: 0,

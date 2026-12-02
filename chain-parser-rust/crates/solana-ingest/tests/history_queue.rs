@@ -170,6 +170,85 @@ fn empty_page(c: &HistoryClaim) -> HistoryPage {
         ],
     }
 }
+
+#[test]
+fn history_budget_retries_narrow_only_the_claim_and_restore_after_reopen() {
+    let limits = HistoryLimits {
+        page_slots: 16,
+        ..HistoryLimits::default()
+    };
+    let (path, db, q) = fixture(limits.clone());
+    baseline(
+        &db,
+        1,
+        1,
+        "scope",
+        32,
+        vec![xone_domain::Gap {
+            from: 1,
+            to: 25,
+            reason: "gap".into(),
+        }],
+    );
+    let now = xone_observability::now_ms();
+    let full = q.claim(now).unwrap().unwrap();
+    assert_eq!((full.from, full.to), (1, 16));
+    q.retry(&full, now, "HISTORY_GENESIS_MISMATCH").unwrap();
+    let due = q.status().unwrap().jobs[0].due_ms;
+    let full = q.claim(due).unwrap().unwrap();
+    assert_eq!((full.from, full.to), (1, 16));
+    q.retry(&full, due, "HISTORY_HTTP_RATE_LIMIT").unwrap();
+    let due = q.status().unwrap().jobs[0].due_ms;
+    assert!(q.renew(&full, due).is_err());
+    drop(q);
+    drop(db);
+
+    let db = Arc::new(Mutex::new(
+        Store::open(&path, "chain-parser-rust", 1).unwrap(),
+    ));
+    let q = HistoryQueue::open(
+        db.clone(),
+        HistoryRegistration::new(
+            "solana:localnet",
+            "localnet",
+            "http://127.0.0.1:1",
+            true,
+            limits,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut now = due;
+    for (expected_to, reason) in [
+        (8, "HISTORY_RESPONSE_BUDGET"),
+        (4, "HISTORY_PAGE_BUDGET"),
+        (2, "HISTORY_SOURCE_DEADLINE"),
+    ] {
+        let claim = q.claim(now).unwrap().unwrap();
+        assert_eq!(
+            (claim.from, claim.to, claim.head.slot),
+            (1, expected_to, 32)
+        );
+        q.retry(&claim, now, reason).unwrap();
+        now = q.status().unwrap().jobs[0].due_ms;
+    }
+    let claim = q.claim(now).unwrap().unwrap();
+    assert_eq!((claim.from, claim.to), (1, 1));
+    q.retry(&claim, now, "HISTORY_RESPONSE_BUDGET").unwrap();
+    let status = q.status().unwrap();
+    assert_eq!(status.records, 0);
+    assert_eq!(status.jobs[0].next, Some(1));
+    let claim = q.claim(status.jobs[0].due_ms).unwrap().unwrap();
+    assert_eq!((claim.from, claim.to), (1, 1));
+    q.complete(&claim, empty_page(&claim), status.jobs[0].due_ms)
+        .unwrap();
+    let next = q.claim(status.jobs[0].due_ms).unwrap().unwrap();
+    assert_eq!((next.from, next.to), (2, 2));
+    drop(q);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn restart_cursor_lease_cancel_and_renew_are_persistent_and_fenced() {
     let (path, db, q) = fixture(HistoryLimits {
