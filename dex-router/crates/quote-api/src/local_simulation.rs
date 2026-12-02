@@ -3251,17 +3251,28 @@ mod tests {
 
     #[tokio::test]
     async fn historical_op_build_discloses_a_template_fee_reserve() {
-        historical_op_fixture(None).await;
+        historical_op_fixture(None, None).await;
     }
 
     #[tokio::test]
     #[ignore = "requires a built dex-router simulation worker"]
     async fn signed_op_comparison_uses_actual_execution_and_rollup_fees() {
         let worker = PathBuf::from(std::env::var("XONE_OP_COMPARISON_WORKER").unwrap());
-        historical_op_fixture(Some(worker)).await;
+        historical_op_fixture(Some(worker), None).await;
     }
 
-    async fn historical_op_fixture(worker: Option<PathBuf>) {
+    #[tokio::test]
+    #[ignore = "requires a built dex-router worker and the original Router02 comparison bank"]
+    async fn signed_op_comparison_can_reverse_gross_ranking_across_paths() {
+        let worker = PathBuf::from(std::env::var("XONE_OP_COMPARISON_WORKER").unwrap());
+        let source = std::env::var("XONE_OP_ROUTE_COMPARISON_BANK").unwrap();
+        let bank: Value = serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+        assert_eq!(bank["authority"], "LOCAL_ORIGINAL_ROUTER_ROUTE_COMPARISON");
+        assert_eq!(bank["passed"], true);
+        historical_op_fixture(Some(worker), Some(bank)).await;
+    }
+
+    async fn historical_op_fixture(worker: Option<PathBuf>, route_bank: Option<Value>) {
         use axum::{
             body::Body,
             http::{Request, StatusCode},
@@ -3273,7 +3284,33 @@ mod tests {
             signing_message, PriceAnchor, PriceBook, PriceObservation, PriceSignature, SignedPrice,
         };
 
-        let (bound, mut pools, rpc, original) = super::execution_source::fixture();
+        let (bound, mut pools, rpc, mut original) = super::execution_source::fixture();
+        let mut context = bound.plan.context.clone();
+        let mut reference = bound.plan.snapshot.clone();
+        let mut executor = bound.executor.clone();
+        let mut genesis_hash = rpc.genesis_hash;
+        let mut sell_amount = bound.plan.allocation.sell_amount.clone();
+        let mut buy_amount = bound.plan.allocation.gross_buy_amount.clone();
+        if let Some(routes) = &route_bank {
+            let bank = &routes["executionBank"];
+            let binding = &routes["binding"];
+            let first = &bank["runs"][0];
+            let header = &bank["state_anchor"];
+            original = json!({"state_anchor":header,"execution_environment":first["execution_environment"],
+                "accounts":bank["accounts"],"transaction_context":first["transaction_context"]});
+            pools = serde_json::from_value(binding["pools"].clone()).unwrap();
+            executor = serde_json::from_value(binding["executor"]["router"].clone()).unwrap();
+            context.caller = binding["caller"].as_str().unwrap().into();
+            context.recipient = binding["recipient"].as_str().unwrap().into();
+            context.sell_token = routes["references"][0]["path"][0].as_str().unwrap().into();
+            context.buy_token = routes["references"][0]["path"][1].as_str().unwrap().into();
+            genesis_hash = header["genesis_hash"].as_str().unwrap().into();
+            reference.block.number_or_slot = header["block_number"].as_u64().unwrap();
+            reference.block.hash = header["block_hash"].as_str().unwrap().into();
+            reference.block.parent_hash = header["parent_hash"].as_str().unwrap().into();
+            sell_amount = routes["amount"].as_str().unwrap().parse().unwrap();
+            buy_amount = sell_amount.clone();
+        }
         let mut anchor = original["state_anchor"].clone();
         let mut environment = original["execution_environment"].clone();
         let mut transaction_context = original["transaction_context"].clone();
@@ -3307,25 +3344,19 @@ mod tests {
         }
         let storage_word = |value: u64| format!("0x{value:064x}");
         let mut accounts = original["accounts"].as_array().unwrap().clone();
-        let pair = accounts
-            .iter_mut()
-            .find(|account| account["address"] == pools[0].pool_id)
-            .unwrap();
-        let slot8 = pair["storage"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|entry| entry["slot"] == storage_word(8))
-            .unwrap()["value"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        pair["storage"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|entry| entry["slot"] == storage_word(8))
-            .unwrap()["value"] = format!("0x{timestamp:08x}{}", &slot8[10..]).into();
+        for pool in &pools {
+            let pair = accounts
+                .iter_mut()
+                .find(|account| account["address"] == pool.pool_id)
+                .unwrap();
+            let reserve = &mut pair["storage"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["slot"] == storage_word(8))
+                .unwrap()["value"];
+            *reserve = format!("0x{timestamp:08x}{}", &reserve.as_str().unwrap()[10..]).into();
+        }
         let op_accounts = [
             (
                 "15",
@@ -3347,7 +3378,7 @@ mod tests {
         }
         let state = json!({"schema_version":1,"fixture":{"schema_version":1,"state_anchor":anchor,
             "execution_environment":environment,"accounts":accounts,"block_hashes":[]},
-            "executor":rpc.executor,"transaction_context":transaction_context,
+            "executor":executor,"transaction_context":transaction_context,
             "op_attributes_calldata":format!("0x{}",hex::encode(&attributes))});
         let temporary = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(temporary.path(), serde_json::to_vec(&state).unwrap()).unwrap();
@@ -3365,8 +3396,8 @@ mod tests {
         let policy = PricePolicy {
             source_id: "historical-op-fee-reserve-fixture".into(),
             chain_key: chain.into(),
-            genesis_hash: rpc.genesis_hash.clone(),
-            token: bound.plan.context.buy_token.clone(),
+            genesis_hash: genesis_hash.clone(),
+            token: context.buy_token.clone(),
             signers: signers
                 .iter()
                 .map(|(id, signer)| ((*id).into(), hex::encode(signer.public_key())))
@@ -3382,7 +3413,7 @@ mod tests {
             policy_hash: policy.identity().unwrap(),
             anchor: PriceAnchor {
                 chain_key: chain.into(),
-                genesis_hash: rpc.genesis_hash.clone(),
+                genesis_hash: genesis_hash.clone(),
                 block_number: anchor["block_number"].as_u64().unwrap(),
                 block_hash: anchor["block_hash"].as_str().unwrap().into(),
                 parent_hash: anchor["parent_hash"].as_str().unwrap().into(),
@@ -3396,7 +3427,7 @@ mod tests {
             market_feed: None,
         };
         let sell_policy = PricePolicy {
-            token: bound.plan.context.sell_token.clone(),
+            token: context.sell_token.clone(),
             ..policy.clone()
         };
         let authorize = |observation: PriceObservation| {
@@ -3428,9 +3459,9 @@ mod tests {
         config.token = "historical-op-fee-reserve-test-token".into();
         config.config.chains.truncate(1);
         config.config.chains[0].key = chain.into();
-        config.config.chains[0].genesis_hash = rpc.genesis_hash;
+        config.config.chains[0].genesis_hash = genesis_hash;
         config.config.routing.max_state_age_ms = 315_360_000_000;
-        config.config.routing.max_splits = 2;
+        config.config.routing.max_splits = if route_bank.is_some() { 1 } else { 2 };
         if worker.is_some() {
             config.config.routing.quote_ttl_ms = 60_000;
             config.config.simulation.timeout_ms = 20_000;
@@ -3439,7 +3470,7 @@ mod tests {
         simulation.backend = "revm-fixture".into();
         simulation.rpc_url.clear();
         simulation.state_file = temporary.path().to_str().unwrap().into();
-        simulation.allowed_targets = vec![bound.executor.target.clone()];
+        simulation.allowed_targets = vec![executor.target.clone()];
         simulation.max_state_bytes = 8 << 20;
         simulation.max_instructions = 2_000_000;
         simulation.max_memory_bytes = 16 << 20;
@@ -3459,9 +3490,9 @@ mod tests {
             backend.worker_sha256 = executable_sha256(&path).unwrap();
             backend.worker_path = path;
         }
-        let mut reference = bound.plan.snapshot.clone();
         reference.block.chain_key = chain.into();
         reference.block.timestamp_ms = timestamp * 1000;
+        reference.scope_hash = xone_domain::scope_hash(&pools).unwrap();
         api.replica
             .install_baseline(xone_domain::Snapshot {
                 reference,
@@ -3470,17 +3501,16 @@ mod tests {
                 history_gaps: vec![],
             })
             .unwrap();
-        let context = bound.plan.context;
         let common = json!({"chainKey":chain,"sellToken":context.sell_token,"buyToken":context.buy_token,
             "caller":context.caller,"recipient":context.recipient,"slippageBps":50,"verification":"FAST"});
         let mut exact_in = common.clone();
         exact_in["kind"] = "EXACT_IN".into();
-        exact_in["sellAmount"] = json!(bound.plan.allocation.sell_amount);
+        exact_in["sellAmount"] = json!(sell_amount);
         let mut exact_out = common;
         exact_out["kind"] = "EXACT_OUT".into();
-        exact_out["buyAmount"] = json!(bound.plan.allocation.gross_buy_amount);
-        exact_out["maxSellAmount"] =
-            json!(Amount::checked(&bound.plan.allocation.sell_amount.0 * 2u8).unwrap());
+        exact_out["buyAmount"] = json!(buy_amount);
+        exact_out["maxSellAmount"] = json!(Amount::checked(&sell_amount.0 * 2u8).unwrap());
+        let expected_plans = if route_bank.is_some() { 2 } else { 1 };
         for quote in [
             api.quote(serde_json::from_value(exact_in.clone()).unwrap())
                 .await
@@ -3518,12 +3548,12 @@ mod tests {
             assert_eq!(ranking["simulationAttempts"], 0);
             assert_eq!(
                 ranking["unavailableReasons"],
-                json!({"OP_SIGNED_ENVELOPE_REQUIRED":1})
+                json!({"OP_SIGNED_ENVELOPE_REQUIRED":expected_plans})
             );
             let reserves = &ranking["preSignatureFeeReserves"];
             assert_eq!(reserves["quoteViewId"], quote["quoteViewId"]);
             assert_eq!(reserves["maxPlans"], max_plans);
-            assert_eq!(reserves["attemptedPlans"], 1);
+            assert_eq!(reserves["attemptedPlans"], expected_plans);
             assert_eq!(reserves["budgetExhausted"], false);
             assert_eq!(reserves["unavailableReasons"], json!({}));
             assert_eq!(
@@ -3582,7 +3612,7 @@ mod tests {
             assert!(built["completeChainFeeNative"].is_null());
         }
         if run_worker {
-            signed_op_compare_roundtrip(&api, exact_in, exact_out).await;
+            signed_op_compare_roundtrip(&api, exact_in, exact_out, route_bank.as_ref()).await;
         }
         let mut cached = api.cache.lock().unwrap().values().next().unwrap().clone();
         cached.response["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"]
@@ -3600,7 +3630,12 @@ mod tests {
         assert_eq!(failure.code, "OP_FEE_RESERVE_BINDING_MISMATCH");
     }
 
-    async fn signed_op_compare_roundtrip(api: &crate::Api, exact_in: Value, exact_out: Value) {
+    async fn signed_op_compare_roundtrip(
+        api: &crate::Api,
+        exact_in: Value,
+        exact_out: Value,
+        route_bank: Option<&Value>,
+    ) {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
 
@@ -3625,17 +3660,44 @@ mod tests {
             (status, serde_json::from_slice(&bytes).unwrap())
         }
         let mut prior_mode = None;
-        for (path, request, field, exact_out) in [
+        for (path, mut request, field, exact_out) in [
             ("/v1/quote", exact_in, "buyTokenFee", false),
             ("/v1/quote-exact-out", exact_out, "sellTokenFee", true),
         ] {
+            if route_bank.is_some() {
+                request["constraints"] = json!({"maxHops":2});
+            }
             let (status, primary) = post(api, path, request.clone()).await;
             assert_eq!(status, 200, "{primary}");
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+            if route_bank.is_none() {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
             let mut alternate_request = request;
             alternate_request["constraints"] = json!({"maxHops":1});
             let (status, alternate) = post(api, path, alternate_request).await;
             assert_eq!(status, 200, "{alternate}");
+            if let Some(bank) = route_bank {
+                let direct = usize::from(exact_out) * 2;
+                let oracle = &bank["references"];
+                let amounts = if exact_out {
+                    ("requiredSellAmount", "input")
+                } else {
+                    ("grossBuyAmount", "output")
+                };
+                for (quote, expected) in [
+                    (&primary, &oracle[direct + 1]),
+                    (&alternate, &oracle[direct]),
+                ] {
+                    let route = &quote["routes"][0];
+                    let tokens = if exact_out {
+                        &route["tokens"]
+                    } else {
+                        &route["path"]["tokens"]
+                    };
+                    assert_eq!(tokens, &expected["path"]);
+                    assert_eq!(quote[amounts.0], expected[amounts.1]);
+                }
+            }
             let ids = [
                 primary["quoteId"].as_str().unwrap(),
                 alternate["quoteId"].as_str().unwrap(),
@@ -3653,7 +3715,10 @@ mod tests {
             for (index, id) in ids.iter().enumerate() {
                 let (status, built) = post(api, &format!("/v1/quotes/{id}/build"), json!({})).await;
                 assert_eq!(status, 200, "{built}");
-                let signed = sign_legacy_op_fixture(&built["rpcTransaction"], index == 1);
+                let signed = sign_legacy_op_fixture(
+                    &built["rpcTransaction"],
+                    index == 1 && route_bank.is_none(),
+                );
                 let wire = hex::decode(&signed["signedWire"].as_str().unwrap()[2..]).unwrap();
                 let data_gas: u128 = wire.iter().map(|b| if *b == 0 { 4 } else { 16 }).sum();
                 let expected_l1 = (data_gas + 188) * 30_000_000_000 * 684_000 / 1_000_000;
@@ -3678,6 +3743,12 @@ mod tests {
                     outcome["costs"]["payerNetNativeDebit"],
                     (gas * gas_price + expected_l1).to_string()
                 );
+                if let Some(bank) = route_bank {
+                    let reference = &bank["references"][usize::from(exact_out) * 2 + 1 - index];
+                    let measured = &outcome["costs"]["transactionEconomics"];
+                    assert_eq!(measured["actualInput"], reference["input"]);
+                    assert_eq!(measured["actualOutput"], reference["output"]);
+                }
                 outcomes.push(outcome);
             }
             let (status, ranked) = post(api, &comparison, body.clone()).await;
@@ -3685,6 +3756,17 @@ mod tests {
             assert_eq!(ranked["preferredQuoteId"], ids[1]);
             let rows = ranked["candidates"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
+            if route_bank.is_some() {
+                let amount = |row: &Value, field: &str| {
+                    row[field].as_str().unwrap().parse::<u128>().unwrap()
+                };
+                assert!(amount(&rows[0], "feeAtoms") > amount(&rows[1], "feeAtoms"));
+                if exact_out {
+                    assert!(amount(&rows[0], "input") < amount(&rows[1], "input"));
+                } else {
+                    assert!(amount(&rows[0], "output") > amount(&rows[1], "output"));
+                }
+            }
             for (row, measured) in rows.iter().zip(outcomes.iter()) {
                 assert_eq!(
                     row["transactionHash"],

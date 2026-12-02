@@ -17,7 +17,7 @@ function original(name) {
   assert.equal(hash(bytes), pins.find(p => p.path === file).sha256);
   return JSON.parse(bytes);
 }
-async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag) {
+async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag, opRouteComparison) {
   assert.equal(solc.version(), '0.8.26+commit.8a97fa7a.Emscripten.clang');
   const sources = {'OrderedV2Split.sol': {content: src}};
   const contract = sharedDag ? 'SharedV2Dag' : sharedPrefix ? 'SharedV2Prefix' : shared ? 'SharedV2Suffix' : 'OrderedV2Split';
@@ -52,7 +52,10 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
   for (const [i,j] of pairsToDeploy) {
     await mined(factory.createPair(tokens[i].address,tokens[j].address));
     const p = new ethers.Contract(await factory.getPair(tokens[i].address,tokens[j].address),pair.abi,signer);
-    for (const t of [tokens[i],tokens[j]]) await mined(t.transfer(p.address,unit('10000')));
+    for (const t of [tokens[i],tokens[j]]) {
+      const reserve = opRouteComparison && i === 0 && j === 2 && t === tokens[2] ? '9960' : '10000';
+      await mined(t.transfer(p.address,unit(reserve)));
+    }
     await mined(p.mint(caller)); pairs.push(p);
   }
   const [sell, buy] = sharedPrefix ? [tokens[3], tokens[0]] : [tokens[0], tokens.at(-1)];
@@ -95,6 +98,34 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
   const bank = captureBank ? await splitBank(provider,base,{
     caller,recipient,batch,router,factory,weth,tokens,pairs,shared:shared || sharedPrefix || sharedDag,ordered
   }) : null;
+  if (opRouteComparison) {
+    const amount = unit('0.01');
+    const direct = [tokens[0].address, tokens[2].address];
+    const twoHops = [tokens[0].address, tokens[1].address, tokens[2].address];
+    const references = [];
+    for (const exactOut of [false, true]) {
+      for (const route of [direct, twoHops]) {
+        await restore();
+        const [input, output] = exactOut
+          ? [(await router.getAmountsIn(amount, route, at))[0], amount]
+          : [amount, (await router.getAmountsOut(amount, route, at)).at(-1)];
+        const inputBefore = await tokens[0].balanceOf(caller, at);
+        const outputBefore = await tokens[2].balanceOf(recipient, at);
+        const fees = {gasLimit: 7_000_000, gasPrice: 2_000_000_000};
+        const receipt = await mined(exactOut
+          ? router.swapTokensForExactTokens(output, input, route, recipient, deadline, fees)
+          : router.swapExactTokensForTokens(input, output, route, recipient, deadline, fees));
+        assert.equal(inputBefore.sub(await tokens[0].balanceOf(caller)).toString(), input.toString());
+        assert.equal((await tokens[2].balanceOf(recipient)).sub(outputBefore).toString(), output.toString());
+        await bank.record(receipt);
+        references.push({exactOut, path:route.map(lower), input:input.toString(), output:output.toString()});
+      }
+    }
+    assert.ok(BigInt(references[1].output) > BigInt(references[0].output));
+    assert.ok(BigInt(references[3].input) < BigInt(references[2].input));
+    return {authority:'LOCAL_ORIGINAL_ROUTER_ROUTE_COMPARISON', binding, executionBank:bank.result,
+      references, amount:amount.toString()};
+  }
   if (sharedDag) {
     const address = i => tokens[i].address;
     const callerBalances = () => Promise.all(tokens.map(async token => String(await token.balanceOf(caller))));
@@ -531,7 +562,8 @@ async function splitBank(provider,base,{caller,recipient,batch,router,factory,we
     const tx=await provider.getTransaction(receipt.transactionHash);
     const post=await accounts(Number(h.number));
     result.runs.push({execution_environment:{chain_id:tx.chainId,fork:'shanghai',block_number:Number(h.number),block_hash:h.hash,parent_hash:h.parentHash,timestamp:Number(h.timestamp),coinbase:lower(h.miner),gas_limit:Number(h.gasLimit),base_fee:String(BigInt(h.baseFeePerGas)),prevrandao:h.mixHash},
-      transaction_context:{nonce:tx.nonce,gas_limit:tx.gasLimit.toNumber(),gas_price:String(tx.maxFeePerGas),max_priority_fee_per_gas:String(tx.maxPriorityFeePerGas),chain_id:tx.chainId},
+      transaction_context:{nonce:tx.nonce,gas_limit:tx.gasLimit.toNumber(),gas_price:String(tx.maxFeePerGas ?? tx.gasPrice),
+        max_priority_fee_per_gas:tx.maxPriorityFeePerGas == null ? null : String(tx.maxPriorityFeePerGas),chain_id:tx.chainId},
       from:lower(tx.from),to:lower(tx.to),data:tx.data,value:String(tx.value),status:receipt.status,gasUsed:String(receipt.gasUsed),effectiveGasPrice:String(receipt.effectiveGasPrice),
       logs:receipt.logs.map(l=>({address:lower(l.address),topics:l.topics,data:l.data})),post_accounts:post});
   }
@@ -546,11 +578,15 @@ async function main() {
   const sharedPrefixBank = ['--shared-prefix-bank', '--compare-prefix'].includes(process.argv[3]);
   const sharedPrefix = sharedPrefixBank || process.argv[3] === '--shared-prefix';
   const sharedDag = ['--shared-dag-bank', '--compare-dag'].includes(process.argv[3]);
-  const transport=ganache.provider({logging:{quiet:true},wallet:wrapped ? {deterministic:true,defaultBalance:100000} : {deterministic:true},chain:{hardfork:'shanghai',time:new Date('2026-11-17Z')},miner:{timestampIncrement:1}});
+  const opRouteComparison = process.argv[3] === '--op-route-comparison-bank';
+  const wallet = opRouteComparison
+    ? {accounts:[1,2].map(key => ({secretKey:`0x${key.toString(16).padStart(64,'0')}`,balance:ethers.utils.parseEther('1000').toHexString()}))}
+    : wrapped ? {deterministic:true,defaultBalance:100000} : {deterministic:true};
+  const transport=ganache.provider({logging:{quiet:true},wallet,chain:{hardfork:'shanghai',time:new Date('2026-11-17Z')},miner:{timestampIncrement:1}});
   try {
-    const captureBank=wrapped || sharedExactOut || compareShared || sharedPrefixBank || sharedDag || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
-    const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix,sharedDag);
-    if (!wrapped && !shared && !sharedPrefix && !sharedDag) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
+    const captureBank=wrapped || sharedExactOut || compareShared || sharedPrefixBank || sharedDag || opRouteComparison || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
+    const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix,sharedDag,opRouteComparison);
+    if (!wrapped && !shared && !sharedPrefix && !sharedDag && !opRouteComparison) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
     report.passed = true;
     if (process.argv[2]) fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2)+'\n',{flag:'wx'});
     console.log(JSON.stringify(process.argv[2]?{...report,binding:undefined,executionBank:undefined}:report));
