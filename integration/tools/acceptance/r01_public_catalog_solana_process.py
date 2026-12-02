@@ -708,8 +708,13 @@ def live_rpc_switch(endpoint, enabled):
                     payload = response.read(response_limit + 1)
                     encoding = response.headers.get('Content-Encoding')
             except urllib.error.HTTPError as error:
+                retry_after = error.headers.get('Retry-After') if error.headers is not None else None
                 error.close()
-                self.send_error(error.code)
+                self.send_response(error.code)
+                if retry_after is not None and '\r' not in retry_after and '\n' not in retry_after:
+                    self.send_header('Retry-After', retry_after)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
                 return
             except (OSError, HTTPException):
                 self.send_error(502)

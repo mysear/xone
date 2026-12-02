@@ -389,6 +389,7 @@ struct PublicHistoryRpc {
     head_wave: tokio::sync::Barrier,
     boundary_wave: tokio::sync::Barrier,
     bound_head_reads: AtomicU64,
+    retry_after_responses: AtomicU64,
 }
 async fn public_history_rpc(
     axum::extract::State(s): axum::extract::State<std::sync::Arc<PublicHistoryRpc>>,
@@ -440,6 +441,17 @@ async fn public_history_rpc(
         "getBlocks" => {
             let from = body["params"][0].as_u64().unwrap();
             let to = body["params"][1].as_u64().unwrap();
+            if mode == 44
+                || (mode == 42 && s.retry_after_responses.fetch_add(1, Ordering::SeqCst) == 0)
+            {
+                return (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
+                );
+            }
+            if mode == 43 && from == 129 {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
             if mode == 23 && from == 129 {
                 s.pending
                     .subscribe()
@@ -468,7 +480,7 @@ async fn public_history_rpc(
                 json!([])
             } else if mode == 26 && to == 99 {
                 json!([99])
-            } else if matches!(mode, 8 | 21) || (mode == 23 && from < 98) {
+            } else if matches!(mode, 8 | 21) || (matches!(mode, 23 | 43) && from < 98) {
                 json!([98, 99, 100])
             } else {
                 json!((from.max(98)..=to).collect::<Vec<_>>())
@@ -477,7 +489,7 @@ async fn public_history_rpc(
         "getBlocksWithLimit" => {
             let slot = if mode == 8 {
                 150
-            } else if mode == 21 {
+            } else if matches!(mode, 21 | 43) {
                 129
             } else if mode == 31 && body["params"][0] == 99 {
                 100
@@ -564,7 +576,9 @@ async fn public_history_rpc(
                     0
                 } else if mode == 31 && slot == 100 {
                     98
-                } else if (mode == 8 && slot == 150) || (matches!(mode, 21 | 23) && slot == 129) {
+                } else if (mode == 8 && slot == 150)
+                    || (matches!(mode, 21 | 23 | 43) && slot == 129)
+                {
                     100
                 } else {
                     slot - 1
@@ -645,11 +659,25 @@ async fn history_rpc(
         head_wave: tokio::sync::Barrier::new(3),
         boundary_wave: tokio::sync::Barrier::new(if mode == 30 { 3 } else { 2 }),
         bound_head_reads: AtomicU64::new(0),
+        retry_after_responses: AtomicU64::new(0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new()
         .route("/", axum::routing::post(public_history_rpc))
+        .layer(axum::middleware::map_response(
+            move |mut response: axum::response::Response| async move {
+                if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS
+                    && matches!(mode, 42 | 44)
+                {
+                    let seconds = if mode == 42 { "2" } else { "30" };
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, seconds.parse().unwrap());
+                }
+                response
+            },
+        ))
         .with_state(state.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -1613,6 +1641,107 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     parser.close().await;
     http.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_delays_the_same_claim_without_shrinking_its_range() {
+    let (mut h, source, server) = setup(42).await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let state = wait_history(&url, |s| {
+        matches!(
+            s["queue"]["last_error"].as_str(),
+            Some("HISTORY_HTTP_RETRY_AFTER" | "HISTORY_HTTP_RATE_LIMIT")
+        )
+    })
+    .await;
+    assert_eq!(state["queue"]["last_error"], "HISTORY_HTTP_RETRY_AFTER");
+    assert!(state["queue"]["page_slots_hint"].is_null());
+    assert_eq!(state["queue"]["jobs"][0]["next"], 1);
+    let baseline_before: Value = baseline(&url).await.json().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(source.retry_after_responses.load(Ordering::SeqCst), 1);
+    let cooling = history_status(&url).await;
+    assert_eq!(cooling["queue"]["jobs"][0]["attempt"], 1);
+    let state = wait_history(&url, |s| s["queue"]["records"] == 1).await;
+    assert_eq!(state["queue"]["covered_ranges"][0]["to"], 99);
+    assert_eq!(state["queue"]["jobs"][0]["attempt"], 2);
+    let widths: Vec<_> = source
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] == "getBlocks")
+        .map(|r| {
+            [
+                r["params"][0].as_u64().unwrap(),
+                r["params"][1].as_u64().unwrap(),
+            ]
+        })
+        .collect();
+    assert_eq!(widths, [[1, 99], [1, 99]]);
+    let baseline_after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(baseline_before["reference"], baseline_after["reference"]);
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cooling_history_source_leaves_the_backup_its_full_read_deadline() {
+    let (mut h, primary, primary_task) = setup(44).await;
+    let (url, backup, backup_task) =
+        history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 43).await;
+    for source in [&primary, &backup] {
+        source.head.store(130, Ordering::SeqCst);
+    }
+    h.cfg.config.chains[0].rpc_urls.push(url);
+    h.cfg.config.journal.request_timeout_ms = 1600;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 130));
+    h.send_block(&c, 130, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let result = wait_history(&url, |s| s["queue"]["records"] == 2).await;
+    assert_eq!(result["queue"]["covered_ranges"][0]["from"], 1);
+    assert_eq!(result["queue"]["covered_ranges"][0]["to"], 129);
+    assert_eq!(result["queue"]["jobs"][0]["attempt"], 2);
+    let starts = |source: &PublicHistoryRpc| {
+        source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "getBlocks")
+            .map(|r| r["params"][0].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(&primary), [1]);
+    assert_eq!(starts(&backup), [1, 129]);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    primary_task.abort();
+    backup_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

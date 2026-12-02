@@ -12,6 +12,7 @@ import unittest
 import tempfile
 import threading
 from types import SimpleNamespace
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from unittest.mock import MagicMock
@@ -25,6 +26,23 @@ from test_r01_public_catalog_solana_bank import RECAPTURE, RecapturedBankTests
 
 
 class LiveRPCSwitchTests(unittest.TestCase):
+    def test_proxy_preserves_upstream_retry_after(self):
+        enabled = threading.Event()
+        enabled.set()
+        response = urllib.error.HTTPError('https://solana.invalid', 429, 'limited', {'Retry-After': '2'}, None)
+        with (patch.object(process.urllib.request, 'urlopen', side_effect=response),
+              process.live_rpc_switch('https://solana.invalid', enabled) as (url, _)):
+            address = urlsplit(url)
+            conn = HTTPConnection(address.hostname, address.port, timeout=3)
+            try:
+                conn.request('POST', '/', json.dumps({'method': 'getBlock'}))
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 429)
+                self.assertEqual(reply.getheader('Retry-After'), '2')
+                self.assertEqual(reply.read(), b'')
+            finally:
+                conn.close()
+
     def test_only_reads_are_forwarded_until_provider_is_disabled(self):
         enabled = threading.Event()
         enabled.set()
@@ -101,6 +119,23 @@ class LiveWALReplayTests(unittest.TestCase):
 
 
 class LiveHistoryTests(unittest.TestCase):
+    def test_witness_rate_limit_retries_only_within_the_lookup_deadline(self):
+        def limited(delay):
+            return urllib.error.HTTPError('https://witness.invalid', 429, 'limited', {'Retry-After': delay}, None)
+
+        reply = {'response': {'jsonrpc': '2.0', 'id': 1, 'result': ['witnessed']}}
+        with (patch.object(history, 'rpc_read', side_effect=[limited('4'), reply]) as read,
+              patch.object(history.time, 'sleep') as sleep):
+            self.assertEqual(history.read_witness('witness', 'getBlock', [100]), ['witnessed'])
+            self.assertEqual(read.call_count, 2)
+            sleep.assert_called_once_with(4)
+        with (patch.object(history, 'rpc_read', side_effect=limited('60')) as read,
+              patch.object(history.time, 'sleep') as sleep):
+            with self.assertRaises(urllib.error.HTTPError):
+                history.read_witness('witness', 'getBlock', [100])
+            read.assert_called_once()
+            sleep.assert_not_called()
+
     def test_dedicated_history_endpoint_cannot_witness_its_own_archive(self):
         with self.assertRaisesRegex(VerificationError, 'live-history-requires-independent-witness'):
             process.run_live_quote(

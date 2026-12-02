@@ -2533,6 +2533,7 @@ dependencies = [
  "curve25519-dalek",
  "flate2",
  "hex",
+ "httpdate",
  "prost",
  "reqwest",
  "rocksdb",

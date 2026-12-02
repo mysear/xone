@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::watch;
 use xone_config::ConfigSnapshot;
@@ -217,6 +217,7 @@ fn source_read_unavailable(error: &xone_domain::Error) -> bool {
         error.0.as_str(),
         "HISTORY_SOURCE_UNREACHABLE"
             | "HISTORY_HTTP_RATE_LIMIT"
+            | "HISTORY_HTTP_RETRY_AFTER"
             | "HISTORY_HTTP_STATUS"
             | "HISTORY_RPC_UNAVAILABLE"
     )
@@ -704,6 +705,59 @@ pub(crate) fn skipped_ranges(from: u64, to: u64, produced: &[u64]) -> Vec<xone_d
 struct HistorySource {
     url: String,
     fingerprint: String,
+    retry_at: Arc<Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl HistorySource {
+    fn cooling(&self, now: tokio::time::Instant) -> bool {
+        self.retry_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|until| until > now)
+    }
+
+    fn defer_until(&self, until: tokio::time::Instant) {
+        let mut deadline = self
+            .retry_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *deadline = Some(deadline.map_or(until, |previous| previous.max(until)));
+    }
+}
+
+fn retry_after_delay(value: &reqwest::header::HeaderValue, now: SystemTime) -> Option<Duration> {
+    let value = value.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
+}
+
+#[test]
+fn retry_after_accepts_seconds_and_http_dates_and_rejects_invalid_values() {
+    use reqwest::header::HeaderValue;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_000_000);
+    let date = httpdate::fmt_http_date(now + Duration::from_secs(7));
+    let expired = httpdate::fmt_http_date(now - Duration::from_secs(1));
+    assert_eq!(
+        retry_after_delay(&HeaderValue::from_static("2"), now),
+        Some(Duration::from_secs(2))
+    );
+    assert_eq!(
+        retry_after_delay(&HeaderValue::from_str(&date).unwrap(), now),
+        Some(Duration::from_secs(7))
+    );
+    assert_eq!(
+        retry_after_delay(&HeaderValue::from_str(&expired).unwrap(), now),
+        Some(Duration::ZERO)
+    );
+    for invalid in ["", "-1", "+1", "18446744073709551616", "unknown"] {
+        assert_eq!(
+            retry_after_delay(&HeaderValue::from_str(invalid).unwrap(), now),
+            None
+        );
+    }
 }
 
 struct PublicSource {
@@ -712,6 +766,57 @@ struct PublicSource {
     limits: HistoryLimits,
     raw: Vec<RpcReceipt>,
     remaining: Arc<AtomicUsize>,
+}
+
+#[tokio::test]
+async fn service_unavailable_with_a_retry_date_defers_further_requests() {
+    use axum::{http, routing::post, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            post(|| async {
+                let retry = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(5));
+                (
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    [(http::header::RETRY_AFTER, retry)],
+                )
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let source = PublicSource {
+        http: reqwest::Client::new(),
+        source: HistorySource {
+            url,
+            fingerprint: String::new(),
+            retry_at: Arc::default(),
+        },
+        limits: HistoryLimits::default(),
+        raw: Vec::new(),
+        remaining: Arc::new(AtomicUsize::new(1024)),
+    };
+    assert_eq!(
+        source
+            .receipt("getGenesisHash", json!([]))
+            .await
+            .unwrap_err()
+            .0,
+        "HISTORY_HTTP_RETRY_AFTER"
+    );
+    assert!(source.source.cooling(tokio::time::Instant::now()));
+    let before = source.remaining.load(Ordering::Relaxed);
+    assert_eq!(
+        source
+            .receipt("getGenesisHash", json!([]))
+            .await
+            .unwrap_err()
+            .0,
+        "HISTORY_HTTP_RETRY_AFTER"
+    );
+    assert_eq!(source.remaining.load(Ordering::Relaxed), before);
+    server.abort();
 }
 
 struct RangeEvidence {
@@ -737,6 +842,9 @@ impl PublicSource {
     }
 
     async fn receipt(&self, method: &str, params: Value) -> Result<RpcReceipt> {
+        if self.source.cooling(tokio::time::Instant::now()) {
+            return Err(err("HISTORY_HTTP_RETRY_AFTER"));
+        }
         let maximum = self.limits.response_limit(method, &params);
         let cost = serde_json::to_vec(&params)
             .map_err(|_| err("HISTORY_ENCODING"))?
@@ -749,10 +857,25 @@ impl PublicSource {
             .send()
             .await
             .map_err(|_| err("HISTORY_SOURCE_UNREACHABLE"))?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let status = response.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            if let Some(until) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| retry_after_delay(value, SystemTime::now()))
+                .and_then(|delay| tokio::time::Instant::now().checked_add(delay))
+            {
+                self.source.defer_until(until);
+                return Err(err("HISTORY_HTTP_RETRY_AFTER"));
+            }
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(err("HISTORY_HTTP_RATE_LIMIT"));
         }
-        if !response.status().is_success() {
+        if !status.is_success() {
             return Err(err("HISTORY_HTTP_STATUS"));
         }
         let mut bytes = Vec::new();
@@ -1111,6 +1234,7 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
         source: HistorySource {
             url,
             fingerprint: String::new(),
+            retry_at: Arc::default(),
         },
         limits: HistoryLimits {
             max_response_bytes: 512,
@@ -1235,6 +1359,7 @@ impl HistoryRuntime {
         };
         let mut queues = BTreeMap::new();
         let mut sources = BTreeMap::new();
+        let mut sources_by_url = BTreeMap::<&str, HistorySource>::new();
         let mut limits = HistoryLimits::default();
         limits.max_history_bytes = h
             .solana_archive_max_bytes
@@ -1262,11 +1387,15 @@ impl HistoryRuntime {
             let configured = urls
                 .iter()
                 .filter(|url| seen.insert(*url))
-                .map(|url| {
-                    Ok(HistorySource {
-                        url: url.clone(),
-                        fingerprint: HistoryRegistration::rpc_fingerprint(url)?,
-                    })
+                .map(|url| match sources_by_url.entry(url) {
+                    std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
+                    std::collections::btree_map::Entry::Vacant(entry) => Ok(entry
+                        .insert(HistorySource {
+                            url: url.clone(),
+                            fingerprint: HistoryRegistration::rpc_fingerprint(url)?,
+                            retry_at: Arc::default(),
+                        })
+                        .clone()),
                 })
                 .collect::<Result<Vec<_>>>()?;
             sources.insert(chain.key.clone(), configured);
@@ -1362,15 +1491,24 @@ impl HistoryRuntime {
                 .iter()
                 .position(|source| source.fingerprint == fingerprint)
         });
+        let now = tokio::time::Instant::now();
         let order = preferred
             .into_iter()
-            .chain((0..sources.len()).filter(|i| Some(*i) != preferred));
-        let mut last = err("HISTORY_SOURCE_UNREACHABLE");
-        for (index, source) in order.enumerate() {
-            let end = provider_deadline(deadline, sources.len() - index);
+            .chain((0..sources.len()).filter(|i| Some(*i) != preferred))
+            .map(|i| &sources[i])
+            .filter(|source| !source.cooling(now))
+            .collect::<Vec<_>>();
+        let available = order.len();
+        let mut last = err(if available < sources.len() {
+            "HISTORY_HTTP_RETRY_AFTER"
+        } else {
+            "HISTORY_SOURCE_UNREACHABLE"
+        });
+        for (index, source) in order.into_iter().enumerate() {
+            let end = provider_deadline(deadline, available - index);
             let reader = PublicSource {
                 http: self.http.clone(),
-                source: sources[source].clone(),
+                source: source.clone(),
                 limits: self.limits.clone(),
                 raw: Vec::new(),
                 remaining: remaining.clone(),
@@ -1662,6 +1800,11 @@ impl HistoryRuntime {
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<bool> {
+        let sources = &self.sources[key];
+        let now = tokio::time::Instant::now();
+        if !sources.is_empty() && sources.iter().all(|source| source.cooling(now)) {
+            return Ok(false);
+        }
         let reader = queue.clone();
         let claim = tokio::task::spawn_blocking(move || reader.claim(xone_observability::now_ms()))
             .await

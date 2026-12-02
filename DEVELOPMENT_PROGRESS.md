@@ -7047,6 +7047,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网复验将 QuickNode 用于在线读取，Solana 官方 RPC 专供补扫，PublicNode 独立见证。169.081 秒内提交并读回两页 `476615067–476615068`，共 8,396,824 字节、960 笔交易。两页持久化的来源摘要均匹配独立历史端点。历史 RPC 出现 429 和读取截止期间，在线水位继续推进，在槽位 `476615067`、`476615100`、`476615799` 各验证四份 Raydium CPMM 与 Orca 双向两跳报价。下一历史游标为 `476615069`，结束时仍缺 730 槽，未达到持续追赶门槛。Rust 141 项通过、3 项独立环境用例跳过。Python 普通和优化模式各 45 项通过、2 项跳过。 [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史 RPC 按 Retry-After 调度（2026-12-02，P0-1）
+
+历史 RPC 对 HTTP 429 和 503 的有效 `Retry-After` 记录端点冷却，同一 Parser 内通过同一历史 URL 读取的链共用该期限。可用端点分配剩余读取预算。所有端点都处于冷却期时暂停领取新历史任务，已落盘页仍可归档。该限流原因保留原历史游标和页宽。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归先复现带限流期限的 429 被当成缩页处理。修复后在 2 秒冷却期后以原 `1–99` 范围完成第二次领取。另一个回归让主源冷却 30 秒，备用源的第二页枚举需 1,100 毫秒。旧版在 5 秒观察内仅提交 `1–128`，新版把 1,600 毫秒的读取期限留给唯一可用的备用源，连续提交至 `129`，主源只收到首次枚举。HTTP 日期、秒数和无效响应头有定向回归，另以带日期的 503 验证了冷却期内跳过后续请求。验收代理保留上游限流响应头，独立见证在每次查询的 45 秒预算内按该响应头重试。 [调度回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [见证核对](integration/tools/acceptance/solana_finalized_history.py)
+
+主网将 QuickNode 用于在线读取，Solana 官方 RPC 用于历史，PublicNode 独立核对在线区块。180.229 秒内观测到 `HISTORY_HTTP_RETRY_AFTER` 和来源期限，历史游标仍在 `476618477`，已归档 0 页，结束时待补 720 槽。在线水位从 `476618477` 推进至 `476619197`，初始、补扫中和结束各通过四份 Raydium CPMM 与 Orca 双向两跳报价。该轮未达到两页归档门槛。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+交换历史与见证的 RPC 后，PublicNode 在 38.968 秒内连续覆盖 `476620333–476620336` 并归档两页。Solana 官方 RPC 独立核对 16,489,412 字节归档中的 1,754 笔有序主签名，在线报价前、中、后共 12 份双向两跳报价通过。结束时在线水位为 `476620500`，仍待补 163 槽。一次先行试跑在归档后的见证阶段返回 429；本轮在有界见证重试接入后完整通过。持续追赶门槛和原生历史 Bank 仍待验收。Rust 136 项通过、3 项跳过。Python 普通和优化模式各 47 项通过、2 项跳过，公开账户样本另 21 项通过。
+
 ## Solana 历史前缀的后继块并发复核（2026-12-02，P0-1）
 
 缩页时根据原枚举中的首个未读槽位，同时请求精确枚举、后继槽位查询和该槽位的块头。重新查询必须返回同一个槽位，块头仍须链接到已读前缀。关闭锚点继续在全部边界回执收到后检查。字节和期限预算保持原配置，归档保留原回执格式和顺序。

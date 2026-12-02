@@ -56,11 +56,11 @@ def native_imports():
     return LiteSVM,Pubkey,Keypair,Instruction,AccountMeta,Transaction,Account,Clock
 
 
-def rpc_read(endpoint,method,params):
+def rpc_read(endpoint,method,params,*,timeout=45):
     require(method in READ_METHODS,'rpc-write-or-unsupported-method')
     request={'jsonrpc':'2.0','id':1,'method':method,'params':params}
     started=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with urllib.request.urlopen(urllib.request.Request(endpoint,data=json.dumps(request).encode(),headers={'Content-Type':'application/json','User-Agent':'XONE-public-native-bank/1.0'}),timeout=45) as response:
+    with urllib.request.urlopen(urllib.request.Request(endpoint,data=json.dumps(request).encode(),headers={'Content-Type':'application/json','User-Agent':'XONE-public-native-bank/1.0'}),timeout=timeout) as response:
         raw=response.read(32*1024*1024+1);require(len(raw)<=32*1024*1024,'rpc-response-budget')
         return {'endpoint':endpoint,'method':method,'params':params,'observed_at':started,'http_status':response.status,'raw_response_sha256':digest(raw),'raw_response_base64':base64.b64encode(raw).decode(),'response':json.loads(raw)}
 

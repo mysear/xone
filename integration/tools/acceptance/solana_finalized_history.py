@@ -1,11 +1,15 @@
 """Bounded live acceptance for archived Solana finalized transaction pages."""
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
 import threading
+import time
+from urllib.error import HTTPError
 
 from r01_public_catalog_solana_bank import rpc_read
 from r01_public_catalog_solana_rebuild import digest, require
@@ -111,9 +115,39 @@ def rpc_result(reply):
     return reply['result']
 
 
+def read_witness(endpoint, method, params):
+    deadline = time.monotonic() + 45
+    for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'live-history-witness-deadline')
+        try:
+            result = rpc_read(endpoint, method, params, timeout=remaining)
+        except HTTPError as error:
+            retry_after = error.headers.get('Retry-After', '').strip() if error.headers is not None else ''
+            error.close()
+            if error.code not in (429, 503) or attempt == 2:
+                raise
+            delay = 2 ** attempt
+            try:
+                if retry_after.isascii() and retry_after.isdecimal():
+                    delay = int(retry_after)
+                elif retry_after:
+                    date = parsedate_to_datetime(retry_after)
+                    if date.tzinfo is None:
+                        date = date.replace(tzinfo=timezone.utc)
+                    delay = max(0, (date - datetime.now(timezone.utc)).total_seconds())
+            except (ValueError, OverflowError):
+                pass
+            if delay >= deadline - time.monotonic():
+                raise
+            time.sleep(delay)
+        else:
+            return rpc_result(result['response'])
+
+
 def witness_page(page, endpoint):
     def read(method, params):
-        return rpc_result(rpc_read(endpoint, method, params)['response'])
+        return read_witness(endpoint, method, params)
 
     def identity(block):
         return block['blockhash'], block['parentSlot'], block['previousBlockhash']
@@ -182,7 +216,7 @@ def archive_prefix(root, queue, start, count):
 
 
 def verify_archived_pages(root, archive_url, receipt_for, queue, start, count, endpoint):
-    genesis = rpc_result(rpc_read(endpoint, 'getGenesisHash', [])['response'])
+    genesis = read_witness(endpoint, 'getGenesisHash', [])
     require(genesis == queue['dataset']['genesis_hash'], 'live-history-witness-genesis')
     prefix = archive_prefix(root, queue, start, count)
     require(len(prefix) == count, 'live-history-archive-gap')

@@ -131,6 +131,15 @@ keeps its original primary-endpoint fingerprint. Within that dataset, the
 last endpoint to commit a page is preferred after restart if still configured.
 Status exposes its fingerprint as `last_rpc_source_fingerprint`.
 
+When a history endpoint returns HTTP 429 or 503 with a valid `Retry-After`,
+the worker defers requests to that URL until the specified delay or date.
+The cooldown is shared across chains using the same configured history URL
+in this Parser process. Available endpoints share the attempt deadline and
+byte budget. When every endpoint is cooling down, the worker leaves jobs
+available for a later claim and can continue offloading existing pages.
+Retries prompted by this header keep the claimed range and page width. Status
+reports `HISTORY_HTTP_RETRY_AFTER` when the claim has to be retried.
+
 After an unavailable history range or an empty enumeration that conflicts
 with its successor link, the worker can query `getFirstAvailableBlock` within
 the same read budget. The probe checks the bound finalized head and requires a
@@ -198,9 +207,10 @@ already fetched. The queue advances through the verified prefix and uses
 its width for subsequent work.
 
 When a page fails with a response or storage budget error, a source deadline,
-or HTTP 429, the queue retries the same starting slot with half the failed
-width, down to one slot. The queue retains that width across restarts
-and uses it for fresh claims in the same dataset. After a full-width success
+or HTTP 429 without a valid `Retry-After`, the queue retries the same
+starting slot with half the failed width, down to one slot. The queue retains
+that width across restarts and uses it for fresh claims in the same dataset.
+After a full-width success
 that uses at most half the source deadline and one third of each page byte
 budget, the worker increases the next page width by one slot, up to the
 configured maximum. Retry delays count consecutive failures since the last

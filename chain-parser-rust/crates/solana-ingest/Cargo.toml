@@ -8,6 +8,7 @@ xone-domain = { path = "../domain" }
 xone-config = { path = "../config" }
 xone-observability = { path = "../observability" }
 hex.workspace = true
+httpdate = "1"
 serde_json.workspace = true
 tokio.workspace = true
 reqwest = { workspace = true, features = ["gzip"] }
