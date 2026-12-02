@@ -88,8 +88,9 @@ frames durable and waits for a qualified current manifest on the same session.
 
 Build `solana-test-validator` from the patched `agave-validator` package and the
 `yellowstone-grpc-geyser` library from the commit pinned in `agave-4.3.0/source-pin.json`.
-Use the pinned Rust toolchain for both builds. Start the ignored integration test
-from the repository root with absolute binary paths. The subshell keeps the test
+Use the pinned Rust 1.97.1 toolchain for both native builds. Start the ignored
+integration test from the repository root with absolute binary paths and the
+checkout's Rust toolchain. The subshell keeps the test
 build, ledger, manifests and logs in one temporary directory and removes it on exit.
 The Agave patch also counts the leader's PoH entries before the final tick
 completes the bank. Geyser uses that count for locally produced banks and the
@@ -105,7 +106,7 @@ block entry count check stays enabled on both paths.
   XONE_LIVE_YELLOWSTONE_PLUGIN=/path/to/libyellowstone_grpc_geyser.so \
   XONE_LIVE_YELLOWSTONE_OUTPUT="$native_run/run" \
   CARGO_TARGET_DIR="$native_run/target" \
-  cargo +1.90.0 test --locked --manifest-path chain-parser-rust/Cargo.toml \
+  cargo test --locked --manifest-path chain-parser-rust/Cargo.toml \
     -p xone-solana-ingest --test normal_yellowstone \
     live_validator::native_validator_stream_publishes_consecutive_frozen_banks -- --ignored
 )
@@ -121,8 +122,13 @@ current finalized RPC account bytes. A local faucet transfer then changes a
 tracked account's lamports. The test compares the resulting native write and
 its transaction signature against finalized RPC in the same receiver session.
 During a short interruption, a local TCP relay pauses delivery while the
-validator finalizes three more slots. The Parser reconnects from the last
-committed bank and the test checks the recovered slots in the owner journal.
+validator finalizes another transfer to the tracked account. The Parser
+reconnects from the last committed bank. For every recovered slot, the test
+matches the owner journal to a session-scoped native manifest and finalized
+RPC block, then checks the full parent chain. It verifies the transfer's
+native write version, account fingerprint, transaction signature, and
+balance inherited by the following bank. The output includes
+`replay-verified-banks.json` and `replay-native-write.json`.
 It then kills and restarts the validator on the same ledger, checks that the
 Parser revokes the old scope, and verifies the new session's native proof,
 finalized RPC block, and transferred balance.

@@ -5,6 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use raydium_fixture::{put_u64, Fixture, CLOCK, PROGRAMDATA};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
@@ -18,7 +19,7 @@ use xone_solana_ingest::{
     raydium_clmm::decode_raydium_clmm,
     rpc::{Rpc, TOKEN_PROGRAM},
     service::{Parser, StreamEvidence},
-    stream::PROJECTION_SCHEMA_COMMIT,
+    stream::{account_fingerprint, PROJECTION_SCHEMA_COMMIT},
 };
 
 struct TestProcess(Child);
@@ -335,21 +336,27 @@ impl Router {
                     restricted["constraints"]["maxHops"] = json!(1);
                     restricted
                 });
-                let quote = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut outcomes = BTreeMap::new();
+                let mut latest_seq = None;
+                let attempt = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         assert!(
                             self.process.0.try_wait().unwrap().is_none(),
                             "Router exited, see router.log"
                         );
-                        if let Ok(response) = self
+                        let result = self
                             .client
                             .post(format!("{}{path}", self.url))
                             .json(&request)
                             .send()
-                            .await
-                        {
+                            .await;
+                        if let Ok(response) = result {
                             let status = response.status();
                             let body: Value = response.json().await.unwrap();
+                            let code = body["error"].as_str().unwrap_or("");
+                            *outcomes
+                                .entry((status.as_u16(), code.to_owned()))
+                                .or_insert(0) += 1;
                             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
                                 assert_eq!(body["error"], "CHAIN_NOT_READY");
                                 if min_seq.is_none() {
@@ -360,6 +367,7 @@ impl Router {
                             {
                                 assert_eq!(status, reqwest::StatusCode::OK, "{body}");
                                 let seq = body["snapshotRef"]["journal_seq"].as_u64().unwrap();
+                                latest_seq = Some(seq);
                                 if min_seq.is_some_and(|minimum| seq >= minimum) {
                                     let Some(one_hop) = &one_hop else {
                                         break body;
@@ -391,12 +399,19 @@ impl Router {
                                     }
                                 }
                             }
+                        } else {
+                            *outcomes.entry((0, "request failed".into())).or_insert(0) += 1;
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 })
-                .await
-                .unwrap_or_else(|_| panic!("Router quote did not reach expected state: {request}"));
+                .await;
+                let quote = attempt.unwrap_or_else(|_| {
+                    panic!(
+                        "Router quote did not reach expected state: {request}; minimum journal \
+                         sequence {min_seq:?}, latest observed {latest_seq:?}, outcomes {outcomes:?}"
+                    )
+                });
                 if min_seq.is_some() {
                     assert_eq!(quote["estimateOnly"], true);
                     assert_eq!(quote[amount_field], expected);
@@ -464,6 +479,64 @@ fn snapshot_proof(snapshot: &Value, directory: &Path) -> (StreamEvidence, BankMa
         snapshot["reference"]["block"]["hash"]
     );
     (evidence, manifest)
+}
+
+async fn airdrop(rpc: &Rpc, rpc_url: &str, key: &str, lamports: u64) -> (String, u64) {
+    let result = rpc
+        .call(rpc_url, "requestAirdrop", json!([key, lamports]))
+        .await
+        .unwrap();
+    let signature = result.as_str().unwrap().to_owned();
+    let slot = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let statuses = rpc
+                .call(rpc_url, "getSignatureStatuses", json!([[signature]]))
+                .await
+                .unwrap();
+            let status = &statuses["value"][0];
+            if let Some(slot) = status["slot"].as_u64() {
+                assert!(status["err"].is_null(), "transaction failed: {status}");
+                break slot;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("airdrop was not observed by the local validator");
+    (signature, slot)
+}
+
+fn replay_manifests(
+    directory: &Path,
+    session: &str,
+    first: u64,
+    last: u64,
+) -> BTreeMap<(u64, String), BankManifest> {
+    let prefix = format!("{session}-");
+    let mut manifests = BTreeMap::new();
+    for result in fs::read_dir(directory).unwrap() {
+        let file = result.unwrap();
+        let name = file.file_name();
+        let Some((slot, bank_id)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(slot, bank)| Some((slot.parse::<u64>().ok()?, bank.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        if !(first..=last).contains(&slot) {
+            continue;
+        }
+        let proof: BankManifest = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(proof.session_id, session);
+        assert_eq!((proof.bank.slot, proof.bank.bank_id), (slot, bank_id));
+        assert!(manifests
+            .insert((slot, proof.bank.blockhash.clone()), proof)
+            .is_none());
+    }
+    manifests
 }
 
 pub(super) fn raydium_without_creator_fees() -> Fixture {
@@ -780,27 +853,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     let changed_key = keys[0];
     let original_lamports = returned[0]["lamports"].as_u64().unwrap();
     let increment = 1_234_567;
-    let signature = rpc
-        .call(&rpc_url, "requestAirdrop", json!([changed_key, increment]))
-        .await
-        .unwrap();
-    let signature = signature.as_str().unwrap();
-    let write_slot = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let statuses = rpc
-                .call(&rpc_url, "getSignatureStatuses", json!([[signature]]))
-                .await
-                .unwrap();
-            let status = &statuses["value"][0];
-            if let Some(slot) = status["slot"].as_u64() {
-                assert!(status["err"].is_null(), "transaction failed: {status}");
-                break slot;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (signature, write_slot) = airdrop(&rpc, &rpc_url, changed_key, increment).await;
     let snapshot = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let response = baseline().await;
@@ -900,17 +953,49 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             .unwrap()
     };
     let before = finalized_slot().await;
-    let after = tokio::time::timeout(Duration::from_secs(10), async {
+    let replay_increment = 765_432;
+    let (replay_signature, replay_write_slot) =
+        airdrop(&rpc, &rpc_url, changed_key, replay_increment).await;
+    assert!(
+        replay_write_slot > before,
+        "transfer must be inside the disconnected interval"
+    );
+    let source_before_reconnect = parser.stream_status(&chain.key).unwrap();
+    assert_eq!(source_before_reconnect.session_id, evidence.session_id);
+    let held = baseline().await;
+    if held.status().is_success() {
+        assert!(
+            held.json::<Value>().await.unwrap()["reference"]["block"]["number_or_slot"]
+                .as_u64()
+                .is_some_and(|slot| slot < replay_write_slot)
+        );
+    } else {
+        assert_eq!(held.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let required_finalized = (before + 3).max(replay_write_slot + 1);
+    let mut last_finalized = before;
+    // A fresh transaction still needs validator finality, even when older
+    // finalized slots are already advancing. Keep this within the relay's
+    // 45-second stream idle budget.
+    let after = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
-            let after = finalized_slot().await;
-            if after >= before + 3 {
-                break after;
+            last_finalized = finalized_slot().await;
+            if last_finalized >= required_finalized {
+                break last_finalized;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!("validator finalized only {last_finalized}, required {required_finalized}")
+    });
+    write_json(
+        &output.join("replay-interval.json"),
+        &json!({
+            "before": before, "through": after, "write_slot": replay_write_slot, "signature": replay_signature,
+        }),
+    );
     relay.disconnect().await;
     let replay_status = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -979,6 +1064,116 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     .await
     .unwrap_or_else(|_| panic!("missing retained slots {from}–{after}"));
     write_json(&output.join("replay-journal.json"), &journal);
+    let mut manifests_by_block =
+        replay_manifests(&manifests, &replay_status.session_id, from, after);
+    let recovered_parent = if from == write_slot + 1 {
+        &snapshot["reference"]["block"]
+    } else {
+        journal
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["kind"] == "ONLINE_BASELINE_COMMIT"
+                    && row["reference"]["block"]["number_or_slot"] == from - 1
+            })
+            .map(|row| &row["reference"]["block"])
+            .expect("replay parent must be present in the owner journal")
+    };
+    let mut verified_banks = Vec::new();
+    let mut previous_bank = None;
+    let mut previous_seq = snapshot["reference"]["journal_seq"].as_u64().unwrap();
+    let final_lamports = write.lamports + replay_increment;
+    for slot in from..=after {
+        let mut rows = journal.as_array().unwrap().iter().filter(|row| {
+            row["kind"] == "ONLINE_BASELINE_COMMIT"
+                && row["reference"]["block"]["number_or_slot"] == slot
+        });
+        let row = rows.next().unwrap();
+        assert!(rows.next().is_none(), "slot {slot} was published twice");
+        let reference = &row["reference"];
+        let seq = reference["journal_seq"].as_u64().unwrap();
+        assert!(seq > previous_seq);
+        previous_seq = seq;
+        let blockhash = reference["block"]["hash"].as_str().unwrap();
+        let proof = manifests_by_block
+            .remove(&(slot, blockhash.into()))
+            .expect("replay bank is missing a native manifest");
+        assert_eq!(proof.version, 2);
+        assert_eq!(proof.source_id, evidence.source_id);
+        assert_eq!(proof.chain_key, chain.key);
+        assert_eq!(proof.genesis_hash, chain.genesis_hash);
+        assert_eq!(proof.catalog_identity, evidence.catalog_identity);
+        if let Some(previous) = previous_bank {
+            assert_eq!(proof.parent.anchor(), previous);
+        } else {
+            assert_eq!(proof.parent.slot + 1, slot);
+            assert_eq!(
+                proof.parent.blockhash,
+                recovered_parent["hash"].as_str().unwrap()
+            );
+        }
+        previous_bank = Some(proof.bank.anchor());
+        let block = rpc.call(&rpc_url, "getBlock", json!([slot, {
+            "commitment":"finalized", "transactionDetails": if slot == replay_write_slot { "signatures" } else { "none" },
+            "rewards":false,
+        }])).await.unwrap();
+        assert_eq!(block["blockhash"], blockhash);
+        assert_eq!(block["parentSlot"], proof.parent.slot);
+        assert_eq!(block["previousBlockhash"], proof.parent.blockhash);
+        let parent = proof
+            .parent_accounts
+            .iter()
+            .find(|account| &account.pubkey == changed_key)
+            .unwrap();
+        assert_eq!(
+            parent.lamports,
+            if slot > replay_write_slot {
+                final_lamports
+            } else {
+                write.lamports
+            }
+        );
+        if slot == replay_write_slot {
+            let mut writes = proof
+                .native_writes
+                .iter()
+                .filter(|account| &account.pubkey == changed_key);
+            let replayed = writes
+                .next()
+                .expect("the disconnected write was not recovered");
+            assert!(writes.next().is_none());
+            assert_eq!(replayed.lamports, final_lamports);
+            assert_eq!(replayed.data_base64, write.data_base64);
+            let update = replayed.account().unwrap();
+            assert_eq!(update.bank, proof.bank.anchor().bank);
+            assert_eq!(
+                bs58::encode(update.txn_signature.unwrap()).into_string(),
+                replay_signature
+            );
+            assert!(block["signatures"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(replay_signature)));
+            let version = proof
+                .final_versions
+                .iter()
+                .find(|version| &version.pubkey == changed_key)
+                .unwrap();
+            assert_eq!(version.write_version, update.write_version);
+            assert_eq!(
+                version.account_sha256,
+                hex::encode(account_fingerprint(&update))
+            );
+            write_json(&output.join("replay-native-write.json"), replayed);
+        }
+        verified_banks.push(
+            json!({"reference":reference,"manifest_sha256":xone_domain::hash(&proof).unwrap(),
+            "bank":proof.bank,"parent":proof.parent,"finalized_rpc":block}),
+        );
+    }
+    assert!((from..=after).contains(&replay_write_slot));
+    write_json(&output.join("replay-verified-banks.json"), &verified_banks);
     if let Some(router) = &mut router {
         let replayed = journal
             .as_array()
@@ -1033,7 +1228,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
                     && snapshot["reference"]["block"]["number_or_slot"]
                         .as_u64()
                         .unwrap()
-                        > write_slot
+                        > after
                 {
                     break snapshot;
                 }
@@ -1063,7 +1258,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         .iter()
         .find(|a| &a.pubkey == changed_key)
         .unwrap();
-    assert_eq!(account.lamports, write.lamports);
+    assert_eq!(account.lamports, final_lamports);
     let recovered_block = rpc
         .call(
             &rpc_url,

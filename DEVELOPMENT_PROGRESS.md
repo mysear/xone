@@ -7065,6 +7065,18 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 断流账户写入与原生 Bank 逐槽回放（2026-12-03，P0-1）
+
+同源联验在本机 TCP 中断期间对已跟踪账户发出第二笔转账，等它及下一槽最终确认后恢复接收。逐槽匹配 owner journal、恢复会话的原生 manifest 和同进程 finalized RPC，核对第一槽与已提交父块衔接，以及后续 Bank 的原生父标识。断流写入核对交易主签名、原生写版本、账户指纹及后继 Bank 继承的余额，重启同一账本后再次验证余额和双向报价。 [同源联验](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
+
+使用 Agave v4.3.0 `825efd18`、固定 Yellowstone `10f0af69` 和当前 Parser/Router 进行本机联验。原生构建使用 Rust 1.97.1，核对 Agave 的既有外部锁定依赖与 Yellowstone proto 摘要保持一致。双协议首跑的转账落在槽位 70，10 秒等待结束时 finalized 到槽位 55。把新转账的最终确认等待设为 40 秒，并保留断流期间达到目标的断言。
+
+双协议闭环从 WAL 代次 2 的槽位 `39–71` 逐槽核对 33 个 Bank，服务端保留起点为 1。槽位 70 的断流写入最终余额为 `1001999999` lamports，核对原生写版本 836 和同源 finalized 交易签名。账本重启后在槽位 134、WAL 代次 4 恢复。初始、回放后和重启后各 8 份双向报价通过，停机中 8 份请求均以 `CHAIN_NOT_READY` 拒绝。
+
+三协议首次联验逐槽核对 `71–112` 的 42 个 Bank，核对槽位 111 的断流转账、原生写版本 1139 和余额 `1001999999` lamports，并在同账本重启后的槽位 264 确认该余额。初次发布和回放后各 12 份报价通过，停机中 12 份请求均拒绝。重启后 Raydium CLMM 的一项单跳 ExactOut 未在测试期限内返回合格报价，三协议端到端验收本次未通过。主网的同源回放、原生历史 Bank 和持续追赶仍待验收。
+
+三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
+
 ## Solana 历史页并行验证和流式归档读回（2026-12-03，P0-1）
 
 并发领取的页面读到完整证据后，各自在阻塞任务中验证原始回执、计算边界及编码，再依槽位顺序进入 RocksDB 提交。提交前复核原租约、相邻边界和配额。专用历史 RPC 模式仍将每页验证和编码的实际耗时计入工作量。归档上传复用本地页字节，远端不可变对象按读回分块与原字节比较，并核对总长度。只有完整页和清单读回检查通过才回收本地证据。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
