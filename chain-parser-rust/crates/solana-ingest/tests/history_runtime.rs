@@ -509,6 +509,26 @@ async fn public_history_rpc(
             {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
+            if matches!(mode, 32 | 34) && slot == 98 && details == "full" {
+                s.pending
+                    .subscribe()
+                    .wait_for(|failed| *failed)
+                    .await
+                    .unwrap();
+            }
+            if details == "full"
+                && ((matches!(mode, 32 | 34) && slot == 99)
+                    || (mode == 33 && slot == 98)
+                    || (mode == 35 && slot == 100))
+            {
+                s.pending.send_replace(true);
+                let status = if mode == 32 {
+                    axum::http::StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                };
+                return (status, axum::Json(json!({})));
+            }
             if mode == 17 && slot == 98 && details == "full" {
                 return (
                     axum::http::StatusCode::OK,
@@ -1702,6 +1722,59 @@ async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_
             assert!(!requests
                 .iter()
                 .any(|r| { r["method"] == "getBlock" && r["params"][0] == 100 }));
+        }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_preserves_only_the_proven_prefix_on_parallel_http_errors() {
+    for (mode, expected_end) in [(32, Some(98)), (34, Some(98)), (35, Some(99)), (33, None)] {
+        let (mut h, source, server) = setup(mode).await;
+        source.head.store(103, Ordering::SeqCst);
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 103));
+        h.send_block(&c, 103, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let state = wait_history(&url, |s| {
+            s["queue"]["records"] == 1
+                || matches!(
+                    s["queue"]["last_error"].as_str(),
+                    Some("HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_STATUS")
+                )
+        })
+        .await;
+        let queue = &state["queue"];
+        let requests = source.calls.lock().unwrap().clone();
+        let enumerations: Vec<_> = requests
+            .iter()
+            .filter(|request| request["method"] == "getBlocks")
+            .map(|request| request["params"][1].as_u64().unwrap())
+            .collect();
+        if let Some(end) = expected_end {
+            assert_eq!(queue["records"], 1, "mode {mode}: {queue}");
+            assert_eq!(queue["covered_ranges"][0]["from"], 1);
+            assert_eq!(queue["covered_ranges"][0]["to"], end);
+            assert_eq!(queue["jobs"][0]["next"], end + 1);
+            assert_eq!(queue["jobs"][0]["attempt"], 1);
+            assert_eq!(enumerations, [102, end]);
+            assert!(requests.iter().any(|request| {
+                request["method"] == "getBlock"
+                    && request["params"][0] == end + 1
+                    && request["params"][1]["transactionDetails"] == "none"
+            }));
+        } else {
+            assert_eq!(queue["records"], 0);
+            assert_eq!(queue["last_error"], "HISTORY_HTTP_STATUS");
+            assert_eq!(queue["jobs"][0]["next"], 1);
+            assert_eq!(enumerations, [102]);
         }
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;

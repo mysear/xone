@@ -963,6 +963,12 @@ impl PublicSource {
         let mut block_evidence = Vec::with_capacity(2 * range.slots.len());
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
+        let interrupted_read = |error: &xone_domain::Error| {
+            matches!(
+                error.0.as_str(),
+                "HISTORY_SOURCE_UNREACHABLE" | "HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_STATUS"
+            )
+        };
         // Two slots at a time, with both views of each slot sharing the
         // response budget. Retain RPC evidence in slot order.
         for batch in range.slots.chunks(2) {
@@ -975,15 +981,28 @@ impl PublicSource {
             } else {
                 deadline
             };
-            let (first, second) = tokio::try_join!(
+            let reads = tokio::try_join!(
                 self.block_receipts_before(batch[0], block_deadline),
                 async {
                     match batch.get(1) {
-                        Some(&slot) => self.block_receipts_before(slot, block_deadline).await,
+                        Some(&slot) => {
+                            let read = self.block_receipts_before(slot, block_deadline).await;
+                            // Let the earlier slot finish even if the later
+                            // slot has already failed at the source.
+                            match read {
+                                Err(error) if interrupted_read(&error) => Ok(None),
+                                _ => read,
+                            }
+                        }
                         None => Ok(None),
                     }
                 }
-            )?;
+            );
+            let (first, second) = match reads {
+                Ok(receipts) => receipts,
+                Err(error) if !produced.is_empty() && interrupted_read(&error) => break,
+                Err(error) => return Err(error),
+            };
             let Some(first) = first else {
                 if produced.is_empty() {
                     return Err(err("HISTORY_SOURCE_DEADLINE"));

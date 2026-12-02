@@ -168,11 +168,14 @@ history storage budget.
 Before a block wave that could yield a partial page, the worker reserves
 time for rechecking the range and head. The reserve is the greater of the
 observed opening metadata time and one tenth of the provider attempt.
-If a slot read is still pending at the cutoff, the worker can retain the
-contiguous leading produced slots with both responses complete. It discards
-block evidence after the first incomplete slot. After a complete wave, the
-worker estimates the next wave using the largest observed block and longest
-observed wave.
+If a slot read reaches the cutoff or fails with a transport or HTTP error,
+the worker can retain the contiguous leading produced slots with both
+responses complete. The earlier read continues when the later slot fails.
+The worker discards evidence after the first incomplete slot. When
+the first slot fails before any complete block is available, the existing
+source failover and retry rules apply. After a complete wave, the worker
+estimates the next wave using the largest observed block and longest observed
+wave.
 If another wave and the closing metadata are unlikely to fit the page budget
 or source deadline, it can finish a prefix of the original claim.
 
@@ -184,9 +187,9 @@ and byte budgets. The worker reuses the full block and signature responses
 already fetched. The queue advances through the verified prefix and uses
 its width for subsequent work.
 
-When a page hits the response or storage budget, reaches the source deadline,
-or receives HTTP 429, the queue retries the same starting slot with half the
-failed width, down to one slot. The queue retains that width across restarts
+When a page fails with a response or storage budget error, a source deadline,
+or HTTP 429, the queue retries the same starting slot with half the failed
+width, down to one slot. The queue retains that width across restarts
 and uses it for fresh claims in the same dataset. After a full-width success
 that uses at most half the source deadline and one third of each page byte
 budget, the worker increases the next page width by one slot, up to the

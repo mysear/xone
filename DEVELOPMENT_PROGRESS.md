@@ -7019,6 +7019,12 @@ PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–4765605
 
 常规 Parser 以同一份 RocksDB 起点和 QuickNode 主网固定回执复验，待补 `476588155–476588172`。将第二个槽位的完整交易回执延迟 7 秒，旧版首次领取触发 `HISTORY_SOURCE_DEADLINE`，覆盖为空。新版在重启后 7.110 秒内首次领取即提交 `476588155` 的 390 笔交易，保留下一游标 `476588156`，PublicNode 独立复核该槽块头。常规 Router 热启动和历史提交后各通过四份 Raydium CPMM 双向免地址 ExactIn、ExactOut，最终锚 `476588173` 由 PublicNode 核对。另一次保持 finalized 水位请求直连的试跑，新旧版均达到总期限且未提交。持续追赶和原生历史 Bank 仍待验收。
 
+## Solana 历史页遇到 HTTP 错误时保留连续前缀（2026-12-02，P0-1）
+
+常规 Parser 的历史补扫在并行读取遇到 HTTP 429、其他非成功状态或传输失败时，等待更早槽位的完整交易和主签名回执。已有连续前缀时，在同一来源内重新核对精确枚举、后继槽位、父块链接和关闭锚点后提交。首个槽位失败且没有完整前缀时，原缺口由来源切换或重试接续。 [历史 worker](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+受控常规 Parser 回归让槽位 98 等待槽位 99 返回 429 或 503。旧版在 429 场景保持零覆盖，修复后两种响应均在首次领取提交 `1–98`，下一游标为 `99`。第二批首槽位 100 返回 503 时首次提交 `1–99`，下一游标为 `100`。首批首槽位 98 返回 503 的负例保持零覆盖及游标 `1`。各场景继续提供原在线基线。主网上的持续补扫吞吐及原生历史 Bank 仍待验收。 [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
 ## Solana 历史前缀的后继块并发复核（2026-12-02，P0-1）
 
 缩页时根据原枚举中的首个未读槽位，同时请求精确枚举、后继槽位查询和该槽位的块头。重新查询必须返回同一个槽位，块头仍须链接到已读前缀。关闭锚点继续在全部边界回执收到后检查。字节和期限预算保持原配置，归档保留原回执格式和顺序。
