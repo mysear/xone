@@ -100,6 +100,19 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 报告从同一起止采样扣除初始水位和覆盖，分别给出 finalized 推进、连续持久化和独立核对后的速率。只有完整窗口保持积压、finalized 继续推进且已核验速率更高时，才输出预计清空剩余积压的时间并通过容量门槛。容量不足时仍输出观测报告，退出码为 1。
 
+发布构建容量复验用锁定依赖编译两个常规进程。
+
+```sh
+cargo build --locked --release --manifest-path chain-parser-rust/Cargo.toml --bin chain-parser-rust
+cargo build --locked --release --manifest-path dex-router/Cargo.toml --bin dex-router
+```
+
+在容量命令中传入 `--parser-bin chain-parser-rust/target/release/chain-parser-rust` 和
+`--router-bin dex-router/target/release/dex-router`。容量报告的 `executables` 记录两份二进制的
+字节数和 SHA-256。脚本在进程启动前和测量结束后复核文件摘要。
+`resources` 记录该容量窗口内两进程的 CPU 秒、平均占用核数、RSS 采样峰值与有效采样数。
+CPU 增量要求窗口两端都有读数，缺失时显示为空。
+
 ### 主网归档空盘恢复
 
 在同一个命令里加 `--verify-history-restore`，即可将 `--history-pages` 指定数量的连续见证归档导入空盘 Parser。验收启动独立的 Parser 和 Router，复用本次对象服务，并暂停新 Parser 的历史 worker。先提交一份摘要错误的清单并核对覆盖仍为空，再按每批最多 64 MiB 的原始页字节提交有效清单。重复提交须新增零页。

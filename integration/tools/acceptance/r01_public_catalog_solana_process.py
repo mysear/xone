@@ -815,8 +815,73 @@ def history_capacity(start, end, verified_pages, start_slot, seconds, continuous
             'estimated_remaining_seconds': round(remaining * elapsed / net, 3) if reason is None else None}
 
 
+def capacity_binary(path):
+    def identity(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    path = Path(path)
+    with path.open('rb') as binary:
+        before = os.fstat(binary.fileno())
+        sha256 = hashlib.file_digest(binary, 'sha256').hexdigest()
+        after = os.fstat(binary.fileno())
+    require(identity(before) == identity(after) == identity(path.stat()),
+            'live-history-capacity-binary-changed-during-hash')
+    return {'sha256': sha256, 'bytes': after.st_size}
+
+
+def process_cpu_seconds(raw):
+    days, sep, clock = raw.rpartition('-')
+    fields = clock.split(':')
+    if len(fields) not in (2, 3) or not all(part.isdigit() for part in fields[:-1]):
+        raise ValueError('invalid process CPU time')
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', fields[-1]) or (sep and not days.isdigit()):
+        raise ValueError('invalid process CPU time')
+    early = sum(int(part) * 60**i for i, part in enumerate(reversed(fields[:-1]), start=1))
+    return (int(days) * 86400 if sep else 0) + early + float(fields[-1])
+
+
+def sample_capacity_processes(children):
+    by_pid = {child.pid: alias for alias, child in children.items()}
+    try:
+        sampled = subprocess.run(
+            ['ps', '-o', 'pid=', '-o', 'time=', '-o', 'rss=', '-p', ','.join(map(str, by_pid))],
+            timeout=1, capture_output=True, text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    processes = {}
+    for line in sampled.stdout.splitlines():
+        try:
+            pid, cpu, rss = line.split()
+            alias = by_pid[int(pid)]
+            processes[alias] = {'cpu_seconds': process_cpu_seconds(cpu), 'rss_bytes': int(rss) * 1024}
+        except (ValueError, KeyError):
+            continue
+    return processes
+
+
+def capacity_resources(samples):
+    result = {'logical_cpus': os.cpu_count(), 'samples': len(samples), 'processes': {}}
+    for alias in ('parser', 'router'):
+        present = [sample[alias] for _, sample in samples if alias in sample]
+        peak_rss = max((row['rss_bytes'] for row in present), default=None)
+        cpu = elapsed = None
+        if len(samples) >= 2 and alias in samples[0][1] and alias in samples[-1][1]:
+            elapsed = samples[-1][0] - samples[0][0]
+            cpu = samples[-1][1][alias]['cpu_seconds'] - samples[0][1][alias]['cpu_seconds']
+        if elapsed is None or elapsed <= 0 or cpu < 0:
+            cpu = elapsed = None
+        result['processes'][alias] = {
+            'samples': len(present), 'max_sampled_rss_bytes': peak_rss,
+            'cpu_seconds': round(cpu, 3) if cpu is not None else None,
+            'mean_cpu_cores': round(cpu / elapsed, 3) if elapsed else None,
+        }
+    return result
+
+
 def observe_live_history(parser_url, token, initial, qualified, archive_root, archive_url,
-                         minimum_pages, witness_endpoint, capacity_seconds=None, *, capacity_backlog_slots=None):
+                         minimum_pages, witness_endpoint, capacity_seconds=None, *,
+                         capacity_backlog_slots=None, sample_processes=None):
     path = f'{parser_url}/internal/chains/{CHAIN}'
 
     def history_read(suffix, *, allow_missing=False, body=None):
@@ -871,6 +936,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
             and during['snapshot']['canonical_epoch'] == initial_ref['canonical_epoch'],
             'live-history-online-fence')
     observations = []
+    resource_samples = []
     deadline = started + (300 if capacity_backlog_slots is not None else 180)
     capacity_start = None
     continuously_backlogged = True
@@ -899,6 +965,8 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                 # the previous head still left work ahead of the new prefix.
                 continuously_backlogged &= frontier < previous_head
             previous_head = head
+            if capacity_start is not None and sample_processes is not None:
+                resource_samples.append((elapsed, sample_processes()))
         if capacity_seconds is None:
             archived_prefix = receipt_prefix(queue, frontier, minimum_pages)
         elif queue['revoked'] or started + elapsed >= deadline:
@@ -950,6 +1018,8 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
     )
     if capacity_backlog_slots is not None:
         capacity['requested_initial_backlog_slots'] = capacity_backlog_slots
+    if capacity is not None and sample_processes is not None:
+        capacity['resources'] = capacity_resources(resource_samples)
     return later or during, {'passed': (archived_prefix >= minimum_pages and quote_error is None
                                       and (capacity is None or capacity['passed'])),
                    'requested_pages': minimum_pages, 'quote_error': quote_error,
@@ -1094,6 +1164,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         require(1 <= history_pages <= 8 and witness_endpoint
                 and witness_endpoint.rstrip('/') not in {url.rstrip('/') for url in sources},
                 'live-history-requires-independent-witness')
+    binaries = {'parser': parser_bin, 'router': router_bin}
+    capacity_binaries = ({alias: capacity_binary(path) for alias, path in binaries.items()}
+                         if history_capacity_seconds is not None else None)
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
@@ -1165,11 +1238,14 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
 
         def start(alias, processes=stack):
             log = processes.enter_context((root / (alias + '.log')).open('a'))
+            if capacity_binaries is not None:
+                require(capacity_binary(commands[alias][0]) == capacity_binaries[alias.removeprefix('cold-')],
+                        'live-history-capacity-binary-changed-before-start:' + alias)
             child = subprocess.Popen(commands[alias], stdout=log, stderr=subprocess.STDOUT)
             processes.callback(stop, child)
             children[alias] = child
 
-        for alias, binary in (('parser', parser_bin), ('router', router_bin)):
+        for alias, binary in binaries.items():
             configure(alias, binary)
             start(alias)
         router_url = f'http://127.0.0.1:{router_port}'
@@ -1240,7 +1316,12 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 f'http://127.0.0.1:{parser_port}', token, result, qualified,
                 archive_root, archive_url, history_pages, witness_endpoint, history_capacity_seconds,
                 capacity_backlog_slots=history_capacity_backlog_slots,
+                sample_processes=(lambda: sample_capacity_processes(children)) if capacity_binaries is not None else None,
             )
+            if capacity_binaries is not None:
+                require({alias: capacity_binary(path) for alias, path in binaries.items()} == capacity_binaries,
+                        'live-history-capacity-binary-changed-during-run')
+                result['history_backfill']['capacity']['executables'] = capacity_binaries
             result['history_backfill']['archive_object_max_bytes'] = object_max_bytes
             require(result['history_backfill']['parallel_pages'] == history_parallel_pages,
                     'live-history-parallel-pages-mismatch')

@@ -450,6 +450,11 @@ class LiveHistoryTests(unittest.TestCase):
                         dict(queue, head={'slot': 125})])
         clock = 0
         controls = []
+        process_sample_times = []
+
+        def sample_processes():
+            process_sample_times.append(clock)
+            return {'parser': {'cpu_seconds': clock / 3, 'rss_bytes': clock * 1024}}
 
         def read(_url, _token, body=None):
             if body is not None:
@@ -471,12 +476,53 @@ class LiveHistoryTests(unittest.TestCase):
             _, report = process.observe_live_history(
                 'parser', 'token', initial, MagicMock(side_effect=[during, later]),
                 Path('/archive'), 'archive', 1, 'witness', capacity_seconds=30, capacity_backlog_slots=20,
+                sample_processes=sample_processes,
             )
         self.assertEqual(controls, [(0, True), (20, False)])
         self.assertEqual(report['capacity']['initial_backlog_slots'], 20)
         self.assertEqual(report['capacity']['elapsed_seconds'], 30)
         self.assertEqual(report['capacity']['head_slots_advanced'], 5)
         self.assertEqual(report['capacity']['reason'], 'COMMITTED_RATE_NOT_ABOVE_HEAD')
+        self.assertEqual(process_sample_times, [20, 50])
+        resources = report['capacity']['resources']
+        self.assertEqual(resources['samples'], 2)
+        self.assertEqual(resources['processes']['parser'], {
+            'samples': 2, 'cpu_seconds': 10, 'mean_cpu_cores': 0.333, 'max_sampled_rss_bytes': 51200,
+        })
+        self.assertIsNone(resources['processes']['router']['cpu_seconds'])
+
+    def test_capacity_reads_bsd_and_linux_process_counters(self):
+        children = {'parser': SimpleNamespace(pid=12), 'router': SimpleNamespace(pid=34)}
+        with patch.object(process.subprocess, 'run', return_value=SimpleNamespace(
+                stdout=' 12 76:24.31 1000\n34 1-02:03:04 2048\n888 0:00 2000\n')) as ps:
+            samples = process.sample_capacity_processes(children)
+        self.assertEqual(samples, {
+            'parser': {'cpu_seconds': 4584.31, 'rss_bytes': 1024000},
+            'router': {'cpu_seconds': 93784.0, 'rss_bytes': 2097152},
+        })
+        self.assertEqual(ps.call_args.args[0][-2:], ['-p', '12,34'])
+        self.assertEqual(ps.call_args.kwargs['timeout'], 1)
+        missing_boundary = process.capacity_resources([(0, {}), (10, samples)])
+        self.assertIsNone(missing_boundary['processes']['parser']['cpu_seconds'])
+        self.assertEqual(missing_boundary['processes']['parser']['max_sampled_rss_bytes'], 1024000)
+
+    def test_capacity_fingerprints_the_binary_and_detects_replacement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / 'parser'
+            binary.write_bytes(b'optimized executable')
+            expected = hashlib.sha256(binary.read_bytes()).hexdigest()
+            self.assertEqual(process.capacity_binary(binary), {'sha256': expected, 'bytes': 20})
+            original_hash = hashlib.file_digest
+
+            def replace_binary(open_file, algorithm):
+                replacement = binary.with_suffix('.new')
+                replacement.write_bytes(b'changed')
+                replacement.replace(binary)
+                return original_hash(open_file, algorithm)
+
+            with patch.object(process.hashlib, 'file_digest', side_effect=replace_binary):
+                with self.assertRaisesRegex(VerificationError, 'capacity-binary-changed-during-hash'):
+                    process.capacity_binary(binary)
 
     def test_archive_requires_conditional_authenticated_writes_with_the_exact_page_digest(self):
         with tempfile.TemporaryDirectory() as directory:

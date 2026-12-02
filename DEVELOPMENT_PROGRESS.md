@@ -7077,6 +7077,18 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 发布构建补扫容量与进程资源验收（2026-12-03，P0-1）
+
+容量命令在启动前和观察结束后核对 Parser 与 Router 的二进制字节数及 SHA-256，按容量窗口采集两进程的 CPU 时间和 RSS。报告给出 CPU 秒、平均占用核数、RSS 采样峰值和有效采样数。窗口两端都有样本时计算 CPU 增量。受控测试覆盖暂停期间排除资源读数、缺失采样、macOS 和 Linux 的 CPU 时间格式，以及哈希读取期间二进制被替换。 [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+以 Rust 和 Cargo 1.94.1 在 x86-64 macOS 上对提交 `68405e1` 执行锁定依赖的发布构建。Parser SHA-256 为 `09960e467e9b6c5bff4040638201b9708c8c01d203b254470007cef01d680898`，Router SHA-256 为 `8bfa38fd53dd5f320e103f5350c43bf4141cd9eb94e81a1d8d83cc38ea020770`。
+
+QuickNode 在线、PublicNode 专用回补及 Solana 官方 RPC 独立见证。配置八页并发、160 MiB 本地配额和 15 秒读取期限。积压达到 283 槽后开始计时，90.682 秒内连续落盘且独立核对 47 槽，速率 0.518 槽每秒。同期 finalized 推进 275 槽，速率 3.033 槽每秒，结束时仍积压 511 槽。29 份归档覆盖 `476707304–476707350`，共 165,424,852 字节和 14,747 笔有序主签名。在线首、中、末的 12 份双向两跳报价通过。容量仍判为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。
+
+窗口内两进程均取得 90 组有效资源读数。Parser 占用 5.80 CPU 秒，RSS 采样峰值 280,584,192 字节。Router 占用 0.32 CPU 秒，RSS 采样峰值 18,128,896 字节。采样记录的最大冷却时间为 0 毫秒，回补出现 `HISTORY_SOURCE_DEADLINE`，归档出现 `HISTORY_OWNER_BUSY`。
+
+同一命令从空盘恢复前两页 `476707304–476707309`，共 19,001,323 字节，导入用时 5,030.761 毫秒。错误摘要被拒绝，重复导入新增 0 页，停机撤回四份报价，重启恢复报价且 writer epoch 从 1 升至 2。普通和优化 Python 模式各 60 项通过、2 项独立环境用例跳过。 [联验入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
 ## Solana 即时归档复用已提交的历史边界（2026-12-03，P0-1）
 
 常规 Parser 将已验证的页身份和两端边界随成功落盘的原始页交给同轮归档。归档从已提交字节计算对象摘要，并核对远端读回和本地原始页。重启或重扫 RocksDB 时从存储页提取边界。受控回归核对两条路径生成的清单、边界及原始页逐字节一致，过期领取仍被拒绝。 [归档实现与回归](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
