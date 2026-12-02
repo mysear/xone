@@ -96,15 +96,16 @@ older versions. The codec streams Base64 into the serialized page and decodes
 each receipt directly to bytes. Transfer limits use decoded bytes and storage
 quotas use the serialized page size.
 
-`history.solana_parallel_pages` accepts 1 or 2 and defaults to 1. Two-page
-mode can read up to two independently leased ranges in one scheduler turn.
-The queue admits two when local capacity covers both maximum pages and their
-boundary records. It uses ready disjoint jobs, or splits a tail once the
-queue has covered a range and learned a page width. The earlier lease settles
-before the later page is submitted. Each page checks its pinned finalized
-head, and the queue compares their shared boundary before extending coverage.
-The maximum is eight concurrent RPC requests and two decoded page budgets,
-within a single history duty-cycle turn.
+`history.solana_parallel_pages` accepts 1–8 and defaults to 1. A scheduler
+turn can read independently leased ranges together. The queue reserves room
+for maximum-sized pages and their boundary records under the local byte and
+record quotas, and saves the leases together. It uses ready disjoint jobs,
+or splits tails once the queue has covered a range and learned a page width.
+It settles claims in ascending slot order. Each page checks its pinned
+finalized head, and the queue checks shared boundaries before extending
+coverage. The ceiling is four concurrent RPC requests and one decoded page
+budget per admitted lease in a history duty-cycle turn. Configurations above
+three concurrent pages need a larger local byte quota to reach the limit.
 
 Full `getBlock` responses can use up to three quarters of the 16 MiB page
 budget before Base64 encoding, subject to `journal.max_payload_bytes`. The
@@ -147,8 +148,8 @@ keeps its original primary-endpoint fingerprint. Within that dataset, the
 last endpoint to commit a page is preferred after restart if still configured.
 Status exposes its fingerprint as `last_rpc_source_fingerprint`.
 
-With two leased pages and at least two ready URLs, the earlier page keeps
-the normal preference and the later page tries the next ready URL first.
+With multiple leased pages, initial attempts cycle through the ready URLs,
+starting with the normal preference for the earliest page.
 Each page can still retry on another endpoint within its own deadline and
 decoded-response budget. The later result still commits after the earlier
 attempt settles, with adjacent finalized block links checked at commit.
@@ -281,11 +282,11 @@ commit in one RocksDB batch. Upload failures leave the local evidence available,
 and retrying across a restart reuses identical remote objects.
 
 A scheduler turn selects up to `history.solana_parallel_pages` durable pages
-for offload and checks local capacity. Two-page mode can prepare and upload
-the two selected pages concurrently. The earlier archive attempt settles
-before the later one can reclaim local storage. A failed attempt leaves its
-local page recoverable for retry. Each page leaves RocksDB only after its two
-remote objects pass readback verification and its receipt commits locally.
+for offload and checks local capacity. The worker can prepare and upload the
+selected pages concurrently. It settles archive attempts in slot order.
+A failed attempt leaves its local page recoverable for retry. Each page
+leaves RocksDB only after its two remote objects pass readback verification
+and its receipt commits locally.
 
 Archive preparation and upload can also overlap the next replay. This
 requires room for a full page and its boundary records under the local count

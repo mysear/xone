@@ -1543,10 +1543,10 @@ impl HistoryQueue {
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn claim(&self, now: u64) -> Result<Option<HistoryClaim>> {
-        Ok(self.claim_pages(now, false)?.pop())
+        Ok(self.claim_pages(now, 1)?.pop())
     }
 
-    pub(crate) fn claim_pages(&self, now: u64, parallel: bool) -> Result<Vec<HistoryClaim>> {
+    pub(crate) fn claim_pages(&self, now: u64, maximum: u8) -> Result<Vec<HistoryClaim>> {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
         if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
@@ -1612,32 +1612,49 @@ impl HistoryQueue {
             return Ok(Vec::new());
         };
         let page_reserve = limits.max_batch_bytes as u64 + PAGE_BOUNDARY_RESERVE_BYTES;
-        let can_overlap = parallel
-            && limits.max_records.saturating_sub(s.local_records()) >= 2
-            && limits.max_history_bytes.saturating_sub(s.bytes) >= 2 * page_reserve
-            && !s
-                .jobs
-                .values()
-                .any(|job| job.phase == HistoryPhase::Running && job.lease_until_ms > now);
-
-        let first = s.issue_claim(id, now, limits)?;
-        if can_overlap {
+        let running = s
+            .jobs
+            .values()
+            .any(|job| job.phase == HistoryPhase::Running && job.lease_until_ms > now);
+        let concurrency = if running {
+            1
+        } else {
+            u64::from(maximum)
+                .min(limits.max_records.saturating_sub(s.local_records()))
+                .min(limits.max_history_bytes.saturating_sub(s.bytes) / page_reserve)
+                .max(1) as usize
+        };
+        let mut claims = Vec::with_capacity(concurrency);
+        claims.push(s.issue_claim(id, now, limits)?);
+        let mut encoded = encode(&s, limits)?;
+        while claims.len() < concurrency {
             let mut batch = s.clone();
-            let other = match batch.next_claim_id(now) {
-                Some(id) => Some(id),
-                None => batch.split_claim_tail(&first, limits)?,
-            };
-            if let Some(id) = other {
-                let second = batch.issue_claim(id, now, limits)?;
-                match save(&mut db, &batch, limits) {
-                    Ok(()) => return Ok(vec![first, second]),
-                    Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => {}
-                    Err(error) => return Err(error),
+            let mut next_id = batch.next_claim_id(now);
+            if next_id.is_none() {
+                for claim in &claims {
+                    next_id = batch.split_claim_tail(claim, limits)?;
+                    if next_id.is_some() {
+                        break;
+                    }
                 }
             }
+            let Some(next_id) = next_id else {
+                break;
+            };
+            let claim = batch.issue_claim(next_id, now, limits)?;
+            match encode(&batch, limits) {
+                Ok(bytes) => encoded = bytes,
+                Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => break,
+                Err(error) => return Err(error),
+            }
+            s = batch;
+            claims.push(claim);
         }
-        save(&mut db, &s, limits)?;
-        Ok(vec![first])
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encoded);
+        write(&mut db, batch)?;
+        claims.sort_unstable_by_key(|claim| claim.from);
+        Ok(claims)
     }
     fn valid<'a>(
         &self,

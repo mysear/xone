@@ -904,7 +904,7 @@ impl Config {
                 expected != "chain-parser-rust" || !(1..=15_000).contains(&timeout)
             })
             || h.solana_parallel_pages
-                .is_some_and(|pages| expected != "chain-parser-rust" || !(1..=2).contains(&pages))
+                .is_some_and(|pages| expected != "chain-parser-rust" || !(1..=8).contains(&pages))
             || h.solana_archive_max_bytes.is_some_and(|bytes| {
                 expected != "chain-parser-rust" || !(1..=(4 << 30)).contains(&bytes)
             })

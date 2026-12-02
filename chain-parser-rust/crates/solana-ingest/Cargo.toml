@@ -26,6 +26,7 @@ tonic = { version = "0.14.2", default-features = false, features = ["transport",
 tokio-stream = { version = "0.1.17", features = ["net"] }
 bytes = "1"
 serde.workspace = true
+futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 flate2 = "1"

@@ -136,6 +136,23 @@ class LiveHistoryTests(unittest.TestCase):
             read.assert_called_once()
             sleep.assert_not_called()
 
+    def test_history_witness_retries_a_transient_internal_error_within_the_attempt_limit(self):
+        def unavailable():
+            return urllib.error.HTTPError('https://witness.invalid', 500, 'unavailable', {}, None)
+
+        reply = {'response': {'jsonrpc': '2.0', 'id': 1, 'result': ['witnessed']}}
+        with (patch.object(history, 'rpc_read', side_effect=[unavailable(), reply]) as read,
+              patch.object(history.time, 'sleep') as sleep):
+            self.assertEqual(history.read_witness('witness', 'getBlock', [100]), ['witnessed'])
+            self.assertEqual(read.call_count, 2)
+            sleep.assert_called_once_with(1)
+        with (patch.object(history, 'rpc_read', side_effect=[unavailable() for _ in range(3)]) as read,
+              patch.object(history.time, 'sleep') as sleep):
+            with self.assertRaises(urllib.error.HTTPError):
+                history.read_witness('witness', 'getBlock', [100])
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
     def test_dedicated_history_endpoint_cannot_witness_its_own_archive(self):
         with self.assertRaisesRegex(VerificationError, 'live-history-requires-independent-witness'):
             process.run_live_quote(
@@ -143,6 +160,28 @@ class LiveHistoryTests(unittest.TestCase):
                 history_pages=2, history_endpoints=['https://archive.invalid/'],
                 witness_endpoint='https://archive.invalid',
             )
+
+    def test_quote_block_witness_retries_http_500_and_verifies_the_original_record(self):
+        block = {'blockhash': process.b58encode(bytes([1]) * 32),
+                 'previousBlockhash': process.b58encode(bytes([2]) * 32), 'parentSlot': 99, 'blockTime': 3}
+        response = {'jsonrpc': '2.0', 'id': 1, 'result': block}
+        raw = json.dumps(response).encode()
+        record = {'method': 'getBlock', 'params': [100, {'commitment': 'finalized'}], 'response': response,
+                  'raw_response_base64': base64.b64encode(raw).decode(), 'raw_response_sha256': hashlib.sha256(raw).hexdigest()}
+        snapshot = {'block': {'number_or_slot': 100, 'hash': block['blockhash'],
+                              'parent_hash': block['previousBlockhash'], 'timestamp_ms': 3000}}
+        error = urllib.error.HTTPError('https://witness.invalid', 500, 'unavailable', {}, None)
+        with (patch.object(history, 'rpc_read', side_effect=[error, record]) as read,
+              patch.object(history.time, 'sleep') as sleep):
+            self.assertEqual(process.live_block_witness(snapshot, 'witness'),
+                             {'slot': 100, 'hash': block['blockhash'], 'parent_slot': 99})
+            self.assertEqual(read.call_count, 2)
+            sleep.assert_called_once_with(1)
+        corrupted = dict(record, raw_response_sha256='0' * 64)
+        with patch.object(history, 'rpc_read', return_value=corrupted) as read:
+            with self.assertRaisesRegex(VerificationError, 'rpc-raw-response-hash'):
+                process.live_block_witness(snapshot, 'witness')
+            read.assert_called_once()
 
     def test_history_deadline_reports_verified_partial_progress_without_passing(self):
         def online(slot):
@@ -230,7 +269,8 @@ class LiveHistoryTests(unittest.TestCase):
         with (
             patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
                                       '--history-pages', '2', '--witness-endpoint', 'witness',
-                                      '--history-capacity-seconds', '90', '--history-rpc-read-timeout-ms', '15000']),
+                                      '--history-capacity-seconds', '90', '--history-rpc-read-timeout-ms', '15000',
+                                      '--history-parallel-pages', '8', '--history-archive-max-bytes', '150994944']),
             patch.object(process, 'run_live_quote', return_value=report) as run,
             patch('builtins.print') as output,
             self.assertRaises(SystemExit) as result,
@@ -238,6 +278,8 @@ class LiveHistoryTests(unittest.TestCase):
             process.main()
         self.assertEqual(run.call_args.kwargs['history_capacity_seconds'], 90)
         self.assertEqual(run.call_args.kwargs['history_rpc_read_timeout_ms'], 15000)
+        self.assertEqual(run.call_args.kwargs['history_parallel_pages'], 8)
+        self.assertEqual(run.call_args.kwargs['history_archive_max_bytes'], 150994944)
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(json.loads(output.call_args.args[0]), report)
 

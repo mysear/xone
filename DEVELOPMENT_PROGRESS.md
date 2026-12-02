@@ -7065,6 +7065,18 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史窗口并发扩展与配额预约（2026-12-03，P0-1）
+
+常规 Rust Parser 的 `history.solana_parallel_pages` 支持 1–8，默认仍为 1。队列在同一次持久写入前，按可用页数、字节和队列序列化上限确定可领取的窗口数。同批窗口轮流选择可用来源，各自完成证据核验和切换。读取和上传可并行，写入依次复核槽位及相邻边界。后台墙钟占比继续约束每轮任务。主网验收支持设置并核对本地字节配额。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [验收用法](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+常规 Parser 回归设置八页上限、本地五页与 80 MiB 配额。第一份前缀落盘后，仅槽位 `2–5` 获得领取凭证。阻塞槽位 `2` 时，槽位 `5` 完成关闭锚点读取，持久覆盖仍停在 `1`。解除阻塞后依序覆盖至 `5`，下一缺口从 `6` 开始，在线快照仍可用。 [并发回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+四页主网首跑在 Pocket 独立签名核对时返回 HTTP 500，复跑在首次报价的区块头见证时遇到相同错误，两次均未生成完整报告。历史归档和报价快照共享见证读取的三次尝试与 45 秒总期限，HTTP 500 纳入重试。定向用例覆盖暂时失败后恢复、连续失败后拒绝及原始字节摘要错误。 [见证核对](integration/tools/acceptance/solana_finalized_history.py)
+
+改用 Solana 官方 RPC 独立见证、PublicNode 补扫和 QuickNode 在线读取。四页并发、128 MiB 本地字节配额及 15,000 毫秒读取期限实际生效，观测到同时在途四页。120.242 秒容量窗口内，连续持久化 18 槽，finalized 推进 565 槽，连续积压从 30 增至 577 槽。独立核对的连续归档覆盖 `476649320–476649323` 四槽，共 12,592,746 字节和 1,569 笔有序交易主签名。初始、补扫中和结束共 12 份双向两跳 ExactIn 和 ExactOut 报价通过。容量判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`，持续追赶与原生历史 Bank 仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 配置与定向回归 189 项通过、3 项独立环境用例跳过，Python 普通和优化模式各 51 项通过、2 项跳过。进度文档检查 17 项、Rust 格式和定向 Clippy 均通过。
+
 ## Solana 历史 RPC 冷却到期与同次领取切换（2026-12-03，P0-1）
 
 历史 worker 在一次来源尝试失败后重新检查尚未尝试的端点。若有端点在上一读请求期间结束冷却，可在同一次领取中使用剩余时间和传输字节预算完成当前页。选定期限时只计入当下可用端点。带有效 `Retry-After` 的失败保留页宽和普通传输错误的计数，队列按最小重试间隔安排检查，由端点继续执行完整冷却。固定的后台墙钟调度占比继续约束历史任务。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

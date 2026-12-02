@@ -115,7 +115,7 @@ def rpc_result(reply):
     return reply['result']
 
 
-def read_witness(endpoint, method, params):
+def read_witness_record(endpoint, method, params):
     deadline = time.monotonic() + 45
     for attempt in range(3):
         remaining = deadline - time.monotonic()
@@ -125,7 +125,7 @@ def read_witness(endpoint, method, params):
         except HTTPError as error:
             retry_after = error.headers.get('Retry-After', '').strip() if error.headers is not None else ''
             error.close()
-            if error.code not in (429, 503) or attempt == 2:
+            if error.code not in (429, 500, 503) or attempt == 2:
                 raise
             delay = 2 ** attempt
             try:
@@ -142,7 +142,11 @@ def read_witness(endpoint, method, params):
                 raise
             time.sleep(delay)
         else:
-            return rpc_result(result['response'])
+            return result
+
+
+def read_witness(endpoint, method, params):
+    return rpc_result(read_witness_record(endpoint, method, params)['response'])
 
 
 def witness_page(page, endpoint):

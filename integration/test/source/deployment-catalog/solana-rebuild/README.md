@@ -88,9 +88,9 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 `--history-endpoint` 对本次运行设置 `history.solana_rpc_urls`，可按历史主备顺序重复传入。归档页的来源摘要须对应历史列表中的端点。`--fallback-endpoint` 可继续为在线 Parser 设置备用 RPC。
 
-加入 `--history-parallel-pages 2` 可并行读取两个历史窗口，也可并行上传两份已落盘的归档。报告的 `parallel_pages` 为 Parser 实际配置，每次观察的 `running_pages` 为已领取的在途页数。使用 `--history-pages 3` 可覆盖学习页宽后继续领取的场景。持久化按领取顺序复核相邻边界，每份归档经读回验证并写入回执后才会释放本地页。
+`--history-parallel-pages` 接受 1–8，控制每轮同时读取的历史窗口数和并行上传的已落盘归档数。报告的 `parallel_pages` 为 Parser 配置，每次观察的 `running_pages` 为已领取的在途页数。队列按本地限额预留每页及边界的空间，默认 64 MiB 至多容纳三个完整预留。可用 `--history-archive-max-bytes 134217728` 给更大的批次预留空间，最终值由报告的 `archive_max_bytes` 核对。持久化按槽位顺序复核相邻边界，每份归档通过读回验证并写入回执后才释放本地页。
 
-同时配置两个可用历史 RPC 时，后一页优先使用另一端点。两页分别保留同一页内的来源一致性和失败切换。可用 `--history-rpc-read-timeout-ms 15000` 为本次验收设置每页含备用源的总读取期限，报告核对 Parser 生效的 `rpc_read_timeout_ms`。在线报价与归档期限仍由各自配置约束。
+配置多个可用历史 RPC 时，批内各页轮流选择首个来源，每页分别保留来源一致性和失败切换。可用 `--history-rpc-read-timeout-ms 15000` 为本次验收设置每页含备用源的总读取期限，报告核对 Parser 生效的 `rpc_read_timeout_ms`。在线报价与归档期限仍由各自配置约束。
 
 加入 `--history-capacity-seconds 90` 可观察持续积压下的补扫速率。窗口从历史连续水位落后于 finalized 且没有预先完成的离散覆盖时开始，支持 30–300 秒。报告从同一起止采样扣除初始水位和覆盖，分别给出 finalized 推进速率、连续持久化速率和独立核对后的速率。`--history-pages` 限定独立核对的连续归档页数，报告因此给出保守的已核验速率。只有完整窗口保持积压、finalized 继续推进且已核验速率更高时，才输出预计清空剩余积压的时间并通过容量门槛。容量不足时仍输出观测报告，退出码为 1。
 

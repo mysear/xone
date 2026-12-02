@@ -14,7 +14,14 @@ fn solana_parallel_history_pages_are_optional_and_bounded() {
         .unwrap()
         .get("solana_parallel_pages")
         .is_none());
-    for (pages, valid) in [(0, false), (1, true), (2, true), (3, false)] {
+    for (pages, valid) in [
+        (0, false),
+        (1, true),
+        (2, true),
+        (4, true),
+        (8, true),
+        (9, false),
+    ] {
         cfg.history.solana_parallel_pages = Some(pages);
         assert_eq!(cfg.validate("chain-parser-rust").is_ok(), valid);
     }

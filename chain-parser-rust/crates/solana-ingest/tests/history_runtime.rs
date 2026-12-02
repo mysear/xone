@@ -401,16 +401,21 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
-    let consecutive = matches!(mode, 45 | 46 | 48..=50);
+    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55);
+    let last_parallel_slot = match mode {
+        45 | 46 => 3,
+        55 => 5,
+        _ => 0,
+    };
     let head = s.head.load(Ordering::SeqCst);
     let reads_bound_head = method == "getBlock"
         && body["params"][0] == head
         && body["params"][1]["transactionDetails"] == "none";
-    if matches!(mode, 45 | 46)
+    if last_parallel_slot != 0
         && reads_bound_head
         && s.calls.lock().unwrap().iter().any(|r| {
             r["method"] == "getBlock"
-                && r["params"][0] == 3
+                && r["params"][0] == last_parallel_slot
                 && r["params"][1]["transactionDetails"] == "full"
         })
     {
@@ -483,7 +488,7 @@ async fn public_history_rpc(
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":503}})),
                 );
             }
-            if matches!(mode, 45 | 46) && (2..=3).contains(&from) {
+            if (2..=last_parallel_slot).contains(&from) {
                 assert_eq!(from, to);
                 s.parallel_page_wave.wait().await;
                 if from == 2 {
@@ -574,7 +579,7 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
-            if matches!(mode, 45 | 46 | 48)
+            if matches!(mode, 45 | 46 | 48 | 55)
                 && slot == 2
                 && details == "full"
                 && !s.parallel_seed_failed.swap(true, Ordering::SeqCst)
@@ -749,7 +754,7 @@ async fn history_rpc(
         bound_head_reads: AtomicU64::new(0),
         retry_after_responses: AtomicU64::new(0),
         parallel_seed_failed: std::sync::atomic::AtomicBool::new(false),
-        parallel_page_wave: tokio::sync::Barrier::new(2),
+        parallel_page_wave: tokio::sync::Barrier::new(if mode == 55 { 4 } else { 2 }),
         release_first_page: tokio::sync::Semaphore::new(0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2061,6 +2066,56 @@ async fn parallel_history_pages_read_together_and_check_the_boundary_in_commit_o
         http.abort();
         server.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
+    let (mut h, source, server) = setup(55).await;
+    h.cfg.config.history.solana_parallel_pages = Some(8);
+    h.cfg.config.history.solana_archive_max_pages = Some(5);
+    h.cfg.config.history.solana_archive_max_bytes = Some(80 << 20);
+    h.cfg.config.journal.request_timeout_ms = 5000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        source.pending.subscribe().wait_for(|read| *read),
+    )
+    .await
+    .expect("the fourth page must read its closing anchor while the first is held")
+    .unwrap();
+    let held = history_status(&url).await;
+    assert_eq!(held["parallel_pages"], 8);
+    assert_eq!(held["queue"]["records"], 1);
+    assert_eq!(held["queue"]["covered_ranges"][0]["to"], 1);
+    let mut running: Vec<_> = held["queue"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|job| job["phase"] == "Running")
+        .map(|job| job["next"].as_u64().unwrap())
+        .collect();
+    running.sort_unstable();
+    assert_eq!(running, [2, 3, 4, 5]);
+    source.release_first_page.add_permits(1);
+    let complete = wait_history(&url, |s| s["queue"]["records"] == 5).await;
+    assert_eq!(complete["queue"]["covered_ranges"][0]["to"], 5);
+    assert_eq!(complete["queue"]["missing_ranges"][0]["from"], 6);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

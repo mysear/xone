@@ -5,6 +5,7 @@ use crate::{
     rpc::{build_client, provider_deadline},
     store::Store,
 };
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -1402,6 +1403,41 @@ struct UploadedHistory {
     page: HistoryArchivePage,
     receipt: HistoryArchiveReceipt,
 }
+
+async fn finish_in_order<R, T, F>(
+    reads: impl ExactSizeIterator<Item = R>,
+    mut finish: impl FnMut(T) -> F,
+) -> Result<bool>
+where
+    R: Future<Output = T>,
+    F: Future<Output = Result<bool>>,
+{
+    let count = reads.len();
+    if count == 0 {
+        return Ok(false);
+    }
+    let (send, mut ready) = tokio::sync::mpsc::channel(count);
+    let read = async move {
+        let reads = stream::iter(reads).buffered(count);
+        tokio::pin!(reads);
+        while let Some(page) = reads.next().await {
+            if send.send(page).await.is_err() {
+                break;
+            }
+        }
+    };
+    let settle = async {
+        let mut result = Ok(false);
+        while let Some(page) = ready.recv().await {
+            let settled = finish(page).await;
+            result = result.and_then(|saved| settled.map(|next| saved || next));
+        }
+        result
+    };
+    // Keep reading while prior results settle. The stream yields in input
+    // order, and the bounded channel holds at most this turn's pages.
+    tokio::join!(read, settle).1
+}
 impl HistoryRuntime {
     pub fn new(
         config: &ConfigSnapshot,
@@ -1908,43 +1944,36 @@ impl HistoryRuntime {
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<bool> {
-        let mut pages = pages.into_iter();
-        let Some(first) = pages.next() else {
-            return Ok(false);
-        };
-        let mut second_stop = stop.clone();
-        let mut second_changes = changes.clone();
-        let earlier = async {
-            let uploaded = self
-                .upload_archive(queue, remote, first, stop, changes)
-                .await?;
-            Self::finish_archive(queue, uploaded).await
-        };
-        let Some(second) = pages.next() else {
-            return earlier.await;
-        };
-        let (first_result, later) = tokio::join!(
-            earlier,
-            self.upload_archive(queue, remote, second, &mut second_stop, &mut second_changes)
-        );
-        // Uploads are independent. Serialize the slot-ordered local writes
-        // that replace the payloads with receipts and shared boundary keys.
-        let second_result = if *second_stop.borrow()
-            || second_stop.has_changed().is_err()
-            || second_changes.has_changed().unwrap_or(true)
-            || self.closed.load(Ordering::SeqCst)
-        {
-            Ok(false)
-        } else {
-            match later {
-                Ok(uploaded) => Self::finish_archive(queue, uploaded).await,
-                Err(error) => Err(error),
+        let stop = &*stop;
+        let changes = &*changes;
+        let reads = pages.into_iter().map(|candidate| async move {
+            self.upload_archive(
+                queue,
+                remote,
+                candidate,
+                &mut stop.clone(),
+                &mut changes.clone(),
+            )
+            .await
+        });
+        finish_in_order(reads, |uploaded| async move {
+            if self.history_cancelled(stop, changes) {
+                return Ok(false);
             }
-        };
-        let first_finished = matches!(first_result, Ok(true));
-        first_result
-            .and(second_result)
-            .map(|second_finished| first_finished || second_finished)
+            Self::finish_archive(queue, uploaded?).await
+        })
+        .await
+    }
+
+    fn history_cancelled(
+        &self,
+        stop: &watch::Receiver<bool>,
+        changes: &watch::Receiver<u64>,
+    ) -> bool {
+        *stop.borrow()
+            || stop.has_changed().is_err()
+            || changes.has_changed().unwrap_or(true)
+            || self.closed.load(Ordering::SeqCst)
     }
 
     async fn replay_pages(
@@ -1960,54 +1989,49 @@ impl HistoryRuntime {
             return Ok(false);
         }
         let reader = queue.clone();
-        let parallel = self.parallel_pages == 2;
+        let parallel_pages = self.parallel_pages;
         let claims = tokio::task::spawn_blocking(move || {
-            reader.claim_pages(xone_observability::now_ms(), parallel)
+            reader.claim_pages(xone_observability::now_ms(), parallel_pages)
         })
         .await
         .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        let mut claims = claims.into_iter();
-        let Some(first) = claims.next() else {
+        let Some(first) = claims.first() else {
             return Ok(false);
         };
-
-        let second = claims.next();
-        let alternate = second.as_ref().and_then(|_| {
-            let now = tokio::time::Instant::now();
-            self.source_order(key, first.last_rpc_source_fingerprint.as_deref())
-                .filter(|source| !source.cooling(now))
-                .nth(1)
-                .map(|source| source.fingerprint.as_str())
+        let now = tokio::time::Instant::now();
+        let mut sources = self
+            .source_order(key, first.last_rpc_source_fingerprint.as_deref())
+            .filter(|source| !source.cooling(now))
+            .map(|source| source.fingerprint.as_str())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .cycle();
+        let stop = &*stop;
+        let changes = &*changes;
+        let reads = claims.into_iter().map(|claim| {
+            let preferred = sources.next();
+            async move {
+                let outcome = self
+                    .fetch_claim(
+                        key,
+                        &claim,
+                        preferred,
+                        &mut stop.clone(),
+                        &mut changes.clone(),
+                    )
+                    .await;
+                (claim, outcome)
+            }
         });
-        let mut second_stop = stop.clone();
-        let mut second_changes = changes.clone();
-        let earlier = async {
-            let outcome = self.fetch_claim(key, &first, None, stop, changes).await;
-            self.finish_claim(queue, first, outcome).await
-        };
-        let Some(second) = second else {
-            return earlier.await;
-        };
-        let (first_result, mut second_outcome) = tokio::join!(
-            earlier,
-            self.fetch_claim(
-                key,
-                &second,
-                alternate,
-                &mut second_stop,
-                &mut second_changes
-            )
-        );
-        // The later page can finish its read early, but commits only after
-        // the first claim settles so adjacent evidence is checked in order.
-        if *second_stop.borrow()
-            || second_stop.has_changed().is_err()
-            || second_changes.has_changed().unwrap_or(true)
-        {
-            second_outcome = Ok(None);
-        }
-        let second_result = self.finish_claim(queue, second, second_outcome).await;
-        first_result.and(second_result)
+        finish_in_order(reads, |(claim, outcome)| async move {
+            let outcome = if self.history_cancelled(stop, changes) {
+                Ok(None)
+            } else {
+                outcome
+            };
+            self.finish_claim(queue, claim, outcome).await
+        })
+        .await
     }
 
     async fn fetch_claim(
