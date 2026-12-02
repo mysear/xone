@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the archived Avalanche swap in the pinned upstream Coreth executor."""
+"""Replay the archived Avalanche swap and its following settlement window in Coreth."""
 
 import argparse
 import hashlib
@@ -29,6 +29,8 @@ CAPTURES = (
     '99661976-beacon-roots',
     '99661976-v3-access-state',
     '99661976-v3-signed',
+    '99661976-window-state',
+    '99661977-99661981-window',
 )
 
 

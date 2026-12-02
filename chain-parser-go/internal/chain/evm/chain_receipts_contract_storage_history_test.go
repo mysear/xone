@@ -40,6 +40,12 @@ type avalancheHistoricalCapture map[string]struct {
 
 func (capture avalancheHistoricalCapture) checkedResult(t *testing.T, name, method string, params []any) json.RawMessage {
 	t.Helper()
+	capture.checkRequest(t, name, method, params)
+	return capture.result(t, name)
+}
+
+func (capture avalancheHistoricalCapture) checkRequest(t *testing.T, name, method string, params []any) {
+	t.Helper()
 	expected, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +54,6 @@ func (capture avalancheHistoricalCapture) checkedResult(t *testing.T, name, meth
 	if json.Unmarshal(capture[name].Request, &got) != nil || json.Unmarshal(expected, &want) != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%s: captured request differs from the pinned call", name)
 	}
-	return capture.result(t, name)
 }
 
 func loadAvalancheHistoricalCapture(t *testing.T, path string) avalancheHistoricalCapture {
@@ -74,7 +79,7 @@ func loadAvalancheHistoricalCapture(t *testing.T, path string) avalancheHistoric
 	return capture
 }
 
-func (capture avalancheHistoricalCapture) result(t *testing.T, name string) json.RawMessage {
+func (capture avalancheHistoricalCapture) response(t *testing.T, name string) []byte {
 	t.Helper()
 	record := capture[name]
 	body := []byte(record.Response)
@@ -82,6 +87,12 @@ func (capture avalancheHistoricalCapture) result(t *testing.T, name string) json
 	if record.Status != 200 || hex.EncodeToString(digest[:]) != record.SHA256 {
 		t.Fatalf("%s: invalid captured response", name)
 	}
+	return body
+}
+
+func (capture avalancheHistoricalCapture) result(t *testing.T, name string) json.RawMessage {
+	t.Helper()
+	body := capture.response(t, name)
 	var response struct {
 		JSONRPC string
 		ID      int

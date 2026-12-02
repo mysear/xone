@@ -24,6 +24,7 @@ import (
 	"github.com/ava-labs/avalanchego/vms/components/gas"
 	"github.com/ava-labs/avalanchego/vms/saevm/blocks"
 	"github.com/ava-labs/avalanchego/vms/saevm/gastime"
+	"github.com/ava-labs/avalanchego/vms/saevm/hook"
 	"github.com/ava-labs/avalanchego/vms/saevm/proxytime"
 	"github.com/ava-labs/avalanchego/vms/saevm/saetest"
 	"github.com/ava-labs/avalanchego/vms/saevm/saexec"
@@ -125,6 +126,24 @@ func addXoneProof(t *testing.T, capture xoneCapture, key string, disk ethdb.Data
 	}
 }
 
+func addXoneStateRecords(t *testing.T, capture xoneCapture, disk ethdb.Database) {
+	t.Helper()
+	for key := range capture {
+		switch {
+		case strings.HasSuffix(key, "-eth_getProof"):
+			addXoneProof(t, capture, key, disk)
+		case strings.HasSuffix(key, "-eth_getCode"):
+			var code hexutil.Bytes
+			capture.result(t, key, &code)
+			if len(code) != 0 {
+				rawdb.WriteCode(disk, crypto.Keccak256Hash(code), code)
+			}
+		default:
+			t.Fatalf("unexpected historical prestate record %s", key)
+		}
+	}
+}
+
 type xoneHistoryContext struct {
 	t       *testing.T
 	headers map[uint64]*types.Header
@@ -214,20 +233,7 @@ func TestXoneReplayHistoricalCorethSwap(t *testing.T) {
 	if len(proofs) != 44 {
 		t.Fatal("unexpected historical prestate inventory")
 	}
-	for key := range proofs {
-		switch {
-		case strings.HasSuffix(key, "-eth_getProof"):
-			addXoneProof(t, proofs, key, disk)
-		case strings.HasSuffix(key, "-eth_getCode"):
-			var code hexutil.Bytes
-			proofs.result(t, key, &code)
-			if len(code) != 0 {
-				rawdb.WriteCode(disk, crypto.Keccak256Hash(code), code)
-			}
-		default:
-			t.Fatalf("unexpected historical prestate record %s", key)
-		}
-	}
+	addXoneStateRecords(t, proofs, disk)
 	addXoneProof(t, readXoneCapture(t, "99661976-beacon-roots"), "parent-beacon-roots", disk)
 	nodes := triedb.NewDatabase(disk, triedb.HashDefaults)
 	defer nodes.Close()
@@ -258,34 +264,161 @@ func TestXoneReplayHistoricalCorethSwap(t *testing.T) {
 	}
 	var mined types.Receipts
 	history.result(t, "hash-receipts", &mined)
-	if len(result.Receipts) != 1 || len(mined) != 1 {
-		t.Fatal("unexpected receipt count")
-	}
-	got, want := result.Receipts[0], mined[0]
-	gotWire, gotErr := got.MarshalBinary()
-	wantWire, wantErr := want.MarshalBinary()
+	checkXoneReceipts(t, header, txs, result.Receipts, mined)
 	receiptRoot := types.DeriveSha(result.Receipts, trie.NewStackTrie(nil))
-	if gotErr != nil || wantErr != nil || !bytes.Equal(gotWire, wantWire) ||
-		got.TxHash != tx.Hash() || got.TxHash != want.TxHash || got.BlockHash != header.Hash() || got.BlockHash != want.BlockHash ||
-		got.TransactionIndex != 0 || want.TransactionIndex != 0 ||
-		got.GasUsed != want.GasUsed || got.EffectiveGasPrice == nil || want.EffectiveGasPrice == nil ||
-		got.EffectiveGasPrice.Cmp(want.EffectiveGasPrice) != 0 ||
-		receiptRoot != settlement.ReceiptHash {
-		t.Fatalf("native receipt differs: status %d/%d, gas %d/%d, price %v/%v, logs %d/%d, root %s/%s (%v, %v)",
-			got.Status, want.Status, got.GasUsed, want.GasUsed, got.EffectiveGasPrice, want.EffectiveGasPrice,
-			len(got.Logs), len(want.Logs), receiptRoot, settlement.ReceiptHash, gotErr, wantErr)
+	if receiptRoot != settlement.ReceiptHash {
+		t.Fatalf("native receipt root %s, want %s", receiptRoot, settlement.ReceiptHash)
 	}
 	root := statedb.IntermediateRoot(true)
 	if root != settlement.Root || statedb.Error() != nil {
 		t.Fatalf("native state root %s, want %s (state error %v)", root, settlement.Root, statedb.Error())
 	}
-	finalGas := result.FinishBy.Gas
+	checkXoneGasClock(t, hooks, header, result.FinishBy.Gas, after)
+	got := result.Receipts[0]
+	t.Logf("native block %d: tx %s, gas %d, receipt root %s, state root %s, settled gas clock %d + %d",
+		height, got.TxHash, got.GasUsed, settlement.ReceiptHash, root, after.GasUnix, after.GasNumerator)
+	t.Run("following_settlement_window", func(t *testing.T) {
+		replayXoneCorethWindow(t, hooks, block, result, settlement)
+	})
+}
+
+func checkXoneGasClock(t *testing.T, hooks *hooks, header *types.Header, finalGas *gastime.Time, after hook.Settled) {
+	t.Helper()
 	finalTarget, _ := hooks.GasConfigAfter(header)
 	if finalGas.Unix() != after.GasUnix || finalGas.Fraction().Numerator != after.GasNumerator ||
 		finalGas.Rate() != finalTarget*gastime.TargetToRate || finalGas.Excess() != after.Excess {
 		t.Fatalf("native gas clock %d + %d, excess %d, want %d + %d, excess %d",
 			finalGas.Unix(), finalGas.Fraction().Numerator, finalGas.Excess(), after.GasUnix, after.GasNumerator, after.Excess)
 	}
-	t.Logf("native block %d: tx %s, gas %d, receipt root %s, state root %s, settled gas clock %d + %d",
-		height, got.TxHash, got.GasUsed, settlement.ReceiptHash, root, finalGas.Unix(), finalGas.Fraction().Numerator)
+}
+
+func checkXoneReceipts(t *testing.T, header *types.Header, txs types.Transactions, got, want types.Receipts) {
+	t.Helper()
+	if len(got) != len(want) || len(got) != len(txs) {
+		t.Fatalf("unexpected receipt count at %s: %d/%d for %d transactions", header.Number, len(got), len(want), len(txs))
+	}
+	hash := header.Hash()
+	for i, receipt := range got {
+		expected := want[i]
+		wire, gotErr := receipt.MarshalBinary()
+		expectedWire, wantErr := expected.MarshalBinary()
+		if gotErr != nil || wantErr != nil || !bytes.Equal(wire, expectedWire) ||
+			receipt.TxHash != txs[i].Hash() || receipt.TxHash != expected.TxHash || receipt.BlockHash != hash || expected.BlockHash != hash ||
+			receipt.TransactionIndex != uint(i) || expected.TransactionIndex != uint(i) ||
+			receipt.GasUsed != expected.GasUsed || receipt.EffectiveGasPrice == nil || expected.EffectiveGasPrice == nil ||
+			receipt.EffectiveGasPrice.Cmp(expected.EffectiveGasPrice) != 0 {
+			t.Fatalf("native receipt %s/%d differs: status %d/%d, gas %d/%d, price %v/%v, logs %d/%d (%v, %v)",
+				header.Number, i, receipt.Status, expected.Status, receipt.GasUsed, expected.GasUsed, receipt.EffectiveGasPrice,
+				expected.EffectiveGasPrice, len(receipt.Logs), len(expected.Logs), gotErr, wantErr)
+		}
+	}
+}
+
+func replayXoneCorethWindow(t *testing.T, hooks *hooks, parent *blocks.Block, prior *saexec.ExecutionResults, firstSettlement *types.Header) {
+	t.Helper()
+	const (
+		start = 99661977
+		end   = 99661981
+		last  = 99661983
+	)
+	history := readXoneCapture(t, "99661977-99661981-window")
+	headers := map[uint64]*types.Header{start - 1: parent.Header()}
+	for n := uint64(start); n <= last; n++ {
+		header := history.header(t, fmt.Sprint(n))
+		if header.Number.Uint64() != n || header.ParentHash != headers[n-1].Hash() {
+			t.Fatalf("broken continuous native lineage at %d", n)
+		}
+		headers[n] = header
+	}
+	settlement := headers[last]
+	settled := hooks.SettledBy(settlement)
+	if headers[last-1].Hash() != firstSettlement.Hash() ||
+		settlement.Hash() != common.HexToHash("0x10b5cf12ac5828f46c8c77a73618e011785978e545279fb2300a838465b59d34") ||
+		history.header(t, "publicnode-99661983").Hash() != settlement.Hash() || settled.Height != end {
+		t.Fatal("unexpected native settlement boundary")
+	}
+	disk := rawdb.NewMemoryDatabase()
+	defer disk.Close()
+	capture := readXoneCapture(t, "99661976-window-state")
+	if len(capture) != 48 {
+		t.Fatal("unexpected native window state inventory")
+	}
+	addXoneStateRecords(t, capture, disk)
+	nodes := triedb.NewDatabase(disk, triedb.HashDefaults)
+	defer nodes.Close()
+	db := state.NewDatabaseWithNodeDB(disk, nodes)
+	root := firstSettlement.Root
+	xdb := saetest.NewExecutionResultsDB()
+	if err := parent.MarkExecuted(disk, xdb, prior.FinishBy.Gas, prior.FinishBy.Wall, prior.BaseFee.ToBig(), prior.Receipts, root, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	log := logging.NoLog{}
+	chainContext := xoneHistoryContext{t: t, headers: headers}
+	var receipts types.Receipts
+	for n := uint64(start); n <= end; n++ {
+		header := headers[n]
+		if customtypes.GetHeaderExtra(header).ExtDataHash != customtypes.EmptyExtDataHash {
+			t.Fatalf("unarchived cross-chain data at %d", n)
+		}
+		txs, mined := readXoneWindowBody(t, history, header)
+		eth := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: txs})
+		if err := hooks.VerifyBlockSyntax(eth); err != nil {
+			t.Fatalf("native block syntax at %d: %v", n, err)
+		}
+		block, err := blocks.New(eth, parent, nil, hooks, log)
+		if err != nil || block.Synchronous() {
+			t.Fatalf("construct asynchronous block %d: %v", n, err)
+		}
+		statedb, err := state.New(root, db, nil)
+		if err != nil {
+			t.Fatalf("open state before block %d: %v", n, err)
+		}
+		result, err := saexec.Execute(block, statedb, hooks, hooks.chainConfig, chainContext, log)
+		if err != nil {
+			t.Fatalf("execute native block %d: %v", n, err)
+		}
+		checkXoneReceipts(t, header, txs, result.Receipts, mined)
+		root, err = statedb.Commit(n, true)
+		if err != nil || statedb.Error() != nil {
+			t.Fatalf("commit native block %d: %v (state %v)", n, err, statedb.Error())
+		}
+		if err := block.MarkExecuted(disk, xdb, result.FinishBy.Gas, result.FinishBy.Wall, result.BaseFee.ToBig(), result.Receipts, root, nil); err != nil {
+			t.Fatalf("record native block %d: %v", n, err)
+		}
+		receipts = append(receipts, result.Receipts...)
+		parent, prior = block, result
+	}
+	wantReceiptRoot := settlement.ReceiptHash
+	if len(receipts) != 11 || root != settlement.Root ||
+		types.DeriveSha(receipts, trie.NewStackTrie(nil)) != wantReceiptRoot || types.CreateBloom(receipts) != settlement.Bloom {
+		t.Fatalf("native window commitment differs: %d receipts, state root %s/%s", len(receipts), root, settlement.Root)
+	}
+	checkXoneGasClock(t, hooks, headers[end], prior.FinishBy.Gas, settled)
+	t.Logf("native window %d–%d: %d receipts, receipt root %s, state root %s, settled gas clock %d + %d",
+		start, end, len(receipts), wantReceiptRoot, root, settled.GasUnix, settled.GasNumerator)
+}
+
+func readXoneWindowBody(t *testing.T, capture xoneCapture, header *types.Header) (types.Transactions, types.Receipts) {
+	t.Helper()
+	n := header.Number.Uint64()
+	var full struct{ Transactions []struct{ Hash common.Hash } }
+	capture.result(t, fmt.Sprint(n), &full)
+	txs := make(types.Transactions, len(full.Transactions))
+	receipts := make(types.Receipts, len(full.Transactions))
+	for i, item := range full.Transactions {
+		var wire hexutil.Bytes
+		capture.result(t, fmt.Sprintf("signed-%d-%d", n, i), &wire)
+		tx := new(types.Transaction)
+		if err := tx.UnmarshalBinary(wire); err != nil || tx.Hash() != item.Hash {
+			t.Fatalf("unexpected signed transaction at %d/%d: %v", n, i, err)
+		}
+		txs[i] = tx
+		receipts[i] = new(types.Receipt)
+		capture.result(t, fmt.Sprintf("receipt-%d-%d", n, i), receipts[i])
+	}
+	if types.DeriveSha(txs, trie.NewStackTrie(nil)) != header.TxHash {
+		t.Fatalf("signed transactions do not match native body at %d", n)
+	}
+	return txs, receipts
 }
