@@ -350,6 +350,7 @@ pub struct HistoryRestoreResult {
     pub covered_ranges: Vec<Gap>,
 }
 
+#[derive(Debug)]
 pub(crate) struct HistoryArchiveCandidate {
     suffix: String,
     payload: Vec<u8>,
@@ -1846,7 +1847,7 @@ impl HistoryQueue {
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
         let prepared = self.prepare_page(c, page, now, HistoryPageOrigin::Caller)?;
-        self.commit_prepared_page(prepared, now)
+        self.commit_prepared_page(prepared, now).map(|_| ())
     }
     pub(crate) fn prepare_page(
         &self,
@@ -1878,7 +1879,11 @@ impl HistoryQueue {
         })
     }
 
-    pub(crate) fn commit_prepared_page(&self, page: PreparedHistoryPage, now: u64) -> Result<()> {
+    pub(crate) fn commit_prepared_page(
+        &self,
+        page: PreparedHistoryPage,
+        now: u64,
+    ) -> Result<HistoryArchiveCandidate> {
         let PreparedHistoryPage {
             claim,
             to,
@@ -1900,7 +1905,8 @@ impl HistoryQueue {
         }
         let dataset_revision = format!("{}/{:020}", hash(&c.dataset)?, c.canonical_revision);
         let page_prefix = format!("{PAGE_PREFIX}{dataset_revision}/");
-        let key = format!("{page_prefix}{:020}-{to:020}", c.from);
+        let suffix = format!("{dataset_revision}/{:020}-{to:020}", c.from);
+        let key = format!("{PAGE_PREFIX}{suffix}");
         if db
             .db
             .get_pinned(key.as_bytes())
@@ -1908,10 +1914,7 @@ impl HistoryQueue {
             .is_some()
             || db
                 .db
-                .get_pinned(
-                    format!("{ARCHIVE_PREFIX}{dataset_revision}/{:020}-{to:020}", c.from)
-                        .as_bytes(),
-                )
+                .get_pinned(format!("{ARCHIVE_PREFIX}{suffix}").as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?
                 .is_some()
         {
@@ -2013,12 +2016,16 @@ impl HistoryQueue {
         s.last_error.clear();
         s.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
         prune_completed(&mut s, &self.registration.limits);
-        batch.put(key, bytes);
+        batch.put(key, &bytes);
         batch.put(KEY, encode(&s, &self.registration.limits)?);
         if xone_observability::now_ms() >= c.lease_until_ms {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
-        write(&mut db, batch)
+        write(&mut db, batch)?;
+        Ok(HistoryArchiveCandidate {
+            suffix,
+            payload: bytes,
+        })
     }
 }
 

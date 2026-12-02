@@ -18,7 +18,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::{watch, OnceCell};
+use tokio::sync::{mpsc, watch, OnceCell};
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
@@ -2201,6 +2201,7 @@ impl HistoryRuntime {
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
         meter: Option<&HistoryTurnWork>,
+        archive: Option<&mpsc::Sender<HistoryArchiveCandidate>>,
     ) -> Result<bool> {
         let sources = &self.sources[key];
         let now = tokio::time::Instant::now();
@@ -2230,6 +2231,9 @@ impl HistoryRuntime {
             .cycle();
         let stop = &*stop;
         let changes = &*changes;
+        // Single-page turns leave their page for the next turn, where its
+        // upload can overlap the next history read.
+        let archive = archive.filter(|_| claims.len() > 1);
         let openings = (claims.len() > 1).then(BatchOpenings::default);
         let openings = openings.as_ref();
         let reads = claims.into_iter().map(|claim| {
@@ -2261,7 +2265,7 @@ impl HistoryRuntime {
             } else {
                 outcome
             };
-            HistoryTurnWork::elapsed(meter, self.finish_claim(queue, claim, outcome)).await
+            HistoryTurnWork::elapsed(meter, self.finish_claim(queue, claim, outcome, archive)).await
         })
         .await
     }
@@ -2335,6 +2339,7 @@ impl HistoryRuntime {
         queue: &HistoryQueue,
         claim: HistoryClaim,
         outcome: Result<Option<PreparedHistoryRead>>,
+        archive: Option<&mpsc::Sender<HistoryArchiveCandidate>>,
     ) -> Result<bool> {
         let outcome = if self.closed.load(Ordering::SeqCst) {
             Ok(None)
@@ -2346,12 +2351,12 @@ impl HistoryRuntime {
                 let owner = queue.clone();
                 let job = claim.clone();
                 tokio::task::spawn_blocking(move || match read {
-                    PreparedHistoryRead::Page(page) => {
-                        owner.commit_prepared_page(*page, xone_observability::now_ms())
-                    }
-                    PreparedHistoryRead::RetentionFloor(floor) => {
-                        owner.defer_retention(&job, floor, xone_observability::now_ms())
-                    }
+                    PreparedHistoryRead::Page(page) => owner
+                        .commit_prepared_page(*page, xone_observability::now_ms())
+                        .map(Some),
+                    PreparedHistoryRead::RetentionFloor(floor) => owner
+                        .defer_retention(&job, floor, xone_observability::now_ms())
+                        .map(|_| None),
                 })
                 .await
                 .map_err(|_| err("HISTORY_WORKER_JOIN"))
@@ -2364,10 +2369,20 @@ impl HistoryRuntime {
             }
             Err(e) => Err(e),
         };
-        if let Err(e) = &result {
-            let _ = self.settle(queue, &claim, false, &e.0).await;
+        match result {
+            Ok(page) => {
+                if let Some((archive, page)) = archive.zip(page) {
+                    // The ordinary scan can pick up any durable page beyond
+                    // this turn's archive allowance.
+                    let _ = archive.try_send(page);
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                let _ = self.settle(queue, &claim, false, &e.0).await;
+                Err(e)
+            }
         }
-        result.map(|_| true)
     }
 
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
@@ -2420,8 +2435,8 @@ impl HistoryRuntime {
                 break;
             }
 
-            // Select durable pages before claiming work. Their preparation
-            // and upload can overlap the next replay.
+            // Start with durable pages already in the store. A multi-page
+            // replay can also hand off commits within this turn's allowance.
             let wait_for_archive = selection
                 .as_ref()
                 .ok()
@@ -2429,32 +2444,64 @@ impl HistoryRuntime {
                 .is_some_and(|selection| !selection.room_for_next_page);
             let mut archive_stop = stop.clone();
             let mut archive_changes = changes.clone();
-            let (archived, mut replayed) = tokio::join!(
-                HistoryTurnWork::elapsed(meter, async {
-                    match (remote, selection?) {
-                        (Some(remote), Some(selection)) => {
-                            self.archive_pages(
-                                queue,
-                                remote,
-                                selection.pages,
-                                &mut archive_stop,
-                                &mut archive_changes,
-                            )
-                            .await
-                        }
-                        _ => Ok(false),
-                    }
-                }),
+            let (committed, ready) = mpsc::channel(usize::from(self.parallel_pages));
+            let (archived, mut replayed): (Result<bool>, Result<bool>) = tokio::join!(
                 async {
-                    if wait_for_archive {
+                    let mut ready = ready;
+                    let Some(remote) = remote else {
+                        return Ok(false);
+                    };
+                    let mut pages = selection?.map_or_else(Vec::new, |selection| selection.pages);
+                    let mut remaining = usize::from(self.parallel_pages);
+                    let mut archived = false;
+                    while !self.history_cancelled(&archive_stop, &archive_changes) {
+                        if !pages.is_empty() {
+                            remaining -= pages.len();
+                            archived |= HistoryTurnWork::elapsed(
+                                meter,
+                                self.archive_pages(
+                                    queue,
+                                    remote,
+                                    pages,
+                                    &mut archive_stop,
+                                    &mut archive_changes,
+                                ),
+                            )
+                            .await?;
+                        }
+                        if remaining == 0 {
+                            break;
+                        }
+                        let Some(page) = ready.recv().await else {
+                            break;
+                        };
+                        pages = vec![page];
+                        while pages.len() < remaining {
+                            let Ok(page) = ready.try_recv() else { break };
+                            pages.push(page);
+                        }
+                    }
+                    Ok(archived)
+                },
+                async {
+                    let replayed = if wait_for_archive {
                         Ok(false)
                     } else {
                         HistoryTurnWork::active(
                             meter,
-                            self.replay_pages(key, queue, &mut stop, &mut changes, meter),
+                            self.replay_pages(
+                                key,
+                                queue,
+                                &mut stop,
+                                &mut changes,
+                                meter,
+                                remote.map(|_| &committed),
+                            ),
                         )
                         .await
-                    }
+                    };
+                    drop(committed);
+                    replayed
                 },
             );
             if remote.is_some() {
@@ -2482,7 +2529,7 @@ impl HistoryRuntime {
             {
                 replayed = HistoryTurnWork::active(
                     meter,
-                    self.replay_pages(key, queue, &mut stop, &mut changes, meter),
+                    self.replay_pages(key, queue, &mut stop, &mut changes, meter, None),
                 )
                 .await;
             }

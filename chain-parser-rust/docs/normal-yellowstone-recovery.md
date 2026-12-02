@@ -300,7 +300,14 @@ and retrying across a restart reuses identical remote objects.
 
 A scheduler turn selects up to `history.solana_parallel_pages` durable pages
 for offload and checks local capacity. The worker can prepare and upload the
-selected pages concurrently. It settles archive attempts in slot order.
+selected pages concurrently and settles them in slot order. When a replay
+batch has several leases, it can hand recently committed pages to the
+archiver within the same turn. This reuses the serialized bytes from the
+durable write. Initial archive candidates get priority, and the turn limits
+the total attempts for both existing and newly committed pages together.
+The next scan picks up durable pages beyond this allowance or after a failed
+handoff. Single-page replay turns leave the new page for the next turn's
+overlapping archive work.
 A failed attempt leaves its local page recoverable for retry. Each page
 leaves RocksDB only after its two remote objects pass readback verification
 and its receipt commits locally.
@@ -316,8 +323,9 @@ dedicated replay RPCs. Every configured chain must supply explicit
 `history.solana_rpc_urls`, with hostnames distinct from every online RPC and
 Yellowstone host. Deploy the history sources with a separate upstream resource
 budget. The history worker charges active replay polls, work on the blocking
-page verification workers, elapsed local queue operations, and the whole
-archive branch to `history.max_worker_share`.
+page verification workers, elapsed local queue operations, and each active
+archive batch to `history.max_worker_share`. The archiver's wait for new
+commits uses the replay work's existing accounting.
 Time spent awaiting replay RPCs already contributes to the interval required
 by the charged work. The next batch waits only for the remaining interval.
 Decoded byte and page limits, request concurrency, timeouts, and Retry-After

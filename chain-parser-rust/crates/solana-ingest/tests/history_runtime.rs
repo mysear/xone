@@ -401,9 +401,9 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
-    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56);
+    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58);
     let last_parallel_slot = match mode {
-        45 | 46 => 3,
+        45 | 46 | 58 => 3,
         55 => 5,
         _ => 0,
     };
@@ -489,7 +489,10 @@ async fn public_history_rpc(
             if (2..=last_parallel_slot).contains(&from) {
                 assert_eq!(from, to);
                 s.parallel_page_wave.wait().await;
-                if from == 2 {
+                if mode == 58 && from == 3 {
+                    s.pending.send_replace(true);
+                    s.release_first_page.acquire().await.unwrap().forget();
+                } else if mode != 58 && from == 2 {
                     s.release_first_page.acquire().await.unwrap().forget();
                 }
             }
@@ -598,7 +601,7 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
-            if matches!(mode, 45 | 46 | 48 | 55 | 56)
+            if matches!(mode, 45 | 46 | 48 | 55 | 56 | 58)
                 && slot == 2
                 && details == "full"
                 && !s.parallel_seed_failed.swap(true, Ordering::SeqCst)
@@ -1155,6 +1158,65 @@ async fn replay_commits_while_a_previous_page_waits_for_its_archive_manifest() {
     assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
     let after: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(after["reference"], current["reference"]);
+    parser.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_reclaims_a_new_page_while_a_following_history_read_is_held() {
+    use std::sync::Arc;
+
+    let (mut h, source, server) = setup(58).await;
+    h.cfg.config.history.solana_parallel_pages = Some(2);
+    h.cfg.config.journal.request_timeout_ms = 5000;
+    let store = Arc::new(ArchiveStore::default());
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 4).await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        source.pending.subscribe().wait_for(|held| *held),
+    )
+    .await
+    .expect("the second page in the batch must reach its hold point")
+    .unwrap();
+    let state = wait_history_within(&url, Duration::from_secs(2), |s| {
+        s["queue"]["archived_records"] == 2
+    })
+    .await;
+    assert_eq!(state["queue"]["records"], 2);
+    assert_eq!(state["queue"]["covered_ranges"][0]["to"], 2);
+    assert_eq!(state["queue"]["local_records"], 0);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
+    assert!(state["queue"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| { job["phase"] == "Running" && job["next"] == 3 }));
+    assert!(baseline(&url).await.status().is_success());
+
+    source.release_first_page.add_permits(1);
+    let state = wait_history(&url, |s| {
+        s["queue"]["covered_ranges"][0]["to"]
+            .as_u64()
+            .is_some_and(|end| end >= 3)
+    })
+    .await;
+    assert!(state["queue"]["records"].as_u64().unwrap() >= 3);
     parser.close().await;
     http.abort();
     objects.abort();
