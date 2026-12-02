@@ -127,9 +127,15 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds, *, 
         scope_url = f'{router_url}/internal/chains/{CHAIN}/status'
         retention = None
 
-        def baseline(process, deadline):
+        def baseline(process, deadline, *, advancing=False):
+            def ready(response):
+                return response['http_status'] == 200 and (
+                    not advancing
+                    or response['body']['reference']['block']['number_or_slot'] == fixture.slot
+                )
+
             snapshot = await_http(process, lambda: read_http(baseline_url, token),
-                                  lambda response: response['http_status'] == 200, deadline, 'parser-baseline')
+                                  ready, deadline, 'parser-baseline')
             check = snapshot['reference']['block']
             require(check['number_or_slot'] == fixture.slot and check['hash'] == fixture.block['blockhash'],
                     'parser-baseline-anchor')
@@ -222,14 +228,30 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds, *, 
                         ['node', str(ROOT / 'frontend/test/solana-live-quotes-browser.mjs')],
                         input=json.dumps(browser_input), text=True, check=True, timeout=90,
                     )
+                recovery_trace_end = len(fixture.trace)
+                recovery_slot = fixture.slot
+                fixture.advance(1)
+                deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+                continued = baseline(owner, deadline, advancing=True)
+                continued_ref = continued['reference']
+                require(continued_ref['online_generation'] > ref['online_generation']
+                        and continued_ref['journal_seq'] > ref['journal_seq']
+                        and continued_ref['writer_epoch'] == ref['writer_epoch']
+                        and continued_ref['canonical_epoch'] == ref['canonical_epoch'], 'continued-generation-fence')
+                require(continued['history_gaps'] == recovered['history_gaps'], 'continued-baseline-history-gaps')
+                await_scope(replica, continued_ref, deadline)
+                continued_quotes = live_scope_quotes(
+                    router_url, token, continued_ref, pools, expected_history_gaps=continued['history_gaps'],
+                )
+                require(continued_quotes == quotes, 'continued-quote-values')
 
-        trace = fixture.trace[recovery_trace_start:]
+        trace = fixture.trace[recovery_trace_start:recovery_trace_end]
         methods = Counter(row['request']['method'] for row in trace)
         require(not (methods.keys() & {'getBlocks', 'getBlocksWithLimit', 'getFirstAvailableBlock'}),
                 'head-first-issued-history-reads')
         require(not any(row['error'] for row in trace), 'recovery-unserved-rpc-request')
         block_requests = [row['request']['params'] for row in trace if row['request']['method'] == 'getBlock']
-        require(all(params[0] in (old_slot, fixture.slot) and params[1]['transactionDetails'] == 'none'
+        require(all(params[0] in (old_slot, recovery_slot) and params[1]['transactionDetails'] == 'none'
                     for params in block_requests), 'recovery-block-header-only')
         ancestor_headers = sum(params[0] == old_slot for params in block_requests)
         require(ancestor_headers == 1, 'recovery-ancestor-header-count')
@@ -237,6 +259,7 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds, *, 
             'equivalent_offline_seconds': outage_seconds, 'slot_advance': gap_slots,
             'initial_snapshot': initial['reference'], 'recovered_snapshot': ref, 'history_gap': gap,
             'quote_history_gaps': first['quality']['historyGaps'],
+            'next_snapshot': continued_ref, 'next_quote_history_gaps': continued['history_gaps'],
             'history_records': queue['records'], 'history_jobs': len(queue['jobs']),
             'cold_quote_without_owner_http_status': unavailable['http_status'],
             'cold_quote_refusals': refusals,

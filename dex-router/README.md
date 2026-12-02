@@ -22,6 +22,8 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 `POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。估算的 `quality` 包含候选池、排除池及原因。`historyIndependent` 标明当前快照可独立报价，`historyGaps` 列出该快照记录的历史缺口。
 
+Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易回补的实时进度由 Parser 的 `history-status` 接口提供。
+
 新报价计算中若恰遇正常快照前进，Router 可在原请求期限内用新视图完整重算一次。重算需要相同的链、解析权威、writer epoch、canonical epoch、池范围和适配器版本，并核对区块和日志水位前进。相邻区块还须核对父哈希。回滚、下线及权威切换沿用原拒绝语义。`/metrics` 的 `xone_quote_refresh_retries_total` 统计触发的重算次数。
 
 VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}/build在先校验有效期/重组后拒绝缺少独立仿真的计划。GET /internal/quotes/{id}/evidence可查看计划与版本证据。不能将该接口用于真实资金可执行报价。

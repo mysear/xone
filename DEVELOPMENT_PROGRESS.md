@@ -7077,6 +7077,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana finalized 快照延续停机缺口（2026-12-03，P0-1）
+
+第二次 HEAD_FIRST 基线原先只披露本次停机缺口。解析器现在从同一份耐久在线快照读取上一锚点和已记录的 HEAD_FIRST 缺口。通过 finalized 锚点复验后，新快照继续披露这些区间。稳态 RPC 跳槽仍登记到历史队列，交易历史回补进度由 `history-status` 报告。发布时沿用同一个 RocksDB 提交结果更新内存元数据。三次连续重启和随后 160 次相邻槽刷新保持了三个准确的停机区间，历史队列仍合并为一个未领取任务。
+
+HTTP development journal 与实际 PostgreSQL/Kafka 分别通过三种等效停机跨度。Kafka 旧游标 3 淘汰后，新游标为 11，三个场景恢复的槽位为 `474991169`、`475198169`、`481462169`。每种传输分别复核 12 份相邻下一槽的双向 ExactIn、ExactOut 报价，金额和历史缺口与恢复快照一致，在线代次及 journal 序号前进，writer 与 canonical epoch 保持。Kafka 首笔 FAST 分别为 1,530.921、1,555.818、1,548.549 毫秒，恢复阶段 Chromium 回归通过。Rust 服务定向 40 项通过、3 项可选测试未运行，严格 Clippy 和格式检查通过。 [受控进程验收](integration/tools/acceptance/r04_solana_head_first_recovery.py)
+
+历史运行套件串行复跑 41 项全部通过。此前两次并行运行中，限流后缩页测试均因订阅夹具缺少会话元数据报错，第二次另有最早超时页重试失败。并行稳定性仍待复验。
+
 ## Solana PostgreSQL/Kafka 恢复发布历史缺口（2026-12-03，P0-1）
 
 实际 PostgreSQL/Kafka 进程首轮已从当前 owner 恢复报价，但新基线缺少长停机历史缺口。将缺口计算移入共用的 RPC 基线流程，保留 finalized 旧锚点复核以及稳态刷新的缺口原因。随后使用同一份基线写入本地 HTTP journal 或 PostgreSQL 租约保护的 Kafka 事务。 [Parser 实现](chain-parser-rust/crates/solana-ingest/src/service.rs) · [验收入口](integration/tools/acceptance/r04_solana_head_first_recovery.py)

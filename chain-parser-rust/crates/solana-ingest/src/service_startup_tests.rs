@@ -751,7 +751,9 @@ async fn head_first_keeps_long_outages_and_new_finalized_slots_in_one_unclaimed_
     drop(was_online);
 
     let mut head = old.block.number_or_slot;
+    let mut known_gaps = Vec::new();
     for gap in [9_000, 216_000, 6_480_000] {
+        let previous_head = head;
         head += gap;
         source.slot.store(head, Ordering::Release);
         let started = std::time::Instant::now();
@@ -761,10 +763,12 @@ async fn head_first_keeps_long_outages_and_new_finalized_slots_in_one_unclaimed_
         let snapshot = parser.current(&chain.key).unwrap();
         assert_eq!(snapshot.reference.block.number_or_slot, head);
         assert_eq!(snapshot.reference.canonical_epoch, old.canonical_epoch);
-        assert!(snapshot
-            .history_gaps
-            .iter()
-            .any(|range| range.to == head - 1 && range.reason == "HEAD_FIRST_HISTORY_DECOUPLED"));
+        known_gaps.push(xone_domain::Gap {
+            from: previous_head + 1,
+            to: head - 1,
+            reason: "HEAD_FIRST_HISTORY_DECOUPLED".into(),
+        });
+        assert_eq!(snapshot.history_gaps, known_gaps);
         eprintln!(
             "controlled history outage: {gap} slots, online parser ready in {} ms",
             started.elapsed().as_millis()
@@ -776,6 +780,9 @@ async fn head_first_keeps_long_outages_and_new_finalized_slots_in_one_unclaimed_
                 source.slot.store(head, Ordering::Release);
                 parser.reanchor(&chain, false).await.unwrap();
             }
+            let current = parser.current(&chain.key).unwrap();
+            assert_eq!(current.reference.block.number_or_slot, head);
+            assert_eq!(current.history_gaps, known_gaps);
         }
         let queue = parser.history.status(&chain.key).unwrap().queue.unwrap();
         assert_eq!(queue.head.unwrap().slot, head);

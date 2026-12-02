@@ -238,11 +238,28 @@ impl Parser {
             return Err(err("STREAM_RECOVERY_OWNS_CHAIN"));
         }
         self.recover_revocation(chain).await?;
-        let previous = self.stores[&chain.key]
-            .lock()
-            .map_err(|_| err("STATE_LOCK_POISONED"))?
-            .previous()
-            .map(|reference| reference.block);
+        let (previous, mut known_gaps) = {
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            let previous = store.previous().map(|reference| reference.block);
+            let known = previous
+                .as_ref()
+                .filter(|_| chain.confirmation_tag == "finalized")
+                .map_or_else(Vec::new, |block| {
+                    store
+                        .previous_history_gaps()
+                        .iter()
+                        .filter(|gap| {
+                            gap.reason.starts_with("HEAD_FIRST_")
+                                && gap.from <= gap.to
+                                && gap.to < block.number_or_slot
+                        })
+                        .cloned()
+                        .collect()
+                });
+            (previous, known)
+        };
         let previous_finalized = previous
             .as_ref()
             .filter(|_| chain.confirmation_tag == "finalized");
@@ -304,6 +321,10 @@ impl Parser {
             return Err(err("EMPTY_POOL_SCOPE"));
         }
         admit(&snapshot, None)?;
+        // A new finalized snapshot does not establish the history between old anchors.
+        // Carry forward discontinuities, while the history queue tracks incremental RPC gaps.
+        known_gaps.append(&mut snapshot.history_gaps);
+        snapshot.history_gaps = known_gaps;
         if let Some(old) = &previous {
             let slot = snapshot.reference.block.number_or_slot;
             if slot > old.number_or_slot.saturating_add(1) {

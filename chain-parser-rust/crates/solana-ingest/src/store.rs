@@ -9,7 +9,7 @@ impl std::ops::Deref for OwnerDb {
             .expect("owner database closed; reopen required")
     }
 }
-use xone_domain::{err, hash, Record, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, hash, Gap, Record, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{Bootstrap, Cursor, Unit};
 pub struct Store {
     pub(crate) history_registration: Option<crate::history_queue::HistoryRegistration>,
@@ -23,6 +23,7 @@ pub struct Store {
     assignment: u64,
     current: Option<Snapshot>,
     previous: Option<SnapshotRef>,
+    previous_history_gaps: Vec<Gap>,
     cursor: Option<Cursor>,
     authority_deadline: Option<std::time::Instant>,
 }
@@ -31,14 +32,15 @@ impl Store {
         let mut options = Options::default();
         options.create_if_missing(true);
         let db = DB::open(&options, path).map_err(|_| err("ROCKSDB_OPEN"))?;
-        let previous = match db.get(b"online/current").map_err(|_| err("ROCKSDB_READ"))? {
-            Some(b) => Some(
-                serde_json::from_slice::<Snapshot>(&b)
-                    .map_err(|_| err("ROCKSDB_STATE_CORRUPT"))?
-                    .reference,
-            ),
-            None => None,
-        };
+        let (previous, previous_history_gaps) =
+            match db.get(b"online/current").map_err(|_| err("ROCKSDB_READ"))? {
+                Some(b) => {
+                    let snapshot: Snapshot =
+                        serde_json::from_slice(&b).map_err(|_| err("ROCKSDB_STATE_CORRUPT"))?;
+                    (Some(snapshot.reference), snapshot.history_gaps)
+                }
+                None => (None, Vec::new()),
+            };
         let cursor = db
             .get(b"online/cursor")
             .map_err(|_| err("ROCKSDB_READ"))?
@@ -74,6 +76,7 @@ impl Store {
             assignment,
             current: None,
             previous,
+            previous_history_gaps,
         })
     }
     pub fn current(&self) -> Option<Snapshot> {
@@ -153,6 +156,9 @@ impl Store {
     pub fn previous(&self) -> Option<SnapshotRef> {
         self.previous.clone()
     }
+    pub(crate) fn previous_history_gaps(&self) -> &[Gap] {
+        &self.previous_history_gaps
+    }
     pub fn set_authority_deadline(&mut self, deadline: std::time::Instant) {
         self.authority_deadline = Some(deadline);
     }
@@ -201,6 +207,7 @@ impl Store {
             self.cursor = cursor;
         }
         self.previous = Some(s.reference.clone());
+        self.previous_history_gaps.clone_from(&s.history_gaps);
         let scope_live = match crate::owner_scope::after_apply(self, &s, kind) {
             Ok(live) => live,
             Err(error) => {
