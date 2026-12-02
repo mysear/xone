@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -180,7 +181,7 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 	if err != nil || len(receipts) != 1 {
 		t.Fatal("native receipt coverage", len(receipts), err)
 	}
-	checkAvalancheHistoricalSignedSwap(t, ctx, block, f.full, receipts[0])
+	signed := checkAvalancheHistoricalSignedSwap(t, ctx, block, f.full, receipts[0])
 	shifted := "0x01" + strings.Repeat("00", 31)
 	var stateAnchor ExecutionStateAnchor
 	for _, account := range accounts {
@@ -241,7 +242,7 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 					ExpectedCodeSHA256: runtime,
 				},
 			}
-			checkAvalancheHistoricalV3Swap(t, block, receipts, pool, proof, f.full, capture.result(t, "99661981"))
+			checkAvalancheHistoricalV3Swap(t, block, receipts, pool, proof, signed, f.full, capture.result(t, "99661981"))
 		case accounts[0].address:
 			const implementationSlot = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3"
 			const implementation = "0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6"
@@ -259,7 +260,7 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 	}
 }
 
-func checkAvalancheHistoricalSignedSwap(t *testing.T, ctx context.Context, block RawBlock, full json.RawMessage, receipt Receipt) {
+func checkAvalancheHistoricalSignedSwap(t *testing.T, ctx context.Context, block RawBlock, full json.RawMessage, receipt Receipt) *types.Transaction {
 	t.Helper()
 	proof, err := VerifyChainBlockJSON(ctx, "evm:43114", full, 1<<20)
 	if err != nil || proof.Block.Hash != block.Hash || len(proof.RawTransactions) != 1 ||
@@ -284,9 +285,10 @@ func checkAvalancheHistoricalSignedSwap(t *testing.T, ctx context.Context, block
 		tx.To() == nil || *tx.To() != common.HexToAddress("0xde9d7290959b6060860b983b32f2d65b2701ebc2") {
 		t.Fatal("historical signed swap envelope changed", err)
 	}
+	return &tx
 }
 
-func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Receipt, pool config.PoolConfig, proof VerifiedContractAccountCommitment, full, parentSettlement json.RawMessage) {
+func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Receipt, pool config.PoolConfig, proof VerifiedContractAccountCommitment, signed *types.Transaction, full, parentSettlement json.RawMessage) {
 	t.Helper()
 	const recipient = "0x29deccd2f4fdb046d24585d01b1dcdfb902acacd"
 	ref, err := blockReference("evm:43114", block)
@@ -355,10 +357,13 @@ func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Rec
 		!bytes.Equal(words[96:128], provenLiquidity[:]) {
 		t.Fatal("V3 swap post-state differs from the proven Coreth storage")
 	}
-	checkAvalancheHistoricalV3ParentQuote(t, block, pool, proof, full, parentSettlement, fact.Amount1In.String(), fact.Amount0Out.String(), words[64:96])
+	anchor := checkAvalancheHistoricalV3ParentQuote(t, block, pool, proof, parentSettlement, fact.Amount1In.String(), fact.Amount0Out.String(), words[64:96])
+	pinned := map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}
+	prestate, absent := checkAvalancheHistoricalAccessState(t, full, anchor, pinned)
+	checkAvalancheHistoricalV3Execution(t, full, signed, receipts[0], prestate, absent, proof)
 }
 
-func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool config.PoolConfig, post VerifiedContractAccountCommitment, full, settlement json.RawMessage, amountIn, amountOut string, postPrice []byte) {
+func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool config.PoolConfig, post VerifiedContractAccountCommitment, settlement json.RawMessage, amountIn, amountOut string, postPrice []byte) ExecutionStateAnchor {
 	t.Helper()
 	const height = avalancheHistoryHeight - 1
 	const chainKey = "evm:43114"
@@ -380,7 +385,6 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 		Authority: "hashed-native-successor/public-fixture",
 	}
 	pinned := map[string]any{"blockHash": parent.Block.Hash, "requireCanonical": true}
-	checkAvalancheHistoricalAccessState(t, full, anchor, pinned)
 	slots := []string{common.Hash{}.Hex(), common.HexToHash("0x4").Hex()}
 	proofBytes := capture.checkedResult(t, "hash-proof-pool", "eth_getProof", []any{pool.ID, slots, pinned})
 	genesis, _ := knownBodyGenesis(chainKey)
@@ -430,9 +434,10 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 	if err != nil || out.String() != amountOut || !bytes.Equal(words[32:64], postPrice) {
 		t.Fatal("parent-block original QuoterV2 output or terminal price differs from the mined swap", out, err)
 	}
+	return anchor
 }
 
-func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anchor ExecutionStateAnchor, pinned map[string]any) {
+func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anchor ExecutionStateAnchor, pinned map[string]any) (map[common.Address]minedEVMAccount, map[common.Address]bool) {
 	t.Helper()
 	var block struct {
 		Miner        string
@@ -494,18 +499,21 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 	if err != nil {
 		t.Fatal(err)
 	}
+	prestate := make(map[common.Address]minedEVMAccount, len(keysByAddress))
+	absent := make(map[common.Address]bool)
 	for address, logical := range keysByAddress {
-		mapped := map[string]bool{}
-		physical := []string{}
+		mapped := make(map[string]bool, len(logical))
+		physical := make([]string, 0, len(logical))
 		for _, key := range logical {
 			_, k, err := contractPhysicalKey(encoding, key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !mapped[k] {
-				mapped[k] = true
-				physical = append(physical, k)
+			if mapped[k] {
+				t.Fatal("historical replay requires distinct physical slots", address, k)
 			}
+			mapped[k] = true
+			physical = append(physical, k)
 		}
 		sort.Strings(physical)
 		raw := state.checkedResult(t, address+"-eth_getProof", "eth_getProof", []any{address, physical, pinned})
@@ -518,7 +526,26 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 			crypto.Keccak256Hash(common.FromHex(code)).Hex() != proof.Account.CodeHash {
 			t.Fatal("historical access state code mismatch", address, err)
 		}
+		decoded := common.HexToAddress(address)
+		if !proof.Account.Exists {
+			absent[decoded] = true
+			continue
+		}
+		balance, err := hexutil.DecodeBig(proof.Account.Balance)
+		if err != nil {
+			t.Fatal("historical access balance", address, err)
+		}
+		storage := make(map[common.Hash]common.Hash, len(logical))
+		for _, key := range logical {
+			value, err := proof.StorageValue(key)
+			if err != nil {
+				t.Fatal("historical access slot", address, key, err)
+			}
+			storage[common.HexToHash(key)] = common.HexToHash(value)
+		}
+		prestate[decoded] = minedEVMAccount{Balance: (*hexutil.Big)(balance), Nonce: proof.Account.Nonce, Code: common.FromHex(code), Storage: storage}
 	}
+	return prestate, absent
 }
 
 func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig, pinned map[string]any, proof VerifiedContractAccountCommitment) {
