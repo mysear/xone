@@ -10,6 +10,62 @@ pub const VERSION: &str = "xone-op-signed-user-envelope/1";
 pub const MAX_WIRE_BYTES: usize = 16 << 20;
 const MAX_ACCESS_ITEMS: usize = 4096;
 
+/// Maximum wire size for the exact zero-value call template with no access
+/// list entries. R and S are at most 32 bytes each before their RLP prefix.
+pub fn max_signed_zero_value_call_bytes(
+    context: &crate::evm_fixture::TransactionContext,
+    calldata_bytes: usize,
+) -> Result<usize> {
+    if context.chain_id == 0 || calldata_bytes > MAX_WIRE_BYTES || context.gas_price.0.bits() > 256
+    {
+        return Err(err("OP_USER_WIRE_BUDGET"));
+    }
+    let integer_size = |bits: u64| {
+        if bits <= 7 {
+            1
+        } else {
+            1 + bits.div_ceil(8) as usize
+        }
+    };
+    let u64_size = |number: u64| integer_size(u64::from(64 - number.leading_zeros()));
+    let prefix_size = |size: usize| {
+        if size < 56 {
+            1
+        } else {
+            1 + (usize::BITS - size.leading_zeros()).div_ceil(8) as usize
+        }
+    };
+    let mut payload = u64_size(context.nonce)
+        + integer_size(context.gas_price.0.bits())
+        + u64_size(context.gas_limit)
+        + 21
+        + 1
+        + prefix_size(calldata_bytes)
+        + calldata_bytes
+        + 66;
+    let typed = if let Some(tip) = &context.max_priority_fee_per_gas {
+        if tip > &context.gas_price {
+            return Err(err("OP_USER_TRANSACTION_CONTEXT"));
+        }
+        // Chain, tip, empty access list and signature parity.
+        payload += u64_size(context.chain_id) + integer_size(tip.0.bits()) + 2;
+        1 // EIP-1559 type prefix.
+    } else {
+        let max_v = context
+            .chain_id
+            .checked_mul(2)
+            .and_then(|id| id.checked_add(36))
+            .ok_or_else(|| err("OP_USER_SIGNATURE_CHAIN"))?;
+        payload += u64_size(max_v);
+        0
+    };
+    let size = typed + prefix_size(payload) + payload;
+    if size > MAX_WIRE_BYTES {
+        return Err(err("OP_USER_WIRE_BUDGET"));
+    }
+    Ok(size)
+}
+
 /// Fields are private: execution cannot substitute another caller, calldata,
 /// gas or fee while retaining a cheaper envelope for the L1 byte charge.
 #[derive(Clone, Debug)]

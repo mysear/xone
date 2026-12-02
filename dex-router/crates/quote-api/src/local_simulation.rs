@@ -1092,7 +1092,8 @@ impl LocalSimulation {
                 (None, Some(b)) => (&b.transaction, &b.binding_hash),
                 _ => return Err(Failure::new("SIMULATION_WORKER_BINDING", "build")),
             };
-            self.bundle
+            let fork = self
+                .bundle
                 .fixture
                 .validate_historical_op_environment(cached.snapshot())
                 .map_err(|_| Failure::new("SIMULATION_ENVIRONMENT_MISMATCH", "build"))?;
@@ -1142,11 +1143,37 @@ impl LocalSimulation {
                 rpc["type"] = "0x0".into();
                 rpc["gasPrice"] = format!("0x{:x}", tx.gas_price.0).into();
             }
-            let max_execution = Amount::checked(&tx.gas_price.0 * tx.gas_limit)
-                .map_err(|_| Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"))?;
-            if caller.balance < max_execution {
+            if transaction.value != Amount::zero() {
                 return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
             }
+            let attributes = self
+                .bundle
+                .op_attributes_calldata
+                .as_deref()
+                .ok_or_else(|| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
+            let attributes = xone_simulation::worker::historical_op_attributes(env, attributes)
+                .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
+            let max_signed_bytes =
+                xone_simulation::op_transaction::max_signed_zero_value_call_bytes(tx, bytes.len())
+                    .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
+            let reserve = xone_simulation::revm_backend::unsigned_op_fee_reserve(
+                fork,
+                env.timestamp,
+                tx,
+                &attributes,
+                max_signed_bytes,
+            )
+            .map_err(|_| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
+            let max_execution = &reserve.maximum_execution_fee_native;
+            if &caller.balance < max_execution {
+                return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
+            }
+            let mut fee_reserve = serde_json::to_value(&reserve)
+                .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "fee_reserve"))?;
+            fee_reserve["scope"] = "UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS".into();
+            fee_reserve["bindingHash"] = binding.clone().into();
+            fee_reserve["sourceBalanceCoversUpperBound"] =
+                (caller.balance >= reserve.maximum_total_fee_native).into();
             if Instant::now() >= deadline {
                 return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
             }
@@ -1157,7 +1184,7 @@ impl LocalSimulation {
                 "sourceAnchor":self.bundle.fixture.state_anchor,"executionEnvironment":env,
                 "requiredSigners":[transaction.from],"requiresSignature":true,"signed":false,"submitted":false,
                 "ready":false,"blockers":["SIGNED_OP_CHAIN_COST_AND_FUNDING_VALIDATION_REQUIRED"],
-                "maximumExecutionReserveNative":max_execution,"completeChainFeeNative":Value::Null,
+                "maximumExecutionReserveNative":max_execution,"preSignatureFeeReserve":fee_reserve,"completeChainFeeNative":Value::Null,
                 "chainFeeCompleteness":"AWAITING_SIGNED_ENVELOPE","verified":false}),
             )
         });
@@ -3206,6 +3233,168 @@ mod tests {
         let legacy_value = serde_json::to_value(&ambiguous).unwrap();
         assert!(legacy_value.get("bound").unwrap().is_object());
         assert!(legacy_value.get("exact_out_bound").is_none());
+    }
+
+    #[tokio::test]
+    async fn historical_op_build_discloses_a_template_fee_reserve() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let (bound, mut pools, rpc, original) = super::execution_source::fixture();
+        let mut anchor = original["state_anchor"].clone();
+        let mut environment = original["execution_environment"].clone();
+        let mut transaction_context = original["transaction_context"].clone();
+        let timestamp = 1_690_000_000u64;
+        let chain = "evm:10";
+        anchor["chain_key"] = chain.into();
+        anchor["timestamp"] = timestamp.into();
+        environment["chain_id"] = 10.into();
+        environment["timestamp"] = (timestamp + 2).into();
+        environment["fork"] = "op-regolith".into();
+        transaction_context["chain_id"] = 10.into();
+        for pool in &mut pools {
+            pool.chain_key = chain.into();
+            let v2 = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            v2.bank_unix_timestamp = timestamp;
+            v2.block_timestamp_last = timestamp as u32;
+        }
+        let mut attributes = hex::decode("015d8eb9").unwrap();
+        for word in [
+            "1",
+            "1690000000",
+            "30000000000",
+            "0",
+            "0",
+            "0",
+            "188",
+            "684000",
+        ] {
+            attributes.extend(word.parse::<Amount>().unwrap().to_be_bytes().unwrap());
+        }
+        let state = json!({"schema_version":1,"fixture":{"schema_version":1,"state_anchor":anchor,
+            "execution_environment":environment,"accounts":original["accounts"],"block_hashes":[]},
+            "executor":rpc.executor,"transaction_context":transaction_context,
+            "op_attributes_calldata":format!("0x{}",hex::encode(&attributes))});
+        let temporary = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temporary.path(), serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.token = "historical-op-fee-reserve-test-token".into();
+        config.config.chains.truncate(1);
+        config.config.chains[0].key = chain.into();
+        config.config.chains[0].genesis_hash = rpc.genesis_hash;
+        config.config.routing.max_state_age_ms = 315_360_000_000;
+        let simulation = &mut config.config.simulation;
+        simulation.backend = "revm-fixture".into();
+        simulation.rpc_url.clear();
+        simulation.state_file = temporary.path().to_str().unwrap().into();
+        simulation.allowed_targets = vec![bound.executor.target.clone()];
+        simulation.max_state_bytes = 8 << 20;
+        simulation.max_instructions = 2_000_000;
+        simulation.max_memory_bytes = 16 << 20;
+        simulation.concurrency = 1;
+        simulation.max_gas = 15_000_000;
+        let api = crate::Api::new(config).unwrap();
+        let mut reference = bound.plan.snapshot.clone();
+        reference.block.chain_key = chain.into();
+        reference.block.timestamp_ms = timestamp * 1000;
+        api.replica
+            .install_baseline(xone_domain::Snapshot {
+                reference,
+                pools,
+                source: "OP_FEE_RESERVE_FIXTURE".into(),
+                history_gaps: vec![],
+            })
+            .unwrap();
+        let context = bound.plan.context;
+        let common = json!({"chainKey":chain,"sellToken":context.sell_token,"buyToken":context.buy_token,
+            "caller":context.caller,"recipient":context.recipient,"slippageBps":50,"verification":"FAST"});
+        let mut exact_in = common.clone();
+        exact_in["kind"] = "EXACT_IN".into();
+        exact_in["sellAmount"] = json!(bound.plan.allocation.sell_amount);
+        let mut exact_out = common;
+        exact_out["kind"] = "EXACT_OUT".into();
+        exact_out["buyAmount"] = json!(bound.plan.allocation.gross_buy_amount);
+        exact_out["maxSellAmount"] =
+            json!(Amount::checked(&bound.plan.allocation.sell_amount.0 * 2u8).unwrap());
+        for quote in [
+            api.quote(serde_json::from_value(exact_in).unwrap())
+                .await
+                .unwrap(),
+            api.quote_exact_out(serde_json::from_value(exact_out).unwrap())
+                .await
+                .unwrap(),
+        ] {
+            let response = api
+                .handler()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/v1/quotes/{}/build",
+                            quote["quoteId"].as_str().unwrap()
+                        ))
+                        .header("authorization", format!("Bearer {}", api.config.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let built: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{built}");
+            let amounts = &built["preSignatureFeeReserve"];
+            assert_eq!(amounts["bindingHash"], built["bindingHash"]);
+            assert_eq!(
+                amounts["scope"],
+                "UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS"
+            );
+            assert_eq!(amounts["maximumOperatorFeeNative"], "0");
+            let signed_bytes = u128::from(amounts["maximumSignedEnvelopeBytes"].as_u64().unwrap());
+            let l1_bound = (signed_bytes * 16 + 188) * 30_000_000_000 * 684_000 / 1_000_000;
+            assert_eq!(amounts["maximumL1DataFeeNative"], l1_bound.to_string());
+            assert_eq!(
+                amounts["maximumExecutionFeeNative"],
+                built["maximumExecutionReserveNative"]
+            );
+            let execution = amounts["maximumExecutionFeeNative"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap();
+            assert_eq!(
+                amounts["maximumTotalFeeNative"],
+                (execution + l1_bound).to_string()
+            );
+            let balance = original["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|account| account["address"] == context.caller)
+                .unwrap()["balance"]
+                .as_str()
+                .unwrap()
+                .parse::<Amount>()
+                .unwrap();
+            assert_eq!(
+                amounts["sourceBalanceCoversUpperBound"],
+                balance
+                    >= amounts["maximumTotalFeeNative"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<Amount>()
+                        .unwrap()
+            );
+            assert_eq!(built["ready"], false);
+            assert!(built["completeChainFeeNative"].is_null());
+        }
     }
 
     #[tokio::test]

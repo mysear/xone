@@ -78,6 +78,8 @@ fn parameters(
     if a.len() != len
         || a[..4] != selector
         || u64::from_be_bytes(a[20..28].try_into().unwrap()) > time
+        // When both packed fields are absent op-geth uses the Bedrock rule.
+        || (a[68..100].iter().all(|b| *b == 0) && a[4..12].iter().all(|b| *b == 0))
     {
         return Err(bad());
     }
@@ -128,11 +130,6 @@ pub(super) fn validate_bank(
                 return Err(bad());
             }
         }
-        // With all Ecotone fields unset the upstream falls back to Bedrock;
-        // that first-block semantics is outside regular packed-user scope.
-        if a[68..100].iter().all(|b| *b == 0) && a[4..12].iter().all(|b| *b == 0) {
-            return Err(bad());
-        }
     }
     for (slot, value) in expected {
         if db.storage(l1(), U256::from(slot)).map_err(read_error)? != value {
@@ -150,6 +147,26 @@ pub(super) fn validate_bank(
         }
     }
     Ok(())
+}
+
+pub fn unsigned_op_fee_reserve(
+    fork: OpFork,
+    time: u64,
+    tx: &crate::evm_fixture::TransactionContext,
+    attributes: &[u8],
+    max_signed_bytes: usize,
+) -> Result<cost::FeeReserve, ExecutionFailure> {
+    if OpFork::at(tx.chain_id, time) != Some(fork) {
+        return Err(bad());
+    }
+    let (old, packed) = parameters(fork, tx.chain_id, time, attributes)?;
+    cost::maximum_fee_reserve(
+        tx.gas_limit,
+        &tx.gas_price,
+        rollup(fork, &old, &packed),
+        max_signed_bytes,
+    )
+    .map_err(|_| bad())
 }
 
 pub(super) fn calculate(

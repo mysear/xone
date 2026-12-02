@@ -17,4 +17,5 @@ pub(crate) use execute::{observe, observe_op};
 pub use image::{ImageData, StateImage};
 pub use limits::{BoundReadLimits, ExecutionControl, ExecutionLimits, ReadUsage, Telemetry};
 
+pub use op_fees::unsigned_op_fee_reserve;
 pub use op_measurements::{audit_op_fee_measurements, AuditedOpFeeMeasurements};

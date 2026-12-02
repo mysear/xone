@@ -135,7 +135,7 @@ pub fn data_cost(
     let (estimated_da_bytes_scaled, l1_gas_used, numerator, denominator) = match rule {
         DataFeeRule::Ecotone => (None, calldata_gas, calldata_gas, 16_000_000u64),
         DataFeeRule::Fjord => {
-            let size = (836_500i64 * fastlz_bytes as i64 - 42_585_600).max(100_000_000) as u64;
+            let size = scaled_da_size(fastlz_bytes);
             (
                 Some(size),
                 size * 16 / 1_000_000,
@@ -144,9 +144,7 @@ pub fn data_cost(
             )
         }
     };
-    let fee_scaled = &p.l1_base_fee.0 * p.base_fee_scalar * 16u32
-        + &p.l1_blob_base_fee.0 * p.blob_base_fee_scalar;
-    let fee = Amount::checked(fee_scaled * numerator / denominator)?;
+    let fee = native_fee(p, numerator, denominator)?;
     Ok(DataCost {
         model_version: VERSION,
         upstream_commit: UPSTREAM,
@@ -163,6 +161,38 @@ pub fn data_cost(
         l1_gas_used,
         l1_data_fee_native: fee,
     })
+}
+
+fn scaled_da_size(fastlz_bytes: u64) -> u64 {
+    (836_500 * fastlz_bytes)
+        .saturating_sub(42_585_600)
+        .max(100_000_000)
+}
+
+fn native_fee(p: &PackedParameters, numerator: u64, denominator: u64) -> Result<Amount> {
+    let fee_scaled = &p.l1_base_fee.0 * p.base_fee_scalar * 16u32
+        + &p.l1_blob_base_fee.0 * p.blob_base_fee_scalar;
+    Amount::checked(fee_scaled * numerator / denominator)
+}
+
+pub(crate) fn maximum_data_fee(
+    p: &PackedParameters,
+    rule: DataFeeRule,
+    signed_bytes: usize,
+) -> Result<Amount> {
+    if signed_bytes == 0 || signed_bytes > MAX_ENCODED_BYTES {
+        return Err(err("OP_PACKED_TRANSACTION_BYTES"));
+    }
+    let size = signed_bytes as u64;
+    match rule {
+        DataFeeRule::Ecotone => native_fee(p, size * 16, 16_000_000),
+        DataFeeRule::Fjord => {
+            // Literals add one byte per 32-byte chunk. Every match saves at
+            // least one byte, enough to pay for another partial literal run.
+            let fastlz_max = size + size.div_ceil(32);
+            native_fee(p, scaled_da_size(fastlz_max), 1_000_000_000_000)
+        }
+    }
 }
 
 /// Operator cost is independent of L1 DA cost and execution gas price. An

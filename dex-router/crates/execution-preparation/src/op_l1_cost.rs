@@ -23,6 +23,12 @@ pub struct Parameters {
     attributes_sha256: String,
 }
 
+impl Parameters {
+    pub(crate) fn attributes_sha256(&self) -> &str {
+        &self.attributes_sha256
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DataCost {
     pub model_version: &'static str,
@@ -115,8 +121,7 @@ pub fn data_cost(parameters: &Parameters, encoded: &[u8], max_bytes: usize) -> R
     // The upstream uses arbitrary precision, then converts the resulting fee
     // to uint256. Do not truncate or prematurely reject a wide intermediate.
     let gas = &parameters.overhead.0 + calldata_gas;
-    let fee =
-        Amount::checked((&gas * &parameters.l1_base_fee.0 * &parameters.scalar.0) / 1_000_000u64)?;
+    let fee = native_fee(parameters, calldata_gas)?;
     Ok(DataCost {
         model_version: VERSION,
         upstream_commit: UPSTREAM,
@@ -138,4 +143,17 @@ pub fn data_cost(parameters: &Parameters, encoded: &[u8], max_bytes: usize) -> R
         scalar_denominator: 1_000_000,
         l1_data_fee_native: fee,
     })
+}
+
+pub(crate) fn maximum_data_fee(parameters: &Parameters, signed_bytes: usize) -> Result<Amount> {
+    let calldata_gas = u64::try_from(signed_bytes)
+        .ok()
+        .and_then(|size| size.checked_mul(16))
+        .ok_or_else(|| err("OP_L1_TRANSACTION_BYTES"))?;
+    native_fee(parameters, calldata_gas)
+}
+
+fn native_fee(parameters: &Parameters, calldata_gas: u64) -> Result<Amount> {
+    let gas = &parameters.overhead.0 + calldata_gas;
+    Amount::checked(gas * &parameters.l1_base_fee.0 * &parameters.scalar.0 / 1_000_000u64)
 }

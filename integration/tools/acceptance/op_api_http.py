@@ -219,6 +219,24 @@ def run(binary, sources, runners, output, maximum_groups=None, *, scoped_karst=F
                         fee = fees['chain_cost']
                         require(fee['l1_data_fee'] == reference['l1_fee'] and fee['operator_fee'] == reference['operator_fee'], 'Normal OP L1/operator fee differs from original client')
                         require(int(fee['execution_fee']) + int(fee['l1_data_fee']) + int(fee['operator_fee']) == int(fee['gross_charge']), 'Normal OP gross charge is not conserved')
+                        reserve = built['preSignatureFeeReserve']
+                        require(reserve['bindingHash'] == built['bindingHash']
+                                and reserve['scope'] == 'UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS'
+                                and reserve['rollupAttributesSha256'] == fee['attributes_sha256']
+                                and len(bytes.fromhex(reference_input['signed_wire'])) <= reserve['maximumSignedEnvelopeBytes'],
+                                'OP reserve must cover the signed envelope of the same template')
+                        execution_max = int(reserve['maximumExecutionFeeNative'])
+                        data_max = int(reserve['maximumL1DataFeeNative'])
+                        operator_max = int(reserve['maximumOperatorFeeNative'])
+                        total_max = int(reserve['maximumTotalFeeNative'])
+                        payer = built['transaction']['from'].lower()
+                        require(execution_max == int(built['maximumExecutionReserveNative'])
+                                and data_max >= int(reference['l1_fee'])
+                                and operator_max == int(fee['operator_gas_limit_reserve'])
+                                and total_max == execution_max + data_max + operator_max
+                                and total_max >= int(fee['maximum_funding'])
+                                and reserve['sourceBalanceCoversUpperBound'] == (int(before[payer]) >= total_max),
+                                'OP signed fees or funding exceed the template reserve')
                         require(costs['nativeKnownSubtotal'] == fee['gross_charge'] and costs['payerNetNativeDebit'] == fees['payer_cost']['net_native_debit'], 'Parent costs differ from audited source')
                         require(costs['sourceEvidence'] == dict(
                             kind='AUDITED_SIGNED_OP_TRANSACTION',

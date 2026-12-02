@@ -2,7 +2,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use xone_domain::Amount;
 use xone_execution_preparation::{
-    op_chain_cost::{fee_only_cost, Address, ExecutionInputs, PackedRules, RollupInputs},
+    op_chain_cost::{
+        fee_only_cost, maximum_fee_reserve, Address, ExecutionInputs, PackedRules, RollupInputs,
+    },
     op_l1_cost, op_packed_cost,
 };
 
@@ -71,6 +73,127 @@ fn reference() -> Value {
     assert_eq!(v["scenario_count"], 320);
     assert_eq!(v["upstream_commit"], op_l1_cost::UPSTREAM);
     v
+}
+
+#[test]
+fn unsigned_reserve_bounds_signed_components_across_op_fee_rules() {
+    let mut legacy = hex::decode("015d8eb9").unwrap();
+    for word in [
+        "1",
+        "1686068903",
+        "30000000000",
+        "0",
+        "0",
+        "0",
+        "188",
+        "684000",
+    ] {
+        legacy.extend(amount(word).to_be_bytes().unwrap());
+    }
+    let old = op_l1_cost::decode_parameters("evm:10", 1_686_068_903, &legacy).unwrap();
+    let packed = |selector: &str, size| {
+        let mut bytes = hex::decode(selector).unwrap();
+        bytes.resize(size, 0);
+        bytes[4..8].copy_from_slice(&300_u32.to_be_bytes());
+        bytes[8..12].copy_from_slice(&700_u32.to_be_bytes());
+        bytes[36..68].copy_from_slice(&amount("30000000000").to_be_bytes().unwrap());
+        bytes[68..100].copy_from_slice(&amount("61457").to_be_bytes().unwrap());
+        if size >= 176 {
+            bytes[164..168].copy_from_slice(&2000_u32.to_be_bytes());
+            bytes[168..176].copy_from_slice(&40_u64.to_be_bytes());
+        }
+        op_packed_cost::decode_packed_attributes(&bytes).unwrap()
+    };
+    let ecotone = packed("440a5e20", 164);
+    let isthmus = packed("098999be", 176);
+    let jovian = packed("3db6be2b", 178);
+    let zero = Amount::zero();
+    let gas_price = amount("39500000000");
+    let priority = amount("500000");
+    let base = amount("7000");
+    let execution = ExecutionInputs {
+        gas_limit: 210_000,
+        gas_used: 87_654,
+        base_fee: &base,
+        maximum_gas_price: &gas_price,
+        priority_gas_price: Some(&priority),
+        value: &zero,
+    };
+    for rollup in [
+        RollupInputs::Regolith(&old),
+        RollupInputs::Packed {
+            parameters: &ecotone,
+            rules: PackedRules::Ecotone,
+        },
+        RollupInputs::Packed {
+            parameters: &ecotone,
+            rules: PackedRules::Fjord,
+        },
+        RollupInputs::Packed {
+            parameters: &isthmus,
+            rules: PackedRules::Isthmus,
+        },
+        RollupInputs::Packed {
+            parameters: &jovian,
+            rules: PackedRules::Jovian,
+        },
+    ] {
+        // Exercise both highly compressible and largely literal calldata,
+        // including FastLZ chunk and short/long-match boundaries.
+        for len in [31, 32, 33, 262, 263, 264, 1024, 2048] {
+            let maximum =
+                maximum_fee_reserve(execution.gas_limit, &gas_price, rollup, len).unwrap();
+            for per_run in [0u32, 3, 29, 32, 33, 64, 263] {
+                let mut prng = 84907u32;
+                let mut wire = vec![2];
+                for i in 1..len {
+                    prng = prng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    wire.push(if per_run > 0 && i as u32 % per_run < per_run / 2 {
+                        0
+                    } else {
+                        (prng >> 24) as u8
+                    });
+                }
+                let signed = fee_only_cost(&execution, rollup, &wire, len).unwrap();
+                let fields = serde_json::to_value(&signed).unwrap();
+                assert_eq!(
+                    fields["attributes_sha256"],
+                    maximum.rollup_attributes_sha256
+                );
+                assert!(
+                    maximum.maximum_l1_data_fee_native
+                        >= amount(fields["l1_data_fee"].as_str().unwrap())
+                );
+                assert_eq!(
+                    maximum.maximum_operator_fee_native,
+                    amount(fields["operator_gas_limit_reserve"].as_str().unwrap())
+                );
+                assert!(maximum.maximum_total_fee_native >= *signed.maximum_funding());
+            }
+            assert_eq!(
+                maximum.maximum_execution_fee_native.0,
+                &gas_price.0 * execution.gas_limit
+            );
+            assert_eq!(
+                maximum.maximum_total_fee_native.0,
+                &maximum.maximum_execution_fee_native.0
+                    + &maximum.maximum_l1_data_fee_native.0
+                    + &maximum.maximum_operator_fee_native.0
+            );
+        }
+    }
+    let mismatched = RollupInputs::Packed {
+        parameters: &ecotone,
+        rules: PackedRules::Jovian,
+    };
+    assert!(maximum_fee_reserve(execution.gas_limit, &gas_price, mismatched, 200).is_err());
+    assert!(maximum_fee_reserve(
+        execution.gas_limit,
+        &gas_price,
+        RollupInputs::Regolith(&old),
+        0
+    )
+    .is_err());
 }
 
 #[test]
