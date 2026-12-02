@@ -265,6 +265,17 @@ pub(crate) enum HistoryPageOrigin {
     Rpc { source_has_headroom: bool },
 }
 
+pub(crate) struct PreparedHistoryPage {
+    claim: HistoryClaim,
+    to: u64,
+    rpc_source_fingerprint: Option<String>,
+    bytes: Vec<u8>,
+    left: history_runtime::HistoryEdge,
+    right: history_runtime::HistoryEdge,
+    transferred: usize,
+    origin: HistoryPageOrigin,
+}
+
 impl HistoryPage {
     /// Decode a stored page and reconstruct any omitted transaction arrays
     /// from the retained full-block RPC responses.
@@ -351,7 +362,7 @@ pub(crate) struct HistoryArchiveSelection {
 
 pub(crate) struct HistoryArchivePage {
     suffix: String,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
     pub manifest: HistoryArchiveManifest,
     edges: [history_runtime::HistoryEdge; 2],
 }
@@ -1455,7 +1466,7 @@ impl HistoryQueue {
         };
         Ok(HistoryArchivePage {
             suffix,
-            payload,
+            payload: payload.into(),
             manifest,
             edges,
         })
@@ -1482,7 +1493,7 @@ impl HistoryQueue {
                 .db
                 .get_pinned(key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?;
-            if local.as_deref() != Some(page.payload.as_slice()) {
+            if local.as_deref() != Some(page.payload.as_ref()) {
                 return Err(err("HISTORY_ARCHIVE_STALE"));
             }
         }
@@ -1834,15 +1845,16 @@ impl HistoryQueue {
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
-        self.commit_page(c, page, now, HistoryPageOrigin::Caller)
+        let prepared = self.prepare_page(c, page, now, HistoryPageOrigin::Caller)?;
+        self.commit_prepared_page(prepared, now)
     }
-    pub(crate) fn commit_page(
+    pub(crate) fn prepare_page(
         &self,
         c: &HistoryClaim,
         mut page: HistoryPage,
         now: u64,
         origin: HistoryPageOrigin,
-    ) -> Result<()> {
+    ) -> Result<PreparedHistoryPage> {
         let (left, right, transferred) = history_runtime::validate_page(
             c,
             &page,
@@ -1854,6 +1866,32 @@ impl HistoryQueue {
             block.transactions = serde_json::Value::Null;
         }
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
+        Ok(PreparedHistoryPage {
+            claim: c.clone(),
+            to: page.to,
+            rpc_source_fingerprint: page.rpc_source_fingerprint,
+            bytes,
+            left,
+            right,
+            transferred,
+            origin,
+        })
+    }
+
+    pub(crate) fn commit_prepared_page(&self, page: PreparedHistoryPage, now: u64) -> Result<()> {
+        let PreparedHistoryPage {
+            claim,
+            to,
+            rpc_source_fingerprint,
+            bytes,
+            left,
+            right,
+            transferred,
+            origin,
+        } = page;
+        let c = &claim;
+        // Preparation is independent of the current owner. Recheck the
+        // original lease and both adjacent edges before extending coverage.
         let mut db = self.lock_history_operation(Some(c.lease_until_ms))?;
         let mut s = self.state(&db)?;
         self.valid(&db, &mut s, c, now)?;
@@ -1862,7 +1900,7 @@ impl HistoryQueue {
         }
         let dataset_revision = format!("{}/{:020}", hash(&c.dataset)?, c.canonical_revision);
         let page_prefix = format!("{PAGE_PREFIX}{dataset_revision}/");
-        let key = format!("{page_prefix}{:020}-{:020}", c.from, page.to);
+        let key = format!("{page_prefix}{:020}-{to:020}", c.from);
         if db
             .db
             .get_pinned(key.as_bytes())
@@ -1871,11 +1909,8 @@ impl HistoryQueue {
             || db
                 .db
                 .get_pinned(
-                    format!(
-                        "{ARCHIVE_PREFIX}{dataset_revision}/{:020}-{:020}",
-                        c.from, page.to
-                    )
-                    .as_bytes(),
+                    format!("{ARCHIVE_PREFIX}{dataset_revision}/{:020}-{to:020}", c.from)
+                        .as_bytes(),
                 )
                 .map_err(|_| err("HISTORY_READ"))?
                 .is_some()
@@ -1884,9 +1919,7 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         let mut stored_bytes = bytes.len() as u64;
-        for (boundary, edge, previous_page) in
-            [(page.from, left, true), (page.to + 1, right, false)]
-        {
+        for (boundary, edge, previous_page) in [(c.from, left, true), (to + 1, right, false)] {
             let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
             if let Some(stored) = db
                 .db
@@ -1944,8 +1977,8 @@ impl HistoryQueue {
                 source_has_headroom: true
             }
         );
-        if page.to < c.to {
-            let completed = page.to - c.from + 1;
+        if to < c.to {
+            let completed = to - c.from + 1;
             j.page_slots = Some(completed);
             s.page_slots_hint = Some(
                 s.page_slots_hint
@@ -1962,11 +1995,7 @@ impl HistoryQueue {
                 s.page_slots_hint = Some(width + 1);
             }
         }
-        j.next = if page.to >= j.to {
-            None
-        } else {
-            Some(page.to + 1)
-        };
+        j.next = if to >= j.to { None } else { Some(to + 1) };
         j.phase = if j.next.is_none() {
             HistoryPhase::Complete
         } else {
@@ -1977,10 +2006,10 @@ impl HistoryQueue {
         j.due_ms = 0;
         j.last_error.clear();
         j.consecutive_failures = 0;
-        merge_covered(&mut s.covered, c.from, page.to);
+        merge_covered(&mut s.covered, c.from, to);
         s.records += 1;
         s.bytes += stored_bytes;
-        s.last_rpc_source_fingerprint = page.rpc_source_fingerprint;
+        s.last_rpc_source_fingerprint = rpc_source_fingerprint;
         s.last_error.clear();
         s.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
         prune_completed(&mut s, &self.registration.limits);
@@ -2097,6 +2126,92 @@ mod state_tests {
         let other = queue.claim_pages(due, 4).unwrap();
         assert_eq!(other.len(), 1);
         assert_eq!((other[0].from, other[0].to), (5, 5));
+        drop(queue);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn prepared_page_cannot_advance_a_reissued_claim() {
+        use serde_json::{json, Value};
+        let path = std::env::temp_dir().join(format!("xone-prepared-page-{}", std::process::id()));
+        let db = Arc::new(Mutex::new(
+            Store::open(&path, "chain-parser-rust", 1).unwrap(),
+        ));
+        let limits = HistoryLimits::default();
+        let registration =
+            HistoryRegistration::new("solana:test", "genesis", "rpc", true, limits.clone())
+                .unwrap();
+        let mut initial = state();
+        initial.dataset.source_fingerprint = registration.source_fingerprint.clone();
+        initial.head.hash = bs58::encode([1; 32]).into_string();
+        initial.head.parent_hash = bs58::encode([2; 32]).into_string();
+        initial.jobs.get_mut("job").unwrap().bound_head = initial.head.clone();
+        initial.tail_from = initial.head.slot;
+        let queue = HistoryQueue::open(db.clone(), registration).unwrap();
+        {
+            let mut db = db.lock().unwrap();
+            initial.session = db.scope_session;
+            save(&mut db, &initial, &limits).unwrap();
+        }
+        let now = xone_observability::now_ms();
+        let claim = queue.claim(now).unwrap().unwrap();
+        let receipt = |method: &str, params: Value, result: Value| RpcReceipt {
+            method: method.into(),
+            params,
+            response: serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":result})).unwrap(),
+        };
+        let head = &claim.head;
+        let mut raw = vec![
+            receipt("getGenesisHash", json!([]), json!("genesis")),
+            receipt(
+                "getSlot",
+                json!([{"commitment":"finalized"}]),
+                json!(head.slot),
+            ),
+            receipt(
+                "getBlock",
+                json!([head.slot,{"commitment":"finalized","encoding":"json","transactionDetails":"none"}]),
+                json!({"blockhash":head.hash,"previousBlockhash":head.parent_hash,"parentSlot":0}),
+            ),
+        ];
+        raw.push(receipt(
+            "getBlocks",
+            json!([claim.from,claim.to,{"commitment":"finalized"}]),
+            json!([]),
+        ));
+        raw.extend_from_within(..3);
+        let page = HistoryPage {
+            dataset: claim.dataset.clone(),
+            canonical_revision: claim.canonical_revision,
+            history_epoch: claim.epoch.clone(),
+            verification: "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2".into(),
+            historical_accounts_complete: false,
+            skipped: history_runtime::skipped_ranges(claim.from, claim.to, &[]),
+            genesis_hash: claim.dataset.genesis_hash.clone(),
+            source_fingerprint: claim.dataset.source_fingerprint.clone(),
+            rpc_source_fingerprint: None,
+            from: claim.from,
+            to: claim.to,
+            head: claim.head.clone(),
+            produced: vec![],
+            raw,
+        };
+        let prepared = queue
+            .prepare_page(&claim, page.clone(), now, HistoryPageOrigin::Caller)
+            .unwrap();
+        assert_eq!(queue.status().unwrap().records, 0);
+        queue.cancel(&claim, now).unwrap();
+        let replacement = queue.claim(now).unwrap().unwrap();
+        assert_eq!(replacement.from, claim.from);
+        assert!(replacement.attempt > claim.attempt);
+        assert_eq!(
+            queue.commit_prepared_page(prepared, now).unwrap_err().0,
+            "HISTORY_STALE_CLAIM"
+        );
+        assert_eq!(queue.status().unwrap().records, 0);
+        queue.complete(&replacement, page, now).unwrap();
+        assert_eq!(queue.status().unwrap().records, 1);
         drop(queue);
         drop(db);
         std::fs::remove_dir_all(path).unwrap();

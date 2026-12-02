@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史页并行验证和流式归档读回（2026-12-03，P0-1）
+
+并发领取的页面读到完整证据后，各自在阻塞任务中验证原始回执、计算边界及编码，再依槽位顺序进入 RocksDB 提交。提交前复核原租约、相邻边界和配额。专用历史 RPC 模式仍将每页验证和编码的实际耗时计入工作量。归档上传复用本地页字节，远端不可变对象按读回分块与原字节比较，并核对总长度。只有完整页和清单读回检查通过才回收本地证据。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+队列回归验证同一槽位重发租约后，旧任务即使已完成页验证和编码，也会以 `HISTORY_STALE_CLAIM` 拒绝提交，当前租约仍能正常落盘。远端读回回归覆盖分块内容完全一致、篡改、截短、超长和对象不存在。有序边界冲突、归档失败后本地重试及在线恢复回归继续通过。 [队列测试](chain-parser-rust/crates/solana-ingest/src/history_queue.rs) · [归档测试](chain-parser-rust/crates/solana-ingest/src/service_checkpoint_remote.rs)
+
+QuickNode 在线、PublicNode 专用补扫、Solana 官方 RPC 独立见证的主网复验，观测到八页同时在途。150.833 秒内连续落盘推进 21 槽，独立核对 19 槽，同期 finalized 推进 566 槽，连续积压从 163 增至 708 槽。18 份连续归档覆盖 `476665709–476665727`，共 111,673,392 字节和 12,260 笔有序交易主签名。初始、中段和结束共 12 份双向两跳报价通过，采样期间未记录历史或归档错误。容量判定仍为 `COMMITTED_RATE_NOT_ABOVE_HEAD`，本轮主网样本未证明吞吐提升。持续追赶及原生历史 Bank 待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 定向回归 154 项通过、8 项独立环境用例跳过。常规 Parser 和 Router 以锁定依赖构建。Rust 格式、定向 Clippy 及进度文档 17 项检查通过。
+
 ## Solana 专用历史 RPC 的工作量调度（2026-12-03，P0-1）
 
 可通过 `history.solana_dedicated_rpc_pacing` 为专用补扫 RPC 启用按工作量调度。每条链须配置独立的历史 RPC 主机名，校验同时覆盖在线主备 RPC 和 Yellowstone。调度计入补扫任务的实际轮询开销、本地队列读写和整条归档分支。冷却按计费时间除以现有份额，再扣除本轮已用时间，本轮无需等待时执行下一批。原有墙钟模式仍为默认。页数、字节预算、读取期限、来源退避和归档配额均继续生效。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [主网验收入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)

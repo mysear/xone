@@ -60,8 +60,8 @@ impl Remote {
             hex::encode(Sha256::digest(self.base.as_bytes()))
         )
     }
-    async fn get(&self, url: &str, maximum: usize) -> Result<Option<Vec<u8>>> {
-        let mut response = self
+    async fn get_bounded(&self, url: &str, maximum: usize) -> Result<Option<reqwest::Response>> {
+        let response = self
             .request(reqwest::Method::GET, url)
             .send()
             .await
@@ -77,6 +77,13 @@ impl Remote {
         {
             return Err(err("CHECKPOINT_REMOTE_STATUS_OR_LIMIT"));
         }
+        Ok(Some(response))
+    }
+
+    async fn get(&self, url: &str, maximum: usize) -> Result<Option<Vec<u8>>> {
+        let Some(mut response) = self.get_bounded(url, maximum).await? else {
+            return Ok(None);
+        };
         let mut raw = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -90,9 +97,40 @@ impl Remote {
         }
         Ok(Some(raw))
     }
+
+    async fn matches_remote(&self, url: &str, expected: &[u8]) -> Result<Option<bool>> {
+        let Some(mut response) = self.get_bounded(url, expected.len()).await? else {
+            return Ok(None);
+        };
+        let mut received = 0usize;
+        let mut matches = true;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| err("CHECKPOINT_REMOTE_NETWORK"))?
+        {
+            let end = received.saturating_add(chunk.len());
+            let expected_chunk = expected
+                .get(received..end)
+                .ok_or_else(|| err("CHECKPOINT_REMOTE_READ_LIMIT"))?;
+            matches &= expected_chunk == chunk.as_ref();
+            received = end;
+        }
+        Ok(Some(matches && received == expected.len()))
+    }
+
     async fn put(&self, url: &str, raw: &[u8]) -> Result<()> {
-        if let Some(existing) = self.get(url, raw.len()).await? {
-            return if existing == raw {
+        self.put_with_body(url, raw, || raw.to_vec().into()).await
+    }
+
+    async fn put_with_body(
+        &self,
+        url: &str,
+        raw: &[u8],
+        body: impl FnOnce() -> reqwest::Body,
+    ) -> Result<()> {
+        if let Some(matches) = self.matches_remote(url, raw).await? {
+            return if matches {
                 Ok(())
             } else {
                 Err(err("CHECKPOINT_REMOTE_CONFLICT"))
@@ -102,7 +140,7 @@ impl Remote {
             .request(reqwest::Method::PUT, url)
             .header("If-None-Match", "*")
             .header("content-type", "application/octet-stream")
-            .body(raw.to_vec())
+            .body(body())
             .send()
             .await
             .map_err(|_| err("CHECKPOINT_REMOTE_NETWORK"))?;
@@ -119,7 +157,7 @@ impl Remote {
         {
             return Err(err("CHECKPOINT_REMOTE_PUT_STATUS"));
         }
-        if self.get(url, raw.len()).await?.as_deref() != Some(raw) {
+        if self.matches_remote(url, raw).await? != Some(true) {
             return Err(err("CHECKPOINT_REMOTE_READBACK"));
         }
         Ok(())
@@ -168,7 +206,8 @@ impl Remote {
         let root = self.history_root(&page.manifest.page_sha256);
         let page_url = format!("{root}/page.json");
         let manifest_url = format!("{root}/manifest.json");
-        self.put(&page_url, &page.payload).await?;
+        self.put_with_body(&page_url, &page.payload, || page.payload.clone().into())
+            .await?;
         self.put(&manifest_url, &raw).await?;
         Ok(HistoryArchiveReceipt {
             manifest: page.manifest.clone(),
@@ -227,4 +266,67 @@ impl Remote {
             bytes,
         ))
     }
+}
+
+#[tokio::test]
+async fn immutable_readback_checks_chunked_bytes_and_the_exact_bound() {
+    use axum::{
+        body::Body, extract::Path, http::StatusCode, response::Response, routing::get, Router,
+    };
+    use bytes::Bytes;
+    use std::convert::Infallible;
+
+    let app = Router::new().route(
+        "/{kind}",
+        get(|Path(kind): Path<String>| async move {
+            let tail: &'static [u8] = match kind.as_str() {
+                "match" => b"cdef",
+                "changed" => b"cxef",
+                "short" => b"cde",
+                "long" => b"cdefg",
+                _ => {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            };
+            let chunks = futures_util::stream::iter([
+                Ok::<_, Infallible>(Bytes::from_static(b"ab")),
+                Ok(Bytes::from_static(tail)),
+            ]);
+            Response::new(Body::from_stream(chunks))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let remote = Remote {
+        base: base.clone(),
+        token: String::new(),
+        client: reqwest::Client::new(),
+    };
+    for (kind, matched) in [
+        ("match", Some(true)),
+        ("changed", Some(false)),
+        ("short", Some(false)),
+        ("missing", None),
+    ] {
+        assert_eq!(
+            remote
+                .matches_remote(&format!("{base}/{kind}"), b"abcdef")
+                .await
+                .unwrap(),
+            matched
+        );
+    }
+    assert_eq!(
+        remote
+            .matches_remote(&format!("{base}/long"), b"abcdef")
+            .await
+            .unwrap_err()
+            .0,
+        "CHECKPOINT_REMOTE_READ_LIMIT"
+    );
+    server.abort();
 }

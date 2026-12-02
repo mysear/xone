@@ -101,10 +101,12 @@ turn can read independently leased ranges together. The queue reserves room
 for maximum-sized pages and their boundary records under the local byte and
 record quotas, and saves the leases together. It uses ready disjoint jobs,
 or splits tails once the queue has covered a range and learned a page width.
-It settles claims in ascending slot order. Each page checks its pinned
-finalized head, and the queue checks shared boundaries before extending
-coverage. The ceiling is four concurrent RPC requests and one decoded page
-budget per admitted lease in a history duty-cycle turn. Configurations above
+Completed reads verify their evidence and serialize the pages on blocking
+workers within the admitted batch. The queue settles the prepared pages in
+ascending slot order. At settlement it checks the original lease and shared
+boundaries before extending coverage. The ceiling is four concurrent RPC
+requests and one decoded page budget per admitted lease in a history
+duty-cycle turn. Configurations above
 three concurrent pages need a larger local byte quota to reach the limit.
 
 Full `getBlock` responses can use up to three quarters of the 16 MiB page
@@ -285,7 +287,10 @@ uses the configured conditional-write object service and the bearer token
 for its exact base URL in `journal.source_auth_tokens`, when configured.
 Each original page and its manifest are written beneath
 `solana-history/v1/<page-sha256>/` and read back before RocksDB removes the
-local page. The receipt, needed boundary records, and quota accounting
+local page. Uploading an archive reuses the local page buffer. Immutable
+objects are compared against the original bytes as the readback arrives,
+with the exact original length as the read bound. The receipt, needed
+boundary records, and quota accounting
 commit in one RocksDB batch. Upload failures leave the local evidence available,
 and retrying across a restart reuses identical remote objects.
 
@@ -306,8 +311,9 @@ Set `history.solana_dedicated_rpc_pacing: true` to use work-based pacing with
 dedicated replay RPCs. Every configured chain must supply explicit
 `history.solana_rpc_urls`, with hostnames distinct from every online RPC and
 Yellowstone host. Deploy the history sources with a separate upstream resource
-budget. The history worker charges active replay polls, elapsed local queue
-operations, and the whole archive branch to `history.max_worker_share`.
+budget. The history worker charges active replay polls, work on the blocking
+page verification workers, elapsed local queue operations, and the whole
+archive branch to `history.max_worker_share`.
 Time spent awaiting replay RPCs already contributes to the interval required
 by the charged work. The next batch waits only for the remaining interval.
 Decoded byte and page limits, request concurrency, timeouts, and Retry-After

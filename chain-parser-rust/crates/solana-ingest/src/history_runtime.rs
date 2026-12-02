@@ -1446,7 +1446,11 @@ struct HistoryTurnWork(AtomicU64);
 
 impl HistoryTurnWork {
     fn add_elapsed(&self, started: Instant) {
-        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.charge(started.elapsed());
+    }
+
+    fn charge(&self, elapsed: Duration) {
+        let elapsed = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         let _ = self
             .0
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
@@ -1534,6 +1538,11 @@ enum HistoryRead {
 struct FetchedHistory {
     read: HistoryRead,
     source_has_headroom: bool,
+}
+
+enum PreparedHistoryRead {
+    Page(Box<PreparedHistoryPage>),
+    RetentionFloor(u64),
 }
 
 struct UploadedHistory {
@@ -2169,6 +2178,13 @@ impl HistoryRuntime {
                         &mut changes.clone(),
                     )
                     .await;
+                let outcome = match outcome {
+                    Ok(Some(fetched)) => Self::prepare_read(queue, &claim, fetched, meter)
+                        .await
+                        .map(Some),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
                 (claim, outcome)
             }
         });
@@ -2212,11 +2228,46 @@ impl HistoryRuntime {
         })
     }
 
+    async fn prepare_read(
+        queue: &HistoryQueue,
+        claim: &HistoryClaim,
+        fetched: FetchedHistory,
+        meter: Option<&HistoryTurnWork>,
+    ) -> Result<PreparedHistoryRead> {
+        let page = match fetched.read {
+            HistoryRead::RetentionFloor(floor) => {
+                return Ok(PreparedHistoryRead::RetentionFloor(floor))
+            }
+            HistoryRead::Page(page) => page,
+        };
+        let owner = queue.clone();
+        let claim = claim.clone();
+        let source_has_headroom = fetched.source_has_headroom;
+        let (prepared, work) = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let prepared = owner.prepare_page(
+                &claim,
+                *page,
+                xone_observability::now_ms(),
+                HistoryPageOrigin::Rpc {
+                    source_has_headroom,
+                },
+            );
+            (prepared, started.elapsed())
+        })
+        .await
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))?;
+        if let Some(meter) = meter {
+            meter.charge(work);
+        }
+        prepared.map(|page| PreparedHistoryRead::Page(Box::new(page)))
+    }
+
     async fn finish_claim(
         &self,
         queue: &HistoryQueue,
         claim: HistoryClaim,
-        outcome: Result<Option<FetchedHistory>>,
+        outcome: Result<Option<PreparedHistoryRead>>,
     ) -> Result<bool> {
         let outcome = if self.closed.load(Ordering::SeqCst) {
             Ok(None)
@@ -2224,22 +2275,14 @@ impl HistoryRuntime {
             outcome
         };
         let result = match outcome {
-            Ok(Some(FetchedHistory {
-                read,
-                source_has_headroom,
-            })) => {
+            Ok(Some(read)) => {
                 let owner = queue.clone();
                 let job = claim.clone();
                 tokio::task::spawn_blocking(move || match read {
-                    HistoryRead::Page(page) => owner.commit_page(
-                        &job,
-                        *page,
-                        xone_observability::now_ms(),
-                        HistoryPageOrigin::Rpc {
-                            source_has_headroom,
-                        },
-                    ),
-                    HistoryRead::RetentionFloor(floor) => {
+                    PreparedHistoryRead::Page(page) => {
+                        owner.commit_prepared_page(*page, xone_observability::now_ms())
+                    }
+                    PreparedHistoryRead::RetentionFloor(floor) => {
                         owner.defer_retention(&job, floor, xone_observability::now_ms())
                     }
                 })
