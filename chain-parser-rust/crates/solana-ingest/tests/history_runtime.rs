@@ -457,8 +457,10 @@ async fn public_history_rpc(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    let changed_closing_head =
-        mode == 22 && reads_bound_head && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) > 0;
+    let changed_closing_head = matches!(mode, 22 | 61 | 62)
+        && reads_bound_head
+        && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) > 0
+        && mode != 61;
     if mode == 18 {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -552,7 +554,9 @@ async fn public_history_rpc(
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
                 );
             }
-            if consecutive {
+            if matches!(mode, 61 | 62) && from == 1 && to == 128 {
+                json!([128])
+            } else if consecutive {
                 json!((from..=to).collect::<Vec<_>>())
             } else if mode == 2 {
                 json!([to + 1])
@@ -601,6 +605,14 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
+            if matches!(mode, 61 | 62) {
+                if slot == 128 && details == "full" {
+                    s.release_first_page.acquire().await.unwrap().forget();
+                }
+                if slot == 129 && details == "none" {
+                    s.pending.send_replace(true);
+                }
+            }
             if mode == 59 && (100..=102).contains(&slot) && details == "none" {
                 s.head_wave.wait().await;
             }
@@ -690,7 +702,7 @@ async fn public_history_rpc(
             } else {
                 let parent = if matches!(mode, 45 | 46) {
                     slot - 1
-                } else if slot == 98 {
+                } else if slot == 98 || (matches!(mode, 61 | 62) && slot == 128) {
                     0
                 } else if mode == 31 && slot == 100 {
                     98
@@ -2474,6 +2486,60 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
     parser.close().await;
     http.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn singleton_history_proves_the_successor_while_reading_the_block() {
+    for mode in [61, 62] {
+        let (mut h, source, server) = setup(mode).await;
+        source.head.store(130, Ordering::SeqCst);
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        h.cfg.config.journal.request_timeout_ms = 3500;
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 6000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 130));
+        h.send_block(&c, 130, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            source.pending.subscribe().wait_for(|proved| *proved),
+        )
+        .await
+        .expect("the successor header should be requested while the full block is held")
+        .unwrap();
+        assert_eq!(source.bound_head_reads.load(Ordering::SeqCst), 1);
+        source.release_first_page.add_permits(1);
+
+        let state = wait_history(&url, |s| {
+            s["queue"]["records"] == 1
+                || s["queue"]["last_error"] == "HISTORY_CANONICAL_HEAD_CHANGED"
+        })
+        .await;
+        assert_eq!(source.bound_head_reads.load(Ordering::SeqCst), 2);
+        let queue = &state["queue"];
+        if mode == 61 {
+            assert_eq!(queue["records"], 1);
+            assert_eq!(queue["covered_ranges"][0]["from"], 1);
+            assert_eq!(queue["covered_ranges"][0]["to"], 128);
+            assert_eq!(queue["jobs"][0]["next"], 129);
+        } else {
+            assert_eq!(queue["records"], 0);
+            assert_eq!(queue["jobs"][0]["next"], 1);
+        }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -245,6 +245,12 @@ block and longest observed wave.
 If another wave and the closing metadata are unlikely to fit the page budget
 or source deadline, it can finish a prefix of the original claim.
 
+When the exact listing contains one produced slot, the worker reads the
+claim's successor evidence alongside that block's transaction and signature
+views. Both reads share the page's source deadline and response budget.
+The worker rechecks the finalized head after both reads finish and stores
+the block and successor evidence ahead of the closing receipts.
+
 The worker also checks the stored size of a completed wave. It retains
 consecutive leading blocks that fit and compares the assembled page's exact
 JSON and Base64 size to the storage budget. If the closing receipts or JSON

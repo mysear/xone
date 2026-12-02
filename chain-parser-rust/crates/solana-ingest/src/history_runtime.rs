@@ -1252,6 +1252,7 @@ impl PublicSource {
             .sum::<usize>();
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
+        let mut singleton_successor = None;
         // Two slots at a time, with both views of each slot sharing the
         // response budget. Retain RPC evidence in slot order.
         'waves: for batch in slots.chunks(2) {
@@ -1264,9 +1265,16 @@ impl PublicSource {
             } else {
                 deadline
             };
-            let reads = tokio::try_join!(
-                self.block_evidence_before(batch[0], block_deadline),
-                async {
+            let first = self.block_evidence_before(batch[0], block_deadline);
+            let reads = if slots.len() == 1 {
+                // The exact listing has fixed the boundary of any successful
+                // page. Prove it during the block read, then recheck the head.
+                let (block, successor) =
+                    tokio::try_join!(first, self.successor_receipts(c, c.to, head_parent, None),)?;
+                singleton_successor = Some(successor);
+                Ok((block, None))
+            } else {
+                tokio::try_join!(first, async {
                     match batch.get(1) {
                         Some(&slot) => {
                             let read = self.block_evidence_before(slot, block_deadline).await;
@@ -1279,8 +1287,8 @@ impl PublicSource {
                         }
                         None => Ok(None),
                     }
-                }
-            );
+                })
+            };
             let (first, second) = match reads {
                 Ok(receipts) => receipts,
                 Err(error) if !produced.is_empty() && source_read_unavailable(&error) => break,
@@ -1362,9 +1370,13 @@ impl PublicSource {
                     }
                     evidence
                 } else {
-                    let successor = self
-                        .successor_receipts(c, page.to, head_parent, None)
-                        .await?;
+                    let successor = match singleton_successor.take() {
+                        Some(proof) => proof,
+                        None => {
+                            self.successor_receipts(c, page.to, head_parent, None)
+                                .await?
+                        }
+                    };
                     let enumeration = initial_listing
                         .take()
                         .ok_or_else(|| err("HISTORY_ENUMERATION_MISSING"))?;
