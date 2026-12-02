@@ -331,7 +331,7 @@ pub(crate) fn validate_page(
         || p.history_epoch != c.epoch
         || p.head != c.head
         || p.from != c.from
-        || p.to != c.to
+        || p.to > c.to
     {
         return Err(err("HISTORY_PAGE_IDENTITY_OR_FUTURE"));
     }
@@ -632,6 +632,14 @@ struct PublicSource {
     raw: Vec<RpcReceipt>,
     remaining: Arc<AtomicUsize>,
 }
+
+struct RangeEvidence {
+    enumeration: RpcReceipt,
+    slots: Vec<u64>,
+    successor: Vec<RpcReceipt>,
+    right_parent: u64,
+}
+
 impl PublicSource {
     fn charge(&self, bytes: usize) -> Result<()> {
         self.remaining
@@ -757,15 +765,16 @@ impl PublicSource {
     async fn successor_receipts(
         &self,
         c: &HistoryClaim,
+        to: u64,
         head_parent: u64,
     ) -> Result<(Vec<RpcReceipt>, u64)> {
-        if head_parent <= c.to {
+        if head_parent <= to {
             return Ok((Vec::new(), head_parent));
         }
         let lookup = self
             .receipt(
                 "getBlocksWithLimit",
-                json!([c.to+1,1,{"commitment":"finalized"}]),
+                json!([to+1,1,{"commitment":"finalized"}]),
             )
             .await?;
         let next = value(&lookup)?;
@@ -776,7 +785,7 @@ impl PublicSource {
             [] => return Err(err("HISTORY_RPC_UNAVAILABLE")),
             [row] => row
                 .as_u64()
-                .filter(|s| c.to < *s && *s <= c.head.slot)
+                .filter(|s| to < *s && *s <= c.head.slot)
                 .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?,
             _ => return Err(err("HISTORY_SUCCESSOR_UNKNOWN")),
         };
@@ -788,20 +797,22 @@ impl PublicSource {
         Ok((vec![lookup, block], parent))
     }
 
-    async fn fetch(mut self, c: &HistoryClaim) -> Result<HistoryPage> {
-        let (opening, head_parent) = self.head_receipts(c).await?;
+    async fn range_evidence(
+        &self,
+        c: &HistoryClaim,
+        to: u64,
+        head_parent: u64,
+    ) -> Result<RangeEvidence> {
         let ((enumeration, enumerated), (successor, right_parent)) = tokio::try_join!(
             async {
                 let enumeration = self
-                    .receipt("getBlocks", json!([c.from,c.to,{"commitment":"finalized"}]))
+                    .receipt("getBlocks", json!([c.from,to,{"commitment":"finalized"}]))
                     .await?;
                 let enumerated = value(&enumeration)?;
                 Ok((enumeration, enumerated))
             },
-            self.successor_receipts(c, head_parent)
+            self.successor_receipts(c, to, head_parent)
         )?;
-        self.raw.extend(opening);
-        self.raw.push(enumeration);
         let listed = enumerated
             .as_array()
             .ok_or_else(|| err("HISTORY_ENUMERATION"))?;
@@ -811,25 +822,51 @@ impl PublicSource {
         let mut slots = Vec::with_capacity(listed.len());
         for row in listed {
             let slot = row.as_u64().ok_or_else(|| err("HISTORY_ENUMERATION"))?;
-            if slot < c.from || slot > c.to || slots.last().is_some_and(|p| *p >= slot) {
+            if slot < c.from || slot > to || slots.last().is_some_and(|p| *p >= slot) {
                 return Err(err("HISTORY_ENUMERATION"));
             }
             slots.push(slot);
         }
-        if slots.is_empty() && right_parent >= c.from {
+        Ok(RangeEvidence {
+            enumeration,
+            slots,
+            successor,
+            right_parent,
+        })
+    }
+
+    async fn fetch(
+        mut self,
+        c: &HistoryClaim,
+        deadline: tokio::time::Instant,
+    ) -> Result<HistoryPage> {
+        let start = tokio::time::Instant::now();
+        let initial_budget = self.remaining.load(Ordering::Relaxed);
+        let (opening, head_parent) = self.head_receipts(c).await?;
+        let mut to = c.to;
+        let mut range = self.range_evidence(c, to, head_parent).await?;
+        let metadata_time = start.elapsed();
+        let metadata_bytes = initial_budget - self.remaining.load(Ordering::Relaxed);
+        if range.slots.is_empty() && range.right_parent >= c.from {
             return Err(err("HISTORY_COVERAGE_UNKNOWN"));
         }
-        let mut produced = Vec::with_capacity(slots.len());
+        let mut produced = Vec::with_capacity(range.slots.len());
+        let mut block_evidence = Vec::with_capacity(2 * range.slots.len());
+        let mut largest_block = 0usize;
+        let mut longest_wave = Duration::ZERO;
         // Two slots at a time, with both views of each slot sharing the
         // response budget. Retain RPC evidence in slot order.
-        for batch in slots.chunks(2) {
+        for batch in range.slots.chunks(2) {
+            let wave_started = tokio::time::Instant::now();
             let (first, second) = tokio::try_join!(self.block_receipts(batch[0]), async {
                 match batch.get(1) {
                     Some(&slot) => self.block_receipts(slot).await.map(Some),
                     None => Ok(None),
                 }
             })?;
+            longest_wave = longest_wave.max(wave_started.elapsed());
             for (&slot, receipts) in batch.iter().zip(std::iter::once(first).chain(second)) {
+                largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
                 let mut block = value(&receipts[0])?;
                 let (hash, parent_slot, parent_hash) =
                     header(slot, &block, xone_observability::now_ms())?;
@@ -840,10 +877,39 @@ impl PublicSource {
                     parent_hash,
                     transactions: block["transactions"].take(),
                 });
-                self.raw.extend(receipts);
+                block_evidence.extend(receipts);
+            }
+            let unread = range.slots.len() - produced.len();
+            if unread == 0 {
+                break;
+            }
+            // Reserve another metadata round. Use the observed block sizes
+            // and elapsed time to decide whether to attempt the next wave.
+            let remaining = self.remaining.load(Ordering::Relaxed);
+            let page_left =
+                (self.limits.max_batch_bytes / 4 * 3).saturating_sub(initial_budget - remaining);
+            if largest_block
+                .saturating_mul(unread.min(2))
+                .saturating_add(metadata_bytes)
+                > remaining.min(page_left)
+                || longest_wave + metadata_time
+                    >= deadline.saturating_duration_since(tokio::time::Instant::now())
+            {
+                to = range.slots[produced.len()] - 1;
+                break;
             }
         }
-        self.raw.extend(successor);
+        if to < c.to {
+            let prefix = self.range_evidence(c, to, head_parent).await?;
+            if prefix.slots != range.slots[..produced.len()] {
+                return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
+            }
+            range = prefix;
+        }
+        self.raw.extend(opening);
+        self.raw.push(range.enumeration);
+        self.raw.extend(block_evidence);
+        self.raw.extend(range.successor);
         let ([genesis, finalized, block], closing_parent) = self.head_receipts(c).await?;
         if head_parent != closing_parent {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
@@ -855,12 +921,12 @@ impl PublicSource {
             history_epoch: c.epoch.clone(),
             verification: PAGE_VERIFICATION.into(),
             historical_accounts_complete: false,
-            skipped: skipped_ranges(c.from, c.to, &slots),
+            skipped: skipped_ranges(c.from, to, &range.slots),
             genesis_hash: c.dataset.genesis_hash.clone(),
             source_fingerprint: c.dataset.source_fingerprint.clone(),
             rpc_source_fingerprint: Some(self.source.fingerprint.clone()),
             from: c.from,
-            to: c.to,
+            to,
             head: c.head.clone(),
             produced,
             raw: self.raw,
@@ -1128,7 +1194,7 @@ impl HistoryRuntime {
         preferred: Option<&str>,
         deadline: tokio::time::Instant,
         remaining: &Arc<AtomicUsize>,
-        read: impl Fn(PublicSource) -> Read,
+        read: impl Fn(PublicSource, tokio::time::Instant) -> Read,
     ) -> Result<T>
     where
         Read: Future<Output = Result<T>> + Send,
@@ -1152,7 +1218,7 @@ impl HistoryRuntime {
                 raw: Vec::new(),
                 remaining: remaining.clone(),
             };
-            match tokio::time::timeout_at(end, read(reader)).await {
+            match tokio::time::timeout_at(end, read(reader, end)).await {
                 Ok(Ok(result)) => return Ok(result),
                 Ok(Err(e))
                     if matches!(
@@ -1184,8 +1250,8 @@ impl HistoryRuntime {
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         let preferred = claim.last_rpc_source_fingerprint.as_deref();
         match self
-            .try_sources(key, preferred, deadline, &remaining, |source| {
-                source.fetch(claim)
+            .try_sources(key, preferred, deadline, &remaining, |source, end| {
+                source.fetch(claim, end)
             })
             .await
         {
@@ -1196,7 +1262,7 @@ impl HistoryRuntime {
                     "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN"
                 ) && tokio::time::Instant::now() < deadline =>
             {
-                self.try_sources(key, preferred, deadline, &remaining, |source| {
+                self.try_sources(key, preferred, deadline, &remaining, |source, _| {
                     source.retention_floor(claim)
                 })
                 .await
@@ -1317,45 +1383,52 @@ impl HistoryRuntime {
         }
         let anchors = &anchors;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
-        self.try_sources(key, None, deadline, &remaining, |mut source| async move {
-            if source.call("getGenesisHash", json!([])).await?.as_str()
-                != Some(&target.dataset.genesis_hash)
-            {
-                return Err(err("HISTORY_GENESIS_MISMATCH"));
-            }
-            if source
-                .call("getSlot", json!([{"commitment":"finalized"}]))
-                .await?
-                .as_u64()
-                .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
-                < target.head.slot
-            {
-                return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
-            }
-            let mut verified = BTreeMap::new();
-            for (slot, block, parent_slot, parent_hash) in anchors {
-                if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(*slot) {
-                    let v = source
-                        .call(
-                            "getBlock",
-                            json!([slot,{
-                                "encoding":"json","transactionDetails":"none","rewards":false,
-                                "commitment":"finalized","maxSupportedTransactionVersion":0
-                            }]),
-                        )
-                        .await?;
-                    entry.insert(header(*slot, &v, xone_observability::now_ms())?);
-                }
-                let (observed, parent, previous) = &verified[slot];
-                if observed != block
-                    || previous != parent_hash
-                    || parent_slot.is_some_and(|s| s != *parent)
+        self.try_sources(
+            key,
+            None,
+            deadline,
+            &remaining,
+            |mut source, _| async move {
+                if source.call("getGenesisHash", json!([])).await?.as_str()
+                    != Some(&target.dataset.genesis_hash)
                 {
-                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    return Err(err("HISTORY_GENESIS_MISMATCH"));
                 }
-            }
-            Ok(())
-        })
+                if source
+                    .call("getSlot", json!([{"commitment":"finalized"}]))
+                    .await?
+                    .as_u64()
+                    .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
+                    < target.head.slot
+                {
+                    return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
+                }
+                let mut verified = BTreeMap::new();
+                for (slot, block, parent_slot, parent_hash) in anchors {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(*slot)
+                    {
+                        let v = source
+                            .call(
+                                "getBlock",
+                                json!([slot,{
+                                    "encoding":"json","transactionDetails":"none","rewards":false,
+                                    "commitment":"finalized","maxSupportedTransactionVersion":0
+                                }]),
+                            )
+                            .await?;
+                        entry.insert(header(*slot, &v, xone_observability::now_ms())?);
+                    }
+                    let (observed, parent, previous) = &verified[slot];
+                    if observed != block
+                        || previous != parent_hash
+                        || parent_slot.is_some_and(|s| s != *parent)
+                    {
+                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    }
+                }
+                Ok(())
+            },
+        )
         .await?;
         pages.sort_unstable_by_key(|p| p.receipt.manifest.from);
         Ok(pages)

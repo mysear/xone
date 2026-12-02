@@ -457,6 +457,8 @@ async fn public_history_rpc(
                 json!([to + 1])
             } else if mode == 7 || (mode == 20 && from < floor) {
                 json!([])
+            } else if mode == 26 && to == 99 {
+                json!([99])
             } else if matches!(mode, 8 | 21) || (mode == 23 && from < 98) {
                 json!([98, 99, 100])
             } else {
@@ -488,6 +490,9 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
+            if mode == 27 && details == "full" {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+            }
             if mode == 17 && slot == 98 && details == "full" {
                 return (
                     axum::http::StatusCode::OK,
@@ -512,7 +517,7 @@ async fn public_history_rpc(
                 } else {
                     slot - 1
                 };
-                let mut transactions = if slot == 98 {
+                let mut transactions = if slot == 98 || (matches!(mode, 25 | 26) && slot >= 98) {
                     json!([{
                         "version": if mode == 9 { 2 } else { 1 },
                         "transaction": {
@@ -527,6 +532,9 @@ async fn public_history_rpc(
                 };
                 if mode == 24 && slot == 98 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
+                }
+                if matches!(mode, 25 | 26) && slot >= 98 && details == "full" {
+                    transactions[0]["meta"]["logMessages"] = json!(["x".repeat(4 << 20)]);
                 }
                 let previous = if (mode == 11 && slot == 129)
                     || (mode == 13 && slot == 98 && details == "signatures")
@@ -946,6 +954,13 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     let (mut h, source, server) = setup(24).await;
     let store = Arc::new(ArchiveStore::default());
     let objects = serve_history_archive(&mut h.cfg, store.clone(), 1).await;
+    h.cfg.config.startup.max_baseline_age_ms = 15_000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 15_000;
 
     let first = Parser::new(h.cfg.clone()).unwrap();
     first.start().await.unwrap();
@@ -965,19 +980,28 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(q["covered_ranges"][0]["to"], 99);
     assert_eq!(store.payload_puts.load(Ordering::SeqCst), 1);
     assert_eq!(store.objects.lock().unwrap().len(), 1);
-    assert!(baseline(&url).await.status().is_success());
+    let current = baseline(&url).await;
+    assert!(
+        current.status().is_success(),
+        "{}",
+        current.text().await.unwrap()
+    );
     let receipt_path = format!(
         "/internal/chains/solana:localnet/history-archive/{}/{}/1/99",
         q["dataset_hash"].as_str().unwrap(),
         q["canonical_revision"]
     );
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let before = client
         .get(format!("{url}{receipt_path}"))
         .send()
         .await
         .unwrap();
     assert_eq!(before.status(), reqwest::StatusCode::NOT_FOUND);
+    before.bytes().await.unwrap();
 
     first.close().await;
     http.abort();
@@ -1537,6 +1561,70 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     parser.close().await;
     http.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_reproves_the_prefix_before_committing_already_read_blocks() {
+    for mode in [25, 26, 27] {
+        let (mut h, source, server) = setup(mode).await;
+        source.head.store(103, Ordering::SeqCst);
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        h.cfg.config.journal.request_timeout_ms = if mode == 27 { 900 } else { 5000 };
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 5000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 103));
+        h.send_block(&c, 103, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let state = wait_history(&url, |s| {
+            s["queue"]["records"] == 1
+                || s["queue"]["last_error"] == "HISTORY_ENUMERATION_INCOMPLETE"
+        })
+        .await;
+        let queue = &state["queue"];
+        if mode == 26 {
+            assert_eq!(queue["last_error"], "HISTORY_ENUMERATION_INCOMPLETE");
+            assert_eq!(queue["records"], 0);
+            assert_eq!(queue["jobs"][0]["next"], 1);
+        } else {
+            assert_eq!(queue["records"], 1);
+            assert_eq!(queue["covered_ranges"][0]["to"], 99);
+            assert_eq!(queue["jobs"][0]["next"], 100);
+            assert_eq!(queue["jobs"][0]["attempt"], 1);
+        }
+        {
+            let requests = source.calls.lock().unwrap();
+            let enumerations: Vec<_> = requests
+                .iter()
+                .filter(|r| r["method"] == "getBlocks")
+                .map(|r| r["params"][1].as_u64().unwrap())
+                .collect();
+            assert_eq!(enumerations, [102, 99]);
+            let mut bodies: Vec<_> = requests
+                .iter()
+                .filter(|r| {
+                    r["method"] == "getBlock" && r["params"][1]["transactionDetails"] == "full"
+                })
+                .map(|r| r["params"][0].as_u64().unwrap())
+                .collect();
+            bodies.sort_unstable();
+            assert_eq!(bodies, [98, 99]);
+            assert!(requests
+                .iter()
+                .any(|r| r["method"] == "getBlocksWithLimit" && r["params"][0] == 100));
+        }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

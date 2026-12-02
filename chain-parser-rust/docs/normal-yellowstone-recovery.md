@@ -162,6 +162,15 @@ the archived block headers actually supply. Some older dense pages retain only
 the preceding block at their right edge. Boundary records count toward the
 history storage budget.
 
+After a wave of complete block responses, the worker estimates the next wave
+using the largest observed block and longest observed wave. If another wave
+and the closing metadata are unlikely to fit the page budget or source
+deadline, it can finish a prefix of the original claim. The worker reads the
+prefix's exact slot listing and successor again, and rechecks the closing
+head. It reuses the full block and signature responses already fetched. The
+queue advances only through the verified prefix and uses its width for
+subsequent work.
+
 When a page hits the response or storage budget, reaches the source deadline,
 or receives HTTP 429, the queue retries the same starting slot with half the
 failed width, down to one slot. The queue retains that width across restarts

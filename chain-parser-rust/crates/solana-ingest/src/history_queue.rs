@@ -1753,7 +1753,14 @@ impl HistoryQueue {
         let limit = self.registration.limits.page_slots;
         let width = j.page_slots.unwrap_or(limit).min(limit);
         let headroom = self.registration.limits.max_batch_bytes / 3;
-        if source_has_headroom
+        if page.to < c.to {
+            let completed = page.to - c.from + 1;
+            j.page_slots = Some(completed);
+            s.page_slots_hint = Some(
+                s.page_slots_hint
+                    .map_or(completed, |hint| hint.min(completed)),
+            );
+        } else if source_has_headroom
             && c.to - c.from + 1 == width
             && width < limit
             && transferred <= headroom
