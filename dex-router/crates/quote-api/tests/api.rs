@@ -241,12 +241,16 @@ async fn actual_quote_uses_three_physical_routes_and_reports_grid_search() {
 }
 
 #[tokio::test]
-async fn pancake_v2_estimates_publish_a_gross_amount_bound_in_both_directions() {
+async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
     let api = Api::new(config()).unwrap();
     let mut snapshot = baseline();
     let mut pool = snapshot.pools.remove(0);
     pool.protocol = "pancake-v2".into();
     pool.adapter_version = "pancake-v2/core-1".into();
+    let token0 = format!("0x{:040x}", 31);
+    let token1 = format!("0x{:040x}", 32);
+    pool.token0.clone_from(&token0);
+    pool.token1.clone_from(&token1);
     pool.fee_numerator = 25;
     pool.fee_denominator = 10_000;
     pool.reserve1 = "2000000".parse().unwrap();
@@ -261,8 +265,8 @@ async fn pancake_v2_estimates_publish_a_gross_amount_bound_in_both_directions() 
     api.replica.install_baseline(snapshot).unwrap();
 
     for (sell, buy, reserve_in, reserve_out) in [
-        ("A", "B", 1_000_000u64, 2_000_000u64),
-        ("B", "A", 2_000_000, 1_000_000),
+        (&token0, &token1, 1_000_000u64, 2_000_000u64),
+        (&token1, &token0, 2_000_000, 1_000_000),
     ] {
         let mut body = request();
         body["sellToken"] = json!(sell);
@@ -301,6 +305,45 @@ async fn pancake_v2_estimates_publish_a_gross_amount_bound_in_both_directions() 
                 "candidatePaths": 1,
                 "limitAtoms": limit.to_string(),
                 "gapAtoms": (limit - output).to_string(),
+            })
+        );
+
+        body["kind"] = json!("EXACT_OUT");
+        body.as_object_mut().unwrap().remove("sellAmount");
+        body["buyAmount"] = json!(output.to_string());
+        body["maxSellAmount"] = json!("20006");
+        let response = api
+            .handler()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/quote-exact-out")
+                    .header("authorization", format!("Bearer {}", api.config.token))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let quote: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let numerator = reserve_in * output * 10_000;
+        let required = numerator / ((reserve_out - output) * 9_975) + 1;
+        let limit = numerator.div_ceil(reserve_out * 9_975);
+        assert_eq!(quote["estimateOnly"], true);
+        assert_eq!(quote["requiredSellAmount"], required.to_string());
+        assert_eq!(
+            quote["quality"]["objectiveBound"],
+            json!({
+                "scope": "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+                "objective": "REQUIRED_INPUT_LOWER_BOUND",
+                "candidatePaths": 1,
+                "limitAtoms": limit.to_string(),
+                "gapAtoms": (required - limit).to_string(),
             })
         );
     }

@@ -60,7 +60,7 @@ impl<'a> PoolIndex<'a> {
         paths: impl IntoIterator<Item = &'path [Edge]>,
         objective: Objective<'_>,
     ) -> Result<Option<Bound>> {
-        evaluate_index(&self.by_id, paths, objective)
+        evaluate_index(&self.by_id, paths, objective, Coverage::Retained)
     }
 
     /// Enumerate simple paths independently of the amount-specific search. The
@@ -92,18 +92,20 @@ impl<'a> PoolIndex<'a> {
         {
             return Ok(None);
         }
-        let bound = self.evaluate(scan.paths.iter().map(Vec::as_slice), objective)?;
+        let bound = evaluate_index(
+            &self.by_id,
+            scan.paths.iter().map(Vec::as_slice),
+            objective,
+            Coverage::Graph,
+        )?;
         if scan.interrupted() {
             return Ok(None);
         }
-        Ok(bound.map(|mut bound| {
-            bound.scope = "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH";
-            GraphBound {
-                bound,
-                max_hops: budget.max_hops,
-                examined_edges: scan.examined_edges,
-                max_examined_edges,
-            }
+        Ok(bound.map(|bound| GraphBound {
+            bound,
+            max_hops: budget.max_hops,
+            examined_edges: scan.examined_edges,
+            max_examined_edges,
         }))
     }
 }
@@ -147,14 +149,6 @@ impl<'a> SimplePaths<'a> {
             }
             prefix.push(edge);
             if edge.to == self.buy {
-                if prefix.iter().any(|hop| {
-                    !matches!(
-                        hop.protocol.as_str(),
-                        "uniswap-v2" | "sushiswap-v2" | v2_swap::PROFILE
-                    )
-                }) {
-                    return false;
-                }
                 self.paths
                     .push(prefix.iter().map(|&hop| hop.clone()).collect());
             } else if remaining_hops > 1 {
@@ -203,6 +197,12 @@ struct PathRates {
     effective_input_reserve: Option<BigUint>,
 }
 
+#[derive(Clone, Copy)]
+enum Coverage {
+    Retained,
+    Graph,
+}
+
 /// Bound allocations across retained paths, including off-grid splits. Each
 /// admitted rate bounds execution from above, including after prior swaps in
 /// the same direction. All paths quote the same pair of endpoint tokens.
@@ -221,6 +221,7 @@ fn evaluate_index<'a>(
     pools: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
+    coverage: Coverage,
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
     let exact_out = matches!(&objective, Objective::ExactOut { .. });
@@ -228,6 +229,7 @@ fn evaluate_index<'a>(
         pools,
         paths.into_iter().inspect(|_| candidate_paths += 1),
         exact_out,
+        coverage,
     ) else {
         return Ok(None);
     };
@@ -278,8 +280,12 @@ fn evaluate_index<'a>(
             ("REQUIRED_INPUT_LOWER_BOUND", limit, gap)
         }
     };
-    Ok(Some(Bound {
-        scope: match scope {
+    let scope = match coverage {
+        Coverage::Graph if scope == Scope::WithConcentratedPools => {
+            "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
+        }
+        Coverage::Graph => "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH",
+        Coverage::Retained => match scope {
             Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
             Scope::WithReserveV2 => {
                 "RETAINED_SUPPORTED_UNISWAP_V2_AND_SUSHISWAP_V2_PATHS_AT_SNAPSHOT"
@@ -317,6 +323,9 @@ fn evaluate_index<'a>(
                 "RETAINED_SUPPORTED_PATHS_INCLUDING_MANAGED_V2_BPT_AT_SNAPSHOT"
             }
         },
+    };
+    Ok(Some(Bound {
+        scope,
         objective: kind,
         candidate_paths,
         limit_atoms: limit.to_string(),
@@ -328,6 +337,7 @@ fn max_path_rate<'a>(
     by_id: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
     exact_out: bool,
+    coverage: Coverage,
 ) -> Option<PathRates> {
     let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
@@ -362,7 +372,21 @@ fn max_path_rate<'a>(
                         }
                         rate.into_mut()
                     }
-                    Entry::Vacant(rate) => rate.insert((edge, step_rate(pool, edge, exact_out)?)),
+                    Entry::Vacant(rate) => {
+                        let step = step_rate(pool, edge, exact_out)?;
+                        if matches!(coverage, Coverage::Graph)
+                            && !matches!(
+                                step.2,
+                                Scope::StandardUniswapV2
+                                    | Scope::WithReserveV2
+                                    | Scope::WithPancakeV2
+                                    | Scope::WithConcentratedPools
+                            )
+                        {
+                            return None;
+                        }
+                        rate.insert((edge, step))
+                    }
                 };
             if *prior_edge != edge {
                 return None;
@@ -622,7 +646,7 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
             }
             (997, 1000, Scope::StandardUniswapV2)
         }
-        "pancake-v2" if !exact_out => {
+        "pancake-v2" => {
             pool.validate().ok()?;
             (
                 pool.fee_denominator - pool.fee_numerator,
@@ -943,7 +967,8 @@ mod tests {
         assert!(max_path_rate(
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice(), reverse.as_slice()],
-            false
+            false,
+            Coverage::Retained
         )
         .is_none());
         pools[0]
@@ -957,7 +982,8 @@ mod tests {
         assert!(max_path_rate(
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice()],
-            false
+            false,
+            Coverage::Retained
         )
         .is_none());
     }
@@ -1038,8 +1064,13 @@ mod tests {
             };
 
             let path_slices = paths.each_ref().map(|path| path.as_slice());
-            let rates =
-                max_path_rate(&PoolIndex::new(&pools).unwrap().by_id, path_slices, false).unwrap();
+            let rates = max_path_rate(
+                &PoolIndex::new(&pools).unwrap().by_id,
+                path_slices,
+                false,
+                Coverage::Retained,
+            )
+            .unwrap();
             let mut tighter_in = false;
             let mut tighter_out = false;
             for amount in 1u128..=45 {
@@ -1113,45 +1144,76 @@ mod tests {
             }))
             .unwrap()
         });
-        let quote = |pool: &Pool, input, direction| {
-            if input == 0 {
+        let quote = |pool: &Pool, amount, direction, exact_out| {
+            if amount == 0 {
                 return Some(BigUint::zero());
             }
-            let amount = Amount(BigUint::from(input));
-            xone_protocol_math::quote_exact_in(pool, &amount, direction)
-                .ok()
-                .map(|swap| swap.amount_out.0)
+            let amount = Amount(BigUint::from(amount));
+            if exact_out {
+                xone_protocol_math::exact_out::quote_exact_out(pool, &amount, direction)
+                    .ok()
+                    .map(|swap| swap.amount_in.0)
+            } else {
+                xone_protocol_math::quote_exact_in(pool, &amount, direction)
+                    .ok()
+                    .map(|swap| swap.amount_out.0)
+            }
         };
         for direction in [true, false] {
             let edges = [[edge(&pools[0], direction)], [edge(&pools[1], direction)]];
             let paths = edges.each_ref().map(|path| path.as_slice());
+            let (reserve_in, reserve_out) = if direction { (29u32, 100u32) } else { (31, 73) };
             for input in 1u32..=100 {
-                let Some(best) = (0..=input)
+                if let Some(best) = (0..=input)
                     .filter_map(|left| {
                         Some(
-                            quote(&pools[0], left, direction)?
-                                + quote(&pools[1], input - left, direction)?,
+                            quote(&pools[0], left, direction, false)?
+                                + quote(&pools[1], input - left, direction, false)?,
                         )
                     })
                     .max()
-                else {
-                    continue;
-                };
-                let bound = evaluate(
-                    &pools,
-                    paths,
-                    Objective::ExactIn {
-                        input: &Amount(input.into()),
-                        selected_output: &Amount(best.clone()),
-                    },
-                )
-                .unwrap()
-                .unwrap();
-                let (reserve_in, reserve_out) = if direction { (29u32, 100u32) } else { (31, 73) };
-                let expected = BigUint::from(input * reserve_out * 9975 / (reserve_in * 10000));
-                assert_eq!(bound.limit_atoms, expected.to_string());
-                assert_eq!(bound.gap_atoms, (&expected - best).to_string());
-                assert_eq!(bound.candidate_paths, 2);
+                {
+                    let bound = evaluate(
+                        &pools,
+                        paths,
+                        Objective::ExactIn {
+                            input: &Amount(input.into()),
+                            selected_output: &Amount(best.clone()),
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let expected = BigUint::from(input * reserve_out * 9975 / (reserve_in * 10000));
+                    assert_eq!(bound.limit_atoms, expected.to_string());
+                    assert_eq!(bound.gap_atoms, (&expected - best).to_string());
+                    assert_eq!(bound.candidate_paths, 2);
+                }
+                if let Some(best) = (0..=input)
+                    .filter_map(|left| {
+                        Some(
+                            quote(&pools[0], left, direction, true)?
+                                + quote(&pools[1], input - left, direction, true)?,
+                        )
+                    })
+                    .min()
+                {
+                    let bound = evaluate(
+                        &pools,
+                        paths,
+                        Objective::ExactOut {
+                            output: &Amount(input.into()),
+                            selected_input: &Amount(best.clone()),
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let numerator = input * reserve_in * 10_000;
+                    let denominator = reserve_out * 9_975;
+                    let expected = BigUint::from(numerator.div_ceil(denominator));
+                    assert_eq!(bound.limit_atoms, expected.to_string());
+                    assert_eq!(bound.gap_atoms, (best - expected).to_string());
+                    assert_eq!(bound.candidate_paths, 2);
+                }
             }
         }
     }
@@ -1184,6 +1246,8 @@ mod tests {
             }))
             .unwrap();
             let pools = [pool];
+            let graph = Graph::build(&pools).unwrap();
+            let index = PoolIndex::new(&pools).unwrap();
             for direction in [true, false] {
                 let edges = [edge(&pools[0], direction)];
                 let input = Amount(200u32.into());
@@ -1211,6 +1275,32 @@ mod tests {
                     bound.scope,
                     "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT"
                 );
+                let (sell, buy) = if direction {
+                    (&pools[0].token0, &pools[0].token1)
+                } else {
+                    (&pools[0].token1, &pools[0].token0)
+                };
+                assert!(index
+                    .evaluate_graph(
+                        &graph,
+                        (sell, buy),
+                        Budget {
+                            max_hops: 1,
+                            split_parts: 1,
+                            max_candidates: 1,
+                            max_expansions: 2
+                        },
+                        SearchControl {
+                            cancel: &std::sync::atomic::AtomicBool::new(false),
+                            deadline: Instant::now() + std::time::Duration::from_secs(1)
+                        },
+                        Objective::ExactIn {
+                            input: &input,
+                            selected_output: &swap.amount_out
+                        },
+                    )
+                    .unwrap()
+                    .is_none());
                 assert!(evaluate(
                     &pools,
                     [edges.as_slice()],
@@ -1233,18 +1323,35 @@ mod tests {
         let price_squared = &sqrt_price * &sqrt_price;
         let scale = BigUint::one() << 192usize;
         for protocol in ["uniswap-v3", "pancake-v3"] {
-            let mut pool = original.clone();
-            pool.protocol = protocol.into();
-            pool.adapter_version = xone_domain::protocols::protocol(protocol)
+            let mut v3_pool = original.clone();
+            v3_pool.protocol = protocol.into();
+            v3_pool.adapter_version = xone_domain::protocols::protocol(protocol)
                 .unwrap()
                 .adapter
                 .into();
-            let state = pool.v3.as_mut().unwrap();
+            let state = v3_pool.v3.as_mut().unwrap();
             state.tick = 60;
             state.sqrt_price_x96 = Amount(sqrt_price.clone());
-            let pools = [pool];
+            let mut reserve_pool = pool();
+            reserve_pool.pool_id = format!("0x{:040x}", 19);
+            reserve_pool.token0 = v3_pool.token0.clone();
+            reserve_pool.token1 = v3_pool.token1.clone();
+            reserve_pool.protocol = "uniswap-v2".into();
+            reserve_pool.adapter_version = "uniswap-v2/1".into();
+            reserve_pool.v2 = None;
+            reserve_pool.reserve0 = "2000000000".parse().unwrap();
+            reserve_pool.reserve1 = reserve_pool.reserve0.clone();
+            let pools = [v3_pool, reserve_pool];
+            let graph = Graph::build(&pools).unwrap();
+            let index = PoolIndex::new(&pools).unwrap();
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
             for direction in [true, false] {
                 let edges = [edge(&pools[0], direction)];
+                let (sell, buy) = if direction {
+                    (&pools[0].token0, &pools[0].token1)
+                } else {
+                    (&pools[0].token1, &pools[0].token0)
+                };
                 let (numerator, denominator) = if direction {
                     (&price_squared, &scale)
                 } else {
@@ -1296,6 +1403,80 @@ mod tests {
                         ((input_for_output + &rate_numerator - BigUint::one()) / rate_numerator)
                             .to_string()
                     );
+
+                    for exact_out in [false, true] {
+                        let half = Amount(&amount.0 / 2u8);
+                        let remainder = Amount(&amount.0 - &half.0);
+                        let (selected, expected) = if exact_out {
+                            let costs = xone_protocol_math::exact_out::quote_exact_out(
+                                &pools[0], &half, direction,
+                            )
+                            .unwrap()
+                            .amount_in
+                            .0 + xone_protocol_math::exact_out::quote_exact_out(
+                                &pools[1], &remainder, direction,
+                            )
+                            .unwrap()
+                            .amount_in
+                            .0;
+                            let trade = Amount(costs);
+                            let rate = numerator.max(denominator);
+                            let baseline = &amount.0 * denominator * 1000u16;
+                            let divisor = rate * 997u16;
+                            let expected = (baseline + &divisor - BigUint::one()) / divisor;
+                            (trade, expected)
+                        } else {
+                            let proceeds =
+                                xone_protocol_math::quote_exact_in(&pools[0], &half, direction)
+                                    .unwrap()
+                                    .amount_out
+                                    .0
+                                    + xone_protocol_math::quote_exact_in(
+                                        &pools[1], &remainder, direction,
+                                    )
+                                    .unwrap()
+                                    .amount_out
+                                    .0;
+                            let rate = numerator.max(denominator);
+                            let expected = &amount.0 * rate * 997u16 / (denominator * 1000u16);
+                            (Amount(proceeds), expected)
+                        };
+                        let objective = if exact_out {
+                            Objective::ExactOut {
+                                output: &amount,
+                                selected_input: &selected,
+                            }
+                        } else {
+                            Objective::ExactIn {
+                                input: &amount,
+                                selected_output: &selected,
+                            }
+                        };
+                        let graph_bound = index
+                            .evaluate_graph(
+                                &graph,
+                                (sell, buy),
+                                Budget {
+                                    max_hops: 1,
+                                    split_parts: 2,
+                                    max_candidates: 1,
+                                    max_expansions: 2,
+                                },
+                                SearchControl {
+                                    cancel: &cancelled,
+                                    deadline: Instant::now() + std::time::Duration::from_secs(1),
+                                },
+                                objective,
+                            )
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            graph_bound.bound.scope,
+                            "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
+                        );
+                        assert_eq!(graph_bound.bound.candidate_paths, 2);
+                        assert_eq!(graph_bound.bound.limit_atoms, expected.to_string());
+                    }
                 }
             }
         }
