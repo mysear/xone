@@ -1415,6 +1415,14 @@ async fn normal_higher_finalized_incomplete_bank_revokes_previous_scope_until_co
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
     let mut h = Harness::new().await;
+    // Retain the heartbeats sent during the deadline window so replay is
+    // governed by Bank completeness, not the fixture's smaller WAL budget.
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .max_replay_records = 64;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
@@ -1448,6 +1456,52 @@ async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
     let snapshot: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 101);
     heartbeats.abort();
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intermediate_bank_does_not_extend_higher_finalized_deadline() {
+    let mut h = Harness::new().await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 2_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+
+    h.save_manifest(&h.manifest(&first, 101));
+    h.save_manifest(&h.manifest(&first, 102));
+    first.send.send(Ok(finalized(102))).await.unwrap();
+    wait(&parser, |s| s.phase == "ASSEMBLING_UNCERTAIN").await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    h.send_block(&first, 101, true).await;
+    wait(&parser, |s| s.captured_cursor >= 5).await;
+    assert!(!baseline(&url).await.status().is_success());
+
+    // The first unresolved boundary has a two-second budget. Completing the
+    // intermediate Bank must not restart that clock or publish its scope.
+    let retry = tokio::time::timeout(Duration::from_millis(1_400), h.connection())
+        .await
+        .expect("intermediate Bank extended the higher finalized deadline");
+    assert_eq!(retry.request.from_slot, Some(101));
+    assert_eq!(
+        parser.stream_status("solana:localnet").unwrap().last_error,
+        "STREAM_FINALIZED_BLOCK_DEADLINE"
+    );
+    assert!(!baseline(&url).await.status().is_success());
+    h.save_manifest(&h.manifest(&retry, 101));
+    h.send_block(&retry, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.replay_sufficient).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 101);
     parser.close().await;
     http.close().await;
 }

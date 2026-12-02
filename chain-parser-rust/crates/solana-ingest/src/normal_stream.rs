@@ -502,13 +502,13 @@ impl Parser {
                     self.stream_update(&chain.key, |s| s.phase = "ASSEMBLING_UNCERTAIN".into());
                 }
                 while let Some(committed) = a.commit_next()? {
-                    finalized_block_deadline = None;
                     let proof = proofs
                         .remove(&committed.bank)
                         .ok_or_else(|| err("BANK_MANIFEST_REQUIRED"))?;
                     // A complete intermediate bank cannot reopen owner scope
-                    // while a higher finalized boundary still lacks evidence.
+                    // or reset its deadline while a higher boundary lacks evidence.
                     if !a.ready() { continue; }
+                    finalized_block_deadline = None;
                     let full=Arc::new(committed);
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
                     let subset=Self::bank_subset(&material,&target)?;

@@ -6761,6 +6761,12 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 
 分片、CPMM 和源 WAL 共 30 项通过，Rust 和 Go 配置检查及 39 项 Python 回归通过。用新编译的 Parser 分别复验官方 RPC 和 PublicNode，两个端点都因分片 slot 不一致拒绝发布。主网三池组装仍待完成。该轮隔离构建、测试数据和日志已清理。 [配置说明](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-http-account-batching)
 
+## Solana 高位 finalized Bank 的组装期限（2026-12-02，P0-1）
+
+已发布 slot 100 后，slot 102 的 finalized 状态先到、区块仍缺失。旧实现补齐 slot 101 时重置 slot 102 的组装期限。定向回归先复现超时，修复后中间 Bank 组装完成也保留原期限，旧快照保持撤销，到期从最后已发布 Bank 之后请求 slot 101 重放，同一来源完整证据到齐后恢复。心跳回归的测试 WAL 预算覆盖期限内实际发送的心跳帧。
+
+Solana ingest 库串行回归 64 项通过、3 项忽略。常规 Yellowstone 与传输共 32 项通过、5 项默认忽略，其中 3 项另外启用常规 Router 后通过。并行首跑有两项 checkpoint 回归返回 503，单独及全库串行复验通过。格式检查通过。此次使用受控 gRPC 和 Bank 输入，主网同源 Yellowstone 与原生历史 Bank 继续待验收。 [回归入口](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
 ## Solana 主网三池高级 CLMM 报价（2026-12-02，P0-1）
 
 当前 Raydium CLMM 样本在 rewards 配置下返回 `RAYCLMM_TICK_STATE_UNSUPPORTED`。启用已有的 `raydium-clmm-advanced` 配置后，常规 Parser 和 Router 在 finalized slot `476387588` 发布 Raydium CPMM、Raydium CLMM 和 Orca 三个池。USDT ↔ USDC 的四份免地址两跳报价共享该快照，方向分别选择 CLMM 或 Orca。一跳限制返回 `NO_ROUTE`。双向 ExactIn 的输出为 954675 和 962248，ExactOut 所需输入为 15122 和 15000，均按最小单位计。
