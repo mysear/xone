@@ -703,7 +703,7 @@ impl PublicSource {
         Ok([full, signatures])
     }
 
-    async fn fetch(mut self, c: &HistoryClaim) -> Result<HistoryPage> {
+    async fn bind_head(&mut self, c: &HistoryClaim) -> Result<(Value, Value)> {
         let genesis = self.call("getGenesisHash", json!([])).await?;
         if genesis.as_str() != Some(&c.dataset.genesis_hash) {
             return Err(err("HISTORY_GENESIS_MISMATCH"));
@@ -719,6 +719,36 @@ impl PublicSource {
         if h["blockhash"].as_str() != Some(&c.head.hash) {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
+        Ok((head_params, h))
+    }
+
+    async fn retention_floor(mut self, c: &HistoryClaim) -> Result<u64> {
+        let (_, head) = self.bind_head(c).await?;
+        let (_, _, parent) = header(c.head.slot, &head, xone_observability::now_ms())?;
+        if parent != c.head.parent_hash {
+            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
+        }
+        let floor = self
+            .call("getFirstAvailableBlock", json!([]))
+            .await?
+            .as_u64()
+            .filter(|slot| c.from < *slot && *slot < c.head.slot)
+            .ok_or_else(|| err("HISTORY_RETENTION_UNKNOWN"))?;
+        let block = self
+            .call(
+                "getBlock",
+                json!([floor,{
+                    "encoding":"json","transactionDetails":"none","rewards":false,
+                    "commitment":"finalized","maxSupportedTransactionVersion":0
+                }]),
+            )
+            .await?;
+        header(floor, &block, xone_observability::now_ms())?;
+        Ok(floor)
+    }
+
+    async fn fetch(mut self, c: &HistoryClaim) -> Result<HistoryPage> {
+        let (head_params, h) = self.bind_head(c).await?;
         let enumerated = self
             .call("getBlocks", json!([c.from,c.to,{"commitment":"finalized"}]))
             .await?;
@@ -735,6 +765,13 @@ impl PublicSource {
                 return Err(err("HISTORY_ENUMERATION"));
             }
             slots.push(slot);
+        }
+        if slots.is_empty()
+            && h["parentSlot"]
+                .as_u64()
+                .is_some_and(|p| (c.from..=c.to).contains(&p))
+        {
+            return Err(err("HISTORY_COVERAGE_UNKNOWN"));
         }
         let mut produced = Vec::with_capacity(slots.len());
         // Two slots at a time, with both views of each slot sharing the
@@ -783,7 +820,12 @@ impl PublicSource {
                 return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
             }
             if slot != c.head.slot {
-                self.call("getBlock",json!([slot,{"encoding":"json","transactionDetails":"none","rewards":false,"commitment":"finalized","maxSupportedTransactionVersion":0}])).await?;
+                let successor = self.call("getBlock",json!([slot,{"encoding":"json","transactionDetails":"none","rewards":false,"commitment":"finalized","maxSupportedTransactionVersion":0}])).await?;
+                if slots.is_empty()
+                    && header(slot, &successor, xone_observability::now_ms())?.1 >= c.from
+                {
+                    return Err(err("HISTORY_COVERAGE_UNKNOWN"));
+                }
             }
         }
         self.call("getBlock", head_params).await?;
@@ -918,6 +960,11 @@ pub struct HistoryRuntime {
     started: AtomicBool,
     control: watch::Sender<u64>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+enum HistoryRead {
+    Page(Box<HistoryPage>),
+    RetentionFloor(u64),
 }
 impl HistoryRuntime {
     pub fn new(
@@ -1063,6 +1110,7 @@ impl HistoryRuntime {
         key: &str,
         preferred: Option<&str>,
         deadline: tokio::time::Instant,
+        remaining: &Arc<AtomicUsize>,
         read: impl Fn(PublicSource) -> Read,
     ) -> Result<T>
     where
@@ -1077,7 +1125,6 @@ impl HistoryRuntime {
         let order = preferred
             .into_iter()
             .chain((0..sources.len()).filter(|i| Some(*i) != preferred));
-        let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         let mut last = err("HISTORY_SOURCE_UNREACHABLE");
         for (index, source) in order.enumerate() {
             let end = provider_deadline(deadline, sources.len() - index);
@@ -1097,6 +1144,8 @@ impl HistoryRuntime {
                             | "HISTORY_HTTP_RATE_LIMIT"
                             | "HISTORY_HTTP_STATUS"
                             | "HISTORY_RPC_UNAVAILABLE"
+                            | "HISTORY_COVERAGE_UNKNOWN"
+                            | "HISTORY_RETENTION_UNKNOWN"
                             | "HISTORY_FINALIZED_HEAD_UNKNOWN"
                     ) =>
                 {
@@ -1107,6 +1156,38 @@ impl HistoryRuntime {
             }
         }
         Err(last)
+    }
+
+    async fn read_history(
+        &self,
+        key: &str,
+        claim: &HistoryClaim,
+        deadline: tokio::time::Instant,
+    ) -> Result<HistoryRead> {
+        let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
+        let preferred = claim.last_rpc_source_fingerprint.as_deref();
+        match self
+            .try_sources(key, preferred, deadline, &remaining, |source| {
+                source.fetch(claim)
+            })
+            .await
+        {
+            Ok(page) => Ok(HistoryRead::Page(Box::new(page))),
+            Err(cause)
+                if matches!(
+                    cause.0.as_str(),
+                    "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN"
+                ) && tokio::time::Instant::now() < deadline =>
+            {
+                self.try_sources(key, preferred, deadline, &remaining, |source| {
+                    source.retention_floor(claim)
+                })
+                .await
+                .map(HistoryRead::RetentionFloor)
+                .map_err(|_| cause)
+            }
+            Err(cause) => Err(cause),
+        }
     }
 
     pub(crate) async fn restore_archive(
@@ -1218,7 +1299,8 @@ impl HistoryRuntime {
             pages.push(restored);
         }
         let anchors = &anchors;
-        self.try_sources(key, None, deadline, |mut source| async move {
+        let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
+        self.try_sources(key, None, deadline, &remaining, |mut source| async move {
             if source.call("getGenesisHash", json!([])).await?.as_str()
                 != Some(&target.dataset.genesis_hash)
             {
@@ -1410,8 +1492,7 @@ impl HistoryRuntime {
                 biased;
                 _ = stop.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
                 _ = changes.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
-                result = self.try_sources(key, claim.last_rpc_source_fingerprint.as_deref(), deadline,
-                    |source| source.fetch(&claim)) => result,
+                result = self.read_history(key, &claim, deadline) => result,
             };
             if tokio::time::Instant::now() >= deadline {
                 outcome = Err(err("HISTORY_SOURCE_DEADLINE"));
@@ -1420,17 +1501,20 @@ impl HistoryRuntime {
                 self.settle(&q, &claim, true, "HISTORY_CANCELLED").await
             } else {
                 match outcome {
-                    Ok(page) => {
+                    Ok(read) => {
                         let queue = q.clone();
                         let job = claim.clone();
                         let source_has_headroom = source_started.elapsed() <= self.timeout / 2;
-                        let result = tokio::task::spawn_blocking(move || {
-                            queue.complete_with_source_headroom(
+                        let result = tokio::task::spawn_blocking(move || match read {
+                            HistoryRead::Page(page) => queue.complete_with_source_headroom(
                                 &job,
-                                page,
+                                *page,
                                 xone_observability::now_ms(),
                                 source_has_headroom,
-                            )
+                            ),
+                            HistoryRead::RetentionFloor(floor) => {
+                                queue.defer_retention(&job, floor, xone_observability::now_ms())
+                            }
                         })
                         .await
                         .map_err(|_| err("HISTORY_WORKER_JOIN"))

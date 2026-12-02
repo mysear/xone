@@ -108,6 +108,15 @@ keeps its original primary-endpoint fingerprint. Within that dataset, the
 last endpoint to commit a page is preferred after restart if still configured.
 Status exposes its fingerprint as `last_rpc_source_fingerprint`.
 
+After an unavailable history range or an empty enumeration that conflicts
+with its successor link, the worker can query `getFirstAvailableBlock` within
+the same read budget. The probe checks the bound finalized head and requires a
+readable finalized header at the reported slot. The queue defers the older
+range with `HISTORY_SOURCE_RETENTION` and makes the suffix eligible at that
+slot. It keeps the old cursor available for later retries and commits coverage
+only after ordinary page verification. A queue at capacity retains the full
+range. [Solana RPC reference](https://solana.com/developers/docs/rpc/http/getfirstavailableblock)
+
 An ordinary finalized HTTP refresh with a checked previous anchor can advance
 the online generation while an existing history page continues under its
 admitted finalized head and lease. The refresh queues any new uncovered

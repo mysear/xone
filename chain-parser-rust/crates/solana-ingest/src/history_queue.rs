@@ -142,6 +142,24 @@ pub struct HistoryJob {
     pub bound_head: HistoryHead,
 }
 impl HistoryJob {
+    fn pending(id: String, from: u64, to: u64, bound_head: HistoryHead) -> Self {
+        Self {
+            id,
+            from,
+            to,
+            next: Some(from),
+            page_slots: None,
+            phase: HistoryPhase::Pending,
+            attempt: 0,
+            consecutive_failures: 0,
+            lease_until_ms: 0,
+            due_ms: 0,
+            last_error: String::new(),
+            claim_head: None,
+            bound_head,
+        }
+    }
+
     fn claim_end(&self, from: u64, limit: u64) -> u64 {
         let width = self.page_slots.unwrap_or(limit).min(limit);
         self.to.min(from.saturating_add(width - 1))
@@ -149,6 +167,14 @@ impl HistoryJob {
 
     fn unclaimed(&self) -> bool {
         self.phase == HistoryPhase::Pending && self.attempt == 0 && self.next == Some(self.from)
+    }
+
+    fn start_backoff(&mut self, reason: &str) {
+        self.phase = HistoryPhase::Backoff;
+        self.lease_until_ms = 0;
+        self.claim_head = None;
+        self.consecutive_failures = (self.consecutive_failures + 1).min(16);
+        self.last_error = reason.chars().take(128).collect();
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -608,21 +634,7 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
             }
             s.jobs.insert(
                 id.clone(),
-                HistoryJob {
-                    id,
-                    from,
-                    to,
-                    next: Some(from),
-                    page_slots: None,
-                    phase: HistoryPhase::Pending,
-                    attempt: 0,
-                    consecutive_failures: 0,
-                    lease_until_ms: 0,
-                    due_ms: 0,
-                    last_error: String::new(),
-                    claim_head: None,
-                    bound_head: s.head.clone(),
-                },
+                HistoryJob::pending(id, from, to, s.head.clone()),
             );
         }
     }
@@ -883,6 +895,25 @@ impl HistoryQueue {
             return Err(err("HISTORY_IDENTITY"));
         }
         Ok(s)
+    }
+
+    fn lock_claim_write(&self, c: &HistoryClaim) -> Result<MutexGuard<'_, Store>> {
+        // Give a concurrent owner read a chance to finish without fetching
+        // the same page again or waiting through a long online transaction.
+        let wait = self.registration.limits.poll_ms.min(50);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait);
+        loop {
+            match self.lock() {
+                Err(e)
+                    if e.0 == "HISTORY_OWNER_BUSY"
+                        && std::time::Instant::now() < deadline
+                        && xone_observability::now_ms() < c.lease_until_ms =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
     }
     pub fn status(&self) -> Result<HistoryStatus> {
         let db = self.lock()?;
@@ -1496,9 +1527,7 @@ impl HistoryQueue {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
         let j = self.valid(&db, &mut s, c, now)?;
-        j.phase = HistoryPhase::Backoff;
-        j.lease_until_ms = 0;
-        j.claim_head = None;
+        j.start_backoff(reason);
         let width = c.to - c.from + 1;
         let reduced = if width > 1
             && matches!(
@@ -1515,7 +1544,6 @@ impl HistoryQueue {
         } else {
             None
         };
-        j.consecutive_failures = (j.consecutive_failures + 1).min(16);
         j.due_ms = now.saturating_add(
             self.registration
                 .limits
@@ -1523,7 +1551,6 @@ impl HistoryQueue {
                 .saturating_mul(1u64 << j.consecutive_failures)
                 .min(self.registration.limits.retry_max_ms),
         );
-        j.last_error = reason.chars().take(128).collect();
         s.last_error = j.last_error.clone();
         if let Some(reduced) = reduced.filter(|_| reason != "HISTORY_REMAINING_BYTES") {
             s.page_slots_hint = Some(
@@ -1542,6 +1569,53 @@ impl HistoryQueue {
         .into();
         save(&mut db, &s, &self.registration.limits)
     }
+
+    pub(crate) fn defer_retention(
+        &self,
+        c: &HistoryClaim,
+        first_available: u64,
+        now: u64,
+    ) -> Result<()> {
+        let mut db = self.lock_claim_write(c)?;
+        let mut state = self.state(&db)?;
+        let job = self.valid(&db, &mut state, c, now)?;
+        if first_available <= c.from || first_available >= c.head.slot {
+            return Err(err("HISTORY_RETENTION_UNKNOWN"));
+        }
+        let limits = &self.registration.limits;
+        job.start_backoff("HISTORY_SOURCE_RETENTION");
+        job.due_ms = now.saturating_add(limits.retry_max_ms);
+        let last = job.to;
+        let head = job.bound_head.clone();
+        state.last_error = job.last_error.clone();
+        state.source_status = "UNKNOWN_OR_UNAVAILABLE".into();
+
+        if first_available <= last {
+            let id = hash(&(
+                &state.dataset,
+                state.canonical_revision,
+                first_available,
+                last,
+            ))?;
+            let suffix = HistoryJob::pending(id.clone(), first_available, last, head);
+            if state.jobs.insert(id.clone(), suffix).is_some() {
+                return Err(err("HISTORY_RECONCILE_REQUIRED"));
+            }
+            state.jobs.get_mut(&c.id).unwrap().to = first_available - 1;
+            // The retained prefix and the readable suffix commit together.
+            // A full queue retains the original job for a later retry.
+            prune_completed(&mut state, limits);
+            if let Err(e) = encode(&state, limits) {
+                if e.0 != "HISTORY_QUEUE_BUDGET" {
+                    return Err(e);
+                }
+                state.jobs.remove(&id);
+                state.jobs.get_mut(&c.id).unwrap().to = last;
+            }
+        }
+        save(&mut db, &state, limits)
+    }
+
     pub fn cancel(&self, c: &HistoryClaim, now: u64) -> Result<()> {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
@@ -1567,7 +1641,7 @@ impl HistoryQueue {
             block.transactions = serde_json::Value::Null;
         }
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
-        let mut db = self.lock()?;
+        let mut db = self.lock_claim_write(c)?;
         let mut s = self.state(&db)?;
         self.valid(&db, &mut s, c, now)?;
         if bytes.len() > self.registration.limits.max_batch_bytes {
@@ -1756,6 +1830,62 @@ mod state_tests {
             bytes: 0,
             last_error: String::new(),
             source_status: "READY".into(),
+        }
+    }
+
+    #[test]
+    fn retention_deferral_keeps_the_old_cursor_even_at_capacity() {
+        for max_jobs in [1, 2] {
+            let path = std::env::temp_dir().join(format!(
+                "xone-retention-deferral-{}-{max_jobs}-{}",
+                std::process::id(),
+                xone_observability::now_ms()
+            ));
+            let db = Arc::new(Mutex::new(
+                Store::open(&path, "chain-parser-rust", 1).unwrap(),
+            ));
+            let limits = HistoryLimits {
+                max_jobs,
+                ..HistoryLimits::default()
+            };
+            let registration =
+                HistoryRegistration::new("solana:test", "genesis", "rpc", true, limits.clone())
+                    .unwrap();
+            let mut initial = state();
+            initial.dataset.source_fingerprint = registration.source_fingerprint.clone();
+            initial.tail_from = initial.head.slot;
+            let queue = HistoryQueue::open(db.clone(), registration).unwrap();
+            {
+                let mut db = db.lock().unwrap();
+                initial.session = db.scope_session;
+                save(&mut db, &initial, &limits).unwrap();
+            }
+            let now = xone_observability::now_ms();
+            let old = queue.claim(now).unwrap().unwrap();
+            assert_eq!((old.from, old.to), (1, 2));
+            queue.defer_retention(&old, 2, now).unwrap();
+            assert!(queue.defer_retention(&old, 2, now).is_err());
+            let status = queue.status().unwrap();
+            assert_eq!(status.jobs.len(), max_jobs);
+            assert!(status.covered_ranges.is_empty());
+            let older = status.jobs.iter().find(|job| job.id == old.id).unwrap();
+            assert_eq!(older.next, Some(1));
+            assert_eq!(older.last_error, "HISTORY_SOURCE_RETENTION");
+            let lookahead = queue.claim(now).unwrap();
+            assert_eq!(
+                lookahead.map(|claim| (claim.from, claim.to)),
+                (max_jobs == 2).then_some((2, 2))
+            );
+            let retried = queue.claim(older.due_ms).unwrap().unwrap();
+            assert_eq!(
+                (retried.from, retried.to),
+                (1, if max_jobs == 1 { 2 } else { 1 })
+            );
+            assert_eq!(retried.id, old.id);
+            assert!(retried.attempt > old.attempt);
+            drop(queue);
+            drop(db);
+            std::fs::remove_dir_all(path).unwrap();
         }
     }
 

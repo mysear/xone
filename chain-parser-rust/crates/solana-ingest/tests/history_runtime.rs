@@ -382,6 +382,7 @@ struct PublicHistoryRpc {
     label: &'static str,
     mode: std::sync::atomic::AtomicUsize,
     head: std::sync::atomic::AtomicU64,
+    first_available_block: AtomicU64,
     calls: std::sync::Mutex<Vec<Value>>,
     pending: tokio::sync::watch::Sender<bool>,
     block_wave: tokio::sync::Barrier,
@@ -410,9 +411,19 @@ async fn public_history_rpc(
             s.genesis.clone()
         }),
         "getSlot" => json!(s.head.load(Ordering::SeqCst)),
+        "getFirstAvailableBlock" => json!(s.first_available_block.load(Ordering::SeqCst)),
         "getBlocks" => {
             let from = body["params"][0].as_u64().unwrap();
             let to = body["params"][1].as_u64().unwrap();
+            let floor = s.first_available_block.load(Ordering::SeqCst);
+            if mode == 19 && from < floor {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(
+                        json!({"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Block cleaned up"}}),
+                    ),
+                );
+            }
             if mode == 10 && to - from >= 50 {
                 return (
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -421,7 +432,7 @@ async fn public_history_rpc(
             }
             if mode == 2 {
                 json!([to + 1])
-            } else if mode == 7 {
+            } else if mode == 7 || (mode == 20 && from < floor) {
                 json!([])
             } else if mode == 8 {
                 json!([98, 99, 100])
@@ -433,7 +444,15 @@ async fn public_history_rpc(
             let slot = if mode == 8 {
                 150
             } else {
-                body["params"][0].as_u64().unwrap().max(98)
+                body["params"][0]
+                    .as_u64()
+                    .unwrap()
+                    .max(98)
+                    .max(if mode == 20 {
+                        s.first_available_block.load(Ordering::SeqCst)
+                    } else {
+                        0
+                    })
             };
             if slot <= s.head.load(Ordering::SeqCst) {
                 json!([slot])
@@ -530,6 +549,7 @@ async fn history_rpc(
         label,
         mode: std::sync::atomic::AtomicUsize::new(mode),
         head: std::sync::atomic::AtomicU64::new(100),
+        first_available_block: AtomicU64::new(0),
         calls: std::sync::Mutex::new(Vec::new()),
         pending,
         block_wave: tokio::sync::Barrier::new(4),
@@ -1191,6 +1211,12 @@ async fn history_failover_refetches_the_whole_page_and_retains_the_dataset() {
         };
         assert_eq!(requested(&primary), [(1, 99)]);
         assert_eq!(requested(&backup), [(1, 99)]);
+        assert!(primary
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r["method"] != "getFirstAvailableBlock"));
         let after: Value = baseline(&url).await.json().await.unwrap();
         assert_eq!(before["reference"], after["reference"]);
         parser.close().await;
@@ -1247,6 +1273,96 @@ async fn history_failover_refetches_the_whole_page_and_retains_the_dataset() {
         backup_server.abort();
         primary_server.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pruned_prefix_stays_missing_while_the_finalized_suffix_commits() {
+    for mode in [19, 20] {
+        let (mut h, source, server) = setup(mode).await;
+        source.head.store(1000, Ordering::SeqCst);
+        source.first_available_block.store(998, Ordering::SeqCst);
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 1000));
+        h.send_block(&c, 1000, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let expected_gap = json!({"from":1,"to":997,"reason":"HISTORY_SOURCE_RETENTION"});
+        let state = wait_history(&url, |s| s["queue"]["records"] == 1).await;
+        assert_eq!(state["queue"]["covered_ranges"][0]["from"], 998);
+        assert_eq!(state["queue"]["covered_ranges"][0]["to"], 999);
+        assert_eq!(state["queue"]["missing_ranges"], json!([expected_gap]));
+        assert!(baseline(&url).await.status().is_success());
+        let range_reads = || {
+            source
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r["method"] == "getBlocks")
+                .map(|r| {
+                    (
+                        r["params"][0].as_u64().unwrap(),
+                        r["params"][1].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(range_reads(), [(1, 128), (998, 999)]);
+        parser.close().await;
+        http.abort();
+        let _ = http.await;
+        drop(parser);
+        drop(c);
+
+        source.head.store(1001, Ordering::SeqCst);
+        let restarted = Parser::new(h.cfg.clone()).unwrap();
+        restarted.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 1001));
+        h.send_block(&c, 1001, true).await;
+        wait(&restarted, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&restarted).await;
+        let resumed = wait_history(&url, |s| s["queue"]["records"] == 2).await;
+        assert_eq!(resumed["queue"]["covered_ranges"][0]["from"], 998);
+        assert_eq!(resumed["queue"]["covered_ranges"][0]["to"], 1000);
+        assert_eq!(resumed["queue"]["missing_ranges"], json!([expected_gap]));
+        assert_eq!(
+            resumed["queue"]["dataset_hash"],
+            state["queue"]["dataset_hash"]
+        );
+        assert_eq!(range_reads(), [(1, 128), (998, 999), (1000, 1000)]);
+        restarted.close().await;
+        http.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retention_hint_above_the_bound_head_cannot_split_the_queue() {
+    let (mut h, source, server) = setup(19).await;
+    source.first_available_block.store(101, Ordering::SeqCst);
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let state = wait_history(&url, |s| {
+        s["queue"]["last_error"] == "HISTORY_RPC_UNAVAILABLE"
+    })
+    .await;
+    assert_eq!(state["queue"]["covered_ranges"], json!([]));
+    assert_eq!(
+        state["queue"]["missing_ranges"],
+        json!([{"from":1,"to":99,"reason":"HISTORY_RPC_UNAVAILABLE"}])
+    );
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
