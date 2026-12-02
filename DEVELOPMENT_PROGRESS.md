@@ -7077,6 +7077,20 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 即时归档复用已提交的历史边界（2026-12-03，P0-1）
+
+常规 Parser 将已验证的页身份和两端边界随成功落盘的原始页交给同轮归档。归档从已提交字节计算对象摘要，并核对远端读回和本地原始页。重启或重扫 RocksDB 时从存储页提取边界。受控回归核对两条路径生成的清单、边界及原始页逐字节一致，过期领取仍被拒绝。 [归档实现与回归](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
+固定主网槽位 `476701512` 的 446 笔交易，PublicNode 返回的完整 JSON 为 2,934,212 字节，请求 gzip 后传输 593,032 字节，解压后的 SHA-256 一致。相同槽位的 Base64 交易视图经 gzip 后传输 630,413 字节，块哈希和交易数一致。 [主网回补范围](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+用常规 Parser 归档的主网槽位 `476703633–476703634` 比较归档准备。页大小 10,100,898 字节，SHA-256 为 `42f45f89599e488390e709cc37862f14e22cffb8a996da63b91cfeeef7394a19`。调试构建交错测量各 41 次，含对象摘要计算，准备时间中位数从 639.826 毫秒降至 509.678 毫秒，每次都核对对象摘要和边界。
+
+容量初测使用 QuickNode 在线、PublicNode 专用回补及 Solana 官方 RPC 独立见证，配置八页、160 MiB 本地配额和 15 秒读取期限。90.821 秒持续积压窗口连续落盘并独立核对 11 槽。九份归档覆盖 `476703633–476703643`，共 58,832,260 字节和 6,325 笔有序交易主签名，12 份在线双向两跳报价通过。同期 finalized 推进 280 槽，积压从 173 增至 442 槽，观察到 `HISTORY_SOURCE_DEADLINE`，持续追赶仍为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。 [主网验收入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+最终构建经三页并发采集并独立核对归档 `476704636–476704639`，共 16,697,762 字节及 2,032 笔有序主签名。空盘 Parser 拒绝错误摘要，在 3,870.168 毫秒内导入两页，重复导入新增 0 页。独立 Router 在恢复前后、同盘重启后各通过四份报价，停机时拒绝四份报价。重启后 writer epoch 从 1 升至 2，canonical epoch 为 1。 [冷恢复验收](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网归档空盘恢复)
+
+Rust 库 81 项、普通历史回补集成 36 项通过，3 项独立环境用例跳过。Parser 使用锁定依赖构建，Rust 格式和定向 Clippy 通过。
+
 ## Solana 单块历史页并行读取后继证明（2026-12-03，P0-1）
 
 精确枚举只含一个产出槽位时，常规 Parser 同时读取完整区块、主签名视图和该页的后继证明。所有回执到齐后重新确认原 finalized 锚点，沿用同一来源期限、响应字节上限和归档回执格式。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

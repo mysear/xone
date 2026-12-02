@@ -354,6 +354,16 @@ pub struct HistoryRestoreResult {
 pub(crate) struct HistoryArchiveCandidate {
     suffix: String,
     payload: Vec<u8>,
+    committed: Option<CommittedArchiveEvidence>,
+}
+
+#[derive(Debug)]
+struct CommittedArchiveEvidence {
+    dataset: HistoryDataset,
+    canonical_revision: u64,
+    from: u64,
+    to: u64,
+    edges: [history_runtime::HistoryEdge; 2],
 }
 
 pub(crate) struct HistoryArchiveSelection {
@@ -1428,6 +1438,7 @@ impl HistoryQueue {
             pages.push(HistoryArchiveCandidate {
                 suffix: suffix.to_owned(),
                 payload: raw.to_vec(),
+                committed: None,
             });
         }
         Ok(Some(HistoryArchiveSelection {
@@ -1441,27 +1452,47 @@ impl HistoryQueue {
         candidate: HistoryArchiveCandidate,
         now: u64,
     ) -> Result<HistoryArchivePage> {
-        let HistoryArchiveCandidate { suffix, payload } = candidate;
-        let page: HistoryPage =
-            serde_json::from_slice(&payload).map_err(|_| err("HISTORY_CORRUPT"))?;
-        let dataset_revision = format!("{}/{:020}", hash(&page.dataset)?, page.canonical_revision);
-        if page.dataset.chain_key != self.registration.chain_key
-            || page.from > page.to
-            || page.to >= page.head.slot
-            || suffix != format!("{dataset_revision}/{:020}-{:020}", page.from, page.to)
-        {
+        let HistoryArchiveCandidate {
+            suffix,
+            payload,
+            committed,
+        } = candidate;
+        let evidence = match committed {
+            // Only a successful owner batch can attach evidence to this payload.
+            Some(evidence) => evidence,
+            None => {
+                let page: HistoryPage =
+                    serde_json::from_slice(&payload).map_err(|_| err("HISTORY_CORRUPT"))?;
+                let dataset_revision =
+                    format!("{}/{:020}", hash(&page.dataset)?, page.canonical_revision);
+                if page.from > page.to
+                    || page.to >= page.head.slot
+                    || suffix != format!("{dataset_revision}/{:020}-{:020}", page.from, page.to)
+                {
+                    return Err(err("HISTORY_CORRUPT"));
+                }
+                let edges = [
+                    history_runtime::archived_edge(&page, true, now)?,
+                    history_runtime::archived_edge(&page, false, now)?,
+                ];
+                CommittedArchiveEvidence {
+                    dataset: page.dataset,
+                    canonical_revision: page.canonical_revision,
+                    from: page.from,
+                    to: page.to,
+                    edges,
+                }
+            }
+        };
+        if evidence.dataset.chain_key != self.registration.chain_key {
             return Err(err("HISTORY_CORRUPT"));
         }
-        let edges = [
-            history_runtime::archived_edge(&page, true, now)?,
-            history_runtime::archived_edge(&page, false, now)?,
-        ];
         let manifest = HistoryArchiveManifest {
             version: 1,
-            dataset: page.dataset,
-            canonical_revision: page.canonical_revision,
-            from: page.from,
-            to: page.to,
+            dataset: evidence.dataset,
+            canonical_revision: evidence.canonical_revision,
+            from: evidence.from,
+            to: evidence.to,
             page_sha256: hex::encode(Sha256::digest(&payload)),
             page_bytes: payload.len(),
         };
@@ -1469,7 +1500,7 @@ impl HistoryQueue {
             suffix,
             payload: payload.into(),
             manifest,
-            edges,
+            edges: evidence.edges,
         })
     }
 
@@ -1922,7 +1953,7 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         let mut stored_bytes = bytes.len() as u64;
-        for (boundary, edge, previous_page) in [(c.from, left, true), (to + 1, right, false)] {
+        for (boundary, edge, previous_page) in [(c.from, &left, true), (to + 1, &right, false)] {
             let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
             if let Some(stored) = db
                 .db
@@ -1953,7 +1984,7 @@ impl HistoryQueue {
                     return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
                 }
             }
-            let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
+            let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
             stored_bytes += encoded.len() as u64;
             batch.put(edge_key, encoded);
         }
@@ -2025,6 +2056,13 @@ impl HistoryQueue {
         Ok(HistoryArchiveCandidate {
             suffix,
             payload: bytes,
+            committed: Some(CommittedArchiveEvidence {
+                dataset: claim.dataset,
+                canonical_revision: claim.canonical_revision,
+                from: claim.from,
+                to,
+                edges: [left, right],
+            }),
         })
     }
 }
@@ -2217,8 +2255,20 @@ mod state_tests {
             "HISTORY_STALE_CLAIM"
         );
         assert_eq!(queue.status().unwrap().records, 0);
-        queue.complete(&replacement, page, now).unwrap();
+        let prepared = queue
+            .prepare_page(&replacement, page, now, HistoryPageOrigin::Caller)
+            .unwrap();
+        let fresh = queue.commit_prepared_page(prepared, now).unwrap();
         assert_eq!(queue.status().unwrap().records, 1);
+        assert!(fresh.committed.is_some());
+        let mut retained = queue.archive_candidates(1).unwrap().unwrap().pages;
+        let retained = retained.pop().unwrap();
+        assert!(retained.committed.is_none());
+        let fresh = queue.prepare_archive(fresh, now).unwrap();
+        let retained = queue.prepare_archive(retained, now).unwrap();
+        assert_eq!(fresh.manifest, retained.manifest);
+        assert_eq!(fresh.edges, retained.edges);
+        assert_eq!(fresh.payload, retained.payload);
         drop(queue);
         drop(db);
         std::fs::remove_dir_all(path).unwrap();

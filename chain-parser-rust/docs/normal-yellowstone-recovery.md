@@ -309,7 +309,11 @@ for offload and checks local capacity. The worker can prepare and upload the
 selected pages concurrently and settles them in slot order. When a replay
 batch has several leases, it can hand recently committed pages to the
 archiver within the same turn. This reuses the serialized bytes from the
-durable write. Initial archive candidates get priority, and the turn limits
+durable write and the boundary evidence from its validated owner commit.
+The archiver derives the content address from those committed bytes. For
+pages found by scanning RocksDB, it reads the stored page and extracts the
+boundary evidence before uploading.
+Initial archive candidates get priority, and the turn limits
 the total attempts for both existing and newly committed pages together.
 Newly committed pages can enter the bounded upload stream as they arrive.
 The worker processes verified receipts and local reclamation in page order,
