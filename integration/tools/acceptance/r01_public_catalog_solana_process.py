@@ -964,15 +964,17 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
     start = initial_ref['block']['number_or_slot']
     runtime, opening = status()
     opening_head = opening['head']['slot']
-    require(not opening['revoked'] and opening['records'] == 0
+    require(not opening['revoked'] and opening['records'] == 0 and opening_head >= start
             and opening['dataset']['genesis_hash'] == GENESIS, 'live-history-opening-anchor')
-    if outage_gap is None:
-        require(opening_head == start, 'live-history-opening-anchor')
-    else:
-        require(opening_head >= start and opening['paused'] and runtime['max_worker_share'] > 0,
+    if outage_gap is not None:
+        require(opening['paused'] and runtime['max_worker_share'] > 0,
                 'live-outage-backfill-opening')
-        start = min((job['next'] for job in opening['jobs'] if job['next'] is not None), default=opening_head)
-        require(start <= outage_gap['from'], 'live-outage-backfill-missing-start')
+    if outage_gap is not None or opening_head > start:
+        required_start = start if outage_gap is None else outage_gap['from']
+        pending = [job for job in opening['jobs'] if job['next'] is not None]
+        require(any(job['next'] <= required_start <= job['to'] for job in pending),
+                'live-history-backfill-missing-start')
+        start = min(job['next'] for job in pending)
     started = time.monotonic()
     if capacity_backlog_slots is not None:
         status(pause=True)
@@ -1100,7 +1102,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                    'quotes_after_backlog_created': during, 'quotes_after_archive': later}
 
 
-def verify_live_history_restore(parser_url, token, archive_url, pages, qualified, restart):
+def verify_live_history_restore(parser_url, token, archive_url, pages, qualified, restart, *, before=None):
     path = f'{parser_url}/internal/chains/{CHAIN}'
 
     def read(suffix, body=None, *, timeout=10):
@@ -1131,7 +1133,8 @@ def verify_live_history_restore(parser_url, token, archive_url, pages, qualified
     def coverage(state, end):
         return [(row['from'], row['to']) for row in state['covered_ranges']] == [(first, end)]
 
-    before = qualified()
+    if before is None:
+        before = qualified()
     initial = read('/history-status', {'paused': True})['queue']
     require(initial['paused'] and not initial['revoked'] and initial['records'] == 0
             and not initial['covered_ranges'], 'live-history-restore-initial-state')
@@ -1348,6 +1351,14 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             processes.callback(stop, child)
             children[alias] = child
 
+        def wait_router_live(alias, address):
+            deadline = time.monotonic() + 20
+            while children[alias].poll() is None and time.monotonic() < deadline:
+                if read_http(address + '/health/live', token)['http_status'] == 200:
+                    return
+                time.sleep(0.05)
+            raise VerificationError('live-cold-router-did-not-start:' + alias)
+
         for alias, binary in binaries.items():
             configure(alias, binary)
             start(alias)
@@ -1377,9 +1388,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                     published = reply.get('body') or {}
                     if reply['http_status'] == 200:
                         ref = published['reference']
-                        if (ref['writer_epoch'] > writer_after
-                                and ref['canonical_epoch'] == after['canonical_epoch']
-                                and ref['block']['number_or_slot'] > after['block']['number_or_slot']
+                        if ((writer_after is None or ref['writer_epoch'] > writer_after)
+                                and (after is None or (ref['canonical_epoch'] == after['canonical_epoch']
+                                     and ref['block']['number_or_slot'] > after['block']['number_or_slot']))
                                 and {pool['pool_id'] for pool in published['pools']} == expected.keys()):
                             measure('first_qualified_baseline_ms')
                 chain = scope(address)
@@ -1436,6 +1447,76 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                     withdrawn.append({'kind': request['kind'], 'sell': sell, 'buy': buy, 'http_status': 503})
             return withdrawn
 
+        def restore_cold_history(pages, markets):
+            cold_parser = f'http://127.0.0.1:{free_port()}'
+            cold_router = f'http://127.0.0.1:{free_port()}'
+            unavailable = {}
+            try:
+                with ExitStack() as cold:
+                    enabled = threading.Event()
+                    switches = [cold.enter_context(live_rpc_switch(url, enabled))
+                                for url in (endpoint, fallback_endpoint) if url]
+                    for alias, binary, address in (
+                            ('parser', parser_bin, cold_parser), ('router', router_bin, cold_router)):
+                        name = 'cold-' + alias
+                        config = copy.deepcopy(configs[alias])
+                        config['api']['listen'] = urllib.parse.urlsplit(address).netloc
+                        state_path = root / name / 'state'
+                        require(not state_path.exists(), 'live-history-restore-nonempty-state')
+                        config['state']['path'] = str(state_path)
+                        config['journal']['source_urls'] = [cold_parser]
+                        if alias == 'parser':
+                            config['chains'][0]['rpc_urls'] = [url for url, _ in switches]
+                            # Keep the original history dataset identity when the online RPCs are gated.
+                            config['history']['solana_rpc_urls'] = {CHAIN: list(history_endpoints or rpc_urls)}
+                            config['history']['max_worker_share'] = 0.0
+                        else:
+                            config['journal']['source_auth_tokens'] = {cold_parser: token}
+                        configs[name] = config
+                        configure(name, binary)
+                    start('cold-router', cold)
+                    wait_router_live('cold-router', cold_router)
+                    start('cold-parser', cold)
+                    deadline = time.monotonic() + 20
+                    while not all(rejected.is_set() for _, rejected in switches):
+                        require(children['cold-parser'].poll() is None and time.monotonic() < deadline,
+                                'live-history-restore-online-source-denial-not-observed')
+                        time.sleep(0.05)
+                    before = read_http(f'{cold_parser}/internal/chains/{CHAIN}/baseline', token)
+                    require(before['http_status'] != 200, 'live-history-restore-published-without-current-source')
+                    first = pages[0]
+                    manifest = read_http(f'{archive_url}/solana-history/v1/{first["sha256"]}/manifest.json', token)
+                    require(manifest['http_status'] == 200 and manifest['body_sha256'] == first['manifest_sha256'],
+                            'live-history-restore-archive-unavailable-during-outage')
+                    unavailable = {
+                        'online_rpc_rejections': len(switches),
+                        'parser_baseline_http_status': before['http_status'],
+                        'available_archive_manifest_sha256': first['manifest_sha256'],
+                        'withdrawn_quotes': withdrawn_quotes(markets, 10, address=cold_router),
+                    }
+                    stop(children['cold-parser'])
+                    enabled.set()
+                    started = time.monotonic()
+                    start('cold-parser', cold)
+                    current = qualified(prefix='cold-', recovery_started=started)
+                    require(current['snapshot']['block']['number_or_slot'] > pages[-1]['to'],
+                            'live-history-restore-quote-not-newer-than-archive')
+
+                    def restart(observed):
+                        stop(children['cold-parser'])
+                        withdrawn = withdrawn_quotes(observed['quotes'], 30, address=cold_router)
+                        start('cold-parser', cold)
+                        recovered = qualified(prefix='cold-', writer_after=observed['snapshot']['writer_epoch'])
+                        return withdrawn, recovered
+
+                    report = verify_live_history_restore(
+                        cold_parser, token, archive_url, pages,
+                        lambda: qualified(prefix='cold-'), restart, before=current,
+                    )
+                    return dict(report, before_current_source=unavailable)
+            except VerificationError as error:
+                return {'passed': False, 'reason': str(error), 'before_current_source': unavailable}
+
         def run_history(initial, *, outage_gap=None):
             latest, result['history_backfill'] = observe_live_history(
                 f'http://127.0.0.1:{parser_port}', token, initial, qualified,
@@ -1467,38 +1548,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 if len(pages) < history_pages:
                     result['history_restore'] = {'passed': False, 'reason': 'VERIFIED_ARCHIVES_INCOMPLETE'}
                 else:
-                    cold_parser = f'http://127.0.0.1:{free_port()}'
-                    cold_router = f'http://127.0.0.1:{free_port()}'
-                    with ExitStack() as cold:
-                        for alias, binary, address in (
-                                ('parser', parser_bin, cold_parser), ('router', router_bin, cold_router)):
-                            name = 'cold-' + alias
-                            config = copy.deepcopy(configs[alias])
-                            config['api']['listen'] = urllib.parse.urlsplit(address).netloc
-                            config['state']['path'] = str(root / name / 'state')
-                            config['journal']['source_urls'] = [cold_parser]
-                            if alias == 'parser':
-                                config['history']['max_worker_share'] = 0.0
-                            else:
-                                config['journal']['source_auth_tokens'] = {cold_parser: token}
-                            configs[name] = config
-                            configure(name, binary)
-                            start(name, cold)
-
-                        def restart(observed):
-                            stop(children['cold-parser'])
-                            withdrawn = withdrawn_quotes(observed['quotes'], 30, address=cold_router)
-                            start('cold-parser', cold)
-                            recovered = qualified(prefix='cold-', writer_after=observed['snapshot']['writer_epoch'])
-                            return withdrawn, recovered
-
-                        try:
-                            result['history_restore'] = verify_live_history_restore(
-                                cold_parser, token, archive_url, pages,
-                                lambda: qualified(prefix='cold-'), restart,
-                            )
-                        except VerificationError as error:
-                            result['history_restore'] = {'passed': False, 'reason': str(error)}
+                    result['history_restore'] = restore_cold_history(pages, latest['quotes'])
             return latest
 
         result = qualified()
@@ -1565,13 +1615,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             configs['router']['state']['path'] = str(cold_path)
             configure('router', router_bin)
             start('router')
-            deadline = time.monotonic() + 20
-            while children['router'].poll() is None and time.monotonic() < deadline:
-                if read_http(router_url + '/health/live', token)['http_status'] == 200:
-                    break
-                time.sleep(0.05)
-            else:
-                raise VerificationError('live-outage-cold-router-did-not-start')
+            wait_router_live('router', router_url)
             refused = withdrawn_quotes(latest['quotes'], 10)
             if history_pages:
                 configs['parser']['history']['max_worker_share'] = replay_share

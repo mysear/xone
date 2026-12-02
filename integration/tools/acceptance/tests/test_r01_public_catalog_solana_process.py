@@ -301,7 +301,7 @@ class LiveHistoryTests(unittest.TestCase):
         opening = {'enabled': True, 'history_independent': True, 'historical_accounts_complete': False,
                    'dataset': {'genesis_hash': process.GENESIS},
                    'dataset_hash': 'dataset', 'canonical_revision': 1, 'revoked': False,
-                   'paused': True, 'head': {'slot': 110}, 'jobs': [{'next': 100}],
+                   'paused': True, 'head': {'slot': 110}, 'jobs': [{'next': 100, 'to': 109}],
                    'records': 0, 'archived_records': 0}
         resumed = dict(opening, paused=False)
         observations = [
@@ -405,7 +405,7 @@ class LiveHistoryTests(unittest.TestCase):
         initial, during, later = (online(slot) for slot in (100, 103, 105))
         initial_queue = dict(enabled=True, history_independent=True, historical_accounts_complete=False,
                              revoked=False, dataset={'genesis_hash': process.GENESIS}, dataset_hash='dataset',
-                             canonical_revision=1, records=0, head={'slot': 100})
+                             canonical_revision=1, records=0, head={'slot': 103}, jobs=[{'next': 100, 'to': 102}])
         partial_queue = dict(initial_queue, records=1, archived_records=1, head={'slot': 105},
                              jobs=[{'next': 101}], covered_ranges=[{'from': 100, 'to': 100}],
                              source_status='PUBLIC_FINALIZED_TRANSACTIONS_ONLY', last_error='')

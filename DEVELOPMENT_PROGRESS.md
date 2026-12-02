@@ -7077,6 +7077,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 旧归档可读时的空盘恢复与撤权（2026-12-03，P0-1）
+
+扩展主网归档空盘验收。Parser 和 Router 用新的状态目录启动，故障代理拒绝冷 Parser 的全部当前 RPC 请求，仍可读取已独立核对的旧归档清单。测试要求所有配置的当前 RPC 均实际拒绝过请求，Parser 无可用基线，Router 的四份 FAST 请求均返回 `503 CHAIN_NOT_READY`。恢复当前源后，先核对较新 finalized 块、目标池及 FAST，再导入历史页。历史来源指纹沿用原配置。归档观察允许见证期间在线头前移，前提是队列仍有待办覆盖报价锚点。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [复验用法](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网归档空盘恢复)
+
+QuickNode 在线、PublicNode 专用补扫及 Solana 官方 RPC 见证的两次主网复验通过。最终一轮的旧归档覆盖 `476742866–476742873`，共两页、28,479,024 字节和 3,423 笔有序主签名。当前源阻断时读取的对象清单摘要为 `3262e4b78c486e6823431dbc7109061bec863c279cfdc1aa641b3c159c88123d`。解除阻断后，Parser 启动 9,098.313 毫秒取得首个合格基线，9,106.450 毫秒获得首笔 FAST，绑定槽位 `476743022`。历史导入耗时 2,671.188 毫秒，错误清单摘要拒绝，重复导入新增 0 页。同一在线快照下导入前后各四份报价逐项相同。再次重启前四份报价返回 503，随后以 writer 2 在 `476743085` 恢复四份报价，归档回执仍可读。第一轮恢复首笔 FAST 用时 7,090.319 毫秒。
+
+发布构建的 Parser SHA-256 为 `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f`，Router 为 `8bfa38fd53dd5f320e103f5350c43bf4141cd9eb94e81a1d8d83cc38ea020770`。Python 验收 67 项通过、2 项跳过。当前证据覆盖本机对象服务、真实交易归档与 FAST；只有旧在线检查点的生产场景、可信 Bank 与 VERIFIED 仍待验收。1 小时和 24 小时主网演练均继续计时。
+
 ## Solana 主网停机后恢复历史补扫（2026-12-03，P0-1）
 
 主网验收允许同时选择 `--offline-seconds` 和 `--history-pages`。停机前持久化历史暂停，重启时恢复 worker 配额并保留暂停，先核对冷 Router 拒绝报价、新基线恢复、首笔 FAST 和仍未填补的历史缺口，再解除暂停。历史状态遇到 owner 锁忙时有界重读；若暂停命令已成功，只重读状态。独立见证必须确认归档前缀实际进入本次停机缺口。补扫期间及之后核对 writer、canonical epoch 和在线水位，同一快照的报价逐项相同。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [操作说明](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网停机恢复)
