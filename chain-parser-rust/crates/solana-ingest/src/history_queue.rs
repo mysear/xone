@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
@@ -1043,7 +1043,10 @@ impl HistoryQueue {
         Ok(Self { db, registration })
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
-        let db = self.db.try_lock().map_err(|_| err("HISTORY_OWNER_BUSY"))?;
+        let db = self.db.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => err("HISTORY_OWNER_BUSY"),
+            TryLockError::Poisoned(_) => err("STATE_LOCK_POISONED"),
+        })?;
         if db.is_uncertain() || db.history_uncertain {
             return Err(err("HISTORY_REOPEN_REQUIRED"));
         }
@@ -1405,7 +1408,7 @@ impl HistoryQueue {
         &self,
         maximum: u8,
     ) -> Result<Option<HistoryArchiveSelection>> {
-        let db = self.lock_history_operation(None)?;
+        let db = self.lock()?;
         let Some(state) = read(&db)? else {
             return Ok(None);
         };
@@ -1515,7 +1518,7 @@ impl HistoryQueue {
         let bytes = serde_json::to_vec(receipt).map_err(|_| err("HISTORY_ENCODING"))?;
         let key = format!("{PAGE_PREFIX}{}", page.suffix);
         let receipt_key = format!("{ARCHIVE_PREFIX}{}", page.suffix);
-        let mut db = self.lock_history_operation(None)?;
+        let mut db = self.lock()?;
         let mut state = self.state(&db)?;
         if state.paused || state.local_records() == 0 {
             return Err(err("HISTORY_ARCHIVE_STALE"));

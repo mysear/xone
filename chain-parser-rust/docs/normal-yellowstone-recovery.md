@@ -325,6 +325,13 @@ A failed attempt leaves its local page recoverable for retry. Each page
 leaves RocksDB only after its two remote objects pass readback verification
 and its receipt commits locally.
 
+An owner mutex conflict during archive selection or receipt commit is
+retried at the history polling interval within the journal request timeout
+(capped at five seconds). A commit retry holds the already verified receipt
+and does its local checks again. Pausing or stopping cancels pending retries.
+If the owner remains busy through the deadline, the next archive turn can
+recover the page from RocksDB.
+
 Archive preparation and upload can also overlap the next replay. This
 requires room for a full page and its boundary records under the local count
 and byte limits. With less room, the worker tries to claim after each durable

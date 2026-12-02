@@ -2257,18 +2257,52 @@ impl HistoryRuntime {
         Ok(Some(UploadedHistory { page, receipt }))
     }
 
+    async fn archive_owner_operation<T: Send + 'static>(
+        &self,
+        stop: &watch::Receiver<bool>,
+        changes: &watch::Receiver<u64>,
+        operation: impl Fn() -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Option<T>> {
+        let mut stop = stop.clone();
+        let mut changes = changes.clone();
+        let operation = Arc::new(operation);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let retry = Duration::from_millis(self.limits.poll_ms);
+        while !self.history_cancelled(&stop, &changes) {
+            let attempt = operation.clone();
+            let result = tokio::task::spawn_blocking(move || attempt())
+                .await
+                .map_err(|_| err("HISTORY_WORKER_JOIN"))?;
+            let now = tokio::time::Instant::now();
+            match result {
+                Err(e) if e.0 == "HISTORY_OWNER_BUSY" && now < deadline => {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        _ = changes.changed() => break,
+                        _ = tokio::time::sleep_until((now + retry).min(deadline)) => {}
+                    }
+                }
+                result => return result.map(Some),
+            }
+        }
+        Ok(None)
+    }
+
     async fn finish_archive(
+        &self,
         queue: &HistoryQueue,
         uploaded: Option<UploadedHistory>,
+        stop: &watch::Receiver<bool>,
+        changes: &watch::Receiver<u64>,
     ) -> Result<bool> {
         let Some(UploadedHistory { page, receipt }) = uploaded else {
             return Ok(false);
         };
         let owner = queue.clone();
-        tokio::task::spawn_blocking(move || owner.finish_archive(&page, &receipt))
+        self.archive_owner_operation(stop, changes, move || owner.finish_archive(&page, &receipt))
             .await
-            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        Ok(true)
+            .map(|result| result.is_some())
     }
 
     async fn archive_pages(
@@ -2299,8 +2333,11 @@ impl HistoryRuntime {
             if self.history_cancelled(stop, changes) {
                 return Ok(false);
             }
-            let archived =
-                ArchiveWork::observe(tracked, Self::finish_archive(queue, uploaded?)).await?;
+            let archived = ArchiveWork::observe(
+                tracked,
+                self.finish_archive(queue, uploaded?, stop, changes),
+            )
+            .await?;
             if let Some(reclaimed) = batch.reclaimed.filter(|_| archived) {
                 let _ = reclaimed.try_send(());
             }
@@ -2553,10 +2590,11 @@ impl HistoryRuntime {
                 if remote.is_some() {
                     let reader = queue.clone();
                     let parallel_pages = self.parallel_pages;
-                    tokio::task::spawn_blocking(move || reader.archive_candidates(parallel_pages))
-                        .await
-                        .map_err(|_| err("HISTORY_WORKER_JOIN"))
-                        .and_then(|result| result)
+                    self.archive_owner_operation(&stop, &changes, move || {
+                        reader.archive_candidates(parallel_pages)
+                    })
+                    .await
+                    .map(Option::flatten)
                 } else {
                     Ok(None)
                 }

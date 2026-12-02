@@ -1039,6 +1039,7 @@ struct ArchiveStore {
     manifest_gate: std::sync::Mutex<Option<ManifestGate>>,
     payload_puts: AtomicU64,
     payload_gets: AtomicU64,
+    manifest_readbacks: AtomicU64,
     restore_wave: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Barrier>>>,
     objects: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
 }
@@ -1074,7 +1075,12 @@ async fn archive_object(
             }
         }
         return match store.objects.lock().unwrap().get(&key) {
-            Some(value) => (StatusCode::OK, value.clone()).into_response(),
+            Some(value) => {
+                if file == "manifest.json" {
+                    store.manifest_readbacks.fetch_add(1, Ordering::SeqCst);
+                }
+                (StatusCode::OK, value.clone()).into_response()
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
@@ -1414,6 +1420,108 @@ async fn two_history_archives_upload_together_and_reclaim_in_slot_order() {
     http.abort();
     objects.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_retains_the_verified_receipt_through_a_busy_owner() {
+    use std::sync::{Arc, Mutex};
+    use xone_solana_ingest::{history_runtime::HistoryRuntime, store::Store};
+
+    let (mut h, _, source) = setup(0).await;
+    h.cfg.config.history.solana_archive_max_pages = Some(1);
+    h.cfg.config.journal.request_timeout_ms = 3000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    wait_history(&url, |s| s["queue"]["local_records"] == 1).await;
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+    drop(c);
+
+    let store = Arc::new(ArchiveStore::default());
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    let (started, mut manifest) = tokio::sync::watch::channel(false);
+    let release_manifest = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.manifest_gate.lock().unwrap() = Some(ManifestGate {
+        from: 1,
+        release: release_manifest.clone(),
+        started,
+    });
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 1).await;
+    let chain = &h.cfg.config.chains[0];
+    let owner = Arc::new(Mutex::new(
+        Store::open(
+            &h.directory.0.join("state/solana-localnet"),
+            &chain.owner_service,
+            chain.assignment_version,
+        )
+        .unwrap(),
+    ));
+    let runtime = HistoryRuntime::new(
+        &h.cfg,
+        &BTreeMap::from([(chain.key.clone(), owner.clone())]),
+    )
+    .unwrap();
+    let hold_owner = |owner: Arc<Mutex<Store>>| async move {
+        let (locked, held) = tokio::sync::oneshot::channel();
+        let (unlock, release) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = owner.lock().unwrap();
+            locked.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(4)).unwrap();
+        });
+        held.await.unwrap();
+        (unlock, holder)
+    };
+    let (_stop, receiver) = tokio::sync::watch::channel(false);
+    let (unlock_scan, scan_holder) = hold_owner(owner.clone()).await;
+    runtime.start(receiver).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    unlock_scan.send(()).unwrap();
+    scan_holder.await.unwrap();
+    tokio::time::timeout(Duration::from_millis(650), manifest.wait_for(|seen| *seen))
+        .await
+        .expect("archive selection must resume when the owner is released")
+        .unwrap();
+
+    let (unlock, holder) = hold_owner(owner).await;
+    release_manifest.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.manifest_readbacks.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    unlock.send(()).unwrap();
+    holder.await.unwrap();
+
+    let reclaimed = tokio::time::timeout(Duration::from_millis(650), async {
+        loop {
+            let status = runtime.status(&chain.key).unwrap();
+            if let Some(queue) = status.queue.filter(|queue| queue.archived_records == 1) {
+                break (queue, status.archive_error);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    runtime.close().await;
+    let (queue, error) = reclaimed.expect("the verified receipt must survive the lock conflict");
+    assert_eq!(queue.local_records, 0);
+    assert!(error.is_empty());
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(store.payload_gets.load(Ordering::SeqCst), 2);
+    assert_eq!(store.manifest_readbacks.load(Ordering::SeqCst), 1);
+    objects.abort();
+    source.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
