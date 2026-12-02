@@ -782,6 +782,25 @@ def replay_live_source_wal(binary, config, publications):
     return list(reversed(verified))
 
 
+def verified_history_sources(source_urls, pages):
+    summaries = {}
+    for index, url in enumerate(dict.fromkeys(source_urls)):
+        fingerprint = digest(json.dumps(['public-solana-rpc-history-v1', url], ensure_ascii=False,
+                                        separators=(',', ':')).encode())
+        summaries[fingerprint] = {
+            'configured_index': index, 'rpc_source_fingerprint': fingerprint,
+            'pages': 0, 'covered_slots': 0, 'produced_slots': 0, 'transactions': 0,
+        }
+    for page in pages:
+        source = summaries.get(page['rpc_source_fingerprint'])
+        require(source is not None, 'live-history-archive-provider')
+        source['pages'] += 1
+        source['covered_slots'] += page['to'] - page['from'] + 1
+        source['produced_slots'] += len(page['produced'])
+        source['transactions'] += sum(block['transactions'] for block in page['produced'])
+    return list(summaries.values())
+
+
 def history_capacity(start, end, verified_pages, start_slot, seconds, continuously_backlogged):
     if start is None:
         return {'passed': False, 'requested_seconds': seconds, 'reason': 'NO_BACKLOG_WINDOW'}
@@ -1337,11 +1356,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             require(history_archive_max_bytes is None
                     or result['history_backfill']['archive_max_bytes'] == history_archive_max_bytes,
                     'live-history-archive-bytes-mismatch')
-            allowed = {digest(json.dumps(['public-solana-rpc-history-v1', url], ensure_ascii=False,
-                                         separators=(',', ':')).encode()) for url in history_endpoints or rpc_urls}
-            require(all(page['rpc_source_fingerprint'] in allowed
-                        for page in result['history_backfill']['verified_pages']),
-                    'live-history-archive-provider')
+            result['history_backfill']['verified_sources'] = verified_history_sources(
+                history_endpoints or rpc_urls, result['history_backfill']['verified_pages'],
+            )
             if verify_history_restore:
                 pages = result['history_backfill']['verified_pages'][:history_pages]
                 if len(pages) < history_pages:

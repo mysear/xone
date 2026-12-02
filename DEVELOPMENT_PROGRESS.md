@@ -7077,6 +7077,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 双来源历史回补与归档来源分布（2026-12-03，P0-1）
+
+固定 finalized 槽 `476729410` 的压缩完整块从 PublicNode、Tatum 和 Solana 官方 RPC 都成功读取。三份结果的块哈希为 `2Za5wLvL1hNqfdrd6tVk9RP1aDj3mcsdD11kycanPLKW`，均含 686 笔主签名，有序签名列表的 SHA-256 前缀同为 `48628a6e774fb366`。单次完整块读取分别约 1.317、5.702 和 3.886 秒。同期未经认证的 OnFinality 创世查询返回 HTTP 429，dRPC 返回 HTTP 403。 [Tatum 接口](https://docs.tatum.io/reference/rpc-solana) · [OnFinality 端点](https://documentation.onfinality.io/support/deploy-a-solana-subquery-indexer-on-onfinality)
+
+验收报告按配置顺序列出独立复验过的连续前缀里，每个历史来源的页数、覆盖槽位、实际出块槽位和交易数。覆盖为零的来源也保留在报告中，未配置的来源仍拒绝。报告使用指纹，便于核对来源分布并保留 URL 配置的私密性。测试覆盖跳过槽、空页、无贡献的来源、未知指纹和含查询密钥的 URL。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
+双来源容量实测使用 QuickNode 在线、PublicNode 与 Tatum 专用回补、Solana 官方 RPC 独立见证。配置 16 页、320 MiB 本地配额和每次领取的 15 秒总读取期限。90.533 秒窗口连续提交并独立核验 7 槽（0.077 槽/秒），finalized 链头推进 280 槽（3.093 槽/秒），实测积压由 280 增至 553 槽。连续归档 `476731609–476731615` 共 4 页、36,750,194 字节和 3,254 笔主签名，全部来自 PublicNode，Tatum 的连续前缀覆盖为零。实际在途页峰值 16，读取上限依次为 16、8、4。12 份在线双向两跳报价通过。观察到 `HISTORY_SOURCE_DEADLINE`，归档错误为空，最大采样冷却为 0 毫秒。容量结果为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。Parser SHA-256 为 `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f`。 [验收用法](integration/test/source/deployment-catalog/solana-rebuild/README.md)
+
+随后保留相同在线源与见证源，只用 Tatum 回补，单页并发，单次领取可用完整的 15 秒。180.990 秒内连续覆盖和归档均为零，未达到两页目标。9 次状态采样均记录 `HISTORY_HTTP_RETRY_AFTER` 及零在途页。12 份在线双向两跳报价通过。两轮结果尚未验证多源共同提供连续前缀或持续追赶，也未验证服务商故障域独立性。Python 验收回归 61 项通过、2 项跳过，进度文档 17 项通过。
+
 ## Solana 历史页并行读取后继枚举和相邻块头（2026-12-03，P0-1）
 
 完整页需要额外后继证明时，并行发出 `getBlocksWithLimit` 和相邻槽的块头请求。只有枚举确认的块头可以进入页的原始证据。枚举跳过相邻槽时，取消未完成的相邻读取或丢弃其结果，再读取实际后继块。缩短页仍要求枚举与原始列表给出的下一槽一致。所有请求共享原有读取期限和字节预算，页仍在证明后继链接和复核 finalized 锚点后才提交。 [读取实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)

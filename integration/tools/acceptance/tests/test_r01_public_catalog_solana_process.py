@@ -313,6 +313,28 @@ class LiveHistoryTests(unittest.TestCase):
                 self.assertEqual(report['quote_error'], 'live-history-online-revoked' if revoked else None)
                 self.assertEqual(verify.call_args.args[-2], 1)
 
+    def test_verified_history_sources_counts_only_witnessed_pages_by_configured_source(self):
+        urls = ['https://one.example', 'https://two.example/?key=example', 'https://idle.example']
+        fingerprints = [hashlib.sha256(json.dumps(['public-solana-rpc-history-v1', url],
+                                                separators=(',', ':')).encode()).hexdigest() for url in urls]
+        pages = [
+            {'from': 100, 'to': 102, 'rpc_source_fingerprint': fingerprints[1],
+             'produced': [{'slot': 100, 'transactions': 0}, {'slot': 102, 'transactions': 4}]},
+            {'from': 103, 'to': 103, 'rpc_source_fingerprint': fingerprints[0],
+             'produced': [{'slot': 103, 'transactions': 2}]},
+            {'from': 104, 'to': 104, 'rpc_source_fingerprint': fingerprints[1], 'produced': []},
+        ]
+        actual = process.verified_history_sources(urls, pages)
+        self.assertEqual([row['configured_index'] for row in actual], [0, 1, 2])
+        self.assertEqual([row['rpc_source_fingerprint'] for row in actual], fingerprints)
+        self.assertEqual(
+            [(row['pages'], row['covered_slots'], row['produced_slots'], row['transactions']) for row in actual],
+            [(1, 1, 1, 2), (2, 4, 2, 4), (0, 0, 0, 0)],
+        )
+        self.assertNotIn(urls[1], json.dumps(actual))
+        with self.assertRaisesRegex(VerificationError, 'live-history-archive-provider'):
+            process.verified_history_sources(urls, [dict(pages[0], rpc_source_fingerprint='unknown')])
+
     def test_history_capacity_requires_a_full_window_and_verified_contiguous_progress(self):
         def online(slot):
             return {'snapshot': {'block': {'number_or_slot': slot}, 'writer_epoch': 1, 'canonical_epoch': 1}}
