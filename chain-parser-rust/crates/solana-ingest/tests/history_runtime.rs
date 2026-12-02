@@ -2112,6 +2112,20 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
     let complete = wait_history(&url, |s| s["queue"]["records"] == 5).await;
     assert_eq!(complete["queue"]["covered_ranges"][0]["to"], 5);
     assert_eq!(complete["queue"]["missing_ranges"][0]["from"], 6);
+    let calls = source.calls.lock().unwrap().clone();
+    for method in ["getGenesisHash", "getSlot", "getBlock"] {
+        let count = calls
+            .iter()
+            .filter(|call| {
+                call["method"] == method
+                    && (method != "getBlock"
+                        || (call["params"][0] == 100
+                            && call["params"][1]["transactionDetails"] == "none"))
+            })
+            .count();
+        // Two seed checks, one opening for the four pages, and four closes.
+        assert_eq!(count, 7, "{method} anchor reads");
+    }
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.abort();
@@ -2203,11 +2217,24 @@ async fn parallel_history_pages_use_distinct_available_sources_and_can_fall_back
             starts
         };
         assert_eq!(page_starts(&backup), [3]);
+        let genesis_reads = |source: &PublicHistoryRpc| {
+            source
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "getGenesisHash")
+                .count()
+        };
         let last_url = if backup_mode == 49 {
             assert_eq!(page_starts(&primary), [2]);
+            assert_eq!(genesis_reads(&primary), 4);
+            assert_eq!(genesis_reads(&backup), 2);
             &backup_url
         } else {
             assert_eq!(page_starts(&primary), [2, 3]);
+            assert_eq!(genesis_reads(&primary), 5);
+            assert_eq!(genesis_reads(&backup), 1);
             &primary_url
         };
         assert_eq!(

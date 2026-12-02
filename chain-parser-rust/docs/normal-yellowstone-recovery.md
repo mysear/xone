@@ -113,11 +113,15 @@ ordinary 4 MiB per-response cap still applies to signatures and control
 requests. The aggregate decoded-response budget and the serialized page
 limit are checked separately. Archive restore uses the same response limits.
 
-The opening and closing checks each read the genesis hash, finalized slot,
-and bound block header concurrently. The worker waits for the opening check
-before using the enumeration. The closing check runs after all page evidence is read.
-Enumeration and successor lookup can overlap. The page keeps the same receipt
-order for replay, and a changed bound head or parent invalidates the page.
+The opening and closing checks each verify the genesis hash, finalized slot,
+and bound block header. Within one concurrently leased batch, pages on the
+same endpoint with the same genesis and bound head share a successful
+opening read. Every page retains its opening receipts and charges them to
+its own decoded-response budget. The worker waits for the opening check
+before using the enumeration and runs a fresh closing check after reading
+the evidence for each page. Enumeration and successor lookup can overlap.
+The page keeps the same receipt order for replay, and a changed bound head
+or parent invalidates the page.
 
 During collection, the worker reads the block identities from both views and
 requires them to agree. It keeps the exact response bytes and builds the

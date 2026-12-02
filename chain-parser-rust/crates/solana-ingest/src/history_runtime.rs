@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, OnceCell};
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
@@ -768,6 +768,64 @@ struct PublicSource {
     remaining: Arc<AtomicUsize>,
 }
 
+type HeadEvidence = ([RpcReceipt; 3], u64);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OpeningKey {
+    source: String,
+    genesis: String,
+    slot: u64,
+    hash: String,
+    parent_hash: String,
+    timestamp_ms: u64,
+}
+
+#[derive(Default)]
+struct BatchOpenings {
+    entries: Mutex<BTreeMap<OpeningKey, Arc<OnceCell<HeadEvidence>>>>,
+}
+
+impl BatchOpenings {
+    async fn read(&self, source: &PublicSource, claim: &HistoryClaim) -> Result<HeadEvidence> {
+        let key = OpeningKey {
+            source: source.source.fingerprint.clone(),
+            genesis: claim.dataset.genesis_hash.clone(),
+            slot: claim.head.slot,
+            hash: claim.head.hash.clone(),
+            parent_hash: claim.head.parent_hash.clone(),
+            timestamp_ms: claim.head.timestamp_ms,
+        };
+        let entry = self
+            .entries
+            .lock()
+            .map_err(|_| err("HISTORY_WORKER_LOCK"))?
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut charged = false;
+        let evidence = entry
+            .get_or_try_init(|| async {
+                charged = true;
+                source.head_receipts(claim).await
+            })
+            .await?;
+        if !charged {
+            // Each page retains these exact bytes, so charge both the raw
+            // replies and their request parameters even when no HTTP was needed.
+            for receipt in &evidence.0 {
+                source.charge(request_bytes(&receipt.params)? + receipt.response.len())?;
+            }
+        }
+        Ok(evidence.clone())
+    }
+}
+
+fn request_bytes(params: &Value) -> Result<usize> {
+    serde_json::to_vec(params)
+        .map(|bytes| bytes.len())
+        .map_err(|_| err("HISTORY_ENCODING"))
+}
+
 #[tokio::test]
 async fn service_unavailable_with_a_retry_date_defers_further_requests() {
     use axum::{http, routing::post, Router};
@@ -845,10 +903,7 @@ impl PublicSource {
             return Err(err("HISTORY_HTTP_RETRY_AFTER"));
         }
         let maximum = self.limits.response_limit(method, &params);
-        let cost = serde_json::to_vec(&params)
-            .map_err(|_| err("HISTORY_ENCODING"))?
-            .len();
-        self.charge(cost)?;
+        self.charge(request_bytes(&params)?)?;
         let mut response = self
             .http
             .post(&self.source.url)
@@ -940,7 +995,7 @@ impl PublicSource {
         Ok(Some(BlockEvidence { block, receipts }))
     }
 
-    async fn head_receipts(&self, c: &HistoryClaim) -> Result<([RpcReceipt; 3], u64)> {
+    async fn head_receipts(&self, c: &HistoryClaim) -> Result<HeadEvidence> {
         let (genesis, finalized, block) = tokio::try_join!(
             self.receipt("getGenesisHash", json!([])),
             self.receipt("getSlot", json!([{"commitment":"finalized"}])),
@@ -1091,11 +1146,21 @@ impl PublicSource {
         })
     }
 
-    async fn fetch(self, c: &HistoryClaim, deadline: tokio::time::Instant) -> Result<HistoryPage> {
+    async fn fetch(
+        self,
+        c: &HistoryClaim,
+        deadline: tokio::time::Instant,
+        openings: Option<&BatchOpenings>,
+    ) -> Result<HistoryPage> {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
         let ((mut opening, head_parent), mut range) = {
-            let mut head = std::pin::pin!(self.head_receipts(c));
+            let mut head = std::pin::pin!(async {
+                match openings {
+                    Some(openings) => openings.read(&self, c).await,
+                    None => self.head_receipts(c).await,
+                }
+            });
             let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
             // Start enumeration as the fourth opening request. Its result
             // cannot select a fallback or start block reads before the head
@@ -1674,11 +1739,12 @@ impl HistoryRuntime {
         claim: &HistoryClaim,
         preferred: Option<&str>,
         deadline: tokio::time::Instant,
+        openings: Option<&BatchOpenings>,
     ) -> Result<HistoryRead> {
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         match self
             .try_sources(key, preferred, deadline, &remaining, |source, end| {
-                source.fetch(claim, end)
+                source.fetch(claim, end, openings)
             })
             .await
         {
@@ -2008,6 +2074,8 @@ impl HistoryRuntime {
             .cycle();
         let stop = &*stop;
         let changes = &*changes;
+        let openings = (claims.len() > 1).then(BatchOpenings::default);
+        let openings = openings.as_ref();
         let reads = claims.into_iter().map(|claim| {
             let preferred = sources.next();
             async move {
@@ -2016,6 +2084,7 @@ impl HistoryRuntime {
                         key,
                         &claim,
                         preferred,
+                        openings,
                         &mut stop.clone(),
                         &mut changes.clone(),
                     )
@@ -2039,6 +2108,7 @@ impl HistoryRuntime {
         key: &str,
         claim: &HistoryClaim,
         preferred: Option<&str>,
+        openings: Option<&BatchOpenings>,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<Option<FetchedHistory>> {
@@ -2049,7 +2119,7 @@ impl HistoryRuntime {
             biased;
             _ = stop.changed() => return Ok(None),
             _ = changes.changed() => return Ok(None),
-            result = self.read_history(key, claim, preferred, deadline) => result,
+            result = self.read_history(key, claim, preferred, deadline, openings) => result,
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(err("HISTORY_SOURCE_DEADLINE"));

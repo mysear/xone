@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 并发历史页共享同源开页锚点（2026-12-03，P0-1）
+
+同一批领取的并发页绑定同一 RPC、创世哈希和 finalized 锚点时，可共享一次成功的开页读取。每页保留并计入自己的原始回执和解码字节预算。每页读完证据后重新查询关闭锚点，继续独立校验区块身份及父块。共享数据只在当批有效，归档格式和跨页边界校验保持原契约。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归以一个种子页和同源四页覆盖 `1–5`。旧版 `getGenesisHash` 共发出 10 次，新版开闭三类锚点 RPC 各发出 7 次，仍保留四次独立关闭检查。锁住前页时，后页可完成关闭检查，连续水位在前页落盘后才推进。主备回归分别核对各端点的锚点读取次数及回退后的实际来源指纹。 [受控回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+QuickNode 在线、PublicNode 补扫、Solana 官方 RPC 见证的主网复验中，从 164 槽积压开始，观测到八页同时在途。90.954 秒内 finalized 推进 414 槽，连续落盘推进 2 槽，积压增至 576 槽。独立见证核对归档 `476655663–476655664` 的 9,552,474 字节和 821 笔有序交易主签名。首、中、末共 12 份双向两跳报价通过。采样中历史读取出现 `HISTORY_SOURCE_DEADLINE`，归档出现短暂的 `HISTORY_OWNER_BUSY`，容量判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。持续追赶与原生历史 Bank 待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 定向回归 148 项通过、8 项独立环境用例跳过。常规 Parser 和 Router 以锁定依赖构建。Rust 格式、定向 Clippy 及进度文档 17 项检查通过。
+
 ## Solana 持续补扫容量的积压与归档取证（2026-12-03，P0-1）
 
 容量验收可通过 `--history-capacity-backlog-slots` 暂停临时 Parser 的历史 worker，让在线 finalized 水位继续推进。达到指定积压后恢复 worker 并开始容量窗口，等候时间不计入速率。窗口结束后按采样的连续持久化水位和 Parser 的归档回执选择连续证据。容量模式下 `--history-pages` 是最低验收数量，临时对象服务配额为 8 GiB，常规页数联验沿用 256 MiB。独立 RPC 仍核对创世、页锚、产出槽与有序主签名，同时复算原始页和清单摘要。 [验收用法](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
