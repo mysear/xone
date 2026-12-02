@@ -438,10 +438,20 @@ impl Parser {
                     && snapshot.reference.block.number_or_slot
                         > old.block.number_or_slot.saturating_add(1)
                 {
+                    // A steady finalized RPC refresh rechecks the previous anchor.
+                    // Its skipped history interval can be queued in the existing epoch.
+                    let reason = if !startup
+                        && self.source.is_none()
+                        && chain.confirmation_tag == "finalized"
+                    {
+                        "FINALIZED_RPC_HISTORY_GAP"
+                    } else {
+                        "HEAD_FIRST_HISTORY_DECOUPLED"
+                    };
                     snapshot.history_gaps.push(Gap {
                         from: old.block.number_or_slot + 1,
                         to: snapshot.reference.block.number_or_slot - 1,
-                        reason: "HEAD_FIRST_HISTORY_DECOUPLED".into(),
+                        reason: reason.into(),
                     });
                 }
             }

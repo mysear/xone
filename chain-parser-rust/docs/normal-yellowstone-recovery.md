@@ -82,6 +82,14 @@ archives remain readable and can still anchor adjacent pages. This comparison
 checks consistency between RPC responses. Bank and transaction metadata
 authority still depend on the configured source.
 
+An ordinary finalized HTTP refresh with a checked previous anchor can advance
+the online generation while an existing history page continues under its
+admitted finalized head and lease. The refresh queues any new uncovered
+interval. An advancing RPC response must identify a valid parent slot before
+it can qualify. Owner restart, source session changes, scope revocation, and
+canonical or dataset changes still invalidate stale claims. A HEAD_FIRST
+replacement with an unresolved gap also starts a new history epoch.
+
 New pages verify the link to the first finalized block after the page, even
 when the page ends at a produced slot. The bound head supplies the evidence
 when its parent is within or before the page. Otherwise the worker retains

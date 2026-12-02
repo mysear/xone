@@ -12,7 +12,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct Provider {
-    fault: Arc<AtomicU8>, // 0: normal, 1: offline, 2: wrong genesis, 3: paused, 4: forked head
+    fault: Arc<AtomicU8>, // 0: normal, 1: offline, 2: wrong genesis, 3: paused, 4: forked head, 5: missing parent slot
     slot: Arc<AtomicU64>,
     head_slot: Arc<AtomicU64>,
     parent_hash_of_100: Arc<AtomicU8>,
@@ -20,6 +20,8 @@ struct Provider {
     genesis_calls: Arc<AtomicU64>,
     unavailable_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
+    history_reads: Arc<AtomicU64>,
+    history_resume: Arc<tokio::sync::Semaphore>,
     genesis: String,
     hash: String,
     timestamp: Arc<AtomicU64>,
@@ -46,9 +48,20 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
     let result = match method {
         "getGenesisHash" if p.fault.load(Ordering::Acquire) == 2 => json!("wrong-genesis"),
         "getGenesisHash" => json!(p.genesis),
-        "getSlot" => {
-            assert_eq!(q["params"][0]["commitment"], "confirmed");
-            json!(p.head_slot.load(Ordering::Acquire))
+        "getSlot" => match q["params"][0]["commitment"].as_str() {
+            Some("confirmed") => json!(p.head_slot.load(Ordering::Acquire)),
+            Some("finalized") => json!(slot),
+            _ => panic!("unexpected slot commitment: {q}"),
+        },
+        "getBlocks" => {
+            p.history_reads.fetch_add(1, Ordering::AcqRel);
+            p.history_resume.acquire().await.unwrap().forget();
+            let from = q["params"][0].as_u64().unwrap();
+            let to = q["params"][1].as_u64().unwrap();
+            json!([100, 103, 105]
+                .into_iter()
+                .filter(|s| (from..=to).contains(s))
+                .collect::<Vec<_>>())
         }
         "getMultipleAccounts" => {
             let accounts = q["params"][0]
@@ -90,9 +103,19 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                     };
                     (orca_support::key(80), parent, parent_slot)
                 }
+                105 => (orca_support::key(81), orca_support::key(80), 103),
                 _ => panic!("unknown fixture block {height}"),
             };
-            json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot})
+            let mut block = json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot});
+            match q["params"][1]["transactionDetails"].as_str() {
+                Some("full") => block["transactions"] = json!([]),
+                Some("signatures") => block["signatures"] = json!([]),
+                _ => {}
+            }
+            if p.fault.load(Ordering::Acquire) == 5 {
+                block.as_object_mut().unwrap().remove("parentSlot");
+            }
+            block
         }
         _ => panic!("unexpected RPC method: {q}"),
     };
@@ -124,6 +147,19 @@ async fn provider(
             )
         })
         .collect();
+    let mut chain = fixture.chain;
+    chain.pools = vec![fixture.pool];
+    serve_provider(label, fault, hash, timestamp, chain, accounts).await
+}
+
+async fn serve_provider(
+    label: &str,
+    fault: u8,
+    hash: u8,
+    timestamp: u64,
+    mut chain: Chain,
+    accounts: BTreeMap<String, Value>,
+) -> (Chain, Provider, tokio::task::JoinHandle<()>) {
     let state = Provider {
         fault: Arc::new(AtomicU8::new(fault)),
         slot: Arc::new(AtomicU64::new(100)),
@@ -133,6 +169,8 @@ async fn provider(
         genesis_calls: Arc::new(AtomicU64::new(0)),
         unavailable_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
+        history_reads: Arc::new(AtomicU64::new(0)),
+        history_resume: Arc::new(tokio::sync::Semaphore::new(0)),
         genesis: format!("genesis-{label}"),
         hash: orca_support::key(hash),
         timestamp: Arc::new(AtomicU64::new(timestamp)),
@@ -146,12 +184,10 @@ async fn provider(
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let mut chain = fixture.chain;
     chain.key = format!("solana:startup-{label}");
     chain.owner_service = "chain-parser-rust".into();
     chain.genesis_hash = state.genesis.clone();
     chain.rpc_urls = vec![format!("http://{address}/")];
-    chain.pools = vec![fixture.pool];
     (chain, state, task)
 }
 
@@ -682,6 +718,104 @@ async fn finalized_refresh_checks_the_committed_block_across_a_gap_and_replays_i
     assert_eq!(number, 2);
     assert_eq!(latest.reference.block, recovered);
     assert_eq!(read.finalized_ancestor, Some(previous));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn finalized_http_refresh_preserves_an_inflight_history_page() {
+    use crate::history_queue::HistoryPhase;
+
+    let (chain, accounts) = crate::owner_baseline::normal_bank::archive();
+    let accounts = accounts
+        .into_iter()
+        .map(|(id, account)| {
+            (
+                id,
+                json!({"owner":account.owner,"data":[STANDARD.encode(account.data),"base64"],
+                      "executable":false,"lamports":1}),
+            )
+        })
+        .collect();
+    let (chain, source, server) =
+        serve_provider("history-refresh", 0, 70, now_ms() / 1000, chain, accounts).await;
+    let (mut config, path) = configuration(vec![chain.clone()]);
+    config.config.history.enabled = true;
+    config.config.history.max_worker_share = 0.25;
+    config.config.journal.request_timeout_ms = 5_000;
+    let parser = Parser::new(config).unwrap();
+    parser.start().await.unwrap();
+
+    source.slot.store(103, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    wait_until(|| source.history_reads.load(Ordering::Acquire) == 1).await;
+    let history = || parser.history.status(&chain.key).unwrap().queue.unwrap();
+    let before = history();
+    let held = &before.jobs[0];
+    assert_eq!((held.from, held.to, held.next), (100, 102, Some(100)));
+    assert_eq!(held.phase, HistoryPhase::Running);
+    assert_eq!(held.bound_head.slot, 103);
+
+    source.slot.store(105, Ordering::Release);
+    source.fault.store(5, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "BLOCK_PARENT_SLOT_INVALID"
+    );
+    assert_eq!(
+        parser
+            .current(&chain.key)
+            .unwrap()
+            .reference
+            .block
+            .number_or_slot,
+        103
+    );
+    assert_eq!(history().epoch, before.epoch);
+    source.fault.store(0, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let online = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(online.block.number_or_slot, 105);
+    let refreshed = history();
+    assert!(refreshed.online_generation > before.online_generation);
+    assert_eq!(refreshed.epoch, before.epoch);
+    assert_eq!(refreshed.canonical_revision, before.canonical_revision);
+    assert_eq!(refreshed.head.as_ref().unwrap().slot, 105);
+    let active = refreshed.jobs.iter().find(|job| job.id == held.id).unwrap();
+    assert_eq!(active.phase, HistoryPhase::Running);
+    assert_eq!(active.attempt, held.attempt);
+    assert_eq!(active.bound_head, held.bound_head);
+    assert!(refreshed
+        .jobs
+        .iter()
+        .any(|job| job.from == 103 && job.to == 104));
+
+    source.history_resume.add_permits(1);
+    wait_until(|| {
+        parser
+            .history
+            .status(&chain.key)
+            .unwrap()
+            .queue
+            .is_some_and(|queue| queue.records == 1)
+    })
+    .await;
+    let committed = history();
+    assert_eq!(committed.covered_ranges.len(), 1);
+    assert_eq!(
+        (
+            committed.covered_ranges[0].from,
+            committed.covered_ranges[0].to
+        ),
+        (100, 102)
+    );
+    let completed = committed.jobs.iter().find(|job| job.id == held.id).unwrap();
+    assert_eq!(completed.phase, HistoryPhase::Complete);
+    assert_eq!(completed.attempt, held.attempt);
+    assert_eq!(parser.current(&chain.key).unwrap().reference, online);
+
+    parser.close().await;
+    server.abort();
+    drop(parser);
     std::fs::remove_dir_all(path).unwrap();
 }
 

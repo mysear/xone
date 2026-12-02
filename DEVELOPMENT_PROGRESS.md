@@ -6899,6 +6899,12 @@ Solana 官方 RPC、PublicNode 和 QuickNode 对固定 slot `476473874` 返回�
 
 用 PublicNode 运行常规 Parser，在线刷新周期设为 30 秒。历史页在响应期限、存储页预算触发后缩至单块，提交 slot `476545112`。停机后重开 RocksDB，读取 11 份原始响应，逐项核对 326 个主签名及父块身份。Solana 官方 RPC 和 QuickNode 重查得到一致的签名列表，与归档的块哈希和签名数相同。常规 Router 在 slots `476545112` 和 `476545548` 共通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut。QuickNode 和 8 秒刷新周期的 PublicNode 试跑未在各自观察窗口内提交历史页，持续历史吞吐仍待验收。
 
+## Solana finalized 在线刷新与历史领取凭证（2026-12-02，P0-1）
+
+普通 finalized HTTP 刷新在核对旧锚后登记新的历史缺口，允许正在读取的历史页沿用已领取的原 finalized 头及凭证。推进基线时缺少有效父槽的 RPC 响应会被拒绝。受控常规 Parser 回归先复现了 slot 105 的刷新作废在 slot 103 领取的历史页。修复后，缺父槽的 slot 105 响应被拒绝，补齐父槽后发布在线 slot 105，原凭证完成 slots 100–102，同时登记 103–104。真正的 HEAD_FIRST 恢复、来源会话、范围与规范分叉变化继续按原条件隔离旧作业。107 项 Rust 回归通过，3 项独立环境用例按默认配置跳过。 [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs) · [历史运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+最终版本使用 PublicNode、8 秒刷新周期。13 个在线代次共享一个历史 epoch，轮询观察到同一进行中领取凭证跨代次持续有效。Parser 写入覆盖 slots `476547827–476547828` 的两个相邻历史页。常规 Router 在首次快照 `476547827` 与补扫后的 `476548245` 通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut。QuickNode 复核后一个 finalized 锚。读取期限及历史页容量仍会触发缩页，长期吞吐与原生历史 Bank 验收继续开放。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

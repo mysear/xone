@@ -213,9 +213,18 @@ impl Rpc {
                         last = error;
                         continue;
                     }
-                    let ancestor = previous_finalized.filter(|previous| {
-                        parent_slot.is_some_and(|parent| parent > previous.number_or_slot)
-                    });
+                    let slot = snapshot.reference.block.number_or_slot;
+                    let ancestor = if let Some(previous) =
+                        previous_finalized.filter(|previous| slot > previous.number_or_slot)
+                    {
+                        let Some(parent) = parent_slot.filter(|parent| *parent < slot) else {
+                            last = err("BLOCK_PARENT_SLOT_INVALID");
+                            continue;
+                        };
+                        (parent > previous.number_or_slot).then_some(previous)
+                    } else {
+                        None
+                    };
                     if let Some(previous) = ancestor {
                         match reader.check_finalized_ancestor(ch, previous).await {
                             Ok(()) => {}
