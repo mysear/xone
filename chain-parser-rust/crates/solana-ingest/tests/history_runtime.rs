@@ -648,7 +648,10 @@ async fn public_history_rpc(
                 } else {
                     slot - 1
                 };
-                let mut transactions = if slot == 98 || (matches!(mode, 25 | 26) && slot >= 98) {
+                let mut transactions = if slot == 98
+                    || (matches!(mode, 25 | 26) && slot >= 98)
+                    || (matches!(mode, 51 | 52) && slot == 99)
+                {
                     json!([{
                         "version": if mode == 9 { 2 } else { 1 },
                         "transaction": {
@@ -666,6 +669,9 @@ async fn public_history_rpc(
                 }
                 if matches!(mode, 25 | 26) && slot >= 98 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat(4 << 20)]);
+                }
+                if matches!(mode, 51 | 52) && matches!(slot, 98 | 99) && details == "full" {
+                    transactions[0]["meta"]["logMessages"] = json!([""]);
                 }
                 let previous = if (mode == 11 && slot == 129)
                     || (mode == 13 && slot == 98 && details == "signatures")
@@ -698,10 +704,18 @@ async fn public_history_rpc(
         }
         _ => panic!("history requested an account-state method: {method}"),
     };
-    (
-        axum::http::StatusCode::OK,
-        axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result,"test_source":s.label})),
-    )
+    let mut reply = json!({"jsonrpc":"2.0","id":1,"result":result,"test_source":s.label});
+    if matches!(mode, 51 | 52)
+        && method == "getBlock"
+        && matches!(body["params"][0].as_u64(), Some(98 | 99))
+        && body["params"][1]["transactionDetails"] == "full"
+    {
+        let target = if mode == 51 { 7 << 20 } else { (6 << 20) - 800 };
+        let overhead = serde_json::to_vec(&reply).unwrap().len();
+        reply["result"]["transactions"][0]["meta"]["logMessages"][0] =
+            json!("x".repeat(target - overhead));
+    }
+    (axum::http::StatusCode::OK, axum::Json(reply))
 }
 async fn history_rpc(
     genesis: &str,
@@ -2272,6 +2286,70 @@ async fn history_preserves_only_the_proven_prefix_on_parallel_read_errors() {
             assert_eq!(queue["jobs"][0]["next"], 1);
             assert_eq!(enumerations, [102]);
         }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_history_wave_keeps_the_first_block_without_replaying_it() {
+    for mode in [51, 52] {
+        let (mut h, source, server) = setup(mode).await;
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        h.cfg.config.journal.request_timeout_ms = 5000;
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 8000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 100));
+        h.send_block(&c, 100, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let status = wait_history_within(&url, Duration::from_secs(8), |status| {
+            status["queue"]["records"] == 1
+                || status["queue"]["last_error"] == "HISTORY_PAGE_BUDGET"
+        })
+        .await;
+        let queue = &status["queue"];
+        assert_eq!(queue["records"], 1, "mode {mode}: {queue}");
+        assert_eq!(
+            queue["covered_ranges"],
+            json!([{"from":1,"to":98,"reason":"PUBLIC_FINALIZED_TRANSACTIONS_META_RAW_V1"}])
+        );
+        assert_eq!(queue["jobs"][0]["next"], 99);
+        assert_eq!(queue["jobs"][0]["attempt"], 1);
+        let mut full_reads: Vec<_> = source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request["method"] == "getBlock"
+                    && request["params"][1]["transactionDetails"] == "full"
+            })
+            .map(|request| request["params"][0].as_u64().unwrap())
+            .collect();
+        full_reads.sort_unstable();
+        assert_eq!(full_reads, [98, 99]);
+        let opening_and_closing_heads = source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request["method"] == "getBlock"
+                    && request["params"][0] == 100
+                    && request["params"][1]["transactionDetails"] == "none"
+            })
+            .count();
+        assert_eq!(opening_and_closing_heads, if mode == 51 { 2 } else { 3 });
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
         http.abort();

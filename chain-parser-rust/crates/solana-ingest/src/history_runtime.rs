@@ -764,7 +764,6 @@ struct PublicSource {
     http: reqwest::Client,
     source: HistorySource,
     limits: HistoryLimits,
-    raw: Vec<RpcReceipt>,
     remaining: Arc<AtomicUsize>,
 }
 
@@ -794,7 +793,6 @@ async fn service_unavailable_with_a_retry_date_defers_further_requests() {
             retry_at: Arc::default(),
         },
         limits: HistoryLimits::default(),
-        raw: Vec::new(),
         remaining: Arc::new(AtomicUsize::new(1024)),
     };
     assert_eq!(
@@ -901,11 +899,8 @@ impl PublicSource {
         })
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let r = self.receipt(method, params).await?;
-        let v = value(&r)?;
-        self.raw.push(r);
-        Ok(v)
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        value(&self.receipt(method, params).await?)
     }
 
     async fn block_receipts(&self, slot: u64) -> Result<[RpcReceipt; 2]> {
@@ -979,7 +974,7 @@ impl PublicSource {
         .await
     }
 
-    async fn retention_floor(mut self, c: &HistoryClaim) -> Result<u64> {
+    async fn retention_floor(self, c: &HistoryClaim) -> Result<u64> {
         self.head_receipts(c).await?;
         let floor = self
             .call("getFirstAvailableBlock", json!([]))
@@ -1095,14 +1090,10 @@ impl PublicSource {
         })
     }
 
-    async fn fetch(
-        mut self,
-        c: &HistoryClaim,
-        deadline: tokio::time::Instant,
-    ) -> Result<HistoryPage> {
+    async fn fetch(self, c: &HistoryClaim, deadline: tokio::time::Instant) -> Result<HistoryPage> {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
-        let ((opening, head_parent), mut range) = {
+        let ((mut opening, head_parent), mut range) = {
             let mut head = std::pin::pin!(self.head_receipts(c));
             let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
             // Start enumeration as the fourth opening request. Its result
@@ -1131,11 +1122,15 @@ impl PublicSource {
         }
         let mut produced = Vec::with_capacity(range.slots.len());
         let mut block_evidence = Vec::with_capacity(2 * range.slots.len());
+        let mut retained_body_bytes = opening
+            .iter()
+            .map(RpcReceipt::encoded_body_len)
+            .sum::<usize>();
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
         // Two slots at a time, with both views of each slot sharing the
         // response budget. Retain RPC evidence in slot order.
-        for batch in range.slots.chunks(2) {
+        'waves: for batch in range.slots.chunks(2) {
             let wave_started = tokio::time::Instant::now();
             let block_deadline = if batch.len() > 1 || !produced.is_empty() {
                 deadline
@@ -1176,6 +1171,16 @@ impl PublicSource {
             longest_wave = longest_wave.max(wave_started.elapsed());
             let incomplete_wave = batch.len() > 1 && second.is_none();
             for BlockEvidence { block, receipts } in std::iter::once(first).chain(second) {
+                retained_body_bytes += receipts
+                    .iter()
+                    .map(RpcReceipt::encoded_body_len)
+                    .sum::<usize>();
+                if retained_body_bytes > self.limits.max_batch_bytes {
+                    if produced.is_empty() {
+                        return Err(err("HISTORY_PAGE_BUDGET"));
+                    }
+                    break 'waves;
+                }
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
                 produced.push(block);
                 block_evidence.extend(receipts);
@@ -1200,48 +1205,74 @@ impl PublicSource {
                 break;
             }
         }
-        let mut to = c.to;
-        if let Some(&next) = range.slots.get(produced.len()) {
-            to = next - 1;
-            let prefix = self
-                .range_evidence(
-                    c,
-                    to,
-                    head_parent,
-                    Some(next),
-                    self.enumerate_range(c.from, to),
-                )
-                .await?;
-            if prefix.slots != range.slots[..produced.len()] {
-                return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
-            }
-            range = prefix;
-        }
-        self.raw.extend(opening);
-        self.raw.push(range.enumeration);
-        self.raw.extend(block_evidence);
-        self.raw.extend(range.successor);
-        let ([genesis, finalized, block], closing_parent) = self.head_receipts(c).await?;
-        if head_parent != closing_parent {
-            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
-        }
-        self.raw.extend([block, finalized, genesis]);
-        Ok(HistoryPage {
+        let slots = std::mem::take(&mut range.slots);
+        let mut page = HistoryPage {
             dataset: c.dataset.clone(),
             canonical_revision: c.canonical_revision,
             history_epoch: c.epoch.clone(),
             verification: PAGE_VERIFICATION.into(),
             historical_accounts_complete: false,
-            skipped: skipped_ranges(c.from, to, &range.slots),
+            skipped: Vec::new(),
             genesis_hash: c.dataset.genesis_hash.clone(),
             source_fingerprint: c.dataset.source_fingerprint.clone(),
             rpc_source_fingerprint: Some(self.source.fingerprint.clone()),
             from: c.from,
-            to,
+            to: c.to,
             head: c.head.clone(),
             produced,
-            raw: self.raw,
-        })
+            raw: Vec::new(),
+        };
+        loop {
+            let retained = &slots[..page.produced.len()];
+            if let Some(&next) = slots.get(retained.len()) {
+                page.to = next - 1;
+                range = self
+                    .range_evidence(
+                        c,
+                        page.to,
+                        head_parent,
+                        Some(next),
+                        self.enumerate_range(c.from, page.to),
+                    )
+                    .await?;
+                if range.slots != retained {
+                    return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
+                }
+            }
+            page.skipped = skipped_ranges(c.from, page.to, retained);
+            let (mut closing, closing_parent) = self.head_receipts(c).await?;
+            if head_parent != closing_parent {
+                return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
+            }
+            let raw_len = opening
+                .iter_mut()
+                .chain([&mut range.enumeration])
+                .chain(&mut block_evidence)
+                .chain(&mut range.successor)
+                .chain(&mut closing)
+                .try_fold(0usize, |len, receipt| {
+                    receipt.encoded_len().map(|size| len + size + 1)
+                })?;
+            let page_len = serde_json::to_vec(&page)
+                .map_err(|_| err("HISTORY_ENCODING"))?
+                .len();
+            if page_len + raw_len.saturating_sub(1) > self.limits.max_batch_bytes {
+                if page.produced.len() <= 1 {
+                    return Err(err("HISTORY_PAGE_BUDGET"));
+                }
+                // Keep the downloaded prefix, then prove its shorter range
+                // and close it under the same deadline and transfer budget.
+                page.produced.truncate(page.produced.len() - 1);
+                block_evidence.truncate(2 * page.produced.len());
+                continue;
+            }
+            page.raw.extend(opening);
+            page.raw.push(range.enumeration);
+            page.raw.extend(block_evidence);
+            page.raw.extend(range.successor);
+            page.raw.extend(closing.into_iter().rev());
+            return Ok(page);
+        }
     }
 }
 
@@ -1271,7 +1302,6 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
             max_batch_bytes: 1024,
             ..HistoryLimits::default()
         },
-        raw: Vec::new(),
         remaining: Arc::new(AtomicUsize::new(1024)),
     };
     let [full, signatures] = source.block_receipts(123).await.unwrap();
@@ -1570,7 +1600,6 @@ impl HistoryRuntime {
                 http: self.http.clone(),
                 source: source.clone(),
                 limits: self.limits.clone(),
-                raw: Vec::new(),
                 remaining: remaining.clone(),
             };
             match tokio::time::timeout_at(end, read(reader, end)).await {
@@ -1736,52 +1765,45 @@ impl HistoryRuntime {
         }
         let anchors = &anchors;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
-        self.try_sources(
-            key,
-            None,
-            deadline,
-            &remaining,
-            |mut source, _| async move {
-                if source.call("getGenesisHash", json!([])).await?.as_str()
-                    != Some(&target.dataset.genesis_hash)
+        self.try_sources(key, None, deadline, &remaining, |source, _| async move {
+            if source.call("getGenesisHash", json!([])).await?.as_str()
+                != Some(&target.dataset.genesis_hash)
+            {
+                return Err(err("HISTORY_GENESIS_MISMATCH"));
+            }
+            if source
+                .call("getSlot", json!([{"commitment":"finalized"}]))
+                .await?
+                .as_u64()
+                .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
+                < target.head.slot
+            {
+                return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
+            }
+            let mut verified = BTreeMap::new();
+            for (slot, block, parent_slot, parent_hash) in anchors {
+                if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(*slot) {
+                    let v = source
+                        .call(
+                            "getBlock",
+                            json!([slot,{
+                                "encoding":"json","transactionDetails":"none","rewards":false,
+                                "commitment":"finalized","maxSupportedTransactionVersion":0
+                            }]),
+                        )
+                        .await?;
+                    entry.insert(header(*slot, &v, xone_observability::now_ms())?);
+                }
+                let (observed, parent, previous) = &verified[slot];
+                if observed != block
+                    || previous != parent_hash
+                    || parent_slot.is_some_and(|s| s != *parent)
                 {
-                    return Err(err("HISTORY_GENESIS_MISMATCH"));
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                 }
-                if source
-                    .call("getSlot", json!([{"commitment":"finalized"}]))
-                    .await?
-                    .as_u64()
-                    .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
-                    < target.head.slot
-                {
-                    return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
-                }
-                let mut verified = BTreeMap::new();
-                for (slot, block, parent_slot, parent_hash) in anchors {
-                    if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(*slot)
-                    {
-                        let v = source
-                            .call(
-                                "getBlock",
-                                json!([slot,{
-                                    "encoding":"json","transactionDetails":"none","rewards":false,
-                                    "commitment":"finalized","maxSupportedTransactionVersion":0
-                                }]),
-                            )
-                            .await?;
-                        entry.insert(header(*slot, &v, xone_observability::now_ms())?);
-                    }
-                    let (observed, parent, previous) = &verified[slot];
-                    if observed != block
-                        || previous != parent_hash
-                        || parent_slot.is_some_and(|s| s != *parent)
-                    {
-                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                    }
-                }
-                Ok(())
-            },
-        )
+            }
+            Ok(())
+        })
         .await?;
         pages.sort_unstable_by_key(|p| p.receipt.manifest.from);
         Ok(pages)

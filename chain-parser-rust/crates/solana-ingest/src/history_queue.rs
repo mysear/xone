@@ -215,6 +215,21 @@ pub struct RpcReceipt {
     #[serde(with = "crate::storage_bytes")]
     pub response: Vec<u8>,
 }
+impl RpcReceipt {
+    pub(crate) fn encoded_body_len(&self) -> usize {
+        self.response.len().div_ceil(3) * 4
+    }
+
+    pub(crate) fn encoded_len(&mut self) -> Result<usize> {
+        let body_len = self.encoded_body_len();
+        let response = std::mem::take(&mut self.response);
+        // Serialize the actual fields with an empty body. The padded Base64
+        // characters add no JSON escaping and their length is already known.
+        let fields = serde_json::to_vec(self).map_err(|_| err("HISTORY_ENCODING"));
+        self.response = response;
+        Ok(fields?.len() + body_len)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryBlock {
     pub slot: u64,

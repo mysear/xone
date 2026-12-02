@@ -7065,6 +7065,18 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史页存储超限时保留连续前缀（2026-12-03，P0-1）
+
+常规 Rust Parser 逐块核算已完成响应的 Base64 长度，在页存储预算内保留连续前缀。组装后用实际 JSON 字段、数组分隔符及 Base64 长度核对完整页大小。若计入边界和结束回执后超限，丢弃最后一个区块并重新核对精确枚举、后继区块和结束锚点，复用已读取的前缀响应。整个过程沿用同一领取的传输与时间预算。RocksDB 写入前仍检查实际序列化体积。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归用两个各 7 MiB 的完整响应复现旧版首次领取报 `HISTORY_PAGE_BUDGET` 且游标停在 1。另一个样本让区块正文小于预算，计入完整页后触发精确体积检查。新版两种情况均在首次领取提交 `1–98`，下一个槽位为 `99`，槽位 `98` 与 `99` 各只请求一次完整响应。两种情况分别观察到 2 次和 3 次锚定块头查询，验证缩页后执行结束复核。 [超限回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+双源、双页及 15,000 毫秒读取期限的 120.261 秒主网容量窗口中，连续持久化 36 槽，finalized 推进 569 槽，连续积压从 30 增至 563 槽。主网 Pocket 见证核对了 PublicNode 提供的连续三页 `476638195–476638218`，共 41,158,057 字节与 5,023 笔有序交易主签名。采样期间没有历史页体积或归档错误。首、中各四份在线报价通过，末次 ExactOut 返回 `409 SNAPSHOT_REORGED`，本次在线与容量联合验收未通过。持续追赶和原生历史 Bank 仍待完成。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+同配置的两页归档复跑在 99.803 秒通过。独立核对 `476639284–476639291` 的连续归档，共 22,617,987 字节及 2,588 笔有序主签名，在线首、中、末共 12 份双向两跳报价通过。结束时连续持久化 12 槽，仍待补 441 槽。
+
+Rust 定向回归 175 项通过、3 项独立环境用例跳过。进度文档检查 17 项、Rust 格式和定向 Clippy 均通过。
+
 ## Solana 历史多源分配与独立读取期限（2026-12-03，P0-1）
 
 常规 Rust Parser 同次领取两页且至少两条历史 RPC 可用时，前页沿用原有来源顺序，后页优先访问下一可用端点。两页分别核对开闭锚点和完整区块及签名证据，每页仍在自己的字节预算和总期限内切换来源。成功页记录实际来源指纹，相邻边界继续按页顺序校验。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

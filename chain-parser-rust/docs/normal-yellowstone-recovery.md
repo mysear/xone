@@ -113,8 +113,8 @@ requests. The aggregate decoded-response budget and the serialized page
 limit are checked separately. Archive restore uses the same response limits.
 
 The opening and closing checks each read the genesis hash, finalized slot,
-and bound block header concurrently. The opening check completes before
-enumeration, and the closing check runs after all page evidence is read.
+and bound block header concurrently. The worker waits for the opening check
+before using the enumeration. The closing check runs after all page evidence is read.
 Enumeration and successor lookup can overlap. The page keeps the same receipt
 order for replay, and a changed bound head or parent invalidates the page.
 
@@ -225,6 +225,13 @@ complete wave, the worker estimates the next wave using the largest observed
 block and longest observed wave.
 If another wave and the closing metadata are unlikely to fit the page budget
 or source deadline, it can finish a prefix of the original claim.
+
+The worker also checks the stored size of a completed wave. It retains
+consecutive leading blocks that fit and compares the assembled page's exact
+JSON and Base64 size to the storage budget. If the closing receipts or JSON
+fields push the page over the limit, it removes a trailing block and proves
+the shortened boundary again. The queue still verifies the serialized size
+before writing. A first block that cannot fit leaves the cursor in place.
 
 The worker reads the prefix's exact slot listing, successor lookup and
 successor header in parallel. It uses the original listing to request the
