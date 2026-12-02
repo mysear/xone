@@ -1512,6 +1512,18 @@ def run_v2_window(out, parser_binary, router_binary, window):
             chain, = options['chains']
             snapshot = chain['snapshotRef']
             quotes = check_static_pool_quotes(router, token, pinned, snapshot, amounts)
+            for quote_result, chosen_key, objective, direction in (
+                (quotes['forward'], 'grossBuyAmount', 'GROSS_OUTPUT_UPPER_BOUND', 1),
+                (quotes['reverse'], 'grossBuyAmount', 'GROSS_OUTPUT_UPPER_BOUND', 1),
+                *((response, 'requiredSellAmount', 'REQUIRED_INPUT_LOWER_BOUND', -1)
+                  for response in quotes['exact_out']),
+            ):
+                bound = quote_result['quality'].get('objectiveBound', {})
+                require(bound.get('scope') == 'RETAINED_SUPPORTED_UNISWAP_V2_AND_SUSHISWAP_V2_PATHS_AT_SNAPSHOT'
+                        and bound.get('objective') == objective and bound.get('candidatePaths') == 1,
+                        'V2_WINDOW_OBJECTIVE_BOUND_SCOPE')
+                gap = direction * (int(bound['limitAtoms']) - int(quote_result[chosen_key]))
+                require(gap >= 0 and bound['gapAtoms'] == str(gap), 'V2_WINDOW_OBJECTIVE_BOUND_GAP')
             item = dict(snapshot=snapshot, quotes=quotes)
             if previous:
                 reply = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)

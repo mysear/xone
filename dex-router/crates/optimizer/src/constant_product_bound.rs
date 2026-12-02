@@ -33,7 +33,9 @@ pub struct Bound {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
     StandardUniswapV2,
+    WithReserveV2,
     WithPancakeV2,
+    WithReserveAndPancakeV2,
     WithVolatilePools,
     WithRaydiumCpmm,
     WithConcentratedPools,
@@ -54,9 +56,16 @@ enum Scope {
     WithManagedV2Bpt,
 }
 
+struct PathRates {
+    output: BigUint,
+    input: BigUint,
+    scope: Scope,
+    effective_input_reserve: Option<BigUint>,
+}
+
 /// Bound allocations across retained paths, including off-grid splits. Each
 /// admitted rate bounds execution from above, including after prior swaps in
-/// the same direction.
+/// the same direction. All paths quote the same pair of endpoint tokens.
 pub fn evaluate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
@@ -64,19 +73,31 @@ pub fn evaluate<'a>(
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
     let exact_out = matches!(&objective, Objective::ExactOut { .. });
-    let Some((output_rate, input_rate, scope)) = max_path_rate(
+    let Some(rates) = max_path_rate(
         pools,
         paths.into_iter().inspect(|_| candidate_paths += 1),
         exact_out,
     ) else {
         return Ok(None);
     };
+    let PathRates {
+        output: output_rate,
+        input: input_rate,
+        scope,
+        effective_input_reserve,
+    } = rates;
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
             selected_output,
         } => {
-            let limit = (&input.0 * output_rate) / input_rate;
+            let limit = if let Some(reserve) = effective_input_reserve {
+                // Jensen's inequality with weights Ki / sum(Ki), after
+                // relaxing every path to the best initial rate in the set.
+                (&input.0 * output_rate * &reserve) / (input_rate * (&reserve + &input.0))
+            } else {
+                (&input.0 * output_rate) / input_rate
+            };
             if limit < selected_output.0 {
                 return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
             }
@@ -87,7 +108,18 @@ pub fn evaluate<'a>(
             output,
             selected_input,
         } => {
-            let limit = (&output.0 * input_rate + (&output_rate - BigUint::one())) / output_rate;
+            let scaled_output = &output.0 * input_rate;
+            let (numerator, denominator) = if let Some(reserve) = effective_input_reserve {
+                let output_capacity = output_rate * &reserve;
+                if scaled_output >= output_capacity {
+                    return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
+                }
+                let denominator = output_capacity - &scaled_output;
+                (scaled_output * reserve, denominator)
+            } else {
+                (scaled_output, output_rate)
+            };
+            let limit = (numerator + &denominator - BigUint::one()) / denominator;
             if limit > selected_input.0 {
                 return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
             }
@@ -98,7 +130,11 @@ pub fn evaluate<'a>(
     Ok(Some(Bound {
         scope: match scope {
             Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
+            Scope::WithReserveV2 => {
+                "RETAINED_SUPPORTED_UNISWAP_V2_AND_SUSHISWAP_V2_PATHS_AT_SNAPSHOT"
+            }
             Scope::WithPancakeV2 => "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+            Scope::WithReserveAndPancakeV2 => "RETAINED_SUPPORTED_V2_PATHS_AT_SNAPSHOT",
             Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
             Scope::WithRaydiumCpmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CPMM_AT_SNAPSHOT",
             Scope::WithConcentratedPools => "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT",
@@ -141,7 +177,7 @@ fn max_path_rate<'a>(
     pools: &'a [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
     exact_out: bool,
-) -> Option<(BigUint, BigUint, Scope)> {
+) -> Option<PathRates> {
     let by_id: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.as_str(), p)).collect();
     if by_id.len() != pools.len() {
         return None;
@@ -149,12 +185,14 @@ fn max_path_rate<'a>(
     let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
     let mut scope = Scope::StandardUniswapV2;
+    let mut effective_input_reserve = Some(BigUint::zero());
     for path in paths {
         if path.is_empty() {
             return None;
         }
         let mut used = BTreeSet::new();
         let (mut output_rate, mut input_rate) = (BigUint::one(), BigUint::one());
+        let mut curvature = BigUint::zero();
         for edge in path {
             let pool = by_id.get(edge.pool_id.as_str())?;
             if pool.protocol != edge.protocol
@@ -182,9 +220,27 @@ fn max_path_rate<'a>(
             if *prior_edge != edge {
                 return None;
             }
+            if effective_input_reserve.is_some() {
+                if *edge_scope == Scope::WithReserveV2 {
+                    // Coalescing same-direction fills at the starting reserves
+                    // can only improve output: sequential fills keep fees in
+                    // the input reserve and intermediate integer rounding
+                    // reduces amounts passed to later hops.
+                    // Composition of A*x/(B+C*x) with this hop gives
+                    // (numerator*A)*x/(denominator*B+(denominator*C+fee_factor*A)*x).
+                    curvature = &*denominator * &curvature
+                        + &output_rate * (pool.fee_denominator - pool.fee_numerator);
+                } else {
+                    effective_input_reserve = None;
+                }
+            }
             output_rate *= &*numerator;
             input_rate *= &*denominator;
             scope = scope.max(*edge_scope);
+        }
+        if let Some(reserve) = &mut effective_input_reserve {
+            // Rounding B/C up relaxes this path's finite-size curve.
+            *reserve += (&input_rate + &curvature - BigUint::one()) / &curvature;
         }
         if best
             .as_ref()
@@ -193,7 +249,19 @@ fn max_path_rate<'a>(
             best = Some((output_rate, input_rate));
         }
     }
-    best.map(|(out, input)| (out, input, scope))
+    if scope == Scope::WithPancakeV2
+        && rates
+            .values()
+            .any(|(_, (_, _, edge_scope))| *edge_scope == Scope::WithReserveV2)
+    {
+        scope = Scope::WithReserveAndPancakeV2;
+    }
+    best.map(|(output, input)| PathRates {
+        output,
+        input,
+        scope,
+        effective_input_reserve,
+    })
 }
 
 fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigUint, Scope)> {
@@ -392,6 +460,14 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
         return Some((output, input, Scope::WithWeightedTwoToken));
     }
     let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
+        "uniswap-v2" | "sushiswap-v2" => {
+            pool.validate().ok()?;
+            (
+                pool.fee_denominator - pool.fee_numerator,
+                pool.fee_denominator,
+                Scope::WithReserveV2,
+            )
+        }
         v2_swap::PROFILE => {
             let state = pool.v2.as_ref()?.swap.as_ref()?;
             if state.raw_balance0 != pool.reserve0 || state.raw_balance1 != pool.reserve1 {
@@ -647,6 +723,137 @@ mod tests {
             .unwrap()
             .raw_balance0 = "2001".parse().unwrap();
         assert!(max_path_rate(&pools, [forward.as_slice()], false).is_none());
+    }
+
+    #[test]
+    fn reserve_v2_bound_covers_off_grid_allocations_and_repeated_shared_fills() {
+        let reserves = [(31u128, 120u128), (53, 100), (89, 160)];
+        let pools = reserves.map(|_| pool());
+        let pools = pools
+            .into_iter()
+            .zip(reserves)
+            .enumerate()
+            .map(|(index, (mut pool, (a, b)))| {
+                pool.pool_id = format!("0x{:040x}", index + 100);
+                pool.token0 = format!("0x{:040x}", if index == 2 { 2 } else { 1 });
+                pool.token1 = format!("0x{:040x}", if index == 2 { 3 } else { 2 });
+                pool.protocol = if index == 1 {
+                    "sushiswap-v2"
+                } else {
+                    "uniswap-v2"
+                }
+                .into();
+                pool.adapter_version = xone_domain::protocols::protocol(&pool.protocol)
+                    .unwrap()
+                    .adapter
+                    .into();
+                pool.reserve0 = Amount(a.into());
+                pool.reserve1 = Amount(b.into());
+                let identity = pool.v2.as_mut().unwrap();
+                identity.factory = format!("0x{:040x}", 9);
+                identity.swap = None;
+                pool
+            })
+            .collect::<Vec<_>>();
+        for forward in [true, false] {
+            let routes = if forward {
+                [[0, 2], [1, 2]]
+            } else {
+                [[2, 0], [2, 1]]
+            };
+            let paths = routes.map(|route| route.map(|i| edge(&pools[i], forward)));
+            let oriented = reserves.map(|(a, b)| if forward { (a, b) } else { (b, a) });
+            let reference = |legs: [(usize, u128); 3], exact_out| {
+                let mut state = oriented;
+                let mut total = 0;
+                for (route, amount) in legs.into_iter().filter(|(_, amount)| *amount > 0) {
+                    let mut value = amount;
+                    let [first, second] = routes[route];
+                    let indices = if exact_out {
+                        [second, first]
+                    } else {
+                        [first, second]
+                    };
+                    for index in indices {
+                        let (reserve_in, reserve_out) = &mut state[index];
+                        let (input, output) = if exact_out {
+                            if value >= *reserve_out {
+                                return None;
+                            }
+                            let input =
+                                (*reserve_in * value * 1000).div_ceil((*reserve_out - value) * 997);
+                            (input, value)
+                        } else {
+                            let output =
+                                value * 997 * *reserve_out / (*reserve_in * 1000 + value * 997);
+                            if output == 0 {
+                                return None;
+                            }
+                            (value, output)
+                        };
+                        *reserve_in += input;
+                        *reserve_out -= output;
+                        value = if exact_out { input } else { output };
+                    }
+                    total += value;
+                }
+                Some(total)
+            };
+
+            let path_slices = paths.each_ref().map(|path| path.as_slice());
+            let rates = max_path_rate(&pools, path_slices, false).unwrap();
+            let mut tighter_in = false;
+            let mut tighter_out = false;
+            for amount in 1u128..=45 {
+                let allocations = (0..=amount).flat_map(|first| {
+                    (0..=amount - first).flat_map(move |second| {
+                        let third = amount - first - second;
+                        [
+                            [(0, first), (1, second), (0, third)],
+                            [(1, first), (0, second), (1, third)],
+                        ]
+                    })
+                });
+                if let Some(best) = allocations
+                    .clone()
+                    .filter_map(|legs| reference(legs, false))
+                    .max()
+                {
+                    let bound = evaluate(
+                        &pools,
+                        path_slices,
+                        Objective::ExactIn {
+                            input: &Amount(amount.into()),
+                            selected_output: &Amount(best.into()),
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let limit = bound.limit_atoms.parse::<BigUint>().unwrap();
+                    let linear = BigUint::from(amount) * &rates.output / &rates.input;
+                    assert!(BigUint::from(best) <= limit && limit <= linear);
+                    tighter_in |= limit < linear;
+                }
+                if let Some(best) = allocations.filter_map(|legs| reference(legs, true)).min() {
+                    let bound = evaluate(
+                        &pools,
+                        path_slices,
+                        Objective::ExactOut {
+                            output: &Amount(amount.into()),
+                            selected_input: &Amount(best.into()),
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let limit = bound.limit_atoms.parse::<BigUint>().unwrap();
+                    let linear = (BigUint::from(amount) * &rates.input + &rates.output - 1u8)
+                        / &rates.output;
+                    assert!(linear <= limit && limit <= BigUint::from(best));
+                    tighter_out |= limit > linear;
+                }
+            }
+            assert!(tighter_in && tighter_out);
+        }
     }
 
     #[test]
