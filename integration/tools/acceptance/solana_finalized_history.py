@@ -17,11 +17,12 @@ from r01_public_catalog_solana_rebuild import digest, require
 PAGE_BYTES = 16 << 20
 MANIFEST_BYTES = 4096
 ARCHIVE_BYTES = 256 << 20
+CAPACITY_ARCHIVE_BYTES = 8 << 30
 ARCHIVE_PATH = re.compile(r'/solana-history/v1/([0-9a-f]{64})/(page|manifest)\.json')
 
 
 @contextmanager
-def serve_archive(root, token):
+def serve_archive(root, token, *, max_bytes=ARCHIVE_BYTES):
     lock = threading.Lock()
     stored_bytes = 0
 
@@ -82,7 +83,7 @@ def serve_archive(root, token):
                 if path.exists():
                     self.send_error(412)
                     return
-                if stored_bytes + length > ARCHIVE_BYTES:
+                if stored_bytes + length > max_bytes:
                     self.send_error(507)
                     return
                 path.parent.mkdir(parents=True, exist_ok=True)

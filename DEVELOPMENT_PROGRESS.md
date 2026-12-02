@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 持续补扫容量的积压与归档取证（2026-12-03，P0-1）
+
+容量验收可通过 `--history-capacity-backlog-slots` 暂停临时 Parser 的历史 worker，让在线 finalized 水位继续推进。达到指定积压后恢复 worker 并开始容量窗口，等候时间不计入速率。窗口结束后按采样的连续持久化水位和 Parser 的归档回执选择连续证据。容量模式下 `--history-pages` 是最低验收数量，临时对象服务配额为 8 GiB，常规页数联验沿用 256 MiB。独立 RPC 仍核对创世、页锚、产出槽与有序主签名，同时复算原始页和清单摘要。 [验收用法](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+受控容量样本中，30 秒内 finalized 推进 20 槽。设 `--history-pages 1` 时，旧版只向见证提供首个归档。新版向见证提供三页，模拟独立核对通过后，扣除起始前缀计入新增 26 槽，结束水位外的页未参与判定。另验证历史 worker 在积压达到门槛前保持暂停，以及对象服务在达到总配额后以 HTTP 507 拒绝新增对象。 [定向回归](integration/tools/acceptance/tests/test_r01_public_catalog_solana_process.py)
+
+QuickNode 在线、PublicNode 补扫及 Solana 官方 RPC 独立见证的主网复验，设 150 槽积压门槛、八页并发、160 MiB 本地配额及 15,000 毫秒读取期限。积压到 160 槽时开始计时，观测到八页同时在途。在 90.887 秒内，finalized 推进 420 槽，连续落盘推进 4 槽，积压增至 576 槽。独立核对归档 `476653019–476653020` 的 12,130,734 字节和 1,254 笔有序交易主签名。首、中、末共 12 份双向两跳 ExactIn、ExactOut 报价通过。采样出现 `HISTORY_SOURCE_DEADLINE`，报告保留 `COMMITTED_RATE_NOT_ABOVE_HEAD` 并以状态码 1 退出。持续追赶与原生历史 Bank 仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Python 普通和优化模式各 54 项通过、2 项独立环境用例跳过，进度文档检查 17 项通过。常规 Parser 和 Router 分别以锁定依赖构建并运行上述主网试验。
+
 ## Solana 历史窗口并发扩展与配额预约（2026-12-03，P0-1）
 
 常规 Rust Parser 的 `history.solana_parallel_pages` 支持 1–8，默认仍为 1。队列在同一次持久写入前，按可用页数、字节和队列序列化上限确定可领取的窗口数。同批窗口轮流选择可用来源，各自完成证据核验和切换。读取和上传可并行，写入依次复核槽位及相邻边界。后台墙钟占比继续约束每轮任务。主网验收支持设置并核对本地字节配额。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [验收用法](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)

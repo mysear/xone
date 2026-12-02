@@ -241,13 +241,13 @@ class LiveHistoryTests(unittest.TestCase):
                 final = observed(112, frontier, 2, [{'from': 100, 'to': frontier - 1}])
                 receipt = {'manifest': {}}
                 responses = [{'http_status': 200, 'body': body} for body in
-                             (opening, first, receipt, final, receipt, receipt)]
+                             (opening, first, final, receipt, receipt)]
                 first_page = {'from': 100, 'to': 100}
                 second_page = {'from': 101, 'to': witnessed}
                 with (
                     patch.object(process, 'read_http', side_effect=responses),
-                    patch.object(process, 'archive_prefix', side_effect=[
-                        [(None, b'', first_page)], [(None, b'', first_page), (None, b'', second_page)],
+                    patch.object(process, 'archive_prefix', return_value=[
+                        (None, b'', first_page), (None, b'', second_page),
                     ]),
                     patch.object(process, 'verify_archived_pages', return_value=[first_page, second_page]),
                     patch.object(process.time, 'monotonic', side_effect=[0] * 5 + [30] * 4),
@@ -270,6 +270,7 @@ class LiveHistoryTests(unittest.TestCase):
             patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
                                       '--history-pages', '2', '--witness-endpoint', 'witness',
                                       '--history-capacity-seconds', '90', '--history-rpc-read-timeout-ms', '15000',
+                                      '--history-capacity-backlog-slots', '150',
                                       '--history-parallel-pages', '8', '--history-archive-max-bytes', '150994944']),
             patch.object(process, 'run_live_quote', return_value=report) as run,
             patch('builtins.print') as output,
@@ -277,11 +278,106 @@ class LiveHistoryTests(unittest.TestCase):
         ):
             process.main()
         self.assertEqual(run.call_args.kwargs['history_capacity_seconds'], 90)
+        self.assertEqual(run.call_args.kwargs['history_capacity_backlog_slots'], 150)
         self.assertEqual(run.call_args.kwargs['history_rpc_read_timeout_ms'], 15000)
         self.assertEqual(run.call_args.kwargs['history_parallel_pages'], 8)
         self.assertEqual(run.call_args.kwargs['history_archive_max_bytes'], 150994944)
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(json.loads(output.call_args.args[0]), report)
+
+    def test_capacity_verifies_beyond_the_minimum_without_counting_post_window_pages(self):
+        initial, during, later = (
+            {'snapshot': {'block': {'number_or_slot': slot}, 'writer_epoch': 1, 'canonical_epoch': 1}}
+            for slot in (100, 130, 150)
+        )
+        dataset = {'genesis_hash': process.GENESIS}
+        queue = dict(enabled=True, history_independent=True, historical_accounts_complete=False,
+                     revoked=False, dataset=dataset, dataset_hash='dataset', canonical_revision=1,
+                     records=0, head={'slot': 100}, limits={'page_slots': 128})
+        opening = dict(archive_enabled=True, queue=queue, runtime_error='', archive_error='',
+                       max_worker_share=0.15)
+
+        def observed(head, frontier, records, gaps=()):
+            return dict(opening, queue=dict(
+                queue, head={'slot': head}, records=records, archived_records=records,
+                jobs=[{'next': frontier}], covered_ranges=[{'from': 100, 'to': frontier - 1}, *gaps],
+                source_status='PUBLIC_FINALIZED_TRANSACTIONS_ONLY', last_error='',
+            ))
+
+        first = observed(130, 101, 1)
+        final = observed(150, 127, 4, [{'from': 140, 'to': 142}])
+        pages = [{'from': first, 'to': end} for first, end in ((100, 100), (101, 110), (111, 126), (127, 128))]
+
+        def read(url, _token, _body=None):
+            if url.endswith('/history-status'):
+                return {'http_status': 200, 'body': next(samples)}
+            self.assertFalse(url.endswith('/127/128'), 'page after the sampled frontier')
+            return {'http_status': 200, 'body': {'manifest': {}}}
+
+        def manifests(_root, _queue, _start, count):
+            return [(None, b'', page) for page in pages[:count]]
+
+        def verify(_root, _url, _receipt, _queue, _start, count, _endpoint):
+            return pages[:count]
+
+        samples = iter((opening, first, final))
+        with (
+            patch.object(process, 'read_http', side_effect=read),
+            patch.object(process, 'archive_prefix', side_effect=manifests),
+            patch.object(process, 'verify_archived_pages', side_effect=verify),
+            patch.object(process.time, 'monotonic', side_effect=[0] * 5 + [30] * 10),
+            patch.object(process.time, 'sleep'),
+        ):
+            _, report = process.observe_live_history(
+                'parser', 'token', initial, MagicMock(side_effect=[during, later]),
+                Path('/archive'), 'archive', 1, 'witness', capacity_seconds=30,
+            )
+        self.assertTrue(report['passed'])
+        self.assertEqual(report['verified_pages'], pages[:3])
+        self.assertEqual(report['capacity']['verified_contiguous_slots'], 26)
+
+    def test_capacity_window_starts_when_the_intentionally_paused_worker_is_resumed(self):
+        initial, during, later = (
+            {'snapshot': {'block': {'number_or_slot': slot}, 'writer_epoch': 1, 'canonical_epoch': 1}}
+            for slot in (100, 110, 125)
+        )
+        queue = dict(enabled=True, history_independent=True, historical_accounts_complete=False,
+                     revoked=False, dataset={'genesis_hash': process.GENESIS}, dataset_hash='dataset',
+                     canonical_revision=1, records=0, archived_records=0, paused=False, head={'slot': 100},
+                     jobs=[{'next': 100}], covered_ranges=[], source_status='PUBLIC_FINALIZED_TRANSACTIONS_ONLY',
+                     last_error='')
+        samples = iter([queue, dict(queue, paused=True), dict(queue, paused=True, head={'slot': 110}),
+                        dict(queue, paused=True, head={'slot': 120}), dict(queue, head={'slot': 120}),
+                        dict(queue, head={'slot': 125})])
+        clock = 0
+        controls = []
+
+        def read(_url, _token, body=None):
+            if body is not None:
+                controls.append((clock, body['paused']))
+            return {'http_status': 200, 'body': dict(
+                archive_enabled=True, queue=next(samples), runtime_error='', archive_error='', max_worker_share=0.15,
+            )}
+
+        def sleep(seconds):
+            nonlocal clock
+            self.assertEqual(seconds, 1)
+            clock = 20 if clock == 0 else 50
+
+        with (
+            patch.object(process, 'read_http', side_effect=read),
+            patch.object(process.time, 'monotonic', side_effect=lambda: clock),
+            patch.object(process.time, 'sleep', side_effect=sleep),
+        ):
+            _, report = process.observe_live_history(
+                'parser', 'token', initial, MagicMock(side_effect=[during, later]),
+                Path('/archive'), 'archive', 1, 'witness', capacity_seconds=30, capacity_backlog_slots=20,
+            )
+        self.assertEqual(controls, [(0, True), (20, False)])
+        self.assertEqual(report['capacity']['initial_backlog_slots'], 20)
+        self.assertEqual(report['capacity']['elapsed_seconds'], 30)
+        self.assertEqual(report['capacity']['head_slots_advanced'], 5)
+        self.assertEqual(report['capacity']['reason'], 'COMMITTED_RATE_NOT_ABOVE_HEAD')
 
     def test_archive_requires_conditional_authenticated_writes_with_the_exact_page_digest(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -308,6 +404,23 @@ class LiveHistoryTests(unittest.TestCase):
                 self.assertEqual(exchange('PUT', data, **conditional)[0], 201)
                 self.assertEqual(exchange('PUT', data, **conditional)[0], 412)
                 self.assertEqual(exchange('GET', **auth), (200, data))
+
+    def test_archive_enforces_its_configured_total_byte_quota(self):
+        data = b'{}'
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            with history.serve_archive(Path(directory), 'archive-key', max_bytes=len(data)) as endpoint:
+                address = urlsplit(endpoint)
+                headers = {'Authorization': 'Bearer archive-key', 'If-None-Match': '*'}
+                for name, status in (('page', 201), ('manifest', 507)):
+                    conn = HTTPConnection(address.hostname, address.port, timeout=3)
+                    try:
+                        conn.request('PUT', f'/solana-history/v1/{digest}/{name}.json', data, headers)
+                        reply = conn.getresponse()
+                        self.assertEqual(reply.status, status)
+                        reply.read()
+                    finally:
+                        conn.close()
 
     def test_independent_witness_binds_slots_block_identity_and_signature_order(self):
         block = {'blockhash': 'block', 'previousBlockhash': 'parent', 'parentSlot': 98}

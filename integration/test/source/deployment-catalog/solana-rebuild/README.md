@@ -92,7 +92,11 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 配置多个可用历史 RPC 时，批内各页轮流选择首个来源，每页分别保留来源一致性和失败切换。可用 `--history-rpc-read-timeout-ms 15000` 为本次验收设置每页含备用源的总读取期限，报告核对 Parser 生效的 `rpc_read_timeout_ms`。在线报价与归档期限仍由各自配置约束。
 
-加入 `--history-capacity-seconds 90` 可观察持续积压下的补扫速率。窗口从历史连续水位落后于 finalized 且没有预先完成的离散覆盖时开始，支持 30–300 秒。报告从同一起止采样扣除初始水位和覆盖，分别给出 finalized 推进速率、连续持久化速率和独立核对后的速率。`--history-pages` 限定独立核对的连续归档页数，报告因此给出保守的已核验速率。只有完整窗口保持积压、finalized 继续推进且已核验速率更高时，才输出预计清空剩余积压的时间并通过容量门槛。容量不足时仍输出观测报告，退出码为 1。
+加入 `--history-capacity-seconds 90` 可观察持续积压下的补扫速率。窗口从历史连续水位落后于 finalized 且没有预先完成的离散覆盖时开始，支持 30–300 秒。可加 `--history-capacity-backlog-slots 150`，先通过 Parser 的历史控制接口暂停补扫，在线水位继续推进。达到所设的最小积压后恢复补扫并开始计时。初始积压范围为 1–1,000 槽，达到门槛前最多等待 300 秒，等待时间不计入容量窗口。
+
+容量模式把 `--history-pages` 作为通过验收所需的最少归档页数。采样结束后，从最早槽位独立核对 Parser 已返回归档回执、且未超过结束时持久化水位的连续页。临时 HTTP 对象服务的总配额为 8 GiB，报告通过 `archive_object_max_bytes` 给出实际配额。`archive_max_bytes` 仍是 Parser 的本地配额。普通归档联验的对象服务配额为 256 MiB。
+
+报告从同一起止采样扣除初始水位和覆盖，分别给出 finalized 推进、连续持久化和独立核对后的速率。只有完整窗口保持积压、finalized 继续推进且已核验速率更高时，才输出预计清空剩余积压的时间并通过容量门槛。容量不足时仍输出观测报告，退出码为 1。
 
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 

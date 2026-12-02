@@ -30,7 +30,9 @@ import urllib.request
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
 from r01_public_catalog_solana_bank import CATALOG, parse_pool, rpc_read, run_native
-from solana_finalized_history import archive_prefix, read_witness_record, serve_archive, verify_archived_pages
+from solana_finalized_history import (
+    ARCHIVE_BYTES, CAPACITY_ARCHIVE_BYTES, archive_prefix, read_witness_record, serve_archive, verify_archived_pages,
+)
 
 CLMM_WINDOWS=('full-captured','nearest-three')
 CHAIN='solana:mainnet-beta'
@@ -813,36 +815,47 @@ def history_capacity(start, end, verified_pages, start_slot, seconds, continuous
 
 
 def observe_live_history(parser_url, token, initial, qualified, archive_root, archive_url,
-                         minimum_pages, witness_endpoint, capacity_seconds=None):
+                         minimum_pages, witness_endpoint, capacity_seconds=None, *, capacity_backlog_slots=None):
     path = f'{parser_url}/internal/chains/{CHAIN}'
 
-    def history_read(suffix, *, allow_missing=False):
+    def history_read(suffix, *, allow_missing=False, body=None):
         deadline = time.monotonic() + 10
         while True:
-            response = read_http(path + suffix, token)
-            body = response.get('body') or {}
-            busy = (body.get('error') == 'HISTORY_OWNER_BUSY'
-                    or (body.get('queue') is None and body.get('runtime_error') == 'HISTORY_OWNER_BUSY'))
+            response = read_http(path + suffix, token, body)
+            result = response.get('body') or {}
+            busy = (result.get('error') == 'HISTORY_OWNER_BUSY'
+                    or (result.get('queue') is None and result.get('runtime_error') == 'HISTORY_OWNER_BUSY'))
             if not busy:
                 if (allow_missing and response['http_status'] == 404
-                        and body.get('error') == 'HISTORY_ARCHIVE_NOT_FOUND'):
+                        and result.get('error') == 'HISTORY_ARCHIVE_NOT_FOUND'):
                     return None
-                require(response['http_status'] == 200, f'live-history-read:{suffix}:{body.get("error")}')
-                return body
+                require(response['http_status'] == 200, f'live-history-read:{suffix}:{result.get("error")}')
+                return result
             require(time.monotonic() < deadline, 'live-history-owner-busy-deadline')
             time.sleep(0.1)
 
-    def status():
-        runtime = history_read('/history-status')
+    def status(*, pause=None):
+        runtime = history_read('/history-status', body=None if pause is None else {'paused': pause})
         queue = runtime['queue']
         require(queue is not None and runtime['archive_enabled'] and queue['enabled'] and queue['history_independent']
                 and queue['historical_accounts_complete'] is False,
                 f'live-history-queue-ineligible:{runtime["runtime_error"]}')
+        if pause is not None:
+            require(queue['paused'] is pause, 'live-history-worker-pause-mismatch')
         return runtime, queue
 
     def receipt_for(queue, first, last):
         suffix = f'{queue["dataset_hash"]}/{queue["canonical_revision"]}/{first}/{last}'
         return history_read(f'/history-archive/{suffix}', allow_missing=True)
+
+    def receipt_prefix(queue, frontier, maximum):
+        prefix = archive_prefix(archive_root, queue, start, min(maximum, queue['archived_records']))
+        count = 0
+        for _, _, manifest in prefix:
+            if manifest['to'] >= frontier or receipt_for(queue, manifest['from'], manifest['to']) is None:
+                break
+            count += 1
+        return count
 
     initial_ref = initial['snapshot']
     start = initial_ref['block']['number_or_slot']
@@ -850,12 +863,14 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
     require(not opening['revoked'] and opening['records'] == 0 and opening['head']['slot'] == start
             and opening['dataset']['genesis_hash'] == GENESIS, 'live-history-opening-anchor')
     started = time.monotonic()
+    if capacity_backlog_slots is not None:
+        status(pause=True)
     during = qualified(after=initial_ref)
     require(during['snapshot']['writer_epoch'] == initial_ref['writer_epoch']
             and during['snapshot']['canonical_epoch'] == initial_ref['canonical_epoch'],
             'live-history-online-fence')
     observations = []
-    deadline = started + 180
+    deadline = started + (300 if capacity_backlog_slots is not None else 180)
     capacity_start = None
     continuously_backlogged = True
     previous_head = start
@@ -872,7 +887,10 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
         elapsed = time.monotonic() - started
         capacity_end = (elapsed, head, frontier)
         if capacity_seconds is not None:
-            if capacity_start is None and frontier < head and covered == frontier - start:
+            if (capacity_start is None and not queue['revoked'] and started + elapsed < deadline
+                    and head - frontier >= (capacity_backlog_slots or 1) and covered == frontier - start):
+                if capacity_backlog_slots is not None:
+                    status(pause=False)
                 capacity_start = capacity_end
                 deadline = started + elapsed + capacity_seconds
             elif capacity_start is not None:
@@ -880,12 +898,13 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                 # the previous head still left work ahead of the new prefix.
                 continuously_backlogged &= frontier < previous_head
             previous_head = head
-        prefix = archive_prefix(archive_root, queue, start, minimum_pages)
-        archived_prefix = 0
-        for _, _, manifest in prefix[:queue['archived_records']]:
-            if receipt_for(queue, manifest['from'], manifest['to']) is None:
-                break
-            archived_prefix += 1
+        if capacity_seconds is None:
+            archived_prefix = receipt_prefix(queue, frontier, minimum_pages)
+        elif queue['revoked'] or started + elapsed >= deadline:
+            # Only use pages within the frontier sampled for the rate calculation.
+            archived_prefix = receipt_prefix(queue, frontier, queue['archived_records'])
+        else:
+            archived_prefix = None
         sample = {'head': head, 'next_slot': next_slot, 'pages': queue['records'],
                   'next_contiguous_slot': frontier,
                   'archived_pages': queue['archived_records'], 'source_status': queue['source_status'],
@@ -899,6 +918,8 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                 or started + elapsed >= deadline):
             break
         time.sleep(1)
+    if capacity_backlog_slots is not None and capacity_start is None and not queue['revoked']:
+        status(pause=False)
     later = None
     quote_error = 'live-history-online-revoked' if queue['revoked'] else None
     if quote_error is None:
@@ -923,7 +944,9 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
     capacity = None if capacity_seconds is None else history_capacity(
         capacity_start, capacity_end, pages, start, capacity_seconds, continuously_backlogged,
     )
-    return later or during, {'passed': (archived_prefix == minimum_pages and quote_error is None
+    if capacity_backlog_slots is not None:
+        capacity['requested_initial_backlog_slots'] = capacity_backlog_slots
+    return later or during, {'passed': (archived_prefix >= minimum_pages and quote_error is None
                                       and (capacity is None or capacity['passed'])),
                    'requested_pages': minimum_pages, 'quote_error': quote_error,
                    'parallel_pages': runtime.get('parallel_pages', 1),
@@ -945,13 +968,16 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None,
                    history_pages=0, history_endpoints=(), history_parallel_pages=1,
                    history_capacity_seconds=None, history_rpc_read_timeout_ms=None,
-                   history_archive_max_bytes=None):
+                   history_archive_max_bytes=None, history_capacity_backlog_slots=None):
     require(history_parallel_pages == 1 or (history_pages and 2 <= history_parallel_pages <= 8),
             'live-history-parallel-pages-requires-history')
     require(history_archive_max_bytes is None or (history_pages and 1 <= history_archive_max_bytes <= (4 << 30)),
             'live-history-archive-bytes-requires-history-and-valid-budget')
     require(history_capacity_seconds is None or (history_pages and 30 <= history_capacity_seconds <= 300),
             'live-history-capacity-requires-history-and-bounded-window')
+    require(history_capacity_backlog_slots is None or (history_capacity_seconds is not None
+            and 1 <= history_capacity_backlog_slots <= 1000),
+            'live-history-backlog-requires-capacity-and-bounded-slots')
     require(history_rpc_read_timeout_ms is None or (history_pages and 1 <= history_rpc_read_timeout_ms <= 15000),
             'live-history-rpc-read-timeout-requires-history-and-bounded-timeout')
     if verify_rpc_failover:
@@ -999,7 +1025,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         configs['parser']['journal']['poll_interval_ms'] = 30000
         if history_pages:
             archive_root = root / 'history-objects'
-            archive_url = stack.enter_context(serve_archive(archive_root, token))
+            object_max_bytes = CAPACITY_ARCHIVE_BYTES if history_capacity_seconds is not None else ARCHIVE_BYTES
+            archive_url = stack.enter_context(serve_archive(archive_root, token, max_bytes=object_max_bytes))
             configs['parser']['history'].update(enabled=True, solana_archive_offload=True)
             if history_parallel_pages > 1:
                 configs['parser']['history']['solana_parallel_pages'] = history_parallel_pages
@@ -1096,7 +1123,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             latest, result['history_backfill'] = observe_live_history(
                 f'http://127.0.0.1:{parser_port}', token, result, qualified,
                 archive_root, archive_url, history_pages, witness_endpoint, history_capacity_seconds,
+                capacity_backlog_slots=history_capacity_backlog_slots,
             )
+            result['history_backfill']['archive_object_max_bytes'] = object_max_bytes
             require(result['history_backfill']['parallel_pages'] == history_parallel_pages,
                     'live-history-parallel-pages-mismatch')
             require(history_rpc_read_timeout_ms is None
@@ -1184,7 +1213,7 @@ def main():
     live.set_defaults(refresh_count=0)
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
     live.add_argument('--history-pages', type=int, choices=range(1, 9), metavar='1..8', default=0,
-                      help='observe finalized history catch-up and independently verify archived pages')
+                      help='minimum independently verified archived pages (exact target without a capacity window)')
     live.add_argument('--history-endpoint', action='append', default=[],
                       help='finalized history-only RPC, repeat in failover order')
     live.add_argument('--history-parallel-pages', type=int, choices=range(1, 9), default=1,
@@ -1193,6 +1222,8 @@ def main():
                       help='set the local byte quota for Solana history pages and archive receipts')
     live.add_argument('--history-capacity-seconds', type=int, choices=range(30, 301), metavar='30..300',
                       help='require independently verified backlog clearance faster than the finalized head')
+    live.add_argument('--history-capacity-backlog-slots', type=int, choices=range(1, 1001), metavar='1..1000',
+                      help='pause historical replay until at least this many finalized slots are pending')
     live.add_argument('--history-rpc-read-timeout-ms', type=int, metavar='1..15000',
                       help='set the total RPC deadline for each historical page and its fallbacks')
     live.add_argument('--advanced-clmm', action='store_true',
@@ -1232,6 +1263,8 @@ def main():
                 live.error('--history-archive-max-bytes must be between 1 and 4294967296')
         if args.history_capacity_seconds is not None and not args.history_pages:
             live.error('--history-capacity-seconds requires --history-pages')
+        if args.history_capacity_backlog_slots is not None and args.history_capacity_seconds is None:
+            live.error('--history-capacity-backlog-slots requires --history-capacity-seconds')
         if args.history_rpc_read_timeout_ms is not None:
             if not args.history_pages:
                 live.error('--history-rpc-read-timeout-ms requires --history-pages')
@@ -1252,6 +1285,7 @@ def main():
                                     history_endpoints=args.history_endpoint,
                                     history_parallel_pages=args.history_parallel_pages,
                                     history_capacity_seconds=args.history_capacity_seconds,
+                                    history_capacity_backlog_slots=args.history_capacity_backlog_slots,
                                     history_rpc_read_timeout_ms=args.history_rpc_read_timeout_ms,
                                     history_archive_max_bytes=args.history_archive_max_bytes,
                                     source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
