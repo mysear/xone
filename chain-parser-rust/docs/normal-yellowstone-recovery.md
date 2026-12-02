@@ -127,11 +127,15 @@ limit are checked separately. Archive restore uses the same response limits.
 The opening and closing checks each verify the genesis hash, finalized slot,
 and bound block header. Within one concurrently leased batch, pages on the
 same endpoint with the same genesis and bound head share a successful
-opening read. Every page retains its opening receipts and charges them to
-its own decoded-response budget. The worker waits for the opening check
-before using the enumeration and runs a fresh closing check after reading
-the evidence for each page. The exact enumeration of a shortened range and
-its successor lookup can overlap.
+opening read. The worker waits for the opening check before using the
+enumeration. After collecting a page's evidence, it can join a pending
+same-source closing check during a 5 ms collection window. The window
+closes before the first RPC is sent. A later page starts a new closing
+check even if the previous one is still in flight. Each page retains all
+six head receipts and charges them to its own decoded-response budget.
+Internal status counts the closing rounds avoided as
+`shared_closing_head_reads`. The exact enumeration of a shortened range
+and its successor lookup can overlap.
 The page keeps the same receipt order for replay, and a changed bound head
 or parent invalidates the page.
 

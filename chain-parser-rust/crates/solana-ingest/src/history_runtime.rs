@@ -23,6 +23,7 @@ use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
+const CLOSING_HEAD_COLLECTION_TIME: Duration = Duration::from_millis(5);
 const RESTORE_MAX_PAGES: usize = 8;
 const RESTORE_MAX_BYTES: usize = 64 << 20;
 const RESTORE_PARALLEL_READS: usize = 4;
@@ -863,8 +864,8 @@ struct PublicSource {
 
 type HeadEvidence = ([RpcReceipt; 3], u64);
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct OpeningKey {
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HeadReadKey {
     source: String,
     genesis: String,
     slot: u64,
@@ -873,14 +874,36 @@ struct OpeningKey {
     timestamp_ms: u64,
 }
 
-#[derive(Default)]
-struct BatchOpenings {
-    entries: Mutex<BTreeMap<OpeningKey, Arc<OnceCell<HeadEvidence>>>>,
+#[derive(Clone, Copy)]
+enum HeadReadPhase {
+    Opening,
+    Closing,
 }
 
-impl BatchOpenings {
-    async fn read(&self, source: &PublicSource, claim: &HistoryClaim) -> Result<HeadEvidence> {
-        let key = OpeningKey {
+type HeadReadEntries = Mutex<BTreeMap<HeadReadKey, Arc<OnceCell<HeadEvidence>>>>;
+
+struct BatchHeads<'a> {
+    opening: HeadReadEntries,
+    pending_closing: HeadReadEntries,
+    shared_closes: &'a AtomicU64,
+}
+
+impl<'a> BatchHeads<'a> {
+    fn new(shared_closes: &'a AtomicU64) -> Self {
+        Self {
+            opening: Mutex::default(),
+            pending_closing: Mutex::default(),
+            shared_closes,
+        }
+    }
+
+    async fn read(
+        &self,
+        source: &PublicSource,
+        claim: &HistoryClaim,
+        phase: HeadReadPhase,
+    ) -> Result<HeadEvidence> {
+        let key = HeadReadKey {
             source: source.source.fingerprint.clone(),
             genesis: claim.dataset.genesis_hash.clone(),
             slot: claim.head.slot,
@@ -888,16 +911,31 @@ impl BatchOpenings {
             parent_hash: claim.head.parent_hash.clone(),
             timestamp_ms: claim.head.timestamp_ms,
         };
-        let entry = self
-            .entries
+        let entries = match phase {
+            HeadReadPhase::Opening => &self.opening,
+            HeadReadPhase::Closing => &self.pending_closing,
+        };
+        let entry = entries
             .lock()
             .map_err(|_| err("HISTORY_WORKER_LOCK"))?
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .clone();
         let mut charged = false;
         let evidence = entry
             .get_or_try_init(|| async {
+                if matches!(phase, HeadReadPhase::Closing) {
+                    tokio::time::sleep(CLOSING_HEAD_COLLECTION_TIME).await;
+                    // New pages may join only before the RPC starts. A page
+                    // reaching this point later needs a new source observation.
+                    let mut pending = entries.lock().map_err(|_| err("HISTORY_WORKER_LOCK"))?;
+                    if pending
+                        .get(&key)
+                        .is_some_and(|read| Arc::ptr_eq(read, &entry))
+                    {
+                        pending.remove(&key);
+                    }
+                }
                 charged = true;
                 source.head_receipts(claim).await
             })
@@ -908,6 +946,9 @@ impl BatchOpenings {
             for receipt in &evidence.0 {
                 source.charge(request_bytes(&receipt.params)? + receipt.response.len())?;
             }
+            if matches!(phase, HeadReadPhase::Closing) {
+                self.shared_closes.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(evidence.clone())
     }
@@ -917,6 +958,115 @@ fn request_bytes(params: &Value) -> Result<usize> {
     serde_json::to_vec(params)
         .map(|bytes| bytes.len())
         .map_err(|_| err("HISTORY_ENCODING"))
+}
+
+#[tokio::test]
+async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
+    use axum::{routing::post, Json, Router};
+    use tokio::sync::Semaphore;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hash = bs58::encode([1u8; 32]).into_string();
+    let parent_hash = bs58::encode([2u8; 32]).into_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (first_sent, mut first_seen) = watch::channel(false);
+    let serve = {
+        let hash = hash.clone();
+        let parent_hash = parent_hash.clone();
+        let calls = calls.clone();
+        let release = release.clone();
+        move |Json(body): Json<Value>| {
+            let (hash, parent_hash, calls, release, first_sent) = (
+                hash.clone(),
+                parent_hash.clone(),
+                calls.clone(),
+                release.clone(),
+                first_sent.clone(),
+            );
+            async move {
+                let value = match body["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!("genesis"),
+                    "getSlot" => json!(100),
+                    "getBlock" => {
+                        let blockhash = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            first_sent.send_replace(true);
+                            release.acquire().await.unwrap().forget();
+                            hash
+                        } else {
+                            bs58::encode([3u8; 32]).into_string()
+                        };
+                        json!({"blockhash":blockhash,"parentSlot":99,"previousBlockhash":parent_hash,"blockTime":1})
+                    }
+                    _ => unreachable!(),
+                };
+                Json(json!({"jsonrpc":"2.0","id":1,"result":value}))
+            }
+        }
+    };
+    let app = Router::new().route("/", post(serve));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let claim = HistoryClaim {
+        id: "test".into(),
+        epoch: "epoch".into(),
+        session: 0,
+        attempt: 1,
+        lease_until_ms: 0,
+        dataset: HistoryDataset {
+            chain_key: "solana:localnet".into(),
+            genesis_hash: "genesis".into(),
+            scope_hash: "scope".into(),
+            decoder_hash: "decoder".into(),
+            source_fingerprint: "source".into(),
+        },
+        canonical_revision: 1,
+        from: 1,
+        to: 1,
+        head: HistoryHead {
+            slot: 100,
+            hash,
+            parent_hash,
+            timestamp_ms: 1000,
+        },
+        last_rpc_source_fingerprint: None,
+    };
+    let source = || PublicSource {
+        http: reqwest::Client::new(),
+        source: HistorySource {
+            url: url.clone(),
+            fingerprint: "source".into(),
+            retry_at: Arc::default(),
+        },
+        limits: HistoryLimits::default(),
+        remaining: Arc::new(AtomicUsize::new(4096)),
+    };
+    let (first, sibling, late) = (source(), source(), source());
+    let shared = AtomicU64::default();
+    let heads = BatchHeads::new(&shared);
+    let phase = HeadReadPhase::Closing;
+    let (one, two, three) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            heads.read(&first, &claim, phase),
+            heads.read(&sibling, &claim, phase),
+            async {
+                first_seen.wait_for(|sent| *sent).await.unwrap();
+                let result = heads.read(&late, &claim, phase).await;
+                release.add_permits(1);
+                result
+            },
+        )
+    })
+    .await
+    .expect("a late page must start its own head read while the first is held");
+    assert_eq!(one.unwrap().0[2].response, two.unwrap().0[2].response);
+    assert_eq!(three.unwrap_err().0, "HISTORY_CANONICAL_HEAD_CHANGED");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(shared.load(Ordering::Relaxed), 1);
+    let charged = first.remaining.load(Ordering::Relaxed);
+    assert!(charged < 4096);
+    assert_eq!(sibling.remaining.load(Ordering::Relaxed), charged);
+    server.abort();
 }
 
 #[tokio::test]
@@ -1105,6 +1255,18 @@ impl PublicSource {
         Ok(([genesis, finalized, block], parent))
     }
 
+    async fn check_head(
+        &self,
+        claim: &HistoryClaim,
+        heads: Option<&BatchHeads<'_>>,
+        phase: HeadReadPhase,
+    ) -> Result<HeadEvidence> {
+        match heads {
+            Some(heads) => heads.read(self, claim, phase).await,
+            None => self.head_receipts(claim).await,
+        }
+    }
+
     async fn header_receipt(&self, slot: u64) -> Result<RpcReceipt> {
         self.receipt(
             "getBlock",
@@ -1217,17 +1379,12 @@ impl PublicSource {
         self,
         c: &HistoryClaim,
         deadline: tokio::time::Instant,
-        openings: Option<&BatchOpenings>,
+        heads: Option<&BatchHeads<'_>>,
     ) -> Result<HistoryPage> {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
         let ((mut opening, head_parent), initial_listing) = {
-            let mut head = std::pin::pin!(async {
-                match openings {
-                    Some(openings) => openings.read(&self, c).await,
-                    None => self.head_receipts(c).await,
-                }
-            });
+            let mut head = std::pin::pin!(self.check_head(c, heads, HeadReadPhase::Opening));
             let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
             // Hold the listing until the pinned head has passed verification.
             tokio::select! {
@@ -1387,7 +1544,8 @@ impl PublicSource {
                 return Err(err("HISTORY_COVERAGE_UNKNOWN"));
             }
             page.skipped = skipped_ranges(c.from, page.to, retained);
-            let (mut closing, closing_parent) = self.head_receipts(c).await?;
+            let (mut closing, closing_parent) =
+                self.check_head(c, heads, HeadReadPhase::Closing).await?;
             if head_parent != closing_parent {
                 return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
             }
@@ -1677,6 +1835,7 @@ struct HistoryWorker {
     share: f64,
     parallel_pages: u8,
     status: Mutex<LastHistoryTurn>,
+    shared_closing_head_reads: AtomicU64,
     control: watch::Sender<u64>,
 }
 
@@ -1687,6 +1846,7 @@ pub struct HistoryRuntimeStatus {
     pub solana_dedicated_rpc_pacing: bool,
     pub parallel_pages: u8,
     pub replay_parallel_pages: u8,
+    pub shared_closing_head_reads: u64,
     pub rpc_read_timeout_ms: u64,
     pub closed: bool,
     pub last_work_ms: u64,
@@ -1858,6 +2018,7 @@ impl HistoryRuntime {
                         share: scheduler.share / chains as f64,
                         parallel_pages: pages as u8,
                         status: Mutex::default(),
+                        shared_closing_head_reads: AtomicU64::default(),
                         control: watch::channel(0).0,
                     },
                 )
@@ -1914,6 +2075,7 @@ impl HistoryRuntime {
             solana_dedicated_rpc_pacing: self.dedicated_rpc_pacing,
             parallel_pages: worker.parallel_pages,
             replay_parallel_pages: s.replay_parallel_pages.unwrap_or(worker.parallel_pages),
+            shared_closing_head_reads: worker.shared_closing_head_reads.load(Ordering::Relaxed),
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
             last_work_ms: s.work_ms,
@@ -2025,12 +2187,12 @@ impl HistoryRuntime {
         claim: &HistoryClaim,
         preferred: Option<&str>,
         deadline: tokio::time::Instant,
-        openings: Option<&BatchOpenings>,
+        heads: Option<&BatchHeads<'_>>,
     ) -> Result<HistoryRead> {
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         match self
             .try_sources(key, preferred, deadline, &remaining, |source, end| {
-                source.fetch(claim, end, openings)
+                source.fetch(claim, end, heads)
             })
             .await
         {
@@ -2470,8 +2632,9 @@ impl HistoryRuntime {
         // Single-page turns leave their page for the next turn, where its
         // upload can overlap the next history read.
         let archive = archive.filter(|_| claims.len() > 1);
-        let openings = (claims.len() > 1).then(BatchOpenings::default);
-        let openings = openings.as_ref();
+        let heads = (claims.len() > 1)
+            .then(|| BatchHeads::new(&self.workers[key].shared_closing_head_reads));
+        let heads = heads.as_ref();
         let reads = claims.into_iter().map(|claim| {
             let preferred = sources.next();
             async move {
@@ -2480,7 +2643,7 @@ impl HistoryRuntime {
                         key,
                         &claim,
                         preferred,
-                        openings,
+                        heads,
                         &mut stop.clone(),
                         &mut changes.clone(),
                     )
@@ -2530,7 +2693,7 @@ impl HistoryRuntime {
         key: &str,
         claim: &HistoryClaim,
         preferred: Option<&str>,
-        openings: Option<&BatchOpenings>,
+        heads: Option<&BatchHeads<'_>>,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<Option<FetchedHistory>> {
@@ -2541,7 +2704,7 @@ impl HistoryRuntime {
             biased;
             _ = stop.changed() => return Ok(None),
             _ = changes.changed() => return Ok(None),
-            result = self.read_history(key, claim, preferred, deadline, openings) => result,
+            result = self.read_history(key, claim, preferred, deadline, heads) => result,
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(err("HISTORY_SOURCE_DEADLINE"));

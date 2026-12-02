@@ -90,6 +90,8 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 `--history-parallel-pages` 接受 1–32，默认 1，控制每轮同时读取的历史窗口数和并行上传的已落盘归档数。报告的 `parallel_pages` 是配置上限，每次观察的 `replay_parallel_pages` 是回补读取当前上限，`running_pages` 是已领取的在途页数。回补在多页同时超时或限流时收缩，连续两批按当前上限成功提交后增加一页。队列按本地限额预留每页及边界的空间，默认 64 MiB 至多容纳三个完整预留。测试 16 页时可用 `--history-archive-max-bytes 335544320` 给批次及边界预留空间，最终值由报告的 `archive_max_bytes` 核对。持久化按槽位顺序复核相邻边界，每份归档通过读回验证并写入回执后才释放本地页。
 
+`shared_closing_head_reads` 是当前 Parser 进程在该链上累计复用的关闭检查轮数，每复用一次节省一轮三次 RPC。只有在请求发出前完成取证且绑定同一来源和锚点的页才能共享。
+
 配置多个可用历史 RPC 时，批内各页轮流选择首个来源，每页分别保留来源一致性和失败切换。可用 `--history-rpc-read-timeout-ms 15000` 为本次验收设置每页含备用源的总读取期限，报告核对 Parser 生效的 `rpc_read_timeout_ms`。在线报价与归档期限仍由各自配置约束。
 
 使用有独立资源配额、主机名与在线源不同的历史 RPC 时，可加 `--history-dedicated-rpc-pacing`。此模式同时要求 `--history-endpoint`。补扫中本地队列、处理工作和归档仍计入 worker 预算，等待读取历史 RPC 的时间可抵扣当轮工作所需的冷却。`dedicated_rpc_pacing` 和采样中的 `last_work_ms`、`last_turn_elapsed_ms`、`cooldown_ms` 记录实际生效的调度。

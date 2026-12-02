@@ -2560,6 +2560,7 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
     assert_eq!(complete["queue"]["covered_ranges"][0]["to"], 17);
     assert_eq!(complete["queue"]["missing_ranges"][0]["from"], 18);
     let calls = source.calls.lock().unwrap().clone();
+    let shared = complete["shared_closing_head_reads"].as_u64().unwrap() as usize;
     for method in ["getGenesisHash", "getSlot", "getBlock"] {
         let count = calls
             .iter()
@@ -2570,8 +2571,10 @@ async fn larger_history_batch_obeys_local_quota_and_commits_in_slot_order() {
                             && call["params"][1]["transactionDetails"] == "none"))
             })
             .count();
-        // Two seed checks, one shared opening, and sixteen closes.
-        assert_eq!(count, 19, "{method} anchor reads");
+        // The held first page must use a fresh close after its siblings.
+        assert!(count >= 5, "{method} anchor reads");
+        // Two seed checks, one shared opening, and sixteen logical closes.
+        assert_eq!(count + shared, 19, "{method} anchor reads");
     }
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
@@ -2919,14 +2922,19 @@ async fn parallel_history_pages_use_distinct_available_sources_and_can_fall_back
                 .filter(|request| request["method"] == "getGenesisHash")
                 .count()
         };
+        let shared = status["shared_closing_head_reads"].as_u64().unwrap() as usize;
         let last_url = if backup_mode == 49 {
             assert_eq!(page_starts(&primary), [2]);
+            assert_eq!(shared, 0);
             assert_eq!(genesis_reads(&primary), 4);
             assert_eq!(genesis_reads(&backup), 2);
             &backup_url
         } else {
             assert_eq!(page_starts(&primary), [2, 3]);
-            assert_eq!(genesis_reads(&primary), 5);
+            // Both pages can share the close once the backup retries on
+            // the primary. Each source still supplies its own receipts.
+            assert!(shared <= 1);
+            assert_eq!(genesis_reads(&primary) + shared, 5);
             assert_eq!(genesis_reads(&backup), 1);
             &primary_url
         };

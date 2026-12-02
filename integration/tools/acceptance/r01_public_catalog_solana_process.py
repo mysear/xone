@@ -981,6 +981,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                   'archived_prefix_pages': archived_prefix,
                   'running_pages': sum(job.get('phase') == 'Running' for job in queue['jobs']),
                   'replay_parallel_pages': runtime.get('replay_parallel_pages'),
+                  'shared_closing_head_reads': runtime.get('shared_closing_head_reads'),
                   'last_work_ms': runtime.get('last_work_ms'),
                   'last_turn_elapsed_ms': runtime.get('last_turn_elapsed_ms'),
                   'cooldown_ms': runtime.get('cooldown_ms'),
