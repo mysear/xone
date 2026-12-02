@@ -200,11 +200,13 @@ OP Mainnet `160197943` 的固定块回归另用两家来源的封存正文和 42
 
 Ethereum 同一窗口通过信标签名补验。仓库旧检查点依七天规则返回 `PROVENANCE_BEACON_CHECKPOINT_AGE`。独立向 PublicNode、EthStaker 和 Sigma Prime 核对 epoch `493147` 的 finalized 根 `0x920150b0985b8dff3479b1241931307aeb8bd4581af65fcd3de3af89a87a757b` 后，用该根启动临时验收配置。Go 验证由 506 名同步委员会成员参与的聚合签名，得到 slot `15780736` 的执行块 `26540633`。逐个重算 193 个原生执行头，核对窗口起点、报价末块以及签名锚点。离线竞态回归使用同一签名证明和保留序列化字段的头投影，核对采集时效及三个锚点。 [固定签名夹具](chain-parser-go/test/fixtures/native-catalog-replay/ethereum-uniswap-v3-beacon-26540441.json.gz) · [PublicNode 固定槽](https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/headers/15780704)
 
-同日 Arbitrum One `529368807` 的官方 RPC 和 Tenderly 各提供原生区块正文和 10 份回执。dRPC 独立核对同一块的交易索引 `3`、日志索引 `11`，WETH 输入 `58711585181677649`，USDC 输出 `97885554`，均按最小单位计。Go 历史入口及原生证据回放均核对同一笔 Swap。Arbitrum、OP Mainnet 和 Base 的固定块 Go 竞态回归通过。涉及 `529368803` 的连续验收在 finalized 头一次推进 1,223 个高度时超出试验配置的 384 块上限，服务按启动策略换代。Arbitrum 的连续 Swap 和报价联验仍待复验。 [固定块夹具](chain-parser-go/test/fixtures/native-catalog-replay/arbitrum-uniswap-v3-529368807.json.gz)
+同日 Arbitrum One `529368807` 的官方 RPC 和 Tenderly 各提供原生区块正文和 10 份回执。dRPC 独立核对同一块的交易索引 `3`、日志索引 `11`，WETH 输入 `58711585181677649`，USDC 输出 `97885554`，均按最小单位计。Go 历史入口及原生证据回放均核对同一笔 Swap。Arbitrum、OP Mainnet 和 Base 的固定块 Go 竞态回归通过。涉及 `529368803` 的首次连续验收在 finalized 头一次推进 1,223 个高度时超出试验配置的 384 块上限，服务按启动策略换代。 [固定块夹具](chain-parser-go/test/fixtures/native-catalog-replay/arbitrum-uniswap-v3-529368807.json.gz)
 
 同日 Base 主网 `65006610–65006642` 通过 32 个同代提交。Base 官方 RPC 和 Tenderly 核验区块及回执，PublicNode 核对 `65006624` 的 Swap。Tenderly 核对首末各 255 个初始化 tick，末块四份双向 ExactIn、ExactOut 与 Tenderly 和 PublicNode 的 QuoterV2 一致。复验逐个重算 1,794 个原生执行头，连接末块至 RPC 报告的 finalized 头 `65008435`。635 条封存记录重建同一 journal，历史读取和原生证据重放核对同一笔 Swap。优化模式冷回放从发布归档解压后与现场逐字节一致。首次尝试的 finalized 头推进了 2,125 块，触发 384 块尾窗的换代保护，通过轮在验收配置中把尾窗设为 4,096 块。窗口摘要为 `5057bf52bce2419bef467271a96c1745b2df41ac4ec5bc60f59f2a4bc575cc46`。 [归档与复验命令](integration/README.md#base-uniswap-v3-swap-window)
 
 Swap 日志验收可覆盖 256 个连续区块，每次最多读取 64 块。所有分段读取使用同一家来源并与完整 journal 核对，来源切换会重读全窗口。普通和优化模式各 62 项 Python 定向回归通过，覆盖分段边界和来源切换。 [验收入口](integration/tools/acceptance/public_evm_window.py)
+
+Arbitrum One 主网 `529372720–529372753` 通过 33 个同代提交。官方 RPC 与 Tenderly 核验区块和回执，dRPC 核对 `529372738` 的 Swap。首末各核对 256 个初始化 tick，末块四份双向 ExactIn 和 ExactOut 与两家来源的 QuoterV2 一致。逐个重算 1,381 个原生执行头，将末块连接到 RPC 报告的 finalized 头 `529374133`。652 条封存记录从空库重建，历史读回核对同一笔 Swap。发布归档的优化模式冷回放逐字节复现现场报告。前一轮从 `529370026` 同代提交了 168 块后超时，当轮首个独立可见 Swap 位于基线后第 212 块。通过轮使用 4,096 块的验收尾窗及较早出现的成交。窗口摘要为 `65d6fe7a50b679113d703070c60303dbf54dff5f624f4fa954e3d021d19344c3`。 [归档与复验命令](integration/README.md#arbitrum-uniswap-v3-swap-window)
 
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 

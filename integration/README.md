@@ -138,6 +138,10 @@ printf '%s  %s\n' 7b2ba649ea450a1b14ad8c7fb7a8f2f7340c2e732d0bafff8cf59699215d3b
     --replay-directory "$xone_window" --replay-binary "$xone_window/replay-beacon-window"
 ```
 
+<a id="arbitrum-uniswap-v3-swap-window"></a>
+
+Arbitrum 的 Uniswap V3 Swap 窗口 `529372720–529372753` 沿用上述命令，归档换为 `arbitrum-uniswap-v3-finalized-window-529372720.tar.gz`，使用 `--pool-protocol uniswap-v3 --commits 33 --require-swaps`。归档 SHA-256 为 `40459326372b5a0d2adfa494ddf8b6cc97a478dc30c6e89832637cfcd57c9b76`。现场与优化模式冷回放的报告 SHA-256 均为 `ffb298c73fdaf55e733ef046446937870e6b5fb512e9cfd51565bca94fa0621e`。
+
 Base 高度 63,641,334–63,641,410 的归档包含 76 个连续提交、1,490 条 owner 原始记录和 34 条首末池状态核对响应。两端各复核 211 个初始化 tick。复验报告 SHA-256 为 `c917067f00f65958ae8418dd7ba67e722b88a87f49adbee24510137131e31a48`。
 
 ```sh
