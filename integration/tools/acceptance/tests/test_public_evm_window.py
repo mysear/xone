@@ -14,7 +14,8 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (AVALANCHE_RECEIPT_WITNESS, BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS,
-                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, PANCAKE_V3_SWAP_TOPIC, V2_SWAP_TOPIC,
+                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, PANCAKE_V3_SWAP_TOPIC,
+                               UNISWAP_V3_SWAP_TOPIC, UNISWAP_V3_SWAP_WITNESSES, V2_SWAP_TOPIC,
                                FinalizedObservations,
                                NumberedArchiveRPC, avalanche_node_rpc, capture, capture_finalized_ancestry, capture_time_key,
                                check_window_pool, config_for,
@@ -37,7 +38,7 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
-    def test_pancake_v3_swap_witness_checks_signed_deltas_and_fee_words(self):
+    def test_v3_swap_witness_checks_signed_deltas_and_protocol_abi(self):
         pool, token0, token1 = ('0x' + digit * 40 for digit in ('a', 'b', 'c'))
         probe = dict(pool=pool, token0=token0, token1=token1, protocol='pancake-v3')
         target = dict(chain_key='evm:56', public_pool_probe=probe)
@@ -60,10 +61,38 @@ class PublicWindow(unittest.TestCase):
                    transactionIndex='0x1', logIndex='0x2', data='0x' + ''.join(f'{word:064x}' for word in words))
         observed = dict(rpc=BSC_SWAP_WITNESS, logs=[log], chain_id='0x38', first_block=header(initial), last_block=header(last))
         self.assertEqual(verify_swap_witness(target, records, observed)['first_swap'], swap)
+
         words[6] = 2**128
         log['data'] = '0x' + ''.join(f'{word:064x}' for word in words)
         with self.assertRaisesRegex(ValueError, 'PANCAKE_V3_SWAP_WITNESS_ABI'):
             verify_swap_witness(target, records, observed)
+
+        target['chain_key'] = 'evm:8453'
+        probe['protocol'] = 'uniswap-v3'
+        observed.update(rpc=UNISWAP_V3_SWAP_WITNESSES['evm:8453'], chain_id='0x2105')
+        for ref in (initial, traded, last):
+            ref['chain_key'] = 'evm:8453'
+        for row in records[1:]:
+            row['normalized_facts']['decoder_version'] = 'uniswap-v2-v3-swaps/1'
+        swap['event_id'] = f"evm:8453/{traded['hash']}/1/2"
+        log['topics'][0] = UNISWAP_V3_SWAP_TOPIC
+        with self.assertRaisesRegex(ValueError, 'WITNESS_LOG'):
+            verify_swap_witness(target, records, observed)
+        words = words[:5]
+        log['data'] = '0x' + ''.join(f'{word:064x}' for word in words)
+        self.assertEqual(verify_swap_witness(target, records, observed)['first_swap'], swap)
+
+    def test_polygon_witness_keeps_legacy_batch_layout(self):
+        targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']
+        _, current = config_for(targets['polygon'])
+        self.assertTrue(current['uniswap_v3_journal'])
+        self.assertTrue(current['pools'][0]['v3']['tick_read_multicall'])
+        self.assertEqual(state_witness(current)['pools'][0]['v3']['multicall_witness'], 'evm:137')
+        legacy = copy.deepcopy(current)
+        profile = legacy['pools'][0]['v3']
+        profile.pop('tick_read_multicall')
+        profile['tick_read_batch_size'] = 10
+        self.assertEqual(state_witness(legacy)['pools'][0]['v3'], profile)
 
     def test_avalanche_node_mode_uses_bootstrapped_mainnet_node_with_independent_witness(self):
         base = 'http://127.0.0.1:9650'
@@ -219,15 +248,19 @@ class PublicWindow(unittest.TestCase):
         self.assertIsNone(heads.find(target))
         self.assertEqual(heads.successor(target), witness)
 
-    def test_ethereum_successor_can_cover_a_skipped_finalized_height(self):
-        chain = dict(key='evm:1', rpc_urls=[], native_proof=dict(max_lookahead=0))
-        heads = FinalizedObservations(Path('/unused'), chain, {})
-        target = snapshot(block(12, chain['key']), 3)
-        witness = dict(block=block(33, chain['key']), provider_id='provider',
-                       record_sha256='a' * 64, captured_at='2026-12-01T00:00:00Z')
-        heads.finalized[33].append(witness)
-        self.assertIsNone(heads.find(target))
-        self.assertEqual(heads.successor(target), witness)
+    def test_ethereum_and_polygon_successor_can_cover_a_skipped_finalized_height(self):
+        for key in ('evm:1', 'evm:137'):
+            with self.subTest(key=key):
+                chain = dict(key=key, rpc_urls=[], native_proof=dict(max_lookahead=0))
+                heads = FinalizedObservations(Path('/unused'), chain, {})
+                target = snapshot(block(12, key), 3)
+                witness = dict(block=block(33, key), provider_id='provider',
+                               record_sha256='a' * 64, captured_at='2026-12-01T00:00:00Z')
+                heads.finalized[140].append(dict(witness, block=block(140, key)))
+                self.assertIsNone(heads.successor(target))
+                heads.finalized[33].append(witness)
+                self.assertIsNone(heads.find(target))
+                self.assertEqual(heads.successor(target), witness)
 
     def test_l2_successor_and_numbered_headers_for_skipped_finalized_height(self):
         chain = dict(key='evm:8453', rpc_urls=['https://one.example'],

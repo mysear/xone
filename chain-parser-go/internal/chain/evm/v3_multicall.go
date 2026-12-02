@@ -13,7 +13,7 @@ const v3MulticallTickLimit = 64
 
 func v3MulticallDeployment(chain string) (address, digest string) {
 	switch chain {
-	case "evm:1", "evm:56", "evm:8453", "evm:43114":
+	case "evm:1", "evm:56", "evm:137", "evm:8453", "evm:43114":
 		return "0xca11bde05977b3631167028862be2a173976ca11", "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"
 	case "evm:42161":
 		// Arbitrum Multicall2 uses ArbSys to return the L2 execution height.

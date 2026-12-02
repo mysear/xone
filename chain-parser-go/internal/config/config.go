@@ -140,7 +140,7 @@ type V3PoolConfig struct {
 // SupportsV3TickMulticall identifies protocols with a pinned aggregate deployment and tick ABI.
 func SupportsV3TickMulticall(chain, protocol string) bool {
 	switch chain {
-	case "evm:1", "evm:8453", "evm:42161", "evm:43114":
+	case "evm:1", "evm:137", "evm:8453", "evm:42161", "evm:43114":
 		return protocol == "uniswap-v3"
 	case "evm:56":
 		return protocol == "pancake-v3"
@@ -347,6 +347,7 @@ type Chain struct {
 	DynamicCatalog     *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`
 	BlockIntegrity     string                `json:"block_integrity,omitempty"`
 	V2CompleteJournal  bool                  `json:"uniswap_v2_complete_journal,omitempty"`
+	UniswapV3Journal   bool                  `json:"uniswap_v3_journal,omitempty"`
 	PancakeV3Journal   bool                  `json:"pancake_v3_journal,omitempty"`
 	BlockStageWorkers  uint8                 `json:"block_stage_workers,omitempty"`
 	Websocket          *WebsocketConfig      `json:"websocket,omitempty"`
@@ -695,6 +696,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.V2CompleteJournal && (ch.Key != "evm:1" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_UNISWAP_V2_COMPLETE_JOURNAL")
+		}
+		if ch.UniswapV3Journal && (!domain.NativeUniswapV3FactChain(ch.Key) || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
+			return errors.New("CONFIG_UNISWAP_V3_JOURNAL")
 		}
 		if ch.PancakeV3Journal && (ch.Key != "evm:56" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_PANCAKE_V3_JOURNAL")

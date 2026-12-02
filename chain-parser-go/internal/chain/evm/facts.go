@@ -46,6 +46,13 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
+	if nativeUniswapV3SwapScope(chain) {
+		for _, p := range chain.Pools {
+			if uniswapV3FactPool(p) {
+				return domain.NativeUniswapV3SwapDecoder
+			}
+		}
+	}
 	if nativeBNBSwapScope(chain) {
 		v2 := false
 		for _, p := range chain.Pools {
@@ -77,17 +84,24 @@ func uniswapV3FactPool(pool config.PoolConfig) bool {
 	return pool.Protocol == "uniswap-v3" && pool.V3 != nil && domain.ValidateEVMIdentity(pool.V3.ExpectedFactory, pool.V3.ExpectedCodeSHA256) == nil
 }
 
+func nativeUniswapV3SwapScope(chain config.Chain) bool {
+	return chain.UniswapV3Journal && chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.NativeUniswapV3FactChain(chain.Key)
+}
+
 func swapFactPool(pool config.PoolConfig, version string) bool {
 	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && version != domain.AvalancheSettlementDecoder ||
 		(version == domain.NativeBNBV2SwapDecoder || version == domain.NativeBNBPancakeSwapDecoder) && pancakeV2FactPool(pool) ||
 		version == domain.NativeBNBPancakeSwapDecoder && pancakeV3FactPool(pool) ||
-		(version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
+		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
 }
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
 func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
-	var legacy, nativeBNB bool
+	var legacy, nativeBNB, nativeEthereumV2 bool
 	for _, p := range pools {
+		if nativeUniswapV3SwapScope(chain) && p.ChainKey == chain.Key && domain.NativeUniswapV3FactPool(p) {
+			return domain.NativeUniswapV3SwapDecoder
+		}
 		legacy = legacy || p.Protocol == "uniswap-v2"
 		if nativeBNBSwapScope(chain) && p.ChainKey == chain.Key {
 			if chain.PancakeV3Journal && domain.NativeBNBV3FactPool(p) {
@@ -96,11 +110,14 @@ func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 			nativeBNB = nativeBNB || p.Protocol == "pancake-v2" && p.V2 != nil
 		}
 		if chain.V2CompleteJournal && chain.Key == "evm:1" && chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.NativeEthereumV2FactPool(p) {
-			return domain.NativeEthereumV2SwapDecoder
+			nativeEthereumV2 = true
 		}
 	}
 	if nativeBNB {
 		return domain.NativeBNBV2SwapDecoder
+	}
+	if nativeEthereumV2 {
+		return domain.NativeEthereumV2SwapDecoder
 	}
 	if legacy {
 		return domain.LegacyV2SwapDecoder
@@ -113,7 +130,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	switch version {
 	case "":
 		return nil
-	case domain.NativeEthereumV2SwapDecoder:
+	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder:
 		return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 	}
 	// Legacy journal decoders exclude the complete V2 projection.

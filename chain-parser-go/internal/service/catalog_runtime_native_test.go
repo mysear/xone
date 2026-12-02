@@ -174,6 +174,46 @@ func TestNativeBSCHistoryReplaysPancakeV3Swap(t *testing.T) {
 	}
 }
 
+func TestNativeBaseHistoryReplaysUniswapV3Swap(t *testing.T) {
+	fixture := readNativeServiceFixture(t, "base-uniswap-v3-64002241")
+	f := serveNativeServiceFixture(t, nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"]))
+	pool := config.PoolConfig{
+		ID: "0xd0b53d9277642d899df5c87a3966a349a798f224", Protocol: "uniswap-v3",
+		Token0: "0x4200000000000000000000000000000000000006", Token1: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+		FeeNumerator: 500, FeeDenominator: 1_000_000,
+		V3: &config.V3PoolConfig{ExpectedFactory: "0x33128a8fc17869897dce68ed026d694621f6fdfd",
+			ExpectedCodeSHA256: "0d14cff6e9be9c1cf4ff7a4856a44e5d17b8a92db7e1f41f2fb5e73ad8b5419a"},
+	}
+	f.chain.Pools = []config.PoolConfig{pool}
+	a := evm.Adapter{Client: f.client, Chain: f.chain}
+	ctx := context.Background()
+	var replayed domain.FactBatch
+	a.OnHistoryEvidence = func(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+		var err error
+		replayed, _, err = evm.VerifyNativeHistoryEvidence(ctx, a.Chain, evidence)
+		return err
+	}
+	legacy, err := a.ReadFacts(ctx, f.block.Number)
+	if err != nil || legacy.DecoderVersion != domain.LegacyV2SwapDecoder || len(legacy.Blocks) != 1 || len(legacy.Blocks[0].Swaps) != 0 {
+		t.Fatalf("legacy Base scope changed: %+v, %v", legacy, err)
+	}
+	a.Chain.UniswapV3Journal = true
+	read, err := a.ReadFacts(ctx, f.block.Number)
+	if err != nil || read.DecoderVersion != domain.NativeUniswapV3SwapDecoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
+		t.Fatalf("Base facts: %+v, replayed %+v, %v", read, replayed, err)
+	}
+	row := read.Blocks[0]
+	if row.Block.Number != 64002241 || row.Block.Hash != "0xd66bea376c05b91a2b0eae9a95929a864fdc3b3f87c678bbab94e2e63d130be0" || len(row.Swaps) != 1 || len(replayed.Blocks[0].Swaps) != 1 {
+		t.Fatalf("wrong Base block or swap count: %+v, %+v", read, replayed)
+	}
+	want := domain.SwapFact{EventID: domain.SwapEventID(row.Block, 28, 99), TxHash: "0xcfb4a04249c930822f4bc2b6781e1347a8fde09bbccba7d221fd4caa1cebf76b",
+		TxIndex: 28, LogIndex: 99, PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
+		Amount0In: "0", Amount1In: "68602", Amount0Out: "41887168069259", Amount1Out: "0"}
+	if replayed.DecoderVersion != read.DecoderVersion || replayed.Blocks[0].Block != row.Block || row.Swaps[0] != want || replayed.Blocks[0].Swaps[0] != want {
+		t.Fatalf("Base amount or identity mismatch: %+v, %+v", row.Swaps[0], replayed.Blocks[0].Swaps[0])
+	}
+}
+
 func serveNativeServiceFixture(t *testing.T, f *nativeServiceFixture) *nativeServiceFixture {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

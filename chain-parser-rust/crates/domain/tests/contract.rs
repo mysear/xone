@@ -52,7 +52,7 @@ fn unchecked_internal_amount_never_panics_wire_encoding() {
 }
 
 #[test]
-fn http_record_reads_legacy_and_native_bnb_swap_facts() {
+fn http_record_checks_legacy_and_native_swap_fact_scopes() {
     let mut snapshot: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
     snapshot.reference.block.chain_key = "evm:56".into();
@@ -136,8 +136,33 @@ fn http_record_reads_legacy_and_native_bnb_swap_facts() {
         *facts
     );
     raw["normalized_facts"]["decoder_version"] = "evm-v2-swap/2".into();
-    assert!(serde_json::from_value::<Record>(raw)
+    assert!(serde_json::from_value::<Record>(raw.clone())
         .unwrap()
         .validate_payload()
         .is_err());
+
+    let mut facts = record.normalized_facts.unwrap();
+    facts.decoder_version = "uniswap-v2-v3-swaps/1".into();
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+    snapshot.reference.block.chain_key = "evm:8453".into();
+    snapshot.pools[0].chain_key = "evm:8453".into();
+    snapshot.pools[0].protocol = "uniswap-v3".into();
+    let block = &mut facts.blocks[0];
+    block.block = snapshot.reference.block.clone();
+    block.swaps[0].event_id = format!("evm:8453/{}/1/2", block.block.hash);
+    raw["reference"] = serde_json::to_value(&snapshot.reference).unwrap();
+    raw["record_id"] = "evm:8453/1/2".into();
+    raw["payload_hash"] = hash(&snapshot.pools).unwrap().into();
+    raw["pools"] = serde_json::to_value(&snapshot.pools).unwrap();
+    raw["normalized_facts"] = serde_json::to_value(&facts).unwrap();
+    serde_json::from_value::<Record>(raw)
+        .unwrap()
+        .validate_payload()
+        .unwrap();
+    assert_eq!(
+        facts::FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
+        facts
+    );
+    snapshot.pools[0].v3 = None;
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
 }

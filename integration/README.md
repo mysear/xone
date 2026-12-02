@@ -90,6 +90,20 @@ python3.11 -B integration/tools/acceptance/public_evm_window.py \
   --quote-binary dex-router/target/debug/dex-router
 ```
 
+<a id="polygon-uniswap-v3"></a>
+
+Ethereum、OP Mainnet、Polygon、Base 和 Arbitrum 的标准 Uniswap V3 池可用 `uniswap_v3_journal` 发布原生回执验证后的 Swap 事实。新范围使用 `uniswap-v2-v3-swaps/1`。验收脚本在选中这些链的 Uniswap V3 池时启用该范围，历史归档沿用留存配置。Avalanche 继续使用已结算区块的解码器。以下命令复验 Polygon 的连续 journal、独立 Swap 日志和双源报价。Polygon 的 tick 批读会验证固定 Multicall3 字节码及执行高度。
+
+```sh
+python3.11 -B integration/tools/acceptance/public_evm_window.py \
+  --chain polygon --pool-protocol uniswap-v3 --commits 32 --require-swaps \
+  --window-timeout 410 --max-finalized-age-seconds 2400 --max-tail-blocks 384 \
+  --block-stage-workers 2 --poll-interval-ms 6000 \
+  --rpc-urls https://rpc-mainnet.matic.quiknode.pro https://polygon-bor-rpc.publicnode.com \
+  --quoter-rpc-urls https://polygon.gateway.tenderly.co https://polygon-bor-rpc.publicnode.com \
+  --quote-binary dex-router/target/debug/dex-router
+```
+
 Avalanche 高度 101,689,767–101,689,806 的归档保留了 840 条封存记录。复验会重建 32 个同代提交、2 条 Swap 和连接到后继 finalized 头的 60 个区块头。
 
 ```sh

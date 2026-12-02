@@ -29,7 +29,7 @@ const rawStagedSwapDecoderVersion = "staged-state/public-adapter-v2"
 
 func stagedProvider(chain config.Chain, pools []domain.Pool) string {
 	switch evm.SwapJournalDecoder(chain, pools) {
-	case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder:
+	case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder:
 		return rawStagedSwapProvider
 	default:
 		return rawStagedProvider

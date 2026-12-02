@@ -92,6 +92,35 @@ func TestPancakeV3FactABIAndMixedScope(t *testing.T) {
 	}
 }
 
+func TestUniswapV3JournalPreservesLegacyScopeAndIncludesCompleteV2(t *testing.T) {
+	chain := config.Chain{Key: "evm:1", BlockIntegrity: ChainNativeCommitmentsV2, V2CompleteJournal: true}
+	v3 := config.PoolConfig{Protocol: "uniswap-v3", V3: &config.V3PoolConfig{
+		ExpectedFactory: "0x1f98431c8ad98523631ae4a59f267346ea31f984", ExpectedCodeSHA256: strings.Repeat("a", 64)}}
+	chain.Pools = []config.PoolConfig{{Protocol: domain.V2CompleteProtocol}, v3}
+	poolV2 := domain.Pool{ChainKey: chain.Key, PoolID: "v2", Protocol: domain.V2CompleteProtocol, V2: &domain.V2State{Swap: &domain.V2SwapState{}}}
+	poolV3 := domain.Pool{ChainKey: chain.Key, PoolID: "v3", Protocol: "uniswap-v3", V3: &domain.V3State{}}
+	pools := []domain.Pool{poolV2, poolV3}
+	if version := SwapJournalDecoder(chain, pools); version != domain.NativeEthereumV2SwapDecoder || HistorySwapDecoderVersion(chain) != domain.LegacyV2SwapDecoder {
+		t.Fatal("legacy decoder changed", version)
+	}
+	chain.UniswapV3Journal = true
+	version := HistorySwapDecoderVersion(chain)
+	if version != domain.NativeUniswapV3SwapDecoder || !swapFactPool(v3, version) || !swapFactPool(chain.Pools[0], version) {
+		t.Fatal("new scope did not cover both admitted protocols", version)
+	}
+	facts := []domain.FactBlock{{Swaps: []domain.SwapFact{{PoolID: "v2"}, {PoolID: "v3"}}}}
+	for _, ordered := range [][]domain.Pool{pools, {poolV3, poolV2}} {
+		batch := SwapJournalFacts(chain, ordered, facts, nil)
+		if batch == nil || batch.DecoderVersion != version || len(batch.Blocks[0].Swaps) != 2 {
+			t.Fatalf("mixed journal scope depends on pool order: %+v", batch)
+		}
+	}
+	chain.Key = "evm:43114"
+	if got := HistorySwapDecoderVersion(chain); got != domain.NativeAvalancheV3HistoryDecoder {
+		t.Fatal("settlement history version changed", got)
+	}
+}
+
 func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 	const (
 		poolID = "0xfae3f424a0a47706811521e3ee268f00cfb5c45e"

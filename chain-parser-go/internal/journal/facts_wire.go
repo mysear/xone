@@ -112,26 +112,31 @@ func (u Unit) ValidateFacts() error {
 		return e
 	}
 	pools := map[string]domain.Pool{}
-	var pancakeScope, pancakeV3Scope, ethereumScope bool
+	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope bool
 	for _, p := range u.Snapshot.Pools {
 		pools[p.PoolID] = p
 		pancakeScope = pancakeScope || p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil
 		pancakeV3Scope = pancakeV3Scope || domain.NativeBNBV3FactPool(p)
 		ethereumScope = ethereumScope || domain.NativeEthereumV2FactPool(p)
+		uniswapV3Scope = uniswapV3Scope || p.ChainKey == u.Snapshot.Reference.Block.ChainKey && domain.NativeUniswapV3FactPool(p)
 	}
 	nativeBNB := u.NormalizedFacts.DecoderVersion == domain.NativeBNBV2SwapDecoder
 	pancakeV3 := u.NormalizedFacts.DecoderVersion == domain.NativeBNBPancakeSwapDecoder
 	nativeEthereum := u.NormalizedFacts.DecoderVersion == domain.NativeEthereumV2SwapDecoder
+	uniswapV3 := u.NormalizedFacts.DecoderVersion == domain.NativeUniswapV3SwapDecoder
 	settlement := u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
-	if nativeBNB && !pancakeScope || pancakeV3 && !pancakeV3Scope || nativeEthereum && !ethereumScope {
+	if nativeBNB && !pancakeScope || pancakeV3 && !pancakeV3Scope || nativeEthereum && !ethereumScope || uniswapV3 && !uniswapV3Scope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
+			uniswapPool := uniswapV3 && p.ChainKey == b.Block.ChainKey && (domain.NativeUniswapV3FactPool(p) ||
+				p.Protocol == domain.V2CompleteProtocol && p.V2 != nil && p.V2.Swap != nil)
 			if !ok || (p.Protocol != "uniswap-v2" && !((nativeBNB || pancakeV3) && p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil) &&
 				!(pancakeV3 && domain.NativeBNBV3FactPool(p)) &&
 				!(nativeEthereum && domain.NativeEthereumV2FactPool(p)) &&
+				!uniswapPool &&
 				!(settlement && p.Protocol == "uniswap-v3" && p.ChainKey == "evm:43114" && p.V3 != nil)) ||
 				p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")

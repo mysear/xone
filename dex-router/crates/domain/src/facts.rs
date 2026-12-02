@@ -56,12 +56,18 @@ impl FactBatch {
         let pancake_v3 = self.decoder_version == "bsc-pancake-swaps/1" && tip.chain_key == "evm:56";
         let native_ethereum =
             self.decoder_version == "ethereum-uniswap-v2-swap/1" && tip.chain_key == "evm:1";
+        let uniswap_v3 = self.decoder_version == "uniswap-v2-v3-swaps/1"
+            && matches!(
+                tip.chain_key.as_str(),
+                "evm:1" | "evm:10" | "evm:137" | "evm:8453" | "evm:42161"
+            );
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
         if self.schema_version != 1
             || (self.decoder_version != "uniswap-v2/1"
                 && !native_bnb
                 && !pancake_v3
                 && !native_ethereum
+                && !uniswap_v3
                 && !settlement)
             || self.blocks.len() + self.reverted_blocks.len() > 100000
         {
@@ -95,9 +101,13 @@ impl FactBatch {
                 && pool.chain_key == "evm:1"
                 && pool.v2.as_ref().is_some_and(|state| state.swap.is_some())
         };
+        let uniswap_v3_scope = |pool: &Pool| {
+            pool.chain_key == tip.chain_key && pool.protocol == "uniswap-v3" && pool.v3.is_some()
+        };
         if (native_bnb && !pools.iter().any(pancake_scope))
             || (pancake_v3 && !pools.iter().any(pancake_v3_scope))
             || (native_ethereum && !pools.iter().any(ethereum_scope))
+            || (uniswap_v3 && !pools.iter().any(uniswap_v3_scope))
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
@@ -147,6 +157,11 @@ impl FactBatch {
                     || ((native_bnb || pancake_v3) && pancake_scope(pool))
                     || (pancake_v3 && pancake_v3_scope(pool))
                     || (native_ethereum && ethereum_scope(pool))
+                    || (uniswap_v3
+                        && (uniswap_v3_scope(pool)
+                            || (pool.chain_key == tip.chain_key
+                                && pool.protocol == crate::v2_swap::PROFILE
+                                && pool.v2.as_ref().is_some_and(|state| state.swap.is_some()))))
                     || settlement_pool;
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));

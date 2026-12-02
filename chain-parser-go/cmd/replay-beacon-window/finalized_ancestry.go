@@ -32,7 +32,7 @@ func verifyFinalizedAncestry(ctx context.Context, path string, bounds finalizedA
 	var report finalizedAncestryReport
 	first, last := bounds.First, bounds.Last
 	switch first.ChainKey {
-	case "evm:1", "evm:10", "evm:56", "evm:8453", "evm:42161", "evm:43114":
+	case "evm:1", "evm:10", "evm:56", "evm:137", "evm:8453", "evm:42161", "evm:43114":
 	default:
 		return report, errors.New("FINALIZED_ANCESTRY_BOUNDS")
 	}
