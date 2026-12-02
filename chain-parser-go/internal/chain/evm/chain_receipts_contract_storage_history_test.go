@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"reflect"
 	"strconv"
@@ -382,6 +383,7 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkAvalancheHistoricalV3SwapMath(t, pre, post, prePacked, input, fee, amountOut, postPrice)
 	data := "0xc6a5026a" + tokens + fmt.Sprintf("%064x%064x%064x", input, fee, 0)
 	words, err := v3ABIWords(call("quoter-exact-in", quoter, data), 4)
 	if err != nil {
@@ -390,5 +392,50 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 	out, err := wordUint(words[:32], 256)
 	if err != nil || out.String() != amountOut || !bytes.Equal(words[32:64], postPrice) {
 		t.Fatal("parent-block original QuoterV2 output or terminal price differs from the mined swap", out, err)
+	}
+}
+
+func checkAvalancheHistoricalV3SwapMath(t *testing.T, pre, post VerifiedContractAccountCommitment, preSlot0 common.Hash, input, fee uint64, output string, price []byte) {
+	t.Helper()
+	postSlot0, err := post.StorageValue("0x0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	postPacked := common.HexToHash(postSlot0)
+	preLiquidity, err := pre.StorageValue("0x4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	postLiquidity, err := post.StorageValue("0x4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liquidity := new(big.Int).SetBytes(common.FromHex(preLiquidity))
+	if !bytes.Equal(preSlot0[9:12], postPacked[9:12]) ||
+		common.HexToHash(preLiquidity) != common.HexToHash(postLiquidity) || liquidity.Sign() <= 0 {
+		t.Fatal("historical swap is outside the proven single-tick liquidity range")
+	}
+
+	start := new(big.Int).SetBytes(preSlot0[12:])
+	q96 := new(big.Int).Lsh(big.NewInt(1), 96)
+	const feeScale = 1_000_000
+	// USDC is token1. With one interval of constant liquidity, token1
+	// increases sqrtPrice linearly; token0 output is the reciprocal delta.
+	exactIn := func(gross uint64) (*big.Int, *big.Int) {
+		net := new(big.Int).Mul(new(big.Int).SetUint64(gross), new(big.Int).SetUint64(feeScale-fee))
+		net.Quo(net, big.NewInt(feeScale))
+		delta := new(big.Int).Quo(new(big.Int).Mul(net, q96), liquidity)
+		end := new(big.Int).Add(start, delta)
+		numerator := new(big.Int).Mul(new(big.Int).Mul(liquidity, delta), q96)
+		amountOut := new(big.Int).Quo(numerator, new(big.Int).Mul(start, end))
+		return end, amountOut
+	}
+	end, out := exactIn(input)
+	if out.String() != output || end.Cmp(new(big.Int).SetBytes(price)) != 0 {
+		t.Fatal("single-tick calculation differs from mined output or terminal price", out, end)
+	}
+	_, lower := exactIn(input - 1)
+	if lower.Cmp(out) >= 0 {
+		t.Fatal("historical target is reachable with one fewer USDC base unit", lower)
 	}
 }
