@@ -88,7 +88,7 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 `--history-endpoint` 对本次运行设置 `history.solana_rpc_urls`，可按历史主备顺序重复传入。归档页的来源摘要须对应历史列表中的端点。`--fallback-endpoint` 可继续为在线 Parser 设置备用 RPC。
 
-`--history-parallel-pages` 接受 1–32，默认 1，控制每轮同时读取的历史窗口数和并行上传的已落盘归档数。报告的 `parallel_pages` 为 Parser 配置，每次观察的 `running_pages` 为已领取的在途页数。队列按本地限额预留每页及边界的空间，默认 64 MiB 至多容纳三个完整预留。测试 16 页时可用 `--history-archive-max-bytes 335544320` 给批次及边界预留空间，最终值由报告的 `archive_max_bytes` 核对。持久化按槽位顺序复核相邻边界，每份归档通过读回验证并写入回执后才释放本地页。
+`--history-parallel-pages` 接受 1–32，默认 1，控制每轮同时读取的历史窗口数和并行上传的已落盘归档数。报告的 `parallel_pages` 是配置上限，每次观察的 `replay_parallel_pages` 是回补读取当前上限，`running_pages` 是已领取的在途页数。回补在多页同时超时或限流时收缩，连续两批按当前上限成功提交后增加一页。队列按本地限额预留每页及边界的空间，默认 64 MiB 至多容纳三个完整预留。测试 16 页时可用 `--history-archive-max-bytes 335544320` 给批次及边界预留空间，最终值由报告的 `archive_max_bytes` 核对。持久化按槽位顺序复核相邻边界，每份归档通过读回验证并写入回执后才释放本地页。
 
 配置多个可用历史 RPC 时，批内各页轮流选择首个来源，每页分别保留来源一致性和失败切换。可用 `--history-rpc-read-timeout-ms 15000` 为本次验收设置每页含备用源的总读取期限，报告核对 Parser 生效的 `rpc_read_timeout_ms`。在线报价与归档期限仍由各自配置约束。
 

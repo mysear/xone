@@ -402,7 +402,7 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
-    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58 | 64..=66);
+    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58 | 64..=67);
     let last_parallel_slot = match mode {
         45 | 46 | 58 => 3,
         55 => 17,
@@ -516,6 +516,19 @@ async fn public_history_rpc(
                 } else if attempts == 2 {
                     s.pending.send_replace(true);
                     s.release_first_page.acquire().await.unwrap().forget();
+                }
+            }
+            if mode == 67 && matches!(from, 2 | 3) {
+                let first = s
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call["method"] == "getBlocks" && call["params"][0] == from)
+                    .count()
+                    == 1;
+                if first {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
             if mode == 44
@@ -636,7 +649,7 @@ async fn public_history_rpc(
                     .unwrap();
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            if matches!(mode, 45 | 46 | 48 | 55 | 56 | 58 | 64 | 65)
+            if matches!(mode, 45 | 46 | 48 | 55 | 56 | 58 | 64 | 65 | 67)
                 && slot == 2
                 && details == "full"
                 && !s.parallel_seed_failed.swap(true, Ordering::SeqCst)
@@ -2595,6 +2608,7 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
 
     let held = history_status(&url).await;
     assert_eq!(held["queue"]["records"], 4);
+    assert_eq!(held["replay_parallel_pages"], 4);
     assert_eq!(held["queue"]["covered_ranges"][0]["to"], 1);
     assert_eq!(held["queue"]["covered_ranges"][1]["from"], 3);
     assert_eq!(held["queue"]["covered_ranges"][1]["to"], 5);
@@ -2609,6 +2623,48 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
     source.release_first_page.add_permits(1);
     let repaired = wait_history(&url, |s| s["queue"]["records"] == 5).await;
     assert_eq!(repaired["queue"]["covered_ranges"][0]["to"], 5);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiple_rpc_deadlines_reduce_replay_concurrency_until_clean_batches_settle() {
+    let (mut h, _, server) = setup(67).await;
+    h.cfg.config.history.solana_parallel_pages = Some(4);
+    h.cfg.config.history.solana_archive_max_bytes = Some(160 << 20);
+    h.cfg.config.history.solana_archive_max_pages = Some(16);
+    h.cfg.config.history.solana_rpc_read_timeout_ms = Some(400);
+    h.cfg.config.startup.max_baseline_age_ms = 20_000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 20_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let reduced = wait_history(&url, |s| s["replay_parallel_pages"] == 2).await;
+    assert_eq!(reduced["parallel_pages"], 4);
+    assert_eq!(reduced["queue"]["covered_ranges"][0]["to"], 1);
+    assert_eq!(reduced["queue"]["covered_ranges"][1]["from"], 4);
+    assert_eq!(reduced["queue"]["covered_ranges"][1]["to"], 5);
+    let resumed = wait_history_within(&url, Duration::from_secs(12), |s| {
+        s["replay_parallel_pages"].as_u64().unwrap() >= 3
+    })
+    .await;
+    assert!(
+        resumed["queue"]["covered_ranges"][0]["to"]
+            .as_u64()
+            .unwrap()
+            > 5
+    );
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.abort();

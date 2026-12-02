@@ -110,6 +110,14 @@ requests and one decoded page budget per admitted lease in a history
 duty-cycle turn. Configurations above
 three concurrent pages need a larger local byte quota to reach the limit.
 
+Each chain starts replay at its configured share of the page limit. If at
+least half the claims in a replay batch, and at least two pages, reach the
+source deadline or report HTTP rate limiting, the next replay limit is half
+the number of claims, rounded down. Two full batches of durably committed
+pages raise the limit by one, up to the configured share. The internal
+status exposes this limit as `replay_parallel_pages`; `parallel_pages`
+still reports the configured per-chain limit for replay and archiving.
+
 Full `getBlock` responses can use up to three quarters of the 16 MiB page
 budget before Base64 encoding, subject to `journal.max_payload_bytes`. The
 ordinary 4 MiB per-response cap still applies to signatures and control

@@ -1625,6 +1625,44 @@ struct ArchiveBatch<'a> {
     meter: Option<&'a HistoryTurnWork>,
 }
 
+struct ReplayWindow {
+    maximum: u8,
+    limit: u8,
+    full_successes: u8,
+}
+
+impl ReplayWindow {
+    fn new(maximum: u8) -> Self {
+        Self {
+            maximum,
+            limit: maximum,
+            full_successes: 0,
+        }
+    }
+
+    fn observe(&mut self, claimed: u8, pressured: usize, succeeded: bool) {
+        // A single expired page can be a slow slot, even on a healthy source.
+        if pressured >= usize::from(claimed.div_ceil(2).max(2)) {
+            self.limit = claimed / 2;
+            self.full_successes = 0;
+        } else if succeeded && claimed == self.limit && self.limit < self.maximum {
+            self.full_successes += 1;
+            if self.full_successes == 2 {
+                self.limit += 1;
+                self.full_successes = 0;
+            }
+        } else {
+            self.full_successes = 0;
+        }
+    }
+}
+
+struct ReplayTurn<'a> {
+    window: &'a mut ReplayWindow,
+    meter: Option<&'a HistoryTurnWork>,
+    archive: Option<&'a mpsc::Sender<HistoryArchiveCandidate>>,
+}
+
 #[derive(Default)]
 struct LastHistoryTurn {
     work_ms: u64,
@@ -1632,6 +1670,7 @@ struct LastHistoryTurn {
     cooldown_ms: u64,
     error: String,
     archive_error: String,
+    replay_parallel_pages: Option<u8>,
 }
 
 struct HistoryWorker {
@@ -1647,6 +1686,7 @@ pub struct HistoryRuntimeStatus {
     pub chain_worker_share: f64,
     pub solana_dedicated_rpc_pacing: bool,
     pub parallel_pages: u8,
+    pub replay_parallel_pages: u8,
     pub rpc_read_timeout_ms: u64,
     pub closed: bool,
     pub last_work_ms: u64,
@@ -1873,6 +1913,7 @@ impl HistoryRuntime {
             chain_worker_share: worker.share,
             solana_dedicated_rpc_pacing: self.dedicated_rpc_pacing,
             parallel_pages: worker.parallel_pages,
+            replay_parallel_pages: s.replay_parallel_pages.unwrap_or(worker.parallel_pages),
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
             last_work_ms: s.work_ms,
@@ -2391,16 +2432,20 @@ impl HistoryRuntime {
         queue: &HistoryQueue,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
-        meter: Option<&HistoryTurnWork>,
-        archive: Option<&mpsc::Sender<HistoryArchiveCandidate>>,
+        turn: ReplayTurn<'_>,
     ) -> Result<bool> {
+        let ReplayTurn {
+            window,
+            meter,
+            archive,
+        } = turn;
         let sources = &self.sources[key];
         let now = tokio::time::Instant::now();
         if !sources.is_empty() && sources.iter().all(|source| source.cooling(now)) {
             return Ok(false);
         }
         let reader = queue.clone();
-        let parallel_pages = self.workers[key].parallel_pages;
+        let parallel_pages = window.limit;
         let claims = HistoryTurnWork::elapsed(meter, async move {
             tokio::task::spawn_blocking(move || {
                 reader.claim_pages(xone_observability::now_ms(), parallel_pages)
@@ -2451,15 +2496,33 @@ impl HistoryRuntime {
             }
         });
         let count = reads.len();
-        finish_in_order(stream::iter(reads), count, |(claim, outcome)| async move {
-            let outcome = if self.history_cancelled(stop, changes) {
-                Ok(None)
-            } else {
-                outcome
-            };
-            HistoryTurnWork::elapsed(meter, self.finish_claim(queue, claim, outcome, archive)).await
+        let mut pressured = 0;
+        let mut pages = 0;
+        let result = finish_in_order(stream::iter(reads), count, |(claim, outcome)| {
+            pages += usize::from(matches!(&outcome, Ok(Some(PreparedHistoryRead::Page(_)))));
+            pressured += usize::from(matches!(&outcome, Err(error) if matches!(
+                error.0.as_str(),
+                "HISTORY_SOURCE_DEADLINE" | "HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_RETRY_AFTER"
+            )));
+            async move {
+                let outcome = if self.history_cancelled(stop, changes) {
+                    Ok(None)
+                } else {
+                    outcome
+                };
+                HistoryTurnWork::elapsed(meter, self.finish_claim(queue, claim, outcome, archive))
+                    .await
+            }
         })
-        .await
+        .await;
+        if !self.history_cancelled(stop, changes) {
+            window.observe(
+                count as u8,
+                pressured,
+                pages == count && matches!(result, Ok(true)),
+            );
+        }
+        result
     }
 
     async fn fetch_claim(
@@ -2594,6 +2657,7 @@ impl HistoryRuntime {
         let mut scheduler = HistoryScheduler::new(worker.share).unwrap();
         let mut changes = worker.control.subscribe();
         let mut archive_retry_at = None;
+        let mut replay_window = ReplayWindow::new(worker.parallel_pages);
         loop {
             if *stop.borrow() || stop.has_changed().is_err() || self.closed.load(Ordering::SeqCst) {
                 break;
@@ -2712,8 +2776,11 @@ impl HistoryRuntime {
                                 queue,
                                 &mut stop,
                                 &mut changes,
-                                meter,
-                                remote.map(|_| &committed),
+                                ReplayTurn {
+                                    window: &mut replay_window,
+                                    meter,
+                                    archive: remote.map(|_| &committed),
+                                },
                             ),
                         )
                         .await;
@@ -2738,6 +2805,7 @@ impl HistoryRuntime {
                     .map(|_| finished + Duration::from_secs(1));
             }
             if let Ok(mut s) = worker.status.lock() {
+                s.replay_parallel_pages = Some(replay_window.limit);
                 if remote.is_some() {
                     s.archive_error = archived
                         .as_ref()
