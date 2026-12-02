@@ -183,6 +183,48 @@ fn value(r: &RpcReceipt) -> Result<Value> {
     }
     Ok(v["result"].take())
 }
+
+pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
+    let mut missing = page
+        .produced
+        .iter_mut()
+        .filter(|block| block.transactions.is_null())
+        .map(|block| (block.slot, block))
+        .collect::<BTreeMap<_, _>>();
+    for receipt in page.raw.iter().filter(|receipt| {
+        receipt.method == "getBlock" && receipt.params[1]["transactionDetails"] == "full"
+    }) {
+        if missing.is_empty() {
+            break;
+        }
+        let slot = receipt.params[0]
+            .as_u64()
+            .ok_or_else(|| err("HISTORY_CORRUPT"))?;
+        let Some(block) = missing.remove(&slot) else {
+            continue;
+        };
+        let mut body = value(receipt)?;
+        let (hash, parent_slot, parent_hash) = header(slot, &body, now)?;
+        if hash != block.hash
+            || parent_slot != block.parent_slot
+            || parent_hash != block.parent_hash
+        {
+            return Err(err("HISTORY_FACT_MISMATCH"));
+        }
+        block_transactions(&receipt.params[1], &body)?;
+        block.transactions = body["transactions"].take();
+    }
+    if !missing.is_empty()
+        || page
+            .produced
+            .iter()
+            .any(|block| block.transactions.is_null())
+    {
+        return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
+    }
+    Ok(())
+}
+
 fn hash32(s: &str) -> bool {
     bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
 }
@@ -280,6 +322,9 @@ pub(crate) fn validate_page(
     {
         return Err(err("HISTORY_PAGE_IDENTITY_OR_FUTURE"));
     }
+    if p.produced.iter().any(|block| block.transactions.is_null()) {
+        return Err(err("HISTORY_FACT_MISMATCH"));
+    }
     validate_page_evidence(p, l, now)
 }
 
@@ -318,7 +363,7 @@ pub(crate) fn validate_page_evidence(
         if r.response.len() > l.max_response_bytes || transferred > l.max_batch_bytes {
             return Err(err("HISTORY_RESPONSE_BUDGET"));
         }
-        let v = value(r)?;
+        let mut v = value(r)?;
         match r.method.as_str() {
             "getGenesisHash" => {
                 if v.as_str() != Some(p.dataset.genesis_hash.as_str()) {
@@ -426,7 +471,7 @@ pub(crate) fn validate_page_evidence(
                     if r.params[1]["transactionDetails"] != "full" {
                         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
                     }
-                    let tx = block_transactions(&r.params[1], &v)?;
+                    block_transactions(&r.params[1], &v)?;
                     if blocks
                         .insert(
                             slot,
@@ -435,7 +480,7 @@ pub(crate) fn validate_page_evidence(
                                 hash: h,
                                 parent_slot: parent,
                                 parent_hash: previous,
-                                transactions: Value::Array(tx.to_vec()),
+                                transactions: v["transactions"].take(),
                             },
                         )
                         .is_some()
@@ -514,7 +559,7 @@ pub(crate) fn validate_page_evidence(
             || provided.hash != b.hash
             || provided.parent_slot != b.parent_slot
             || provided.parent_hash != b.parent_hash
-            || provided.transactions != b.transactions
+            || (!provided.transactions.is_null() && provided.transactions != b.transactions)
         {
             return Err(err("HISTORY_FACT_MISMATCH"));
         }

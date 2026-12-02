@@ -90,6 +90,13 @@ response bytes as Base64. Readers also accept the numeric-byte arrays stored by
 older versions. Transfer limits use decoded bytes and storage quotas use the
 serialized page size.
 
+New pages retain the block identities under `produced`. Transaction arrays and
+metadata are stored once, in the Base64 `raw` receipt for the same slot with
+`transactionDetails: full`. `HistoryPage::decode` reconstructs the arrays when
+reading a page and accepts earlier pages with inline `produced[].transactions`.
+Cold recovery still verifies each full receipt against its ordered signature
+receipt and checks the adjacent block links before restoring coverage.
+
 An ordinary finalized HTTP refresh with a checked previous anchor can advance
 the online generation while an existing history page continues under its
 admitted finalized head and lease. The refresh queues any new uncovered

@@ -411,7 +411,7 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     block.hash = claim.head.parent_hash.clone();
     block.transactions = json!([{
         "version":"legacy",
-        "meta":{"err":null,"fee":5000,"logMessages":["S".repeat(16 << 10)]},
+        "meta":{"err":null,"fee":5000,"logMessages":["S".repeat(24 << 10)]},
         "transaction":{"signatures":[bs58::encode([9; 64]).into_string()],"message":{}},
     }]);
     let mut successor = history_block(2, 2, 1, 1);
@@ -419,7 +419,7 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     successor.parent_hash = block.hash.clone();
     let page = linked_page(&claim, block, successor);
 
-    let compact = serde_json::to_vec(&page).unwrap();
+    let duplicated = serde_json::to_vec(&page).unwrap();
     let mut legacy = serde_json::to_value(&page).unwrap();
     for (row, receipt) in legacy["raw"]
         .as_array_mut()
@@ -430,9 +430,10 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
         assert!(row["response"].is_string());
         row["response"] = json!(receipt.response);
     }
-    assert!(serde_json::to_vec(&legacy).unwrap().len() > limits.max_batch_bytes);
-    assert!(compact.len() <= limits.max_batch_bytes);
-    let legacy: HistoryPage = serde_json::from_value(legacy).unwrap();
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    assert!(legacy.len() > limits.max_batch_bytes);
+    assert!(duplicated.len() > limits.max_batch_bytes);
+    let legacy = HistoryPage::decode(&legacy).unwrap();
     q.complete(&claim, page, now).unwrap();
     let stored = q.pages(1).unwrap().pop().unwrap();
     assert!(stored
@@ -440,7 +441,13 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
         .iter()
         .map(|r| &r.response)
         .eq(legacy.raw.iter().map(|r| &r.response)));
-    assert_eq!(q.status().unwrap().records, 1);
+    assert_eq!(
+        stored.produced[0].transactions,
+        legacy.produced[0].transactions
+    );
+    let status = q.status().unwrap();
+    assert_eq!(status.records, 1);
+    assert!(status.bytes < limits.max_batch_bytes as u64);
 
     drop(q);
     drop(db);

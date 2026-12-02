@@ -169,6 +169,7 @@ pub struct HistoryBlock {
     pub hash: String,
     pub parent_slot: u64,
     pub parent_hash: String,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub transactions: serde_json::Value,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,6 +187,19 @@ pub struct HistoryPage {
     pub head: HistoryHead,
     pub produced: Vec<HistoryBlock>,
     pub raw: Vec<RpcReceipt>,
+}
+
+impl HistoryPage {
+    /// Decode a stored page and reconstruct any omitted transaction arrays
+    /// from the retained full-block RPC responses.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_HISTORY_BATCH_BYTES {
+            return Err(err("HISTORY_READ_BUDGET"));
+        }
+        let mut page = serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
+        history_runtime::materialize_transactions(&mut page, xone_observability::now_ms())?;
+        Ok(page)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -889,14 +903,14 @@ impl HistoryQueue {
             hash(&state.dataset)?,
             state.canonical_revision
         );
-        let mut out = Vec::new();
+        let mut stored = Vec::new();
         let mut bytes = 0usize;
         for row in db.db.iterator(rocksdb::IteratorMode::From(
             prefix.as_bytes(),
             rocksdb::Direction::Forward,
         )) {
             let (key, value) = row.map_err(|_| err("HISTORY_READ"))?;
-            if !key.starts_with(prefix.as_bytes()) || out.len() >= limit {
+            if !key.starts_with(prefix.as_bytes()) || stored.len() >= limit {
                 break;
             }
             bytes = bytes
@@ -905,9 +919,13 @@ impl HistoryQueue {
             if bytes > self.registration.limits.max_batch_bytes {
                 return Err(err("HISTORY_READ_BUDGET"));
             }
-            out.push(serde_json::from_slice(&value).map_err(|_| err("HISTORY_CORRUPT"))?);
+            stored.push(value);
         }
-        Ok(out)
+        drop(db);
+        stored
+            .iter()
+            .map(|bytes| HistoryPage::decode(bytes))
+            .collect()
     }
 
     pub fn archive_receipt(
@@ -1494,12 +1512,15 @@ impl HistoryQueue {
     pub(crate) fn complete_with_source_headroom(
         &self,
         c: &HistoryClaim,
-        page: HistoryPage,
+        mut page: HistoryPage,
         now: u64,
         source_has_headroom: bool,
     ) -> Result<()> {
         let (left, right, transferred) =
             history_runtime::validate_page(c, &page, &self.registration.limits, now)?;
+        for block in &mut page.produced {
+            block.transactions = serde_json::Value::Null;
+        }
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;

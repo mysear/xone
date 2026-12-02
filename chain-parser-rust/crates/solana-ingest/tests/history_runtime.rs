@@ -866,9 +866,16 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
             serde_json::from_slice::<Value>(raw_manifest).unwrap(),
             *manifest
         );
-        let page: xone_solana_ingest::history_queue::HistoryPage =
-            serde_json::from_slice(payload).unwrap();
+        let compact: Value = serde_json::from_slice(payload).unwrap();
+        for block in compact["produced"].as_array().unwrap() {
+            assert!(block.get("transactions").is_none());
+        }
+        let page = xone_solana_ingest::history_queue::HistoryPage::decode(payload).unwrap();
         assert_eq!((page.from, page.to, page.produced.len()), (1, 99, 2));
+        assert!(page
+            .produced
+            .iter()
+            .all(|block| block.transactions.is_array()));
         assert!(!page.historical_accounts_complete);
     }
     let after: Value = baseline(&url).await.json().await.unwrap();
