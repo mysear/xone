@@ -276,13 +276,17 @@ Avalanche 在 `32617508` 初次同步及 Parser 重启后复验，并推进到 `
 
 每轮在独立临时目录编译和验收。记录结果后，清理该轮生成的二进制、临时测试数据、报告、日志及 Docker 容器、卷和镜像，删掉经验证无用的代码，再核对提交范围、提交并推送。复验仍需的固定输入属于源码验收材料。正在运行的预览或长时恢复演练使用各自的工作目录，结束后再清理。 [采集与恢复任务](#plan-2026-11-06-r01-r04) · [协议版本表](#protocol-coverage)
 
-Polygon PoS 在主网块 `98088499` 将 QuickSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
+Polygon PoS 在主网块 `98088499` 将 Uniswap V2 与动态发现的 Uniswap V3 池一起发布到 Router。dRPC 和 QuickNode 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `3164397550422` 和 `75`，以它们为目标的 ExactOut 输入分别为 `1000` 和 `245280581613`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。储备型 V2 的 ExactOut 采用满足目标的最小整数输入，路由回归同时校验整数整除和携带资金上下文时的准入限制。10 项 Rust 定向测试通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py) · [路由回归](dex-router/crates/routing/tests/exact_out.rs)
 
 Arbitrum One 在主网块 `527279494` 将 SushiSwap V2 与动态发现的 Uniswap V3 池一起发布到 Router。Tenderly 和 BlastAPI 核对同块 Pair 身份、储备及 QuoterV2。双向两跳免地址 ExactIn 输出分别为 `45905986458836156` 和 `1512`，对应 ExactOut 输入为 `1000` 和 `75570559516401769`，全部按最小单位计。限制一跳时两种报价均返回 `NO_ROUTE`。Parser 停机后撤回报价，同一状态库重启并扩容后，Router 在代次 4 恢复两池和四个两跳报价。10 项 Rust 定向测试与 28 项 Python 回归通过。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
 Polygon PoS 与 Arbitrum One 在 Parser 重启后各处理两个连续主网块，分别为 `98088500–98088501` 和 `527279495–527279496`。Router 在代次 4 依次发布 journal 游标 7、8。两路 RPC 合约参考值与各块的双向两跳 ExactIn、ExactOut 一致，金额与重启恢复块相同。一跳限制在两个报价模式均返回 `NO_ROUTE`。复验使用 `polygon-follow` 或 `arbitrum-sushi-v2-follow`，并启用 `--restart-owner`。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
 
-2026-12-02，上述两个窗口补齐 QuickSwap V2 和 SushiSwap V2 单池报价。初次同步、重启恢复和两个后继区块共通过 32 份免地址双向 ExactIn、ExactOut。两家 RPC 核对各块的 Pair 工厂、代币顺序和储备，再按原池手续费规则检查最小输入及少一个单位时的输出。每个方向的 ExactIn 输入为对应代币的 0.01 单位。Polygon 末块双向输出为 `772`、`128660312470182922`，ExactOut 输入为 `9993226709718802`、`10000`。Arbitrum 末块对应输出为 `16566540`、`5979795326410`，输入为 `9999999924993219`、`10000`，均按最小单位计。
+2026-12-02，上述两个窗口补齐 Uniswap V2 和 SushiSwap V2 单池报价。初次同步、重启恢复和两个后继区块共通过 32 份免地址双向 ExactIn、ExactOut。两家 RPC 核对各块的 Pair 工厂、代币顺序和储备，再按原池手续费规则检查最小输入及少一个单位时的输出。每个方向的 ExactIn 输入为对应代币的 0.01 单位。Polygon 末块双向输出为 `772`、`128660312470182922`，ExactOut 输入为 `9993226709718802`、`10000`。Arbitrum 末块对应输出为 `16566540`、`5979795326410`，输入为 `9999999924993219`、`10000`，均按最小单位计。
+
+Polygon Uniswap V2 的 WPOL/USDC 池在 `98331503–98331511` 的 9 个同代快照通过 36 份免地址双向 ExactIn、ExactOut。块 `98331506` 的原生回执包含 `843212834777510524` WPOL 输入和 `63122` USDC 输出，均为最小单位。历史回放重建同一事实，PublicNode 日志及两家 RPC 的代币转账记录与该事实一致。末块四份报价逐笔匹配 Uniswap Router02 同块结果。混合池用例在重启后的 `98088500–98088501` 核对两个池及 `uniswap-v2-v3-swaps/1`，单池和两跳双向报价继续通过。 [复验命令](integration/README.md#polygon-v2-swaps)
+
+Polygon QuickSwap V2 的独立 WPOL/USDC 池在 `98330705–98330709` 的 5 个同代快照通过 20 份免地址双向 ExactIn、ExactOut。块 `98330707` 的原生回执和 PublicNode 日志给出 `4074954810132215630` WPOL 输入及 `305487` USDC 输出，金额与两家 RPC 的代币转账一致。末块 ExactIn 输出为 `749` 和 `132657015416374359`，ExactOut 所需输入为 `9996071595953707` 和 `10000`，均与两家 RPC 调用 QuickSwap Router 的同块结果一致，金额按最小单位计。另有 32 项 Rust 定向回归通过，覆盖小图穷举、共享池顺序、ExactOut 及费用排序。 [复验命令](integration/README.md#polygon-v2-swaps)
 
 Ethereum 的 `ethereum-v3-follow --restart-owner` 同样通过 Uniswap V2 单池的 16 份报价。首轮参考请求返回 HTTP 429，复跑通过。末块 `26514151` 的双向 ExactIn 输出为 `6079611286216`、`16349845`，ExactOut 输入为 `10000`、`9999999966814459`，金额均按最小单位计。Base Slipstream 窗口的三个主网块通过两源 Aerodrome V2 参考值复核。该窗口的正常进程复跑在重启后报告 `RPC_IDENTITY_NO_HEALTHY_PROVIDER` 并达到本次 315 秒时限，逐块报价复验待补。Base 稳定池三个区块的参考值与已记录的金额一致，Python 优化模式窗口回归 30 项通过。
 

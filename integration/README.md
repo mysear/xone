@@ -157,6 +157,24 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
+<a id="polygon-v2-swaps"></a>
+
+### Polygon Uniswap V2 与 QuickSwap V2 Swap
+
+```sh
+(cd chain-parser-go && go test -race -count=1 ./internal/service -run '^TestNativePolygonHistoryReplaysV2Swaps$')
+for case in polygon-uniswap-v2-window polygon-quickswap-v2-window; do
+  python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+    --case "$case" \
+    --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
+done
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case polygon-follow --restart-owner \
+  --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
+```
+
+两个 WPOL/USDC 池分别核对工厂地址和 runtime 摘要，使用同一 V2 数学和 `uniswap-v2/1` 解码。固定窗口通过 dRPC 与 QuickNode 核验 Bor 区块和回执，使用 PublicNode 的日志复核成交，再在全部快照上核对双向 ExactIn 和 ExactOut。`polygon-follow` 使用 Uniswap V2 与动态发现的 Uniswap V3，重启后核对 `uniswap-v2-v3-swaps/1` 范围及单池和两跳报价。 [Uniswap V2 部署](https://developers.uniswap.org/docs/protocols/v2/deployments) · [QuickSwap 部署](https://docs.quickswap.exchange/overview/contracts-and-addresses)
+
 <a id="arbitrum-sushiswap-v2-swap"></a>
 
 ### Arbitrum SushiSwap V2 Swap

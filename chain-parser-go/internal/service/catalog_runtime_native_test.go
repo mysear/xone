@@ -372,11 +372,50 @@ func TestNativeArbitrumHistoryReplaysSushiV2Swaps(t *testing.T) {
 	}
 }
 
+func TestNativePolygonHistoryReplaysV2Swaps(t *testing.T) {
+	for _, sample := range []struct {
+		name, pool, factory, hash string
+		height                    uint64
+		swap                      domain.SwapFact
+	}{
+		{
+			name: "uniswap-v2", pool: "0x1f0c5400a3c7e357cc7c9a3d2f7fe6ddf629d868",
+			factory: "0x9e5a52f57b3038f1b8eee45f28b3c1967e22799c", height: 98331506,
+			hash: "0xb1b63c979497acf0641113096f7942e7eeccb5820ba3a3a3ce1231747a7377e7",
+			swap: domain.SwapFact{TxHash: "0x1e700e4f879679dca37e1099d2ac6463e57f94296ac61280215518c4f97aceb5", TxIndex: 123, LogIndex: 1085,
+				Amount0In: "843212834777510524", Amount1In: "0", Amount0Out: "0", Amount1Out: "63122"},
+		},
+		{
+			name: "quickswap-v2", pool: "0x6d9e8dbb2779853db00418d4dcf96f3987cfc9d2",
+			factory: "0x5757371414417b8c6caad45baef941abc7d3ab32", height: 98330707,
+			hash: "0x08187678aebede7411bc4769dc9388a587360b616640a743e6905b7166ae38df",
+			swap: domain.SwapFact{TxHash: "0x39336bbcb8a26ab361a834065557a94ab5408872230ac5338f2d541126d25b5d", TxIndex: 74, LogIndex: 463,
+				Amount0In: "4074954810132215630", Amount1In: "0", Amount0Out: "0", Amount1Out: "305487"},
+		},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			pool := config.PoolConfig{
+				ID: sample.pool, Protocol: "uniswap-v2",
+				Token0: "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", Token1: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359",
+				FeeNumerator: 3, FeeDenominator: 1000,
+				V2: &config.V2PoolConfig{ExpectedFactory: sample.factory,
+					ExpectedCodeSHA256: "8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4"},
+			}
+			fixture := fmt.Sprintf("polygon-%s-%d", sample.name, sample.height)
+			verifyNativeSwapHistoryFromPublicRPCs(t, domain.LegacyV2SwapDecoder, fixture, "evm:137", sample.height, sample.hash, pool, []domain.SwapFact{sample.swap})
+		})
+	}
+}
+
 func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain string, height uint64, hash string, pool config.PoolConfig, want []domain.SwapFact) {
 	t.Helper()
 	fixture := readNativeServiceFixture(t, name)
 	first := nativeServiceFromResults(t, chain, fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 	peer := nativeServiceFromResults(t, chain, fixture["peer_genesis"], fixture["peer_block"], fixture["peer_full_block"], fixture["peer_receipts"])
+	if chain == "evm:137" {
+		// Match the live Polygon window's budget for the native block and both witnesses.
+		first.chain.NativeProof.MaxBytes = 32 << 20
+	}
 	if raw, found := fixture["settlement_headers"]; found {
 		for _, pair := range []struct {
 			headers   json.RawMessage
@@ -418,9 +457,11 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		return err
 	}
 	ctx := context.Background()
-	legacy, err := adapter.ReadFacts(ctx, first.block.Number)
-	if err != nil || legacy.DecoderVersion != domain.LegacyV2SwapDecoder || len(legacy.Blocks) != 1 || len(legacy.Blocks[0].Swaps) != 0 {
-		t.Fatalf("legacy scope changed: %+v, %v (cause: %v)", legacy, err, errors.Unwrap(err))
+	if decoder != domain.LegacyV2SwapDecoder {
+		legacy, err := adapter.ReadFacts(ctx, first.block.Number)
+		if err != nil || legacy.DecoderVersion != domain.LegacyV2SwapDecoder || len(legacy.Blocks) != 1 || len(legacy.Blocks[0].Swaps) != 0 {
+			t.Fatalf("legacy scope changed: %+v, %v (cause: %v)", legacy, err, errors.Unwrap(err))
+		}
 	}
 	adapter.Chain.UniswapV3Journal = decoder == domain.NativeUniswapV3SwapDecoder
 	adapter.Chain.OPStackSwapJournal = decoder == domain.NativeOPStackSwapDecoder
@@ -432,7 +473,7 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 	}
 	read, err := adapter.ReadFacts(ctx, first.block.Number)
 	if err != nil || read.DecoderVersion != decoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
-		t.Fatalf("history facts: %+v, replayed %+v, %v", read, replayed, err)
+		t.Fatalf("history facts: %+v, replayed %+v, %v (cause: %v)", read, replayed, err, errors.Unwrap(err))
 	}
 	row := read.Blocks[0]
 	if row.Block.Number != height || row.Block.Hash != hash {
@@ -475,7 +516,7 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 			t.Fatalf("legacy Uniswap V3 scope accepted a Slipstream pool: %v", err)
 		}
 	}
-	if decoder == domain.AvalancheLFJHistoryDecoder || decoder == domain.NativeArbitrumSushiSwapDecoder {
+	if decoder == domain.LegacyV2SwapDecoder || decoder == domain.AvalancheLFJHistoryDecoder || decoder == domain.NativeArbitrumSushiSwapDecoder {
 		var witness []evm.Log
 		if err := json.Unmarshal(fixture["witness_logs"], &witness); err != nil || len(witness) != len(want) {
 			t.Fatalf("independent log observation: %d logs, %v", len(witness), err)
@@ -487,7 +528,9 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		for i, expected := range want {
 			log := witness[i]
 			position := fmt.Sprintf("0x%x", expected.LogIndex)
-			if log.TxHash != expected.TxHash || log.Index != position || log.BlockHash != row.Block.Hash ||
+			if log.Address != pool.ID || log.Removed || log.TxHash != expected.TxHash || log.Index != position ||
+				log.TxIndex != fmt.Sprintf("0x%x", expected.TxIndex) || log.BlockHash != row.Block.Hash ||
+				expected.TxIndex >= uint64(len(receipts)) ||
 				!slices.ContainsFunc(receipts[expected.TxIndex].Logs, func(candidate evm.Log) bool {
 					return candidate.Address == pool.ID && candidate.Index == position && candidate.Data == log.Data &&
 						slices.Equal(candidate.Topics, log.Topics)
