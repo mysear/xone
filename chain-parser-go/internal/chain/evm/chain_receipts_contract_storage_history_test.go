@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -459,6 +460,7 @@ func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig,
 		parsed.V3.Tick != -255169 || parsed.V3.Liquidity.Big().Cmp(new(big.Int).SetBytes(common.FromHex(liquidity))) != 0 {
 		t.Fatal("historical parser state differs from the native pool proof")
 	}
+	checkAvalancheHistoricalV3TickProofs(t, parsed, pinned, proof.Account)
 	const wirePath = "../../../test/contracts/avalanche-99661975-v3-state.json"
 	got, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
@@ -467,6 +469,70 @@ func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig,
 	want, err := os.ReadFile(wirePath)
 	if err != nil || !bytes.Equal(append(got, '\n'), want) {
 		t.Fatal("historical parser output differs from the Router fixture", err)
+	}
+}
+
+func checkAvalancheHistoricalV3TickProofs(t *testing.T, pool domain.Pool, pinned map[string]any, account VerifiedAccountCommitment) {
+	t.Helper()
+	state := pool.V3
+	if len(state.TickWords) != 1 {
+		t.Fatal("expected one historical bitmap word")
+	}
+	mappingKey := func(index int32, base uint64) string {
+		return crypto.Keccak256Hash(common.FromHex(signedArg(index) + fmt.Sprintf("%064x", base))).Hex()
+	}
+	word := state.TickWords[0]
+	keys := []string{mappingKey(word.WordPos, 6)}
+	expected := map[string]common.Hash{keys[0]: common.BigToHash(word.Bitmap.Big())}
+	signedWidth := new(big.Int).Lsh(big.NewInt(1), 128)
+	for _, tick := range state.Ticks {
+		key := mappingKey(tick.Tick, 5)
+		net, ok := new(big.Int).SetString(tick.LiquidityNet, 10)
+		if !ok {
+			t.Fatal("invalid historical tick liquidity", tick.Tick)
+		}
+		// Solidity packs liquidityGross in the lower half and signed
+		// liquidityNet in the upper half of the first Tick.Info word.
+		net.Mod(net, signedWidth)
+		packed := net.Lsh(net, 128).Or(net, tick.LiquidityGross.Big())
+		keys = append(keys, key)
+		expected[key] = common.BigToHash(packed)
+	}
+	const batchSize = 20
+	capture := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-contract-storage/testdata/avalanche-99661975-v3-tick-proofs.json.gz")
+	if len(expected) != len(keys) || len(capture) != (len(keys)+batchSize-1)/batchSize {
+		t.Fatal("historical tick proof inventory mismatch")
+	}
+	anchor := account.StateAnchor
+	genesis, _ := knownBodyGenesis(pool.ChainKey)
+	source := ContractStorageSource{ChainKey: pool.ChainKey, GenesisHash: genesis}
+	ctx := context.Background()
+	encoding, err := contractStorageEncoding(source, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(keys); i += batchSize {
+		logical := keys[i:min(i+batchSize, len(keys))]
+		physical := make([]string, 0, len(logical))
+		for _, key := range logical {
+			_, mapped, err := contractPhysicalKey(encoding, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			physical = append(physical, mapped)
+		}
+		id := strconv.Itoa(i / batchSize)
+		raw := capture.checkedResult(t, id, "eth_getProof", []any{pool.PoolID, physical, pinned})
+		proof, err := VerifyContractAccountProof(ctx, source, anchor, logical, raw, 1<<20)
+		if err != nil || !proof.Account.Exists || proof.Account.Address != pool.PoolID || proof.Account.CodeHash != account.CodeHash {
+			t.Fatal("historical tick proof changed pool identity", id, err)
+		}
+		for _, key := range logical {
+			value, err := proof.StorageValue(key)
+			if err != nil || common.HexToHash(value) != expected[key] {
+				t.Fatal("historical bitmap or tick liquidity differs from the parent proof", key, err)
+			}
+		}
 	}
 }
 
