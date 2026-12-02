@@ -325,6 +325,10 @@ pub struct HistoryRestoreResult {
 pub(crate) struct HistoryArchiveCandidate {
     suffix: String,
     payload: Vec<u8>,
+}
+
+pub(crate) struct HistoryArchiveSelection {
+    pub pages: Vec<HistoryArchiveCandidate>,
     pub room_for_next_page: bool,
 }
 
@@ -1346,7 +1350,10 @@ impl HistoryQueue {
         })
     }
 
-    pub(crate) fn archive_candidate(&self) -> Result<Option<HistoryArchiveCandidate>> {
+    pub(crate) fn archive_candidates(
+        &self,
+        maximum: u8,
+    ) -> Result<Option<HistoryArchiveSelection>> {
         let db = self.lock_history_operation(None)?;
         let Some(state) = read(&db)? else {
             return Ok(None);
@@ -1362,18 +1369,28 @@ impl HistoryQueue {
                 .is_some_and(|bytes| bytes <= limits.max_history_bytes);
         let mut iter = db.db.raw_iterator();
         iter.seek(PAGE_PREFIX.as_bytes());
-        iter.status().map_err(|_| err("HISTORY_READ"))?;
-        let (key, raw) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
-        let suffix = key
-            .strip_prefix(PAGE_PREFIX.as_bytes())
-            .and_then(|key| std::str::from_utf8(key).ok())
-            .ok_or_else(|| err("HISTORY_CORRUPT"))?;
-        if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
-            return Err(err("HISTORY_CORRUPT"));
+        let count = state.local_records().min(u64::from(maximum));
+        let mut pages = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            if index > 0 {
+                iter.next();
+            }
+            iter.status().map_err(|_| err("HISTORY_READ"))?;
+            let (key, raw) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
+            let suffix = key
+                .strip_prefix(PAGE_PREFIX.as_bytes())
+                .and_then(|key| std::str::from_utf8(key).ok())
+                .ok_or_else(|| err("HISTORY_CORRUPT"))?;
+            if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
+                return Err(err("HISTORY_CORRUPT"));
+            }
+            pages.push(HistoryArchiveCandidate {
+                suffix: suffix.to_owned(),
+                payload: raw.to_vec(),
+            });
         }
-        Ok(Some(HistoryArchiveCandidate {
-            suffix: suffix.to_owned(),
-            payload: raw.to_vec(),
+        Ok(Some(HistoryArchiveSelection {
+            pages,
             room_for_next_page,
         }))
     }
@@ -1383,9 +1400,7 @@ impl HistoryQueue {
         candidate: HistoryArchiveCandidate,
         now: u64,
     ) -> Result<HistoryArchivePage> {
-        let HistoryArchiveCandidate {
-            suffix, payload, ..
-        } = candidate;
+        let HistoryArchiveCandidate { suffix, payload } = candidate;
         let page: HistoryPage =
             serde_json::from_slice(&payload).map_err(|_| err("HISTORY_CORRUPT"))?;
         let dataset_revision = format!("{}/{:020}", hash(&page.dataset)?, page.canonical_revision);

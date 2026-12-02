@@ -256,15 +256,18 @@ local page. The receipt, needed boundary records, and quota accounting
 commit in one RocksDB batch. Upload failures leave the local evidence available,
 and retrying across a restart reuses identical remote objects.
 
-A scheduler turn first selects one durable archive page and checks local
-capacity. Archive preparation, including decoding and hashing, can then run
-alongside the next replay turn and continue through upload. The overlap
-requires room for a full page and its two boundary records, under both the
-local count and byte limits. With less room, the worker waits for the archive
-attempt before claiming more work. A page leaves RocksDB after both remote
-objects pass readback verification and the receipt commits locally. The turn
-charges elapsed wall time from both operations to the existing history duty
-cycle.
+A scheduler turn selects up to `history.solana_parallel_pages` durable pages
+for offload and checks local capacity. Two-page mode can prepare and upload
+the two selected pages concurrently. The earlier archive attempt settles
+before the later one can reclaim local storage. A failed attempt leaves its
+local page recoverable for retry. Each page leaves RocksDB only after its two
+remote objects pass readback verification and its receipt commits locally.
+
+Archive preparation and upload can also overlap the next replay. This
+requires room for a full page and its boundary records under the local count
+and byte limits. With less room, the worker waits for the archive attempts
+before claiming more work. The existing history duty cycle charges the
+turn's elapsed wall time.
 
 The history status reports total, local, and archived page counts, along
 with the dataset hash and any archive error. A local quota counts retained

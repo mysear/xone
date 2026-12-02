@@ -956,6 +956,7 @@ struct ArchiveStore {
 }
 
 struct ManifestGate {
+    from: u64,
     release: std::sync::Arc<tokio::sync::Semaphore>,
     started: tokio::sync::watch::Sender<bool>,
 }
@@ -987,7 +988,18 @@ async fn archive_object(
         if !store.manifest_writable.load(Ordering::SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        let gate = store.manifest_gate.lock().unwrap().take();
+        let gate = {
+            let mut gate = store.manifest_gate.lock().unwrap();
+            let manifest: Value = serde_json::from_slice(&body).unwrap();
+            if gate
+                .as_ref()
+                .is_some_and(|gate| manifest["from"] == gate.from)
+            {
+                gate.take()
+            } else {
+                None
+            }
+        };
         if let Some(gate) = gate {
             gate.started.send_replace(true);
             gate.release.acquire().await.unwrap().forget();
@@ -1047,6 +1059,7 @@ async fn replay_commits_while_a_previous_page_waits_for_its_archive_manifest() {
     store.manifest_writable.store(true, Ordering::SeqCst);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *store.manifest_gate.lock().unwrap() = Some(ManifestGate {
+        from: 1,
         release: gate.clone(),
         started: source.pending.clone(),
     });
@@ -1089,6 +1102,84 @@ async fn replay_commits_while_a_previous_page_waits_for_its_archive_manifest() {
     assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
     let after: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(after["reference"], current["reference"]);
+    parser.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_history_archives_upload_together_and_reclaim_in_slot_order() {
+    use std::sync::Arc;
+
+    let (mut h, source, server) = setup(23).await;
+    source.head.store(130, Ordering::SeqCst);
+    source.pending.send_replace(true);
+    h.cfg.config.history.solana_parallel_pages = Some(2);
+    h.cfg.config.journal.request_timeout_ms = 5_000;
+    let window = Duration::from_secs(10);
+    let store = Arc::new(ArchiveStore::default());
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 2).await;
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 30_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 130));
+    h.send_block(&c, 130, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let retained = wait_history_within(&url, window, |s| {
+        s["queue"]["records"] == 2 && s["archive_error"] == "CHECKPOINT_REMOTE_PUT_STATUS"
+    })
+    .await;
+    assert_eq!(retained["queue"]["local_records"], 2);
+    assert_eq!(retained["queue"]["archived_records"], 0);
+    let online: Value = baseline(&url).await.json().await.unwrap();
+
+    let (started, mut earlier_manifest) = tokio::sync::watch::channel(false);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.manifest_gate.lock().unwrap() = Some(ManifestGate {
+        from: 1,
+        release: release.clone(),
+        started,
+    });
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    tokio::time::timeout(window, earlier_manifest.wait_for(|started| *started))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let has_later_manifest = store.objects.lock().unwrap().iter().any(|(key, raw)| {
+                key.ends_with("/manifest.json")
+                    && serde_json::from_slice::<Value>(raw).unwrap()["from"] == 129
+            });
+            if has_later_manifest {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the later manifest must upload while the earlier manifest is held");
+    let held = history_status(&url).await;
+    assert_eq!(held["queue"]["local_records"], 2);
+    assert_eq!(held["queue"]["archived_records"], 0);
+    release.add_permits(1);
+
+    let archived = wait_history_within(&url, window, |s| s["queue"]["archived_records"] == 2).await;
+    assert_eq!(archived["queue"]["local_records"], 0);
+    assert_eq!(archived["queue"]["covered_ranges"][0]["to"], 129);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
+    assert_eq!(store.objects.lock().unwrap().len(), 4);
+    let after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(after["reference"], online["reference"]);
     parser.close().await;
     http.abort();
     objects.abort();

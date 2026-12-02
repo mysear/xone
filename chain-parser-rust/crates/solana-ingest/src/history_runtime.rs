@@ -1365,6 +1365,11 @@ struct FetchedHistory {
     read: HistoryRead,
     source_has_headroom: bool,
 }
+
+struct UploadedHistory {
+    page: HistoryArchivePage,
+    receipt: HistoryArchiveReceipt,
+}
 impl HistoryRuntime {
     pub fn new(
         config: &ConfigSnapshot,
@@ -1809,14 +1814,14 @@ impl HistoryRuntime {
         }
     }
 
-    async fn archive_one(
+    async fn upload_archive(
         &self,
         queue: &HistoryQueue,
         remote: &Remote,
         candidate: HistoryArchiveCandidate,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
-    ) -> Result<bool> {
+    ) -> Result<Option<UploadedHistory>> {
         let reader = queue.clone();
         let page = tokio::task::spawn_blocking(move || {
             reader.prepare_archive(candidate, xone_observability::now_ms())
@@ -1825,17 +1830,74 @@ impl HistoryRuntime {
         .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
         let receipt = tokio::select! {
             biased;
-            _ = stop.changed() => return Ok(false),
-            _ = changes.changed() => return Ok(false),
+            _ = stop.changed() => return Ok(None),
+            _ = changes.changed() => return Ok(None),
             result = tokio::time::timeout(self.timeout, remote.archive_history(&page)) => {
                 result.map_err(|_| err("HISTORY_ARCHIVE_DEADLINE"))??
             }
+        };
+        Ok(Some(UploadedHistory { page, receipt }))
+    }
+
+    async fn finish_archive(
+        queue: &HistoryQueue,
+        uploaded: Option<UploadedHistory>,
+    ) -> Result<bool> {
+        let Some(UploadedHistory { page, receipt }) = uploaded else {
+            return Ok(false);
         };
         let owner = queue.clone();
         tokio::task::spawn_blocking(move || owner.finish_archive(&page, &receipt))
             .await
             .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
         Ok(true)
+    }
+
+    async fn archive_pages(
+        &self,
+        queue: &HistoryQueue,
+        remote: &Remote,
+        pages: Vec<HistoryArchiveCandidate>,
+        stop: &mut watch::Receiver<bool>,
+        changes: &mut watch::Receiver<u64>,
+    ) -> Result<bool> {
+        let mut pages = pages.into_iter();
+        let Some(first) = pages.next() else {
+            return Ok(false);
+        };
+        let mut second_stop = stop.clone();
+        let mut second_changes = changes.clone();
+        let earlier = async {
+            let uploaded = self
+                .upload_archive(queue, remote, first, stop, changes)
+                .await?;
+            Self::finish_archive(queue, uploaded).await
+        };
+        let Some(second) = pages.next() else {
+            return earlier.await;
+        };
+        let (first_result, later) = tokio::join!(
+            earlier,
+            self.upload_archive(queue, remote, second, &mut second_stop, &mut second_changes)
+        );
+        // Uploads are independent. Serialize the slot-ordered local writes
+        // that replace the payloads with receipts and shared boundary keys.
+        let second_result = if *second_stop.borrow()
+            || second_stop.has_changed().is_err()
+            || second_changes.has_changed().unwrap_or(true)
+            || self.closed.load(Ordering::SeqCst)
+        {
+            Ok(false)
+        } else {
+            match later {
+                Ok(uploaded) => Self::finish_archive(queue, uploaded).await,
+                Err(error) => Err(error),
+            }
+        };
+        let first_finished = matches!(first_result, Ok(true));
+        first_result
+            .and(second_result)
+            .map(|second_finished| first_finished || second_finished)
     }
 
     async fn replay_pages(
@@ -1992,9 +2054,10 @@ impl HistoryRuntime {
                     .get(key)
                     .is_none_or(|retry| started >= *retry)
             });
-            let candidate = if remote.is_some() {
+            let selection = if remote.is_some() {
                 let reader = queue.clone();
-                tokio::task::spawn_blocking(move || reader.archive_candidate())
+                let parallel_pages = self.parallel_pages;
+                tokio::task::spawn_blocking(move || reader.archive_candidates(parallel_pages))
                     .await
                     .map_err(|_| err("HISTORY_WORKER_JOIN"))
                     .and_then(|result| result)
@@ -2005,23 +2068,23 @@ impl HistoryRuntime {
                 break;
             }
 
-            // Choose an already durable page before claiming work. Its
-            // preparation and upload can overlap the next page's replay.
-            let wait_for_archive = candidate
+            // Select durable pages before claiming work. Their preparation
+            // and upload can overlap the next replay.
+            let wait_for_archive = selection
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .is_some_and(|page| !page.room_for_next_page);
+                .is_some_and(|selection| !selection.room_for_next_page);
             let mut archive_stop = stop.clone();
             let mut archive_changes = changes.clone();
             let (archived, mut replayed) = tokio::join!(
                 async {
-                    match (remote, candidate?) {
-                        (Some(remote), Some(page)) => {
-                            self.archive_one(
+                    match (remote, selection?) {
+                        (Some(remote), Some(selection)) => {
+                            self.archive_pages(
                                 queue,
                                 remote,
-                                page,
+                                selection.pages,
                                 &mut archive_stop,
                                 &mut archive_changes,
                             )
