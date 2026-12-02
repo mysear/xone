@@ -38,6 +38,9 @@ class PublicPoolProbe(unittest.TestCase):
                 return dict(self.block, hash="0x" + "f"*64)
             return self.block
         if method == "eth_getCode":
+            if params[0] == self.pool['factory'] and self.pool['protocol'] == 'pancake-v3':
+                self.assertEqual(params[1], self.block['number'])
+                return '0x6002' if self.change == 'factory-code' else '0x6000'
             self.assertEqual(params, [self.pool["pool"], self.block["number"]])
             return "0x6001" if self.change == "code" else "0x6000"
         self.assertEqual(method, "eth_call")
@@ -49,6 +52,8 @@ class PublicPoolProbe(unittest.TestCase):
             "0xc45a0155": [0 if self.change == "factory" else int(self.pool["factory"], 16)],
             "0x0902f1ac": self.balance, "0x3850c7bd": [1 << 96, (1 << 256)-3, 0, 1, 1, 0, 1],
             "0x1a686502": [60],
+            "0x540d4918": [1 if self.change == 'lm' else 0],
+            "0xddca3f43": [self.pool.get('fee_numerator', 500)],
             "0xd0c93a7c": [3],
             "0x5339c296" + "f" * 64: [(1 << 254) | (1 << 255)],
         }[call["data"]]
@@ -60,6 +65,16 @@ class PublicPoolProbe(unittest.TestCase):
             self.assertEqual(row["contract_state"], dict(sqrt_price_x96=str(1 << 96), tick=-3, liquidity="60"))
             self.pool["protocol"] = "pancake-v2"
             self.assertEqual(smoke.check_public_pool(self.target)["contract_state"], dict(reserve0="37", reserve1="55"))
+
+    def test_pancake_v3_probe_rejects_nonzero_lm_and_changed_factory(self):
+        self.pool.update(protocol='pancake-v3', fee_numerator=500,
+                         factory_runtime_sha256=self.pool['runtime_sha256'])
+        with patch.object(smoke, 'rpc', self.rpc):
+            self.assertEqual(smoke.check_public_pool(self.target)['contract_state']['fee_protocol'], 0)
+            for changed, reason in (('lm', 'execution scope'), ('factory-code', 'factory runtime')):
+                self.change = changed
+                with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, reason):
+                    smoke.check_public_pool(self.target)
 
     def test_checks_v3_quote_ticks_and_rejects_a_changed_published_tick(self):
         config = dict(tick_word_radius=0, tick_read_batch_size=2, max_initialized_ticks=256)

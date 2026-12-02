@@ -76,6 +76,18 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 对已有采集目录使用 `--replay-directory` 可直接重新执行离线验收。指定与采集一致的 `--chain`，追赶和采集参数沿用留存配置。回放验证首末见证引用和完整 journal，在新临时目录通过两个本机端点读取原始归档。新采集在 `online-window.json` 的 `pool_witness_records` 保留首末池状态核对的 RPC 请求、原始响应及 SHA-256。离线按请求顺序重新解码并核对已发布池状态。旧归档继续核对已留存的池状态。
 
+BNB Smart Chain 的 Pancake V3 连续窗口可选择固定的 USDT/USDC 池。首末状态复核池和工厂字节码、零 LM、费率、价格、流动性及当前 bitmap 字的所有初始化 tick。开启 Router 时，两家 RPC 的 QuoterV2 都必须在末块返回与 Router 一致的双向 ExactIn 和 ExactOut。`--quoter-rpc-urls` 可单独指定支持历史状态读取的两家报价见证。保留窗口后，离线复验使用同一 `--pool-protocol pancake-v3` 和两组已归档的 QuoterV2 观测。
+
+```sh
+python3.11 -B integration/tools/acceptance/public_evm_window.py \
+  --chain bsc --pool-protocol pancake-v3 --commits 32 --window-timeout 330 \
+  --max-finalized-age-seconds 300 --max-tail-blocks 384 \
+  --block-stage-workers 4 --poll-interval-ms 7000 \
+  --rpc-urls https://bsc.nodereal.io https://bsc-rpc.publicnode.com \
+  --quoter-rpc-urls https://bnb-mainnet.g.alchemy.com/public https://bsc-rpc.publicnode.com \
+  --quote-binary dex-router/target/debug/dex-router
+```
+
 Avalanche 高度 101,689,767–101,689,806 的归档保留了 840 条封存记录。复验会重建 32 个同代提交、2 条 Swap 和连接到后继 finalized 头的 60 个区块头。
 
 ```sh

@@ -108,6 +108,19 @@
         "runtime_sha256": "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7",
         "fee_numerator": 25,
         "fee_denominator": 10000
+      },
+      "additional_public_pool_probes": {
+        "pancake-v3": {
+          "protocol": "pancake-v3",
+          "pool": "0x4f31fa980a675570939b737ebdde0471a4be40eb",
+          "factory": "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
+          "factory_runtime_sha256": "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00",
+          "token0": "0x55d398326f99059ff775485246999027b3197955",
+          "token1": "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
+          "runtime_sha256": "4e6b549278388c4e5f267e2da3d97f536ab375976d97fdd884ca5d83de9511c5",
+          "fee_numerator": 500,
+          "fee_denominator": 1000000
+        }
       }
     },
     "solana": {

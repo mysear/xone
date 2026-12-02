@@ -110,6 +110,50 @@ class PublicWindow(unittest.TestCase):
                     changed[index]['request']['params'][0]['data'] = '0xc6a5026a'
                 replay_v3_quoter(target, ref, changed)
 
+    def test_pancake_quote_replay_requires_two_matching_pool_bound_sources(self):
+        targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']
+        bsc = targets['bsc']
+        probe = bsc['additional_public_pool_probes']['pancake-v3']
+        target = dict(bsc, public_pool_probe=probe)
+        config, owner_chain = config_for(target)
+        self.assertTrue(owner_chain['pools'][0]['v3']['tick_read_multicall'])
+        first_url, second_url = 'https://first-quoter.example', 'https://second-quoter.example'
+        ref = block(200)
+        header = dict(number=hex(200), hash=ref['hash'], parentHash=ref['parent_hash'], timestamp=hex(200))
+        values = iter([header, '0x' + probe['factory'][2:].zfill(64), '0x' + probe['pool'][2:].zfill(64),
+                       *(f'0x{amount:064x}' + '0' * 192 for amount in [11, 22, 33, 44]), header])
+        observations = []
+
+        def read(method, params):
+            result = next(values)
+            observations.append(dict(request=dict(jsonrpc='2.0', id=1, method=method, params=params),
+                                     response=dict(jsonrpc='2.0', id=1, result=result)))
+            return result
+
+        self.assertEqual(v3_quote_amounts(target, ref, read), [11, 22, 33, 44])
+        record = dict(reference=dict(block=ref))
+        online = dict(first=record, last=record, records=[record], pool_checks=[], quotes=[],
+                      quoter_rpc_urls=[first_url, second_url],
+                      quoter_observations={first_url: observations, second_url: copy.deepcopy(observations)})
+        with (patch('public_evm_window.replay', return_value={}),
+              patch('public_evm_window.verify_quotes') as verify):
+            report = replay_report(None, Path('/private'), config, owner_chain, online)
+            self.assertEqual(report['quoter_rpc_urls'], online['quoter_rpc_urls'])
+            self.assertEqual(verify.call_args.kwargs['quoter_amounts'], [11, 22, 33, 44])
+            for error, index, result in (('POOL', 2, '0x' + '0' * 64),
+                                         ('DISAGREEMENT', 3, f'0x{12:064x}' + '0' * 192)):
+                changed = copy.deepcopy(online)
+                changed['quoter_observations'][second_url][index]['response']['result'] = result
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, f'PUBLIC_WINDOW_QUOTER_{error}'):
+                    replay_report(None, Path('/private'), config, owner_chain, changed)
+            one_host = dict(online, quoter_rpc_urls=[first_url, first_url + '/alternate'],
+                            quoter_observations={first_url: observations, first_url + '/alternate': observations})
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_QUOTER_SOURCES'):
+                replay_report(None, Path('/private'), config, owner_chain, one_host)
+            online['quoter_observations'].pop(second_url)
+            with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_QUOTER_SOURCES'):
+                replay_report(None, Path('/private'), config, owner_chain, online)
+
     def test_quotes_reject_wrong_direction_snapshot_and_exact_out_rounding(self):
         probe = dict(protocol='uniswap-v2-complete', pool='pool', token0='a', token1='b',
                      fee_denominator=1000, fee_numerator=0)

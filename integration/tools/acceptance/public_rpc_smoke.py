@@ -23,9 +23,12 @@ from current_v2_evidence import pairs
 ROOT = Path(__file__).resolve().parents[3]
 SOL_BLOCK = {"commitment": "finalized", "transactionDetails": "none", "rewards": False,
              "maxSupportedTransactionVersion": 0}
+V3_PROBE_PROTOCOLS = {'uniswap-v3', 'pancake-v3'}
 V3_MULTICALL = {
     "evm:1": ("0xca11bde05977b3631167028862be2a173976ca11",
               "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
+    "evm:56": ("0xca11bde05977b3631167028862be2a173976ca11",
+               "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
     "evm:8453": ("0xca11bde05977b3631167028862be2a173976ca11",
                  "2756d7c52baee85cacb504f6ee1df7aad6809ac8d94a4a111d76991f90d36d6e"),
     "evm:43114": ("0xca11bde05977b3631167028862be2a173976ca11",
@@ -220,13 +223,25 @@ def check_public_pool(target, expected=None, urls=None, v3_config=None, *, excha
                 if r0 >= 1 << 112 or r1 >= 1 << 112 or stamp >= 1 << 32:
                     raise RuntimeError("invalid V2 reserve encoding")
                 state = dict(reserve0=str(r0), reserve1=str(r1))
-            elif probe["protocol"] == "uniswap-v3":
+            elif probe["protocol"] in V3_PROBE_PROTOCOLS:
                 slot = abi_words(url, pool, "0x3850c7bd", height, 7, read=read)
                 liquidity, = abi_words(url, pool, "0x1a686502", height, 1, read=read)
                 tick = slot[1] - (1 << 256) if slot[1] >= 1 << 255 else slot[1]
                 if not 0 < slot[0] < 1 << 160 or not -887272 <= tick < 887272 or liquidity >= 1 << 128:
                     raise RuntimeError("invalid V3 price, tick or liquidity")
                 state = dict(sqrt_price_x96=str(slot[0]), tick=tick, liquidity=str(liquidity))
+                if probe['protocol'] == 'pancake-v3':
+                    code = read(url, 'eth_getCode', [probe['factory'], height])
+                    if (not isinstance(code, str) or not re.fullmatch(r'0x(?:[0-9a-fA-F]{2})+', code)
+                            or hashlib.sha256(bytes.fromhex(code[2:])).hexdigest() != probe['factory_runtime_sha256']):
+                        raise RuntimeError('Pancake V3 factory runtime differs')
+                    lm, = abi_words(url, pool, '0x540d4918', height, 1, read=read)
+                    fee, = abi_words(url, pool, '0xddca3f43', height, 1, read=read)
+                    if lm != 0 or fee != probe['fee_numerator'] or slot[6] != 1:
+                        raise RuntimeError('Pancake V3 execution scope differs')
+                    if (slot[5] >> 16) > 10000 or (slot[5] & 65535) > 10000:
+                        raise RuntimeError('invalid Pancake V3 protocol fee')
+                    state['fee_protocol'] = slot[5]
                 if v3_config is not None:
                     state.update(v3_tick_state(url, pool, height, tick, v3_config, read=read, exchange=exchange))
             else:
@@ -302,12 +317,14 @@ def probe_owner_chain(base, target):
     pool = {key: probe[key] for key in ("protocol", "token0", "token1", "fee_numerator", "fee_denominator")}
     pool["id"] = probe["pool"]
     identity = dict(expected_factory=probe["factory"], expected_code_sha256=probe["runtime_sha256"])
-    if pool["protocol"] == "uniswap-v3":
+    if pool["protocol"] in V3_PROBE_PROTOCOLS:
         # Free endpoints impose different batch limits. Polygon's dRPC witness
         # rejects batches above ten, including on failover from PublicNode.
         batch_size = {"evm:8453": 1, "evm:137": 10}.get(target["chain_key"], 16)
         pool["v3"] = dict(identity, tick_word_radius=0, tick_read_concurrency=4, tick_read_batch_size=batch_size,
                           max_initialized_ticks=256, max_steps=8192)
+        if pool['protocol'] == 'pancake-v3':
+            pool['v3']['expected_factory_code_sha256'] = probe['factory_runtime_sha256']
     elif pool["protocol"] in {"pancake-v2", "uniswap-v2-complete"}:
         pool["v2"] = identity
     else:
@@ -422,10 +439,12 @@ def check_snapshot(target, chain, snapshot, max_age_ms, *, verify_v3_ticks=False
             raise ValueError("published pool differs from the public pool probe")
         v3_config = chain["pools"][0].get("v3") if verify_v3_ticks else None
         row = check_public_pool(target, ref, urls, v3_config=v3_config, exchange=exchange)
-        values = pool["v3"] if pool["protocol"] == "uniswap-v3" else pool
+        values = pool["v3"] if pool["protocol"] in V3_PROBE_PROTOCOLS else pool
+        if pool['protocol'] == 'pancake-v3':
+            values = dict(values, fee_protocol=values.get('fee_protocol', 0))
         if any(values[key] != observed for key, observed in row["contract_state"].items()):
             raise ValueError("parser pool state differs from the same-block contract reads")
-        if pool["protocol"] == "uniswap-v3":
+        if pool["protocol"] in V3_PROBE_PROTOCOLS:
             row["initialized_ticks"] = len(values["ticks"])
     else:
         row = check_block(target, urls, ref)

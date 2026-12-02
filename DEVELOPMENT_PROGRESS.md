@@ -180,6 +180,10 @@ BSC Parlia 离线验证器已通过主网信任锚轮换 `136535000 → 13653600
 
 BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136530650` 各连续发布 4 个提交。正常 Router 消费 Go Parser 的 HTTP journal，在末块返回 USDT 与 WBNB 的双向免地址固定输入报价。报价绑定同一快照，用第二来源核对储备，再按协议整数公式核对金额。第一个窗口保留数据的离线复验报告逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
+2026-12-02，BSC Pancake V3 零 LM 的 USDT/USDC 池从 `136939270` 连续发布至 `136939308`，共 38 个同代提交。NodeReal 与 PublicNode 用于区块正文和回执核验，首末快照各核对当前 bitmap 字的 163 个初始化 tick。Go 使用按同块校验字节码和执行高度的 Multicall3 批读 tick。Alchemy 与 PublicNode 的末块 QuoterV2 各核对四份 Router 报价。双向 ExactIn 输出为 `998352352301262224` 和 `1000648966471620406`，ExactOut 所需输入为 `1001650366922408386` 和 `999351454412560318`，金额均按最小单位计。822 条原始记录在空 Pebble 中重建，优化模式复验报告逐字节一致，窗口摘要为 `927b68c5ca0afdc5795dd83ada548331e89ba2ed1411bc0e2b0cce2e91a90292`。另以三源核对的 epoch `136937000` 为锚验证 1,495 份 Parlia 签名，最终化至 `136939494`，同一窗口的带签名离线回放通过。Python 两种模式各 50 项通过，Go 配置、EVM、目录与回放定向检查通过。历史非零 LM 迁移和 Pancake V3 Swap 事实标准化仍待验收。 [复验命令](integration/README.md#bsc-parlia-finality)
+
+两家解析 RPC 的原始回执均包含该池在 `136939292`、交易 `0x55ea3ecadf3a7c431176e82120ff7fa3b3d11732b20e07f55c214dd23fc92acd` 中日志索引 `18` 的 Pancake V3 Swap。当前 journal 没有发布该标准化事实。各轮临时构建、采集和回放目录已清理。 [事实解码](chain-parser-go/internal/chain/evm/facts.go)
+
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
 2026-12-01，Ethereum USDC/WETH Uniswap V3 使用固定代码摘要的 Multicall3 读取 tick，常规 Go Parser 通过 dRPC 和 Tenderly 从 `26532673` 连续发布到 `26532679`。末块四份免地址报价均与 QuoterV2 一致。USDC → WETH 的 ExactIn 输出为 `586932793227657`，ExactOut 买入 `1000000000000000` 需要 `1703773`。反向 ExactIn 输出为 `1702069`，ExactOut 买入 `1000000` 需要 `587520173389560`。当 finalized 高度整批前进时，验收沿父哈希回溯到报价高度，逐块重算区块头。Python 优化模式下的离线回放报告与在线报告逐字节相同。此次窗口使用 30 分钟新鲜度和 3 个区块读取 worker。Python 验收单测 30 项通过，Go 配置、Multicall 和祖先验证定向回归通过。临时源码、编译件、采集数据、报告和日志已清理，本轮未生成 Docker 资源。 [连续窗口验收 `--chain ethereum --pool-protocol uniswap-v3`](integration/tools/acceptance/public_evm_window.py)

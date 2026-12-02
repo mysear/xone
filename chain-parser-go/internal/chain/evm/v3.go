@@ -232,7 +232,7 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	read, batchSize := reader.readTicks, v.TickReadBatchSize
 	if v.TickReadMulticall {
 		address, digest := v3MulticallDeployment(a.Chain.Key)
-		if address == "" || p.Protocol != "uniswap-v3" || batchSize != 0 || options.height == 0 {
+		if address == "" || !config.SupportsV3TickMulticall(a.Chain.Key, p.Protocol) || batchSize != 0 || options.height == 0 {
 			return domain.Pool{}, errors.New("V3_TICK_MULTICALL_CONFIG")
 		}
 		if len(initialized) != 0 {

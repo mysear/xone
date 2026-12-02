@@ -136,6 +136,19 @@ type V3PoolConfig struct {
 	TickReadBatchSize                uint32 `json:"tick_read_batch_size,omitempty"`
 	TickReadMulticall                bool   `json:"tick_read_multicall,omitempty"`
 }
+
+// SupportsV3TickMulticall identifies protocols with a pinned aggregate deployment and tick ABI.
+func SupportsV3TickMulticall(chain, protocol string) bool {
+	switch chain {
+	case "evm:1", "evm:8453", "evm:42161", "evm:43114":
+		return protocol == "uniswap-v3"
+	case "evm:56":
+		return protocol == "pancake-v3"
+	default:
+		return false
+	}
+}
+
 type V2PoolConfig struct {
 	ExpectedFactory    string `json:"expected_factory"`
 	ExpectedCodeSHA256 string `json:"expected_code_sha256"`
@@ -1245,7 +1258,7 @@ func (c Config) Validate(expected string) error {
 				if v == nil || v.TickWordRadius > 16 || v.TickReadConcurrency > 4 || v.TickReadBatchSize > 16 || v.MaxInitializedTicks == 0 || v.MaxInitializedTicks > 4096 || v.MaxSteps == 0 || v.MaxSteps > 8192 || p.FeeDenominator != 1000000 || p.FeeNumerator >= 1000000 {
 					return invalid()
 				}
-				if v.TickReadMulticall && (p.Protocol != "uniswap-v3" || (ch.Key != "evm:1" && ch.Key != "evm:8453" && ch.Key != "evm:42161" && ch.Key != "evm:43114") || v.TickReadBatchSize != 0) {
+				if v.TickReadMulticall && (!SupportsV3TickMulticall(ch.Key, p.Protocol) || v.TickReadBatchSize != 0) {
 					return invalid()
 				}
 				for _, a := range []string{p.ID, p.Token0, p.Token1, v.ExpectedFactory} {

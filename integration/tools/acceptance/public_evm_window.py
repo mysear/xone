@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from beacon_owner_archive import LIMITS as REPLAY_LIMITS
 from configuration import config_for as service_config
 from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
-from public_rpc_smoke import (ROOT, V3_MULTICALL, check_public_pool, check_snapshot, owner_process,
+from public_rpc_smoke import (ROOT, V3_MULTICALL, V3_PROBE_PROTOCOLS, check_public_pool, check_snapshot, owner_process,
                               probe_owner_chain, rpc, rpc_wire)
 from r01_public_catalog_evm_process import read_http
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
@@ -36,6 +36,7 @@ V3_QUOTERS = {
     # QuoterV2 deployment and test amount in each pool token's base units.
     'evm:1': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**6, 10**15)),
     'evm:10': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**6, 10**15)),
+    'evm:56': ('0xb048bbc1ee6b733fffcfb9e9cef7375518e25997', (10**18, 10**18)),
     'evm:137': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**15, 10**6)),
     'evm:8453': ('0x3d4e44eb1374240ce5f1b871ab261cd16335b76a', (10**15, 10**6)),
     'evm:42161': ('0x61ffe014ba17989e743c5f6cb21bf9697530b21e', (10**15, 10**6)),
@@ -268,7 +269,7 @@ def state_witness(chain):
     # check_snapshot tries the URLs in reverse order and reports the one used.
     v3_witness = {'evm:10': (OP_STATE_WITNESS, 4), 'evm:8453': (BASE_STATE_WITNESS, 1),
                   'evm:43114': ('https://avalanche.gateway.tenderly.co', 1)}.get(chain['key'])
-    if (v3_witness is not None or chain['key'] in V3_MULTICALL) and 'v3' in chain['pools'][0]:
+    if (v3_witness is not None or chain['key'] in V3_MULTICALL) and chain.get('pools') and 'v3' in chain['pools'][0]:
         scope = copy.deepcopy(chain)
         scope['rpc_urls'] = [secondary]
         config = scope['pools'][0]['v3']
@@ -355,7 +356,7 @@ def verify_pool_witness(target, chain, check, records):
     result = check_public_pool(target, check['block'], [endpoint], witness['pools'][0].get('v3'),
                                exchange=recorded_reply)
     result.update(parser=target['owner'], pools=[result['pool']])
-    if result['protocol'] == 'uniswap-v3':
+    if result['protocol'] in V3_PROBE_PROTOCOLS:
         result['initialized_ticks'] = len(result['contract_state']['ticks'])
     require(seen == len(records) and result == check, 'PUBLIC_WINDOW_POOL_WITNESS_PROJECTION')
 
@@ -409,7 +410,7 @@ def parser_log_tail(log):
 def quote_requests(target, *, exact_out=True):
     pool = target['public_pool_probe']
     amounts = (10**18, 10**18)
-    if pool['protocol'] == 'uniswap-v3':
+    if pool['protocol'] in V3_PROBE_PROTOCOLS:
         _, amounts = V3_QUOTERS[target['chain_key']]
     tokens = (pool['token0'], pool['token1'])
     for direction in range(2):
@@ -429,7 +430,7 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
     scale = probe['fee_denominator']
     fee_factor = scale - probe['fee_numerator']
     reserves = {probe['token0']: int(pool['reserve0']), probe['token1']: int(pool['reserve1'])}
-    require((quoter_amounts is not None) == (probe['protocol'] == 'uniswap-v3'), 'PUBLIC_WINDOW_QUOTER_REQUIRED')
+    require((quoter_amounts is not None) == (probe['protocol'] in V3_PROBE_PROTOCOLS), 'PUBLIC_WINDOW_QUOTER_REQUIRED')
     for index, (request, quote) in enumerate(zip(requests, quotes)):
         kind = request['kind']
         require(quote['snapshotRef'] == record['reference'] and quote['chainKey'] == target['chain_key']
@@ -471,6 +472,11 @@ def v3_quote_amounts(target, block, read):
     check_block()
     factory = read('eth_call', [dict(to=quoter, data='0xc45a0155'), tag])
     require(factory == '0x' + probe['factory'][2:].zfill(64), 'PUBLIC_WINDOW_QUOTER_FACTORY')
+    if probe['protocol'] == 'pancake-v3':
+        data = (f"0x1698ee82{probe['token0'][2:]:0>64}{probe['token1'][2:]:0>64}"
+                f"{probe['fee_numerator']:064x}")
+        pool = read('eth_call', [dict(to=probe['factory'], data=data), tag])
+        require(pool == '0x' + probe['pool'][2:].zfill(64), 'PUBLIC_WINDOW_QUOTER_POOL')
     amounts = []
     for request in quote_requests(target):
         exact_in = request['kind'] == 'EXACT_IN'
@@ -501,7 +507,8 @@ def capture_v3_quoter(target, block, endpoint):
 
 
 def replay_v3_quoter(target, block, observations):
-    require(isinstance(observations, list) and len(observations) == 7, 'PUBLIC_WINDOW_QUOTER_COVERAGE')
+    count = 8 if target['public_pool_probe']['protocol'] == 'pancake-v3' else 7
+    require(isinstance(observations, list) and len(observations) == count, 'PUBLIC_WINDOW_QUOTER_COVERAGE')
     records = iter(observations)
 
     def exchange(_endpoint, request, _method):
@@ -510,6 +517,17 @@ def replay_v3_quoter(target, block, observations):
         return observation['response']
 
     return v3_quote_amounts(target, block, lambda method, params: rpc('', method, params, exchange=exchange))
+
+
+def valid_quoter_sources(urls):
+    if not isinstance(urls, list) or len(urls) != 2 or not all(isinstance(url, str) for url in urls):
+        return False
+    try:
+        endpoints = [urlsplit(url) for url in urls]
+    except ValueError:
+        return False
+    return (all(url.scheme == 'https' and url.hostname and url.username is None and not url.fragment
+                for url in endpoints) and endpoints[0].hostname != endpoints[1].hostname)
 
 
 def start_quote_router(stack, binary, owner):
@@ -916,7 +934,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
     if 'quotes' in online:
         pool, = chain['pools']
         probe = dict(pool, pool=pool['id'])
-        is_v3 = pool['protocol'] == 'uniswap-v3'
+        is_v3 = pool['protocol'] in V3_PROBE_PROTOCOLS
         if is_v3:
             probe['factory'] = pool['v3']['expected_factory']
         target = dict(chain_key=chain['key'], public_pool_probe=probe)
@@ -929,7 +947,19 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         last_record = online['records'][-1]
         quoter_amounts = None
         if is_v3:
-            quoter_amounts = replay_v3_quoter(target, last_record['reference']['block'], online['quoter_observations'])
+            block = last_record['reference']['block']
+            observations = online['quoter_observations']
+            if pool['protocol'] == 'pancake-v3':
+                sources = online.get('quoter_rpc_urls', chain['rpc_urls'])
+                require(valid_quoter_sources(sources) and isinstance(observations, dict)
+                        and set(observations) == set(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
+                first_amounts, second_amounts = (replay_v3_quoter(target, block, observations[url])
+                                                for url in sources)
+                require(first_amounts == second_amounts, 'PUBLIC_WINDOW_QUOTER_DISAGREEMENT')
+                quoter_amounts = first_amounts
+                result['quoter_rpc_urls'] = sources
+            else:
+                quoter_amounts = replay_v3_quoter(target, block, observations)
         verify_quotes(target, last_record, quotes, exact_out=exact_out, quoter_amounts=quoter_amounts)
         result['quote_checks'] = [
             dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
@@ -952,11 +982,14 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
     protocol = probe['protocol']
     identity_fields = ('protocol', 'token0', 'token1')
     pool, = chain['pools']
-    profile = pool['v3' if protocol == 'uniswap-v3' else 'v2']
+    profile = pool['v3' if protocol in V3_PROBE_PROTOCOLS else 'v2']
     require(chain['genesis_hash'] == target['genesis_hash'] and pool['id'] == probe['pool']
             and all(pool[key] == probe[key] for key in (*identity_fields, 'fee_numerator', 'fee_denominator'))
             and profile['expected_factory'] == probe['factory']
             and profile['expected_code_sha256'] == probe['runtime_sha256'], 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
+    if protocol == 'pancake-v3':
+        require(profile.get('expected_factory_code_sha256') == probe['factory_runtime_sha256'],
+                'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
     config['state']['path'] = str(directory / 'state')
     online_path = directory / 'online-window.json'
     require(online_path.stat().st_size <= 512 << 20, 'PUBLIC_WINDOW_JOURNAL_FILE_BUDGET')
@@ -970,15 +1003,22 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         published, = snapshot['pools']
         require(published['pool_id'] == probe['pool'] and published['chain_key'] == chain['key']
                 and all(published[key] == probe[key] for key in identity_fields), 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
-        if protocol == 'uniswap-v3':
+        if protocol in V3_PROBE_PROTOCOLS:
             state = published['v3']
             fields = ('sqrt_price_x96', 'tick', 'liquidity', 'tick_spacing', 'tick_words', 'ticks')
+            if protocol == 'pancake-v3':
+                require(state['factory_code_sha256'] == probe['factory_runtime_sha256'],
+                        'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
+                state = dict(state, fee_protocol=state.get('fee_protocol', 0))
+                fields += ('fee_protocol',)
         else:
             state = published
             fields = ('reserve0', 'reserve1')
         require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key']
                 and check['pool'] == probe['pool'] and check.get('protocol', protocol) == protocol
                 and check['contract_state'] == {key: state[key] for key in fields}, 'PUBLIC_WINDOW_RETAINED_WITNESS')
+    if protocol == 'pancake-v3':
+        require('pool_witness_records' in online, 'PUBLIC_WINDOW_POOL_WITNESS_REQUIRED')
     if 'pool_witness_records' in online:
         first_records, last_records = online['pool_witness_records']
         verify_pool_witness(target, chain, first_check, first_records)
@@ -1025,6 +1065,8 @@ def main(argv=None):
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     parser.add_argument('--quote-binary', type=Path,
                         help='check address-free quotes in both directions through a live Router')
+    parser.add_argument('--quoter-rpc-urls', nargs=2, metavar=('FIRST', 'SECOND'),
+                        help='use two archival HTTPS QuoterV2 sources for the Pancake V3 quote window')
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
@@ -1041,8 +1083,12 @@ def main(argv=None):
     quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
     if args.quote_binary is not None and (args.replay_directory is not None or
             quote_scope not in V2_SWAP_WITNESSES and
-            not (quote_scope[1] == 'uniswap-v3' and quote_scope[0] in V3_QUOTERS)):
+            not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
         parser.error('--quote-binary requires a live capture of a pinned V2 or V3 pool')
+    if args.quoter_rpc_urls is not None and (quote_scope != ('evm:56', 'pancake-v3')
+                                             or args.quote_binary is None
+                                             or not valid_quoter_sources(args.quoter_rpc_urls)):
+        parser.error('--quoter-rpc-urls requires a live Pancake V3 Router capture and two distinct HTTPS hosts')
     parlia = None
     if args.parlia_headers is not None or args.parlia_anchor is not None:
         if (args.chain != 'bsc' or args.replay_directory is None or args.parlia_headers is None
@@ -1106,7 +1152,16 @@ def main(argv=None):
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
             if quotes is not None:
                 online['quotes'] = quotes
-                if chain['pools'][0]['protocol'] == 'uniswap-v3':
+                protocol = chain['pools'][0]['protocol']
+                if protocol == 'pancake-v3':
+                    block = last['reference']['block']
+                    sources = args.quoter_rpc_urls or chain['rpc_urls']
+                    require(valid_quoter_sources(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
+                    with ThreadPoolExecutor(max_workers=2) as workers:
+                        observations = workers.map(lambda url: capture_v3_quoter(target, block, url), sources)
+                        online['quoter_observations'] = dict(zip(sources, observations))
+                    online['quoter_rpc_urls'] = sources
+                elif protocol in V3_PROBE_PROTOCOLS:
                     online['quoter_observations'] = capture_v3_quoter(
                         target, last['reference']['block'], last_check['rpc'])
             if 'rpc_records' in first_check or 'rpc_records' in last_check:
