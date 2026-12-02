@@ -1302,6 +1302,76 @@ async fn two_history_archives_upload_together_and_reclaim_in_slot_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_resumes_when_the_first_archive_releases_local_quota() {
+    use std::sync::Arc;
+
+    let (mut h, _, server) = setup(48).await;
+    h.cfg.config.history.solana_parallel_pages = Some(2);
+    h.cfg.config.journal.request_timeout_ms = 5000;
+    let store = Arc::new(ArchiveStore::default());
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 2).await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 10000;
+    let (started, mut held_manifest) = tokio::sync::watch::channel(false);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.manifest_gate.lock().unwrap() = Some(ManifestGate {
+        from: 2,
+        release: release.clone(),
+        started,
+    });
+
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let full = wait_history(&url, |s| {
+        s["queue"]["local_records"] == 2 && s["archive_error"] == "CHECKPOINT_REMOTE_PUT_STATUS"
+    })
+    .await;
+    assert_eq!(full["queue"]["covered_ranges"][0]["to"], 2);
+    assert_eq!(full["queue"]["archived_records"], 0);
+    let initial: Value = baseline(&url).await.json().await.unwrap();
+
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(4), held_manifest.wait_for(|held| *held))
+        .await
+        .expect("the second archive must reach the manifest hold point")
+        .unwrap();
+    let resumed = wait_history_within(&url, Duration::from_secs(2), |s| {
+        s["queue"]["records"] == 3 && s["queue"]["archived_records"] == 1
+    })
+    .await;
+    assert_eq!(resumed["queue"]["local_records"], 2);
+    assert!(
+        resumed["queue"]["covered_ranges"][0]["to"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+    let current: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(current["reference"], initial["reference"]);
+
+    release.add_permits(1);
+    wait_history(&url, |s| {
+        s["queue"]["archived_records"]
+            .as_u64()
+            .is_some_and(|count| count >= 2)
+    })
+    .await;
+    parser.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_resumes() {
     use sha2::{Digest, Sha256};
     use std::sync::Arc;

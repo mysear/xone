@@ -314,9 +314,10 @@ and its receipt commits locally.
 
 Archive preparation and upload can also overlap the next replay. This
 requires room for a full page and its boundary records under the local count
-and byte limits. With less room, the worker waits for the archive attempts
-before claiming more work. The default history duty cycle charges the
-turn's elapsed wall time.
+and byte limits. With less room, the worker tries to claim after each durable
+archive receipt in the initial archive batch. The queue checks the reclaimed
+capacity against the live limits before admitting a replay batch. The default
+history duty cycle charges the turn's elapsed wall time.
 
 Set `history.solana_dedicated_rpc_pacing: true` to use work-based pacing with
 dedicated replay RPCs. Every configured chain must supply explicit

@@ -2161,6 +2161,7 @@ impl HistoryRuntime {
         pages: Vec<HistoryArchiveCandidate>,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
+        reclaimed: Option<&mpsc::Sender<()>>,
     ) -> Result<bool> {
         let stop = &*stop;
         let changes = &*changes;
@@ -2178,7 +2179,11 @@ impl HistoryRuntime {
             if self.history_cancelled(stop, changes) {
                 return Ok(false);
             }
-            Self::finish_archive(queue, uploaded?).await
+            let archived = Self::finish_archive(queue, uploaded?).await?;
+            if let Some(reclaimed) = reclaimed.filter(|_| archived) {
+                let _ = reclaimed.try_send(());
+            }
+            Ok(archived)
         })
         .await
     }
@@ -2444,50 +2449,78 @@ impl HistoryRuntime {
                 .is_some_and(|selection| !selection.room_for_next_page);
             let mut archive_stop = stop.clone();
             let mut archive_changes = changes.clone();
-            let (committed, ready) = mpsc::channel(usize::from(self.parallel_pages));
-            let (archived, mut replayed): (Result<bool>, Result<bool>) = tokio::join!(
+            let parallel = usize::from(self.parallel_pages);
+            let (committed, ready) = mpsc::channel(parallel);
+            let (reclaimed, mut quota) = mpsc::channel(parallel);
+            let (archived, replayed): (Result<bool>, Result<bool>) = tokio::join!(
                 async {
                     let mut ready = ready;
                     let Some(remote) = remote else {
+                        drop(reclaimed);
                         return Ok(false);
                     };
-                    let mut pages = selection?.map_or_else(Vec::new, |selection| selection.pages);
-                    let mut remaining = usize::from(self.parallel_pages);
-                    let mut archived = false;
-                    while !self.history_cancelled(&archive_stop, &archive_changes) {
-                        if !pages.is_empty() {
-                            remaining -= pages.len();
-                            archived |= HistoryTurnWork::elapsed(
-                                meter,
-                                self.archive_pages(
-                                    queue,
-                                    remote,
-                                    pages,
-                                    &mut archive_stop,
-                                    &mut archive_changes,
-                                ),
-                            )
-                            .await?;
-                        }
-                        if remaining == 0 {
-                            break;
-                        }
+                    if self.history_cancelled(&archive_stop, &archive_changes) {
+                        return Ok(false);
+                    }
+                    let initial = selection?.map_or_else(Vec::new, |selection| selection.pages);
+                    let mut remaining = parallel - initial.len();
+                    let mut archived = HistoryTurnWork::elapsed(
+                        meter,
+                        self.archive_pages(
+                            queue,
+                            remote,
+                            initial,
+                            &mut archive_stop,
+                            &mut archive_changes,
+                            Some(&reclaimed),
+                        ),
+                    )
+                    .await?;
+                    // Further uploads depend on replay handing over fresh
+                    // pages. Stop sending quota events before waiting for it.
+                    drop(reclaimed);
+                    while remaining > 0 && !self.history_cancelled(&archive_stop, &archive_changes)
+                    {
                         let Some(page) = ready.recv().await else {
                             break;
                         };
-                        pages = vec![page];
+                        let mut pages = vec![page];
                         while pages.len() < remaining {
                             let Ok(page) = ready.try_recv() else { break };
                             pages.push(page);
                         }
+                        remaining -= pages.len();
+                        archived |= HistoryTurnWork::elapsed(
+                            meter,
+                            self.archive_pages(
+                                queue,
+                                remote,
+                                pages,
+                                &mut archive_stop,
+                                &mut archive_changes,
+                                None,
+                            ),
+                        )
+                        .await?;
                     }
                     Ok(archived)
                 },
                 async {
-                    let replayed = if wait_for_archive {
-                        Ok(false)
-                    } else {
-                        HistoryTurnWork::active(
+                    let mut replayed = Ok(false);
+                    let mut attempted = false;
+                    loop {
+                        let quota_open =
+                            (!wait_for_archive && !attempted) || quota.recv().await.is_some();
+                        // If no receipt landed, still let the queue report
+                        // its current quota state after the archive attempt.
+                        if !quota_open && attempted {
+                            break;
+                        }
+                        if self.history_cancelled(&stop, &changes) {
+                            break;
+                        }
+                        attempted = true;
+                        replayed = HistoryTurnWork::active(
                             meter,
                             self.replay_pages(
                                 key,
@@ -2498,8 +2531,11 @@ impl HistoryRuntime {
                                 remote.map(|_| &committed),
                             ),
                         )
-                        .await
-                    };
+                        .await;
+                        if !matches!(replayed, Ok(false)) {
+                            break;
+                        }
+                    }
                     drop(committed);
                     replayed
                 },
@@ -2519,21 +2555,6 @@ impl HistoryRuntime {
                     }
                 }
             }
-            // A full local quota may have prevented a claim. Try once after
-            // the durable archive receipt frees capacity.
-            if (wait_for_archive || matches!(archived, Ok(true)))
-                && matches!(replayed, Ok(false))
-                && !*stop.borrow()
-                && !self.closed.load(Ordering::SeqCst)
-                && !changes.has_changed().unwrap_or(true)
-            {
-                replayed = HistoryTurnWork::active(
-                    meter,
-                    self.replay_pages(key, queue, &mut stop, &mut changes, meter, None),
-                )
-                .await;
-            }
-
             let finished = Instant::now();
             if let Some(meter) = meter {
                 scheduler.finish_charged(started, finished, meter.charged());

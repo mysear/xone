@@ -1571,7 +1571,7 @@ impl HistoryQueue {
     }
 
     pub(crate) fn claim_pages(&self, now: u64, maximum: u8) -> Result<Vec<HistoryClaim>> {
-        let mut db = self.lock()?;
+        let mut db = self.lock_history_operation(None)?;
         let mut s = self.state(&db)?;
         if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
             return Ok(Vec::new());
