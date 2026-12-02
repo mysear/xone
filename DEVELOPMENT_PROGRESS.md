@@ -200,6 +200,10 @@ OP Mainnet `160197943` 的固定块回归另用两家来源的封存正文和 42
 
 同日 Arbitrum One `529368807` 的官方 RPC 和 Tenderly 各提供原生区块正文和 10 份回执。dRPC 独立核对同一块的交易索引 `3`、日志索引 `11`，WETH 输入 `58711585181677649`，USDC 输出 `97885554`，均按最小单位计。Go 历史入口及原生证据回放均核对同一笔 Swap。Arbitrum、OP Mainnet 和 Base 的固定块 Go 竞态回归通过。涉及 `529368803` 的连续验收在 finalized 头一次推进 1,223 个高度时超出试验配置的 384 块上限，服务按启动策略换代。Arbitrum 的连续 Swap 和报价联验仍待复验。 [固定块夹具](chain-parser-go/test/fixtures/native-catalog-replay/arbitrum-uniswap-v3-529368807.json.gz)
 
+同日 Base 主网 `65006610–65006642` 通过 32 个同代提交。Base 官方 RPC 和 Tenderly 核验区块及回执，PublicNode 核对 `65006624` 的 Swap。Tenderly 核对首末各 255 个初始化 tick，末块四份双向 ExactIn、ExactOut 与 Tenderly 和 PublicNode 的 QuoterV2 一致。复验逐个重算 1,794 个原生执行头，连接末块至 RPC 报告的 finalized 头 `65008435`。635 条封存记录重建同一 journal，历史读取和原生证据重放核对同一笔 Swap。优化模式冷回放从发布归档解压后与现场逐字节一致。首次尝试的 finalized 头推进了 2,125 块，触发 384 块尾窗的换代保护，通过轮在验收配置中把尾窗设为 4,096 块。窗口摘要为 `5057bf52bce2419bef467271a96c1745b2df41ac4ec5bc60f59f2a4bc575cc46`。 [归档与复验命令](integration/README.md#base-uniswap-v3-swap-window)
+
+Swap 日志验收可覆盖 256 个连续区块，每次最多读取 64 块。所有分段读取使用同一家来源并与完整 journal 核对，来源切换会重读全窗口。普通和优化模式各 62 项 Python 定向回归通过，覆盖分段边界和来源切换。 [验收入口](integration/tools/acceptance/public_evm_window.py)
+
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
 2026-12-01，Ethereum USDC/WETH Uniswap V3 使用固定代码摘要的 Multicall3 读取 tick，常规 Go Parser 通过 dRPC 和 Tenderly 从 `26532673` 连续发布到 `26532679`。末块四份免地址报价均与 QuoterV2 一致。USDC → WETH 的 ExactIn 输出为 `586932793227657`，ExactOut 买入 `1000000000000000` 需要 `1703773`。反向 ExactIn 输出为 `1702069`，ExactOut 买入 `1000000` 需要 `587520173389560`。当 finalized 高度整批前进时，验收沿父哈希回溯到报价高度，逐块重算区块头。Python 优化模式下的离线回放报告与在线报告逐字节相同。此次窗口使用 30 分钟新鲜度和 3 个区块读取 worker。Python 验收单测 30 项通过，Go 配置、Multicall 和祖先验证定向回归通过。临时源码、编译件、采集数据、报告和日志已清理，本轮未生成 Docker 资源。 [连续窗口验收 `--chain ethereum --pool-protocol uniswap-v3`](integration/tools/acceptance/public_evm_window.py)

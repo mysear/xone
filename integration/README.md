@@ -150,6 +150,10 @@ printf '%s  %s\n' b815da41d1957b2f8b5de70cef95e77757d0231ea8e9497cc57b15c0b43ecf
 
 Base 高度 64,002,232–64,002,264 的现场复验使用采集器自动选择的后继 finalized 头。沿用上述命令，归档改为 `base-finalized-window-64002232.tar.gz`，归档 SHA-256 为 `d2aeda823f3e10c966e52374215e8e9a1e4565cb0f342a5d170fd6916db58173`，提交数为 `32`。离线报告 SHA-256 为 `3a3a609c369fa0caa0f159b02559bb87e5a56c51504030c2c0088b659fd3c4e4`。
 
+<a id="base-uniswap-v3-swap-window"></a>
+
+Base 的 Uniswap V3 Swap 窗口 `65006610–65006642` 沿用上述命令，归档换为 `base-uniswap-v3-finalized-window-65006610.tar.gz`，使用 `--pool-protocol uniswap-v3 --commits 32 --require-swaps`。归档 SHA-256 为 `94be7fd89e797656074d03adb4c6a26b238ffad190bd39414a5df163d44721f5`。现场及冷回放报告的 SHA-256 均为 `1252e686e707bd096415578261968ca76efd6023dead4aa51a2a0f5c2ee0ec28`。
+
 OP Mainnet 高度 160,197,183–160,197,215 的归档包含 32 个同代连续提交、572 条 owner 原始记录及 38 条独立池状态响应。Go 把末次提交连接到 finalized 高度 160,197,357，逐个重算 143 个区块头。OP 官方 RPC 在窗口两端各复核 28 个初始化 tick。沿用上述复验命令，将归档改为 `op-finalized-window-160197183.tar.gz`，使用 `--chain optimism --commits 32`。归档 SHA-256 为 `cc17dcb34d6d0b47d4b79927a96532f615ee0f889a72a3aae7c3641426272da0`，离线报告 SHA-256 为 `70c2a979b30e0f5f6dc8c8d1b4933d8e7bef57d2adfdce69e754672f2f91fe9f`。
 
 OP Mainnet 使用 512 MiB 归档预算的现场复验覆盖高度 160,197,930–160,197,994，共 64 个同代连续提交。保留 1,144 条 owner 记录、38 条独立池状态响应及通往 finalized 高度 160,198,135 的 142 个原生区块头。复验使用 `op-finalized-window-160197930.tar.gz` 和 `--chain optimism --commits 64`。归档 SHA-256 为 `7c208ce53b0ca1b6264c1b71bed757416ab446928c3010add5176b7e06b95cf6`，离线报告 SHA-256 为 `96f8b0dd284976a76dce1d194c24996f062dcc69181c4afe76a53400809f5506`。
@@ -157,6 +161,8 @@ OP Mainnet 使用 512 MiB 归档预算的现场复验覆盖高度 160,197,930–
 <a id="op-uniswap-v3-swap-window"></a>
 
 OP Mainnet 的 Uniswap V3 Swap 窗口覆盖 `160295585–160295617`，独立日志和两组末块 QuoterV2 响应随 907 条 owner 记录归档。现场与离线报告的 SHA-256 均为 `cf1212ed814bc8dcf737dfc416a618cbd1b6fefba88d9918c1df15ee5dbaabb2`。OP Mainnet 和 Arbitrum 的验收入口在候选日志来源中优先选用解析器配置之外的端点。请求失败可以切换，头和日志核对不一致会拒绝该窗口。
+
+`--require-swaps` 支持最长 256 个连续区块的日志核对。验收按每个请求最多 64 块读取同一来源的日志，再将合并结果与整个 journal 窗口逐项比较。需要切换来源时，从头重新读取该窗口。
 
 ```sh
 xone_window=$(mktemp -d)

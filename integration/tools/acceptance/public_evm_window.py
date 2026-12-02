@@ -69,7 +69,8 @@ L2_FINALIZED_ANCESTRY_CHAINS = {'evm:10', 'evm:8453', 'evm:42161'}
 MAX_L2_FINALIZED_ANCESTRY_HEADERS = 4096
 MAX_FINALIZED_ANCESTRY_BYTES = 128 << 20
 FINALIZED_ANCESTRY_TIMEOUT = 240
-MAX_SWAP_WINDOW_BLOCKS = 128
+MAX_SWAP_WINDOW_BLOCKS = 256
+SWAP_LOG_QUERY_BLOCKS = 64
 MAX_POOL_WITNESS_CALLS = 4096
 MAX_POOL_WITNESS_BYTES = 16 << 20
 
@@ -710,10 +711,16 @@ def witness_swaps(target, records, *, owner_urls=()):
     require(2 <= last - first <= MAX_SWAP_WINDOW_BLOCKS, 'V2_SWAP_WITNESS_RANGE')
 
     def observe(url):
+        logs = []
+        for start in range(first + 1, last + 1, SWAP_LOG_QUERY_BLOCKS):
+            end = min(last, start + SWAP_LOG_QUERY_BLOCKS - 1)
+            rows = rpc(url, 'eth_getLogs', [dict(
+                address=probe['pool'], topics=[topic], fromBlock=hex(start), toBlock=hex(end))])
+            require(isinstance(rows, list), 'V2_SWAP_WITNESS_LOGS')
+            logs.extend(rows)
         return dict(
             rpc=url,
-            logs=rpc(url, 'eth_getLogs', [dict(
-                address=probe['pool'], topics=[topic], fromBlock=hex(first + 1), toBlock=hex(last))]),
+            logs=logs,
             chain_id=rpc(url, 'eth_chainId', []),
             first_block=rpc(url, 'eth_getBlockByNumber', [hex(first), False]),
             last_block=rpc(url, 'eth_getBlockByNumber', [hex(last), False]),

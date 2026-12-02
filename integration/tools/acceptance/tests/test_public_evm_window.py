@@ -122,6 +122,34 @@ class PublicWindow(unittest.TestCase):
                         witness_swaps(target, records, owner_urls=[primary])
                     self.assertEqual([call.args[0] for call in fetch.call_args_list], [independent] * 4)
 
+    def test_swap_log_queries_cover_the_numbered_window_without_crossing_page_boundaries(self):
+        chain = 'evm:42161'
+        pool = '0x' + 'a' * 40
+        target = dict(chain_key=chain, public_pool_probe=dict(pool=pool, protocol='uniswap-v3'))
+        first, last = (snapshot(block(height, chain), sequence) for height, sequence in ((20, 1), (237, 218)))
+        pages = ([], [dict(logIndex='0x1')], [], [dict(logIndex='0x2')])
+        responses = (*pages, '0xa4b1', {}, {})
+        with patch('public_evm_window.rpc', side_effect=responses) as fetch, \
+                patch('public_evm_window.verify_swap_witness', return_value={}) as verify:
+            _, observations = witness_swaps(target, [first, last])
+            self.assertEqual(observations['logs'], [*pages[1], *pages[3]])
+            self.assertEqual([call.args[1:] for call in fetch.call_args_list[:4]], [
+                ('eth_getLogs', [dict(address=pool, topics=[UNISWAP_V3_SWAP_TOPIC],
+                                      fromBlock=hex(start), toBlock=hex(end))])
+                for start, end in ((21, 84), (85, 148), (149, 212), (213, 237))])
+            verify.assert_called_once_with(target, [first, last], observations)
+        with patch('public_evm_window.rpc', side_effect=[[{'logIndex': '0x0'}], ValueError('HTTP 403'), *responses]) as fetch, \
+                patch('public_evm_window.verify_swap_witness', return_value={}):
+            _, observations = witness_swaps(target, [first, last])
+            fallback = SWAP_WITNESS_FALLBACKS[chain, 'uniswap-v3']
+            self.assertEqual(observations['rpc'], fallback)
+            self.assertEqual(observations['logs'], [*pages[1], *pages[3]])
+            self.assertEqual(fetch.call_args_list[2].args[1:], fetch.call_args_list[0].args[1:])
+        with patch('public_evm_window.rpc') as fetch:
+            with self.assertRaisesRegex(ValueError, 'V2_SWAP_WITNESS_RANGE'):
+                witness_swaps(target, [first, snapshot(block(277, chain), 258)])
+            fetch.assert_not_called()
+
     def test_polygon_witness_keeps_legacy_batch_layout(self):
         targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']
         _, current = config_for(targets['polygon'])
