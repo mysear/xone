@@ -196,6 +196,8 @@ Polygon PoS 主网 `98323372–98323404` 通过 32 个同代提交。QuickNode �
 
 OP Mainnet `160197943` 的固定块回归另用两家来源的封存正文和 42 份回执核验同块两个方向的 Swap，兼容原解码范围。固定块薄头从对应来源的完整正文投影交易哈希。Base 与 OP Mainnet 历史读取定向 Go 竞态回归通过，Python 普通和优化模式各 61 项通过。Arbitrum 的日志见证可回退到 dRPC，回归覆盖来源失败及拒绝日志不一致。 [固定块夹具](chain-parser-go/test/fixtures/native-catalog-replay/optimism-uniswap-v3-160197943.json.gz)
 
+同日 Ethereum 主网 `26540441–26540473` 通过 32 个同代提交，14 条 Swap 逐项匹配 PublicNode 的区间日志。dRPC 和 Tenderly 核验正文及回执，首末各复核 252 个初始化 tick，末块的四份双向 ExactIn 和 ExactOut 与 Tenderly、PublicNode 的 QuoterV2 一致。现场有一次 Multicall3 状态响应由备用 RPC 提供。修复后，冷回放只在首选来源没有该笔记录、且两侧请求参数完全相同并绑定规范区块哈希时使用封存的备用响应。645 条记录重建同一 journal，`26540442` 的历史证据复验通过。普通和优化模式的回放报告逐字节一致，SHA-256 为 `3f3be0da556a0f6fe0722790200f48d00f82dda33f86c377704f42d01135f88e`。OP Mainnet 留存窗口复验报告保持一致。 [验收命令](integration/README.md#ethereum-uniswap-v3-swap-window)
+
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
 2026-12-01，Ethereum USDC/WETH Uniswap V3 使用固定代码摘要的 Multicall3 读取 tick，常规 Go Parser 通过 dRPC 和 Tenderly 从 `26532673` 连续发布到 `26532679`。末块四份免地址报价均与 QuoterV2 一致。USDC → WETH 的 ExactIn 输出为 `586932793227657`，ExactOut 买入 `1000000000000000` 需要 `1703773`。反向 ExactIn 输出为 `1702069`，ExactOut 买入 `1000000` 需要 `587520173389560`。当 finalized 高度整批前进时，验收沿父哈希回溯到报价高度，逐块重算区块头。Python 优化模式下的离线回放报告与在线报告逐字节相同。此次窗口使用 30 分钟新鲜度和 3 个区块读取 worker。Python 验收单测 30 项通过，Go 配置、Multicall 和祖先验证定向回归通过。临时源码、编译件、采集数据、报告和日志已清理，本轮未生成 Docker 资源。 [连续窗口验收 `--chain ethereum --pool-protocol uniswap-v3`](integration/tools/acceptance/public_evm_window.py)

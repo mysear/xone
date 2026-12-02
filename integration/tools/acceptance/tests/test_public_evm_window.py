@@ -703,22 +703,24 @@ class PublicWindow(unittest.TestCase):
         path.write_bytes(encoded(dict(Digest=sha(encoded(sealed)), Payload=sealed)))
         return path
 
-    def test_avalanche_reroutes_only_sealed_hash_pinned_state_reads(self):
-        chain = 'evm:43114'
+    def test_numbered_replay_reroutes_only_sealed_hash_pinned_state_reads(self):
+        chain = 'evm:1'
         primary_url, secondary_url = 'https://one.example', 'https://two.example'
         primary = NumberedArchiveRPC(provider_id(primary_url), chain)
         secondary = NumberedArchiveRPC(provider_id(secondary_url), chain)
         primary.state_peer, secondary.state_peer = secondary, primary
         params = ['0x' + 'a' * 40, dict(blockHash=block(12, chain)['hash'], requireCanonical=True)]
+        call = [dict(to='0x' + 'b' * 40, data='0x252dba42'), params[1]]
         reply = encoded(dict(jsonrpc='2.0', id=1, result='0x01'))
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for method, arguments in [('eth_getCode', params), ('eth_getTransactionReceipt', params),
+            for method, arguments in [('eth_getCode', params), ('eth_call', call), ('eth_getTransactionReceipt', params),
                                       ('eth_getCode', [params[0], '0xc'])]:
                 path = self.write_rpc(directory, chain, secondary_url, method, arguments, reply)
                 secondary.add(path, method, arguments, reply)
             self.assertEqual(primary.response('eth_getCode', params), reply)
-            self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (0, 1, 1))
+            self.assertEqual(primary.response('eth_call', call), reply)
+            self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (0, 2, 2))
             for method, arguments in [('eth_getTransactionReceipt', params), ('eth_getCode', [params[0], '0xc']),
                                       ('eth_getCode', [params[0], dict(params[1], requireCanonical=False)])]:
                 with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
@@ -726,7 +728,7 @@ class PublicWindow(unittest.TestCase):
             local = self.write_rpc(directory, chain, primary_url, 'eth_getCode', params, reply)
             primary.add(local, 'eth_getCode', params, reply)
             self.assertEqual(primary.response('eth_getCode', params), reply)
-            self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (1, 1, 1))
+            self.assertEqual((primary.served, secondary.served, primary.rerouted_state_requests), (1, 2, 2))
 
     def test_bsc_numbered_replay_tolerates_only_reported_size_changes(self):
         chain, url, method, params = 'evm:56', 'https://one.example', 'eth_getBlockByNumber', ['0xc', True]

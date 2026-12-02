@@ -910,7 +910,7 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
     staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if staged_swaps else STAGED_V1
     sources, staged = read_window(archive, chain['rpc_urls'], chain['key'], rpc_type=NumberedArchiveRPC,
                                   staged_provider=staged_provider)
-    if chain['key'] in ('evm:56', 'evm:43114'):
+    if chain['key'] in ('evm:56', 'evm:43114') or chain.get('uniswap_v3_journal'):
         primary, secondary = sources.values()
         primary.state_peer, secondary.state_peer = secondary, primary
     loopback = copy.deepcopy(config)
