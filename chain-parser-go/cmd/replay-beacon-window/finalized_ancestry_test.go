@@ -13,12 +13,62 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/provenance"
+	"xone/chain-parser-go/internal/testfixture"
 )
+
+func TestEthereumUniswapV3WindowConnectsToBeaconFinality(t *testing.T) {
+	const checkpoint = "0x920150b0985b8dff3479b1241931307aeb8bd4581af65fcd3de3af89a87a757b"
+	var fixture struct {
+		First        domain.BlockRef              `json:"first"`
+		Quote        domain.BlockRef              `json:"quote"`
+		Signed       domain.BlockRef              `json:"signed"`
+		CapturedAtMS int64                        `json:"captured_at_ms"`
+		Proof        provenance.OnlineBeaconProof `json:"proof"`
+		Headers      []json.RawMessage            `json:"headers"`
+	}
+	testfixture.ReadGzipJSON(t, "../../test/fixtures/native-catalog-replay/ethereum-uniswap-v3-beacon-26540441.json.gz", &fixture)
+	proof, err := provenance.VerifyExecutionFinality(checkpoint, fixture.Proof.Bootstrap, fixture.Proof.Finality, fixture.Proof.Updates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = proof.CheckOnlineAge(time.UnixMilli(fixture.CapturedAtMS), 7*86400000, 3600000); err != nil {
+		t.Fatal(err)
+	}
+	if height, hash := proof.ExecutionBlock(); height != 26540633 || height != fixture.Signed.Number || hash != fixture.Signed.Hash {
+		t.Fatalf("unexpected signed execution anchor: %d %s", height, hash)
+	}
+	if fixture.First.Number != 26540441 || fixture.Quote.Number != 26540473 || len(fixture.Headers) != 193 {
+		t.Fatalf("unexpected Ethereum window: %d to %d, %d headers", fixture.First.Number, fixture.Quote.Number, len(fixture.Headers))
+	}
+	quoteOffset := int(fixture.Quote.Number - fixture.First.Number)
+	path := filepath.Join(t.TempDir(), "headers.ndjson")
+	check := func(headers []json.RawMessage, first, last domain.BlockRef) {
+		t.Helper()
+		var raw bytes.Buffer
+		for _, header := range headers {
+			if err := json.Compact(&raw, header); err != nil {
+				t.Fatal(err)
+			}
+			raw.WriteByte('\n')
+		}
+		if err := os.WriteFile(path, raw.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report, err := verifyFinalizedAncestry(context.Background(), path, finalizedAncestryBounds{First: first, Last: last})
+		if err != nil || report.Headers != uint64(len(headers)) {
+			t.Fatalf("invalid signed-path ancestry from %d to %d: %+v (%v)", first.Number, last.Number, report, err)
+		}
+	}
+	check(fixture.Headers[:quoteOffset+1], fixture.First, fixture.Quote)
+	check(fixture.Headers[quoteOffset:], fixture.Quote, fixture.Signed)
+}
 
 func TestAvalancheFinalizedAncestryRequiresSettledExecution(t *testing.T) {
 	source, err := os.Open("../../test/fixtures/historical-receipts/avalanche-current/settlement.json.gz")

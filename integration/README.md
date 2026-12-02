@@ -108,6 +108,8 @@ python3.11 -B integration/tools/acceptance/public_evm_window.py \
 
 Ethereum 的标准 Uniswap V3 池可沿用相同入口。使用 `--chain ethereum --pool-protocol uniswap-v3 --commits 32 --require-swaps`，两个解析 RPC 设为 `https://eth.drpc.org` 与 `https://mainnet.gateway.tenderly.co`，两个 QuoterV2 来源设为 `https://mainnet.gateway.tenderly.co` 与 `https://ethereum-rpc.publicnode.com`。主网复验使用 `--window-timeout 820 --max-finalized-age-seconds 1800 --max-tail-blocks 384 --block-stage-workers 2 --poll-interval-ms 12000`。封存回放允许在两个来源之间复用完全匹配的哈希固定状态请求，每一笔复用计入报告的 `rerouted_state_requests`。区块正文和回执仍从各自来源核验。
 
+从 `chain-parser-go` 运行 `go test -race ./cmd/replay-beacon-window -run '^TestEthereumUniswapV3WindowConnectsToBeaconFinality$'`，可离线重验这组窗口的信标签名及执行头连接。测试使用单独固定的检查点根、采集时间和七天检查点时效，逐头验证报价窗口 `26540441–26540473` 到签名执行块 `26540633` 的路径。 [信标来源目录](https://eth-clients.github.io/checkpoint-sync-endpoints/#mainnet)
+
 Avalanche 高度 101,689,767–101,689,806 的归档保留了 840 条封存记录。复验会重建 32 个同代提交、2 条 Swap 和连接到后继 finalized 头的 60 个区块头。
 
 ```sh
