@@ -49,6 +49,50 @@ fn baseline(
     db.lock().unwrap().publish_baseline(s).unwrap();
 }
 #[test]
+fn rate_limit_headers_do_not_compound_the_queue_transport_backoff() {
+    let limits = HistoryLimits::default();
+    let (path, db, queue) = fixture(limits.clone());
+    baseline(
+        &db,
+        1,
+        1,
+        "scope-a",
+        100,
+        vec![xone_domain::Gap {
+            from: 1,
+            to: 99,
+            reason: "HEAD_FIRST".into(),
+        }],
+    );
+    let now = xone_observability::now_ms();
+    let original = queue.claim(now).unwrap().unwrap();
+    queue.retry(&original, now, "HISTORY_HTTP_STATUS").unwrap();
+    let mut due = queue.status().unwrap().jobs[0].due_ms;
+    assert_eq!(due, now + 2 * limits.retry_min_ms);
+    for _ in 0..10 {
+        let claim = queue.claim(due).unwrap().unwrap();
+        assert_eq!((claim.from, claim.to), (original.from, original.to));
+        queue
+            .retry(&claim, due, "HISTORY_HTTP_RETRY_AFTER")
+            .unwrap();
+        let status = queue.status().unwrap();
+        assert_eq!(status.jobs[0].consecutive_failures, 1);
+        assert_eq!(status.jobs[0].due_ms, due + limits.retry_min_ms);
+        assert!(queue.claim(status.jobs[0].due_ms - 1).unwrap().is_none());
+        due = status.jobs[0].due_ms;
+    }
+    let claim = queue.claim(due).unwrap().unwrap();
+    queue.retry(&claim, due, "HISTORY_HTTP_STATUS").unwrap();
+    assert_eq!(
+        queue.status().unwrap().jobs[0].due_ms,
+        due + 4 * limits.retry_min_ms
+    );
+    drop(queue);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn huge_interval_is_one_durable_job_and_old_scope_claim_is_fenced() {
     let (path, db, q) = fixture(HistoryLimits::default());
     baseline(

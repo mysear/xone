@@ -1555,11 +1555,10 @@ impl HistoryRuntime {
             .archive_receipt(dataset, revision, from, to)
     }
 
-    fn ready_sources<'a>(
+    fn source_order<'a>(
         &'a self,
         key: &str,
         preferred: Option<&str>,
-        now: tokio::time::Instant,
     ) -> impl Iterator<Item = &'a HistorySource> + 'a {
         let sources = &self.sources[key];
         let preferred = preferred.and_then(|fingerprint| {
@@ -1571,7 +1570,6 @@ impl HistoryRuntime {
             .into_iter()
             .chain((0..sources.len()).filter(move |i| Some(*i) != preferred))
             .map(|i| &sources[i])
-            .filter(move |source| !source.cooling(now))
     }
 
     async fn try_sources<T, Read>(
@@ -1585,17 +1583,28 @@ impl HistoryRuntime {
     where
         Read: Future<Output = Result<T>> + Send,
     {
-        let order = self
-            .ready_sources(key, preferred, tokio::time::Instant::now())
-            .collect::<Vec<_>>();
-        let available = order.len();
-        let mut last = err(if available < self.sources[key].len() {
-            "HISTORY_HTTP_RETRY_AFTER"
-        } else {
+        let mut untried = self.source_order(key, preferred).collect::<Vec<_>>();
+        let mut last = err(if untried.is_empty() {
             "HISTORY_SOURCE_UNREACHABLE"
+        } else {
+            "HISTORY_HTTP_RETRY_AFTER"
         });
-        for (index, source) in order.into_iter().enumerate() {
-            let end = provider_deadline(deadline, available - index);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(err("HISTORY_SOURCE_DEADLINE"));
+            }
+            // Refresh readiness after each failure. Another endpoint may
+            // have finished cooling down while this claim was in flight.
+            let mut ready = untried
+                .iter()
+                .enumerate()
+                .filter_map(|(index, source)| (!source.cooling(now)).then_some(index));
+            let Some(index) = ready.next() else {
+                break;
+            };
+            let end = provider_deadline(deadline, 1 + ready.count());
+            let source = untried.remove(index);
             let reader = PublicSource {
                 http: self.http.clone(),
                 source: source.clone(),
@@ -1964,13 +1973,11 @@ impl HistoryRuntime {
 
         let second = claims.next();
         let alternate = second.as_ref().and_then(|_| {
-            self.ready_sources(
-                key,
-                first.last_rpc_source_fingerprint.as_deref(),
-                tokio::time::Instant::now(),
-            )
-            .nth(1)
-            .map(|source| source.fingerprint.as_str())
+            let now = tokio::time::Instant::now();
+            self.source_order(key, first.last_rpc_source_fingerprint.as_deref())
+                .filter(|source| !source.cooling(now))
+                .nth(1)
+                .map(|source| source.fingerprint.as_str())
         });
         let mut second_stop = stop.clone();
         let mut second_changes = changes.clone();

@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史 RPC 冷却到期与同次领取切换（2026-12-03，P0-1）
+
+历史 worker 在一次来源尝试失败后重新检查尚未尝试的端点。若有端点在上一读请求期间结束冷却，可在同一次领取中使用剩余时间和传输字节预算完成当前页。选定期限时只计入当下可用端点。带有效 `Retry-After` 的失败保留页宽和普通传输错误的计数，队列按最小重试间隔安排检查，由端点继续执行完整冷却。固定的后台墙钟调度占比继续约束历史任务。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归先让主端点冷却 2 秒，再让备用端点为下一页等待 2.1 秒后返回 503。旧版仅覆盖至 `128`。新版在第二次领取内切回已恢复的主端点，连续覆盖至 `129`，并核对归档候选的实际来源指纹。队列回归在一次普通错误之后连续写入十次带冷却头的错误，保持 250 毫秒的最小检查间隔和原游标范围。下一次普通错误仍按连续传输错误数退避。 [调度回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [队列回归](chain-parser-rust/crates/solana-ingest/tests/history_queue.rs)
+
+双源、双页和 15,000 毫秒读取期限的 120.211 秒主网窗口中，连续持久化推进 8 槽，finalized 推进 564 槽，连续积压从 30 增至 586 槽。Pocket 独立核对 PublicNode 提供的三份归档 `476644685–476644690` 共 34,949,812 字节和 4,258 笔有序交易主签名。初始、补扫中和结束共 12 份双向两跳报价通过。该窗口未采样到限流或归档错误。持续追赶和原生历史 Bank 仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 定向回归 177 项通过、3 项独立环境用例跳过。进度文档检查 17 项、Rust 格式和定向 Clippy 均通过。
+
 ## Router 新报价遇快照前进时有界重算（2026-12-03，P0-1）
 
 `/v1/quote` 与 `/v1/quote-exact-out` 的新报价在计算中遇到 `SNAPSHOT_REORGED` 时，会核对当前视图是否在同一链、权威、writer epoch、canonical epoch、池范围及适配器内前进。区块与日志游标须向前，相邻区块须链接父哈希。满足条件时在原请求期限内用最新完整视图重算一次。已发报价的准备、构建和模拟继续执行原快照校验。`xone_quote_refresh_retries_total` 统计触发的重算。 [Router 接口](dex-router/README.md)

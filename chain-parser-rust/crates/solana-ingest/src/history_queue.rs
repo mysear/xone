@@ -189,7 +189,9 @@ impl HistoryJob {
         self.phase = HistoryPhase::Backoff;
         self.lease_until_ms = 0;
         self.claim_head = None;
-        self.consecutive_failures = (self.consecutive_failures + 1).min(16);
+        if reason != "HISTORY_HTTP_RETRY_AFTER" {
+            self.consecutive_failures = (self.consecutive_failures + 1).min(16);
+        }
         self.last_error = reason.chars().take(128).collect();
     }
 }
@@ -1704,13 +1706,18 @@ impl HistoryQueue {
         } else {
             None
         };
-        j.due_ms = now.saturating_add(
-            self.registration
-                .limits
+        let limits = &self.registration.limits;
+        // The HTTP source already tracks the full Retry-After cooldown.
+        // Keep the queue's minimum interval for a zero or expired header.
+        let delay = if reason == "HISTORY_HTTP_RETRY_AFTER" {
+            limits.retry_min_ms
+        } else {
+            limits
                 .retry_min_ms
                 .saturating_mul(1u64 << j.consecutive_failures)
-                .min(self.registration.limits.retry_max_ms),
-        );
+                .min(limits.retry_max_ms)
+        };
+        j.due_ms = now.saturating_add(delay);
         s.last_error = j.last_error.clone();
         if let Some(reduced) = reduced.filter(|_| reason != "HISTORY_REMAINING_BYTES") {
             s.page_slots_hint = Some(

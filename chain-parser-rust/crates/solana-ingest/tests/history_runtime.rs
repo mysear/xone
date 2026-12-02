@@ -491,7 +491,8 @@ async fn public_history_rpc(
                 }
             }
             if mode == 44
-                || (mode == 42 && s.retry_after_responses.fetch_add(1, Ordering::SeqCst) == 0)
+                || (matches!(mode, 42 | 53)
+                    && s.retry_after_responses.fetch_add(1, Ordering::SeqCst) == 0)
             {
                 return (
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -500,6 +501,13 @@ async fn public_history_rpc(
             }
             if mode == 43 && from == 129 {
                 tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
+            if mode == 54 && from == 129 {
+                tokio::time::sleep(Duration::from_millis(2100)).await;
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":503}})),
+                );
             }
             if mode == 23 && from == 129 {
                 s.pending
@@ -531,7 +539,7 @@ async fn public_history_rpc(
                 json!([])
             } else if mode == 26 && to == 99 {
                 json!([99])
-            } else if matches!(mode, 8 | 21) || (matches!(mode, 23 | 43) && from < 98) {
+            } else if matches!(mode, 8 | 21) || (matches!(mode, 23 | 43 | 53 | 54) && from < 98) {
                 json!([98, 99, 100])
             } else {
                 json!((from.max(98)..=to).collect::<Vec<_>>())
@@ -542,7 +550,7 @@ async fn public_history_rpc(
                 body["params"][0].as_u64().unwrap()
             } else if mode == 8 {
                 150
-            } else if matches!(mode, 21 | 43) {
+            } else if matches!(mode, 21 | 43 | 53 | 54) {
                 129
             } else if mode == 31 && body["params"][0] == 99 {
                 100
@@ -642,7 +650,7 @@ async fn public_history_rpc(
                 } else if mode == 31 && slot == 100 {
                     98
                 } else if (mode == 8 && slot == 150)
-                    || (matches!(mode, 21 | 23 | 43) && slot == 129)
+                    || (matches!(mode, 21 | 23 | 43 | 53 | 54) && slot == 129)
                 {
                     100
                 } else {
@@ -751,9 +759,9 @@ async fn history_rpc(
         .layer(axum::middleware::map_response(
             move |mut response: axum::response::Response| async move {
                 if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS
-                    && matches!(mode, 42 | 44)
+                    && matches!(mode, 42 | 44 | 53)
                 {
-                    let seconds = if mode == 42 { "2" } else { "30" };
+                    let seconds = if mode == 44 { "30" } else { "2" };
                     response
                         .headers_mut()
                         .insert(axum::http::header::RETRY_AFTER, seconds.parse().unwrap());
@@ -1924,6 +1932,59 @@ async fn cooling_history_source_leaves_the_backup_its_full_read_deadline() {
     };
     assert_eq!(starts(&primary), [1]);
     assert_eq!(starts(&backup), [1, 129]);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    primary_task.abort();
+    backup_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_recovers_during_an_attempt_can_finish_the_same_claim() {
+    let (mut h, primary, primary_task) = setup(53).await;
+    let (backup_url, backup, backup_task) =
+        history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 54).await;
+    for source in [&primary, &backup] {
+        source.head.store(130, Ordering::SeqCst);
+    }
+    let primary_url = h.cfg.config.chains[0].rpc_urls[0].clone();
+    h.cfg.config.chains[0].rpc_urls.push(backup_url);
+    h.cfg.config.journal.request_timeout_ms = 4500;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 130));
+    h.send_block(&c, 130, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let status = wait_history(&url, |s| {
+        s["queue"]["records"] == 2 || s["queue"]["last_error"] == "HISTORY_HTTP_STATUS"
+    })
+    .await;
+    assert_eq!(status["queue"]["records"], 2, "{status}");
+    assert_eq!(status["queue"]["covered_ranges"][0]["to"], 129);
+    assert_eq!(status["queue"]["jobs"][0]["attempt"], 2);
+    assert_eq!(
+        status["queue"]["last_rpc_source_fingerprint"],
+        xone_domain::hash(&("public-solana-rpc-history-v1", &primary_url)).unwrap()
+    );
+    for source in [&primary, &backup] {
+        let starts = source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "getBlocks")
+            .map(|request| request["params"][0].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [1, 129]);
+    }
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.abort();

@@ -162,11 +162,16 @@ the effective page deadline as `rpc_read_timeout_ms`.
 When a history endpoint returns HTTP 429 or 503 with a valid `Retry-After`,
 the worker defers requests to that URL until the specified delay or date.
 The cooldown is shared across chains using the same configured history URL
-in this Parser process. Available endpoints share the attempt deadline and
-byte budget. When every endpoint is cooling down, the worker leaves jobs
-available for a later claim and can continue offloading existing pages.
-Retries prompted by this header keep the claimed range and page width. Status
-reports `HISTORY_HTTP_RETRY_AFTER` when the claim has to be retried.
+in this Parser process. After an endpoint fails, the worker looks again at
+untried endpoints. One that became ready during the failed read can finish
+the same claim with the remaining deadline and byte budget. When every
+endpoint is cooling down, the worker leaves jobs available for a later claim
+and can continue offloading existing pages.
+
+Retries prompted by this header keep the range, page width and transport
+failure count. The queue applies its minimum retry interval and the endpoint
+still enforces the full cooldown. Status reports `HISTORY_HTTP_RETRY_AFTER`
+when the claim has to be retried.
 
 After an unavailable history range or an empty enumeration that conflicts
 with its successor link, the worker can query `getFirstAvailableBlock` within
