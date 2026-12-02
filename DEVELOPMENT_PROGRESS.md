@@ -7065,6 +7065,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Router 新报价遇快照前进时有界重算（2026-12-03，P0-1）
+
+`/v1/quote` 与 `/v1/quote-exact-out` 的新报价在计算中遇到 `SNAPSHOT_REORGED` 时，会核对当前视图是否在同一链、权威、writer epoch、canonical epoch、池范围及适配器内前进。区块与日志游标须向前，相邻区块须链接父哈希。满足条件时在原请求期限内用最新完整视图重算一次。已发报价的准备、构建和模拟继续执行原快照校验。`xone_quote_refresh_retries_total` 统计触发的重算。 [Router 接口](dex-router/README.md)
+
+受控回归在拿到报价视图后安装下一代基线，旧版返回 `SNAPSHOT_REORGED`。新版免地址 ExactIn 和 ExactOut 均返回新视图及其储备计算的金额，输出 `3986` 和所需输入 `251` 均以最小单位计。两次尝试共用原截止时间。规范代次变化、writer 切换、同高度更换区块、相邻父哈希冲突、范围变化和撤回后无有效视图均保持拒绝。连续两次正常前进的反例确认只触发一次重算。 [定向回归](dex-router/crates/quote-api/src/state_policy.rs)
+
+以当前 Parser 和 Router 进行 120.123 秒主网容量联验。初始、补扫中和结束共 12 份免地址双向两跳报价通过，采样未触发重算。Pocket 独立核对 `476642005–476642007` 的两份连续归档，共 17,643,814 字节和 2,597 笔有序主签名。容量窗口内连续持久化推进 1 槽，finalized 推进 560 槽，结束时连续积压 588 槽。历史读取出现 `HISTORY_HTTP_RETRY_AFTER`，持续追赶和原生历史 Bank 仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Quote API 与状态副本回归共 120 项通过、7 项依赖独立执行环境的用例跳过。进度文档检查 17 项、Rust 格式和定向 Clippy 均通过。
+
 ## Solana 历史页存储超限时保留连续前缀（2026-12-03，P0-1）
 
 常规 Rust Parser 逐块核算已完成响应的 Base64 长度，在页存储预算内保留连续前缀。组装后用实际 JSON 字段、数组分隔符及 Base64 长度核对完整页大小。若计入边界和结束回执后超限，丢弃最后一个区块并重新核对精确枚举、后继区块和结束锚点，复用已读取的前缀响应。整个过程沿用同一领取的传输与时间预算。RocksDB 写入前仍检查实际序列化体积。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

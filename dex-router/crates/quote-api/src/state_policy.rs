@@ -54,6 +54,27 @@ impl OwnerObservation {
     }
 }
 
+fn is_forward_refresh(previous: &SnapshotRef, current: &SnapshotRef) -> bool {
+    let advance = current
+        .block
+        .number_or_slot
+        .saturating_sub(previous.block.number_or_slot);
+    advance > 0
+        && current.block.chain_key == previous.block.chain_key
+        && current.block.hash != previous.block.hash
+        && current.block.timestamp_ms >= previous.block.timestamp_ms
+        && (advance != 1 || current.block.parent_hash == previous.block.hash)
+        && current.owner_service == previous.owner_service
+        && current.owner_assignment_version == previous.owner_assignment_version
+        && current.writer_epoch == previous.writer_epoch
+        && current.canonical_epoch == previous.canonical_epoch
+        && current.scope_hash == previous.scope_hash
+        && current.adapter_set_hash == previous.adapter_set_hash
+        && current.schema_version == previous.schema_version
+        && current.online_generation >= previous.online_generation
+        && current.journal_seq > previous.journal_seq
+}
+
 impl Api {
     pub(super) async fn quote_with_current_view<F>(
         &self,
@@ -67,8 +88,23 @@ impl Api {
         let deadline =
             Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
         let mut view = self.replica.view(chain)?;
+        let mut refresh_retried = false;
         loop {
             let result = quote(view.clone(), deadline).await;
+            if !refresh_retried && matches!(&result, Err(error) if error.0 == "SNAPSHOT_REORGED") {
+                if let Ok(current) = self.replica.view(chain) {
+                    if is_forward_refresh(&view.reference, &current.reference)
+                        && Instant::now() < deadline
+                    {
+                        // Recompute on a complete current view. The failed
+                        // attempt contributes no amounts or execution plan.
+                        refresh_retried = true;
+                        self.metrics.refresh_retries.fetch_add(1, Ordering::Relaxed);
+                        view = current;
+                        continue;
+                    }
+                }
+            }
             if !wait_for_fresh_state || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD")
             {
                 return result;
@@ -194,5 +230,145 @@ impl Api {
         tokio::time::timeout_at(deadline.into(), collect)
             .await
             .map_err(|_| err("BUDGET_EXHAUSTED"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evm_snapshot::{snapshot, CHAIN};
+
+    #[tokio::test]
+    async fn current_quote_retries_a_forward_refresh_with_the_original_deadline() {
+        for kind in ["EXACT_IN", "EXACT_OUT"] {
+            let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+            let api = Api::new(config).unwrap();
+            let mut initial = snapshot(1);
+            let pool = &mut initial.pools[0];
+            pool.protocol = "pancake-v2".into();
+            pool.adapter_version = "pancake-v2/core-1".into();
+            pool.fee_numerator = 25;
+            pool.fee_denominator = 10_000;
+            pool.v2 = Some(xone_domain::protocols::V2State {
+                swap: None,
+                factory: format!("0x{:040x}", 4),
+                code_sha256: "ab".repeat(32),
+            });
+            initial.reference.adapter_set_hash =
+                xone_domain::hash(&[&pool.adapter_version]).unwrap();
+            let mut current = snapshot(2);
+            current.reference.adapter_set_hash = initial.reference.adapter_set_hash.clone();
+            current.pools = initial.pools.clone();
+            current.pools[0].reserve1 = "4000000".parse().unwrap();
+            api.replica.install_baseline(initial.clone()).unwrap();
+            let mut request = json!({"chainKey":CHAIN,"kind":kind,"sellToken":initial.pools[0].token0,
+                "buyToken":initial.pools[0].token1,"slippageBps":50,"verification":"FAST"});
+            let mut attempts = Vec::new();
+            let result = api
+                .quote_with_current_view(CHAIN, false, |view, deadline| {
+                    if attempts.is_empty() {
+                        api.replica.install_baseline(current.clone()).unwrap();
+                    }
+                    attempts.push((view.reference.clone(), deadline));
+                    let request = if kind == "EXACT_IN" {
+                        request["sellAmount"] = json!("1000");
+                        serde_json::from_value::<QuoteRequest>(request.clone())
+                            .unwrap()
+                            .into()
+                    } else {
+                        request["buyAmount"] = json!("1000");
+                        request["maxSellAmount"] = json!("10000");
+                        serde_json::from_value::<exact_out::ExactOutRequest>(request.clone())
+                            .unwrap()
+                            .into()
+                    };
+                    api.estimate(request, view, deadline)
+                })
+                .await
+                .unwrap();
+            assert_eq!(result["snapshotRef"], json!(current.reference));
+            assert_eq!(result["kind"], kind);
+            assert_eq!(result["estimateOnly"], true);
+            if kind == "EXACT_IN" {
+                assert_eq!(result["grossBuyAmount"], "3986");
+            } else {
+                assert_eq!(result["requiredSellAmount"], "251");
+            }
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0], (initial.reference, attempts[1].1));
+            assert_eq!(attempts[1].0, current.reference);
+            assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn current_quote_rejects_reorgs_owner_changes_and_incompatible_refreshes() {
+        for changed in [
+            "canonical",
+            "writer",
+            "same-height",
+            "adjacent-parent",
+            "scope",
+            "revoked",
+        ] {
+            let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+            let api = Api::new(config).unwrap();
+            let initial = snapshot(1);
+            let mut next = snapshot(2);
+            match changed {
+                "canonical" => next.reference.canonical_epoch += 1,
+                "writer" => next.reference.writer_epoch += 1,
+                "same-height" => {
+                    next.reference.block.number_or_slot = initial.reference.block.number_or_slot
+                }
+                "adjacent-parent" => {
+                    next.reference.block.number_or_slot =
+                        initial.reference.block.number_or_slot + 1;
+                    next.reference.block.parent_hash = format!("0x{:064x}", 99);
+                }
+                "scope" => {
+                    next.pools[0].pool_id = format!("0x{:040x}", 99);
+                    next.reference.scope_hash = xone_domain::scope_hash(&next.pools).unwrap();
+                }
+                "revoked" => {}
+                _ => unreachable!(),
+            }
+            api.replica.install_baseline(initial).unwrap();
+            let mut attempts = 0;
+            let result = api
+                .quote_with_current_view(CHAIN, false, |view, _| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        if changed == "revoked" {
+                            api.replica.suspend(CHAIN);
+                        } else {
+                            api.replica.install_baseline(next.clone()).unwrap();
+                        }
+                    }
+                    std::future::ready(api.check_view(&view).map(|_| json!(view.reference)))
+                })
+                .await;
+            assert_eq!(result.unwrap_err().0, "SNAPSHOT_REORGED", "{changed}");
+            assert_eq!(attempts, 1, "{changed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn current_quote_stops_after_one_forward_refresh_retry() {
+        let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        let mut attempts = 0;
+        let result = api
+            .quote_with_current_view(CHAIN, false, |view, _| {
+                attempts += 1;
+                api.replica
+                    .install_baseline(snapshot(attempts + 1))
+                    .unwrap();
+                std::future::ready(api.check_view(&view).map(|_| json!(view.reference)))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().0, "SNAPSHOT_REORGED");
+        assert_eq!(attempts, 2);
     }
 }

@@ -248,6 +248,7 @@ pub struct Metrics {
     pub succeeded: AtomicU64,
     pub failed: AtomicU64,
     pub rate_limited: AtomicU64,
+    pub(crate) refresh_retries: AtomicU64,
     pub simulation_started: AtomicU64,
     pub simulation_success: AtomicU64,
     pub simulation_failed: AtomicU64,
@@ -2462,7 +2463,7 @@ async fn ready(State(api): State<Api>) -> impl IntoResponse {
 async fn metrics(State(api): State<Api>) -> String {
     api.observe_ready_views();
     let simulation = format!("xone_simulation_started_total {}\nxone_simulation_success_total {}\nxone_simulation_failed_total {}\nxone_simulation_busy_total {}\n", api.metrics.simulation_started.load(Ordering::Relaxed),api.metrics.simulation_success.load(Ordering::Relaxed),api.metrics.simulation_failed.load(Ordering::Relaxed),api.metrics.simulation_busy.load(Ordering::Relaxed));
-    api.recovery_prometheus() + &simulation + &format!("xone_quote_requests_total {}\nxone_quote_success_total {}\nxone_quote_failed_total {}\nxone_quote_rate_limited_total {}\nxone_log_dropped_total {}\n",api.metrics.requests.load(Ordering::Relaxed),api.metrics.succeeded.load(Ordering::Relaxed),api.metrics.failed.load(Ordering::Relaxed),api.metrics.rate_limited.load(Ordering::Relaxed),api.logger.counters.dropped.load(Ordering::Relaxed))
+    api.recovery_prometheus() + &simulation + &format!("xone_quote_requests_total {}\nxone_quote_success_total {}\nxone_quote_failed_total {}\nxone_quote_rate_limited_total {}\nxone_quote_refresh_retries_total {}\nxone_log_dropped_total {}\n",api.metrics.requests.load(Ordering::Relaxed),api.metrics.succeeded.load(Ordering::Relaxed),api.metrics.failed.load(Ordering::Relaxed),api.metrics.rate_limited.load(Ordering::Relaxed),api.metrics.refresh_retries.load(Ordering::Relaxed),api.logger.counters.dropped.load(Ordering::Relaxed))
 }
 pub async fn run(config: ConfigSnapshot) -> Result<()> {
     let api = Api::new(config)?;
