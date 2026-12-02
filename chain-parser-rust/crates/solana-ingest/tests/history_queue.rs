@@ -526,6 +526,90 @@ fn history_budget_retries_narrow_only_the_claim_and_restore_after_reopen() {
 }
 
 #[test]
+fn learned_width_and_consecutive_backoff_survive_restart_without_changing_old_leases() {
+    let limits = HistoryLimits {
+        page_slots: 8,
+        ..HistoryLimits::default()
+    };
+    let (path, db, q) = fixture(limits.clone());
+    baseline(
+        &db,
+        1,
+        1,
+        "scope",
+        40,
+        vec![
+            xone_domain::Gap {
+                from: 1,
+                to: 12,
+                reason: "first".into(),
+            },
+            xone_domain::Gap {
+                from: 20,
+                to: 31,
+                reason: "second".into(),
+            },
+        ],
+    );
+    let now = xone_observability::now_ms();
+    let first = q.claim(now).unwrap().unwrap();
+    let independent = q.claim(now).unwrap().unwrap();
+    assert_eq!((independent.from, independent.to), (20, 27));
+    q.retry(&first, now, "HISTORY_RESPONSE_BUDGET").unwrap();
+    assert_eq!(q.status().unwrap().page_slots_hint, Some(4));
+    q.cancel(&independent, now).unwrap();
+    drop(q);
+    drop(db);
+
+    let db = Arc::new(Mutex::new(
+        Store::open(&path, "chain-parser-rust", 1).unwrap(),
+    ));
+    let q = HistoryQueue::open(
+        db.clone(),
+        HistoryRegistration::new(
+            "solana:localnet",
+            "localnet",
+            "http://127.0.0.1:1",
+            true,
+            limits.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let job = |from| {
+        q.status()
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|job| job.from == from)
+            .unwrap()
+    };
+    assert_eq!(job(1).consecutive_failures, 1);
+    let inherited = q.claim(now).unwrap().unwrap();
+    assert_eq!(
+        (inherited.from, inherited.to, inherited.head.slot),
+        (20, 23, 40)
+    );
+    q.cancel(&inherited, now).unwrap();
+    let due = job(1).due_ms;
+    let narrowed = q.claim(due).unwrap().unwrap();
+    assert_eq!((narrowed.from, narrowed.to), (1, 4));
+    q.complete(&narrowed, empty_page(&narrowed), due).unwrap();
+    assert_eq!(job(1).consecutive_failures, 0);
+    let next = q.claim(due).unwrap().unwrap();
+    assert_eq!((next.from, next.to), (5, 8));
+    assert!(next.attempt > first.attempt + 1);
+    q.retry(&next, due, "HISTORY_GENESIS_MISMATCH").unwrap();
+    let pending = job(1);
+    assert_eq!(pending.consecutive_failures, 1);
+    assert_eq!(pending.due_ms, due + limits.retry_min_ms * 2);
+
+    drop(q);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn restart_cursor_lease_cancel_and_renew_are_persistent_and_fenced() {
     let (path, db, q) = fixture(HistoryLimits {
         page_slots: 2,

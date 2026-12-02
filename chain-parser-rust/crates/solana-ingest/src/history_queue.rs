@@ -126,6 +126,8 @@ pub struct HistoryJob {
     pub page_slots: Option<u64>,
     pub phase: HistoryPhase,
     pub attempt: u64,
+    #[serde(default)]
+    pub consecutive_failures: u8,
     pub lease_until_ms: u64,
     pub due_ms: u64,
     pub last_error: String,
@@ -196,6 +198,8 @@ struct State {
     paused: bool,
     revoked: bool,
     enabled: bool,
+    #[serde(default)]
+    page_slots_hint: Option<u64>,
     jobs: BTreeMap<String, HistoryJob>,
     covered: Vec<Gap>,
     tail_from: u64,
@@ -214,6 +218,7 @@ pub struct HistoryStatus {
     pub head: Option<HistoryHead>,
     pub revoked: bool,
     pub epoch: String,
+    pub page_slots_hint: Option<u64>,
     pub jobs: Vec<HistoryJob>,
     pub covered_ranges: Vec<Gap>,
     pub missing_ranges: Vec<Gap>,
@@ -263,6 +268,9 @@ fn validate_state(state: &State) -> Result<()> {
         || state.head.hash.is_empty()
         || state.head.parent_hash.is_empty()
         || state.tail_from > state.head.slot
+        || state
+            .page_slots_hint
+            .is_some_and(|width| !(1..=128).contains(&width))
         || (state.records == 0 && state.bytes != 0)
         || (state.records != 0 && state.bytes == 0)
         || state.covered.len() as u64 > state.records
@@ -283,6 +291,7 @@ fn validate_state(state: &State) -> Result<()> {
         if id.is_empty()
             || job.id != *id
             || job.from > job.to
+            || job.consecutive_failures > 16
             || job.to >= state.head.slot
             || job.to >= job.bound_head.slot
             || job.bound_head.slot > state.head.slot
@@ -471,6 +480,7 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
                     page_slots: None,
                     phase: HistoryPhase::Pending,
                     attempt: 0,
+                    consecutive_failures: 0,
                     lease_until_ms: 0,
                     due_ms: 0,
                     last_error: String::new(),
@@ -586,6 +596,10 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
         paused: previous.as_ref().is_some_and(|s| s.paused),
         revoked,
         enabled: reg.enabled,
+        page_slots_hint: previous
+            .as_ref()
+            .filter(|_| same)
+            .and_then(|s| s.page_slots_hint),
         jobs: if same {
             previous.as_ref().unwrap().jobs.clone()
         } else {
@@ -736,6 +750,7 @@ impl HistoryQueue {
             head: s.as_ref().map(|s| s.head.clone()),
             revoked: s.as_ref().is_some_and(|s| s.revoked),
             epoch: s.as_ref().map_or_else(String::new, |s| s.epoch.clone()),
+            page_slots_hint: s.as_ref().and_then(|s| s.page_slots_hint),
             jobs: s
                 .as_ref()
                 .map_or_else(Vec::new, |s| s.jobs.values().cloned().collect()),
@@ -871,6 +886,7 @@ impl HistoryQueue {
             return Ok(None);
         };
         let j = s.jobs.get_mut(&id).unwrap();
+        j.page_slots = j.page_slots.or(s.page_slots_hint);
         j.attempt = j
             .attempt
             .checked_add(1)
@@ -950,26 +966,36 @@ impl HistoryQueue {
         j.lease_until_ms = 0;
         j.claim_head = None;
         let width = c.to - c.from + 1;
-        if width > 1
+        let reduced = if width > 1
             && matches!(
                 reason,
                 "HISTORY_RESPONSE_BUDGET"
                     | "HISTORY_PAGE_BUDGET"
                     | "HISTORY_SOURCE_DEADLINE"
                     | "HISTORY_HTTP_RATE_LIMIT"
-            )
-        {
-            j.page_slots = Some(width / 2);
-        }
+            ) {
+            let reduced = width / 2;
+            j.page_slots = Some(reduced);
+            Some(reduced)
+        } else {
+            None
+        };
+        j.consecutive_failures = (j.consecutive_failures + 1).min(16);
         j.due_ms = now.saturating_add(
             self.registration
                 .limits
                 .retry_min_ms
-                .saturating_mul(1u64 << j.attempt.min(16))
+                .saturating_mul(1u64 << j.consecutive_failures)
                 .min(self.registration.limits.retry_max_ms),
         );
         j.last_error = reason.chars().take(128).collect();
         s.last_error = j.last_error.clone();
+        if let Some(reduced) = reduced {
+            s.page_slots_hint = Some(
+                s.page_slots_hint
+                    .map_or(reduced, |width| width.min(reduced)),
+            );
+        }
         s.source_status = "UNKNOWN_OR_UNAVAILABLE".into();
         save(&mut db, &s, &self.registration.limits)
     }
@@ -983,7 +1009,16 @@ impl HistoryQueue {
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
-        let (left, right) =
+        self.complete_with_source_headroom(c, page, now, false)
+    }
+    pub(crate) fn complete_with_source_headroom(
+        &self,
+        c: &HistoryClaim,
+        page: HistoryPage,
+        now: u64,
+        source_has_headroom: bool,
+    ) -> Result<()> {
+        let (left, right, transferred) =
             history_runtime::validate_page(c, &page, &self.registration.limits, now)?;
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
         let mut db = self.lock()?;
@@ -1048,6 +1083,20 @@ impl HistoryQueue {
             return Err(err("HISTORY_FACT_BUDGET"));
         }
         let j = s.jobs.get_mut(&c.id).unwrap();
+        let limit = self.registration.limits.page_slots;
+        let width = j.page_slots.unwrap_or(limit).min(limit);
+        let headroom = self.registration.limits.max_batch_bytes / 3;
+        if source_has_headroom
+            && c.to - c.from + 1 == width
+            && width < limit
+            && transferred <= headroom
+            && bytes.len() <= headroom
+        {
+            j.page_slots = Some(width + 1);
+            if s.page_slots_hint == Some(width) {
+                s.page_slots_hint = Some(width + 1);
+            }
+        }
         j.next = if page.to >= j.to {
             None
         } else {
@@ -1062,6 +1111,7 @@ impl HistoryQueue {
         j.claim_head = None;
         j.due_ms = 0;
         j.last_error.clear();
+        j.consecutive_failures = 0;
         merge_covered(&mut s.covered, c.from, page.to);
         if s.covered.len() > self.registration.limits.max_records as usize {
             return Err(err("HISTORY_QUEUE_BUDGET"));
@@ -1110,6 +1160,7 @@ mod state_tests {
                 page_slots: None,
                 phase: HistoryPhase::Pending,
                 attempt: 0,
+                consecutive_failures: 0,
                 lease_until_ms: 0,
                 due_ms: 0,
                 last_error: String::new(),
@@ -1130,6 +1181,7 @@ mod state_tests {
             paused: false,
             revoked: false,
             enabled: true,
+            page_slots_hint: None,
             jobs,
             covered: vec![],
             tail_from: 1,

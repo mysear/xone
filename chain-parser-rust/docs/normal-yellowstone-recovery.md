@@ -118,9 +118,14 @@ history storage budget.
 
 When a page hits the response or storage budget, reaches the source deadline,
 or receives HTTP 429, the queue retries the same starting slot with half the
-failed width, down to one slot. The narrower width survives a restart. A failed
+failed width, down to one slot. The queue retains that width across restarts
+and uses it for fresh claims in the same dataset. After a full-width success
+that uses at most half the source deadline and one third of each page byte
+budget, the worker increases the next page width by one slot, up to the
+configured maximum. Retry delays count consecutive failures since the last
+committed page. The lease continues to bind each individual attempt. A failed
 attempt leaves the coverage cursor at its existing slot, including a single
-oversized slot. The same lease, source, finalized head, and global history quotas
+oversized slot. The same source, finalized head, and global history quotas
 apply to all page widths. Stored transaction evidence carries
 `historical_accounts_complete: false`.
 

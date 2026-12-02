@@ -268,7 +268,7 @@ pub(crate) fn validate_page(
     p: &HistoryPage,
     l: &HistoryLimits,
     now: u64,
-) -> Result<(HistoryEdge, HistoryEdge)> {
+) -> Result<(HistoryEdge, HistoryEdge, usize)> {
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
         || p.history_epoch != c.epoch
@@ -519,7 +519,7 @@ pub(crate) fn validate_page(
         .first()
         .map(HistoryEdge::from_block)
         .unwrap_or_else(|| right.clone());
-    Ok((left, right))
+    Ok((left, right, transferred))
 }
 pub(crate) fn skipped_ranges(from: u64, to: u64, produced: &[u64]) -> Vec<xone_domain::Gap> {
     let mut ranges = Vec::new();
@@ -1006,7 +1006,8 @@ impl HistoryRuntime {
                 remaining: AtomicUsize::new(self.limits.max_batch_bytes),
             };
             let mut cancelled = false;
-            let deadline = tokio::time::Instant::now() + self.timeout;
+            let source_started = tokio::time::Instant::now();
+            let deadline = source_started + self.timeout;
             let mut outcome = tokio::select! {biased;_=stop.changed()=>{cancelled=true;Err(err("HISTORY_CANCELLED"))},_=changes.changed()=>{cancelled=true;Err(err("HISTORY_CANCELLED"))},r=tokio::time::timeout_at(deadline,source.fetch(&claim))=>r.unwrap_or_else(|_|Err(err("HISTORY_SOURCE_DEADLINE")))};
             if tokio::time::Instant::now() >= deadline {
                 outcome = Err(err("HISTORY_SOURCE_DEADLINE"));
@@ -1018,8 +1019,14 @@ impl HistoryRuntime {
                     Ok(page) => {
                         let queue = q.clone();
                         let job = claim.clone();
+                        let source_has_headroom = source_started.elapsed() <= self.timeout / 2;
                         let result = tokio::task::spawn_blocking(move || {
-                            queue.complete(&job, page, xone_observability::now_ms())
+                            queue.complete_with_source_headroom(
+                                &job,
+                                page,
+                                xone_observability::now_ms(),
+                                source_has_headroom,
+                            )
                         })
                         .await
                         .map_err(|_| err("HISTORY_WORKER_JOIN"))

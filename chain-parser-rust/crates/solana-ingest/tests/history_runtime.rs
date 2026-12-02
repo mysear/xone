@@ -709,13 +709,10 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     wait(&parser, |s| s.phase == "LIVE").await;
     let (url, http) = api(&parser).await;
     let before: Value = baseline(&url).await.json().await.unwrap();
-    let status = wait_history(&url, |s| {
-        s["queue"]["records"].as_u64().is_some_and(|n| n > 0)
-    })
-    .await;
-    assert_eq!(status["queue"]["jobs"][0]["page_slots"], 49);
+    let status = wait_history(&url, |s| s["queue"]["records"] == 2).await;
+    assert_eq!(status["queue"]["page_slots_hint"], 51);
     assert_eq!(status["queue"]["covered_ranges"][0]["from"], 1);
-    assert!(status["queue"]["covered_ranges"][0]["to"].as_u64().unwrap() >= 49);
+    assert_eq!(status["queue"]["covered_ranges"][0]["to"], 99);
     let ranges = source
         .calls
         .lock()
@@ -729,7 +726,7 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
             )
         })
         .collect::<Vec<_>>();
-    assert!(ranges.starts_with(&[(1, 99), (1, 49)]));
+    assert_eq!(ranges, [(1, 99), (1, 49), (50, 99)]);
     let after: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(before["reference"], after["reference"]);
     parser.close().await;
