@@ -29,6 +29,49 @@ fn solana_archive_limits_are_optional_and_bounded() {
 }
 
 #[test]
+fn solana_history_rpc_routes_require_a_configured_chain_and_distinct_http_urls() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    assert!(serde_json::to_value(&cfg.history)
+        .unwrap()
+        .get("solana_rpc_urls")
+        .is_none());
+    let key = cfg.chains[0].key.clone();
+    cfg.history.solana_rpc_urls.insert(
+        key.clone(),
+        vec![
+            "http://127.0.0.1:8899/".into(),
+            "https://solana.example/rpc".into(),
+        ],
+    );
+    assert!(cfg.validate("chain-parser-rust").is_ok());
+    for urls in [
+        vec![],
+        vec!["file:///tmp/history"],
+        vec!["https://user:password@solana.example/rpc"],
+        vec!["https://solana.example/rpc#fragment"],
+        vec!["https://solana.example", "https://solana.example/"],
+    ] {
+        cfg.history
+            .solana_rpc_urls
+            .insert(key.clone(), urls.into_iter().map(String::from).collect());
+        assert_eq!(
+            cfg.validate("chain-parser-rust").unwrap_err().0,
+            "SOLANA_HISTORY_RPC_CONFIG"
+        );
+    }
+    cfg.history.solana_rpc_urls.clear();
+    cfg.history
+        .solana_rpc_urls
+        .insert("solana:other".into(), vec!["https://solana.example".into()]);
+    assert_eq!(
+        cfg.validate("chain-parser-rust").unwrap_err().0,
+        "SOLANA_HISTORY_RPC_CONFIG"
+    );
+}
+
+#[test]
 fn solana_offload_requires_an_explicit_object_store_and_history_worker() {
     let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
         .unwrap()

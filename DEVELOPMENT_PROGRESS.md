@@ -7039,6 +7039,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 配置 QuickNode 与 Solana 官方备用 RPC 的 142.804 秒复验，通过来源摘要确认两页均由官方 RPC 提供，PublicNode 独立验证。连续覆盖 `476612159–476612160`，归档共 6,397,304 字节、780 笔交易，下一游标为 `476612161`。在线水位到达 `476612759`，仍缺 598 槽。期间观测到 429 和来源期限，前、中、后各通过四份双向两跳报价。验收脚本普通和优化模式各 44 项通过、2 项跳过；公开源快照检查另 21 项通过。 [主备运行入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 在线与历史 RPC 分离（2026-12-02，P0-1）
+
+常规 Parser 支持按链设置 `history.solana_rpc_urls`，用于 finalized 补扫和历史归档恢复复查。历史与在线各自使用 HTTP 连接池。历史来源沿选定列表切换，并以列表首端点绑定历史数据集；未配置独立列表的链沿用其 `rpc_urls`。主网复验接受可重复的 `--history-endpoint`，并核对每个归档页的实际来源摘要。 [Parser 配置](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+常规 Parser 定向回归在历史端点挂起区间枚举时，将在线池快照从槽位 `103` 推进至 `105`。解除挂起后，历史端点提交 `100–102`，在线快照继续可读。在线端点收到零次历史枚举，其历史对端收到零次账户批量读取，持久化来源摘要与配置的历史端点一致。 [隔离回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
+
+主网复验将 QuickNode 用于在线读取，Solana 官方 RPC 专供补扫，PublicNode 独立见证。169.081 秒内提交并读回两页 `476615067–476615068`，共 8,396,824 字节、960 笔交易。两页持久化的来源摘要均匹配独立历史端点。历史 RPC 出现 429 和读取截止期间，在线水位继续推进，在槽位 `476615067`、`476615100`、`476615799` 各验证四份 Raydium CPMM 与 Orca 双向两跳报价。下一历史游标为 `476615069`，结束时仍缺 730 槽，未达到持续追赶门槛。Rust 141 项通过、3 项独立环境用例跳过。Python 普通和优化模式各 45 项通过、2 项跳过。 [复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
 ## Solana 历史前缀的后继块并发复核（2026-12-02，P0-1）
 
 缩页时根据原枚举中的首个未读槽位，同时请求精确枚举、后继槽位查询和该槽位的块头。重新查询必须返回同一个槽位，块头仍须链接到已读前缀。关闭锚点继续在全部边界回执收到后检查。字节和期限预算保持原配置，归档保留原回执格式和顺序。

@@ -2,7 +2,7 @@
 use crate::{
     checkpoint_remote::Remote,
     history_queue::*,
-    rpc::{provider_deadline, Rpc},
+    rpc::{build_client, provider_deadline},
     store::Store,
 };
 use serde::{Deserialize, Serialize};
@@ -707,7 +707,7 @@ struct HistorySource {
 }
 
 struct PublicSource {
-    rpc: Rpc,
+    http: reqwest::Client,
     source: HistorySource,
     limits: HistoryLimits,
     raw: Vec<RpcReceipt>,
@@ -743,7 +743,6 @@ impl PublicSource {
             .len();
         self.charge(cost)?;
         let mut response = self
-            .rpc
             .http
             .post(&self.source.url)
             .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
@@ -1108,10 +1107,7 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
         axum::serve(listener, app).await.unwrap();
     });
     let source = PublicSource {
-        rpc: Rpc {
-            http: reqwest::Client::new(),
-            max_bytes: 512,
-        },
+        http: reqwest::Client::new(),
         source: HistorySource {
             url,
             fingerprint: String::new(),
@@ -1189,7 +1185,7 @@ pub struct HistoryRuntimeStatus {
 pub struct HistoryRuntime {
     queues: BTreeMap<String, HistoryQueue>,
     sources: BTreeMap<String, Vec<HistorySource>>,
-    rpc: Rpc,
+    http: reqwest::Client,
     share: f64,
     enabled: bool,
     timeout: Duration,
@@ -1212,7 +1208,6 @@ impl HistoryRuntime {
     pub fn new(
         config: &ConfigSnapshot,
         stores: &BTreeMap<String, Arc<Mutex<Store>>>,
-        rpc: Rpc,
     ) -> Result<Arc<Self>> {
         let h = &config.config.history;
         if h.namespace != "history" || h.online_write_permission {
@@ -1221,6 +1216,9 @@ impl HistoryRuntime {
         let scheduler = HistoryScheduler::new(h.max_worker_share)?;
         let timeout =
             Duration::from_millis(config.config.journal.request_timeout_ms.clamp(1, 5000));
+        let http = build_client(Duration::from_millis(
+            config.config.journal.request_timeout_ms,
+        ))?;
         let archive = if h.solana_archive_offload {
             let journal = &config.config.journal;
             let store = journal
@@ -1247,7 +1245,8 @@ impl HistoryRuntime {
             .min(config.config.journal.max_payload_bytes);
         limits.validate()?;
         for chain in &config.config.chains {
-            let primary = chain.rpc_urls.first().map_or("", String::as_str);
+            let urls = h.solana_rpc_urls.get(&chain.key).unwrap_or(&chain.rpc_urls);
+            let primary = urls.first().map_or("", String::as_str);
             let reg = HistoryRegistration::new(
                 &chain.key,
                 &chain.genesis_hash,
@@ -1260,8 +1259,7 @@ impl HistoryRuntime {
                 HistoryQueue::open(stores[&chain.key].clone(), reg)?,
             );
             let mut seen = BTreeSet::new();
-            let configured = chain
-                .rpc_urls
+            let configured = urls
                 .iter()
                 .filter(|url| seen.insert(*url))
                 .map(|url| {
@@ -1277,7 +1275,7 @@ impl HistoryRuntime {
         Ok(Arc::new(Self {
             queues,
             sources,
-            rpc,
+            http,
             share: scheduler.share,
             enabled: h.enabled,
             timeout,
@@ -1371,7 +1369,7 @@ impl HistoryRuntime {
         for (index, source) in order.enumerate() {
             let end = provider_deadline(deadline, sources.len() - index);
             let reader = PublicSource {
-                rpc: self.rpc.clone(),
+                http: self.http.clone(),
                 source: sources[source].clone(),
                 limits: self.limits.clone(),
                 raw: Vec::new(),

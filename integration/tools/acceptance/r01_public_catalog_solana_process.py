@@ -880,13 +880,14 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
                    fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None,
-                   history_pages=0):
+                   history_pages=0, history_endpoints=()):
     if verify_rpc_failover:
         require(fallback_endpoint and fallback_endpoint.rstrip('/') != endpoint.rstrip('/'),
                 'live-rpc-failover-requires-distinct-endpoints')
     if history_pages:
+        sources = [url for url in (endpoint, fallback_endpoint, *history_endpoints) if url]
         require(1 <= history_pages <= 8 and witness_endpoint
-                and witness_endpoint.rstrip('/') not in {url.rstrip('/') for url in (endpoint, fallback_endpoint) if url},
+                and witness_endpoint.rstrip('/') not in {url.rstrip('/') for url in sources},
                 'live-history-requires-independent-witness')
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
@@ -927,6 +928,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             archive_root = root / 'history-objects'
             archive_url = stack.enter_context(serve_archive(archive_root, token))
             configs['parser']['history'].update(enabled=True, solana_archive_offload=True)
+            if history_endpoints:
+                configs['parser']['history']['solana_rpc_urls'] = {CHAIN: list(history_endpoints)}
             configs['parser']['journal'].update(
                 checkpoint_store={'base_url': archive_url, 'allow_plaintext_development': True},
                 source_auth_tokens={archive_url: token},
@@ -1015,6 +1018,11 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 f'http://127.0.0.1:{parser_port}', token, result, qualified,
                 archive_root, archive_url, history_pages, witness_endpoint,
             )
+            allowed = {digest(json.dumps(['public-solana-rpc-history-v1', url], ensure_ascii=False,
+                                         separators=(',', ':')).encode()) for url in history_endpoints or rpc_urls}
+            require(all(page['rpc_source_fingerprint'] in allowed
+                        for page in result['history_backfill']['verified_pages']),
+                    'live-history-archive-provider')
         if verify_rpc_failover:
             fallback_rejected.clear()
             primary_enabled.clear()
@@ -1090,6 +1098,8 @@ def main():
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
     live.add_argument('--history-pages', type=int, choices=range(1, 9), metavar='1..8', default=0,
                       help='observe finalized history catch-up and independently verify archived pages')
+    live.add_argument('--history-endpoint', action='append', default=[],
+                      help='finalized history-only RPC, repeat in failover order')
     live.add_argument('--advanced-clmm', action='store_true',
                       help='use the Raydium CLMM profile for rewards, orders and bitmap extension')
     live.add_argument('--account-batch-size', type=int, choices=range(2, 101), metavar='2..100',
@@ -1116,6 +1126,8 @@ def main():
             live.error('--verify-rpc-failover requires --fallback-endpoint')
         if args.history_pages and not args.witness_endpoint:
             live.error('--history-pages requires --witness-endpoint')
+        if args.history_endpoint and not args.history_pages:
+            live.error('--history-endpoint requires --history-pages')
         if args.source_evidence_bin is not None and not args.source_evidence_bin.is_file():
             live.error('--source-evidence-bin must point to the built source-evidence-rust binary')
         with ExitStack() as stack:
@@ -1128,6 +1140,7 @@ def main():
                                     restart_parser=args.restart_parser,
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check,
                                     history_pages=args.history_pages,
+                                    history_endpoints=args.history_endpoint,
                                     source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
                                     **bank_inputs)
         print(json.dumps(report, indent=2))

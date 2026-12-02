@@ -79,12 +79,14 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 ```sh
 python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py live-quote \
   --endpoint https://docs-demo.solana-mainnet.quiknode.pro/ \
-  --fallback-endpoint https://api.mainnet-beta.solana.com \
+  --history-endpoint https://api.mainnet-beta.solana.com \
   --witness-endpoint https://solana-rpc.publicnode.com \
   --cross-dex orca --history-pages 2
 ```
 
 复验需要已编译的 Parser 和 Router。独立 RPC 核对创世哈希、归档页的 finalized 锚点、产出槽位及每个槽位的有序主签名。报告同时核对 Parser 的归档回执与原始页和清单的 SHA-256。命令可验证 1 至 8 个连续归档页。达到测量期限或在线状态被撤回时，输出已验证的部分和剩余缺口，退出码为 1。退出时删除本次状态与对象。测量范围是这次观察窗口的 finalized 交易与元数据。原生历史 Bank 和长时间容量验收另行进行。
+
+`--history-endpoint` 对本次运行设置 `history.solana_rpc_urls`，可按历史主备顺序重复传入。归档页的来源摘要须对应历史列表中的端点。`--fallback-endpoint` 可继续为在线 Parser 设置备用 RPC。
 
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 

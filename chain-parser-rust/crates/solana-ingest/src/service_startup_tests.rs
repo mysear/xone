@@ -18,6 +18,7 @@ struct Provider {
     parent_hash_of_100: Arc<AtomicU8>,
     parent_of_103: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
+    account_reads: Arc<AtomicU64>,
     unavailable_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
     history_reads: Arc<AtomicU64>,
@@ -70,6 +71,7 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                 .collect::<Vec<_>>())
         }
         "getMultipleAccounts" => {
+            p.account_reads.fetch_add(1, Ordering::AcqRel);
             let accounts = q["params"][0]
                 .as_array()
                 .unwrap()
@@ -179,6 +181,7 @@ async fn serve_provider(
         parent_hash_of_100: Arc::new(AtomicU8::new(71)),
         parent_of_103: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
+        account_reads: Arc::new(AtomicU64::new(0)),
         unavailable_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
         history_reads: Arc::new(AtomicU64::new(0)),
@@ -888,6 +891,59 @@ async fn finalized_http_refresh_preserves_an_inflight_history_page() {
 
     parser.close().await;
     server.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn finalized_history_uses_its_own_rpc_while_online_state_advances() {
+    let (chain, online, online_task) = provider("history-rpc-split", 0, 70).await;
+    let (history_chain, archive_source, history_task) = provider("history-rpc-split", 0, 70).await;
+    let (mut config, path) = configuration(vec![chain.clone()]);
+    config.config.history.enabled = true;
+    config
+        .config
+        .history
+        .solana_rpc_urls
+        .insert(chain.key.clone(), history_chain.rpc_urls.clone());
+    config.config.journal.request_timeout_ms = 5_000;
+    let parser = Parser::new(config).unwrap();
+    parser.start().await.unwrap();
+    assert_eq!(archive_source.genesis_calls.load(Ordering::Acquire), 0);
+
+    online.slot.store(103, Ordering::Release);
+    archive_source.slot.store(103, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    wait_until(|| archive_source.history_reads.load(Ordering::Acquire) == 1).await;
+    online.slot.store(105, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let current = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(current.block.number_or_slot, 105);
+    assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::OK);
+    archive_source.history_resume.add_permits(1);
+    let queue = || parser.history.status(&chain.key).unwrap().queue;
+    wait_until(|| queue().is_some_and(|status| status.records == 1)).await;
+    let status = queue().unwrap();
+    assert_eq!(status.covered_ranges.len(), 1);
+    assert_eq!(
+        (status.covered_ranges[0].from, status.covered_ranges[0].to),
+        (100, 102)
+    );
+    let expected =
+        xone_domain::hash(&("public-solana-rpc-history-v1", &history_chain.rpc_urls[0])).unwrap();
+    assert_eq!(status.dataset.unwrap().source_fingerprint, expected);
+    assert_eq!(
+        status.last_rpc_source_fingerprint.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(parser.current(&chain.key).unwrap().reference, current);
+    assert!(online.account_reads.load(Ordering::Acquire) > 0);
+    assert_eq!(online.history_reads.load(Ordering::Acquire), 0);
+    assert_eq!(archive_source.account_reads.load(Ordering::Acquire), 0);
+
+    parser.close().await;
+    online_task.abort();
+    history_task.abort();
     drop(parser);
     std::fs::remove_dir_all(path).unwrap();
 }

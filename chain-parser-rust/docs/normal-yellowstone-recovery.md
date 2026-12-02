@@ -113,7 +113,14 @@ reconstructs the arrays and accepts earlier pages with inline
 `produced[].transactions`. Cold recovery verifies the full and signature
 receipts and checks the adjacent block links before restoring coverage.
 
-The history worker uses the chain's configured `rpc_urls`. It retries the
+Set `history.solana_rpc_urls` to a map of configured Solana chain keys to
+ordered HTTP RPC URL lists to give historical reads their own upstream
+endpoints. Chains without an override use their configured `rpc_urls`.
+The history and online clients use separate connection pools. The effective
+history list supplies both backfill reads and the source checks for archive
+restore. Its first endpoint anchors the history dataset fingerprint.
+
+The history worker retries the
 entire page from its original cursor on another endpoint after an unavailable
 RPC result, HTTP failure, rate limit, stale finalized head, or provider timeout.
 Attempts share one read deadline and decoded-response budget. A successful

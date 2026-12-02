@@ -41,6 +41,8 @@ pub struct History {
     pub namespace: String,
     pub online_write_permission: bool,
     pub max_worker_share: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub solana_rpc_urls: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_archive_max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -902,6 +904,29 @@ impl Config {
             })
         {
             return Err(fail());
+        }
+        for (chain, urls) in &h.solana_rpc_urls {
+            let invalid = || err("SOLANA_HISTORY_RPC_CONFIG");
+            if expected != "chain-parser-rust"
+                || !chain.starts_with("solana:")
+                || !self.chains.iter().any(|entry| &entry.key == chain)
+                || urls.is_empty()
+            {
+                return Err(invalid());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for url in urls {
+                let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.fragment().is_some()
+                    || !seen.insert(parsed)
+                {
+                    return Err(invalid());
+                }
+            }
         }
         let l = &self.logging;
         if l.format != "json"

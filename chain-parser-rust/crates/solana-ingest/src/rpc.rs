@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::Duration;
 use tokio::time::Instant;
 use xone_config::Chain;
 use xone_domain::{err, hash, scope_hash, Amount, BlockRef, Result, Snapshot, SnapshotRef};
@@ -34,6 +35,15 @@ pub(crate) fn center_tick_window(
 pub struct Rpc {
     pub http: reqwest::Client,
     pub max_bytes: usize,
+}
+
+pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|_| err("RPC_CLIENT_CONFIG"))
 }
 
 pub(crate) fn provider_deadline(deadline: Instant, remaining_providers: usize) -> Instant {

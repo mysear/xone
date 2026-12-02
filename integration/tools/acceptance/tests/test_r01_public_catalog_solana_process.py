@@ -101,6 +101,14 @@ class LiveWALReplayTests(unittest.TestCase):
 
 
 class LiveHistoryTests(unittest.TestCase):
+    def test_dedicated_history_endpoint_cannot_witness_its_own_archive(self):
+        with self.assertRaisesRegex(VerificationError, 'live-history-requires-independent-witness'):
+            process.run_live_quote(
+                'https://online.invalid', 'parser', 'router', bank_directory=None, catalog=None,
+                history_pages=2, history_endpoints=['https://archive.invalid/'],
+                witness_endpoint='https://archive.invalid',
+            )
+
     def test_history_deadline_reports_verified_partial_progress_without_passing(self):
         def online(slot):
             return {'snapshot': {'block': {'number_or_slot': slot}, 'writer_epoch': 1, 'canonical_epoch': 1}}

@@ -93,14 +93,9 @@ impl Parser {
             }
         }
         let logger = Logger::new(&config);
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(
-                config.config.journal.request_timeout_ms,
-            ))
-            .build()
-            .map_err(|_| err("RPC_CLIENT_CONFIG"))?;
+        let http = crate::rpc::build_client(Duration::from_millis(
+            config.config.journal.request_timeout_ms,
+        ))?;
         let max_bytes = config.config.journal.max_payload_bytes;
         let writers = config
             .config
@@ -111,7 +106,7 @@ impl Parser {
         let (stream_stop, _) = tokio::sync::watch::channel(false);
         let stores = Arc::new(stores);
         let rpc = Rpc { http, max_bytes };
-        let history = crate::history_runtime::HistoryRuntime::new(&config, &stores, rpc.clone())?;
+        let history = crate::history_runtime::HistoryRuntime::new(&config, &stores)?;
         Ok(Self {
             checkpoint_task: Arc::new(tokio::sync::Mutex::new(None)),
             checkpoint_metrics: Arc::new(checkpoint::Metrics::default()),

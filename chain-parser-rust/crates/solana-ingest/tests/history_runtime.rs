@@ -1991,7 +1991,7 @@ fn all_chains_share_wallclock_quota_and_zero_share_is_disabled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_parent_stop_sender_releases_the_history_worker() {
-    use xone_solana_ingest::{history_runtime::HistoryRuntime, rpc::Rpc, store::Store};
+    use xone_solana_ingest::{history_runtime::HistoryRuntime, store::Store};
     let (mut h, _, server) = setup(0).await;
     h.cfg.config.history.enabled = false;
     let chain = &h.cfg.config.chains[0];
@@ -2004,15 +2004,7 @@ async fn dropping_parent_stop_sender_releases_the_history_worker() {
         .unwrap(),
     ));
     let stores = BTreeMap::from([(chain.key.clone(), db)]);
-    let runtime = HistoryRuntime::new(
-        &h.cfg,
-        &stores,
-        Rpc {
-            http: reqwest::Client::new(),
-            max_bytes: 4 << 20,
-        },
-    )
-    .unwrap();
+    let runtime = HistoryRuntime::new(&h.cfg, &stores).unwrap();
     let weak = std::sync::Arc::downgrade(&runtime);
     let (stop, receiver) = tokio::sync::watch::channel(false);
     runtime.start(receiver).await;
