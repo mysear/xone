@@ -110,8 +110,7 @@ func (db *avalancheReplayState) GetStorageRoot(address common.Address) common.Ha
 // Coreth's ShouldRefundGas returns false after Apricot Phase 1.
 func (db *avalancheReplayState) GetRefund() uint64 { return 0 }
 
-func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, signed *types.Transaction, mined Receipt,
-	accounts map[common.Address]minedEVMAccount, absent map[common.Address]bool, post map[common.Address]VerifiedContractAccountCommitment) {
+func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, signed *types.Transaction, mined Receipt, witness *avalancheReplayWitness) {
 	t.Helper()
 	var header types.Header
 	if err := json.Unmarshal(full, &header); err != nil ||
@@ -137,7 +136,10 @@ func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, sig
 		Difficulty: new(big.Int), BaseFee: header.BaseFee, GasLimit: header.GasLimit,
 		BlobBaseFee: eip4844.CalcBlobFee(&config, &header), Random: &random,
 	}
-	db := &avalancheReplayState{StateDB: newTracedMinedEVMState(t, accounts), t: t, accounts: accounts, absent: absent}
+	db := &avalancheReplayState{
+		StateDB: newTracedMinedEVMState(t, witness.prestate), t: t,
+		accounts: witness.prestate, absent: witness.absent,
+	}
 	db.SetTxContext(signed.Hash(), 0)
 	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, opcode byte, _, _ uint64, _ tracing.OpContext, _ []byte, _ int, _ error) {
 		switch vm.OpCode(opcode) {
@@ -177,7 +179,7 @@ func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, sig
 		t.Fatal("invalid base fee credit")
 	}
 	db.AddBalance(header.Coinbase, baseFee, tracing.BalanceIncreaseRewardTransactionFee)
-	for address, proof := range post {
+	for address, proof := range witness.after {
 		if db.Exist(address) != proof.Account.Exists {
 			t.Fatalf("replayed account %s existence differs from settled state", address)
 		}
@@ -196,4 +198,5 @@ func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, sig
 			}
 		}
 	}
+	witness.verifyStateRoot(t, db)
 }
