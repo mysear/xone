@@ -773,15 +773,12 @@ impl PublicSource {
         Ok(floor)
     }
 
-    async fn successor_receipts(
+    async fn successor_lookup(
         &self,
-        c: &HistoryClaim,
         to: u64,
-        head_parent: u64,
-    ) -> Result<(Vec<RpcReceipt>, u64)> {
-        if head_parent <= to {
-            return Ok((Vec::new(), head_parent));
-        }
+        head: u64,
+        expected: Option<u64>,
+    ) -> Result<(RpcReceipt, u64)> {
         let lookup = self
             .receipt(
                 "getBlocksWithLimit",
@@ -796,14 +793,42 @@ impl PublicSource {
             [] => return Err(err("HISTORY_RPC_UNAVAILABLE")),
             [row] => row
                 .as_u64()
-                .filter(|s| to < *s && *s <= c.head.slot)
+                .filter(|s| to < *s && *s <= head && expected.is_none_or(|slot| *s == slot))
                 .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?,
             _ => return Err(err("HISTORY_SUCCESSOR_UNKNOWN")),
         };
+        Ok((lookup, slot))
+    }
+
+    async fn successor_receipts(
+        &self,
+        c: &HistoryClaim,
+        to: u64,
+        head_parent: u64,
+        expected: Option<u64>,
+    ) -> Result<(Vec<RpcReceipt>, u64)> {
+        if head_parent <= to {
+            if expected.is_some() {
+                return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
+            }
+            return Ok((Vec::new(), head_parent));
+        }
+        // The original enumeration gives a lookup hint for a shortened
+        // page. Its header is usable only if the fresh lookup agrees.
+        let ((lookup, slot), prefetched) =
+            tokio::try_join!(self.successor_lookup(to, c.head.slot, expected), async {
+                match expected {
+                    Some(slot) => self.header_receipt(slot).await.map(Some),
+                    None => Ok(None),
+                }
+            })?;
         if slot == c.head.slot {
             return Ok((vec![lookup], head_parent));
         }
-        let block = self.header_receipt(slot).await?;
+        let block = match prefetched {
+            Some(block) => block,
+            None => self.header_receipt(slot).await?,
+        };
         let (_, parent, _) = header(slot, &value(&block)?, xone_observability::now_ms())?;
         Ok((vec![lookup, block], parent))
     }
@@ -813,6 +838,7 @@ impl PublicSource {
         c: &HistoryClaim,
         to: u64,
         head_parent: u64,
+        expected_successor: Option<u64>,
     ) -> Result<RangeEvidence> {
         let ((enumeration, enumerated), (successor, right_parent)) = tokio::try_join!(
             async {
@@ -822,7 +848,7 @@ impl PublicSource {
                 let enumerated = value(&enumeration)?;
                 Ok((enumeration, enumerated))
             },
-            self.successor_receipts(c, to, head_parent)
+            self.successor_receipts(c, to, head_parent, expected_successor)
         )?;
         let listed = enumerated
             .as_array()
@@ -854,8 +880,7 @@ impl PublicSource {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
         let (opening, head_parent) = self.head_receipts(c).await?;
-        let mut to = c.to;
-        let mut range = self.range_evidence(c, to, head_parent).await?;
+        let mut range = self.range_evidence(c, c.to, head_parent, None).await?;
         // Prefix finalization needs an exact listing, its successor, and a
         // second head check. Keep time for those requests before reading bodies.
         let metadata_reserve = start.elapsed().max(deadline.duration_since(start) / 10);
@@ -892,7 +917,6 @@ impl PublicSource {
                 if produced.is_empty() {
                     return Err(err("HISTORY_SOURCE_DEADLINE"));
                 }
-                to = batch[0] - 1;
                 break;
             };
             longest_wave = longest_wave.max(wave_started.elapsed());
@@ -928,12 +952,13 @@ impl PublicSource {
                 || longest_wave + metadata_reserve
                     >= deadline.saturating_duration_since(tokio::time::Instant::now())
             {
-                to = range.slots[produced.len()] - 1;
                 break;
             }
         }
-        if to < c.to {
-            let prefix = self.range_evidence(c, to, head_parent).await?;
+        let mut to = c.to;
+        if let Some(&next) = range.slots.get(produced.len()) {
+            to = next - 1;
+            let prefix = self.range_evidence(c, to, head_parent, Some(next)).await?;
             if prefix.slots != range.slots[..produced.len()] {
                 return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
             }

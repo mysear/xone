@@ -173,11 +173,13 @@ observed wave.
 If another wave and the closing metadata are unlikely to fit the page budget
 or source deadline, it can finish a prefix of the original claim.
 
-The worker reads the prefix's exact slot listing and successor again, then
-rechecks the closing head, within the original time and byte budgets. It
-reuses the full block and signature responses already fetched. The queue
-advances only through the verified prefix and uses its width for subsequent
-work.
+The worker reads the prefix's exact slot listing, successor lookup and
+successor header in parallel. It uses the original listing to request the
+header and requires the fresh lookup to identify the same slot. The closing
+head check follows these reads. All requests stay within the original time
+and byte budgets. The worker reuses the full block and signature responses
+already fetched. The queue advances through the verified prefix and uses
+its width for subsequent work.
 
 When a page hits the response or storage budget, reaches the source deadline,
 or receives HTTP 429, the queue retries the same starting slot with half the

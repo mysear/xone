@@ -408,6 +408,15 @@ async fn public_history_rpc(
             s.boundary_wave.wait().await;
         }
     }
+    if mode == 30
+        && ((method == "getBlocks" && body["params"][1] == 98)
+            || (method == "getBlocksWithLimit" && body["params"][0] == 99)
+            || (method == "getBlock"
+                && body["params"][0] == 99
+                && body["params"][1]["transactionDetails"] == "none"))
+    {
+        s.boundary_wave.wait().await;
+    }
     let changed_closing_head =
         mode == 22 && reads_bound_head && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) > 0;
     if mode == 18 {
@@ -470,6 +479,8 @@ async fn public_history_rpc(
                 150
             } else if mode == 21 {
                 129
+            } else if mode == 31 && body["params"][0] == 99 {
+                100
             } else {
                 body["params"][0]
                     .as_u64()
@@ -493,7 +504,9 @@ async fn public_history_rpc(
             if mode == 27 && details == "full" {
                 tokio::time::sleep(Duration::from_millis(550)).await;
             }
-            if details == "full" && ((mode == 28 && slot == 99) || (mode == 29 && slot == 98)) {
+            if details == "full"
+                && ((matches!(mode, 28 | 30 | 31) && slot == 99) || (mode == 29 && slot == 98))
+            {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
             if mode == 17 && slot == 98 && details == "full" {
@@ -515,6 +528,8 @@ async fn public_history_rpc(
             } else {
                 let parent = if slot == 98 {
                     0
+                } else if mode == 31 && slot == 100 {
+                    98
                 } else if (mode == 8 && slot == 150) || (matches!(mode, 21 | 23) && slot == 129) {
                     100
                 } else {
@@ -594,7 +609,7 @@ async fn history_rpc(
         pending,
         block_wave: tokio::sync::Barrier::new(4),
         head_wave: tokio::sync::Barrier::new(3),
-        boundary_wave: tokio::sync::Barrier::new(2),
+        boundary_wave: tokio::sync::Barrier::new(if mode == 30 { 3 } else { 2 }),
         bound_head_reads: AtomicU64::new(0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1632,7 +1647,7 @@ async fn history_reproves_the_prefix_before_committing_already_read_blocks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_out() {
-    for mode in [28, 29] {
+    for mode in [28, 29, 30, 31] {
         let (mut h, source, server) = setup(mode).await;
         source.head.store(103, Ordering::SeqCst);
         h.cfg.config.history.solana_archive_max_pages = Some(1);
@@ -1651,7 +1666,9 @@ async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_
         wait(&parser, |s| s.phase == "LIVE").await;
         let (url, http) = api(&parser).await;
         let state = wait_history(&url, |s| {
-            s["queue"]["records"] == 1 || s["queue"]["last_error"] == "HISTORY_SOURCE_DEADLINE"
+            s["queue"]["records"] == 1
+                || s["queue"]["last_error"] == "HISTORY_SOURCE_DEADLINE"
+                || s["queue"]["last_error"] == "HISTORY_SUCCESSOR_UNKNOWN"
         })
         .await;
         let queue = &state["queue"];
@@ -1661,7 +1678,7 @@ async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_
             .filter(|r| r["method"] == "getBlocks")
             .map(|r| r["params"][1].as_u64().unwrap())
             .collect();
-        if mode == 28 {
+        if matches!(mode, 28 | 30) {
             assert_eq!(queue["records"], 1, "{queue}");
             assert_eq!(queue["covered_ranges"][0]["to"], 98);
             assert_eq!(queue["jobs"][0]["next"], 99);
@@ -1670,11 +1687,21 @@ async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_
             assert!(requests
                 .iter()
                 .any(|r| { r["method"] == "getBlocksWithLimit" && r["params"][0] == 99 }));
-        } else {
+        } else if mode == 29 {
             assert_eq!(queue["last_error"], "HISTORY_SOURCE_DEADLINE");
             assert_eq!(queue["records"], 0);
             assert_eq!(queue["jobs"][0]["next"], 1);
             assert_eq!(enumerations, [102]);
+        } else {
+            assert_eq!(queue["last_error"], "HISTORY_SUCCESSOR_UNKNOWN");
+            assert_eq!(queue["records"], 0);
+            assert_eq!(queue["jobs"][0]["next"], 1);
+            assert!(requests
+                .iter()
+                .any(|r| { r["method"] == "getBlocksWithLimit" && r["params"][0] == 99 }));
+            assert!(!requests
+                .iter()
+                .any(|r| { r["method"] == "getBlock" && r["params"][0] == 100 }));
         }
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
