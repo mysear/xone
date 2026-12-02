@@ -150,6 +150,21 @@ OP Mainnet 高度 160,197,183–160,197,215 的归档包含 32 个同代连续�
 
 OP Mainnet 使用 512 MiB 归档预算的现场复验覆盖高度 160,197,930–160,197,994，共 64 个同代连续提交。保留 1,144 条 owner 记录、38 条独立池状态响应及通往 finalized 高度 160,198,135 的 142 个原生区块头。复验使用 `op-finalized-window-160197930.tar.gz` 和 `--chain optimism --commits 64`。归档 SHA-256 为 `7c208ce53b0ca1b6264c1b71bed757416ab446928c3010add5176b7e06b95cf6`，离线报告 SHA-256 为 `96f8b0dd284976a76dce1d194c24996f062dcc69181c4afe76a53400809f5506`。
 
+<a id="op-uniswap-v3-swap-window"></a>
+
+OP Mainnet 的 Uniswap V3 Swap 窗口覆盖 `160295585–160295617`，独立日志和两组末块 QuoterV2 响应随 907 条 owner 记录归档。现场与离线报告的 SHA-256 均为 `cf1212ed814bc8dcf737dfc416a618cbd1b6fefba88d9918c1df15ee5dbaabb2`。OP Mainnet 和 Arbitrum 的验收入口在候选日志来源中优先选用解析器配置之外的端点。请求失败可以切换，头和日志核对不一致会拒绝该窗口。
+
+```sh
+xone_window=$(mktemp -d)
+xone_archive=integration/test/source/deployment-catalog/evidence/op-uniswap-v3-finalized-window-160295585.tar.gz
+printf '%s  %s\n' 2cca847d8d1f8403ad16f223ca49beee4198c716afc0576d10a83f69c8223452 "$xone_archive" | shasum -a 256 -c - &&
+  tar -xzf "$xone_archive" -C "$xone_window" &&
+  (cd chain-parser-go && go build -o "$xone_window/replay-beacon-window" ./cmd/replay-beacon-window) &&
+  python3.11 -B -O integration/tools/acceptance/public_evm_window.py --chain optimism \
+    --pool-protocol uniswap-v3 --commits 32 --require-swaps \
+    --replay-directory "$xone_window" --replay-binary "$xone_window/replay-beacon-window"
+```
+
 `public-bsc-swap-test` 要求同代窗口中至少有一条固定 Pancake V2 池的 Swap。两个配置端点提供原生区块、回执和连续 journal，NodeReal 的固定高度状态读取只作为 BSC 池状态见证，不能替代两个 owner 来源或原生提交证据。另用 PublicNode 的区间日志逐项核对 journal 中的区块哈希、交易及日志索引和四个原始金额。离线重建比较完整事实批次，并选一个非空块走历史读取及原生回执证据复验。结果包含窗口、Swap 和历史数据集摘要。
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。

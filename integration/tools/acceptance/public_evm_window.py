@@ -57,6 +57,10 @@ V3_QUOTERS = {
 BSC_STATE_WITNESS = 'https://bsc.nodereal.io'
 OP_STATE_WITNESS = 'https://mainnet.optimism.io'
 BASE_STATE_WITNESS = 'https://base.gateway.tenderly.co'
+SWAP_WITNESS_FALLBACKS = {
+    ('evm:10', 'uniswap-v3'): OP_STATE_WITNESS,
+    ('evm:42161', 'uniswap-v3'): 'https://arbitrum.drpc.org',
+}
 AVALANCHE_RECEIPT_WITNESS = 'https://avalanche-c-chain-rpc.publicnode.com'
 MAX_WINDOW_SECONDS = 1800
 MAX_FINALIZED_ANCESTRY_HEADERS = 128
@@ -690,32 +694,50 @@ def verify_replay(decoded, first, last, records, staged):
     return rows
 
 
-def witness_swaps(target, records):
+def witness_swaps(target, records, *, owner_urls=()):
     probe = target['public_pool_probe']
     chain = target['chain_key']
-    witness = SWAP_WITNESSES.get((chain, probe['protocol']))
+    scope = chain, probe['protocol']
+    witness = SWAP_WITNESSES.get(scope)
     require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
     endpoint, _, topic = witness
+    fallback = SWAP_WITNESS_FALLBACKS.get(scope)
+    if fallback is not None:
+        owner_hosts = {urlsplit(url).hostname for url in owner_urls}
+        if urlsplit(endpoint).hostname in owner_hosts and urlsplit(fallback).hostname not in owner_hosts:
+            endpoint, fallback = fallback, endpoint
     first, last = (records[index]['reference']['block']['number_or_slot'] for index in (0, -1))
     require(2 <= last - first <= MAX_SWAP_WINDOW_BLOCKS, 'V2_SWAP_WITNESS_RANGE')
-    observations = dict(
-        rpc=endpoint,
-        logs=rpc(endpoint, 'eth_getLogs', [dict(
-            address=probe['pool'], topics=[topic], fromBlock=hex(first + 1), toBlock=hex(last))]),
-        chain_id=rpc(endpoint, 'eth_chainId', []),
-        first_block=rpc(endpoint, 'eth_getBlockByNumber', [hex(first), False]),
-        last_block=rpc(endpoint, 'eth_getBlockByNumber', [hex(last), False]),
-    )
+
+    def observe(url):
+        return dict(
+            rpc=url,
+            logs=rpc(url, 'eth_getLogs', [dict(
+                address=probe['pool'], topics=[topic], fromBlock=hex(first + 1), toBlock=hex(last))]),
+            chain_id=rpc(url, 'eth_chainId', []),
+            first_block=rpc(url, 'eth_getBlockByNumber', [hex(first), False]),
+            last_block=rpc(url, 'eth_getBlockByNumber', [hex(last), False]),
+        )
+
+    try:
+        observations = observe(endpoint)
+    except (ValueError, subprocess.TimeoutExpired):
+        if fallback is None:
+            raise
+        observations = observe(fallback)
     return verify_swap_witness(target, records, observations), observations
 
 
 def verify_swap_witness(target, records, observations):
     probe = target['public_pool_probe']
     chain = target['chain_key']
-    witness = SWAP_WITNESSES.get((chain, probe['protocol']))
+    scope = chain, probe['protocol']
+    witness = SWAP_WITNESSES.get(scope)
     require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
-    endpoint, decoder_version, topic = witness
-    require(observations['rpc'] == endpoint, 'V2_SWAP_WITNESS_PROVIDER')
+    primary, decoder_version, topic = witness
+    endpoint = observations['rpc']
+    fallback = SWAP_WITNESS_FALLBACKS.get(scope)
+    require(endpoint == primary or fallback is not None and endpoint == fallback, 'V2_SWAP_WITNESS_PROVIDER')
     first, last = (records[index]['reference']['block'] for index in (0, -1))
     blocks = {record['reference']['block']['number_or_slot']: record['reference']['block'] for record in records[1:]}
     require(2 <= len(blocks) <= MAX_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
@@ -1211,7 +1233,8 @@ def main(argv=None):
                 verify_pool_witness(target, chain, last_check, last_records)
                 online['pool_witness_records'] = [first_records, last_records]
             if args.require_swaps:
-                online['swap_witness'], online['swap_witness_observations'] = witness_swaps(target, records)
+                online['swap_witness'], online['swap_witness_observations'] = witness_swaps(
+                    target, records, owner_urls=chain['rpc_urls'])
             ancestry = None
             try:
                 if successor is not None:

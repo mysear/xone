@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (AVALANCHE_RECEIPT_WITNESS, BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS,
                                ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, PANCAKE_V3_SWAP_TOPIC,
+                               SWAP_WITNESS_FALLBACKS,
                                UNISWAP_V3_SWAP_TOPIC, UNISWAP_V3_SWAP_WITNESSES, V2_SWAP_TOPIC,
                                FinalizedObservations,
                                NumberedArchiveRPC, avalanche_node_rpc, capture, capture_finalized_ancestry, capture_time_key,
@@ -81,6 +82,45 @@ class PublicWindow(unittest.TestCase):
         words = words[:5]
         log['data'] = '0x' + ''.join(f'{word:064x}' for word in words)
         self.assertEqual(verify_swap_witness(target, records, observed)['first_swap'], swap)
+
+    def test_l2_swap_witness_keeps_sources_pinned_and_disagreements_terminal(self):
+        for chain in ('evm:10', 'evm:42161'):
+            with self.subTest(chain=chain):
+                primary = UNISWAP_V3_SWAP_WITNESSES[chain]
+                independent = SWAP_WITNESS_FALLBACKS[chain, 'uniswap-v3']
+                pool, token0, token1 = ('0x' + digit * 40 for digit in ('a', 'b', 'c'))
+                target = dict(chain_key=chain, public_pool_probe=dict(
+                    pool=pool, token0=token0, token1=token1, protocol='uniswap-v3'))
+                initial, traded, last = (block(height, chain) for height in range(20, 23))
+                swap = dict(event_id=f"{chain}/{traded['hash']}/1/2", tx_hash='0x' + 'd' * 64,
+                            tx_index=1, log_index=2, pool_id=pool, token0=token0, token1=token1,
+                            amount0_in='0', amount1_in='13', amount0_out='8', amount1_out='0')
+                records = [dict(reference=dict(block=initial))]
+                for ref, facts in ((traded, [swap]), (last, [])):
+                    records.append(dict(reference=dict(block=ref), normalized_facts=dict(schema_version=1,
+                        decoder_version='uniswap-v2-v3-swaps/1', blocks=[dict(block=ref, swaps=facts)])))
+                words = (2**256 - 8, 13, 2**96, 1, 2**256 - 1)
+                log = dict(address=pool, removed=False,
+                           topics=[UNISWAP_V3_SWAP_TOPIC, '0x' + '0' * 64, '0x' + '0' * 64],
+                           transactionHash=swap['tx_hash'], blockHash=traded['hash'], blockNumber='0x15',
+                           transactionIndex='0x1', logIndex='0x2', data='0x' + ''.join(f'{x:064x}' for x in words))
+
+                def header(ref):
+                    return dict(number=hex(ref['number_or_slot']), hash=ref['hash'], parentHash=ref['parent_hash'],
+                                timestamp=hex(ref['timestamp_ms'] // 1000))
+
+                responses = ([log], hex(int(chain.split(':')[1])), header(initial), header(last))
+                with patch('public_evm_window.rpc', side_effect=[ValueError('HTTP 403'), *responses]) as fetch:
+                    report, observations = witness_swaps(target, records)
+                    self.assertEqual([call.args[0] for call in fetch.call_args_list], [primary] + [independent] * 4)
+                    self.assertEqual(report['rpc'], independent)
+                    self.assertEqual(verify_swap_witness(target, records, observations), report)
+                    with self.assertRaisesRegex(ValueError, 'V2_SWAP_WITNESS_PROVIDER'):
+                        verify_swap_witness(target, records, dict(observations, rpc='https://outside.example'))
+                with patch('public_evm_window.rpc', side_effect=[[], *responses[1:]]) as fetch:
+                    with self.assertRaisesRegex(ValueError, 'V2_SWAP_WITNESS_EMPTY'):
+                        witness_swaps(target, records, owner_urls=[primary])
+                    self.assertEqual([call.args[0] for call in fetch.call_args_list], [independent] * 4)
 
     def test_polygon_witness_keeps_legacy_batch_layout(self):
         targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_bytes())['targets']

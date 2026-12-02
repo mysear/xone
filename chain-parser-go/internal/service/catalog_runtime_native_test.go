@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -211,6 +212,56 @@ func TestNativeBaseHistoryReplaysUniswapV3Swap(t *testing.T) {
 		Amount0In: "0", Amount1In: "68602", Amount0Out: "41887168069259", Amount1Out: "0"}
 	if replayed.DecoderVersion != read.DecoderVersion || replayed.Blocks[0].Block != row.Block || row.Swaps[0] != want || replayed.Blocks[0].Swaps[0] != want {
 		t.Fatalf("Base amount or identity mismatch: %+v, %+v", row.Swaps[0], replayed.Blocks[0].Swaps[0])
+	}
+}
+
+func TestNativeOptimismHistoryReplaysBothUniswapV3Directions(t *testing.T) {
+	fixture := readNativeServiceFixture(t, "optimism-uniswap-v3-160197943")
+	const chain = "evm:10"
+	first := serveNativeServiceFixture(t, nativeServiceFromResults(t, chain, fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"]))
+	peer := serveNativeServiceFixture(t, nativeServiceFromResults(t, chain, fixture["peer_genesis"], fixture["peer_block"], fixture["peer_full_block"], fixture["peer_receipts"]))
+	pool := config.PoolConfig{
+		ID: "0x1fb3cf6e48f1e7b10213e7b6d87d4c073c7fdb7b", Protocol: "uniswap-v3",
+		Token0: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", Token1: "0x4200000000000000000000000000000000000006",
+		FeeNumerator: 500, FeeDenominator: 1_000_000,
+		V3: &config.V3PoolConfig{ExpectedFactory: "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+			ExpectedCodeSHA256: "c3799de2bd3cb0d8257a3e404aebd5be954cdb5bcf9cb05d056cb31de3efbd49"},
+	}
+	first.chain.Pools = []config.PoolConfig{pool}
+	client := rpc.New([]string{first.client.URLs[0], peer.client.URLs[0]}, 10*time.Second, 16<<20)
+	t.Cleanup(client.HTTP.CloseIdleConnections)
+	adapter := evm.Adapter{Client: client, Chain: first.chain}
+	var replayed domain.FactBatch
+	adapter.OnHistoryEvidence = func(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+		var err error
+		replayed, _, err = evm.VerifyNativeHistoryEvidence(ctx, adapter.Chain, evidence)
+		return err
+	}
+	ctx := context.Background()
+	legacy, err := adapter.ReadFacts(ctx, first.block.Number)
+	if err != nil || legacy.DecoderVersion != domain.LegacyV2SwapDecoder || len(legacy.Blocks) != 1 || len(legacy.Blocks[0].Swaps) != 0 {
+		t.Fatalf("legacy Optimism scope changed: %+v, %v", legacy, err)
+	}
+	adapter.Chain.UniswapV3Journal = true
+	read, err := adapter.ReadFacts(ctx, first.block.Number)
+	if err != nil || read.DecoderVersion != domain.NativeUniswapV3SwapDecoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
+		t.Fatalf("Optimism facts: %+v, replayed %+v, %v", read, replayed, err)
+	}
+	row := read.Blocks[0]
+	if row.Block.Number != 160197943 || row.Block.Hash != "0xfa439ca0aea9b20bfa03495dbd928d216cdf02785fb0583ef1b58c2f6541f490" {
+		t.Fatalf("wrong Optimism fact block: %+v", row.Block)
+	}
+	want := []domain.SwapFact{
+		{EventID: domain.SwapEventID(row.Block, 9, 25), TxHash: "0xc33b27bcd9d7189806c6de4c1980f637aa3d5667704836b194a8e4a977fab451",
+			TxIndex: 9, LogIndex: 25, PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
+			Amount0In: "0", Amount1In: "20000000000000000", Amount0Out: "32561880", Amount1Out: "0"},
+		{EventID: domain.SwapEventID(row.Block, 10, 29), TxHash: "0x5169bcbc6ddcfa122c86d803aa2809858a793d3de8aed2db52b644f3df67a2b2",
+			TxIndex: 10, LogIndex: 29, PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
+			Amount0In: "34335", Amount1In: "0", Amount0Out: "0", Amount1Out: "21069310444764"},
+	}
+	if replayed.DecoderVersion != read.DecoderVersion || replayed.Blocks[0].Block != row.Block ||
+		!slices.Equal(row.Swaps, want) || !slices.Equal(replayed.Blocks[0].Swaps, want) {
+		t.Fatalf("Optimism amount or identity mismatch: %+v, replayed %+v", read, replayed)
 	}
 }
 
