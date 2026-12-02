@@ -1251,6 +1251,82 @@ async fn archive_reclaims_a_new_page_while_a_following_history_read_is_held() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_history_archives_upload_together_and_reclaim_in_slot_order() {
+    use std::sync::Arc;
+
+    let (mut h, source, server) = setup(58).await;
+    h.cfg.config.history.solana_parallel_pages = Some(3);
+    h.cfg.config.journal.request_timeout_ms = 5000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 10000;
+    let store = Arc::new(ArchiveStore::default());
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    let (started, mut earlier_manifest) = tokio::sync::watch::channel(false);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.manifest_gate.lock().unwrap() = Some(ManifestGate {
+        from: 2,
+        release: release.clone(),
+        started,
+    });
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 4).await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        earlier_manifest.wait_for(|seen| *seen),
+    )
+    .await
+    .expect("the first newly committed manifest reaches the upload hold")
+    .unwrap();
+    source.release_first_page.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store.objects.lock().unwrap().iter().any(|(key, raw)| {
+                key.ends_with("/manifest.json")
+                    && serde_json::from_slice::<Value>(raw).unwrap()["from"] == 3
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the later newly committed manifest uploads before the held one finishes");
+    let held = wait_history_within(&url, Duration::from_secs(2), |status| {
+        status["queue"]["covered_ranges"][0]["to"]
+            .as_u64()
+            .is_some_and(|end| end >= 3)
+    })
+    .await;
+    assert_eq!(held["queue"]["archived_records"], 1);
+    assert!(held["queue"]["local_records"].as_u64().unwrap() >= 2);
+    assert!(baseline(&url).await.status().is_success());
+    release.add_permits(1);
+    wait_history(&url, |status| {
+        status["queue"]["archived_records"]
+            .as_u64()
+            .is_some_and(|count| count >= 3)
+    })
+    .await;
+    assert!(store.payload_puts.load(Ordering::SeqCst) >= 3);
+
+    parser.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_history_archives_upload_together_and_reclaim_in_slot_order() {
     use std::sync::Arc;
 

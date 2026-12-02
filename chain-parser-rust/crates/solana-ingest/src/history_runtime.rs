@@ -6,7 +6,7 @@ use crate::{
     rpc::{build_client, provider_deadline},
     store::Store,
 };
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -1555,6 +1555,64 @@ impl HistoryTurnWork {
 }
 
 #[derive(Default)]
+struct ArchiveWork(Mutex<Vec<(Instant, Instant)>>);
+
+impl ArchiveWork {
+    async fn observe<T>(work: Option<&Self>, future: impl Future<Output = Result<T>>) -> Result<T> {
+        let start = work.map(|_| Instant::now());
+        let result = future.await;
+        if let Some((work, start)) = work.zip(start) {
+            let end = Instant::now();
+            work.0
+                .lock()
+                .map_err(|_| err("HISTORY_ARCHIVE_WORK_LOCK"))?
+                .push((start, end));
+        }
+        result
+    }
+
+    fn elapsed(self) -> Result<Duration> {
+        let mut spans = self
+            .0
+            .into_inner()
+            .map_err(|_| err("HISTORY_ARCHIVE_WORK_LOCK"))?;
+        spans.sort_unstable();
+        let mut end = None;
+        let mut elapsed = Duration::ZERO;
+        for (from, to) in spans {
+            let previous = end.unwrap_or(from);
+            elapsed += to.saturating_duration_since(from.max(previous));
+            end = Some(to.max(previous));
+        }
+        Ok(elapsed)
+    }
+}
+
+#[test]
+fn overlapping_archive_work_excludes_idle_gaps() {
+    let started = Instant::now();
+    let span = |from, to| {
+        (
+            started + Duration::from_millis(from),
+            started + Duration::from_millis(to),
+        )
+    };
+    let work = ArchiveWork(Mutex::new(vec![
+        span(30, 70),
+        span(10, 50),
+        span(20, 25),
+        span(80, 100),
+    ]));
+    assert_eq!(work.elapsed().unwrap(), Duration::from_millis(80));
+}
+
+struct ArchiveBatch<'a> {
+    limit: usize,
+    reclaimed: Option<&'a mpsc::Sender<()>>,
+    meter: Option<&'a HistoryTurnWork>,
+}
+
+#[derive(Default)]
 struct LastHistoryTurn {
     work_ms: u64,
     elapsed_ms: u64,
@@ -1619,20 +1677,20 @@ struct UploadedHistory {
 }
 
 async fn finish_in_order<R, T, F>(
-    reads: impl ExactSizeIterator<Item = R>,
+    reads: impl Stream<Item = R>,
+    count: usize,
     mut finish: impl FnMut(T) -> F,
 ) -> Result<bool>
 where
     R: Future<Output = T>,
     F: Future<Output = Result<bool>>,
 {
-    let count = reads.len();
     if count == 0 {
         return Ok(false);
     }
     let (send, mut ready) = tokio::sync::mpsc::channel(count);
     let read = async move {
-        let reads = stream::iter(reads).buffered(count);
+        let reads = reads.take(count).buffered(count);
         tokio::pin!(reads);
         while let Some(page) = reads.next().await {
             if send.send(page).await.is_err() {
@@ -2205,34 +2263,42 @@ impl HistoryRuntime {
         &self,
         queue: &HistoryQueue,
         remote: &Remote,
-        pages: Vec<HistoryArchiveCandidate>,
-        stop: &mut watch::Receiver<bool>,
-        changes: &mut watch::Receiver<u64>,
-        reclaimed: Option<&mpsc::Sender<()>>,
+        pages: impl Stream<Item = HistoryArchiveCandidate>,
+        stop: &watch::Receiver<bool>,
+        changes: &watch::Receiver<u64>,
+        batch: ArchiveBatch<'_>,
     ) -> Result<bool> {
-        let stop = &*stop;
-        let changes = &*changes;
-        let reads = pages.into_iter().map(|candidate| async move {
-            self.upload_archive(
-                queue,
-                remote,
-                candidate,
-                &mut stop.clone(),
-                &mut changes.clone(),
+        let work = batch.meter.map(|_| ArchiveWork::default());
+        let tracked = work.as_ref();
+        let reads = pages.map(|candidate| async move {
+            ArchiveWork::observe(
+                tracked,
+                self.upload_archive(
+                    queue,
+                    remote,
+                    candidate,
+                    &mut stop.clone(),
+                    &mut changes.clone(),
+                ),
             )
             .await
         });
-        finish_in_order(reads, |uploaded| async move {
+        let result = finish_in_order(reads, batch.limit, |uploaded| async move {
             if self.history_cancelled(stop, changes) {
                 return Ok(false);
             }
-            let archived = Self::finish_archive(queue, uploaded?).await?;
-            if let Some(reclaimed) = reclaimed.filter(|_| archived) {
+            let archived =
+                ArchiveWork::observe(tracked, Self::finish_archive(queue, uploaded?)).await?;
+            if let Some(reclaimed) = batch.reclaimed.filter(|_| archived) {
                 let _ = reclaimed.try_send(());
             }
             Ok(archived)
         })
-        .await
+        .await;
+        if let Some((work, meter)) = work.zip(batch.meter) {
+            meter.charge(work.elapsed()?);
+        }
+        result
     }
 
     fn history_cancelled(
@@ -2311,7 +2377,8 @@ impl HistoryRuntime {
                 (claim, outcome)
             }
         });
-        finish_in_order(reads, |(claim, outcome)| async move {
+        let count = reads.len();
+        finish_in_order(stream::iter(reads), count, |(claim, outcome)| async move {
             let outcome = if self.history_cancelled(stop, changes) {
                 Ok(None)
             } else {
@@ -2494,14 +2561,13 @@ impl HistoryRuntime {
                 .ok()
                 .and_then(Option::as_ref)
                 .is_some_and(|selection| !selection.room_for_next_page);
-            let mut archive_stop = stop.clone();
-            let mut archive_changes = changes.clone();
+            let archive_stop = stop.clone();
+            let archive_changes = changes.clone();
             let parallel = usize::from(self.parallel_pages);
             let (committed, ready) = mpsc::channel(parallel);
             let (reclaimed, mut quota) = mpsc::channel(parallel);
             let (archived, replayed): (Result<bool>, Result<bool>) = tokio::join!(
                 async {
-                    let mut ready = ready;
                     let Some(remote) = remote else {
                         drop(reclaimed);
                         return Ok(false);
@@ -2510,47 +2576,42 @@ impl HistoryRuntime {
                         return Ok(false);
                     }
                     let initial = selection?.map_or_else(Vec::new, |selection| selection.pages);
-                    let mut remaining = parallel - initial.len();
-                    let mut archived = HistoryTurnWork::elapsed(
-                        meter,
-                        self.archive_pages(
+                    let initial_count = initial.len();
+                    let archived = self
+                        .archive_pages(
                             queue,
                             remote,
-                            initial,
-                            &mut archive_stop,
-                            &mut archive_changes,
-                            Some(&reclaimed),
-                        ),
-                    )
-                    .await?;
+                            stream::iter(initial),
+                            &archive_stop,
+                            &archive_changes,
+                            ArchiveBatch {
+                                limit: initial_count,
+                                reclaimed: Some(&reclaimed),
+                                meter,
+                            },
+                        )
+                        .await?;
                     // Further uploads depend on replay handing over fresh
                     // pages. Stop sending quota events before waiting for it.
                     drop(reclaimed);
-                    while remaining > 0 && !self.history_cancelled(&archive_stop, &archive_changes)
-                    {
-                        let Some(page) = ready.recv().await else {
-                            break;
-                        };
-                        let mut pages = vec![page];
-                        while pages.len() < remaining {
-                            let Ok(page) = ready.try_recv() else { break };
-                            pages.push(page);
-                        }
-                        remaining -= pages.len();
-                        archived |= HistoryTurnWork::elapsed(
-                            meter,
-                            self.archive_pages(
-                                queue,
-                                remote,
-                                pages,
-                                &mut archive_stop,
-                                &mut archive_changes,
-                                None,
-                            ),
+                    if self.history_cancelled(&archive_stop, &archive_changes) {
+                        return Ok(archived);
+                    }
+                    let fresh = self
+                        .archive_pages(
+                            queue,
+                            remote,
+                            tokio_stream::wrappers::ReceiverStream::new(ready),
+                            &archive_stop,
+                            &archive_changes,
+                            ArchiveBatch {
+                                limit: parallel - initial_count,
+                                reclaimed: None,
+                                meter,
+                            },
                         )
                         .await?;
-                    }
-                    Ok(archived)
+                    Ok(archived || fresh)
                 },
                 async {
                     let mut replayed = Ok(false);

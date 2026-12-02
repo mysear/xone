@@ -305,6 +305,9 @@ batch has several leases, it can hand recently committed pages to the
 archiver within the same turn. This reuses the serialized bytes from the
 durable write. Initial archive candidates get priority, and the turn limits
 the total attempts for both existing and newly committed pages together.
+Newly committed pages can enter the bounded upload stream as they arrive.
+The worker processes verified receipts and local reclamation in page order,
+even when a later upload finishes first.
 The next scan picks up durable pages beyond this allowance or after a failed
 handoff. Single-page replay turns leave the new page for the next turn's
 overlapping archive work.
@@ -324,9 +327,10 @@ dedicated replay RPCs. Every configured chain must supply explicit
 `history.solana_rpc_urls`, with hostnames distinct from every online RPC and
 Yellowstone host. Deploy the history sources with a separate upstream resource
 budget. The history worker charges active replay polls, work on the blocking
-page verification workers, elapsed local queue operations, and each active
-archive batch to `history.max_worker_share`. The archiver's wait for new
-commits uses the replay work's existing accounting.
+page verification workers, elapsed local queue operations, and time covered by
+active archive uploads or receipt commits to `history.max_worker_share`.
+Overlapping archive operations are charged once. Gaps waiting for a new page
+to commit use the replay work's existing accounting.
 Time spent awaiting replay RPCs already contributes to the interval required
 by the charged work. The next batch waits only for the remaining interval.
 Decoded byte and page limits, request concurrency, timeouts, and Retry-After
