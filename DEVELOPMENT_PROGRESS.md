@@ -7077,6 +7077,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 历史页并行读取后继枚举和相邻块头（2026-12-03，P0-1）
+
+完整页需要额外后继证明时，并行发出 `getBlocksWithLimit` 和相邻槽的块头请求。只有枚举确认的块头可以进入页的原始证据。枚举跳过相邻槽时，取消未完成的相邻读取或丢弃其结果，再读取实际后继块。缩短页仍要求枚举与原始列表给出的下一槽一致。所有请求共享原有读取期限和字节预算，页仍在证明后继链接和复核 finalized 锚点后才提交。 [读取实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+
+受控测试让相邻块头请求解除后继枚举的等待，验证两个请求确实重叠。另一路径让相邻槽返回 HTTP 503，枚举确认更晚的真实后继块后仍成功提交稀疏页。后继链接错误或 finalized 锚点变化时，游标保持原位。Solana 库 82 项、历史队列 19 项和历史运行 41 项通过，库另有 3 项独立环境测试未运行。Rust 格式、严格 Clippy 和发布构建通过。 [正常进程回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+发布构建沿用 QuickNode 在线、PublicNode 专用回补和 Solana 官方 RPC 独立见证。配置 16 页、320 MiB 本地配额和 15 秒源读取期限。峰值 16 个在途页，读取上限降至 8 页。90.529 秒容量窗口连续落盘并独立验证 21 槽（0.232 槽/秒）；同期 finalized 链头推进 284 槽（3.137 槽/秒），积压由 150 增至 413 槽。20 份连续归档覆盖 `476729397–476729417`，共 153,074,625 字节及 16,114 笔有序主签名。12 份在线双向两跳报价通过。仍出现 `HISTORY_SOURCE_DEADLINE`，归档错误为空，最大采样冷却为 89 毫秒。Parser 采样峰值 RSS 为 208,740,352 字节。容量结果为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。Parser SHA-256 为 `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f`。 [主网验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
 ## Solana 历史页复用同源收尾锚点检查（2026-12-03，P0-1）
 
 同一批次的历史页取得完整证据后，可加入同来源、同创世及同固定链头的收尾检查。首个就绪页为这轮检查设置 5 毫秒的等待，RPC 发出前停止接收新页。稍后就绪的页重新读取创世、finalized 槽位和固定块头。每页继续保留完整开页及收尾回执，独立计入字节预算并按原顺序校验。状态和主网验收报告新增累计复用轮数。 [读取实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [正常恢复说明](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

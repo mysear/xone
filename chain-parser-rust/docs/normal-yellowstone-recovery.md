@@ -229,7 +229,11 @@ when its parent is within or before the page. Otherwise the worker retains
 `getBlocksWithLimit` and the successor header and validates the parent's slot
 and hash against the last produced block in the page. For an empty page, the
 successor's parent must precede the page. A conflicting link leaves the cursor
-at the same slot. Previously stored pages remain readable.
+at the same slot. For a complete page the worker overlaps the lookup with a
+header request for the adjacent slot. If the lookup names a later slot, the
+worker discards the adjacent result and reads the actual successor. Both
+requests count against the page's source deadline and byte budget.
+Previously stored pages remain readable.
 
 Adjacent pages record the block identities on both sides of their shared
 boundary. The queue compares them under the owner lock before extending

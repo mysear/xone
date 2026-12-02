@@ -1331,19 +1331,32 @@ impl PublicSource {
             }
             return Ok((Vec::new(), head_parent));
         }
-        // The original enumeration gives a lookup hint for a shortened
-        // page. Its header is usable only if the fresh lookup agrees.
-        let ((lookup, slot), prefetched) =
-            tokio::try_join!(self.successor_lookup(to, c.head.slot, expected), async {
-                match expected {
-                    Some(slot) => self.header_receipt(slot).await.map(Some),
-                    None => Ok(None),
-                }
-            })?;
+        // A shortened page has an exact hint from its original listing.
+        // A complete page can start with the adjacent slot, but only the
+        // fresh lookup decides which header belongs in the proof.
+        let candidate = expected.unwrap_or(to + 1);
+        let ((lookup, slot), matched_header) = {
+            let mut lookup = std::pin::pin!(self.successor_lookup(to, c.head.slot, expected));
+            let mut candidate_read = std::pin::pin!(self.header_receipt(candidate));
+            let (found, candidate_result) = tokio::select! {
+                found = &mut lookup => (found?, None),
+                result = &mut candidate_read => (lookup.await?, Some(result)),
+            };
+            let matched_header = if found.1 == candidate {
+                Some(match candidate_result {
+                    Some(result) => result?,
+                    None => candidate_read.await?,
+                })
+            } else {
+                // Discard even a failed adjacent read if the slot was skipped.
+                None
+            };
+            (found, matched_header)
+        };
         if slot == c.head.slot {
             return Ok((vec![lookup], head_parent));
         }
-        let block = match prefetched {
+        let block = match matched_header {
             Some(block) => block,
             None => self.header_receipt(slot).await?,
         };

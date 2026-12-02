@@ -458,10 +458,10 @@ async fn public_history_rpc(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    let changed_closing_head = matches!(mode, 22 | 61 | 62)
+    let changed_closing_head = matches!(mode, 22 | 61 | 62 | 68)
         && reads_bound_head
         && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) > 0
-        && mode != 61;
+        && matches!(mode, 22 | 62);
     if mode == 18 {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -572,7 +572,7 @@ async fn public_history_rpc(
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
                 );
             }
-            if matches!(mode, 61 | 62) && from == 1 && to == 128 {
+            if matches!(mode, 61 | 62 | 68) && from == 1 && to == 128 {
                 json!([128])
             } else if consecutive {
                 json!((from..=to).collect::<Vec<_>>())
@@ -589,6 +589,13 @@ async fn public_history_rpc(
             }
         }
         "getBlocksWithLimit" => {
+            if matches!(mode, 8 | 68) && body["params"][0] == 129 {
+                s.pending
+                    .subscribe()
+                    .wait_for(|header_requested| *header_requested)
+                    .await
+                    .unwrap();
+            }
             if mode == 57 && body["params"][0] == 129 {
                 return (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -623,7 +630,14 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
-            if matches!(mode, 61 | 62) {
+            if mode == 8 && slot == 129 && details == "none" {
+                s.pending.send_replace(true);
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({})),
+                );
+            }
+            if matches!(mode, 61 | 62 | 68) {
                 if slot == 128 && details == "full" {
                     s.release_first_page.acquire().await.unwrap().forget();
                 }
@@ -720,7 +734,7 @@ async fn public_history_rpc(
             } else {
                 let parent = if matches!(mode, 45 | 46) {
                     slot - 1
-                } else if slot == 98 || (matches!(mode, 61 | 62) && slot == 128) {
+                } else if slot == 98 || (matches!(mode, 61 | 62 | 68) && slot == 128) {
                     0
                 } else if mode == 31 && slot == 100 {
                     98
@@ -2776,7 +2790,7 @@ async fn history_reads_one_more_slot_when_the_budget_cannot_fit_two() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn singleton_history_proves_the_successor_while_reading_the_block() {
-    for mode in [61, 62] {
+    for mode in [61, 62, 68] {
         let (mut h, source, server) = setup(mode).await;
         source.head.store(130, Ordering::SeqCst);
         h.cfg.config.history.solana_archive_max_pages = Some(1);
@@ -2812,7 +2826,7 @@ async fn singleton_history_proves_the_successor_while_reading_the_block() {
         .await;
         assert_eq!(source.bound_head_reads.load(Ordering::SeqCst), 2);
         let queue = &state["queue"];
-        if mode == 61 {
+        if mode != 62 {
             assert_eq!(queue["records"], 1);
             assert_eq!(queue["covered_ranges"][0]["from"], 1);
             assert_eq!(queue["covered_ranges"][0]["to"], 128);
@@ -3309,11 +3323,15 @@ async fn a_page_overlaps_opening_enumeration_and_checks_both_head_waves() {
             r["params"][1]["transactionDetails"].as_str(),
             Some("full" | "signatures")
         )));
-        assert_eq!(calls[10]["method"], "getBlocksWithLimit");
-        assert_eq!(calls[10]["params"][0], 129);
-        assert_eq!(calls[11]["method"], "getBlock");
-        assert_eq!(calls[11]["params"][0], 129);
-        assert_eq!(calls[11]["params"][1]["transactionDetails"], "none");
+        let successor_calls = &calls[10..12];
+        assert!(successor_calls.iter().all(|call| call["params"][0] == 129));
+        assert!(successor_calls
+            .iter()
+            .any(|call| call["method"] == "getBlocksWithLimit"));
+        assert!(successor_calls
+            .iter()
+            .any(|call| call["method"] == "getBlock"
+                && call["params"][1]["transactionDetails"] == "none"));
         assert!(calls[12..].iter().all(|r| matches!(
             r["method"].as_str().unwrap(),
             "getGenesisHash" | "getSlot"
