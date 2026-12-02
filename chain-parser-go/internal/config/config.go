@@ -350,6 +350,7 @@ type Chain struct {
 	UniswapV3Journal   bool                  `json:"uniswap_v3_journal,omitempty"`
 	OPStackSwapJournal bool                  `json:"op_stack_swap_journal,omitempty"`
 	SlipstreamJournal  bool                  `json:"slipstream_journal,omitempty"`
+	SushiV2Journal     bool                  `json:"sushiswap_v2_journal,omitempty"`
 	LfjV21Journal      bool                  `json:"lfj_v21_journal,omitempty"`
 	PancakeV3Journal   bool                  `json:"pancake_v3_journal,omitempty"`
 	BlockStageWorkers  uint8                 `json:"block_stage_workers,omitempty"`
@@ -708,6 +709,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.SlipstreamJournal && (ch.Key != "evm:8453" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_SLIPSTREAM_JOURNAL")
+		}
+		if ch.SushiV2Journal && (ch.Key != "evm:42161" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
+			return errors.New("CONFIG_SUSHISWAP_V2_JOURNAL")
 		}
 		if ch.LfjV21Journal && (ch.Key != "evm:43114" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2" || ch.Confirmation != "finalized") {
 			return errors.New("CONFIG_LFJ_V21_JOURNAL")

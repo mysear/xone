@@ -53,6 +53,13 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
+	if nativeArbitrumSushiSwapScope(chain) {
+		for _, p := range chain.Pools {
+			if sushiV2FactPool(chain.Key, p) {
+				return domain.NativeArbitrumSushiSwapDecoder
+			}
+		}
+	}
 	if nativeSlipstreamSwapScope(chain) {
 		for _, p := range chain.Pools {
 			if slipstreamFactPool(chain.Key, p) {
@@ -144,6 +151,15 @@ func nativeSlipstreamSwapScope(chain config.Chain) bool {
 	return chain.SlipstreamJournal && chain.Key == "evm:8453" && chain.BlockIntegrity == ChainNativeCommitmentsV2
 }
 
+func nativeArbitrumSushiSwapScope(chain config.Chain) bool {
+	return chain.SushiV2Journal && chain.Key == "evm:42161" && chain.BlockIntegrity == ChainNativeCommitmentsV2
+}
+
+func sushiV2FactPool(chain string, pool config.PoolConfig) bool {
+	v := pool.V2
+	return v != nil && domain.NativeArbitrumSushiIdentity(chain, pool.Protocol, v.ExpectedFactory, v.ExpectedCodeSHA256)
+}
+
 func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 	if chain != "evm:8453" {
 		return false
@@ -169,13 +185,21 @@ func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
 		version == domain.NativeBNBPancakeSwapDecoder && pancakeV3FactPool(pool) ||
 		(version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder) && opStackV2FactPool(chain, pool) ||
 		version == domain.NativeSlipstreamSwapDecoder && slipstreamFactPool(chain, pool) ||
+		version == domain.NativeArbitrumSushiSwapDecoder && sushiV2FactPool(chain, pool) ||
 		(version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJSettlementDecoder) && lfjV21FactPool(chain, pool) ||
-		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder ||
+		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder || version == domain.NativeArbitrumSushiSwapDecoder ||
 			version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder || domain.IsAvalancheSettlementDecoder(version)) && uniswapV3FactPool(pool)
 }
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
 func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
+	if nativeArbitrumSushiSwapScope(chain) {
+		for _, p := range pools {
+			if domain.NativeArbitrumSushiFactPool(p) {
+				return domain.NativeArbitrumSushiSwapDecoder
+			}
+		}
+	}
 	if nativeSlipstreamSwapScope(chain) {
 		for _, p := range pools {
 			if domain.NativeSlipstreamFactPool(p) {
@@ -223,7 +247,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	switch version {
 	case "":
 		return nil
-	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder:
+	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
 		return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 	}
 	// Legacy journal decoders exclude the complete V2 projection.

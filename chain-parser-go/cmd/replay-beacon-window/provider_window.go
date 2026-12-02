@@ -181,7 +181,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 			Block: block, Reference: record.Reference, Kind: record.Kind, RecordID: record.RecordID,
 			PayloadHash: record.PayloadHash, Digest: digest, SwapCount: swapCount, Facts: record.NormalizedFacts,
 		})
-		if (chain.Key == "evm:56" || chain.V2CompleteJournal || chain.UniswapV3Journal || chain.OPStackSwapJournal || chain.SlipstreamJournal) && len(swaps) != 0 && report.History == nil {
+		if (chain.Key == "evm:56" || chain.V2CompleteJournal || chain.UniswapV3Journal || chain.OPStackSwapJournal || chain.SlipstreamJournal || chain.SushiV2Journal) && len(swaps) != 0 && report.History == nil {
 			report.History, err = replayHistoricalSwaps(ctx, adapter, block, record.NormalizedFacts)
 			if err != nil {
 				return nil, fmt.Errorf("decode history %d: %w", height, err)

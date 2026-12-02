@@ -77,6 +77,29 @@ func TestSlipstreamJournalRequiresNativeBaseChain(t *testing.T) {
 	}
 }
 
+func TestSushiV2JournalRequiresNativeArbitrum(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.SushiV2Journal = true
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	chain.Key, chain.BlockIntegrity = "evm:42161", "known-evm-native-commitments-v2"
+	if err := c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	chain.Key = "evm:137"
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_SUSHISWAP_V2_JOURNAL" {
+		t.Fatalf("wrong chain: %v", err)
+	}
+	chain.Key, chain.BlockIntegrity = "evm:42161", ""
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_SUSHISWAP_V2_JOURNAL" {
+		t.Fatalf("missing native commitments: %v", err)
+	}
+}
+
 func TestLFJV21JournalRequiresFinalizedNativeAvalanche(t *testing.T) {
 	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {

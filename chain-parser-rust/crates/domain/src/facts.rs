@@ -68,6 +68,8 @@ impl FactBatch {
             && matches!(tip.chain_key.as_str(), "evm:10" | "evm:8453");
         let slipstream =
             self.decoder_version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
+        let sushi =
+            self.decoder_version == "arbitrum-sushiswap-v2-swaps/1" && tip.chain_key == "evm:42161";
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
         let lfj = self.decoder_version == "avalanche-lfj-v21-settled-swaps/1";
         if self.schema_version != 1
@@ -78,6 +80,7 @@ impl FactBatch {
                 && !uniswap_v3
                 && !op_stack
                 && !slipstream
+                && !sushi
                 && !settlement)
             || self.blocks.len() + self.reverted_blocks.len() > 100000
         {
@@ -114,6 +117,15 @@ impl FactBatch {
         let uniswap_v3_scope = |pool: &Pool| {
             pool.chain_key == tip.chain_key && pool.protocol == "uniswap-v3" && pool.v3.is_some()
         };
+        let sushi_scope = |pool: &Pool| {
+            pool.chain_key == "evm:42161"
+                && pool.protocol == "sushiswap-v2"
+                && pool.v2.as_ref().is_some_and(|state| {
+                    state.factory == "0xc35dadb65012ec5796536bd9864ed8773abc74c4"
+                        && state.code_sha256
+                            == "fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"
+                })
+        };
         let op_stack_v2_scope = |pool: &Pool| {
             pool.chain_key == tip.chain_key
                 && pool.stable.is_some()
@@ -142,6 +154,7 @@ impl FactBatch {
             || (uniswap_v3 && !pools.iter().any(uniswap_v3_scope))
             || (op_stack && !pools.iter().any(op_stack_v2_scope))
             || (slipstream && !pools.iter().any(slipstream_scope))
+            || (sushi && !pools.iter().any(sushi_scope))
             || (lfj && !pools.iter().any(lfj_scope))
         {
             return Err(err("FACT_POOL_SCOPE"));
@@ -194,8 +207,9 @@ impl FactBatch {
                     || (native_ethereum && ethereum_scope(pool))
                     || ((op_stack || slipstream) && op_stack_v2_scope(pool))
                     || (slipstream && slipstream_scope(pool))
+                    || (sushi && sushi_scope(pool))
                     || (lfj && lfj_scope(pool))
-                    || ((uniswap_v3 || op_stack || slipstream)
+                    || ((uniswap_v3 || op_stack || slipstream || sushi)
                         && (uniswap_v3_scope(pool)
                             || (pool.chain_key == tip.chain_key
                                 && pool.protocol == crate::v2_swap::PROFILE

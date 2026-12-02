@@ -157,6 +157,22 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
+<a id="arbitrum-sushiswap-v2-swap"></a>
+
+### Arbitrum SushiSwap V2 Swap
+
+```sh
+(cd chain-parser-go && go test -race -count=1 ./internal/service -run '^TestNativeArbitrumHistoryReplaysSushiV2Swaps$')
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case arbitrum-sushi-v2-window \
+  --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case arbitrum-sushi-v2-follow --restart-owner \
+  --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
+```
+
+固定窗口的区块正文和回执来自 Tenderly 与 dRPC，公开日志由 Arbitrum 官方 RPC 核对，金额参考来自 Tenderly 与 BlastAPI。混合池用例复验重启后的 Sushi V2 与 Uniswap V3 事实范围、单池和两跳报价。
+
 <a id="avalanche-lfj-v21-swap"></a>
 
 ### Avalanche Liquidity Book V2.1 Swap

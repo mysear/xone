@@ -254,6 +254,10 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 同轮为 Avalanche LFJ V2.1 的已核验实现增加 `bin_read_tree`。先读取固定块的三层价格档位图，再用固定代码的 Multicall 分批读取各档储备和总份额，核对边界、档位缺口、执行高度及全池储备守恒。主网 1209 档池在常规 Go Parser 中用 34.609 秒发布 `98608164` 基线。同代提交 `98608165–98608170` 六个执行块，再提交 `98608171`，游标为 1、2、3。两个后继快照的 Router 就绪耗时分别为 59.518 秒和 36.154 秒，公开 RPC 单次超时由有界重试处理。Avalanche 官方 RPC 与 Tenderly 核对三个已结算快照的 12 份双向 ExactIn、ExactOut 和末块三条逐档 Swap。末块双向 ExactIn 输出为 `887792` 和 `111744665712798301`，ExactOut 所需输入为 `99999946097417715` 和 `1000000`，金额均按最小单位计。 [复验命令](integration/README.md#avalanche-lfj-v21-swap)
 
+Arbitrum One 已准入的 SushiSwap V2 可用 `sushiswap_v2_journal` 发布 `arbitrum-sushiswap-v2-swaps/1`。Go 依据已核验的 Sushi 工厂和池 runtime 摘要识别日志，常规 journal、原生历史回放和两套 Rust 消费者使用同一范围。混合池范围继续覆盖已准入的 Uniswap V3。dRPC 与 Tenderly 为 `500000664` 和 `500000671` 提供 5 份和 8 份回执。两笔 USDC → WETH 的输入分别为 `1235136`、`1677958`，输出分别为 `492703273404385`、`666997902526703`，按最小单位计，均与 Arbitrum 官方日志及相应 Transfer 匹配。已有的 Arbitrum Uniswap V3 归档通过 33 次提交的离线重放，窗口摘要保持一致。 [历史回放与联验](integration/README.md#arbitrum-sushiswap-v2-swap)
+
+常规 Go Parser 与 Rust Router 从 `500000661` 连续发布到 `500000671`，代次 1、游标 1–11。11 个快照共通过 44 份免地址双向 ExactIn、ExactOut，末块输出 `24321344`、`3966961423548`，ExactOut 输入 `9999999837593588`、`10000`，与同块 Sushi Router 的合约计算一致。dRPC 的部分历史状态调用返回 HTTP 400，金额参考由 Tenderly 和 BlastAPI 承担。混合池用例在停机期间返回 `503 CHAIN_NOT_READY`，同目录重启后以代次 4、游标 6 恢复两池。在 `527279495–527279496` 发布游标 7、8，核对 Sushi V2 与 Uniswap V3 的事实范围、单池报价和双向混合两跳报价。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 ### 首批链迭代目标
 
 固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)

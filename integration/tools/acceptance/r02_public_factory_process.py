@@ -1401,9 +1401,102 @@ def checked_reference(case, sources, reference):
     return witnesses[0]
 
 
+def run_sushi_v2_window(out, parser_binary, router_binary):
+    first, end = 500000661, 500000671
+    configured = CASES['arbitrum-sushi-v2']
+    quote_sources = configured.sources
+    case = replace(configured, probe_height=first, quote_height=end,
+                   sources=('https://arbitrum.gateway.tenderly.co', 'https://arbitrum.drpc.org'),
+                   prefetch_bulk_receipts=(True, True))
+    captured = prefetch_receipts(case)
+    blocks = {}
+    for height in range(first, end + 1):
+        key = rpc_request_key('eth_getBlockByNumber', [hex(height), False])
+        block, peer = (captured[source][key] for source in case.sources)
+        require(peer['hash'] == block['hash'] and peer['parentHash'] == block['parentHash']
+                and (height == first or block['parentHash'] == blocks[height - 1]['hash']), 'SUSHI_WINDOW_ANCHOR')
+        blocks[height] = block
+
+    fixed_end = '0x20e5ac87068ae20b9d3652eccceec19f141ce8ca87a9bd1f5e02b0ea5a9875c3'
+    require(blocks[end]['hash'] == fixed_end, 'SUSHI_WINDOW_TERMINAL')
+    pool = case.static_pool
+    topic = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
+    witness = 'https://arb1.arbitrum.io/rpc'
+    logs = rpc(witness, 'eth_getLogs', [dict(address=pool['id'], topics=[topic],
+                                             fromBlock=hex(first + 1), toBlock=hex(end))])
+    require([int(log['blockNumber'], 16) for log in logs] == [500000664, 500000671], 'SUSHI_WINDOW_LOG_COUNT')
+    expected = {}
+    for log in logs:
+        height, tx, index = [int(log[k], 16) for k in ('blockNumber', 'transactionIndex', 'logIndex')]
+        block_hash = blocks[height]['hash']
+        data = bytes.fromhex(log['data'][2:])
+        require(log['blockHash'] == block_hash and log['address'] == pool['id'] and len(log['topics']) == 3
+                and log['topics'][0] == topic and not log['removed'] and len(data) == 128, 'SUSHI_WINDOW_LOG_IDENTITY')
+        amounts = [str(int.from_bytes(data[i:i+32], 'big')) for i in range(0, len(data), 32)]
+        expected[height] = dict(event_id=f'{case.chain}/{block_hash}/{tx}/{index}', tx_hash=log['transactionHash'],
+                                tx_index=tx, log_index=index, pool_id=pool['id'], token0=pool['token0'], token1=pool['token1'],
+                                **dict(zip(('amount0_in', 'amount1_in', 'amount0_out', 'amount1_out'), amounts, strict=True)))
+
+    token = secrets.token_urlsafe(32)
+    parser_port, router_port = free_port(), free_port()
+    parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
+    base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
+                genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=16)
+    head = first
+    results = []
+    with ExitStack() as stack:
+        readers = [proxy(stack, source, lambda: head, captured[source]) for source in case.sources]
+        parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
+        parser_cfg['history']['enabled'] = False
+        parser_cfg['journal'].update(poll_interval_ms=500, request_timeout_ms=30000)
+        parser_cfg['chains'] = [dict(
+            base, rpc_urls=readers, pools=[pool], block_integrity='known-evm-native-commitments-v2',
+            sushiswap_v2_journal=True, receipts_mode='bulk-auto',
+            native_proof=dict(max_bytes=32 << 20, max_headers=32, max_window_blocks=8,
+                              max_transactions=4096, max_lookahead=16),
+            rpc_retry=dict(max_attempts=4, base_backoff_ms=250, max_backoff_ms=1200, attempt_timeout_ms=6500),
+        )]
+        owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+        wait(owner, parser + '/health/ready', token, lambda _: True, timeout=90)
+        router_cfg = config_for('dex-router', out / 'router', token, router_port)
+        router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
+        router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
+        router_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
+        prefix = f'{parser}/internal/chains/{case.chain}'
+        previous = None
+        for height, block in blocks.items():
+            pinned = replace(case, quote_height=height, quote_hash=block['hash'])
+            amounts = checked_reference(pinned, quote_sources, static_pool_reference)
+            head = height
+            options = wait(router_process, router + '/v1/quote-options', token, lambda state:
+                           any(c.get('ready') and c['snapshotRef']['block']['hash'] == pinned.quote_hash
+                               for c in state.get('chains', [])), timeout=90)
+            chain, = options['chains']
+            snapshot = chain['snapshotRef']
+            quotes = check_static_pool_quotes(router, token, pinned, snapshot, amounts)
+            item = dict(snapshot=snapshot, quotes=quotes)
+            if previous:
+                reply = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+                require(reply['status'] == 200 and len(reply['body']) == 1, 'SUSHI_WINDOW_JOURNAL')
+                record, = reply['body']
+                batch = record['normalized_facts']
+                require(record['reference'] == snapshot and snapshot['journal_seq'] == previous['journal_seq'] + 1
+                        and snapshot['online_generation'] == previous['online_generation']
+                        and snapshot['block']['parent_hash'] == previous['block']['hash']
+                        and batch['decoder_version'] == 'arbitrum-sushiswap-v2-swaps/1'
+                        and batch['blocks'] == [dict(block=snapshot['block'], swaps=[expected[height]] if height in expected else [])],
+                        'SUSHI_WINDOW_FACTS')
+                item['facts'] = batch
+            results.append(item)
+            previous = snapshot
+    (out / 'report.json').write_text(json.dumps(dict(snapshots=results, quote_sources=quote_sources, swap_witness=witness),
+                                               indent=2) + '\n')
+
+
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
+    sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
     pancake = case.factory['version'] == 'pancake-v3'
     static_token = None
     if case.cross_dex_sell_amount is not None:
@@ -1512,6 +1605,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         )]
         if slipstream:
             parser_cfg['chains'][0]['slipstream_journal'] = True
+        if sushi:
+            parser_cfg['chains'][0]['sushiswap_v2_journal'] = True
         if case.lfj_quote_inputs:
             parser_cfg['chains'][0]['lfj_v21_journal'] = True
         if case.expect_empty or case.lfj_quote_inputs or slipstream:
@@ -1600,6 +1695,15 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                             for height, swap in case.expected_slipstream_swaps if height == successor.quote_height]
                 observed = [swap for swap in batch['blocks'][0]['swaps'] if swap['pool_id'] == case.new_pool]
                 require(observed == expected, 'SLIPSTREAM_SUCCESSOR_SWAP_FACTS')
+            if sushi:
+                response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+                require(response['status'] == 200 and len(response['body']) == 1, 'SUSHI_SUCCESSOR_JOURNAL')
+                record, = response['body']
+                batch = record.get('normalized_facts') or {}
+                require(record['reference'] == current and batch.get('decoder_version') == 'arbitrum-sushiswap-v2-swaps/1'
+                        and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
+                        and {p['pool_id']: p['protocol'] for p in record['pools']}
+                        == {case.static_pool['id']: 'sushiswap-v2', case.new_pool: 'uniswap-v3'}, 'SUSHI_SUCCESSOR_FACT_SCOPE')
             if case.lfj_quote_inputs:
                 response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
                 require(response['status'] == 200 and len(response['body']) == 1, 'LFJ_SUCCESSOR_JOURNAL')
@@ -1790,7 +1894,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
     lfj_cases = ('avalanche-lfj-quote', 'avalanche-lfj-v3', 'avalanche-lfj-settled-window')
-    args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases), default='ethereum')
+    args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases, 'arbitrum-sushi-v2-window'), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     args.add_argument('--restart-owner', action='store_true',
@@ -1813,7 +1917,7 @@ if __name__ == '__main__':
                 if quote_witness in primary.sources:
                     args.error('XONE_BSC_QUOTE_WITNESS_RPC must differ from the primary RPC')
                 quote_sources = (*primary.sources, quote_witness)
-    elif opts.case in lfj_cases:
+    elif opts.case in (*lfj_cases, 'arbitrum-sushi-v2-window'):
         if opts.restart_owner:
             args.error('--restart-owner requires a factory discovery case')
     else:
@@ -1830,7 +1934,9 @@ if __name__ == '__main__':
     with workspace as output:
         parser_binary = opts.parser_bin and opts.parser_bin.resolve()
         router_binary = opts.router_bin and opts.router_bin.resolve()
-        if opts.case in lfj_cases:
+        if opts.case == 'arbitrum-sushi-v2-window':
+            run_sushi_v2_window(Path(output), parser_binary, router_binary)
+        elif opts.case in lfj_cases:
             run_lfj_quote(Path(output), parser_binary, router_binary, opts.lfj_rpc_replay,
                           mixed=opts.case == 'avalanche-lfj-v3', settled=opts.case == 'avalanche-lfj-settled-window')
         else:

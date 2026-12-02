@@ -345,6 +345,33 @@ func TestNativeAvalancheHistoryReplaysLFJV21SwapBinsWithGrossInput(t *testing.T)
 	})
 }
 
+func TestNativeArbitrumHistoryReplaysSushiV2Swaps(t *testing.T) {
+	pool := config.PoolConfig{
+		ID: "0x57b85fef094e10b5eecdf350af688299e9553378", Protocol: "sushiswap-v2",
+		Token0: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1", Token1: "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+		FeeNumerator: 3, FeeDenominator: 1000,
+		V2: &config.V2PoolConfig{ExpectedFactory: "0xc35dadb65012ec5796536bd9864ed8773abc74c4",
+			ExpectedCodeSHA256: "fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"},
+	}
+	for _, sample := range []struct {
+		height uint64
+		hash   string
+		swap   domain.SwapFact
+	}{
+		{500000664, "0x1f517dbab9df7cc63936f9814cea9deba69ce64dd714d87ebf9eb48c0aaab88d", domain.SwapFact{
+			TxHash: "0xaa500d768fb9d9cb37dd634daf37ea5d7e0c8a051cdc66ce777083ec13a94d61", TxIndex: 1, LogIndex: 9,
+			Amount0In: "0", Amount1In: "1235136", Amount0Out: "492703273404385", Amount1Out: "0"}},
+		{500000671, "0x20e5ac87068ae20b9d3652eccceec19f141ce8ca87a9bd1f5e02b0ea5a9875c3", domain.SwapFact{
+			TxHash: "0xded16f21d19e20e266bdf2ae86af7597f6d54d1cadb42ca54b026ad642212c77", TxIndex: 1, LogIndex: 6,
+			Amount0In: "0", Amount1In: "1677958", Amount0Out: "666997902526703", Amount1Out: "0"}},
+	} {
+		t.Run(fmt.Sprint(sample.height), func(t *testing.T) {
+			verifyNativeSwapHistoryFromPublicRPCs(t, domain.NativeArbitrumSushiSwapDecoder, fmt.Sprintf("arbitrum-sushi-v2-%d", sample.height),
+				"evm:42161", sample.height, sample.hash, pool, []domain.SwapFact{sample.swap})
+		})
+	}
+}
+
 func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain string, height uint64, hash string, pool config.PoolConfig, want []domain.SwapFact) {
 	t.Helper()
 	fixture := readNativeServiceFixture(t, name)
@@ -398,6 +425,7 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 	adapter.Chain.UniswapV3Journal = decoder == domain.NativeUniswapV3SwapDecoder
 	adapter.Chain.OPStackSwapJournal = decoder == domain.NativeOPStackSwapDecoder
 	adapter.Chain.SlipstreamJournal = decoder == domain.NativeSlipstreamSwapDecoder
+	adapter.Chain.SushiV2Journal = decoder == domain.NativeArbitrumSushiSwapDecoder
 	if decoder == domain.AvalancheLFJHistoryDecoder {
 		adapter.Chain.Confirmation = "finalized"
 		adapter.Chain.LfjV21Journal = true
@@ -447,10 +475,10 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 			t.Fatalf("legacy Uniswap V3 scope accepted a Slipstream pool: %v", err)
 		}
 	}
-	if decoder == domain.AvalancheLFJHistoryDecoder {
+	if decoder == domain.AvalancheLFJHistoryDecoder || decoder == domain.NativeArbitrumSushiSwapDecoder {
 		var witness []evm.Log
 		if err := json.Unmarshal(fixture["witness_logs"], &witness); err != nil || len(witness) != len(want) {
-			t.Fatalf("independent LFJ log observation: %d logs, %v", len(witness), err)
+			t.Fatalf("independent log observation: %d logs, %v", len(witness), err)
 		}
 		var receipts []evm.Receipt
 		if err := json.Unmarshal(fixture["receipts"], &receipts); err != nil {
@@ -464,9 +492,24 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 					return candidate.Address == pool.ID && candidate.Index == position && candidate.Data == log.Data &&
 						slices.Equal(candidate.Topics, log.Topics)
 				}) {
-				t.Fatalf("independent LFJ log %s disagrees with native receipts", position)
+				t.Fatalf("independent log %s disagrees with native receipts", position)
 			}
 		}
+	}
+	if decoder == domain.NativeArbitrumSushiSwapDecoder {
+		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0, Token1: pool.Token1,
+			V2: &domain.V2State{Factory: pool.V2.ExpectedFactory, CodeSHA256: pool.V2.ExpectedCodeSHA256}}}
+		facts := evm.SwapJournalFacts(adapter.Chain, pools, read.Blocks, nil)
+		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: domain.SnapshotRef{Block: row.Block}, Pools: pools}, NormalizedFacts: facts}
+		if facts == nil || facts.DecoderVersion != decoder || unit.ValidateFacts() != nil {
+			t.Fatalf("journal rejected admitted Sushi Swap facts: %+v", facts)
+		}
+		pools[0].V2.CodeSHA256 = strings.Repeat("a", 64)
+		if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
+			t.Fatalf("journal accepted unqualified Sushi runtime: %v", err)
+		}
+	}
+	if decoder == domain.AvalancheLFJHistoryDecoder {
 		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0,
 			Token1: pool.Token1, Lfj: &domain.LfjState{}}}
 		facts := domain.FactBatch{SchemaVersion: 1, DecoderVersion: evm.AvalancheSettlementSwapDecoder(adapter.Chain), Blocks: read.Blocks}

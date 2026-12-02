@@ -254,6 +254,44 @@ func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 	}
 }
 
+func TestSushiV2JournalExtendsArbitrumScopeWithoutChangingTheOldDataset(t *testing.T) {
+	const factory = "0xc35dadb65012ec5796536bd9864ed8773abc74c4"
+	const code = "fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"
+	sushi := config.PoolConfig{ID: "0x" + strings.Repeat("1", 40), Protocol: "sushiswap-v2",
+		V2: &config.V2PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: code}}
+	v3 := config.PoolConfig{ID: "0x" + strings.Repeat("2", 40), Protocol: "uniswap-v3",
+		V3: &config.V3PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: strings.Repeat("a", 64)}}
+	chain := config.Chain{Key: "evm:42161", BlockIntegrity: ChainNativeCommitmentsV2, UniswapV3Journal: true,
+		Pools: []config.PoolConfig{sushi, v3}}
+	chain.Genesis, _ = knownBodyGenesis(chain.Key)
+	pools := []domain.Pool{{ChainKey: chain.Key, PoolID: sushi.ID, Protocol: sushi.Protocol, V2: &domain.V2State{Factory: factory, CodeSHA256: code}},
+		{ChainKey: chain.Key, PoolID: v3.ID, Protocol: v3.Protocol, V3: &domain.V3State{}}}
+	legacy, err := HistoryDatasetID(chain)
+	if err != nil || SwapJournalDecoder(chain, pools) != domain.NativeUniswapV3SwapDecoder ||
+		swapFactPool(chain.Key, sushi, domain.NativeUniswapV3SwapDecoder) {
+		t.Fatalf("old coverage changed: %v", err)
+	}
+	chain.SushiV2Journal = true
+	version := HistorySwapDecoderVersion(chain)
+	current, err := HistoryDatasetID(chain)
+	if err != nil || current == legacy || version != domain.NativeArbitrumSushiSwapDecoder || SwapJournalDecoder(chain, pools) != version ||
+		!swapFactPool(chain.Key, sushi, version) || !swapFactPool(chain.Key, v3, version) {
+		t.Fatalf("incorrect mixed Sushi coverage: %v", err)
+	}
+	previous, err := historyDatasetID(chain, domain.NativeUniswapV3SwapDecoder)
+	if err != nil || previous != legacy {
+		t.Fatalf("prior dataset changed: %s %v", previous, err)
+	}
+	sushi.V2.ExpectedFactory = "0x" + strings.Repeat("3", 40)
+	if swapFactPool(chain.Key, sushi, version) || swapFactPool("evm:137", sushi, version) {
+		t.Fatal("unqualified Sushi pool admitted")
+	}
+	pools[0].V2.CodeSHA256 = strings.Repeat("b", 64)
+	if got := SwapJournalDecoder(chain, pools); got != domain.NativeUniswapV3SwapDecoder {
+		t.Fatalf("journal chose the Sushi decoder for an unqualified runtime: %s", got)
+	}
+}
+
 func TestLFJV21SwapRejectsInvalidPackingAndPreservesFeeOnlyBin(t *testing.T) {
 	raw := make([]byte, 192)
 	raw[29], raw[30], raw[31] = 127, 255, 255

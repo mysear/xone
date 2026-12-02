@@ -206,4 +206,28 @@ fn http_record_checks_legacy_and_native_swap_fact_scopes() {
     );
     facts.decoder_version = "op-stack-v2-v3-swaps/1".into();
     assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+
+    snapshot.pools[0].v3 = None;
+    snapshot.pools[0].protocol = "sushiswap-v2".into();
+    snapshot.pools[0].v2 = Some(
+        serde_json::from_value(serde_json::json!({
+            "factory":"0xc35dadb65012ec5796536bd9864ed8773abc74c4",
+            "code_sha256":"fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"
+        }))
+        .unwrap(),
+    );
+    facts.decoder_version = "arbitrum-sushiswap-v2-swaps/1".into();
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+    snapshot.reference.block.chain_key = "evm:42161".into();
+    snapshot.pools[0].chain_key = "evm:42161".into();
+    let block = &mut facts.blocks[0];
+    block.block = snapshot.reference.block.clone();
+    block.swaps[0].event_id = format!("evm:42161/{}/1/2", block.block.hash);
+    facts.validate("BLOCK_COMMIT", &snapshot).unwrap();
+    assert_eq!(
+        facts::FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
+        facts
+    );
+    snapshot.pools[0].v2.as_mut().unwrap().code_sha256 = "cd".repeat(32);
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
 }

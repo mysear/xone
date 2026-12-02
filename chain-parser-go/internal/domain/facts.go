@@ -14,6 +14,7 @@ const NativeEthereumV2SwapDecoder = "ethereum-uniswap-v2-swap/1"
 const NativeUniswapV3SwapDecoder = "uniswap-v2-v3-swaps/1"
 const NativeOPStackSwapDecoder = "op-stack-v2-v3-swaps/1"
 const NativeSlipstreamSwapDecoder = "base-slipstream-swaps/1"
+const NativeArbitrumSushiSwapDecoder = "arbitrum-sushiswap-v2-swaps/1"
 const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
 const AvalancheLFJHistoryDecoder = "avalanche-lfj-v21-history/1"
@@ -75,6 +76,16 @@ func NativeSlipstreamFactPool(pool Pool) bool {
 		pool.Protocol == SlipstreamContextProtocol && pool.SlipstreamContext != nil && pool.SlipstreamContext.Core != nil)
 }
 
+func NativeArbitrumSushiIdentity(chain, protocol, factory, code string) bool {
+	return chain == "evm:42161" && protocol == "sushiswap-v2" &&
+		factory == "0xc35dadb65012ec5796536bd9864ed8773abc74c4" &&
+		code == "fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"
+}
+
+func NativeArbitrumSushiFactPool(pool Pool) bool {
+	return pool.V2 != nil && NativeArbitrumSushiIdentity(pool.ChainKey, pool.Protocol, pool.V2.Factory, pool.V2.CodeSHA256)
+}
+
 type SwapFact struct {
 	EventID    string `json:"event_id"`
 	TxHash     string `json:"tx_hash"`
@@ -115,10 +126,11 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeUniswapV3 := f.DecoderVersion == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
 	nativeOPStack := f.DecoderVersion == NativeOPStackSwapDecoder && NativeOPStackSwapChain(tip.ChainKey)
 	slipstream := f.DecoderVersion == NativeSlipstreamSwapDecoder && tip.ChainKey == "evm:8453"
+	sushi := f.DecoderVersion == NativeArbitrumSushiSwapDecoder && tip.ChainKey == "evm:42161"
 	nativeAvalanche := (f.DecoderVersion == NativeAvalancheV3HistoryDecoder || f.DecoderVersion == AvalancheLFJHistoryDecoder) &&
 		tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
 	settlement := IsAvalancheSettlementDecoder(f.DecoderVersion) && tip.ChainKey == "evm:43114"
-	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
+	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !sushi && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if kind != "BLOCK_COMMIT" && kind != "REORG_COMMIT" {
