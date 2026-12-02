@@ -83,9 +83,10 @@ checks consistency between RPC responses. Bank and transaction metadata
 authority still depend on the configured source.
 
 The initial slot enumeration shares the opening head round. Its result is
-held until genesis, finalized height, and the pinned header all pass. Only
-then can the worker read the successor and use the enumeration. The closing
-head round still follows range and transaction receipt collection.
+held until genesis, finalized height, and the pinned header all pass. The
+worker then reads the listed transactions and uses the retained range to
+select the successor. The closing head round follows collection of the
+range and transaction receipts.
 
 History fetches the full and signatures-only views for up to two slots per
 page wave, with at most four concurrent RPC requests per page. These requests
@@ -121,7 +122,8 @@ same endpoint with the same genesis and bound head share a successful
 opening read. Every page retains its opening receipts and charges them to
 its own decoded-response budget. The worker waits for the opening check
 before using the enumeration and runs a fresh closing check after reading
-the evidence for each page. Enumeration and successor lookup can overlap.
+the evidence for each page. The exact enumeration of a shortened range and
+its successor lookup can overlap.
 The page keeps the same receipt order for replay, and a changed bound head
 or parent invalidates the page.
 
@@ -227,8 +229,8 @@ the preceding block at their right edge. Boundary records count toward the
 history storage budget.
 
 Before a block wave that could yield a partial page, the worker reserves
-time for rechecking the range and head. The reserve is the greater of the
-observed opening metadata time and one tenth of the provider attempt.
+time for rechecking the range and head. The reserve is the greater of twice
+the observed opening metadata time and one tenth of the provider attempt.
 If a slot read reaches the cutoff, fails with a transport or HTTP error, or
 returns a JSON-RPC error or null result with the expected reply identity, the
 worker can retain the contiguous leading produced slots with both responses
@@ -254,8 +256,9 @@ successor header in parallel. It uses the original listing to request the
 header and requires the fresh lookup to identify the same slot. The closing
 head check follows these reads. All requests stay within the original time
 and byte budgets. The worker reuses the full block and signature responses
-already fetched. The queue advances through the verified prefix and uses
-its width for subsequent work.
+already fetched and can commit the prefix even when the original range's
+far boundary is unavailable. The queue advances through the verified prefix
+and uses its width for subsequent work.
 
 When a page fails with a response or storage budget error, a source deadline,
 or HTTP 429 without a valid `Retry-After`, the queue retries the same

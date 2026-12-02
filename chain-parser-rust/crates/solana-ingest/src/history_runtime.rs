@@ -876,13 +876,6 @@ async fn service_unavailable_with_a_retry_date_defers_further_requests() {
     server.abort();
 }
 
-struct RangeEvidence {
-    enumeration: RpcReceipt,
-    slots: Vec<u64>,
-    successor: Vec<RpcReceipt>,
-    right_parent: u64,
-}
-
 struct BlockEvidence {
     block: HistoryBlock,
     receipts: [RpcReceipt; 2],
@@ -1108,22 +1101,8 @@ impl PublicSource {
             .await
     }
 
-    async fn range_evidence(
-        &self,
-        c: &HistoryClaim,
-        to: u64,
-        head_parent: u64,
-        expected_successor: Option<u64>,
-        listing: impl Future<Output = Result<RpcReceipt>>,
-    ) -> Result<RangeEvidence> {
-        let ((enumeration, enumerated), (successor, right_parent)) = tokio::try_join!(
-            async {
-                let enumeration = listing.await?;
-                let enumerated = value(&enumeration)?;
-                Ok((enumeration, enumerated))
-            },
-            self.successor_receipts(c, to, head_parent, expected_successor)
-        )?;
+    fn enumerated_slots(&self, from: u64, to: u64, receipt: &RpcReceipt) -> Result<Vec<u64>> {
+        let enumerated = value(receipt)?;
         let listed = enumerated
             .as_array()
             .ok_or_else(|| err("HISTORY_ENUMERATION"))?;
@@ -1133,17 +1112,12 @@ impl PublicSource {
         let mut slots = Vec::with_capacity(listed.len());
         for row in listed {
             let slot = row.as_u64().ok_or_else(|| err("HISTORY_ENUMERATION"))?;
-            if slot < c.from || slot > to || slots.last().is_some_and(|p| *p >= slot) {
+            if slot < from || slot > to || slots.last().is_some_and(|p| *p >= slot) {
                 return Err(err("HISTORY_ENUMERATION"));
             }
             slots.push(slot);
         }
-        Ok(RangeEvidence {
-            enumeration,
-            slots,
-            successor,
-            right_parent,
-        })
+        Ok(slots)
     }
 
     async fn fetch(
@@ -1154,7 +1128,7 @@ impl PublicSource {
     ) -> Result<HistoryPage> {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
-        let ((mut opening, head_parent), mut range) = {
+        let ((mut opening, head_parent), initial_listing) = {
             let mut head = std::pin::pin!(async {
                 match openings {
                     Some(openings) => openings.read(&self, c).await,
@@ -1162,32 +1136,23 @@ impl PublicSource {
                 }
             });
             let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
-            // Start enumeration as the fourth opening request. Its result
-            // cannot select a fallback or start block reads before the head
-            // has been verified, even when the listing returns first.
-            let (anchor, early_listing) = tokio::select! {
-                result = &mut head => (result?, None),
-                result = &mut listing => (head.await?, Some(result)),
-            };
-            let range = self
-                .range_evidence(c, c.to, anchor.1, None, async {
-                    match early_listing {
-                        Some(result) => result,
-                        None => listing.await,
-                    }
-                })
-                .await?;
-            (anchor, range)
+            // Hold the listing until the pinned head has passed verification.
+            tokio::select! {
+                result = &mut head => (result?, listing.await?),
+                result = &mut listing => (head.await?, result?),
+            }
         };
-        // Prefix finalization needs an exact listing, its successor, and a
-        // second head check. Keep time for those requests before reading bodies.
-        let metadata_reserve = start.elapsed().max(deadline.duration_since(start) / 10);
-        let metadata_bytes = initial_budget - self.remaining.load(Ordering::Relaxed);
-        if range.slots.is_empty() && range.right_parent >= c.from {
-            return Err(err("HISTORY_COVERAGE_UNKNOWN"));
-        }
-        let mut produced = Vec::with_capacity(range.slots.len());
-        let mut block_evidence = Vec::with_capacity(2 * range.slots.len());
+        let slots = self.enumerated_slots(c.from, c.to, &initial_listing)?;
+        // A shortened page needs a range proof and then a second head check.
+        // Use two metadata rounds at the observed opening pace as an estimate.
+        let metadata_reserve = start
+            .elapsed()
+            .saturating_mul(2)
+            .max(deadline.duration_since(start) / 10);
+        let metadata_bytes =
+            (initial_budget - self.remaining.load(Ordering::Relaxed)).saturating_mul(2);
+        let mut produced = Vec::with_capacity(slots.len());
+        let mut block_evidence = Vec::with_capacity(2 * slots.len());
         let mut retained_body_bytes = opening
             .iter()
             .map(RpcReceipt::encoded_body_len)
@@ -1196,7 +1161,7 @@ impl PublicSource {
         let mut longest_wave = Duration::ZERO;
         // Two slots at a time, with both views of each slot sharing the
         // response budget. Retain RPC evidence in slot order.
-        'waves: for batch in range.slots.chunks(2) {
+        'waves: for batch in slots.chunks(2) {
             let wave_started = tokio::time::Instant::now();
             let block_deadline = if batch.len() > 1 || !produced.is_empty() {
                 deadline
@@ -1251,7 +1216,7 @@ impl PublicSource {
                 produced.push(block);
                 block_evidence.extend(receipts);
             }
-            let unread = range.slots.len() - produced.len();
+            let unread = slots.len() - produced.len();
             if unread == 0 {
                 break;
             }
@@ -1271,7 +1236,7 @@ impl PublicSource {
                 break;
             }
         }
-        let slots = std::mem::take(&mut range.slots);
+        let mut initial_listing = Some(initial_listing);
         let mut page = HistoryPage {
             dataset: c.dataset.clone(),
             canonical_revision: c.canonical_revision,
@@ -1290,20 +1255,30 @@ impl PublicSource {
         };
         loop {
             let retained = &slots[..page.produced.len()];
-            if let Some(&next) = slots.get(retained.len()) {
-                page.to = next - 1;
-                range = self
-                    .range_evidence(
-                        c,
-                        page.to,
-                        head_parent,
-                        Some(next),
+            // The selected prefix determines the only successor that the
+            // page must prove. An unread tail is outside that boundary.
+            let (mut enumeration, (mut successor, right_parent)) =
+                if let Some(&next) = slots.get(retained.len()) {
+                    page.to = next - 1;
+                    let evidence = tokio::try_join!(
                         self.enumerate_range(c.from, page.to),
-                    )
-                    .await?;
-                if range.slots != retained {
-                    return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
-                }
+                        self.successor_receipts(c, page.to, head_parent, Some(next)),
+                    )?;
+                    if self.enumerated_slots(c.from, page.to, &evidence.0)? != retained {
+                        return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
+                    }
+                    evidence
+                } else {
+                    let successor = self
+                        .successor_receipts(c, page.to, head_parent, None)
+                        .await?;
+                    let enumeration = initial_listing
+                        .take()
+                        .ok_or_else(|| err("HISTORY_ENUMERATION_MISSING"))?;
+                    (enumeration, successor)
+                };
+            if retained.is_empty() && right_parent >= c.from {
+                return Err(err("HISTORY_COVERAGE_UNKNOWN"));
             }
             page.skipped = skipped_ranges(c.from, page.to, retained);
             let (mut closing, closing_parent) = self.head_receipts(c).await?;
@@ -1312,9 +1287,9 @@ impl PublicSource {
             }
             let raw_len = opening
                 .iter_mut()
-                .chain([&mut range.enumeration])
+                .chain([&mut enumeration])
                 .chain(&mut block_evidence)
-                .chain(&mut range.successor)
+                .chain(&mut successor)
                 .chain(&mut closing)
                 .try_fold(0usize, |len, receipt| {
                     receipt.encoded_len().map(|size| len + size + 1)
@@ -1333,9 +1308,9 @@ impl PublicSource {
                 continue;
             }
             page.raw.extend(opening);
-            page.raw.push(range.enumeration);
+            page.raw.push(enumeration);
             page.raw.extend(block_evidence);
-            page.raw.extend(range.successor);
+            page.raw.extend(successor);
             page.raw.extend(closing.into_iter().rev());
             return Ok(page);
         }

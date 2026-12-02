@@ -429,8 +429,6 @@ async fn public_history_rpc(
         }
         if reads_bound_head || matches!(method, "getGenesisHash" | "getSlot") {
             s.head_wave.wait().await;
-        } else if matches!(method, "getBlocks" | "getBlocksWithLimit") {
-            s.boundary_wave.wait().await;
         }
     }
     if mode == 30
@@ -566,6 +564,12 @@ async fn public_history_rpc(
             }
         }
         "getBlocksWithLimit" => {
+            if mode == 57 && body["params"][0] == 129 {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({})),
+                );
+            }
             let slot = if consecutive {
                 body["params"][0].as_u64().unwrap()
             } else if mode == 8 {
@@ -677,7 +681,7 @@ async fn public_history_rpc(
                     slot - 1
                 };
                 let mut transactions = if slot == 98
-                    || (matches!(mode, 25 | 26) && slot >= 98)
+                    || (matches!(mode, 25 | 26 | 57) && slot >= 98)
                     || (matches!(mode, 51 | 52) && slot == 99)
                 {
                     json!([{
@@ -695,7 +699,7 @@ async fn public_history_rpc(
                 if mode == 24 && slot == 98 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
                 }
-                if matches!(mode, 25 | 26) && slot >= 98 && details == "full" {
+                if matches!(mode, 25 | 26 | 57) && slot >= 98 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat(4 << 20)]);
                 }
                 if matches!(mode, 51 | 52) && matches!(slot, 98 | 99) && details == "full" {
@@ -2378,6 +2382,50 @@ async fn history_reproves_the_prefix_before_committing_already_read_blocks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_proves_the_retained_prefix_when_the_unused_tail_is_unavailable() {
+    let (mut h, source, server) = setup(57).await;
+    source.head.store(131, Ordering::SeqCst);
+    h.cfg.config.history.solana_archive_max_pages = Some(1);
+    h.cfg.config.journal.request_timeout_ms = 5000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 5000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 131));
+    h.send_block(&c, 131, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let state = wait_history(&url, |s| {
+        s["queue"]["records"] == 1 || s["queue"]["last_error"] == "HISTORY_HTTP_STATUS"
+    })
+    .await;
+    let queue = &state["queue"];
+    assert_eq!(queue["records"], 1, "{queue}");
+    assert_eq!(queue["covered_ranges"][0]["from"], 1);
+    assert_eq!(queue["covered_ranges"][0]["to"], 99);
+    assert_eq!(queue["jobs"][0]["next"], 100);
+    assert_eq!(queue["jobs"][0]["attempt"], 1);
+    {
+        let requests = source.calls.lock().unwrap();
+        let successor_requests = requests
+            .iter()
+            .filter(|request| request["method"] == "getBlocksWithLimit")
+            .map(|request| request["params"][0].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(successor_requests, [100]);
+    }
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_out() {
     for mode in [28, 29, 30, 31] {
         let (mut h, source, server) = setup(mode).await;
@@ -2624,13 +2672,15 @@ async fn a_page_overlaps_opening_enumeration_and_checks_both_head_waves() {
             r["method"].as_str().unwrap(),
             "getGenesisHash" | "getSlot" | "getBlocks"
         ) || r["params"][0] == 130));
-        assert!(calls[3..6]
-            .iter()
-            .any(|r| r["method"] == "getBlocksWithLimit" && r["params"][0] == 129));
-        assert!(calls[6..12].iter().all(|r| matches!(
+        assert!(calls[4..10].iter().all(|r| matches!(
             r["params"][1]["transactionDetails"].as_str(),
             Some("full" | "signatures")
         )));
+        assert_eq!(calls[10]["method"], "getBlocksWithLimit");
+        assert_eq!(calls[10]["params"][0], 129);
+        assert_eq!(calls[11]["method"], "getBlock");
+        assert_eq!(calls[11]["params"][0], 129);
+        assert_eq!(calls[11]["params"][1]["transactionDetails"], "none");
         assert!(calls[12..].iter().all(|r| matches!(
             r["method"].as_str().unwrap(),
             "getGenesisHash" | "getSlot"
