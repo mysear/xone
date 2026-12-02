@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -20,10 +22,24 @@ import (
 )
 
 type avalancheHistoricalCapture map[string]struct {
-	Response     string   `json:"response"`
-	SHA256       string   `json:"response_sha256"`
-	Status       int      `json:"http_status"`
-	LogicalSlots []string `json:"logical_slots"`
+	Request      json.RawMessage `json:"request"`
+	Response     string          `json:"response"`
+	SHA256       string          `json:"response_sha256"`
+	Status       int             `json:"http_status"`
+	LogicalSlots []string        `json:"logical_slots"`
+}
+
+func (capture avalancheHistoricalCapture) checkedResult(t *testing.T, name, method string, params []any) json.RawMessage {
+	t.Helper()
+	expected, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want any
+	if json.Unmarshal(capture[name].Request, &got) != nil || json.Unmarshal(expected, &want) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: captured request differs from the pinned call", name)
+	}
+	return capture.result(t, name)
 }
 
 func loadAvalancheHistoricalCapture(t *testing.T, path string) avalancheHistoricalCapture {
@@ -215,7 +231,7 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 					ExpectedCodeSHA256: runtime,
 				},
 			}
-			checkAvalancheHistoricalV3Swap(t, block, receipts, pool, proof)
+			checkAvalancheHistoricalV3Swap(t, block, receipts, pool, proof, capture.result(t, "99661981"))
 		case accounts[0].address:
 			const implementationSlot = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3"
 			const implementation = "0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6"
@@ -233,7 +249,7 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 	}
 }
 
-func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Receipt, pool config.PoolConfig, proof VerifiedContractAccountCommitment) {
+func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Receipt, pool config.PoolConfig, proof VerifiedContractAccountCommitment, parentSettlement json.RawMessage) {
 	t.Helper()
 	const tx = "0x53535e60a1005724914e6160bca180afa23c736fa9ad5c83d5af3ca5ec93c048"
 	const recipient = "0x29deccd2f4fdb046d24585d01b1dcdfb902acacd"
@@ -302,5 +318,77 @@ func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Rec
 		!bytes.Equal(words[128:160], tick) ||
 		!bytes.Equal(words[96:128], provenLiquidity[:]) {
 		t.Fatal("V3 swap post-state differs from the proven Coreth storage")
+	}
+	checkAvalancheHistoricalV3ParentQuote(t, block, pool, proof, parentSettlement, fact.Amount1In.String(), fact.Amount0Out.String(), words[64:96])
+}
+
+func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool config.PoolConfig, post VerifiedContractAccountCommitment, settlement json.RawMessage, amountIn, amountOut string, postPrice []byte) {
+	t.Helper()
+	const height = avalancheHistoryHeight - 1
+	const chainKey = "evm:43114"
+	ctx := context.Background()
+	capture := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-contract-storage/testdata/avalanche-99661975-v3-parent.json.gz")
+	tag := fmt.Sprintf("0x%x", height)
+	parent, err := VerifyChainHeaderJSON(ctx, chainKey, capture.checkedResult(t, "parent-header", "eth_getBlockByNumber", []any{tag, false}))
+	if err != nil || parent.Block.Number != tag || parent.Block.Hash != block.ParentHash {
+		t.Fatal("parent header is outside the verified swap ancestry", parent.Block, err)
+	}
+	settled, err := VerifyChainHeaderJSON(ctx, chainKey, settlement)
+	if err != nil || settled.SettledHeight == nil || *settled.SettledHeight != height {
+		t.Fatal("parent state has no matching Coreth settlement", settled, err)
+	}
+	anchor := ExecutionStateAnchor{
+		AccountEncodingID: post.Account.StateAnchor.AccountEncodingID,
+		Height:            height, BlockHash: parent.Block.Hash, StateRoot: settled.StateRoot,
+		SettlingHeight: avalancheHistoryHeight + 5, SettlingHash: settled.Block.Hash,
+		Authority: "hashed-native-successor/public-fixture",
+	}
+	pinned := map[string]any{"blockHash": parent.Block.Hash, "requireCanonical": true}
+	slots := []string{common.Hash{}.Hex(), common.HexToHash("0x4").Hex()}
+	proofBytes := capture.checkedResult(t, "hash-proof-pool", "eth_getProof", []any{pool.ID, slots, pinned})
+	genesis, _ := knownBodyGenesis(chainKey)
+	pre, err := VerifyContractAccountProof(ctx, ContractStorageSource{ChainKey: chainKey, GenesisHash: genesis}, anchor, slots, proofBytes, 1<<20)
+	if err != nil || !pre.Account.Exists || pre.Account.Address != pool.ID || pre.Account.CodeHash != post.Account.CodeHash {
+		t.Fatal("parent pool account proof or runtime identity changed", err)
+	}
+	preSlot, err := pre.StorageValue("0x0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prePacked := common.HexToHash(preSlot)
+	if bytes.Compare(common.LeftPadBytes(prePacked[12:], 32), postPrice) >= 0 {
+		t.Fatal("proven pre-swap price did not increase in the USDC to WAVAX swap")
+	}
+	const quoter = "0xbe0f5544ec67e9b3b2d979aaa43f18fd87e6257f"
+	call := func(name, to, data string) string {
+		t.Helper()
+		var result string
+		raw := capture.checkedResult(t, name, "eth_call", []any{map[string]string{"to": to, "data": data}, pinned})
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(name, err)
+		}
+		return result
+	}
+	factory := pool.V3.ExpectedFactory
+	if call("quoter-factory", quoter, "0xc45a0155") != common.HexToHash(factory).Hex() {
+		t.Fatal("historical QuoterV2 factory mismatch")
+	}
+	tokens := common.HexToHash(pool.Token1).Hex()[2:] + common.HexToHash(pool.Token0).Hex()[2:]
+	const fee = 500
+	if call("factory-pool", factory, "0x1698ee82"+tokens+fmt.Sprintf("%064x", fee)) != common.HexToHash(pool.ID).Hex() {
+		t.Fatal("historical factory pair mismatch")
+	}
+	input, err := strconv.ParseUint(amountIn, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := "0xc6a5026a" + tokens + fmt.Sprintf("%064x%064x%064x", input, fee, 0)
+	words, err := v3ABIWords(call("quoter-exact-in", quoter, data), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := wordUint(words[:32], 256)
+	if err != nil || out.String() != amountOut || !bytes.Equal(words[32:64], postPrice) {
+		t.Fatal("parent-block original QuoterV2 output or terminal price differs from the mined swap", out, err)
 	}
 }
