@@ -125,7 +125,9 @@ CPU 增量要求窗口两端都有读数，缺失时显示为空。
 
 ### 主网停机恢复
 
-`live-quote --offline-seconds 3600` 使用真实计时关闭 Parser 和 Router。计时结束后，先用空状态启动 Router 并核对未就绪时的报价拒绝，再用原状态启动 Parser。历史 worker 配额为零，验收检查停机缺口仍待回补。需指定不同主机上的 `--witness-endpoint` 核对前后 finalized 块，归档容量使用单独一次运行。标准错误输出两服务均已退出后的计时标记，标准输出的最终 `outage` 报告包含实际停机时长、代次、缺口、首个基线和首笔 FAST 报价时间，以及二进制摘要。
+`live-quote --offline-seconds 3600` 使用真实计时关闭 Parser 和 Router。计时结束后，先用空状态启动 Router 并核对未就绪时的报价拒绝，再用原状态启动 Parser。报价恢复时历史暂停，验收检查停机缺口仍待回补。需指定与在线及历史来源均不同主机的 `--witness-endpoint` 核对 finalized 块。标准错误输出两服务均已退出后的计时标记，标准输出的最终 `outage` 报告包含实际停机时长、代次、缺口、首个基线和首笔 FAST 报价时间，以及二进制摘要。
+
+同时指定 `--history-pages 2 --history-endpoint <历史 RPC>` 时，历史暂停状态跨重启保留，首笔报价通过后恢复历史 worker。常规归档门槛之外，见证过的连续归档必须实际进入本次停机缺口。报告的 `verified_outage_pages` 和 `verified_outage_slots` 分别记录相交页数和缺口内的覆盖槽位；补扫期间及之后继续核对在线代次和报价，同一在线快照的报价应相同。
 
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 

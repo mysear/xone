@@ -7077,6 +7077,16 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 主网停机后恢复历史补扫（2026-12-03，P0-1）
+
+主网验收允许同时选择 `--offline-seconds` 和 `--history-pages`。停机前持久化历史暂停，重启时恢复 worker 配额并保留暂停，先核对冷 Router 拒绝报价、新基线恢复、首笔 FAST 和仍未填补的历史缺口，再解除暂停。历史状态遇到 owner 锁忙时有界重读；若暂停命令已成功，只重读状态。独立见证必须确认归档前缀实际进入本次停机缺口。补扫期间及之后核对 writer、canonical epoch 和在线水位，同一快照的报价逐项相同。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [操作说明](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网停机恢复)
+
+使用 QuickNode 在线、PublicNode 补扫、Solana 官方 RPC 见证。最终主网烟测实际停机 60,004 毫秒，从 `476740318` 恢复到 `476740619`，首个合格基线为 4,096.486 毫秒，首笔 FAST 为 4,101.600 毫秒。启动时缺口为 `476740319–476740618`，历史记录为零。解除暂停后，在归档尚为零且一页在途时，Router 已按槽 `476740632` 返回双向两跳报价。两份归档覆盖 `476740318–476740323`，其中 5 槽属于停机缺口，共 25,253,092 字节及 2,476 笔有序主签名。补扫期间及归档后报价都绑定槽 `476740632`、writer 2、在线代次 3、journal 3、canonical epoch 1，四份报价数值逐项一致。四个在线阶段共通过 16 份报价，另有 4 份冷 Router 请求按预期返回 503。较早一次同流程也通过，独立核对了缺口内的 7 槽。
+
+Python 验收回归 67 项通过、2 项跳过，覆盖缺口前的归档不足以通过门槛、在线回退和同快照报价漂移拒绝，以及忙态重读期间不重复执行已提交的暂停命令。真实长时间恢复、全缺口填补、持续追赶、可信 Bank 与 VERIFIED 仍待验收。
+
+24 小时主网演练已在 2026-12-03 06:45:11（UTC+8）确认 Parser 和 Router 同时停止，从槽 `476740933` 开始计时，最早恢复时间为次日 06:45:11（UTC+8）。该轮将先恢复报价，再启用历史补扫及独立归档见证。此前的 1 小时主网演练仍在计时。 [24 小时运行记录](integration/artifacts/local/r04-solana-live-outage-backfill-86400s.94yl6a3n/run.json) · [停机标记](integration/artifacts/local/r04-solana-live-outage-backfill-86400s.94yl6a3n/status.log)
+
 ## Solana 主网双进程停机恢复计时（2026-12-03，P0-1）
 
 正常主网验收新增 `live-quote --offline-seconds`。Parser 和 Router 都退出后开始单调时钟计时，期满先用空状态启动 Router，核对 FAST 报价因链未就绪返回 `503 CHAIN_NOT_READY`。随后保留 Parser 原状态启动，测量首个合格基线、首个 Router 合格范围和首笔 FAST。验收要求 writer、在线代次和 journal 序号推进，canonical epoch 保持一致。历史 worker 配额为零，停机缺口必须仍在队列，历史记录必须为零。不同主机的见证 RPC 核对停机前后 finalized 块。两次进程启动和报告生成前均核对二进制摘要。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [运行说明](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网停机恢复)

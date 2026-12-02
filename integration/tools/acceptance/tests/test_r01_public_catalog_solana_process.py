@@ -241,28 +241,32 @@ class LiveHistoryTests(unittest.TestCase):
             self.assertEqual(read.call_count, 3)
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
 
-    def test_live_outage_requires_an_independent_witness_and_paused_history(self):
-        for seconds, pages, witness, error in (
-            (-1, 0, 'https://witness.invalid', 'live-outage-duration'),
-            (60, 2, 'https://witness.invalid', 'live-outage-requires-paused-history'),
-            (60, 0, None, 'live-outage-requires-independent-witness'),
-            (60, 0, 'https://online.invalid/witness', 'live-outage-requires-independent-witness'),
-            (60, 0, 'https://online.invalid./witness', 'live-outage-requires-independent-witness'),
-            (60, 0, 'https://backup.invalid/witness', 'live-outage-requires-independent-witness'),
+    def test_live_outage_requires_a_witness_host_distinct_from_all_sources(self):
+        for seconds, witness, error in (
+            (-1, 'https://witness.invalid', 'live-outage-duration'),
+            (60, None, 'live-outage-requires-independent-witness'),
+            (60, 'https://online.invalid/witness', 'live-outage-requires-independent-witness'),
+            (60, 'https://online.invalid./witness', 'live-outage-requires-independent-witness'),
+            (60, 'https://backup.invalid/witness', 'live-outage-requires-independent-witness'),
+            (60, 'https://history.invalid/witness', 'live-outage-requires-independent-witness'),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(VerificationError, error):
                 process.validate_outage_options('https://online.invalid', 'https://backup.invalid',
-                                                witness, seconds, pages)
+                                                witness, seconds, ['https://history.invalid'])
 
     def test_live_outage_carries_cold_recovery_duration_from_cli(self):
         with (
             patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
-                                      '--offline-seconds', '3600', '--witness-endpoint', 'https://witness.invalid']),
-            patch.object(process, 'run_live_quote', return_value={'outage': {'passed': True}}) as run,
+                                      '--offline-seconds', '3600', '--witness-endpoint', 'https://witness.invalid',
+                                      '--history-pages', '2', '--history-endpoint', 'https://history.invalid']),
+            patch.object(process, 'run_live_quote', return_value={
+                'outage': {'passed': True}, 'history_backfill': {'passed': True},
+            }) as run,
             patch('builtins.print'),
         ):
             process.main()
         self.assertEqual(run.call_args.kwargs['offline_seconds'], 3600)
+        self.assertEqual(run.call_args.kwargs['history_pages'], 2)
 
     def test_live_outage_preserves_the_pending_gap_across_a_new_generation(self):
         before = {'block': {'number_or_slot': 100}, 'canonical_epoch': 1,
@@ -273,6 +277,10 @@ class LiveHistoryTests(unittest.TestCase):
                  'records': 0, 'missing_ranges': [{'from': 100, 'to': 705}]}
         history_status = {'max_worker_share': 0, 'queue': queue}
         self.assertEqual(process.live_outage_gap(before, after, [gap], history_status), gap)
+        paused = {'max_worker_share': 0.15, 'queue': dict(queue, paused=True)}
+        self.assertEqual(process.live_outage_gap(before, after, [gap], paused), gap)
+        with self.assertRaisesRegex(VerificationError, 'live-outage-history-worked'):
+            process.live_outage_gap(before, after, [gap], dict(paused, queue=dict(queue, paused=False)))
         with self.assertRaisesRegex(VerificationError, 'live-outage-recovery-fence'):
             process.live_outage_gap(before, dict(after, canonical_epoch=2), [gap], history_status)
         with self.assertRaisesRegex(VerificationError, 'live-outage-missing-gap'):
@@ -282,6 +290,74 @@ class LiveHistoryTests(unittest.TestCase):
                                     dict(history_status, queue=dict(queue, missing_ranges=[])))
         with self.assertRaisesRegex(VerificationError, 'live-outage-history-worked'):
             process.live_outage_gap(before, after, [gap], dict(history_status, queue=dict(queue, records=1)))
+
+    def test_outage_backfill_requires_witnessed_archive_pages_inside_the_gap(self):
+        gap = {'from': 102, 'to': 109}
+        pages = [{'from': slot, 'to': slot} for slot in range(100, 103)]
+        initial, during, later = ({'snapshot': {'block': {'number_or_slot': slot},
+                                               'writer_epoch': 2, 'canonical_epoch': 1,
+                                               'online_generation': slot, 'journal_seq': slot}}
+                                  for slot in (110, 112, 114))
+        opening = {'enabled': True, 'history_independent': True, 'historical_accounts_complete': False,
+                   'dataset': {'genesis_hash': process.GENESIS},
+                   'dataset_hash': 'dataset', 'canonical_revision': 1, 'revoked': False,
+                   'paused': True, 'head': {'slot': 110}, 'jobs': [{'next': 100}],
+                   'records': 0, 'archived_records': 0}
+        resumed = dict(opening, paused=False)
+        observations = [
+            dict(resumed, head={'slot': 112}, records=count, archived_records=count,
+                 jobs=[{'next': 100 + count}], covered_ranges=[{'from': 100, 'to': 99 + count}],
+                 source_status='PUBLIC_FINALIZED_TRANSACTIONS_ONLY', last_error='')
+            for count in (2, 3)
+        ]
+        statuses = iter([opening, resumed, *observations])
+
+        def read(url, token, body=None):
+            if url.endswith('/history-status'):
+                status = dict(queue=next(statuses), archive_enabled=True, archive_error='', runtime_error='',
+                              max_worker_share=0.15)
+                return {'http_status': 200, 'body': status}
+            return {'http_status': 200, 'body': {'manifest': {}}}
+
+        def archive_prefix(root, queue, start, count):
+            self.assertEqual(start, 100)
+            return [(None, b'', page) for page in pages[:count]]
+
+        with (
+            patch.object(process, 'read_http', side_effect=read) as rpc,
+            patch.object(process, 'archive_prefix', side_effect=archive_prefix),
+            patch.object(process, 'verify_archived_pages', return_value=pages) as witness,
+            patch.object(process.time, 'monotonic', side_effect=range(32)),
+            patch.object(process.time, 'sleep') as sleep,
+        ):
+            _, report = process.observe_live_history('parser', 'token', initial, MagicMock(side_effect=[during, later]),
+                                                     Path('/archive'), 'archive', 2, 'witness', outage_gap=gap)
+        rpc.assert_any_call('parser/internal/chains/solana:mainnet-beta/history-status', 'token', {'paused': False})
+        sleep.assert_called_once_with(1)
+        self.assertEqual(witness.call_args.args[-3:-1], (100, 3))
+        self.assertTrue(report['passed'])
+        self.assertEqual(report['verified_outage_pages'], 1)
+        self.assertEqual(report['verified_outage_slots'], 1)
+
+    def test_outage_backfill_rejects_online_regression_and_same_snapshot_quote_drift(self):
+        before = {'snapshot': {'online_generation': 2, 'journal_seq': 6}, 'quotes': [{'exact_in_output': '105'}]}
+        with self.assertRaisesRegex(VerificationError, 'live-outage-backfill-online-regression'):
+            process.verify_outage_backfill_quotes(before, dict(before, snapshot={
+                'online_generation': 2, 'journal_seq': 5,
+            }))
+        with self.assertRaisesRegex(VerificationError, 'live-outage-backfill-changed-same-snapshot-quotes'):
+            process.verify_outage_backfill_quotes(before, dict(before, quotes=[{'exact_in_output': '106'}]))
+
+    def test_busy_status_after_history_command_retries_read_without_repeating_command(self):
+        reply = {'http_status': 200, 'body': {'queue': {'paused': False}}}
+        busy = {'http_status': 200, 'body': {'queue': None, 'runtime_error': 'HISTORY_OWNER_BUSY'}}
+        with (patch.object(process, 'read_http', side_effect=[busy, reply]) as rpc,
+              patch.object(process.time, 'sleep') as sleep):
+            result = process.live_history_read('history-status', 'token', body={'paused': False})
+        self.assertEqual(result, reply['body'])
+        self.assertEqual([call.args for call in rpc.call_args_list],
+                         [('history-status', 'token', {'paused': False}), ('history-status', 'token', None)])
+        sleep.assert_called_once_with(0.1)
 
     def test_dedicated_history_endpoint_cannot_witness_its_own_archive(self):
         with self.assertRaisesRegex(VerificationError, 'live-history-requires-independent-witness'):

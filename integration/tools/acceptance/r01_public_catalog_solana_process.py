@@ -903,29 +903,40 @@ def capacity_resources(samples):
     return result
 
 
+def verify_outage_backfill_quotes(before, after):
+    old, new = before['snapshot'], after['snapshot']
+    require(all(new[key] >= old[key] for key in ('online_generation', 'journal_seq')),
+            'live-outage-backfill-online-regression')
+    if new == old:
+        require(before['quotes'] == after['quotes'], 'live-outage-backfill-changed-same-snapshot-quotes')
+
+
+def live_history_read(url, token, *, allow_missing=False, body=None):
+    deadline = time.monotonic() + 10
+    while True:
+        response = read_http(url, token, body)
+        result = response.get('body') or {}
+        busy_status = result.get('queue') is None and result.get('runtime_error') == 'HISTORY_OWNER_BUSY'
+        if result.get('error') != 'HISTORY_OWNER_BUSY' and not busy_status:
+            if allow_missing and response['http_status'] == 404 and result.get('error') == 'HISTORY_ARCHIVE_NOT_FOUND':
+                return None
+            require(response['http_status'] == 200, f'live-history-read:{result.get("error")}')
+            return result
+        if busy_status and response['http_status'] == 200:
+            # The command ran. Wait for the status read without applying it again.
+            body = None
+        require(time.monotonic() < deadline, 'live-history-owner-busy-deadline')
+        time.sleep(0.1)
+
+
 def observe_live_history(parser_url, token, initial, qualified, archive_root, archive_url,
                          minimum_pages, witness_endpoint, capacity_seconds=None, *,
-                         capacity_backlog_slots=None, sample_processes=None):
+                         capacity_backlog_slots=None, sample_processes=None, outage_gap=None):
     path = f'{parser_url}/internal/chains/{CHAIN}'
 
-    def history_read(suffix, *, allow_missing=False, body=None):
-        deadline = time.monotonic() + 10
-        while True:
-            response = read_http(path + suffix, token, body)
-            result = response.get('body') or {}
-            busy = (result.get('error') == 'HISTORY_OWNER_BUSY'
-                    or (result.get('queue') is None and result.get('runtime_error') == 'HISTORY_OWNER_BUSY'))
-            if not busy:
-                if (allow_missing and response['http_status'] == 404
-                        and result.get('error') == 'HISTORY_ARCHIVE_NOT_FOUND'):
-                    return None
-                require(response['http_status'] == 200, f'live-history-read:{suffix}:{result.get("error")}')
-                return result
-            require(time.monotonic() < deadline, 'live-history-owner-busy-deadline')
-            time.sleep(0.1)
-
     def status(*, pause=None):
-        runtime = history_read('/history-status', body=None if pause is None else {'paused': pause})
+        body = None if pause is None else {'paused': pause}
+        runtime = live_history_read(path + '/history-status', token, body=body)
         queue = runtime['queue']
         require(queue is not None and runtime['archive_enabled'] and queue['enabled'] and queue['history_independent']
                 and queue['historical_accounts_complete'] is False,
@@ -936,35 +947,49 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
 
     def receipt_for(queue, first, last):
         suffix = f'{queue["dataset_hash"]}/{queue["canonical_revision"]}/{first}/{last}'
-        return history_read(f'/history-archive/{suffix}', allow_missing=True)
+        return live_history_read(f'{path}/history-archive/{suffix}', token, allow_missing=True)
 
     def receipt_prefix(queue, frontier, maximum):
         prefix = archive_prefix(archive_root, queue, start, min(maximum, queue['archived_records']))
         count = 0
+        receipt_frontier = start
         for _, _, manifest in prefix:
             if manifest['to'] >= frontier or receipt_for(queue, manifest['from'], manifest['to']) is None:
                 break
             count += 1
-        return count
+            receipt_frontier = manifest['to'] + 1
+        return count, receipt_frontier
 
     initial_ref = initial['snapshot']
     start = initial_ref['block']['number_or_slot']
-    _, opening = status()
-    require(not opening['revoked'] and opening['records'] == 0 and opening['head']['slot'] == start
+    runtime, opening = status()
+    opening_head = opening['head']['slot']
+    require(not opening['revoked'] and opening['records'] == 0
             and opening['dataset']['genesis_hash'] == GENESIS, 'live-history-opening-anchor')
+    if outage_gap is None:
+        require(opening_head == start, 'live-history-opening-anchor')
+    else:
+        require(opening_head >= start and opening['paused'] and runtime['max_worker_share'] > 0,
+                'live-outage-backfill-opening')
+        start = min((job['next'] for job in opening['jobs'] if job['next'] is not None), default=opening_head)
+        require(start <= outage_gap['from'], 'live-outage-backfill-missing-start')
     started = time.monotonic()
     if capacity_backlog_slots is not None:
         status(pause=True)
+    elif outage_gap is not None:
+        status(pause=False)
     during = qualified(after=initial_ref)
     require(during['snapshot']['writer_epoch'] == initial_ref['writer_epoch']
             and during['snapshot']['canonical_epoch'] == initial_ref['canonical_epoch'],
             'live-history-online-fence')
+    if outage_gap is not None:
+        verify_outage_backfill_quotes(initial, during)
     observations = []
     resource_samples = []
     deadline = started + (300 if capacity_backlog_slots is not None else 180)
     capacity_start = None
     continuously_backlogged = True
-    previous_head = start
+    previous_head = opening_head
     while True:
         runtime, queue = status()
         require(queue['dataset_hash'] == opening['dataset_hash']
@@ -992,12 +1017,17 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
             if capacity_start is not None and sample_processes is not None:
                 resource_samples.append((elapsed, sample_processes()))
         if capacity_seconds is None:
-            archived_prefix = receipt_prefix(queue, frontier, minimum_pages)
+            maximum = minimum_pages if outage_gap is None else queue['archived_records']
+            archived_prefix, archive_frontier = receipt_prefix(queue, frontier, maximum)
+            complete = archived_prefix >= minimum_pages and (
+                outage_gap is None or archive_frontier > outage_gap['from'])
         elif queue['revoked'] or started + elapsed >= deadline:
             # Only use pages within the frontier sampled for the rate calculation.
-            archived_prefix = receipt_prefix(queue, frontier, queue['archived_records'])
+            archived_prefix, _ = receipt_prefix(queue, frontier, queue['archived_records'])
+            complete = False
         else:
             archived_prefix = None
+            complete = False
         sample = {'head': head, 'next_slot': next_slot, 'pages': queue['records'],
                   'next_contiguous_slot': frontier,
                   'archived_pages': queue['archived_records'], 'source_status': queue['source_status'],
@@ -1012,8 +1042,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                   'last_error': queue['last_error'], 'archive_error': runtime['archive_error']}
         if not observations or sample != {k: observations[-1][k] for k in sample}:
             observations.append(dict(sample, elapsed_seconds=round(elapsed, 3)))
-        if (queue['revoked'] or (capacity_seconds is None and archived_prefix >= minimum_pages)
-                or started + elapsed >= deadline):
+        if queue['revoked'] or complete or started + elapsed >= deadline:
             break
         time.sleep(1)
     if capacity_backlog_slots is not None and capacity_start is None and not queue['revoked']:
@@ -1030,6 +1059,8 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                     and later['snapshot']['writer_epoch'] == initial_ref['writer_epoch']
                     and later['snapshot']['canonical_epoch'] == initial_ref['canonical_epoch'],
                     'live-history-online-fence')
+            if outage_gap is not None:
+                verify_outage_backfill_quotes(during, later)
 
     prefix_slots = frontier - start
     pages = []
@@ -1046,8 +1077,13 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
         capacity['requested_initial_backlog_slots'] = capacity_backlog_slots
     if capacity is not None and sample_processes is not None:
         capacity['resources'] = capacity_resources(resource_samples)
+    outage_pages = [page for page in pages if outage_gap is not None
+                    and page['from'] <= outage_gap['to'] and outage_gap['from'] <= page['to']]
+    outage_slots = sum(min(page['to'], outage_gap['to']) - max(page['from'], outage_gap['from']) + 1
+                       for page in outage_pages)
     return later or during, {'passed': (archived_prefix >= minimum_pages and quote_error is None
-                                      and (capacity is None or capacity['passed'])),
+                                      and (capacity is None or capacity['passed'])
+                                      and (outage_gap is None or bool(outage_pages))),
                    'requested_pages': minimum_pages, 'quote_error': quote_error,
                    'parallel_pages': runtime.get('parallel_pages', 1),
                    'dedicated_rpc_pacing': runtime.get('solana_dedicated_rpc_pacing', False),
@@ -1060,6 +1096,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                    'finalized_slots_per_second': round((head - start) / elapsed, 3),
                    'covered_slots_per_second': round(covered / elapsed, 3),
                    'observations': observations, 'verified_pages': pages, 'capacity': capacity,
+                   'verified_outage_pages': len(outage_pages), 'verified_outage_slots': outage_slots,
                    'quotes_after_backlog_created': during, 'quotes_after_archive': later}
 
 
@@ -1154,15 +1191,14 @@ def verify_live_history_restore(parser_url, token, archive_url, pages, qualified
             'before': before, 'after': after, 'withdrawn_quotes': withdrawn, 'recovered': recovered}
 
 
-def validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_pages):
+def validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_endpoints=()):
     require(offline_seconds >= 0, 'live-outage-duration')
     if not offline_seconds:
         return
-    require(not history_pages, 'live-outage-requires-paused-history')
     def hostname(url):
         return (urllib.parse.urlsplit(url).hostname or '').rstrip('.')
 
-    sources = {hostname(url) for url in (endpoint, fallback_endpoint) if url}
+    sources = {hostname(url) for url in (endpoint, fallback_endpoint, *history_endpoints) if url}
     witness_host = hostname(witness_endpoint or '')
     require(witness_host and witness_host not in sources, 'live-outage-requires-independent-witness')
 
@@ -1177,8 +1213,11 @@ def live_outage_gap(previous, recovered, gaps, history):
     require(len(matching) == 1, 'live-outage-missing-gap')
     gap = matching[0]
     queue = history.get('queue') or {}
-    require(history.get('max_worker_share') == 0 and queue.get('enabled') and queue.get('history_independent')
-            and not queue.get('revoked') and queue.get('records') == 0, 'live-outage-history-worked')
+    require((history.get('max_worker_share') == 0 or queue.get('paused') is True)
+            and queue.get('enabled') and queue.get('history_independent')
+            and not queue.get('revoked') and queue.get('records') == 0,
+            f'live-outage-history-worked:paused={queue.get("paused")}:records={queue.get("records")}'
+            f':runtime_error={history.get("runtime_error")}')
     require(any(row['from'] <= gap['from'] and row['to'] >= gap['to']
                 for row in queue['missing_ranges']), 'live-outage-gap-not-in-queue')
     return gap
@@ -1192,7 +1231,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    history_capacity_seconds=None, history_rpc_read_timeout_ms=None,
                    history_archive_max_bytes=None, history_capacity_backlog_slots=None,
                    history_dedicated_rpc_pacing=False, verify_history_restore=False, offline_seconds=0):
-    validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_pages)
+    validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_endpoints)
     require(not verify_history_restore or history_pages, 'live-history-restore-requires-archives')
     require(history_parallel_pages == 1 or (
         history_pages and 2 <= history_parallel_pages <= MAX_HISTORY_PARALLEL_PAGES),
@@ -1281,6 +1320,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 checkpoint_store={'base_url': archive_url, 'allow_plaintext_development': True},
                 source_auth_tokens={archive_url: token},
             )
+        replay_share = configs['parser']['history']['max_worker_share']
         if offline_seconds:
             configs['parser']['history'].update(enabled=True, max_worker_share=0.0)
         configs['router']['routing']['max_state_age_ms'] = 120000
@@ -1396,14 +1436,13 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                     withdrawn.append({'kind': request['kind'], 'sell': sell, 'buy': buy, 'http_status': 503})
             return withdrawn
 
-        result = qualified()
-        latest = result
-        if history_pages:
+        def run_history(initial, *, outage_gap=None):
             latest, result['history_backfill'] = observe_live_history(
-                f'http://127.0.0.1:{parser_port}', token, result, qualified,
+                f'http://127.0.0.1:{parser_port}', token, initial, qualified,
                 archive_root, archive_url, history_pages, witness_endpoint, history_capacity_seconds,
                 capacity_backlog_slots=history_capacity_backlog_slots,
                 sample_processes=(lambda: sample_capacity_processes(children)) if capacity_binaries is not None else None,
+                outage_gap=outage_gap,
             )
             if capacity_binaries is not None:
                 require({alias: capacity_binary(path) for alias, path in binaries.items()} == capacity_binaries,
@@ -1460,6 +1499,12 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                             )
                         except VerificationError as error:
                             result['history_restore'] = {'passed': False, 'reason': str(error)}
+            return latest
+
+        result = qualified()
+        latest = result
+        if history_pages and not offline_seconds:
+            latest = run_history(result)
         if verify_rpc_failover:
             fallback_rejected.clear()
             primary_enabled.clear()
@@ -1500,6 +1545,10 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             latest = recovered
         if offline_seconds:
             previous = latest['snapshot']
+            history_url = f'http://127.0.0.1:{parser_port}/internal/chains/{CHAIN}/history-status'
+            if history_pages:
+                paused = live_history_read(history_url, token, body={'paused': True})
+                require(paused['queue']['paused'] is True, 'live-outage-history-pause')
             stop(children['router'])
             stop(children['parser'])
             offline_started = time.monotonic()
@@ -1524,22 +1573,26 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             else:
                 raise VerificationError('live-outage-cold-router-did-not-start')
             refused = withdrawn_quotes(latest['quotes'], 10)
+            if history_pages:
+                configs['parser']['history']['max_worker_share'] = replay_share
+                configure('parser', parser_bin)
             recovery_started = time.monotonic()
             start('parser')
             recovered = qualified(after=previous, writer_after=previous['writer_epoch'],
                                   recovery_started=recovery_started)
-            history = read_http(f'http://127.0.0.1:{parser_port}/internal/chains/{CHAIN}/history-status', token)
-            require(history['http_status'] == 200, 'live-outage-history-status')
-            gap = live_outage_gap(previous, recovered['snapshot'], recovered.pop('history_gaps'), history['body'])
+            history = live_history_read(history_url, token)
+            gap = live_outage_gap(previous, recovered['snapshot'], recovered.pop('history_gaps'), history)
             require(outage_binaries == {alias: capacity_binary(path) for alias, path in binaries.items()},
                     'live-outage-binary-changed-during-run')
             result['outage'] = {
                 'passed': True, 'planned_offline_seconds': offline_seconds, 'observed_offline_ms': observed_offline_ms,
                 'all_services_stopped_at_unix_ms': stopped_at, 'before_snapshot': previous,
-                'history_gap': gap, 'history_records': history['body']['queue']['records'],
+                'history_gap': gap, 'history_records': history['queue']['records'],
                 'cold_quote_refusals': refused, 'recovered': recovered, 'executables': outage_binaries,
             }
             latest = recovered
+            if history_pages:
+                latest = run_history(recovered, outage_gap=gap)
         if browser_check:
             browser_input = dict(router=router_url, token=token, chain=CHAIN, pools=latest['pools'],
                                  markets=latest['quotes'], snapshot=latest['snapshot'],
@@ -1616,7 +1669,7 @@ def main():
     if args.command == 'live-quote':
         try:
             validate_outage_options(args.endpoint, args.fallback_endpoint, args.witness_endpoint,
-                                    args.offline_seconds, args.history_pages)
+                                    args.offline_seconds, args.history_endpoint)
         except VerificationError as error:
             live.error(str(error))
         if args.refresh_count < 0:
