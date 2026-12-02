@@ -144,6 +144,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	ancestor.Reference.Block = block
 	branch := []domain.Snapshot{ancestor}
 	factBlocks := []domain.FactBlock{}
+	settlementDecoder := evm.AvalancheSettlementSwapDecoder(selected)
 	raw, e := json.Marshal(ancestor)
 	if e != nil {
 		return e
@@ -154,7 +155,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 			return errors.New("REORG_DEADLINE")
 		}
 		previous := branch[len(branch)-1]
-		nextBlock, pools, facts, err := s.readReorgReplacement(ctx, ch.Key, a, settlement, previous.Reference.Block.Number+1, head)
+		nextBlock, pools, facts, err := s.readReorgReplacement(ctx, ch.Key, a, settlement, settlementDecoder, previous.Reference.Block.Number+1, head)
 		if err != nil {
 			return err
 		}
@@ -191,7 +192,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	}
 	facts := evm.SwapJournalFacts(selected, next.Pools, factBlocks, reverted)
 	if settlement != nil {
-		facts = &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder, Blocks: factBlocks, RevertedBlocks: reverted}
+		facts = &domain.FactBatch{SchemaVersion: 1, DecoderVersion: settlementDecoder, Blocks: factBlocks, RevertedBlocks: reverted}
 		e = store.StageSettlementReorg(branch, facts, s.cfg.Config.Journal.MaxBytes)
 	} else {
 		e = store.StageReorg(branch, s.cfg.Config.Journal.MaxBytes)
@@ -257,7 +258,7 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 	return true, nil
 }
 
-func (s *Service) readReorgReplacement(ctx context.Context, key string, reader forkReader, settlement settlementForkReader, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, []domain.FactBlock, error) {
+func (s *Service) readReorgReplacement(ctx context.Context, key string, reader forkReader, settlement settlementForkReader, settlementDecoder string, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, []domain.FactBlock, error) {
 	writer := s.session(key)
 	if settlement == nil {
 		block, pools, swaps, err := readCompleteWithLease(ctx, reader, writer, fmt.Sprintf("0x%x", first))
@@ -276,7 +277,7 @@ func (s *Service) readReorgReplacement(ctx context.Context, key string, reader f
 	if err != nil {
 		return domain.BlockRef{}, nil, nil, err
 	}
-	if batch == nil || batch.DecoderVersion != domain.AvalancheSettlementDecoder || block.Number > head.Number {
+	if batch == nil || batch.DecoderVersion != settlementDecoder || block.Number > head.Number {
 		return domain.BlockRef{}, nil, nil, errors.New("REORG_SETTLEMENT_FACTS_REQUIRED")
 	}
 	if err = batch.Validate("BLOCK_COMMIT", block); err != nil {

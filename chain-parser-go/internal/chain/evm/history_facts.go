@@ -155,7 +155,13 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 		return "", errors.New("HISTORY_SCOPE_LIMIT")
 	}
 	if version != domain.LegacyV2SwapDecoder && version != HistorySwapDecoderVersion(chain) {
-		return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
+		// Enabling LFJ must preserve existing Avalanche V3 datasets and
+		// restrict their replay to the pool set committed by the older decoder.
+		previous := chain
+		previous.LfjV21Journal = false
+		if version != domain.NativeAvalancheV3HistoryDecoder || version != HistorySwapDecoderVersion(previous) {
+			return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
+		}
 	}
 	pools := []config.PoolConfig{}
 	seen := map[string]bool{}

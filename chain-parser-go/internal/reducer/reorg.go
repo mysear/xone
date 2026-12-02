@@ -95,7 +95,7 @@ func (s *Store) settlementBlocks(child domain.SnapshotRef) ([]domain.BlockRef, e
 			if record.Reference.Block != child.Block || record.Reference.OnlineGeneration != child.OnlineGeneration || record.Reference.ScopeHash != child.ScopeHash {
 				break
 			}
-			if record.Kind == "BLOCK_COMMIT" && record.NormalizedFacts != nil && record.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+			if record.Kind == "BLOCK_COMMIT" && record.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion) {
 				for _, fact := range record.NormalizedFacts.Blocks {
 					blocks = append(blocks, fact.Block)
 				}
@@ -129,7 +129,7 @@ func (s *Store) StageReorg(branch []domain.Snapshot, maxBytes int) error {
 }
 
 func (s *Store) StageSettlementReorg(branch []domain.Snapshot, facts *domain.FactBatch, maxBytes int) error {
-	if facts == nil || facts.DecoderVersion != domain.AvalancheSettlementDecoder {
+	if facts == nil || !domain.IsAvalancheSettlementDecoder(facts.DecoderVersion) {
 		return errors.New("REORG_STAGE_SETTLEMENT_FACTS")
 	}
 	return s.stageReorg(branch, facts, maxBytes)

@@ -1,9 +1,70 @@
 use prost::Message;
 use xone_domain::{
+    facts::{FactBatch, FactBlock, SwapFact},
     wire,
     wire_conversion::{snapshot_from_proto, snapshot_to_proto},
     Amount, Snapshot,
 };
+#[test]
+fn avalanche_lfj_settlement_preserves_ordered_bins_and_scope() {
+    let data: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/contracts/lfj-v21-wire.json")).unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_value(data["vectors"][0]["snapshot"].clone()).unwrap();
+    let chain = "evm:43114";
+    snapshot.reference.block.chain_key = chain.into();
+    snapshot.pools[0].chain_key = chain.into();
+    snapshot.validate("chain-parser-go", 1).unwrap();
+    let tip = snapshot.reference.block.clone();
+    let mut first = tip.clone();
+    first.number_or_slot -= 1;
+    first.hash.clone_from(&tip.parent_hash);
+    let pool = &snapshot.pools[0];
+    let mut facts = FactBatch {
+        schema_version: 1,
+        decoder_version: "avalanche-lfj-v21-settled-swaps/1".into(),
+        blocks: vec![
+            FactBlock {
+                block: first,
+                swaps: vec![],
+            },
+            FactBlock {
+                block: tip.clone(),
+                swaps: (36..=38)
+                    .map(|log_index| SwapFact {
+                        event_id: format!("{chain}/{}/8/{log_index}", tip.hash),
+                        tx_hash: format!("0x{}", "17".repeat(32)),
+                        tx_index: 8,
+                        log_index,
+                        pool_id: pool.pool_id.clone(),
+                        token0: pool.token0.clone(),
+                        token1: pool.token1.clone(),
+                        amount0_in: Amount::zero(),
+                        amount1_in: "2283".parse().unwrap(),
+                        amount0_out: "255340496423591".parse().unwrap(),
+                        amount1_out: Amount::zero(),
+                    })
+                    .collect(),
+            },
+        ],
+        reverted_blocks: vec![],
+    };
+    assert!(facts.is_avalanche_settlement());
+    facts.validate("BLOCK_COMMIT", &snapshot).unwrap();
+    assert_eq!(
+        FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
+        facts
+    );
+    facts.blocks[1].swaps.swap(0, 1);
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+    facts.blocks[1].swaps.swap(0, 1);
+    facts.decoder_version = "avalanche-settled-swaps/1".into();
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+    facts.decoder_version = "avalanche-lfj-v21-settled-swaps/1".into();
+    snapshot.pools[0].lfj = None;
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+}
+
 #[test]
 fn lfj_complete_cxx_wire_and_source_bank_bindings_are_preserved() {
     let data: serde_json::Value =

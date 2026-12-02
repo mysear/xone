@@ -105,14 +105,14 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	if u.NormalizedFacts.DecoderVersion == domain.NativeAvalancheV3HistoryDecoder {
+	if u.NormalizedFacts.DecoderVersion == domain.NativeAvalancheV3HistoryDecoder || u.NormalizedFacts.DecoderVersion == domain.AvalancheLFJHistoryDecoder {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	if e := u.NormalizedFacts.Validate(u.Kind, u.Snapshot.Reference.Block); e != nil {
 		return e
 	}
 	pools := map[string]domain.Pool{}
-	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope, opStackScope, slipstreamScope bool
+	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope, opStackScope, slipstreamScope, lfjScope bool
 	for _, p := range u.Snapshot.Pools {
 		pools[p.PoolID] = p
 		pancakeScope = pancakeScope || p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil
@@ -121,6 +121,7 @@ func (u Unit) ValidateFacts() error {
 		uniswapV3Scope = uniswapV3Scope || p.ChainKey == u.Snapshot.Reference.Block.ChainKey && domain.NativeUniswapV3FactPool(p)
 		opStackScope = opStackScope || p.ChainKey == u.Snapshot.Reference.Block.ChainKey && domain.NativeOPStackV2FactPool(p)
 		slipstreamScope = slipstreamScope || domain.NativeSlipstreamFactPool(p)
+		lfjScope = lfjScope || domain.NativeAvalancheLFJFactPool(p)
 	}
 	nativeBNB := u.NormalizedFacts.DecoderVersion == domain.NativeBNBV2SwapDecoder
 	pancakeV3 := u.NormalizedFacts.DecoderVersion == domain.NativeBNBPancakeSwapDecoder
@@ -128,8 +129,9 @@ func (u Unit) ValidateFacts() error {
 	uniswapV3 := u.NormalizedFacts.DecoderVersion == domain.NativeUniswapV3SwapDecoder
 	opStack := u.NormalizedFacts.DecoderVersion == domain.NativeOPStackSwapDecoder
 	slipstream := u.NormalizedFacts.DecoderVersion == domain.NativeSlipstreamSwapDecoder
-	settlement := u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
-	if nativeBNB && !pancakeScope || pancakeV3 && !pancakeV3Scope || nativeEthereum && !ethereumScope || uniswapV3 && !uniswapV3Scope || opStack && !opStackScope || slipstream && !slipstreamScope {
+	settlement := domain.IsAvalancheSettlementDecoder(u.NormalizedFacts.DecoderVersion)
+	lfj := u.NormalizedFacts.DecoderVersion == domain.AvalancheLFJSettlementDecoder
+	if nativeBNB && !pancakeScope || pancakeV3 && !pancakeV3Scope || nativeEthereum && !ethereumScope || uniswapV3 && !uniswapV3Scope || opStack && !opStackScope || slipstream && !slipstreamScope || lfj && !lfjScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
@@ -142,6 +144,7 @@ func (u Unit) ValidateFacts() error {
 				!(nativeEthereum && domain.NativeEthereumV2FactPool(p)) &&
 				!((opStack || slipstream) && p.ChainKey == b.Block.ChainKey && domain.NativeOPStackV2FactPool(p)) &&
 				!(slipstream && domain.NativeSlipstreamFactPool(p)) &&
+				!(lfj && domain.NativeAvalancheLFJFactPool(p)) &&
 				!uniswapPool &&
 				!(settlement && p.Protocol == "uniswap-v3" && p.ChainKey == "evm:43114" && p.V3 != nil)) ||
 				p.Token0 != f.Token0 || p.Token1 != f.Token1 {
@@ -155,7 +158,7 @@ func (u Unit) ValidateFacts() error {
 // Extends checks the first execution block of a validated journal commit.
 func (u Unit) Extends(previous domain.BlockRef) bool {
 	first := u.Snapshot.Reference.Block
-	if u.NormalizedFacts != nil && u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder && len(u.NormalizedFacts.Blocks) != 0 {
+	if u.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(u.NormalizedFacts.DecoderVersion) && len(u.NormalizedFacts.Blocks) != 0 {
 		first = u.NormalizedFacts.Blocks[0].Block
 	}
 	return first.ChainKey == previous.ChainKey && first.Number > previous.Number && first.Number-previous.Number == 1 && first.ParentHash == previous.Hash

@@ -81,7 +81,7 @@ func (v *runtimeCanonicalView) contains(ctx context.Context, height uint64, hash
 					if e = remember(record.Reference.Block); e != nil {
 						return false, e
 					}
-					if record.NormalizedFacts != nil && record.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+					if record.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion) {
 						for _, fact := range record.NormalizedFacts.Blocks {
 							if e = remember(fact.Block); e != nil {
 								return false, e

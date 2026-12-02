@@ -157,6 +157,19 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
+<a id="avalanche-lfj-v21-swap"></a>
+
+### Avalanche Liquidity Book V2.1 Swap
+
+```sh
+(cd chain-parser-go && go test -race -count=1 ./internal/service -run '^TestNativeAvalancheHistoryReplaysLFJV21SwapBinsWithGrossInput$')
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case avalanche-lfj-follow --restart-owner \
+  --parser-bin chain-parser-go/bin/chain-parser-go --router-bin dex-router/target/debug/dex-router
+```
+
+固定块回归比较双源原生承诺、第三源事件及 Go 历史回放，覆盖本块回执根和后继块提交的延迟回执根。工厂用例复验池准入、重启恢复、后继块的 LFJ journal 范围和同块双向 ExactIn、ExactOut。
+
 <a id="ethereum-uniswap-v3-swap-window"></a>
 
 Ethereum 的标准 Uniswap V3 池可沿用相同入口。使用 `--chain ethereum --pool-protocol uniswap-v3 --commits 32 --require-swaps`，两个解析 RPC 设为 `https://eth.drpc.org` 与 `https://mainnet.gateway.tenderly.co`，两个 QuoterV2 来源设为 `https://mainnet.gateway.tenderly.co` 与 `https://ethereum-rpc.publicnode.com`。主网复验使用 `--window-timeout 820 --max-finalized-age-seconds 1800 --max-tail-blocks 384 --block-stage-workers 2 --poll-interval-ms 12000`。封存回放允许在两个来源之间复用完全匹配的哈希固定状态请求，每一笔复用计入报告的 `rerouted_state_requests`。区块正文和回执仍从各自来源核验。

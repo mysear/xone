@@ -242,7 +242,7 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 		if e = batch.Set([]byte("undo/"+undo.Reference.Block.Hash), u, nil); e != nil {
 			return e
 		}
-		if unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+		if unit.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(unit.NormalizedFacts.DecoderVersion) {
 			blocks := make([]domain.BlockRef, 0, len(unit.NormalizedFacts.Blocks))
 			for _, fact := range unit.NormalizedFacts.Blocks {
 				blocks = append(blocks, fact.Block)
@@ -310,7 +310,7 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 			if old == nil {
 				return errors.New("REORG_BEGIN_REQUIRED")
 			}
-			settlement := unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
+			settlement := unit.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(unit.NormalizedFacts.DecoderVersion)
 			var spans [][]domain.BlockRef
 			if settlement {
 				spans, err = settlementBranchSpans(branch, unit.NormalizedFacts, s.window)
@@ -547,7 +547,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 		if s.reorg == nil || s.reorgKind != "REORG_BEGIN" {
 			return errors.New("REORG_BEGIN_REQUIRED")
 		}
-		settlement := u.NormalizedFacts != nil && u.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder
+		settlement := u.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(u.NormalizedFacts.DecoderVersion)
 		if raw, closer, err := s.db.Get([]byte("online/reorg-stage")); err == nil {
 			var branch []domain.Snapshot
 			err = json.Unmarshal(raw, &branch)

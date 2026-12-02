@@ -253,3 +253,77 @@ func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 		t.Fatal("accepted a noncanonical tick word")
 	}
 }
+
+func TestLFJV21SwapRejectsInvalidPackingAndPreservesFeeOnlyBin(t *testing.T) {
+	raw := make([]byte, 192)
+	raw[29], raw[30], raw[31] = 127, 255, 255
+	raw[47], raw[95], raw[143], raw[175] = 200, 10, 12, 3
+	if amounts, err := decodeSwapAmounts(raw, lfjV21SwapTopic); err != nil || amounts != ([4]domain.Amount{"0", "203", "10", "0"}) {
+		t.Fatal(amounts, err)
+	}
+	raw[95], raw[143], raw[175] = 0, 203, 3
+	if amounts, err := decodeSwapAmounts(raw, lfjV21SwapTopic); err != nil || amounts != ([4]domain.Amount{"0", "203", "0", "0"}) {
+		t.Fatal("a fee-only bin can precede a positive output in the same swap", amounts, err)
+	}
+	for _, tc := range []struct {
+		index int
+		value byte
+		error string
+	}{
+		{0, 1, "SWAP_ABI_LFJ_V21_STATE"},
+		{124, 1, "SWAP_ABI_LFJ_V21_STATE"},
+		{63, 1, "SWAP_ABI_LFJ_V21_AMOUNTS"},
+		{79, 1, "SWAP_ABI_LFJ_V21_AMOUNTS"},
+		{143, 204, "SWAP_ABI_LFJ_V21_FEES"},
+		{143, 2, "SWAP_ABI_LFJ_V21_FEES"},
+		{159, 1, "SWAP_ABI_LFJ_V21_FEES"},
+	} {
+		data := append([]byte(nil), raw...)
+		data[tc.index] = tc.value
+		if _, err := decodeSwapAmounts(data, lfjV21SwapTopic); err == nil || err.Error() != tc.error {
+			t.Errorf("byte %d: expected %s, got %v", tc.index, tc.error, err)
+		}
+	}
+	for i := 32; i < 48; i++ {
+		raw[i] = 255
+	}
+	if _, err := decodeSwapAmounts(raw, lfjV21SwapTopic); err == nil || err.Error() != "SWAP_ABI_LFJ_V21_FEES" {
+		t.Fatal("accepted overflowing gross input", err)
+	}
+	if _, err := decodeSwapAmounts(raw[:191], lfjV21SwapTopic); err == nil {
+		t.Fatal("accepted an incomplete log")
+	}
+}
+
+func TestLFJV21HistoryExpansionPreservesAvalancheV3Dataset(t *testing.T) {
+	address := func(digit string) string { return "0x" + strings.Repeat(digit, 40) }
+	code := strings.Repeat("a", 64)
+	chain := config.Chain{Key: "evm:43114", BlockIntegrity: ChainNativeCommitmentsV2, Confirmation: "finalized"}
+	chain.Genesis, _ = knownBodyGenesis(chain.Key)
+	chain.Pools = []config.PoolConfig{
+		{ID: address("1"), Protocol: "uniswap-v3", V3: &config.V3PoolConfig{ExpectedFactory: address("2"), ExpectedCodeSHA256: code}},
+		{ID: address("3"), Protocol: domain.LfjProtocol, Lfj: &config.LfjConfig{
+			ExpectedCodeSHA256: code, ExpectedFactory: address("4"), ExpectedFactoryCodeSHA256: code,
+			ExpectedImplementation: address("5"), ExpectedImplementationCodeSHA256: code,
+		}},
+	}
+	old, err := HistoryDatasetID(chain)
+	if err != nil || HistorySwapDecoderVersion(chain) != domain.NativeAvalancheV3HistoryDecoder ||
+		AvalancheSettlementSwapDecoder(chain) != domain.AvalancheSettlementDecoder {
+		t.Fatalf("old coverage changed: %v", err)
+	}
+	chain.LfjV21Journal = true
+	current, err := HistoryDatasetID(chain)
+	if err != nil || current == old || HistorySwapDecoderVersion(chain) != domain.AvalancheLFJHistoryDecoder ||
+		AvalancheSettlementSwapDecoder(chain) != domain.AvalancheLFJSettlementDecoder {
+		t.Fatalf("LFJ coverage did not expand: %v", err)
+	}
+	replay, err := historyDatasetID(chain, domain.NativeAvalancheV3HistoryDecoder)
+	if err != nil || replay != old {
+		t.Fatalf("existing Avalanche V3 archive cannot be read: %s %v", replay, err)
+	}
+	chain.Pools[1].Lfj.ExpectedImplementationCodeSHA256 = ""
+	if version := AvalancheSettlementSwapDecoder(chain); version != domain.AvalancheSettlementDecoder {
+		t.Fatalf("unqualified LFJ implementation admitted: %s", version)
+	}
+}

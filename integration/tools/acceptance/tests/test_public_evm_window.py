@@ -518,12 +518,14 @@ class PublicWindow(unittest.TestCase):
                       record_id='evm:43114/1/2', payload_hash='b' * 64)
         with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY'):
             verify_journal(first, last, [baseline, commit], 1)
-        commit['normalized_facts'] = dict(decoder_version='avalanche-settled-swaps/1',
-                                          blocks=[dict(block=block(h, 'evm:43114'), swaps=[]) for h in (11, 12)])
-        verify_journal(first, last, [baseline, commit], 1)
-        commit['normalized_facts']['blocks'].pop(0)
-        with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY'):
-            verify_journal(first, last, [baseline, commit], 1)
+        for decoder in ('avalanche-settled-swaps/1', 'avalanche-lfj-v21-settled-swaps/1'):
+            with self.subTest(decoder=decoder):
+                commit['normalized_facts'] = dict(decoder_version=decoder,
+                                                 blocks=[dict(block=block(h, 'evm:43114'), swaps=[]) for h in (11, 12)])
+                verify_journal(first, last, [baseline, commit], 1)
+                commit['normalized_facts']['blocks'].pop(0)
+                with self.assertRaisesRegex(ValueError, 'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY'):
+                    verify_journal(first, last, [baseline, commit], 1)
 
     def test_window_configuration_is_shared_with_replay_and_reported(self):
         endpoints = ['https://primary.example', 'https://secondary.example']

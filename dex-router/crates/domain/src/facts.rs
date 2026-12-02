@@ -45,7 +45,10 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
 }
 impl FactBatch {
     pub fn is_avalanche_settlement(&self) -> bool {
-        self.decoder_version == "avalanche-settled-swaps/1"
+        matches!(
+            self.decoder_version.as_str(),
+            "avalanche-settled-swaps/1" | "avalanche-lfj-v21-settled-swaps/1"
+        )
     }
     pub fn validate(&self, kind: &str, snapshot: &Snapshot) -> Result<()> {
         self.validate_scope(kind, &snapshot.reference.block, &snapshot.pools)
@@ -66,6 +69,7 @@ impl FactBatch {
         let slipstream =
             self.decoder_version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
+        let lfj = self.decoder_version == "avalanche-lfj-v21-settled-swaps/1";
         if self.schema_version != 1
             || (self.decoder_version != "uniswap-v2/1"
                 && !native_bnb
@@ -127,12 +131,18 @@ impl FactBatch {
                     _ => false,
                 }
         };
+        let lfj_scope = |pool: &Pool| {
+            pool.chain_key == "evm:43114"
+                && pool.protocol == crate::lfj::PROFILE
+                && pool.lfj.is_some()
+        };
         if (native_bnb && !pools.iter().any(pancake_scope))
             || (pancake_v3 && !pools.iter().any(pancake_v3_scope))
             || (native_ethereum && !pools.iter().any(ethereum_scope))
             || (uniswap_v3 && !pools.iter().any(uniswap_v3_scope))
             || (op_stack && !pools.iter().any(op_stack_v2_scope))
             || (slipstream && !pools.iter().any(slipstream_scope))
+            || (lfj && !pools.iter().any(lfj_scope))
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
@@ -184,6 +194,7 @@ impl FactBatch {
                     || (native_ethereum && ethereum_scope(pool))
                     || ((op_stack || slipstream) && op_stack_v2_scope(pool))
                     || (slipstream && slipstream_scope(pool))
+                    || (lfj && lfj_scope(pool))
                     || ((uniswap_v3 || op_stack || slipstream)
                         && (uniswap_v3_scope(pool)
                             || (pool.chain_key == tip.chain_key

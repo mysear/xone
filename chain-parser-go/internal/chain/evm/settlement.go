@@ -34,13 +34,14 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 		return empty, nil, nil, errors.New("SAE_SETTLEMENT_WINDOW_BOUNDARY")
 	}
 	blocks := make([]domain.FactBlock, 0, coverage.WindowEnd-start+1)
+	version := AvalancheSettlementSwapDecoder(a.Chain)
 	stateBlock := b
 	appendFacts := func(block RawBlock, receipts []Receipt) error {
 		ref, err := blockReference(a.Chain.Key, block)
 		if err != nil {
 			return err
 		}
-		swaps, err := decodeSwapFacts(ref, receipts, a.Chain.Pools, domain.AvalancheSettlementDecoder)
+		swaps, err := decodeSwapFacts(ref, receipts, a.Chain.Pools, version)
 		if err != nil {
 			return err
 		}
@@ -65,7 +66,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if tip.Number != coverage.StateAnchor.Height || tip.Hash != coverage.StateAnchor.BlockHash || tip.Number == head.Number && tip != head {
 		return empty, nil, nil, errors.New("SAE_SETTLEMENT_ANCHOR_MISMATCH")
 	}
-	facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder, Blocks: blocks, RevertedBlocks: []domain.BlockRef{}}
+	facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: []domain.BlockRef{}}
 	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
 		return empty, nil, nil, err
 	}

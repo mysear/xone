@@ -24,6 +24,9 @@ const v3SwapTopic = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115
 // keccak256("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)").
 const pancakeV3SwapTopic = "0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83"
 
+// keccak256("Swap(address,address,uint24,bytes32,bytes32,uint24,bytes32,bytes32)").
+const lfjV21SwapTopic = "0xad7d6f97abf51ce18e17a38f4d70e975be9c0708474987bb3e26ad21bd93ca70"
+
 func DecodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig) ([]domain.SwapFact, error) {
 	return decodeSwapFacts(block, receipts, pools, domain.LegacyV2SwapDecoder)
 }
@@ -88,6 +91,9 @@ func swapDecoderVersion(chain config.Chain) string {
 
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
+	if AvalancheSettlementSwapDecoder(chain) == domain.AvalancheLFJSettlementDecoder {
+		return domain.AvalancheLFJHistoryDecoder
+	}
 	if chain.Key == "evm:43114" && chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		for _, pool := range chain.Pools {
 			if uniswapV3FactPool(pool) {
@@ -96,6 +102,25 @@ func HistorySwapDecoderVersion(chain config.Chain) string {
 		}
 	}
 	return swapDecoderVersion(chain)
+}
+
+func AvalancheSettlementSwapDecoder(chain config.Chain) string {
+	if chain.LfjV21Journal && chain.Key == "evm:43114" && chain.BlockIntegrity == ChainNativeCommitmentsV2 && chain.Confirmation == "finalized" {
+		for _, pool := range chain.Pools {
+			if lfjV21FactPool(chain.Key, pool) {
+				return domain.AvalancheLFJSettlementDecoder
+			}
+		}
+	}
+	return domain.AvalancheSettlementDecoder
+}
+
+func lfjV21FactPool(chain string, pool config.PoolConfig) bool {
+	v := pool.Lfj
+	return chain == "evm:43114" && pool.Protocol == domain.LfjProtocol && v != nil &&
+		domain.ValidateEVMIdentity(pool.ID, v.ExpectedCodeSHA256) == nil &&
+		domain.ValidateEVMIdentity(v.ExpectedFactory, v.ExpectedFactoryCodeSHA256) == nil &&
+		domain.ValidateEVMIdentity(v.ExpectedImplementation, v.ExpectedImplementationCodeSHA256) == nil
 }
 
 func uniswapV3FactPool(pool config.PoolConfig) bool {
@@ -139,12 +164,14 @@ func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 }
 
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
-	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && version != domain.AvalancheSettlementDecoder ||
+	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && !domain.IsAvalancheSettlementDecoder(version) ||
 		(version == domain.NativeBNBV2SwapDecoder || version == domain.NativeBNBPancakeSwapDecoder) && pancakeV2FactPool(pool) ||
 		version == domain.NativeBNBPancakeSwapDecoder && pancakeV3FactPool(pool) ||
 		(version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder) && opStackV2FactPool(chain, pool) ||
 		version == domain.NativeSlipstreamSwapDecoder && slipstreamFactPool(chain, pool) ||
-		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder || version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
+		(version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJSettlementDecoder) && lfjV21FactPool(chain, pool) ||
+		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder ||
+			version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder || domain.IsAvalancheSettlementDecoder(version)) && uniswapV3FactPool(pool)
 }
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
@@ -241,6 +268,8 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 				topic = pancakeV3SwapTopic
 			} else if opStackV2FactPool(block.ChainKey, p) {
 				topic = opStackV2SwapTopic
+			} else if p.Protocol == domain.LfjProtocol {
+				topic = lfjV21SwapTopic
 			}
 			if len(log.Topics) == 0 || strings.ToLower(log.Topics[0]) != topic {
 				continue
@@ -279,6 +308,9 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 
 func decodeSwapAmounts(raw []byte, topic string) ([4]domain.Amount, error) {
 	var amounts [4]domain.Amount
+	if topic == lfjV21SwapTopic {
+		return decodeLFJV21SwapAmounts(raw)
+	}
 	if topic == V2SwapTopic || topic == opStackV2SwapTopic {
 		if len(raw) != 128 {
 			return amounts, errors.New("SWAP_ABI_AMOUNTS")
@@ -320,6 +352,32 @@ func decodeSwapAmounts(raw []byte, topic string) ([4]domain.Amount, error) {
 	}
 	if (amounts[0] != "0" && amounts[1] != "0") || (amounts[2] != "0" && amounts[3] != "0") {
 		return amounts, errors.New("SWAP_ABI_V3_AMOUNTS")
+	}
+	return amounts, nil
+}
+
+func decodeLFJV21SwapAmounts(raw []byte) ([4]domain.Amount, error) {
+	var amounts [4]domain.Amount
+	if len(raw) != 192 || !bytes.Equal(raw[:29], make([]byte, 29)) || !bytes.Equal(raw[96:125], make([]byte, 29)) {
+		return amounts, errors.New("SWAP_ABI_LFJ_V21_STATE")
+	}
+	// V2.1 emits one event per bin. X occupies the low 128 bits. The
+	// amountsIn word holds the bin credit after the protocol fee was removed.
+	input := [2]*big.Int{new(big.Int).SetBytes(raw[48:64]), new(big.Int).SetBytes(raw[32:48])}
+	output := [2]*big.Int{new(big.Int).SetBytes(raw[80:96]), new(big.Int).SetBytes(raw[64:80])}
+	totalFees := [2]*big.Int{new(big.Int).SetBytes(raw[144:160]), new(big.Int).SetBytes(raw[128:144])}
+	protocolFees := [2]*big.Int{new(big.Int).SetBytes(raw[176:192]), new(big.Int).SetBytes(raw[160:176])}
+	for token := range input {
+		input[token].Add(input[token], protocolFees[token])
+		if input[token].BitLen() > 128 || totalFees[token].Cmp(input[token]) > 0 || protocolFees[token].Cmp(totalFees[token]) > 0 {
+			return amounts, errors.New("SWAP_ABI_LFJ_V21_FEES")
+		}
+		amounts[token] = domain.Amount(input[token].String())
+		amounts[token+2] = domain.Amount(output[token].String())
+	}
+	if (input[0].Sign() == 0) == (input[1].Sign() == 0) ||
+		input[0].Sign() > 0 && output[0].Sign() > 0 || input[1].Sign() > 0 && output[1].Sign() > 0 {
+		return amounts, errors.New("SWAP_ABI_LFJ_V21_AMOUNTS")
 	}
 	return amounts, nil
 }

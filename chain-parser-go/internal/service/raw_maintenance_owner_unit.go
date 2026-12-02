@@ -44,7 +44,7 @@ func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit
 		return nil, nil
 	}
 	purpose, ownerKind, decoder := "owner-reorg", RawReorgOwnerKind, RawReorgDecoderVersion
-	if unit.Kind == "BLOCK_COMMIT" && unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.AvalancheSettlementDecoder {
+	if unit.Kind == "BLOCK_COMMIT" && unit.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(unit.NormalizedFacts.DecoderVersion) {
 		purpose, ownerKind, decoder = "owner-settlement", rawSettlementOwnerKind, rawSettlementDecoderVersion
 	} else if unit.Kind != "REORG_COMMIT" {
 		return nil, errors.New("RAW_OWNER_UNIT_KIND")

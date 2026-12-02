@@ -77,6 +77,30 @@ func TestSlipstreamJournalRequiresNativeBaseChain(t *testing.T) {
 	}
 }
 
+func TestLFJV21JournalRequiresFinalizedNativeAvalanche(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.LfjV21Journal = true
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	const native = "known-evm-native-commitments-v2"
+	for _, tc := range []struct{ chain, integrity, confirmation, wantError string }{
+		{"evm:43114", native, "finalized", ""},
+		{"evm:8453", native, "finalized", "CONFIG_LFJ_V21_JOURNAL"},
+		{"evm:43114", "", "finalized", "CONFIG_LFJ_V21_JOURNAL"},
+		{"evm:43114", native, "safe", "CONFIG_LFJ_V21_JOURNAL"},
+	} {
+		chain.Key, chain.BlockIntegrity, chain.Confirmation = tc.chain, tc.integrity, tc.confirmation
+		err := c.Validate("chain-parser-go")
+		if (err == nil && tc.wantError != "") || (err != nil && err.Error() != tc.wantError) {
+			t.Errorf("chain=%s integrity=%s confirmation=%s got=%v want=%q", tc.chain, tc.integrity, tc.confirmation, err, tc.wantError)
+		}
+	}
+}
+
 func TestNativeProofConfigurationRequiresKnownChainAndFiniteExplicitLimits(t *testing.T) {
 	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {

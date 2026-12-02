@@ -1431,6 +1431,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         )]
         if slipstream:
             parser_cfg['chains'][0]['slipstream_journal'] = True
+        if case.lfj_quote_inputs:
+            parser_cfg['chains'][0]['lfj_v21_journal'] = True
         if case.expect_empty or case.lfj_quote_inputs or slipstream:
             parser_cfg['chains'][0]['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000,
                                                       attempt_timeout_ms=5000)
@@ -1517,6 +1519,15 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                             for height, swap in case.expected_slipstream_swaps if height == successor.quote_height]
                 observed = [swap for swap in batch['blocks'][0]['swaps'] if swap['pool_id'] == case.new_pool]
                 require(observed == expected, 'SLIPSTREAM_SUCCESSOR_SWAP_FACTS')
+            if case.lfj_quote_inputs:
+                response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+                require(response['status'] == 200 and len(response['body']) == 1, 'LFJ_SUCCESSOR_JOURNAL')
+                record, = response['body']
+                batch = record.get('normalized_facts') or {}
+                require(record['reference'] == current and batch.get('decoder_version') == 'avalanche-lfj-v21-settled-swaps/1'
+                        and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
+                        and any(p['pool_id'] == case.new_pool and p['protocol'] == 'lfj-lb-v21'
+                                for p in record['pools']), 'LFJ_SUCCESSOR_FACT_SCOPE')
             return current
 
         def recover_scope(previous):

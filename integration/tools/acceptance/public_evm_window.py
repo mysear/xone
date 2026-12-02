@@ -415,7 +415,9 @@ def verify_journal(first, last, records, minimum):
             prior = previous['block']
             facts = record.get('normalized_facts') or {}
             blocks = [block]
-            if block['chain_key'] == 'evm:43114' and facts.get('decoder_version') == 'avalanche-settled-swaps/1':
+            if block['chain_key'] == 'evm:43114' and facts.get('decoder_version') in (
+                'avalanche-settled-swaps/1', 'avalanche-lfj-v21-settled-swaps/1',
+            ):
                 blocks = [fact['block'] for fact in facts['blocks']]
                 require(1 <= len(blocks) <= 128 and blocks[-1] == block and not facts.get('reverted_blocks'),
                         'PUBLIC_WINDOW_JOURNAL_DISCONTINUITY')

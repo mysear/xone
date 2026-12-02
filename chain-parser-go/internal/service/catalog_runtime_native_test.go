@@ -305,11 +305,69 @@ func TestNativeBaseHistoryReplaysSlipstreamSwap(t *testing.T) {
 		"0x6d57e2df145a71aef368fb485ca4368ef8c5aa91fcddce1b4bc1ef62f8389797", pool, want)
 }
 
+func TestNativeAvalancheHistoryReplaysLFJV21SwapBinsWithGrossInput(t *testing.T) {
+	pool := config.PoolConfig{
+		ID: "0xd446eb1660f766d533beceef890df7a69d26f7d1", Protocol: domain.LfjProtocol,
+		Token0: "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7", Token1: "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e",
+		FeeDenominator: 1_000_000_000_000_000_000,
+		Lfj: &config.LfjConfig{
+			ExpectedCodeSHA256:               "ef6b43510eae22a8ae8f947b74c81fe5ce9700f8ccdf3aa279e8a41f0c49afbe",
+			ExpectedFactory:                  "0x8e42f2f4101563bf679975178e880fd87d3efd4e",
+			ExpectedFactoryCodeSHA256:        "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6",
+			ExpectedImplementation:           "0xee5a90098b270596ec35d637b30d908c862c86df",
+			ExpectedImplementationCodeSHA256: "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c",
+			ExpectedToken0CodeSHA256:         "cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b",
+			ExpectedToken1CodeSHA256:         "ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b",
+			BinStep:                          20, TokenPolicy: "standard", MaxBins: 4096, MaxSteps: 8192,
+		},
+	}
+	const first = "0x8ae8dadc2ab088cb9abc8ebaa22c7e792d36fabc1f55adfd6a1573f3962587b6"
+	const second = "0xac18b0008d7089468f6598d30d08b152df42b14670e455e61c900dd8ef2e085d"
+	want := []domain.SwapFact{
+		{TxHash: first, TxIndex: 0, LogIndex: 1, Amount0In: "14013034185704", Amount1In: "0", Amount0Out: "0", Amount1Out: "112"},
+		{TxHash: first, TxIndex: 0, LogIndex: 2, Amount0In: "24783328443934710", Amount1In: "0", Amount0Out: "0", Amount1Out: "249"},
+		{TxHash: second, TxIndex: 2, LogIndex: 16, Amount0In: "0", Amount1In: "257", Amount0Out: "24754084116370867", Amount1Out: "0"},
+		{TxHash: second, TxIndex: 2, LogIndex: 17, Amount0In: "0", Amount1In: "230035", Amount0Out: "28663210488666543", Amount1Out: "0"},
+	}
+	t.Run("own receipt root", func(t *testing.T) {
+		verifyNativeSwapHistoryFromPublicRPCs(t, domain.AvalancheLFJHistoryDecoder, "avalanche-lfj-v21-90003091", "evm:43114", 90003091,
+			"0x61d927419a4bbe062a04a14fc7eb9e09245abee8ff1629fe189ba36bae3009c8", pool, want)
+	})
+	t.Run("successor receipt root", func(t *testing.T) {
+		const tx = "0xe6862f4cdcefeedd5842fca1beab4fc2e63168bed856b36473538b107a430284"
+		want := []domain.SwapFact{
+			{TxHash: tx, TxIndex: 8, LogIndex: 36, Amount0In: "0", Amount1In: "828425", Amount0Out: "93042424600571329", Amount1Out: "0"},
+			{TxHash: tx, TxIndex: 8, LogIndex: 37, Amount0In: "0", Amount1In: "498889", Amount0Out: "55918301001723220", Amount1Out: "0"},
+			{TxHash: tx, TxIndex: 8, LogIndex: 38, Amount0In: "0", Amount1In: "2283", Amount0Out: "255340496423591", Amount1Out: "0"},
+		}
+		verifyNativeSwapHistoryFromPublicRPCs(t, domain.AvalancheLFJHistoryDecoder, "avalanche-lfj-v21-98608171", "evm:43114", 98608171,
+			"0x9cd0ab92770ae0fc04dcee000e3a88dad0559c22fa08155ebd2670aa2629f133", pool, want)
+	})
+}
+
 func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain string, height uint64, hash string, pool config.PoolConfig, want []domain.SwapFact) {
 	t.Helper()
 	fixture := readNativeServiceFixture(t, name)
 	first := nativeServiceFromResults(t, chain, fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 	peer := nativeServiceFromResults(t, chain, fixture["peer_genesis"], fixture["peer_block"], fixture["peer_full_block"], fixture["peer_receipts"])
+	if raw, found := fixture["settlement_headers"]; found {
+		for _, pair := range []struct {
+			headers   json.RawMessage
+			recipient *nativeServiceFixture
+		}{{raw, first}, {fixture["peer_settlement_headers"], peer}} {
+			var headers []json.RawMessage
+			if err := json.Unmarshal(pair.headers, &headers); err != nil || len(headers) == 0 {
+				t.Fatalf("invalid fixture settlement headers: %v", err)
+			}
+			for _, rawHeader := range headers {
+				var block evm.RawBlock
+				if err := json.Unmarshal(rawHeader, &block); err != nil || block.Number == "" {
+					t.Fatalf("invalid fixture settlement header: %v", err)
+				}
+				pair.recipient.headers[block.Number] = rawHeader
+			}
+		}
+	}
 	if decoder == domain.NativeOPStackSwapDecoder {
 		if err := json.Unmarshal(fixture["state"], &first.state); err != nil {
 			t.Fatal(err)
@@ -340,6 +398,10 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 	adapter.Chain.UniswapV3Journal = decoder == domain.NativeUniswapV3SwapDecoder
 	adapter.Chain.OPStackSwapJournal = decoder == domain.NativeOPStackSwapDecoder
 	adapter.Chain.SlipstreamJournal = decoder == domain.NativeSlipstreamSwapDecoder
+	if decoder == domain.AvalancheLFJHistoryDecoder {
+		adapter.Chain.Confirmation = "finalized"
+		adapter.Chain.LfjV21Journal = true
+	}
 	read, err := adapter.ReadFacts(ctx, first.block.Number)
 	if err != nil || read.DecoderVersion != decoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
 		t.Fatalf("history facts: %+v, replayed %+v, %v", read, replayed, err)
@@ -383,6 +445,40 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		unit.NormalizedFacts.DecoderVersion = domain.NativeUniswapV3SwapDecoder
 		if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
 			t.Fatalf("legacy Uniswap V3 scope accepted a Slipstream pool: %v", err)
+		}
+	}
+	if decoder == domain.AvalancheLFJHistoryDecoder {
+		var witness []evm.Log
+		if err := json.Unmarshal(fixture["witness_logs"], &witness); err != nil || len(witness) != len(want) {
+			t.Fatalf("independent LFJ log observation: %d logs, %v", len(witness), err)
+		}
+		var receipts []evm.Receipt
+		if err := json.Unmarshal(fixture["receipts"], &receipts); err != nil {
+			t.Fatal(err)
+		}
+		for i, expected := range want {
+			log := witness[i]
+			position := fmt.Sprintf("0x%x", expected.LogIndex)
+			if log.TxHash != expected.TxHash || log.Index != position || log.BlockHash != row.Block.Hash ||
+				!slices.ContainsFunc(receipts[expected.TxIndex].Logs, func(candidate evm.Log) bool {
+					return candidate.Address == pool.ID && candidate.Index == position && candidate.Data == log.Data &&
+						slices.Equal(candidate.Topics, log.Topics)
+				}) {
+				t.Fatalf("independent LFJ log %s disagrees with native receipts", position)
+			}
+		}
+		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0,
+			Token1: pool.Token1, Lfj: &domain.LfjState{}}}
+		facts := domain.FactBatch{SchemaVersion: 1, DecoderVersion: evm.AvalancheSettlementSwapDecoder(adapter.Chain), Blocks: read.Blocks}
+		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: domain.SnapshotRef{Block: row.Block}, Pools: pools}, NormalizedFacts: &facts}
+		if facts.DecoderVersion != domain.AvalancheLFJSettlementDecoder || unit.ValidateFacts() != nil {
+			t.Fatalf("journal rejected native LFJ facts: %+v", facts)
+		}
+		for _, wrongScope := range []string{domain.AvalancheLFJHistoryDecoder, domain.AvalancheSettlementDecoder} {
+			facts.DecoderVersion = wrongScope
+			if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
+				t.Fatalf("journal accepted LFJ facts with %s: %v", wrongScope, err)
+			}
 		}
 	}
 }

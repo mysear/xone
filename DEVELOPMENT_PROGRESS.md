@@ -246,6 +246,12 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 扩展用例 `slipstream-swaps-follow --restart-owner` 在重启和准入恢复后，以同一代次 4 和游标 7–10 发布 `48157127–48157130`。创建块到准入前的 journal 没有该池事实。子块的首笔在 `48157130`，交易索引 `44`、日志 `297`，WETH 输入 `198000000000000000`，另一侧代币输出 `49768957591105055774872270` 个最小单位，普通 Go journal 与 dRPC、Tenderly 日志一致。四个子块均验证单池及 Aerodrome V2 与 Slipstream 两跳的双向 ExactIn、ExactOut。末块两份单池 ExactIn 输出为 `250070225150840527079276` 和 `993957881739669`，ExactOut 输入为 `1000000000000000` 和 `250070225150840518238021`。首轮扩展采集的报价 RPC 返回 HTTP 429，按固定请求有界重试后通过。窗口及报价均采用固定主网块。Python 定向测试普通和优化模式各 44 项通过。 [复验命令](integration/README.md#base-aerodrome-slipstream-swap)
 
+2026-12-02，Avalanche Liquidity Book V2.1 可用 `lfj_v21_journal` 在原生 finalized 路径发布逐价格档 Swap。每条日志独立保留交易和日志位置，输入按原合约将协议费加回价格档净入账，输出保留原整数。常规延迟结算 journal 使用 `avalanche-lfj-v21-settled-swaps/1`，依赖已准入的同块池状态。历史队列使用 `avalanche-lfj-v21-history/1`，在固定配置范围内核验日志与原生回执。旧 Avalanche V3 归档继续按原解码范围复验。Avalanche 官方 RPC 和 PublicNode 提供固定块 `90003091` 的完整正文与 55 份回执，Go 从原生承诺重放出两笔反向交易的四条日志，Tenderly 日志一致。按最小单位汇总，WAVAX → USDC 实收 `24797341478120414`、实付 `361`，USDC → WAVAX 实收 `230292`、实付 `53417294605037410`，均与 Transfer 收付匹配。 [复验命令](integration/README.md#avalanche-lfj-v21-swap)
+
+同轮从两家来源复算执行块 `98608171` 的 12 份回执，沿原生区块头连接到首个结算该高度的 `98608174`，使用后继头的回执根。交易索引 `8` 的三条价格档日志 `36–38` 合计输入 `1329597` USDC 最小单位、输出 `149216066098718140` WAVAX 最小单位，两种代币的 Transfer 及 Tenderly 独立日志均匹配。固定历史回放通过。该池在大窗口有 1209 个价格档，逐档公网状态读取超出 60 秒，本轮未完成该窗口的常规进程逐块报价。旧 Avalanche V3 封存窗口重建 840 条记录和 32 个提交，结果摘要保持一致。 [复验命令](integration/README.md#avalanche-lfj-v21-swap)
+
+`avalanche-lfj-follow --restart-owner` 由常规 Go Parser 和 Rust Router 验证另一处主网池。池准入后从 `32617461` 连续提交至 `32617508`，同为代次 2，游标 4–51。48 个提交均发布新 LFJ 事实范围，目标池在此段没有 Swap。注入流动性后通过同块报价。停机返回 `503 CHAIN_NOT_READY`，原目录重启后代次 4、游标 54 恢复两池，于 `32617509–32617510` 发布游标 55、56。末块 LFJ 单池双向 ExactIn 输出 `301828`、`329`，ExactOut 输入 `1000`、`99851`，并通过 Uniswap V3 单池及两协议混合两跳的双向同块比对。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
 ### 首批链迭代目标
 
 固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)

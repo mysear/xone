@@ -16,6 +16,16 @@ const NativeOPStackSwapDecoder = "op-stack-v2-v3-swaps/1"
 const NativeSlipstreamSwapDecoder = "base-slipstream-swaps/1"
 const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
+const AvalancheLFJHistoryDecoder = "avalanche-lfj-v21-history/1"
+const AvalancheLFJSettlementDecoder = "avalanche-lfj-v21-settled-swaps/1"
+
+func IsAvalancheSettlementDecoder(version string) bool {
+	return version == AvalancheSettlementDecoder || version == AvalancheLFJSettlementDecoder
+}
+
+func NativeAvalancheLFJFactPool(pool Pool) bool {
+	return pool.ChainKey == "evm:43114" && pool.Protocol == LfjProtocol && pool.Lfj != nil
+}
 
 func NativeEthereumV2FactPool(pool Pool) bool {
 	return pool.ChainKey == "evm:1" && pool.Protocol == V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
@@ -105,8 +115,9 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeUniswapV3 := f.DecoderVersion == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
 	nativeOPStack := f.DecoderVersion == NativeOPStackSwapDecoder && NativeOPStackSwapChain(tip.ChainKey)
 	slipstream := f.DecoderVersion == NativeSlipstreamSwapDecoder && tip.ChainKey == "evm:8453"
-	nativeAvalanche := f.DecoderVersion == NativeAvalancheV3HistoryDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
-	settlement := f.DecoderVersion == AvalancheSettlementDecoder && tip.ChainKey == "evm:43114"
+	nativeAvalanche := (f.DecoderVersion == NativeAvalancheV3HistoryDecoder || f.DecoderVersion == AvalancheLFJHistoryDecoder) &&
+		tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
+	settlement := IsAvalancheSettlementDecoder(f.DecoderVersion) && tip.ChainKey == "evm:43114"
 	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
