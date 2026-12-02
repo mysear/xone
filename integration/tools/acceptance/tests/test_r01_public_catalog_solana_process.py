@@ -2,6 +2,7 @@
 import base64
 import copy
 import gzip
+import hashlib
 from http.client import HTTPConnection
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import unittest
 import tempfile
 import threading
+from types import SimpleNamespace
 import urllib.request
 from urllib.parse import urlsplit
 from unittest.mock import MagicMock
@@ -54,6 +56,47 @@ class LiveRPCSwitchTests(unittest.TestCase):
             self.assertEqual(post('getGenesisHash')[0], 503)
             self.assertTrue(rejected.is_set())
             forward.assert_called_once()
+
+
+class LiveWALReplayTests(unittest.TestCase):
+    def evidence(self, number, slot, endpoint):
+        block = dict(number_or_slot=slot, hash=f'block-{slot}')
+        snapshot = dict(reference=dict(block=block), pools=[{'pool_id': 'pool', 'reserve0': str(slot)}])
+        return dict(scope='offline-rpc-baseline-read', evidence_only=True, read_number=number,
+                    snapshot=snapshot, read=dict(session_id=1,
+                                                 source_id=hashlib.sha256(endpoint.encode()).hexdigest(),
+                                                 snapshot_sha256=f'{number:064x}'))
+
+    @staticmethod
+    def output(value):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr='')
+
+    def test_replay_matches_both_provider_publications_below_a_newer_unobserved_read(self):
+        endpoints = ['http://127.0.0.1:10001', 'http://127.0.0.1:10002']
+        first = self.evidence(1, 100, endpoints[0])
+        switched = self.evidence(2, 105, endpoints[1])
+        later = self.evidence(3, 108, endpoints[1])
+        publications = [(first['snapshot'], endpoints[0]), (switched['snapshot'], endpoints[1])]
+        with patch.object(process.subprocess, 'run', side_effect=list(map(self.output, (later, switched, first)))) as run:
+            actual = process.replay_live_source_wal('source-evidence-rust', 'config.json', publications)
+        self.assertEqual([row['read_number'] for row in actual], [1, 2])
+        self.assertEqual([row['source_id'] for row in actual], [first['read']['source_id'], switched['read']['source_id']])
+        self.assertEqual([call.args[0][-2:] for call in run.call_args_list[1:]], [['--read', '2'], ['--read', '1']])
+
+    def test_replay_rejects_same_height_with_wrong_block_state_or_provider(self):
+        endpoint = 'http://127.0.0.1:10001'
+        expected = self.evidence(1, 100, endpoint)['snapshot']
+        for reason, edit in (
+                ('block', lambda r: r['snapshot']['reference']['block'].update(hash='wrong-block')),
+                ('pools', lambda r: r['snapshot']['pools'][0].update(reserve0='99')),
+                ('provider', lambda r: r['read'].update(source_id='f' * 64)),
+        ):
+            with self.subTest(reason=reason):
+                changed = self.evidence(1, 100, endpoint)
+                edit(changed)
+                with (patch.object(process.subprocess, 'run', return_value=self.output(changed)),
+                      self.assertRaisesRegex(VerificationError, f'live-rpc-source-replay-{reason}')):
+                    process.replay_live_source_wal('source-evidence-rust', 'config.json', [(expected, endpoint)])
 
 
 class ArchivedLiveInputTests(unittest.TestCase):

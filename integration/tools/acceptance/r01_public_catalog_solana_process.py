@@ -736,10 +736,45 @@ def live_rpc_switch(endpoint, enabled):
             thread.join()
 
 
+def replay_live_source_wal(binary, config, publications):
+    """Match each observed publication to its acknowledged raw baseline read."""
+    command = [str(binary), '--replay-rpc', '--config', str(config), '--chain', CHAIN]
+    requested = None
+    verified = []
+    for published, expected_source in reversed(publications):
+        expected_block = published['reference']['block']
+        while True:
+            require(requested is None or requested > 0, 'live-rpc-source-replay-missing-publication')
+            args = command if requested is None else [*command, '--read', str(requested)]
+            result = subprocess.run(args, capture_output=True, text=True, timeout=90)
+            require(result.returncode == 0, f'live-rpc-source-replay-failed: {result.stderr[-300:]}')
+            evidence = json.loads(result.stdout)
+            number = evidence['read_number']
+            require(evidence['scope'] == 'offline-rpc-baseline-read' and evidence['evidence_only'] is True
+                    and type(number) is int and number > 0 and (requested is None or number == requested),
+                    'live-rpc-source-replay-receipt')
+            requested = number - 1
+            snapshot = evidence['snapshot']
+            block = snapshot['reference']['block']
+            if block['number_or_slot'] <= expected_block['number_or_slot']:
+                break
+        require(block == expected_block, 'live-rpc-source-replay-block')
+        pool_order = lambda pool: pool['pool_id']
+        require(sorted(snapshot['pools'], key=pool_order) == sorted(published['pools'], key=pool_order),
+                'live-rpc-source-replay-pools')
+        read = evidence['read']
+        if expected_source is not None:
+            require(read['source_id'] == hashlib.sha256(expected_source.encode()).hexdigest(),
+                    'live-rpc-source-replay-provider')
+        verified.append({'block': block, 'read_number': number, 'session_id': read['session_id'],
+                         'source_id': read['source_id'], 'snapshot_sha256': read['snapshot_sha256']})
+    return list(reversed(verified))
+
+
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
-                   fallback_endpoint=None, verify_rpc_failover=False):
+                   fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None):
     if verify_rpc_failover:
         require(fallback_endpoint and fallback_endpoint.rstrip('/') != endpoint.rstrip('/'),
                 'live-rpc-failover-requires-distinct-endpoints')
@@ -801,6 +836,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         for alias in commands:
             start(alias)
         router_url = f'http://127.0.0.1:{router_port}'
+        publications = []
 
         def scope():
             reply = read_http(router_url + '/v1/quote-options', token)
@@ -816,10 +852,21 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                     if available == expected:
                         snapshot = chain['snapshotRef']
                         if after is None or snapshot['block']['number_or_slot'] > after['block']['number_or_slot']:
+                            if source_evidence_bin is not None:
+                                reply = read_http(f'http://127.0.0.1:{parser_port}/internal/chains/{CHAIN}/baseline', token)
+                                published = reply.get('body') or {}
+                                if reply['http_status'] != 200 or published.get('reference') != snapshot:
+                                    time.sleep(1)
+                                    continue
                             quotes = live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)
                             observed = {'snapshot': snapshot, 'pools': available, 'quotes': quotes}
                             if witness_endpoint:
                                 observed['block_witness'] = live_block_witness(snapshot, witness_endpoint)
+                            if source_evidence_bin is not None:
+                                source = None
+                                if verify_rpc_failover:
+                                    source = primary_url if primary_enabled.is_set() else fallback_url
+                                publications.append((published, source))
                             return observed
                 time.sleep(1)
             diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
@@ -892,6 +939,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 check=True, timeout=90,
             )
             result['browser_quotes_verified'] = True
+        if source_evidence_bin is not None:
+            stop(children['parser'])
+            result['source_wal'] = replay_live_source_wal(source_evidence_bin, root / 'parser.json', publications)
         return result
 
 
@@ -921,6 +971,7 @@ def main():
     live.add_argument('--browser-check', action='store_true', help='also verify quotes using Chrome at the local frontend')
     live.add_argument('--parser-bin', type=Path, default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust')
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
+    live.add_argument('--source-evidence-bin', type=Path, help='replay all checked snapshots from the stopped Parser source WAL')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
     for command in (prepare,run):command.add_argument('--clmm-window',choices=CLMM_WINDOWS,default='full-captured')
     for command in (prepare, run, verify, live):
@@ -937,6 +988,8 @@ def main():
             live.error('--advanced-clmm requires Raydium CLMM in the selected scope')
         if args.verify_rpc_failover and not args.fallback_endpoint:
             live.error('--verify-rpc-failover requires --fallback-endpoint')
+        if args.source_evidence_bin is not None and not args.source_evidence_bin.is_file():
+            live.error('--source-evidence-bin must point to the built source-evidence-rust binary')
         with ExitStack() as stack:
             if args.bank_directory is None and args.catalog is None:
                 bank_inputs = stack.enter_context(archived_live_bank_inputs())
@@ -945,7 +998,9 @@ def main():
                                     advanced_clmm=args.advanced_clmm, account_batch_size=args.account_batch_size,
                                     fallback_endpoint=args.fallback_endpoint, verify_rpc_failover=args.verify_rpc_failover,
                                     restart_parser=args.restart_parser,
-                                    witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
+                                    witness_endpoint=args.witness_endpoint, browser_check=args.browser_check,
+                                    source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
+                                    **bank_inputs)
         print(json.dumps(report, indent=2))
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return

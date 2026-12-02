@@ -55,6 +55,23 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 添加 `--restart-parser --witness-endpoint https://solana-rpc.publicnode.com` 可复验 Parser 停机撤回和原状态目录重启。这两个参数可与 `--cross-dex` 一起使用。停机期间，Router 对两个方向的 ExactIn 和 ExactOut 均返回 `503 CHAIN_NOT_READY`，重启后在更晚的 finalized slot 恢复同范围双向报价。第二家 RPC 核对停机前与恢复后的区块哈希、父块哈希和区块时间。
 
+以下命令复验七数组 CLMM 与另外两个池的主备 RPC 切换、定时刷新、原目录重启和源 WAL 回放。代理先只允许主 RPC，随后让两路都返回 503，确认 Router 撤回报价，再启用备用 RPC。独立的第三家 RPC 核对每次发布的 finalized 区块头。
+
+```sh
+cargo build --manifest-path chain-parser-rust/Cargo.toml --locked \
+  --bin chain-parser-rust --bin source-evidence-rust
+cargo build --manifest-path dex-router/Cargo.toml --locked --bin dex-router
+python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py live-quote \
+  --endpoint https://docs-demo.solana-mainnet.quiknode.pro/ \
+  --fallback-endpoint https://api.mainnet-beta.solana.com \
+  --witness-endpoint https://solana-rpc.publicnode.com \
+  --cross-dex both --advanced-clmm --verify-rpc-failover \
+  --refresh-count 1 --restart-parser \
+  --source-evidence-bin chain-parser-rust/target/debug/source-evidence-rust
+```
+
+`--source-evidence-bin` 在报价验收结束后停止 Parser，再使用同一状态目录离线回放每个已验收快照的原始 RPC 读取。工具逐项比较完整区块引用和池状态；开启切换时也核对 WAL 记录的主备来源。结果的 `source_wal` 列出每次发布对应的读取序号、来源摘要和快照摘要。
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行

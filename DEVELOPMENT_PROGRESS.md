@@ -18,7 +18,7 @@
 |---|---|---|
 | Ethereum、Base、BNB Smart Chain | Uniswap V2/V3、Aerodrome V2/Slipstream、Pancake V2/V3 的固定池样本 | 逐协议版本的持续块与回执采集、最终性、动态池发现、双向和多跳报价联验 |
 | Arbitrum One、OP Mainnet、Polygon PoS、Avalanche C-Chain | Uniswap V3、Velodrome V2 和 LFJ Liquidity Book v2.1 的固定池样本 | 各链连续数据的信任及恢复、同链各 DEX 实际入图、逐版本双向报价与多跳回归 |
-| Solana | Raydium CPMM/CLMM 和 Orca 已通过主网 finalized HTTP 同图、免地址双向两跳报价与定时刷新恢复 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、原生历史 Bank 复验及连续流到常规 Router 的联验 |
+| Solana | Raydium CPMM/CLMM 和 Orca 已通过主网 finalized HTTP 同图、免地址双向两跳报价、主备切换、原目录重启和源 WAL 回放 | 主网 Yellowstone 连续区块和账户、同源 RPC 补洞、原生历史 Bank 复验及连续流到常规 Router 的联验 |
 
 七条 EVM 链均有代表性主网窗口通过双源解析、动态池发现、两种 DEX 入图、Parser 重启恢复和重启后逐块免地址双向两跳 ExactIn 与 ExactOut。完整验收仍需扩展到各协议版本、连续生产数据和独立故障域。Solana 仍缺完整的主网连续采集到报价验收。下方协议版本表另有 62 行 EVM 和 Solana 记录，其中 53 行已有部分解析及数学实现，9 行至少一列仍标为 `NOT_IMPLEMENTED`。这些行数按表内版本或通用条目统计。
 
@@ -27,6 +27,8 @@
 Solana 本地 Agave 4.3.0 验证节点与固定版本 Yellowstone 插件通过连续冻结 Bank、账户写入、断线补洞及同账本重启。修复后，Parser 将回放起始 slot 写入注册请求，导出器从该 slot 起生成证明并沿用原父 Bank。实测请求从 slot 49 回放，服务端最早保留 slot 45，WAL 代次 2，最终状态为 `LIVE` 且 `replay_sufficient=true`。另外通过 15 项 Bank 证明测试、57 项 Parser 单测、18 项 Yellowstone 正常流测试和 10 项传输测试。主网三个协议组合仍待历史 Bank 与 Router 联验。 [部署与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 2026-12-01，本地 Agave 连续流将 Raydium CPMM 和 Orca Whirlpools 发布到同一 Router 图。Parser 连续发布 slots `1–3` 并验证 slot `35` 的账户写入。初次报价锚定 slot `36`，从 slot `40` 回放后锚定 `63` 和 `65`，同账本重启后锚定 `148`。三阶段各通过 8 份免地址双向 ExactIn 和 ExactOut，覆盖 CPMM 单跳、跨 DEX 两跳和一跳限制。停机期间 8 份请求均返回 `503 CHAIN_NOT_READY`。账户范围写入复用配额检查已生成的序列化数据。原生联验、常规流、显式报价、账户状态和传输定向回归共 133 项通过、6 项忽略。隔离源码、编译件、账本、报告和日志已删除，本轮未生成 Docker 资源。 [原生联验](chain-parser-rust/crates/bank-source/README.md#same-process-validator-and-parser-acceptance)
+
+2026-12-02，Solana 主网 finalized HTTP 三池切换及源 WAL 回放通过。QuickNode 发布 slot `476437769`。测试代理令主备两源返回 503 后，Router 撤回两个方向的 ExactIn 和 ExactOut。Solana 官方 RPC 恢复至 `476437955`，定时刷新至 `476438093`，Parser 原目录重启后发布 `476438204`。四个快照通过 16 份免地址双向两跳报价，限制一跳均返回 `NO_ROUTE`。PublicNode 独立核对四个 finalized 区块头。源 WAL 按读取序号 1–4 离线复原每次发布的完整区块引用和三个池状态，核对了切换前后的来源摘要。在线代次依次为 1–4，journal 游标为 1、3、4、5，writer epoch 在重启后由 1 变为 2，canonical epoch 始终为 1。Python 普通和优化模式各 40 项通过、2 项跳过，Rust 分片与源 WAL 定向回归 19 项通过。约 4.1 GiB 的临时编译件、状态和日志已清理。 [联验与回放命令](integration/test/source/deployment-catalog/solana-rebuild/README.md)
 
 2026-12-01，Solana finalized HTTP 主备切换通过本地 Parser 回归。主源发布 slot 100 后返回 503，备用源接续发布父块匹配的 slot 101。writer epoch 和 canonical epoch 保持，在线代次与 journal 游标各前进 1，源 WAL 可离线回放新快照。启动与故障隔离共 15 项通过、2 项忽略。公开 RPC 的主网主备联验仍待通过，本轮完整池快照在启动时超时。 [主备切换回归](chain-parser-rust/crates/solana-ingest/src/service_startup_tests.rs)
 
