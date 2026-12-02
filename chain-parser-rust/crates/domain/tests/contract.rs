@@ -104,6 +104,38 @@ fn http_record_reads_legacy_and_native_bnb_swap_facts() {
         *facts
     );
     raw["normalized_facts"]["decoder_version"] = "uniswap-v2/1".into();
+    assert!(serde_json::from_value::<Record>(raw.clone())
+        .unwrap()
+        .validate_payload()
+        .is_err());
+
+    raw["normalized_facts"]["decoder_version"] = "bsc-pancake-swaps/1".into();
+    assert!(serde_json::from_value::<Record>(raw.clone())
+        .unwrap()
+        .validate_payload()
+        .is_err());
+    let pool = &mut snapshot.pools[0];
+    pool.protocol = "pancake-v3".into();
+    pool.v2 = None;
+    pool.v3 = Some(
+        serde_json::from_value(serde_json::json!({
+            "factory": format!("0x{}", "12".repeat(20)),
+            "code_sha256": "ab".repeat(32), "sqrt_price_x96": "79228162514264337593543950336",
+            "tick": 0, "liquidity": "100", "tick_spacing": 10, "max_steps": 10,
+            "tick_words": [{"word_pos": 0, "bitmap": "0"}], "ticks": []
+        }))
+        .unwrap(),
+    );
+    raw["payload_hash"] = hash(&snapshot.pools).unwrap().into();
+    raw["pools"] = serde_json::to_value(&snapshot.pools).unwrap();
+    let record: Record = serde_json::from_value(raw.clone()).unwrap();
+    record.validate_payload().unwrap();
+    let facts = record.normalized_facts.as_ref().unwrap();
+    assert_eq!(
+        facts::FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
+        *facts
+    );
+    raw["normalized_facts"]["decoder_version"] = "evm-v2-swap/2".into();
     assert!(serde_json::from_value::<Record>(raw)
         .unwrap()
         .validate_payload()

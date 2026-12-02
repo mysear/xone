@@ -132,7 +132,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 			block, pools, facts, err = adapter.ReadSettlement(ctx, height, terminal)
 		} else {
 			block, pools, swaps, err = adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", height))
-			facts = evm.V2JournalFacts(chain, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)
+			facts = evm.SwapJournalFacts(chain, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode %d: %w", height, err)

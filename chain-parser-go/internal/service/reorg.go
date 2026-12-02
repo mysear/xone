@@ -189,7 +189,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
 		return e
 	}
-	facts := evm.V2JournalFacts(selected, next.Pools, factBlocks, reverted)
+	facts := evm.SwapJournalFacts(selected, next.Pools, factBlocks, reverted)
 	if settlement != nil {
 		facts = &domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder, Blocks: factBlocks, RevertedBlocks: reverted}
 		e = store.StageSettlementReorg(branch, facts, s.cfg.Config.Journal.MaxBytes)

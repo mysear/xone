@@ -182,7 +182,11 @@ BSC 的 PancakeSwap V2 公网窗口 `136529962–136529966` 和 `136530646–136
 
 2026-12-02，BSC Pancake V3 零 LM 的 USDT/USDC 池从 `136939270` 连续发布至 `136939308`，共 38 个同代提交。NodeReal 与 PublicNode 用于区块正文和回执核验，首末快照各核对当前 bitmap 字的 163 个初始化 tick。Go 使用按同块校验字节码和执行高度的 Multicall3 批读 tick。Alchemy 与 PublicNode 的末块 QuoterV2 各核对四份 Router 报价。双向 ExactIn 输出为 `998352352301262224` 和 `1000648966471620406`，ExactOut 所需输入为 `1001650366922408386` 和 `999351454412560318`，金额均按最小单位计。822 条原始记录在空 Pebble 中重建，优化模式复验报告逐字节一致，窗口摘要为 `927b68c5ca0afdc5795dd83ada548331e89ba2ed1411bc0e2b0cce2e91a90292`。另以三源核对的 epoch `136937000` 为锚验证 1,495 份 Parlia 签名，最终化至 `136939494`，同一窗口的带签名离线回放通过。Python 两种模式各 50 项通过，Go 配置、EVM、目录与回放定向检查通过。历史非零 LM 迁移和 Pancake V3 Swap 事实标准化仍待验收。 [复验命令](integration/README.md#bsc-parlia-finality)
 
-两家解析 RPC 的原始回执均包含该池在 `136939292`、交易 `0x55ea3ecadf3a7c431176e82120ff7fa3b3d11732b20e07f55c214dd23fc92acd` 中日志索引 `18` 的 Pancake V3 Swap。当前 journal 没有发布该标准化事实。各轮临时构建、采集和回放目录已清理。 [事实解码](chain-parser-go/internal/chain/evm/facts.go)
+两家解析 RPC 的原始回执均包含该池在 `136939292`、交易 `0x55ea3ecadf3a7c431176e82120ff7fa3b3d11732b20e07f55c214dd23fc92acd` 中日志索引 `18` 的 Pancake V3 Swap。该轮 journal 尚未发布该标准化事实。各轮临时构建、采集和回放目录已清理。 [事实解码](chain-parser-go/internal/chain/evm/facts.go)
+
+2026-12-02，Go Parser 的 `pancake_v3_journal` 为已准入的 BSC Pancake 池启用 `bsc-pancake-swaps/1`。区块和回执承诺核验后，按有符号余额变化生成原子单位事实，同时检查价格、流动性、tick 与两个协议费字段的 ABI 编码。固定块 `136939292` 的真实 128 条回执通过正常历史读取和原生回放，核对日志 `18` 的 USDT 输入 `692545782304186436232` 和 USDC 输出 `691404829627035266116`。三家 RPC 的区块哈希、回执根和目标日志一致，关闭新能力时同一夹具复现旧解码范围。 [固定块夹具](chain-parser-go/test/fixtures/native-catalog-replay/bsc-pancake-v3-136939292.json.gz)
+
+主网窗口 `136940924–136940995` 通过 71 个同代提交。常规 journal 的 6 条 Pancake V3 Swap 逐项匹配 PublicNode 的独立日志结果，末块的 4 份双向 ExactIn、ExactOut 报价与 Alchemy 和 PublicNode 的 QuoterV2 一致。1,505 条封存记录在空库重建同一 journal，第一个非空事实块 `136940932` 同时通过历史读取和原生证据回放。优化模式复验报告与现场逐字节一致。三源复核 Parlia 锚 `136940000`，33 份聚合签名验证通过，最终化至 `136941032`。带签名复验保持全部窗口输出一致。窗口摘要为 `95a836c9dc91d3264f2e96b77a55fb837cc1182c6b9fb93110fce7de31083150`。Go 六组定向竞态检查通过，两套 Rust 领域契约各 5 项通过，Python 普通和优化模式各 59 项通过。临时构建、采集和回放已清理，历史非零 LM 迁移仍待状态证明验收。 [联验命令](integration/README.md#bsc-parlia-finality)
 
 Ethereum 主网 `26524855–26524887` 的 32 个连续提交完成常规 Go Parser 和 Rust Router 联验。在末块用 PublicNode 复核 DAI/WETH Uniswap V2 储备，两个方向分别计算免地址固定输入和固定输出，4 个结果均和原协议整数公式一致。留存窗口在 Python 优化模式下离线复验，输出与公网窗口逐字节相同。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 

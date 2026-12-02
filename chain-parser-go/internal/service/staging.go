@@ -28,8 +28,8 @@ const rawStagedSwapProvider = "derived-state-from-recorded-rpc/v2"
 const rawStagedSwapDecoderVersion = "staged-state/public-adapter-v2"
 
 func stagedProvider(chain config.Chain, pools []domain.Pool) string {
-	switch evm.V2JournalDecoder(chain, pools) {
-	case domain.NativeBNBV2SwapDecoder, domain.NativeEthereumV2SwapDecoder:
+	switch evm.SwapJournalDecoder(chain, pools) {
+	case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder:
 		return rawStagedSwapProvider
 	default:
 		return rawStagedProvider
@@ -129,7 +129,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				next.Reference.JournalSeq++
 				next.Pools = data.Pools
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-					NormalizedFacts: evm.V2JournalFacts(ch, next.Pools, []domain.FactBlock{{Block: data.Block, Swaps: data.Swaps}}, nil)}
+					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{{Block: data.Block, Swaps: data.Swaps}}, nil)}
 				if s.rawMaintenance != nil {
 					if e := s.rawMaintenance.PublishStaged(ctx, unit, selection); e != nil {
 						return e

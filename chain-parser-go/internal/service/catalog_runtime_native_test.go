@@ -14,6 +14,7 @@ import (
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -128,6 +129,48 @@ func TestNativeBSCHistoryReplaysPancakeFactoryCreation(t *testing.T) {
 	if c.Version != ingest.PancakeV2Factory || c.Pool != "0xb0c97eb8edc603d8d2c2a767b163f7610d10847b" ||
 		c.Height != f.height(t) || c.BlockHash != f.block.Hash || c.TransactionIndex != 46 || c.LogIndex != 188 {
 		t.Fatalf("unexpected PancakeSwap creation candidate: %+v", c)
+	}
+}
+
+func TestNativeBSCHistoryReplaysPancakeV3Swap(t *testing.T) {
+	fixture := readNativeServiceFixture(t, "bsc-pancake-v3-136939292")
+	f := serveNativeServiceFixture(t, nativeServiceFromResults(t, "evm:56", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"]))
+	const blockHash = "0xfcdaaccf0237495a5957bb415be2728229f5272b33f4bf8b071ae50a06ba34e5"
+	const txHash = "0x55ea3ecadf3a7c431176e82120ff7fa3b3d11732b20e07f55c214dd23fc92acd"
+	pool := config.PoolConfig{
+		ID: "0x4f31fa980a675570939b737ebdde0471a4be40eb", Protocol: "pancake-v3",
+		Token0: "0x55d398326f99059ff775485246999027b3197955", Token1: "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
+		FeeNumerator: 500, FeeDenominator: 1_000_000,
+		V3: &config.V3PoolConfig{ExpectedFactory: "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
+			ExpectedCodeSHA256: "4e6b549278388c4e5f267e2da3d97f536ab375976d97fdd884ca5d83de9511c5"},
+	}
+	f.chain.Pools = []config.PoolConfig{pool}
+	a := evm.Adapter{Client: f.client, Chain: f.chain}
+	ctx := context.Background()
+	var replayed domain.FactBatch
+	a.OnHistoryEvidence = func(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+		var err error
+		replayed, _, err = evm.VerifyNativeHistoryEvidence(ctx, a.Chain, evidence)
+		return err
+	}
+	legacy, err := a.ReadFacts(ctx, f.block.Number)
+	if err != nil || legacy.DecoderVersion != domain.LegacyV2SwapDecoder || len(legacy.Blocks) != 1 || len(legacy.Blocks[0].Swaps) != 0 {
+		t.Fatalf("legacy edition changed: %+v, %v", legacy, err)
+	}
+	a.Chain.PancakeV3Journal = true
+	read, err := a.ReadFacts(ctx, f.block.Number)
+	if err != nil || read.DecoderVersion != domain.NativeBNBPancakeSwapDecoder || len(read.Blocks) != 1 {
+		t.Fatalf("Pancake V3 facts: %+v, %v", read, err)
+	}
+	row := read.Blocks[0]
+	if row.Block.Number != 136939292 || row.Block.Hash != blockHash || len(row.Swaps) != 1 || len(replayed.Blocks) != 1 || replayed.DecoderVersion != read.DecoderVersion || len(replayed.Blocks[0].Swaps) != 1 {
+		t.Fatalf("wrong read or replay scope: %+v, %+v", read, replayed)
+	}
+	want := domain.SwapFact{EventID: domain.SwapEventID(row.Block, 1, 18), TxHash: txHash,
+		TxIndex: 1, LogIndex: 18, PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
+		Amount0In: "692545782304186436232", Amount1In: "0", Amount0Out: "0", Amount1Out: "691404829627035266116"}
+	if replayed.Blocks[0].Block != row.Block || row.Swaps[0] != want || replayed.Blocks[0].Swaps[0] != want {
+		t.Fatalf("amount or identity mismatch: %+v, %+v", row.Swaps[0], replayed.Blocks[0].Swaps[0])
 	}
 }
 

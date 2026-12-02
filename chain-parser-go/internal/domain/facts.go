@@ -9,12 +9,19 @@ import (
 
 const LegacyV2SwapDecoder = "uniswap-v2/1"
 const NativeBNBV2SwapDecoder = "evm-v2-swap/2"
+const NativeBNBPancakeSwapDecoder = "bsc-pancake-swaps/1"
 const NativeEthereumV2SwapDecoder = "ethereum-uniswap-v2-swap/1"
 const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
 
 func NativeEthereumV2FactPool(pool Pool) bool {
 	return pool.ChainKey == "evm:1" && pool.Protocol == V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
+}
+
+func NativeBNBV3FactPool(pool Pool) bool {
+	return pool.ChainKey == "evm:56" && (pool.Protocol == "pancake-v3" && pool.V3 != nil ||
+		pool.Protocol == PancakeLmProtocol && pool.PancakeLm != nil ||
+		pool.Protocol == PancakeBscLmProtocol && pool.PancakeBscLm != nil)
 }
 
 type SwapFact struct {
@@ -52,7 +59,7 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	nativeBNB := f.DecoderVersion == NativeBNBV2SwapDecoder && tip.ChainKey == "evm:56"
+	nativeBNB := (f.DecoderVersion == NativeBNBV2SwapDecoder || f.DecoderVersion == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
 	nativeEthereum := f.DecoderVersion == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
 	nativeAvalanche := f.DecoderVersion == NativeAvalancheV3HistoryDecoder && tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
 	settlement := f.DecoderVersion == AvalancheSettlementDecoder && tip.ChainKey == "evm:43114"

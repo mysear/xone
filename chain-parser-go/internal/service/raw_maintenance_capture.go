@@ -162,7 +162,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		}
 		if version == RawStagedDecoderVersion && unit.NormalizedFacts != nil {
 			switch unit.NormalizedFacts.DecoderVersion {
-			case domain.NativeBNBV2SwapDecoder, domain.NativeEthereumV2SwapDecoder:
+			case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder:
 				continue
 			}
 		}
@@ -186,8 +186,9 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		if version == rawStagedSwapDecoderVersion {
 			chain.BlockIntegrity = evm.ChainNativeCommitmentsV2
 			chain.V2CompleteJournal = chain.Key == "evm:1"
+			chain.PancakeV3Journal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeBNBPancakeSwapDecoder
 		}
-		expected, _ := domain.Hash(evm.V2JournalFacts(chain, staged.Pools, []domain.FactBlock{{Block: staged.Block, Swaps: staged.Swaps}}, nil))
+		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{{Block: staged.Block, Swaps: staged.Swaps}}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)
 		if expected != actual {
 			return nil, errors.New("RAW_CAPTURE_UNIT_FACTS_CONFLICT")

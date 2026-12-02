@@ -78,9 +78,11 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 BNB Smart Chain 的 Pancake V3 连续窗口可选择固定的 USDT/USDC 池。首末状态复核池和工厂字节码、零 LM、费率、价格、流动性及当前 bitmap 字的所有初始化 tick。开启 Router 时，两家 RPC 的 QuoterV2 都必须在末块返回与 Router 一致的双向 ExactIn 和 ExactOut。`--quoter-rpc-urls` 可单独指定支持历史状态读取的两家报价见证。保留窗口后，离线复验使用同一 `--pool-protocol pancake-v3` 和两组已归档的 QuoterV2 观测。
 
+此验收为常规 Go Parser 启用链级 `pancake_v3_journal`，要求 BSC 原生区块和回执承诺。`--require-swaps` 等待窗口内至少一个已准入池的 Swap，并将每个块的 journal 事实与独立 `eth_getLogs` 结果比较。留存窗口可在 `--replay-directory` 模式复用该参数。此前留存配置按原解码版本回放。
+
 ```sh
 python3.11 -B integration/tools/acceptance/public_evm_window.py \
-  --chain bsc --pool-protocol pancake-v3 --commits 32 --window-timeout 330 \
+  --chain bsc --pool-protocol pancake-v3 --commits 32 --require-swaps --window-timeout 330 \
   --max-finalized-age-seconds 300 --max-tail-blocks 384 \
   --block-stage-workers 4 --poll-interval-ms 7000 \
   --rpc-urls https://bsc.nodereal.io https://bsc-rpc.publicnode.com \

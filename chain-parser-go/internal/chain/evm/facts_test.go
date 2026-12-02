@@ -37,11 +37,11 @@ func TestEthereumCompleteV2JournalKeepsSwapsWithVersionedCoverage(t *testing.T) 
 	}
 	pools := []domain.Pool{{ChainKey: block.ChainKey, PoolID: pool.ID, Protocol: pool.Protocol, V2: &domain.V2State{Swap: &domain.V2SwapState{}}}}
 	blocks := []domain.FactBlock{{Block: block, Swaps: facts}}
-	if got := V2JournalFacts(chain, pools, blocks, nil); got != nil {
+	if got := SwapJournalFacts(chain, pools, blocks, nil); got != nil {
 		t.Fatal("legacy archive acquired new journal facts", got)
 	}
 	chain.V2CompleteJournal = true
-	got := V2JournalFacts(chain, pools, blocks, nil)
+	got := SwapJournalFacts(chain, pools, blocks, nil)
 	if got == nil || got.DecoderVersion != domain.NativeEthereumV2SwapDecoder || len(got.Blocks[0].Swaps) != 1 || got.Blocks[0].Swaps[0] != facts[0] {
 		t.Fatal(got)
 	}
@@ -50,6 +50,45 @@ func TestEthereumCompleteV2JournalKeepsSwapsWithVersionedCoverage(t *testing.T) 
 	}
 	if HistorySwapDecoderVersion(chain) != domain.LegacyV2SwapDecoder {
 		t.Fatal("online journal changed history decoder identity")
+	}
+}
+
+func TestPancakeV3FactABIAndMixedScope(t *testing.T) {
+	const factory = "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865"
+	v2 := config.PoolConfig{Protocol: "pancake-v2", V2: &config.V2PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: strings.Repeat("a", 64)}}
+	v3 := config.PoolConfig{Protocol: "pancake-v3", V3: &config.V3PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: strings.Repeat("b", 64)}}
+	chain := config.Chain{Key: "evm:56", BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{v2, v3}}
+	if version := swapDecoderVersion(chain); version != domain.NativeBNBV2SwapDecoder {
+		t.Fatal(version)
+	}
+	chain.PancakeV3Journal = true
+	version := swapDecoderVersion(chain)
+	if version != domain.NativeBNBPancakeSwapDecoder || !swapFactPool(v2, version) || !swapFactPool(v3, version) {
+		t.Fatal("mixed V2/V3 coverage", version)
+	}
+	if swap := SwapJournalDecoder(chain, []domain.Pool{{ChainKey: chain.Key, Protocol: v2.Protocol, V2: &domain.V2State{}}, {ChainKey: chain.Key, Protocol: v3.Protocol, V3: &domain.V3State{}}}); swap != version {
+		t.Fatal("journal uses a different fact version", swap)
+	}
+	chain.Key = "evm:1"
+	if swapDecoderVersion(chain) != domain.LegacyV2SwapDecoder {
+		t.Fatal("enabled BSC Swap outside BSC")
+	}
+	raw, err := hex.DecodeString(strings.Repeat("f", 62) + "f8" + fmt.Sprintf("%064x%064x%064x%064x%064x%064x", 12, 10, 11, 1, 0, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if amounts, err := decodeSwapAmounts(raw, pancakeV3SwapTopic); err != nil || amounts != ([4]domain.Amount{"0", "12", "8", "0"}) {
+		t.Fatal(amounts, err)
+	}
+	if _, err := decodeSwapAmounts(raw[:160], pancakeV3SwapTopic); err == nil {
+		t.Fatal("accepted Uniswap-width data under the Pancake topic")
+	}
+	for _, index := range []int{64, 96, 128, 160, 192} {
+		invalid := append([]byte(nil), raw...)
+		invalid[index] = 1
+		if _, err := decodeSwapAmounts(invalid, pancakeV3SwapTopic); err == nil {
+			t.Fatalf("accepted noncanonical word at byte %d", index)
+		}
 	}
 }
 

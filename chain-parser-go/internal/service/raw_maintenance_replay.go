@@ -336,7 +336,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 			return ingest.CommitReceipt{}, e
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: result.Snapshot,
-			NormalizedFacts: evm.V2JournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps}}, nil)}
+			NormalizedFacts: evm.SwapJournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps}}, nil)}
 		kind := "BLOCK_COMMIT"
 		commitID, e := unit.CanonicalHash()
 		if i.Spec.Namespace == ingest.NamespaceHistory {

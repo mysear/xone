@@ -26,11 +26,13 @@ from r01_public_catalog_evm_process import read_http
 from replay_beacon_window import ArchiveRPC, FILE_LIMIT, REPLAY_METHODS, STAGED_SETTLEMENT, STAGED_V1, STAGED_V2, read_window
 
 V2_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
+PANCAKE_V3_SWAP_TOPIC = '0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83'
 BSC_SWAP_WITNESS = 'https://bsc-rpc.publicnode.com'
 ETHEREUM_SWAP_WITNESS = 'https://ethereum-rpc.publicnode.com'
-V2_SWAP_WITNESSES = {
-    ('evm:1', 'uniswap-v2-complete'): (ETHEREUM_SWAP_WITNESS, 'ethereum-uniswap-v2-swap/1'),
-    ('evm:56', 'pancake-v2'): (BSC_SWAP_WITNESS, 'evm-v2-swap/2'),
+SWAP_WITNESSES = {
+    ('evm:1', 'uniswap-v2-complete'): (ETHEREUM_SWAP_WITNESS, 'ethereum-uniswap-v2-swap/1', V2_SWAP_TOPIC),
+    ('evm:56', 'pancake-v2'): (BSC_SWAP_WITNESS, 'evm-v2-swap/2', V2_SWAP_TOPIC),
+    ('evm:56', 'pancake-v3'): (BSC_SWAP_WITNESS, 'bsc-pancake-swaps/1', PANCAKE_V3_SWAP_TOPIC),
 }
 V3_QUOTERS = {
     # QuoterV2 deployment and test amount in each pool token's base units.
@@ -52,7 +54,7 @@ L2_FINALIZED_ANCESTRY_CHAINS = {'evm:10', 'evm:8453', 'evm:42161'}
 MAX_L2_FINALIZED_ANCESTRY_HEADERS = 4096
 MAX_FINALIZED_ANCESTRY_BYTES = 128 << 20
 FINALIZED_ANCESTRY_TIMEOUT = 240
-MAX_V2_SWAP_WINDOW_BLOCKS = 128
+MAX_SWAP_WINDOW_BLOCKS = 128
 MAX_POOL_WITNESS_CALLS = 4096
 MAX_POOL_WITNESS_BYTES = 16 << 20
 
@@ -236,6 +238,8 @@ def config_for(target, rpc_urls=None, *, node_rpc_url=None):
     if chain['key'] == 'evm:56':
         chain['rpc_retry'] = dict(max_attempts=3, base_backoff_ms=100, max_backoff_ms=250)
     pool, = chain['pools']
+    if pool['protocol'] == 'pancake-v3':
+        chain['pancake_v3_journal'] = True
     if chain['key'] in V3_MULTICALL and 'v3' in pool:
         chain.setdefault('rpc_retry', dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000))
         pool['v3'].pop('tick_read_batch_size', None)
@@ -607,7 +611,7 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                 )
             last_sequence = current['reference']['journal_seq']
             if require_swaps:
-                last_sequence = min(last_sequence, MAX_V2_SWAP_WINDOW_BLOCKS + 1)
+                last_sequence = min(last_sequence, MAX_SWAP_WINDOW_BLOCKS + 1)
             if last_sequence > max(minimum, checked_sequence):
                 heads.scan()
                 records = read_journal(read, path, current)
@@ -664,35 +668,35 @@ def verify_replay(decoded, first, last, records, staged):
     return rows
 
 
-def witness_v2_swaps(target, records):
+def witness_swaps(target, records):
     probe = target['public_pool_probe']
     chain = target['chain_key']
-    witness = V2_SWAP_WITNESSES.get((chain, probe['protocol']))
+    witness = SWAP_WITNESSES.get((chain, probe['protocol']))
     require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
-    endpoint, _ = witness
+    endpoint, _, topic = witness
     first, last = (records[index]['reference']['block']['number_or_slot'] for index in (0, -1))
-    require(2 <= last - first <= MAX_V2_SWAP_WINDOW_BLOCKS, 'V2_SWAP_WITNESS_RANGE')
+    require(2 <= last - first <= MAX_SWAP_WINDOW_BLOCKS, 'V2_SWAP_WITNESS_RANGE')
     observations = dict(
         rpc=endpoint,
         logs=rpc(endpoint, 'eth_getLogs', [dict(
-            address=probe['pool'], topics=[V2_SWAP_TOPIC], fromBlock=hex(first + 1), toBlock=hex(last))]),
+            address=probe['pool'], topics=[topic], fromBlock=hex(first + 1), toBlock=hex(last))]),
         chain_id=rpc(endpoint, 'eth_chainId', []),
         first_block=rpc(endpoint, 'eth_getBlockByNumber', [hex(first), False]),
         last_block=rpc(endpoint, 'eth_getBlockByNumber', [hex(last), False]),
     )
-    return verify_v2_swap_witness(target, records, observations), observations
+    return verify_swap_witness(target, records, observations), observations
 
 
-def verify_v2_swap_witness(target, records, observations):
+def verify_swap_witness(target, records, observations):
     probe = target['public_pool_probe']
     chain = target['chain_key']
-    witness = V2_SWAP_WITNESSES.get((chain, probe['protocol']))
+    witness = SWAP_WITNESSES.get((chain, probe['protocol']))
     require(witness is not None, 'V2_SWAP_WITNESS_SCOPE')
-    endpoint, decoder_version = witness
+    endpoint, decoder_version, topic = witness
     require(observations['rpc'] == endpoint, 'V2_SWAP_WITNESS_PROVIDER')
     first, last = (records[index]['reference']['block'] for index in (0, -1))
     blocks = {record['reference']['block']['number_or_slot']: record['reference']['block'] for record in records[1:]}
-    require(2 <= len(blocks) <= MAX_V2_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
+    require(2 <= len(blocks) <= MAX_SWAP_WINDOW_BLOCKS and len(blocks) == len(records) - 1
             and first['chain_key'] == chain and all(block['chain_key'] == chain for block in blocks.values())
             and last['number_or_slot'] - first['number_or_slot'] == len(blocks), 'V2_SWAP_WITNESS_RANGE')
     logs = observations['logs']
@@ -707,12 +711,13 @@ def verify_v2_swap_witness(target, records, observations):
                 == (number, anchor['hash'], anchor['parent_hash'], anchor['timestamp_ms']), 'V2_SWAP_WITNESS_BLOCK')
     expected = defaultdict(list)
     events = set()
+    data_words = 7 if topic == PANCAKE_V3_SWAP_TOPIC else 4
     for log in logs:
         require(log['address'] == probe['pool'] and log['removed'] is False and len(log['topics']) == 3
-                and log['topics'][0] == V2_SWAP_TOPIC
+                and log['topics'][0] == topic
                 and all(re.fullmatch(r'0x0{24}[0-9a-f]{40}', topic) for topic in log['topics'][1:])
                 and re.fullmatch(r'0x[0-9a-f]{64}', log['transactionHash'])
-                and re.fullmatch(r'0x[0-9a-f]{256}', log['data'])
+                and re.fullmatch(r'0x[0-9a-f]{' + str(64 * data_words) + r'}', log['data'])
                 and all(re.fullmatch(r'0x(?:0|[1-9a-f][0-9a-f]*)', log[key])
                         for key in ('blockNumber', 'transactionIndex', 'logIndex')), 'V2_SWAP_WITNESS_LOG')
         height, tx, index = (int(log[key], 16) for key in ('blockNumber', 'transactionIndex', 'logIndex'))
@@ -720,11 +725,21 @@ def verify_v2_swap_witness(target, records, observations):
         require(block and block['hash'] == log['blockHash'] and (height, index) not in events,
                 'V2_SWAP_WITNESS_LOG_IDENTITY')
         events.add((height, index))
-        amounts = [str(int(log['data'][offset:offset+64], 16)) for offset in range(2, 258, 64)]
+        words = [bytes.fromhex(log['data'][offset:offset+64]) for offset in range(2, len(log['data']), 64)]
+        if topic == PANCAKE_V3_SWAP_TOPIC:
+            tick_sign = bytes([255 if words[4][29] & 128 else 0])
+            require(not any(words[2][:12]) and not any(words[3][:16])
+                    and words[4][:29] == tick_sign * 29 and not any(words[5][:16]) and not any(words[6][:16]),
+                    'PANCAKE_V3_SWAP_WITNESS_ABI')
+            delta0, delta1 = (int.from_bytes(word, 'big', signed=True) for word in words[:2])
+            require(delta0 * delta1 <= 0, 'PANCAKE_V3_SWAP_WITNESS_AMOUNTS')
+            amounts = (max(delta0, 0), max(delta1, 0), max(-delta0, 0), max(-delta1, 0))
+        else:
+            amounts = (int.from_bytes(word, 'big') for word in words)
         expected[height].append(dict(
             event_id=f"{block['chain_key']}/{block['hash']}/{tx}/{index}", tx_hash=log['transactionHash'],
             tx_index=tx, log_index=index, pool_id=probe['pool'], token0=probe['token0'], token1=probe['token1'],
-            **dict(zip(('amount0_in', 'amount1_in', 'amount0_out', 'amount1_out'), amounts))))
+            **dict(zip(('amount0_in', 'amount1_in', 'amount0_out', 'amount1_out'), map(str, amounts)))))
 
     verified = []
     for record in records[1:]:
@@ -735,12 +750,12 @@ def verify_v2_swap_witness(target, records, observations):
                 and not batch.get('reverted_blocks') and batch.get('blocks') == [dict(block=block, swaps=swaps)],
                 'V2_SWAP_WITNESS_FACTS')
         verified.extend(swaps)
-    report = v2_swap_witness_report(endpoint, verified)
+    report = swap_witness_report(endpoint, verified)
     report['observations_sha256'] = sha(canonical(observations).encode())
     return report
 
 
-def v2_swap_witness_report(endpoint, swaps):
+def swap_witness_report(endpoint, swaps):
     require(swaps, 'V2_SWAP_WITNESS_EMPTY')
     return dict(rpc=endpoint, count=len(swaps), first_swap=swaps[0],
                 swaps_sha256=sha(canonical(swaps).encode()))
@@ -844,6 +859,8 @@ def replay(binary, directory, config, chain, first, last, records, *, ancestry=N
     if chain['key'] == 'evm:1' and chain.get('uniswap_v2_complete_journal'):
         v2_protocol = 'uniswap-v2-complete'
     staged_swaps = any(pool['protocol'] == v2_protocol for pool in chain['pools'])
+    staged_swaps = staged_swaps or (chain.get('pancake_v3_journal') and any(
+        pool['protocol'] in ('pancake-v3', 'pancake-v3-lm-context', 'pancake-v3-bsc-lm-v4') for pool in chain['pools']))
     staged_provider = STAGED_SETTLEMENT if chain['key'] == 'evm:43114' else STAGED_V2 if staged_swaps else STAGED_V1
     sources, staged = read_window(archive, chain['rpc_urls'], chain['key'], rpc_type=NumberedArchiveRPC,
                                   staged_provider=staged_provider)
@@ -905,12 +922,12 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         pool, = chain['pools']
         probe = dict(pool=pool['id'], protocol=pool['protocol'], token0=pool['token0'], token1=pool['token1'])
         target = dict(chain_key=chain['key'], public_pool_probe=probe)
-        witness = verify_v2_swap_witness(target, online['records'], online['swap_witness_observations'])
+        witness = verify_swap_witness(target, online['records'], online['swap_witness_observations'])
         require(online.get('swap_witness') == witness, 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS')
     elif 'swap_witness' in online:
         # Older windows retained a summary and native owner evidence only.
         pool, = chain['pools']
-        scope = V2_SWAP_WITNESSES.get((chain['key'], pool['protocol']))
+        scope = SWAP_WITNESSES.get((chain['key'], pool['protocol']))
         require(scope is not None, 'V2_SWAP_WITNESS_SCOPE')
         swaps = [
             swap
@@ -918,7 +935,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
             for block in (record.get('normalized_facts') or {}).get('blocks', [])
             for swap in block['swaps']
         ]
-        require(online['swap_witness'] == v2_swap_witness_report(scope[0], swaps),
+        require(online['swap_witness'] == swap_witness_report(scope[0], swaps),
                 'PUBLIC_WINDOW_RETAINED_SWAP_WITNESS')
     args = (binary, directory, config, chain, online['first'], online['last'], online['records'])
     result = replay(*args, ancestry=ancestry, parlia=parlia)
@@ -938,7 +955,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         if is_v3:
             probe['factory'] = pool['v3']['expected_factory']
         target = dict(chain_key=chain['key'], public_pool_probe=probe)
-        require(is_v3 and chain['key'] in V3_QUOTERS or (chain['key'], pool['protocol']) in V2_SWAP_WITNESSES,
+        require(is_v3 and chain['key'] in V3_QUOTERS or (chain['key'], pool['protocol']) in SWAP_WITNESSES,
                 'PUBLIC_WINDOW_QUOTE_SCOPE')
         quotes = online['quotes']
         require(isinstance(quotes, list), 'PUBLIC_WINDOW_QUOTE_COVERAGE')
@@ -1041,7 +1058,7 @@ def main(argv=None):
     parser.add_argument('--pool-protocol', help='select a pinned public pool by protocol on this chain')
     parser.add_argument('--commits', type=int, default=3, help='minimum consecutive commits after the baseline')
     parser.add_argument('--require-swaps', action='store_true',
-                        help='require public RPC logs matching the pinned Ethereum or BSC V2 pool')
+                        help='require public RPC logs matching the pinned Ethereum V2 or BSC Pancake pool')
     parser.add_argument('--window-timeout', type=int, default=120, help='seconds to observe the owner after startup')
     parser.add_argument('--max-finalized-age-seconds', type=int,
                         help='override the development baseline age limit for this finalized capture and replay')
@@ -1082,7 +1099,7 @@ def main(argv=None):
         target = dict(target, public_pool_probe=alternative)
     quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
     if args.quote_binary is not None and (args.replay_directory is not None or
-            quote_scope not in V2_SWAP_WITNESSES and
+            quote_scope not in SWAP_WITNESSES and
             not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
         parser.error('--quote-binary requires a live capture of a pinned V2 or V3 pool')
     if args.quoter_rpc_urls is not None and (quote_scope != ('evm:56', 'pancake-v3')
@@ -1096,10 +1113,10 @@ def main(argv=None):
             parser.error('--parlia-headers and --parlia-anchor require a retained BSC replay and a 32-byte epoch hash')
         parlia = args.parlia_headers.resolve(), args.parlia_anchor
     if args.require_swaps:
-        if (target['chain_key'], target['public_pool_probe']['protocol']) not in V2_SWAP_WITNESSES:
-            parser.error('--require-swaps requires the pinned Ethereum or BSC V2 pool')
-        if args.commits > MAX_V2_SWAP_WINDOW_BLOCKS:
-            parser.error(f'--require-swaps supports at most {MAX_V2_SWAP_WINDOW_BLOCKS} commits')
+        if (target['chain_key'], target['public_pool_probe']['protocol']) not in SWAP_WITNESSES:
+            parser.error('--require-swaps requires a pinned Ethereum V2 or BSC Pancake pool')
+        if args.commits > MAX_SWAP_WINDOW_BLOCKS:
+            parser.error(f'--require-swaps supports at most {MAX_SWAP_WINDOW_BLOCKS} commits')
     try:
         if args.replay_directory is not None:
             if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
@@ -1170,7 +1187,7 @@ def main(argv=None):
                 verify_pool_witness(target, chain, last_check, last_records)
                 online['pool_witness_records'] = [first_records, last_records]
             if args.require_swaps:
-                online['swap_witness'], online['swap_witness_observations'] = witness_v2_swaps(target, records)
+                online['swap_witness'], online['swap_witness_observations'] = witness_swaps(target, records)
             ancestry = None
             try:
                 if successor is not None:

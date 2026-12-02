@@ -14,11 +14,12 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from current_v2_evidence import provider_id, sha
 from public_evm_window import (AVALANCHE_RECEIPT_WITNESS, BASE_STATE_WITNESS, BSC_STATE_WITNESS, BSC_SWAP_WITNESS,
-                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, V2_SWAP_TOPIC, FinalizedObservations,
+                               ETHEREUM_SWAP_WITNESS, ROOT, OP_STATE_WITNESS, PANCAKE_V3_SWAP_TOPIC, V2_SWAP_TOPIC,
+                               FinalizedObservations,
                                NumberedArchiveRPC, avalanche_node_rpc, capture, capture_finalized_ancestry, capture_time_key,
                                check_window_pool, config_for,
                                main, replay_report, replay_v3_quoter, state_witness, v3_quote_amounts, verify_journal,
-                               verify_pool_witness, verify_quotes, verify_replay, witness_v2_swaps)
+                               verify_pool_witness, verify_quotes, verify_replay, verify_swap_witness, witness_swaps)
 
 
 def encoded(value):
@@ -36,6 +37,34 @@ def snapshot(ref, sequence):
 
 
 class PublicWindow(unittest.TestCase):
+    def test_pancake_v3_swap_witness_checks_signed_deltas_and_fee_words(self):
+        pool, token0, token1 = ('0x' + digit * 40 for digit in ('a', 'b', 'c'))
+        probe = dict(pool=pool, token0=token0, token1=token1, protocol='pancake-v3')
+        target = dict(chain_key='evm:56', public_pool_probe=probe)
+        initial, traded, last = [block(height) for height in range(20, 23)]
+        swap = dict(event_id=f"evm:56/{traded['hash']}/1/2", tx_hash='0x' + 'd' * 64, tx_index=1, log_index=2,
+                    pool_id=pool, token0=token0, token1=token1, amount0_in='0', amount1_in='13',
+                    amount0_out='8', amount1_out='0')
+        records = [dict(reference=dict(block=initial))]
+        for ref, facts in ((traded, [swap]), (last, [])):
+            records.append(dict(reference=dict(block=ref), normalized_facts=dict(
+                schema_version=1, decoder_version='bsc-pancake-swaps/1', blocks=[dict(block=ref, swaps=facts)])))
+
+        def header(ref):
+            return dict(number=hex(ref['number_or_slot']), hash=ref['hash'], parentHash=ref['parent_hash'],
+                        timestamp=hex(ref['timestamp_ms'] // 1000))
+
+        words = [2**256 - 8, 13, 2**96, 1, 2**256 - 1, 0, 2]
+        log = dict(address=pool, removed=False, topics=[PANCAKE_V3_SWAP_TOPIC, '0x' + '0' * 64, '0x' + '0' * 64],
+                   transactionHash=swap['tx_hash'], blockHash=traded['hash'], blockNumber='0x15',
+                   transactionIndex='0x1', logIndex='0x2', data='0x' + ''.join(f'{word:064x}' for word in words))
+        observed = dict(rpc=BSC_SWAP_WITNESS, logs=[log], chain_id='0x38', first_block=header(initial), last_block=header(last))
+        self.assertEqual(verify_swap_witness(target, records, observed)['first_swap'], swap)
+        words[6] = 2**128
+        log['data'] = '0x' + ''.join(f'{word:064x}' for word in words)
+        with self.assertRaisesRegex(ValueError, 'PANCAKE_V3_SWAP_WITNESS_ABI'):
+            verify_swap_witness(target, records, observed)
+
     def test_avalanche_node_mode_uses_bootstrapped_mainnet_node_with_independent_witness(self):
         base = 'http://127.0.0.1:9650'
         node = base + '/ext/bc/C/rpc'
@@ -881,24 +910,24 @@ class PublicWindow(unittest.TestCase):
                         timestamp=hex(ref['timestamp_ms']//1000))
 
         with patch('public_evm_window.rpc', side_effect=read_witness):
-            observed, observations = witness_v2_swaps(target, records)
+            observed, observations = witness_swaps(target, records)
             observations = copy.deepcopy(observations)
             self.assertEqual((observed['count'], observed['first_swap']), (1, swap))
             replies[:] = [dict(reply, blockHash=last['hash'])]
             with self.assertRaisesRegex(ValueError, 'WITNESS_LOG_IDENTITY'):
-                witness_v2_swaps(target, records)
+                witness_swaps(target, records)
             replies[:] = [reply, reply]
             with self.assertRaisesRegex(ValueError, 'WITNESS_LOG_IDENTITY'):
-                witness_v2_swaps(target, records)
+                witness_swaps(target, records)
             replies[:] = [reply]
             broken = copy.deepcopy(records)
             broken[1]['normalized_facts']['blocks'][0]['swaps'][0]['amount1_out'] = '18'
             with self.assertRaisesRegex(ValueError, 'WITNESS_FACTS'):
-                witness_v2_swaps(target, broken)
+                witness_swaps(target, broken)
             broken = copy.deepcopy(records)
             broken[1]['normalized_facts']['decoder_version'] = 'uniswap-v2/1'
             with self.assertRaisesRegex(ValueError, 'WITNESS_FACTS'):
-                witness_v2_swaps(target, broken)
+                witness_swaps(target, broken)
 
         online = dict(first=records[0], last=records[-1], records=records, pool_checks=[],
                       swap_witness=observed, swap_witness_observations=observations)

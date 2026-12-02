@@ -53,12 +53,14 @@ impl FactBatch {
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let native_bnb = self.decoder_version == "evm-v2-swap/2" && tip.chain_key == "evm:56";
+        let pancake_v3 = self.decoder_version == "bsc-pancake-swaps/1" && tip.chain_key == "evm:56";
         let native_ethereum =
             self.decoder_version == "ethereum-uniswap-v2-swap/1" && tip.chain_key == "evm:1";
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
         if self.schema_version != 1
             || (self.decoder_version != "uniswap-v2/1"
                 && !native_bnb
+                && !pancake_v3
                 && !native_ethereum
                 && !settlement)
             || self.blocks.len() + self.reverted_blocks.len() > 100000
@@ -79,12 +81,22 @@ impl FactBatch {
         let pancake_scope = |pool: &Pool| {
             pool.protocol == "pancake-v2" && pool.chain_key == "evm:56" && pool.v2.is_some()
         };
+        let pancake_v3_scope = |pool: &Pool| {
+            pool.chain_key == "evm:56"
+                && match pool.protocol.as_str() {
+                    "pancake-v3" => pool.v3.is_some(),
+                    crate::pancake_lm::PROFILE => pool.pancake_lm.is_some(),
+                    crate::pancake_bsc_lm::PROFILE => pool.pancake_bsc_lm.is_some(),
+                    _ => false,
+                }
+        };
         let ethereum_scope = |pool: &Pool| {
             pool.protocol == crate::v2_swap::PROFILE
                 && pool.chain_key == "evm:1"
                 && pool.v2.as_ref().is_some_and(|state| state.swap.is_some())
         };
         if (native_bnb && !pools.iter().any(pancake_scope))
+            || (pancake_v3 && !pools.iter().any(pancake_v3_scope))
             || (native_ethereum && !pools.iter().any(ethereum_scope))
         {
             return Err(err("FACT_POOL_SCOPE"));
@@ -132,7 +144,8 @@ impl FactBatch {
                     && pool.chain_key == "evm:43114"
                     && pool.v3.is_some();
                 let supported_pool = pool.protocol == "uniswap-v2"
-                    || (native_bnb && pancake_scope(pool))
+                    || ((native_bnb || pancake_v3) && pancake_scope(pool))
+                    || (pancake_v3 && pancake_v3_scope(pool))
                     || (native_ethereum && ethereum_scope(pool))
                     || settlement_pool;
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {

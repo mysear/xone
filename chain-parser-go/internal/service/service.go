@@ -732,7 +732,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return e
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-			NormalizedFacts: evm.V2JournalFacts(ch, next.Pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)}
+			NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)}
 		gate := s.runtimeScopeGate(ctx, selection, next)
 		var applyError error
 		if w := s.session(ch.Key); w != nil {
