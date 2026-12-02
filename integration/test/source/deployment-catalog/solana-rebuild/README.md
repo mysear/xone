@@ -72,6 +72,20 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 `--source-evidence-bin` 在报价验收结束后停止 Parser，再使用同一状态目录离线回放每个已验收快照的原始 RPC 读取。工具逐项比较完整区块引用和池状态；开启切换时也核对 WAL 记录的主备来源。结果的 `source_wal` 列出每次发布对应的读取序号、来源摘要和快照摘要。
 
+### 主网 finalized 交易补扫
+
+为 `live-quote` 加上 `--history-pages 2`，常规 Parser 会在临时状态目录中启动历史 worker，并把已提交的页归档至本地 HTTP 对象服务。命令从首次在线报价后的 finalized 水位开始测量，记录新增槽位、连续历史覆盖、剩余缺口、归档页数、实际 worker 时间份额与用时。待补范围出现后和观测结束时，常规 Router 各验证双向 ExactIn、ExactOut。
+
+```sh
+python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py live-quote \
+  --endpoint https://docs-demo.solana-mainnet.quiknode.pro/ \
+  --fallback-endpoint https://api.mainnet-beta.solana.com \
+  --witness-endpoint https://solana-rpc.publicnode.com \
+  --cross-dex orca --history-pages 2
+```
+
+复验需要已编译的 Parser 和 Router。独立 RPC 核对创世哈希、归档页的 finalized 锚点、产出槽位及每个槽位的有序主签名。报告同时核对 Parser 的归档回执与原始页和清单的 SHA-256。命令可验证 1 至 8 个连续归档页。达到测量期限或在线状态被撤回时，输出已验证的部分和剩余缺口，退出码为 1。退出时删除本次状态与对象。测量范围是这次观察窗口的 finalized 交易与元数据。原生历史 Bank 和长时间容量验收另行进行。
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行

@@ -27,7 +27,7 @@ MEMO='MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'
 CLOCK='SysvarC1ock11111111111111111111111111111111'
 WSOL='So11111111111111111111111111111111111111112'
 GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
-READ_METHODS={'getMultipleAccounts','getBlock','getBlockTime','getGenesisHash','minimumLedgerSlot','getFirstAvailableBlock'}
+READ_METHODS={'getMultipleAccounts','getBlock','getBlocks','getBlockTime','getGenesisHash','minimumLedgerSlot','getFirstAvailableBlock'}
 DEPS=ROOT/'integration/artifacts/local/r01-solana-rebuild/python'
 CATALOG = BASE / 'catalog.json'
 

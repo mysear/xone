@@ -1,0 +1,211 @@
+"""Bounded live acceptance for archived Solana finalized transaction pages."""
+import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import re
+import threading
+
+from r01_public_catalog_solana_bank import rpc_read
+from r01_public_catalog_solana_rebuild import digest, require
+
+PAGE_BYTES = 16 << 20
+MANIFEST_BYTES = 4096
+ARCHIVE_BYTES = 256 << 20
+ARCHIVE_PATH = re.compile(r'/solana-history/v1/([0-9a-f]{64})/(page|manifest)\.json')
+
+
+@contextmanager
+def serve_archive(root, token):
+    lock = threading.Lock()
+    stored_bytes = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def object_path(self):
+            if self.headers.get('Authorization') != 'Bearer ' + token:
+                self.send_error(401)
+                return None
+            match = ARCHIVE_PATH.fullmatch(self.path)
+            if match is None:
+                self.send_error(404)
+                return None
+            return root / match[1] / (match[2] + '.json')
+
+        def do_GET(self):
+            path = self.object_path()
+            if path is None:
+                return
+            with lock:
+                data = path.read_bytes() if path.is_file() else None
+            if data is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def do_PUT(self):
+            nonlocal stored_bytes
+            path = self.object_path()
+            if path is None:
+                return
+            if self.headers.get('If-None-Match') != '*':
+                self.send_error(428)
+                return
+            limit = PAGE_BYTES if path.name == 'page.json' else MANIFEST_BYTES
+            length = self.headers.get('Content-Length', '')
+            if not length.isascii() or not length.isdecimal() or len(length) > 8:
+                self.send_error(400)
+                return
+            length = int(length)
+            if not 0 < length <= limit:
+                self.send_error(413)
+                return
+            data = self.rfile.read(length)
+            if len(data) != length or (path.name == 'page.json' and digest(data) != path.parent.name):
+                self.send_error(400)
+                return
+            with lock:
+                if path.exists():
+                    self.send_error(412)
+                    return
+                if stored_bytes + length > ARCHIVE_BYTES:
+                    self.send_error(507)
+                    return
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged = path.with_suffix('.tmp')
+                with staged.open('xb') as output:
+                    output.write(data)
+                    output.flush()
+                    os.fsync(output.fileno())
+                staged.replace(path)
+                stored_bytes += length
+            self.send_response(201)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def rpc_result(reply):
+    require(isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
+            and type(reply.get('id')) is int and reply['id'] == 1
+            and reply.get('error') is None and reply.get('result') is not None,
+            'live-history-rpc-reply')
+    return reply['result']
+
+
+def witness_page(page, endpoint):
+    def read(method, params):
+        return rpc_result(rpc_read(endpoint, method, params)['response'])
+
+    def identity(block):
+        return block['blockhash'], block['parentSlot'], block['previousBlockhash']
+
+    def block_params(slot, details):
+        return [slot, {'encoding': 'json', 'transactionDetails': details, 'rewards': False,
+                       'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
+
+    head = page['head']
+    bound = read('getBlock', block_params(head['slot'], 'none'))
+    require(bound['blockhash'] == head['hash'] and bound['previousBlockhash'] == head['parent_hash']
+            and bound['blockTime'] * 1000 == head['timestamp_ms'], 'live-history-witness-head')
+    listed = read('getBlocks', [page['from'], page['to'], {'commitment': 'finalized'}])
+    produced = page['produced']
+    require(listed == [entry['slot'] for entry in produced], 'live-history-witness-enumeration')
+    receipts = {}
+    for receipt in page['raw']:
+        if receipt['method'] != 'getBlock':
+            continue
+        slot, options = receipt['params']
+        details = options['transactionDetails']
+        if details not in ('full', 'signatures'):
+            continue
+        key = (slot, details)
+        require(key not in receipts and options['commitment'] == 'finalized',
+                'live-history-duplicate-or-unfinalized-receipt')
+        receipts[key] = rpc_result(json.loads(base64.b64decode(receipt['response'], validate=True)))
+    require(set(receipts) == {(slot, detail) for slot in listed for detail in ('full', 'signatures')},
+            'live-history-receipt-coverage')
+    evidence = []
+    for entry in produced:
+        slot = entry['slot']
+        full = receipts[slot, 'full']
+        signatures = receipts[slot, 'signatures']
+        witness = read('getBlock', block_params(slot, 'signatures'))
+        require(identity(full) == identity(signatures) == identity(witness)
+                == (entry['hash'], entry['parent_slot'], entry['parent_hash']),
+                'live-history-witness-block')
+        primary = [tx['transaction']['signatures'][0] for tx in full['transactions']]
+        require(primary == signatures['signatures'] == witness['signatures']
+                and len(primary) == len(set(primary)), 'live-history-witness-signatures')
+        evidence.append({'slot': slot, 'hash': entry['hash'], 'transactions': len(primary)})
+    return evidence
+
+
+def archive_prefix(root, queue, start, count):
+    manifests = {}
+    for path in root.glob('*/manifest.json'):
+        raw = path.read_bytes()
+        manifest = json.loads(raw)
+        if manifest['dataset'] == queue['dataset'] and manifest['canonical_revision'] == queue['canonical_revision']:
+            require(manifest['from'] not in manifests, 'live-history-archive-duplicate')
+            manifests[manifest['from']] = (path, raw, manifest)
+    prefix = []
+    cursor = start
+    for _ in range(count):
+        if cursor not in manifests:
+            break
+        record = manifests[cursor]
+        manifest = record[2]
+        end = manifest['to']
+        require(cursor <= end < cursor + queue['limits']['page_slots'], 'live-history-archive-width')
+        prefix.append(record)
+        cursor = end + 1
+    return prefix
+
+
+def verify_archived_pages(root, archive_url, receipt_for, queue, start, count, endpoint):
+    genesis = rpc_result(rpc_read(endpoint, 'getGenesisHash', [])['response'])
+    require(genesis == queue['dataset']['genesis_hash'], 'live-history-witness-genesis')
+    prefix = archive_prefix(root, queue, start, count)
+    require(len(prefix) == count, 'live-history-archive-gap')
+    pages = []
+    for path, manifest_raw, manifest in prefix:
+        first, end = manifest['from'], manifest['to']
+        receipt = receipt_for(first, end)
+        page_raw = path.with_name('page.json').read_bytes()
+        page_sha = digest(page_raw)
+        archive = f'{archive_url}/solana-history/v1/{page_sha}'
+        require(isinstance(receipt, dict) and receipt['manifest'] == manifest and manifest['version'] == 1
+                and manifest['page_sha256'] == page_sha == path.parent.name
+                and manifest['page_bytes'] == len(page_raw)
+                and receipt['manifest_sha256'] == digest(manifest_raw)
+                and receipt['page_url'] == archive + '/page.json'
+                and receipt['manifest_url'] == archive + '/manifest.json', 'live-history-archive-receipt')
+        page = json.loads(page_raw)
+        require(page['from'] == first and page['to'] == end and page['dataset'] == queue['dataset']
+                and page['canonical_revision'] == queue['canonical_revision']
+                and page['historical_accounts_complete'] is False
+                and page['verification'] == 'PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2',
+                'live-history-archive-page')
+        pages.append({'from': first, 'to': end, 'bytes': len(page_raw), 'sha256': page_sha,
+                      'rpc_source_fingerprint': page['rpc_source_fingerprint'],
+                      'produced': witness_page(page, endpoint)})
+    return pages

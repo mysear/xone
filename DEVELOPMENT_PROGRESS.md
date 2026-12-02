@@ -7031,6 +7031,14 @@ PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–4765605
 
 常规 Parser 回归覆盖后续完整视图和主签名视图报错、空结果、错误请求 ID，以及首槽超时和首槽主签名视图报错后的同次领取切换。先前写入的回归复现了旧版零覆盖与内部截止后未切换。PublicNode 与 QuickNode 分别对超出 finalized 水位的槽位 `999999999` 返回 HTTP 200 及 `-32004`。两家同时复核了真实槽位 `476473874` 的区块哈希与 207 笔有序主签名，其签名数组摘要为 `10d2e4eac7351c8e271abd1b11af3a07f6467689d4d372bc127661f05d89437d`。主网持续吞吐与原生历史 Bank 仍待验收。 [常规 Parser 回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
 
+## Solana 主网历史补扫与在线报价并行复验（2026-12-02，P0-1）
+
+常规 Parser 与 Router 的主网复验新增 `live-quote --history-pages`。从首次报价后的 finalized 锚点测量水位、有效连续覆盖、待补游标和归档进度。只有从起始槽位连续、已取得 Parser 持久化回执的归档页才计入验收。独立 RPC 核对创世哈希、归档页锚点与区间枚举、每个产出块的父块和有序主签名。达到期限时保留已核实的部分报告，退出码为 1。 [主网复验命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 `476610576–476610577`、`476610578` 连续两页归档并读回，合计 13,166,706 字节和 1,552 笔交易。在线 finalized 水位观测至 `476610881`，历史下一游标为 `476610579`，仍待补 302 槽。实测 worker 时间份额为 15%。在此窗口，覆盖推进为每秒 0.038 槽，观测水位推进为每秒 3.906 槽，期间出现 HTTP 429。常规 Router 在槽位 `476610576`、`476610604` 和 `476610881` 各通过 Raydium CPMM 与 Orca 双向两跳 ExactIn、ExactOut 及一跳拒绝。另一次以 PublicNode 为主源的试跑在初始快照阶段返回 `RPC_HTTP_STATUS`。持续补扫容量门槛和原生历史 Bank 仍待完成。 [采集入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [独立验证](integration/tools/acceptance/solana_finalized_history.py)
+
+配置 QuickNode 与 Solana 官方备用 RPC 的 142.804 秒复验，通过来源摘要确认两页均由官方 RPC 提供，PublicNode 独立验证。连续覆盖 `476612159–476612160`，归档共 6,397,304 字节、780 笔交易，下一游标为 `476612161`。在线水位到达 `476612759`，仍缺 598 槽。期间观测到 429 和来源期限，前、中、后各通过四份双向两跳报价。验收脚本普通和优化模式各 44 项通过、2 项跳过；公开源快照检查另 21 项通过。 [主备运行入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
 ## Solana 历史前缀的后继块并发复核（2026-12-02，P0-1）
 
 缩页时根据原枚举中的首个未读槽位，同时请求精确枚举、后继槽位查询和该槽位的块头。重新查询必须返回同一个槽位，块头仍须链接到已读前缀。关闭锚点继续在全部边界回执收到后检查。字节和期限预算保持原配置，归档保留原回执格式和顺序。

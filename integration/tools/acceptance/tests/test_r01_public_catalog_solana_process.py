@@ -19,6 +19,7 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import r01_public_catalog_solana_process as process
 import r01_public_catalog_solana_bank as bank
+import solana_finalized_history as history
 from r01_public_catalog_solana_rebuild import VerificationError
 from test_r01_public_catalog_solana_bank import RECAPTURE, RecapturedBankTests
 
@@ -97,6 +98,138 @@ class LiveWALReplayTests(unittest.TestCase):
                 with (patch.object(process.subprocess, 'run', return_value=self.output(changed)),
                       self.assertRaisesRegex(VerificationError, f'live-rpc-source-replay-{reason}')):
                     process.replay_live_source_wal('source-evidence-rust', 'config.json', [(expected, endpoint)])
+
+
+class LiveHistoryTests(unittest.TestCase):
+    def test_history_deadline_reports_verified_partial_progress_without_passing(self):
+        def online(slot):
+            return {'snapshot': {'block': {'number_or_slot': slot}, 'writer_epoch': 1, 'canonical_epoch': 1}}
+
+        initial, during, later = (online(slot) for slot in (100, 103, 105))
+        initial_queue = dict(enabled=True, history_independent=True, historical_accounts_complete=False,
+                             revoked=False, dataset={'genesis_hash': process.GENESIS}, dataset_hash='dataset',
+                             canonical_revision=1, records=0, head={'slot': 100})
+        partial_queue = dict(initial_queue, records=1, archived_records=1, head={'slot': 105},
+                             jobs=[{'next': 101}], covered_ranges=[{'from': 100, 'to': 100}],
+                             source_status='PUBLIC_FINALIZED_TRANSACTIONS_ONLY', last_error='')
+        opening = dict(archive_enabled=True, queue=initial_queue, runtime_error='', archive_error='')
+        for revoked in (False, True):
+            with self.subTest(revoked=revoked):
+                observed = dict(opening, queue=dict(partial_queue, revoked=revoked), max_worker_share=0.15)
+                responses = [{'http_status': 200, 'body': body} for body in (opening, observed, {'manifest': {}})]
+                with (
+                    patch.object(process, 'read_http', side_effect=responses),
+                    patch.object(process, 'archive_prefix', return_value=[(None, b'', {'from': 100, 'to': 100})]),
+                    patch.object(process, 'verify_archived_pages', return_value=[{'from': 100, 'to': 100}]) as verify,
+                    patch.object(process.time, 'monotonic', side_effect=[0, 0, 180, 180, 180, 180]),
+                ):
+                    latest, report = process.observe_live_history(
+                        'parser', 'token', initial, MagicMock(side_effect=[during, later]),
+                        Path('/archive'), 'archive', 2, 'witness',
+                    )
+                self.assertEqual(latest, during if revoked else later)
+                self.assertFalse(report['passed'])
+                self.assertEqual(report['missing_slots'], 4)
+                self.assertEqual(report['covered_slots'], 1)
+                self.assertEqual(report['quote_error'], 'live-history-online-revoked' if revoked else None)
+                self.assertEqual(verify.call_args.args[-2], 1)
+
+    def test_archive_requires_conditional_authenticated_writes_with_the_exact_page_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with history.serve_archive(Path(directory), 'archive-key') as endpoint:
+                address = urlsplit(endpoint)
+                data = b'{"page":"raw"}'
+                digest = hashlib.sha256(data).hexdigest()
+                path = f'/solana-history/v1/{digest}/page.json'
+
+                def exchange(method, body=None, **headers):
+                    conn = HTTPConnection(address.hostname, address.port, timeout=3)
+                    try:
+                        conn.request(method, path, body=body, headers=headers)
+                        reply = conn.getresponse()
+                        return reply.status, reply.read()
+                    finally:
+                        conn.close()
+
+                auth = {'Authorization': 'Bearer archive-key'}
+                conditional = {**auth, 'If-None-Match': '*'}
+                self.assertEqual(exchange('PUT', data)[0], 401)
+                self.assertEqual(exchange('PUT', data, **auth)[0], 428)
+                self.assertEqual(exchange('PUT', b'different', **conditional)[0], 400)
+                self.assertEqual(exchange('PUT', data, **conditional)[0], 201)
+                self.assertEqual(exchange('PUT', data, **conditional)[0], 412)
+                self.assertEqual(exchange('GET', **auth), (200, data))
+
+    def test_independent_witness_binds_slots_block_identity_and_signature_order(self):
+        block = {'blockhash': 'block', 'previousBlockhash': 'parent', 'parentSlot': 98}
+        head = {'blockhash': 'head', 'previousBlockhash': 'block', 'parentSlot': 100, 'blockTime': 3}
+        signatures = ['signature1', 'signature2']
+        responses = [
+            ('full', dict(block, transactions=[{'transaction': {'signatures': [value]}} for value in signatures])),
+            ('signatures', dict(block, signatures=signatures)),
+        ]
+
+        def envelope(result):
+            return dict(jsonrpc='2.0', id=1, result=result)
+
+        page = {'from': 99, 'to': 101, 'head': {'slot': 102, 'hash': 'head', 'parent_hash': 'block',
+                                              'timestamp_ms': 3000},
+                'produced': [{'slot': 100, 'hash': 'block', 'parent_slot': 98, 'parent_hash': 'parent'}],
+                'raw': [{'method': 'getBlock', 'params': [100, {'transactionDetails': mode,
+                                                               'commitment': 'finalized'}],
+                         'response': base64.b64encode(json.dumps(envelope(result)).encode()).decode()}
+                        for mode, result in responses]}
+        expected = [{'slot': 100, 'hash': 'block', 'transactions': 2}]
+        for listing, witnessed, error in (
+                ([100], dict(block, signatures=signatures), None),
+                ([99, 100], dict(block, signatures=signatures), 'enumeration'),
+                ([100], dict(block, signatures=list(reversed(signatures))), 'signatures'),
+                ([100], dict(block, signatures=signatures, parentSlot=97), 'block')):
+            with self.subTest(error=error):
+                replies = [{'response': envelope(value)} for value in (head, listing, witnessed)]
+                with patch.object(history, 'rpc_read', side_effect=replies):
+                    if error is None:
+                        self.assertEqual(history.witness_page(page, 'witness'), expected)
+                    else:
+                        with self.assertRaisesRegex(VerificationError, 'live-history-witness-' + error):
+                            history.witness_page(page, 'witness')
+
+    def test_archive_receipt_is_bound_to_the_stored_manifest_and_page(self):
+        dataset = {'genesis_hash': 'genesis'}
+        page = dict(dataset=dataset, canonical_revision=1, historical_accounts_complete=False,
+                    rpc_source_fingerprint='source-a',
+                    verification='PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2',
+                    **{'from': 100, 'to': 101})
+        data = json.dumps(page).encode()
+        page_sha = hashlib.sha256(data).hexdigest()
+        manifest = dict(dataset=dataset, version=1, canonical_revision=1, page_bytes=len(data),
+                        page_sha256=page_sha, **{'from': 100, 'to': 101})
+        manifest_data = json.dumps(manifest).encode()
+        origin = 'http://127.0.0.1:18000'
+        archive = f'{origin}/solana-history/v1/{page_sha}'
+        receipt = dict(manifest=manifest, manifest_sha256=hashlib.sha256(manifest_data).hexdigest(),
+                       page_url=archive + '/page.json', manifest_url=archive + '/manifest.json')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            objects = root / page_sha
+            objects.mkdir()
+            (objects / 'page.json').write_bytes(data)
+            (objects / 'manifest.json').write_bytes(manifest_data)
+            queue = dict(dataset=dataset, canonical_revision=1, limits={'page_slots': 128})
+            later = root / ('0' * 64)
+            later.mkdir()
+            (later / 'manifest.json').write_text(json.dumps(dict(manifest, **{'from': 103, 'to': 104})))
+            self.assertEqual(len(history.archive_prefix(root, queue, 100, 2)), 1)
+            with (patch.object(history, 'rpc_read', return_value={
+                    'response': {'jsonrpc': '2.0', 'id': 1, 'result': 'genesis'}}),
+                  patch.object(history, 'witness_page', return_value=[])):
+                verified = history.verify_archived_pages(root, origin, lambda *_: receipt, queue, 100, 1, 'witness')
+                self.assertEqual(verified[0]['sha256'], page_sha)
+                page['rpc_source_fingerprint'] = 'source-b'
+                # A changed page must fail even if the receipt still carries the old digest.
+                (objects / 'page.json').write_bytes(json.dumps(page).encode())
+                with self.assertRaisesRegex(VerificationError, 'live-history-archive-receipt'):
+                    history.verify_archived_pages(root, origin, lambda *_: receipt, queue, 100, 1, 'witness')
 
 
 class ArchivedLiveInputTests(unittest.TestCase):

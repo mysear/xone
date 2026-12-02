@@ -30,6 +30,7 @@ import urllib.request
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
 from r01_public_catalog_solana_bank import CATALOG, parse_pool, rpc_read, run_native
+from solana_finalized_history import archive_prefix, serve_archive, verify_archived_pages
 
 CLMM_WINDOWS=('full-captured','nearest-three')
 CHAIN='solana:mainnet-beta'
@@ -673,7 +674,8 @@ def live_block_witness(snapshot, endpoint):
 @contextmanager
 def live_rpc_switch(endpoint, enabled):
     rejected = threading.Event()
-    methods = {'getGenesisHash', 'getMultipleAccounts', 'getBlock', 'getSlot'}
+    methods = {'getGenesisHash', 'getMultipleAccounts', 'getBlock', 'getSlot',
+               'getBlocks', 'getBlocksWithLimit', 'getFirstAvailableBlock'}
     response_limit = 64 * 1024 * 1024
 
     class Handler(BaseHTTPRequestHandler):
@@ -771,13 +773,121 @@ def replay_live_source_wal(binary, config, publications):
     return list(reversed(verified))
 
 
+def observe_live_history(parser_url, token, initial, qualified, archive_root, archive_url,
+                         minimum_pages, witness_endpoint):
+    path = f'{parser_url}/internal/chains/{CHAIN}'
+
+    def history_read(suffix, *, allow_missing=False):
+        deadline = time.monotonic() + 10
+        while True:
+            response = read_http(path + suffix, token)
+            body = response.get('body') or {}
+            busy = (body.get('error') == 'HISTORY_OWNER_BUSY'
+                    or (body.get('queue') is None and body.get('runtime_error') == 'HISTORY_OWNER_BUSY'))
+            if not busy:
+                if (allow_missing and response['http_status'] == 404
+                        and body.get('error') == 'HISTORY_ARCHIVE_NOT_FOUND'):
+                    return None
+                require(response['http_status'] == 200, f'live-history-read:{suffix}:{body.get("error")}')
+                return body
+            require(time.monotonic() < deadline, 'live-history-owner-busy-deadline')
+            time.sleep(0.1)
+
+    def status():
+        runtime = history_read('/history-status')
+        queue = runtime['queue']
+        require(queue is not None and runtime['archive_enabled'] and queue['enabled'] and queue['history_independent']
+                and queue['historical_accounts_complete'] is False,
+                f'live-history-queue-ineligible:{runtime["runtime_error"]}')
+        return runtime, queue
+
+    def receipt_for(queue, first, last):
+        suffix = f'{queue["dataset_hash"]}/{queue["canonical_revision"]}/{first}/{last}'
+        return history_read(f'/history-archive/{suffix}', allow_missing=True)
+
+    initial_ref = initial['snapshot']
+    start = initial_ref['block']['number_or_slot']
+    _, opening = status()
+    require(not opening['revoked'] and opening['records'] == 0 and opening['head']['slot'] == start
+            and opening['dataset']['genesis_hash'] == GENESIS, 'live-history-opening-anchor')
+    started = time.monotonic()
+    during = qualified(after=initial_ref)
+    require(during['snapshot']['writer_epoch'] == initial_ref['writer_epoch']
+            and during['snapshot']['canonical_epoch'] == initial_ref['canonical_epoch'],
+            'live-history-online-fence')
+    observations = []
+    deadline = started + 180
+    while True:
+        runtime, queue = status()
+        require(queue['dataset_hash'] == opening['dataset_hash']
+                and queue['canonical_revision'] == opening['canonical_revision'], 'live-history-queue-fence')
+        head = queue['head']['slot']
+        cursors = [job['next'] for job in queue['jobs'] if job['next'] is not None]
+        next_slot = min(cursors, default=head)
+        prefix = archive_prefix(archive_root, queue, start, minimum_pages)
+        archived_prefix = 0
+        for _, _, manifest in prefix[:queue['archived_records']]:
+            if receipt_for(queue, manifest['from'], manifest['to']) is None:
+                break
+            archived_prefix += 1
+        elapsed = time.monotonic() - started
+        sample = {'head': head, 'next_slot': next_slot, 'pages': queue['records'],
+                  'archived_pages': queue['archived_records'], 'source_status': queue['source_status'],
+                  'archived_prefix_pages': archived_prefix,
+                  'online_revoked': queue['revoked'],
+                  'last_error': queue['last_error'], 'archive_error': runtime['archive_error']}
+        if not observations or sample != {k: observations[-1][k] for k in sample}:
+            observations.append(dict(sample, elapsed_seconds=round(elapsed, 3)))
+        if queue['revoked'] or archived_prefix >= minimum_pages or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    later = None
+    quote_error = 'live-history-online-revoked' if queue['revoked'] else None
+    if quote_error is None:
+        try:
+            later = qualified()
+        except VerificationError as error:
+            quote_error = str(error)
+        if later is not None:
+            require(later['snapshot']['block']['number_or_slot'] >= during['snapshot']['block']['number_or_slot']
+                    and later['snapshot']['writer_epoch'] == initial_ref['writer_epoch']
+                    and later['snapshot']['canonical_epoch'] == initial_ref['canonical_epoch'],
+                    'live-history-online-fence')
+
+    ranges = queue['covered_ranges']
+    prefix_slots = ranges[0]['to'] - start + 1 if ranges and ranges[0]['from'] == start else 0
+    covered = sum(row['to'] - row['from'] + 1 for row in ranges)
+    pages = []
+    if archived_prefix:
+        pages = verify_archived_pages(archive_root, archive_url, lambda a, b: receipt_for(queue, a, b),
+                                      queue, start, archived_prefix, witness_endpoint)
+    require(head > start and 0 <= prefix_slots <= covered <= head - start
+            and (not pages or pages[-1]['to'] < next_slot and pages[-1]['to'] < start + prefix_slots),
+            'live-history-receipts-outside-covered-prefix')
+    return later or during, {'passed': archived_prefix == minimum_pages and quote_error is None,
+                   'requested_pages': minimum_pages, 'quote_error': quote_error,
+                   'from': start, 'finalized_head': head, 'next_slot': next_slot,
+                   'missing_slots': head - start - covered, 'covered_slots': covered,
+                   'prefix_slots': prefix_slots,
+                   'elapsed_seconds': round(elapsed, 3), 'worker_share': runtime['max_worker_share'],
+                   'finalized_slots_per_second': round((head - start) / elapsed, 3),
+                   'covered_slots_per_second': round(covered / elapsed, 3),
+                   'observations': observations, 'verified_pages': pages,
+                   'quotes_after_backlog_created': during, 'quotes_after_archive': later}
+
+
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
-                   fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None):
+                   fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None,
+                   history_pages=0):
     if verify_rpc_failover:
         require(fallback_endpoint and fallback_endpoint.rstrip('/') != endpoint.rstrip('/'),
                 'live-rpc-failover-requires-distinct-endpoints')
+    if history_pages:
+        require(1 <= history_pages <= 8 and witness_endpoint
+                and witness_endpoint.rstrip('/') not in {url.rstrip('/') for url in (endpoint, fallback_endpoint) if url},
+                'live-history-requires-independent-witness')
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
@@ -813,6 +923,14 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         configs['parser']['startup']['max_baseline_age_ms'] = 120000
         configs['parser']['journal']['request_timeout_ms'] = 60000
         configs['parser']['journal']['poll_interval_ms'] = 30000
+        if history_pages:
+            archive_root = root / 'history-objects'
+            archive_url = stack.enter_context(serve_archive(archive_root, token))
+            configs['parser']['history'].update(enabled=True, solana_archive_offload=True)
+            configs['parser']['journal'].update(
+                checkpoint_store={'base_url': archive_url, 'allow_plaintext_development': True},
+                source_auth_tokens={archive_url: token},
+            )
         configs['router']['routing']['max_state_age_ms'] = 120000
         if cross_dex:
             configs['router']['routing']['max_hops'] = 2
@@ -862,7 +980,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                             observed = {'snapshot': snapshot, 'pools': available, 'quotes': quotes}
                             if witness_endpoint:
                                 observed['block_witness'] = live_block_witness(snapshot, witness_endpoint)
-                            if source_evidence_bin is not None:
+                            if source_evidence_bin is not None and (
+                                    not publications or publications[-1][0]['reference'] != snapshot):
                                 source = None
                                 if verify_rpc_failover:
                                     source = primary_url if primary_enabled.is_set() else fallback_url
@@ -891,6 +1010,11 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
 
         result = qualified()
         latest = result
+        if history_pages:
+            latest, result['history_backfill'] = observe_live_history(
+                f'http://127.0.0.1:{parser_port}', token, result, qualified,
+                archive_root, archive_url, history_pages, witness_endpoint,
+            )
         if verify_rpc_failover:
             fallback_rejected.clear()
             primary_enabled.clear()
@@ -964,6 +1088,8 @@ def main():
     refresh.add_argument('--refresh-count', type=int, help='number of finalized RPC refreshes to verify')
     live.set_defaults(refresh_count=0)
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
+    live.add_argument('--history-pages', type=int, choices=range(1, 9), metavar='1..8', default=0,
+                      help='observe finalized history catch-up and independently verify archived pages')
     live.add_argument('--advanced-clmm', action='store_true',
                       help='use the Raydium CLMM profile for rewards, orders and bitmap extension')
     live.add_argument('--account-batch-size', type=int, choices=range(2, 101), metavar='2..100',
@@ -988,6 +1114,8 @@ def main():
             live.error('--advanced-clmm requires Raydium CLMM in the selected scope')
         if args.verify_rpc_failover and not args.fallback_endpoint:
             live.error('--verify-rpc-failover requires --fallback-endpoint')
+        if args.history_pages and not args.witness_endpoint:
+            live.error('--history-pages requires --witness-endpoint')
         if args.source_evidence_bin is not None and not args.source_evidence_bin.is_file():
             live.error('--source-evidence-bin must point to the built source-evidence-rust binary')
         with ExitStack() as stack:
@@ -999,9 +1127,12 @@ def main():
                                     fallback_endpoint=args.fallback_endpoint, verify_rpc_failover=args.verify_rpc_failover,
                                     restart_parser=args.restart_parser,
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check,
+                                    history_pages=args.history_pages,
                                     source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
                                     **bank_inputs)
         print(json.dumps(report, indent=2))
+        if args.history_pages and not report['history_backfill']['passed']:
+            sys.exit(1)
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
     output=args.output.resolve();require(output.is_relative_to(ROOT/'integration/artifacts/local'),'process-output-cache-scope');output.mkdir(parents=True,exist_ok=True)
