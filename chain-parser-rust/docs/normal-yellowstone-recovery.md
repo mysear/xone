@@ -354,6 +354,15 @@ Decoded byte and page limits, request concurrency, timeouts, and Retry-After
 continue to apply. History status exposes `last_work_ms`,
 `last_turn_elapsed_ms`, and `cooldown_ms` for this calculation.
 
+Each configured chain schedules its replay and archive turns independently.
+The runtime divides `history.max_worker_share` equally among the chains.
+It divides the page concurrency budget among the workers in chain-key order,
+with at least one page per chain. The total is the larger of the configured
+page limit and the chain count. The status endpoint reports the chain's
+`chain_worker_share`, effective `parallel_pages`, and last turn metrics.
+Pausing history cancels work for that chain. Workers using the same RPC URL
+observe the same Retry-After cooldown.
+
 The history status reports total, local, and archived page counts, along
 with the dataset hash and any archive error. A local quota counts retained
 pages and the bytes of retained history evidence, including receipts and

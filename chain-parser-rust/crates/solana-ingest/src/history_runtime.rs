@@ -1630,11 +1630,20 @@ struct LastHistoryTurn {
     elapsed_ms: u64,
     cooldown_ms: u64,
     error: String,
+    archive_error: String,
+}
+
+struct HistoryWorker {
+    share: f64,
+    parallel_pages: u8,
+    status: Mutex<LastHistoryTurn>,
+    control: watch::Sender<u64>,
 }
 
 #[derive(Clone, Serialize)]
 pub struct HistoryRuntimeStatus {
     pub max_worker_share: f64,
+    pub chain_worker_share: f64,
     pub solana_dedicated_rpc_pacing: bool,
     pub parallel_pages: u8,
     pub rpc_read_timeout_ms: u64,
@@ -1649,22 +1658,19 @@ pub struct HistoryRuntimeStatus {
 }
 pub struct HistoryRuntime {
     queues: BTreeMap<String, HistoryQueue>,
+    workers: BTreeMap<String, HistoryWorker>,
     sources: BTreeMap<String, Vec<HistorySource>>,
     http: reqwest::Client,
     share: f64,
     dedicated_rpc_pacing: bool,
-    parallel_pages: u8,
     enabled: bool,
     timeout: Duration,
     rpc_read_timeout: Duration,
     limits: HistoryLimits,
-    status: Mutex<LastHistoryTurn>,
     archive: Option<Remote>,
-    archive_errors: Mutex<BTreeMap<String, String>>,
     restore_gate: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     started: AtomicBool,
-    control: watch::Sender<u64>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -1798,25 +1804,39 @@ impl HistoryRuntime {
                 .collect::<Result<Vec<_>>>()?;
             sources.insert(chain.key.clone(), configured);
         }
-        let (control, _) = watch::channel(0);
+        let chains = queues.len().max(1);
+        let page_budget = usize::from(h.solana_parallel_pages.unwrap_or(1)).max(chains);
+        let workers = queues
+            .keys()
+            .enumerate()
+            .map(|(index, key)| {
+                let pages = page_budget / chains + usize::from(index < page_budget % chains);
+                (
+                    key.clone(),
+                    HistoryWorker {
+                        share: scheduler.share / chains as f64,
+                        parallel_pages: pages as u8,
+                        status: Mutex::default(),
+                        control: watch::channel(0).0,
+                    },
+                )
+            })
+            .collect();
         Ok(Arc::new(Self {
             queues,
+            workers,
             sources,
             http,
             share: scheduler.share,
             dedicated_rpc_pacing: h.solana_dedicated_rpc_pacing,
-            parallel_pages: h.solana_parallel_pages.unwrap_or(1),
             enabled: h.enabled,
             timeout,
             rpc_read_timeout,
             limits,
-            status: Mutex::new(LastHistoryTurn::default()),
             archive,
-            archive_errors: Mutex::new(BTreeMap::new()),
             restore_gate: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
-            control,
             task: tokio::sync::Mutex::new(None),
         }))
     }
@@ -1832,19 +1852,26 @@ impl HistoryRuntime {
     }
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.control.send_modify(|v| *v = v.wrapping_add(1));
+        for worker in self.workers.values() {
+            worker.control.send_modify(|v| *v = v.wrapping_add(1));
+        }
         if let Some(task) = self.task.lock().await.take() {
             let _ = task.await;
         }
     }
     pub fn status(&self, key: &str) -> Result<HistoryRuntimeStatus> {
         let q = self.queues.get(key).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        let worker = &self.workers[key];
         let queue = q.status();
-        let s = self.status.lock().map_err(|_| err("HISTORY_STATUS_LOCK"))?;
+        let s = worker
+            .status
+            .lock()
+            .map_err(|_| err("HISTORY_STATUS_LOCK"))?;
         Ok(HistoryRuntimeStatus {
             max_worker_share: self.share,
+            chain_worker_share: worker.share,
             solana_dedicated_rpc_pacing: self.dedicated_rpc_pacing,
-            parallel_pages: self.parallel_pages,
+            parallel_pages: worker.parallel_pages,
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
             last_work_ms: s.work_ms,
@@ -1855,13 +1882,7 @@ impl HistoryRuntime {
                 .err()
                 .map_or_else(|| s.error.clone(), |e| e.0.clone()),
             archive_enabled: self.archive.is_some(),
-            archive_error: self
-                .archive_errors
-                .lock()
-                .map_err(|_| err("HISTORY_STATUS_LOCK"))?
-                .get(key)
-                .cloned()
-                .unwrap_or_default(),
+            archive_error: s.archive_error.clone(),
             queue: queue.ok(),
         })
     }
@@ -2197,7 +2218,9 @@ impl HistoryRuntime {
         tokio::task::spawn_blocking(move || q.set_paused(paused))
             .await
             .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        self.control.send_modify(|v| *v = v.wrapping_add(1));
+        self.workers[key]
+            .control
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
     async fn settle(
@@ -2376,7 +2399,7 @@ impl HistoryRuntime {
             return Ok(false);
         }
         let reader = queue.clone();
-        let parallel_pages = self.parallel_pages;
+        let parallel_pages = self.workers[key].parallel_pages;
         let claims = HistoryTurnWork::elapsed(meter, async move {
             tokio::task::spawn_blocking(move || {
                 reader.claim_pages(xone_observability::now_ms(), parallel_pages)
@@ -2553,12 +2576,23 @@ impl HistoryRuntime {
         }
     }
 
-    async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut scheduler = HistoryScheduler::new(self.share).unwrap();
-        let mut changes = self.control.subscribe();
-        let keys = self.queues.keys().cloned().collect::<Vec<_>>();
-        let mut turn = 0;
-        let mut archive_retry_at = BTreeMap::new();
+    async fn run(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        if !self.enabled || self.share == 0.0 {
+            return;
+        }
+        futures_util::future::join_all(
+            self.queues
+                .iter()
+                .map(|(key, queue)| self.run_chain(key, queue, stop.clone())),
+        )
+        .await;
+    }
+
+    async fn run_chain(&self, key: &str, queue: &HistoryQueue, mut stop: watch::Receiver<bool>) {
+        let worker = &self.workers[key];
+        let mut scheduler = HistoryScheduler::new(worker.share).unwrap();
+        let mut changes = worker.control.subscribe();
+        let mut archive_retry_at = None;
         loop {
             if *stop.borrow() || stop.has_changed().is_err() || self.closed.load(Ordering::SeqCst) {
                 break;
@@ -2568,28 +2602,20 @@ impl HistoryRuntime {
                 .max(Duration::from_millis(self.limits.poll_ms))
                 .min(Duration::from_secs(1));
             tokio::select! {_=stop.changed()=>continue,_=changes.changed()=>continue,_=tokio::time::sleep(delay)=>{}}
-            if !scheduler.delay(Instant::now()).is_zero()
-                || !self.enabled
-                || self.share == 0.0
-                || keys.is_empty()
-            {
+            if !scheduler.delay(Instant::now()).is_zero() {
                 continue;
             }
-            let key = &keys[turn % keys.len()];
-            turn = turn.wrapping_add(1);
             let started = Instant::now();
             let meter = self.dedicated_rpc_pacing.then(HistoryTurnWork::default);
             let meter = meter.as_ref();
-            let queue = &self.queues[key];
-            let remote = self.archive.as_ref().filter(|_| {
-                archive_retry_at
-                    .get(key)
-                    .is_none_or(|retry| started >= *retry)
-            });
+            let remote = self
+                .archive
+                .as_ref()
+                .filter(|_| archive_retry_at.is_none_or(|retry| started >= retry));
             let selection = HistoryTurnWork::elapsed(meter, async {
                 if remote.is_some() {
                     let reader = queue.clone();
-                    let parallel_pages = self.parallel_pages;
+                    let parallel_pages = worker.parallel_pages;
                     self.archive_owner_operation(&stop, &changes, move || {
                         reader.archive_candidates(parallel_pages)
                     })
@@ -2613,7 +2639,7 @@ impl HistoryRuntime {
                 .is_some_and(|selection| !selection.room_for_next_page);
             let archive_stop = stop.clone();
             let archive_changes = changes.clone();
-            let parallel = usize::from(self.parallel_pages);
+            let parallel = usize::from(worker.parallel_pages);
             let (committed, ready) = mpsc::channel(parallel);
             let (reclaimed, mut quota) = mpsc::channel(parallel);
             let (archived, replayed): (Result<bool>, Result<bool>) = tokio::join!(
@@ -2698,29 +2724,26 @@ impl HistoryRuntime {
                     replayed
                 },
             );
-            if remote.is_some() {
-                if let Ok(mut errors) = self.archive_errors.lock() {
-                    match &archived {
-                        Ok(_) => {
-                            errors.remove(key);
-                            archive_retry_at.remove(key);
-                        }
-                        Err(error) => {
-                            errors.insert(key.clone(), error.0.clone());
-                            archive_retry_at
-                                .insert(key.clone(), Instant::now() + Duration::from_secs(1));
-                        }
-                    }
-                }
-            }
             let finished = Instant::now();
             if let Some(meter) = meter {
                 scheduler.finish_charged(started, finished, meter.charged());
             } else {
                 scheduler.finish(started, finished);
             }
-            if !matches!(replayed, Ok(false)) || matches!(archived, Ok(true)) {
-                if let Ok(mut s) = self.status.lock() {
+            if remote.is_some() {
+                archive_retry_at = archived
+                    .as_ref()
+                    .err()
+                    .map(|_| finished + Duration::from_secs(1));
+            }
+            if let Ok(mut s) = worker.status.lock() {
+                if remote.is_some() {
+                    s.archive_error = archived
+                        .as_ref()
+                        .err()
+                        .map_or_else(String::new, |error| error.0.clone());
+                }
+                if !matches!(replayed, Ok(false)) || matches!(archived, Ok(true)) {
                     s.work_ms = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
                     s.elapsed_ms = finished
                         .duration_since(started)

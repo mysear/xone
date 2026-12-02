@@ -1,8 +1,9 @@
 //! Actual normal Parser, RocksDB and tonic gRPC, driven by an independent local
 //! bank fixture. No supplier, token, live validator or mainnet access is required.
-#[path = "support/normal_bank.rs"]
-mod normal_bank;
+#[path = "support/owner_baseline.rs"]
+mod owner_baseline;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use owner_baseline::normal_bank;
 use prost::Message;
 use serde_json::{json, Value};
 use std::{
@@ -470,6 +471,10 @@ async fn public_history_rpc(
     if method == "getBlocks" && mode == 4 {
         s.pending.send_replace(true);
         tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    if method == "getBlocks" && mode == 63 {
+        s.pending.send_replace(true);
+        s.release_first_page.acquire().await.unwrap().forget();
     }
     let result = match method {
         "getGenesisHash" => json!(if matches!(mode, 1 | 47) {
@@ -3298,10 +3303,130 @@ async fn dedicated_history_rpc_wait_does_not_delay_the_next_page() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_chains_progress_and_pause_independently() {
+    use std::sync::{Arc, Mutex};
+    use xone_solana_ingest::{history_runtime::HistoryRuntime, store::Store};
+
+    for (pause, page_budget) in [(false, 3), (true, 1)] {
+        let mut h = Harness::new().await;
+        h.cfg.config.history.enabled = true;
+        h.cfg.config.history.max_worker_share = 0.15;
+        h.cfg.config.history.solana_parallel_pages = Some(page_budget);
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        h.cfg.config.journal.request_timeout_ms = 5000;
+        let original = h.cfg.config.chains[0].clone();
+        let (slow, fast) = ("solana:alpha-local", "solana:beta-local");
+        let (slow_url, slow_source, slow_rpc) =
+            history_rpc(&original.genesis_hash, "slow", 63).await;
+        let (fast_url, fast_source, fast_rpc) =
+            history_rpc(&original.genesis_hash, "fast", 63).await;
+        let mut stores = BTreeMap::new();
+        h.cfg.config.chains.clear();
+        for (key, url) in [(slow, slow_url), (fast, fast_url)] {
+            let mut chain = original.clone();
+            chain.key = key.into();
+            chain.rpc_urls = vec![url];
+            let owner = Store::open(
+                &h.directory.0.join(key.replace(':', "-")),
+                &chain.owner_service,
+                chain.assignment_version,
+            )
+            .unwrap();
+            stores.insert(key.to_owned(), Arc::new(Mutex::new(owner)));
+            h.cfg.config.chains.push(chain);
+        }
+        let runtime = HistoryRuntime::new(&h.cfg, &stores).unwrap();
+        let slow_status = runtime.status(slow).unwrap();
+        let fast_status = runtime.status(fast).unwrap();
+        assert_eq!(slow_status.max_worker_share, 0.15);
+        assert_eq!(
+            slow_status.chain_worker_share + fast_status.chain_worker_share,
+            0.15
+        );
+        assert_eq!(
+            (slow_status.parallel_pages, fast_status.parallel_pages),
+            (page_budget - page_budget / 2, 1)
+        );
+        for (key, store) in &stores {
+            let mut snapshot = owner_baseline::snapshot(xone_observability::now_ms());
+            snapshot.reference.block.chain_key = key.clone();
+            snapshot.pools[0].chain_key = key.clone();
+            snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+            snapshot.history_gaps.push(xone_domain::Gap {
+                from: 1,
+                to: 99,
+                reason: "HEAD_FIRST_CURRENT_BANK_BASELINE".into(),
+            });
+            store.lock().unwrap().publish_baseline(snapshot).unwrap();
+        }
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        runtime.start(receiver).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (slow_wait, fast_wait) = tokio::join!(
+                async {
+                    slow_source
+                        .pending
+                        .subscribe()
+                        .wait_for(|reading| *reading)
+                        .await
+                        .map(|_| ())
+                },
+                async {
+                    fast_source
+                        .pending
+                        .subscribe()
+                        .wait_for(|reading| *reading)
+                        .await
+                        .map(|_| ())
+                },
+            );
+            slow_wait.unwrap();
+            fast_wait.unwrap();
+        })
+        .await
+        .expect("the fast chain must start its read while the slow chain is held");
+
+        if pause {
+            runtime.pause(slow, true).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fast_source.release_first_page.add_permits(1);
+        let fast_queue = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = runtime.status(fast).unwrap();
+                if let Some(queue) = status
+                    .queue
+                    .filter(|q| q.records == 1 && status.last_turn_elapsed_ms > 0)
+                {
+                    break queue;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fast chain must commit its first claim despite the slow chain");
+        assert_eq!(fast_queue.covered_ranges[0].to, 99);
+        assert_eq!(fast_queue.jobs[0].attempt, 1);
+        assert_eq!(fast_queue.dataset.unwrap().chain_key, fast);
+        let slow_status = runtime.status(slow).unwrap();
+        if !pause {
+            assert_eq!(slow_status.last_turn_elapsed_ms, 0);
+        }
+        let slow_queue = slow_status.queue.unwrap();
+        assert_eq!(slow_queue.records, 0);
+        assert_eq!(slow_queue.paused, pause);
+        assert_eq!(slow_queue.dataset.unwrap().chain_key, slow);
+        drop(stop);
+        runtime.close().await;
+        slow_rpc.abort();
+        fast_rpc.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_parent_stop_sender_releases_the_history_worker() {
     use xone_solana_ingest::{history_runtime::HistoryRuntime, store::Store};
-    let (mut h, _, server) = setup(0).await;
-    h.cfg.config.history.enabled = false;
+    let (h, _, server) = setup(0).await;
     let chain = &h.cfg.config.chains[0];
     let db = std::sync::Arc::new(std::sync::Mutex::new(
         Store::open(
@@ -3316,6 +3441,13 @@ async fn dropping_parent_stop_sender_releases_the_history_worker() {
     let weak = std::sync::Arc::downgrade(&runtime);
     let (stop, receiver) = tokio::sync::watch::channel(false);
     runtime.start(receiver).await;
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while runtime.status(&chain.key).unwrap().runtime_error != "HISTORY_WAITING_BASELINE" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the history worker must be running before its parent closes");
     drop(stop);
     drop(runtime);
     let finished = tokio::time::timeout(Duration::from_millis(500), async {
