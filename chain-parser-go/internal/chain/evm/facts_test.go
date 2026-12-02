@@ -151,6 +151,43 @@ func TestOPStackSwapJournalPreservesUniswapV3InMixedPoolScope(t *testing.T) {
 	}
 }
 
+func TestSlipstreamJournalRequiresAdmittedBasePoolAndKeepsMixedFacts(t *testing.T) {
+	const factory = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a"
+	code := strings.Repeat("a", 64)
+	pool := config.PoolConfig{ID: "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59", Protocol: "aerodrome-slipstream",
+		V3: &config.V3PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: code, ExpectedFactoryCodeSHA256: code}}
+	stable := config.PoolConfig{Protocol: "aerodrome-v2-volatile", Stable: &config.StablePoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: code}}
+	chain := config.Chain{Key: "evm:8453", BlockIntegrity: ChainNativeCommitmentsV2, OPStackSwapJournal: true,
+		Pools: []config.PoolConfig{pool, stable}}
+	pools := []domain.Pool{
+		{ChainKey: chain.Key, Protocol: pool.Protocol, V3: &domain.V3State{}},
+		{ChainKey: chain.Key, Protocol: stable.Protocol, Stable: &domain.StableState{}},
+	}
+	if got := SwapJournalDecoder(chain, pools); got != domain.NativeOPStackSwapDecoder || swapFactPool(chain.Key, pool, got) {
+		t.Fatalf("existing archives changed scope: %s", got)
+	}
+	chain.SlipstreamJournal = true
+	version := HistorySwapDecoderVersion(chain)
+	if version != domain.NativeSlipstreamSwapDecoder || SwapJournalDecoder(chain, pools) != version ||
+		!swapFactPool(chain.Key, stable, version) || !swapFactPool(chain.Key, pool, version) || swapFactPool("evm:10", pool, version) {
+		t.Fatalf("unexpected Slipstream scope: %s", version)
+	}
+	pools[0].Protocol = domain.SlipstreamContextProtocol
+	pools[0].V3 = nil
+	pools[0].SlipstreamContext = &domain.SlipstreamState{}
+	if got := SwapJournalDecoder(chain, pools); got != domain.NativeOPStackSwapDecoder {
+		t.Fatalf("missing core state admitted to journal: %s", got)
+	}
+	pools[0].SlipstreamContext.Core = &domain.V3State{}
+	if got := SwapJournalDecoder(chain, pools); got != version {
+		t.Fatalf("context profile missing from journal: %s", got)
+	}
+	pool.V3.ExpectedFactoryCodeSHA256 = ""
+	if swapFactPool(chain.Key, pool, version) {
+		t.Fatal("unqualified factory admitted to history")
+	}
+}
+
 func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 	const (
 		poolID = "0xfae3f424a0a47706811521e3ee268f00cfb5c45e"

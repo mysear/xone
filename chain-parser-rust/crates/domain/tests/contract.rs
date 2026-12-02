@@ -163,7 +163,7 @@ fn http_record_checks_legacy_and_native_swap_fact_scopes() {
         facts::FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
         facts
     );
-    snapshot.pools[0].v3 = None;
+    let v3_state = snapshot.pools[0].v3.take().unwrap();
     assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
 
     facts.decoder_version = "op-stack-v2-v3-swaps/1".into();
@@ -188,4 +188,22 @@ fn http_record_checks_legacy_and_native_swap_fact_scopes() {
     block.block = snapshot.reference.block.clone();
     block.swaps[0].event_id = format!("evm:10/{}/1/2", block.block.hash);
     facts.validate("BLOCK_COMMIT", &snapshot).unwrap();
+
+    snapshot.pools[0].stable = None;
+    snapshot.pools[0].v3 = Some(v3_state);
+    snapshot.pools[0].protocol = "aerodrome-slipstream".into();
+    facts.decoder_version = "base-slipstream-swaps/1".into();
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
+    snapshot.reference.block.chain_key = "evm:8453".into();
+    snapshot.pools[0].chain_key = "evm:8453".into();
+    let block = &mut facts.blocks[0];
+    block.block = snapshot.reference.block.clone();
+    block.swaps[0].event_id = format!("evm:8453/{}/1/2", block.block.hash);
+    facts.validate("BLOCK_COMMIT", &snapshot).unwrap();
+    assert_eq!(
+        facts::FactBatch::from_proto(facts.to_proto().unwrap()).unwrap(),
+        facts
+    );
+    facts.decoder_version = "op-stack-v2-v3-swaps/1".into();
+    assert!(facts.validate("BLOCK_COMMIT", &snapshot).is_err());
 }

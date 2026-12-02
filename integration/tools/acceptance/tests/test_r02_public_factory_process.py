@@ -8,10 +8,21 @@ from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from r02_public_factory_process import CASES, prefetch_receipts, proxy, rpc_request_key
+from r02_public_factory_process import CASES, prefetch_receipts, proxy, rpc_request_key, slipstream_reference
 
 
 class CapturedRPCProxyTests(unittest.TestCase):
+    def test_slipstream_reference_retries_rate_limit_without_changing_the_pinned_read(self):
+        case = CASES['slipstream-swaps-follow']
+        error = ValueError('eth_getBlockByNumber curl: (56) The requested URL returned error: 429')
+        with (patch('r02_public_factory_process.rpc', side_effect=error) as read,
+              patch('r02_public_factory_process.time.sleep') as sleep):
+            with self.assertRaisesRegex(ValueError, '429'):
+                slipstream_reference(case, case.sources[0])
+            self.assertEqual([call.args for call in read.call_args_list],
+                             [(case.sources[0], 'eth_getBlockByNumber', [hex(case.quote_height), False])] * 4)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1, 2])
+
     def test_bulk_receipt_response_is_retained_only_for_its_source(self):
         case = replace(CASES['bsc-v3-recovery'], probe_height=12, quote_height=12)
         block_hash = '0x' + 'a' * 64

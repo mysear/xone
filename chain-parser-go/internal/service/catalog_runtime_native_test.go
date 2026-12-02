@@ -286,6 +286,25 @@ func TestNativeOptimismHistoryReplaysVelodromeV2Swap(t *testing.T) {
 		})
 }
 
+func TestNativeBaseHistoryReplaysSlipstreamSwap(t *testing.T) {
+	pool := config.PoolConfig{
+		ID: "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59", Protocol: domain.SlipstreamContextProtocol,
+		Token0: "0x4200000000000000000000000000000000000006", Token1: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+		FeeDenominator: 1000000,
+		SlipstreamContext: &config.SlipstreamContextConfig{
+			ExpectedFactory:                  "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+			ExpectedFactoryCodeSHA256:        "29a4d3127bb351bd76ca8a358395d1fab8e78e412e2a6bd126b929fe848354b6",
+			ExpectedCodeSHA256:               "7fa75bb1ddfc1d399be748d957471bb8246b0bc09e19dd057b666eecb1dd93c2",
+			ExpectedImplementation:           "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+			ExpectedImplementationCodeSHA256: "32b6a58cda63ff463603ed87921decc25b2be3345e39314005a5c818df3e984a",
+		},
+	}
+	want := []domain.SwapFact{{TxHash: "0xf33bf9c3caca3af44d058b873a4d08b96b3f7106d684a065cf0a2ddcdd95699b", TxIndex: 20, LogIndex: 120,
+		Amount0In: "0", Amount1In: "223755488", Amount0Out: "133748815117474026", Amount1Out: "0"}}
+	verifyNativeSwapHistoryFromPublicRPCs(t, domain.NativeSlipstreamSwapDecoder, "base-slipstream-65037273", "evm:8453", 65037273,
+		"0x6d57e2df145a71aef368fb485ca4368ef8c5aa91fcddce1b4bc1ef62f8389797", pool, want)
+}
+
 func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain string, height uint64, hash string, pool config.PoolConfig, want []domain.SwapFact) {
 	t.Helper()
 	fixture := readNativeServiceFixture(t, name)
@@ -320,6 +339,7 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 	}
 	adapter.Chain.UniswapV3Journal = decoder == domain.NativeUniswapV3SwapDecoder
 	adapter.Chain.OPStackSwapJournal = decoder == domain.NativeOPStackSwapDecoder
+	adapter.Chain.SlipstreamJournal = decoder == domain.NativeSlipstreamSwapDecoder
 	read, err := adapter.ReadFacts(ctx, first.block.Number)
 	if err != nil || read.DecoderVersion != decoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
 		t.Fatalf("history facts: %+v, replayed %+v, %v", read, replayed, err)
@@ -350,6 +370,19 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		pools[0].Protocol = "aerodrome-slipstream"
 		if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
 			t.Fatalf("journal accepted an unrelated pool profile: %v", err)
+		}
+	}
+	if decoder == domain.NativeSlipstreamSwapDecoder {
+		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0,
+			Token1: pool.Token1, SlipstreamContext: &domain.SlipstreamState{Core: &domain.V3State{}}}}
+		facts := evm.SwapJournalFacts(adapter.Chain, pools, read.Blocks, nil)
+		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: domain.SnapshotRef{Block: row.Block}, Pools: pools}, NormalizedFacts: facts}
+		if facts == nil || facts.DecoderVersion != decoder || unit.ValidateFacts() != nil {
+			t.Fatalf("journal rejected native Slipstream facts: %+v", facts)
+		}
+		unit.NormalizedFacts.DecoderVersion = domain.NativeUniswapV3SwapDecoder
+		if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
+			t.Fatalf("legacy Uniswap V3 scope accepted a Slipstream pool: %v", err)
 		}
 	}
 }

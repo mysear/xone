@@ -349,6 +349,7 @@ type Chain struct {
 	V2CompleteJournal  bool                  `json:"uniswap_v2_complete_journal,omitempty"`
 	UniswapV3Journal   bool                  `json:"uniswap_v3_journal,omitempty"`
 	OPStackSwapJournal bool                  `json:"op_stack_swap_journal,omitempty"`
+	SlipstreamJournal  bool                  `json:"slipstream_journal,omitempty"`
 	PancakeV3Journal   bool                  `json:"pancake_v3_journal,omitempty"`
 	BlockStageWorkers  uint8                 `json:"block_stage_workers,omitempty"`
 	Websocket          *WebsocketConfig      `json:"websocket,omitempty"`
@@ -703,6 +704,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.OPStackSwapJournal && (!domain.NativeOPStackSwapChain(ch.Key) || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_OP_STACK_SWAP_JOURNAL")
+		}
+		if ch.SlipstreamJournal && (ch.Key != "evm:8453" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
+			return errors.New("CONFIG_SLIPSTREAM_JOURNAL")
 		}
 		if ch.PancakeV3Journal && (ch.Key != "evm:56" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_PANCAKE_V3_JOURNAL")

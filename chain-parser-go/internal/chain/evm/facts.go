@@ -50,6 +50,13 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
+	if nativeSlipstreamSwapScope(chain) {
+		for _, p := range chain.Pools {
+			if slipstreamFactPool(chain.Key, p) {
+				return domain.NativeSlipstreamSwapDecoder
+			}
+		}
+	}
 	if nativeOPStackSwapScope(chain) {
 		for _, p := range chain.Pools {
 			if opStackV2FactPool(chain.Key, p) {
@@ -108,16 +115,47 @@ func opStackV2FactPool(chain string, pool config.PoolConfig) bool {
 		domain.ValidateEVMIdentity(pool.Stable.ExpectedFactory, pool.Stable.ExpectedCodeSHA256) == nil
 }
 
+func nativeSlipstreamSwapScope(chain config.Chain) bool {
+	return chain.SlipstreamJournal && chain.Key == "evm:8453" && chain.BlockIntegrity == ChainNativeCommitmentsV2
+}
+
+func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
+	if chain != "evm:8453" {
+		return false
+	}
+	switch pool.Protocol {
+	case "aerodrome-slipstream":
+		v := pool.V3
+		return v != nil && domain.ValidateEVMIdentity(v.ExpectedFactory, v.ExpectedFactoryCodeSHA256) == nil &&
+			domain.ValidateEVMIdentity(pool.ID, v.ExpectedCodeSHA256) == nil
+	case domain.SlipstreamContextProtocol:
+		v := pool.SlipstreamContext
+		return v != nil && domain.ValidateEVMIdentity(v.ExpectedFactory, v.ExpectedFactoryCodeSHA256) == nil &&
+			domain.ValidateEVMIdentity(pool.ID, v.ExpectedCodeSHA256) == nil &&
+			domain.ValidateEVMIdentity(v.ExpectedImplementation, v.ExpectedImplementationCodeSHA256) == nil
+	default:
+		return false
+	}
+}
+
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
 	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && version != domain.AvalancheSettlementDecoder ||
 		(version == domain.NativeBNBV2SwapDecoder || version == domain.NativeBNBPancakeSwapDecoder) && pancakeV2FactPool(pool) ||
 		version == domain.NativeBNBPancakeSwapDecoder && pancakeV3FactPool(pool) ||
-		version == domain.NativeOPStackSwapDecoder && opStackV2FactPool(chain, pool) ||
-		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
+		(version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder) && opStackV2FactPool(chain, pool) ||
+		version == domain.NativeSlipstreamSwapDecoder && slipstreamFactPool(chain, pool) ||
+		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder || version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheSettlementDecoder) && uniswapV3FactPool(pool)
 }
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
 func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
+	if nativeSlipstreamSwapScope(chain) {
+		for _, p := range pools {
+			if domain.NativeSlipstreamFactPool(p) {
+				return domain.NativeSlipstreamSwapDecoder
+			}
+		}
+	}
 	if nativeOPStackSwapScope(chain) {
 		for _, p := range pools {
 			if p.ChainKey == chain.Key && domain.NativeOPStackV2FactPool(p) {
@@ -158,7 +196,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	switch version {
 	case "":
 		return nil
-	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder:
+	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder:
 		return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 	}
 	// Legacy journal decoders exclude the complete V2 projection.
@@ -197,7 +235,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 				continue
 			}
 			topic := V2SwapTopic
-			if p.Protocol == "uniswap-v3" {
+			if p.Protocol == "uniswap-v3" || p.Protocol == "aerodrome-slipstream" || p.Protocol == domain.SlipstreamContextProtocol {
 				topic = v3SwapTopic
 			} else if pancakeV3FactPool(p) {
 				topic = pancakeV3SwapTopic

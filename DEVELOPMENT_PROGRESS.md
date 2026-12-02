@@ -240,6 +240,12 @@ OP Mainnet 在 finalized 高度 `160230786–160230810` 和 `160230891–1602309
 
 实际跟随 finalized 头的试跑中，OP Mainnet 同代发布 54 个提交，首 13 个快照经冷启动 Router 逐块通过 52 份报价。Base 首轮在 `65031372` 限流后换代，以另一组 RPC 和单 worker 复跑后同代发布 25 个提交。两个实时试跑均未在观察期限内取得包含目标池 Swap 的完整窗口。定向 Python 测试普通和优化模式各 59 项通过。 [连续窗口验收](integration/tools/acceptance/public_evm_window.py)
 
+2026-12-02，Base 已准入的 Aerodrome Slipstream 和带费用上下文的 Slipstream 可用 `slipstream_journal` 发布 `base-slipstream-swaps/1`。保留同一范围内的 Aerodrome V2、Uniswap V2 和标准 V3 事实。Base 官方 RPC 与 Tenderly 提供 `65037273` 的 67 条回执，两源原生证明及历史离线重放通过。PublicNode 独立核对交易索引 `20`、日志 `120` 的 USDC 输入 `223755488` 和 WETH 输出 `133748815117474026`，金额均为最小单位。老版本的 Base Aerodrome V2 历史窗复跑报告逐字节一致。Go 定向竞态及两套 Rust 领域契约通过。 [固定块夹具](chain-parser-go/test/fixtures/native-catalog-replay/base-slipstream-65037273.json.gz) · [联网复验](integration/README.md#base-aerodrome-slipstream-swap)
+
+同轮以 `slipstream-follow --restart-owner` 在常规 Parser 与 Router 复验目录准入及两跳报价。停机期间返回 `503 CHAIN_NOT_READY`，重启后在代次 4、游标 6 恢复原范围。子块 `48157127–48157128` 同代发布新事实版本，单池及混合路线双向 ExactIn、ExactOut 匹配同块合约报价。 [联验入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+扩展用例 `slipstream-swaps-follow --restart-owner` 在重启和准入恢复后，以同一代次 4 和游标 7–10 发布 `48157127–48157130`。创建块到准入前的 journal 没有该池事实。子块的首笔在 `48157130`，交易索引 `44`、日志 `297`，WETH 输入 `198000000000000000`，另一侧代币输出 `49768957591105055774872270` 个最小单位，普通 Go journal 与 dRPC、Tenderly 日志一致。四个子块均验证单池及 Aerodrome V2 与 Slipstream 两跳的双向 ExactIn、ExactOut。末块两份单池 ExactIn 输出为 `250070225150840527079276` 和 `993957881739669`，ExactOut 输入为 `1000000000000000` 和 `250070225150840518238021`。首轮扩展采集的报价 RPC 返回 HTTP 429，按固定请求有界重试后通过。窗口及报价均采用固定主网块。Python 定向测试普通和优化模式各 44 项通过。 [复验命令](integration/README.md#base-aerodrome-slipstream-swap)
+
 ### 首批链迭代目标
 
 固定高度部署采集在切换备用 RPC 时清理失败源目录。全部失败或同名清单已由另一个进程发布时，清理整个本次采集目录。成功时以独占方式发布完整清单，所引用的回放输入继续可读。清理回归在原实现的三个场景均失败，修复后历史证据测试在 Python 普通和优化模式各通过 21 项。本轮临时源码、日志和测试目录均已删除，未创建 Docker 资源。 [采集回归](integration/tools/acceptance/tests/test_r01_public_catalog_evm_history.py)

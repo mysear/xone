@@ -54,6 +54,29 @@ func TestOPStackSwapJournalRequiresBaseOrOptimismWithNativeCommitments(t *testin
 	}
 }
 
+func TestSlipstreamJournalRequiresNativeBaseChain(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.SlipstreamJournal = true
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	chain.Key, chain.BlockIntegrity = "evm:8453", "known-evm-native-commitments-v2"
+	if err := c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	chain.Key = "evm:10"
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_SLIPSTREAM_JOURNAL" {
+		t.Fatalf("wrong chain was not rejected: %v", err)
+	}
+	chain.Key, chain.BlockIntegrity = "evm:8453", ""
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_SLIPSTREAM_JOURNAL" {
+		t.Fatalf("chain without native commitments was not rejected: %v", err)
+	}
+}
+
 func TestNativeProofConfigurationRequiresKnownChainAndFiniteExplicitLimits(t *testing.T) {
 	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {

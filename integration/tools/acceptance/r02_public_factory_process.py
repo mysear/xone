@@ -53,6 +53,7 @@ class FactoryCase:
     lfj_quote_inputs: tuple[int, int] | None = None
     prefetch_bulk_receipts: tuple[bool, ...] = ()
     quote_successors: tuple[str, ...] = ()
+    expected_slipstream_swaps: tuple[tuple[int, dict], ...] = ()
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -529,6 +530,18 @@ CASES['slipstream-follow'] = replace(
         '0x2d3864657cf946c2e6f25c48f187eb2b51063f4f1b2906af5c51f71583601507',
         '0x56be0a78243ec6f2b9be34a9f131aefd811ddecfe0351289dd646ca3f0c391ed',
     ),
+)
+
+CASES['slipstream-swaps-follow'] = replace(
+    CASES['slipstream-follow'],
+    quote_successors=(*CASES['slipstream-follow'].quote_successors,
+                      '0xfacfc2b9acda5fe46fc4a36912c99bf1026933e11de9c6a6f868688d9145f604',
+                      '0xad02e6bf991b52afdaf139f894c7d7c44a0efbb7315405c3ffd4f8f060b6e5fd'),
+    expected_slipstream_swaps=((48157130, dict(
+        tx_hash='0x4885559d9b8fd60d2b6279a9449eac7bf64cc5abc465761dc71608e09c432f03',
+        tx_index=44, log_index=297, amount0_in='0', amount1_in='198000000000000000',
+        amount0_out='49768957591105055774872270', amount1_out='0',
+    )),),
 )
 
 
@@ -1039,11 +1052,20 @@ def slipstream_reference(case, endpoint):
     quoter = '0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0'
     spacing = 200
 
+    def read(method, params):
+        for attempt, delay in enumerate((0.5, 1, 2, 0)):
+            try:
+                return rpc(endpoint, method, params)
+            except ValueError as error:
+                if attempt == 3 or 'returned error: 429' not in str(error):
+                    raise
+                time.sleep(delay)
+
     def call(address, data):
-        return rpc(endpoint, 'eth_call', [dict(to=address, data=data, **{'from': SLIPSTREAM_ORIGIN}), tag])
+        return read('eth_call', [dict(to=address, data=data, **{'from': SLIPSTREAM_ORIGIN}), tag])
 
     def check_block():
-        require(rpc(endpoint, 'eth_getBlockByNumber', [tag, False])['hash'] == case.quote_hash,
+        require(read('eth_getBlockByNumber', [tag, False])['hash'] == case.quote_hash,
                 'SLIPSTREAM_REFERENCE_BLOCK_CHANGED')
 
     def amount(selector, sell, buy, value):
@@ -1407,7 +1429,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             ),
             pools=[case.static_pool],
         )]
-        if case.expect_empty or case.lfj_quote_inputs:
+        if slipstream:
+            parser_cfg['chains'][0]['slipstream_journal'] = True
+        if case.expect_empty or case.lfj_quote_inputs or slipstream:
             parser_cfg['chains'][0]['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000,
                                                       attempt_timeout_ms=5000)
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
@@ -1429,6 +1453,12 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 and cursor['discovery_journal_seq'] == cursor['online_journal_seq']
                 and cursor['pending_owner_records'] == cursor['queued_complete_blocks'] == 0,
                 'FACTORY_ADMISSION_NOT_BOUND_TO_OWNER_COMMIT')
+        if slipstream:
+            discovery = read_http(f"{prefix}/journal?after={cursor['online_journal_seq'] - 1}", token)
+            require(discovery['status'] == 200 and len(discovery['body']) == 1, 'SLIPSTREAM_DISCOVERY_JOURNAL')
+            batch = discovery['body'][0].get('normalized_facts') or {}
+            require(all(swap['pool_id'] != case.new_pool for block in batch.get('blocks', [])
+                        for swap in block['swaps']), 'SLIPSTREAM_SWAP_BEFORE_ADMISSION')
         generation = admitted['catalog']['fence']['Generation']
         scope = ensure_scope(scope_url, token, generation, pool_ids)
         ref = scope['snapshot_ref']
@@ -1473,6 +1503,20 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     and current['online_generation'] == previous['online_generation']
                     and current['journal_seq'] == previous['journal_seq'] + 1,
                     'FACTORY_SUCCESSOR_FENCE')
+            if slipstream:
+                response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+                require(response['status'] == 200 and len(response['body']) == 1, 'SLIPSTREAM_SUCCESSOR_JOURNAL')
+                record, = response['body']
+                batch = record.get('normalized_facts') or {}
+                require(record['reference'] == current and batch.get('decoder_version') == 'base-slipstream-swaps/1'
+                        and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
+                        and any(p['pool_id'] == case.new_pool and p['protocol'] == 'aerodrome-slipstream-context'
+                                for p in record['pools']), 'SLIPSTREAM_SUCCESSOR_FACT_SCOPE')
+                expected = [dict(swap, pool_id=case.new_pool, token0=case.new_token, token1=case.base_token,
+                                 event_id=f"{case.chain}/{successor.quote_hash}/{swap['tx_index']}/{swap['log_index']}")
+                            for height, swap in case.expected_slipstream_swaps if height == successor.quote_height]
+                observed = [swap for swap in batch['blocks'][0]['swaps'] if swap['pool_id'] == case.new_pool]
+                require(observed == expected, 'SLIPSTREAM_SUCCESSOR_SWAP_FACTS')
             return current
 
         def recover_scope(previous):
