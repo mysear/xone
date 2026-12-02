@@ -14,8 +14,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, RwLock,
+    },
+    time::{Duration, Instant},
 };
 use tower::ServiceExt;
 use xone_domain::{Amount, Gap, Snapshot};
@@ -32,6 +35,7 @@ use evm_snapshot::{snapshot, CHAIN};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 type OwnerResponse = Arc<RwLock<Vec<u8>>>;
+type Responses = BTreeMap<String, (&'static str, Vec<u8>)>;
 
 fn publish(producer: &mut KafkaProducer, kind: &str, snapshot: Snapshot) -> Bootstrap {
     let unit = Unit {
@@ -148,15 +152,83 @@ async fn kafka_producer(label: &str) -> (ClientConfig, String, String, KafkaProd
     (kafka, broker, topic, producer)
 }
 
-fn config(broker: String, topic: String, source: String) -> xone_config::ConfigSnapshot {
+fn config_for_chain(
+    chain_key: &str,
+    broker: String,
+    topic: String,
+    source: String,
+) -> xone_config::ConfigSnapshot {
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
-    cfg.config.chains.retain(|chain| chain.key == CHAIN);
+    cfg.config.chains.retain(|chain| chain.key == chain_key);
     cfg.config.journal.transport = "kafka".into();
     cfg.config.journal.kafka.brokers = vec![broker];
-    cfg.config.journal.kafka.topics.insert(CHAIN.into(), topic);
+    cfg.config
+        .journal
+        .kafka
+        .topics
+        .insert(chain_key.into(), topic);
     cfg.config.journal.source_urls = vec![source];
     cfg.config.startup.max_baseline_age_ms = 60_000;
     cfg
+}
+
+fn config(broker: String, topic: String, source: String) -> xone_config::ConfigSnapshot {
+    config_for_chain(CHAIN, broker, topic, source)
+}
+
+async fn delete_before(kafka: &ClientConfig, topic: &str, offset: i64) -> i64 {
+    let admin: AdminClient<DefaultClientContext> = kafka.create().unwrap();
+    let options = AdminOptions::new().request_timeout(Some(TIMEOUT));
+    let mut offsets = TopicPartitionList::new();
+    offsets
+        .add_partition_offset(topic, 0, Offset::Offset(offset))
+        .unwrap();
+    let result = admin.delete_records(&offsets, &options).await.unwrap();
+    let partition = result.find_partition(topic, 0).unwrap();
+    partition.error().unwrap();
+    let Offset::Offset(low) = partition.offset() else {
+        panic!("expected an absolute low watermark");
+    };
+    low
+}
+
+fn checkpoint_objects(base_url: &str, boot: &Bootstrap) -> (RemotePublication, Responses) {
+    let payload = encode_bootstrap(boot).unwrap();
+    let manifest = Manifest {
+        schema_version: 2,
+        codec: CODEC.into(),
+        reference: boot.snapshot.reference.clone(),
+        cursor: manifest_cursor(boot),
+        payload: "bootstrap.pb".into(),
+        sha256: hex::encode(Sha256::digest(&payload)),
+        size: payload.len() as u64,
+    };
+    let raw_manifest = serde_json::to_vec(&manifest).unwrap();
+    let object_path = format!("/objects/public-v2/{}", manifest.sha256);
+    let publication = RemotePublication {
+        manifest_url: format!("{base_url}{object_path}/manifest.json"),
+        manifest_sha256: hex::encode(Sha256::digest(&raw_manifest)),
+        manifest,
+    };
+    let responses = Responses::from([
+        (
+            format!("{object_path}/manifest.json"),
+            ("store-token", raw_manifest),
+        ),
+        (
+            format!("{object_path}/bootstrap.pb"),
+            ("store-token", payload),
+        ),
+    ]);
+    (publication, responses)
+}
+
+fn manifest_cursor(boot: &Bootstrap) -> ManifestCursor {
+    ManifestCursor {
+        topic: boot.cursor.topic.clone(),
+        partition: boot.cursor.partition,
+        next_offset: boot.cursor.offset.to_string(),
+    }
 }
 
 #[tokio::test]
@@ -446,24 +518,10 @@ async fn slow_chain_bootstrap_does_not_delay_healthy_chain_quotes_or_updates() {
 #[ignore = "requires an isolated Kafka broker in XONE_TEST_KAFKA_BROKER"]
 async fn expired_cursor_waits_for_current_owner_checkpoint() {
     let (kafka, broker, topic, mut producer) = kafka_producer("retention").await;
-    let admin: AdminClient<DefaultClientContext> = kafka.create().unwrap();
-    let admin_options = AdminOptions::new().request_timeout(Some(TIMEOUT));
     let old = publish(&mut producer, "ONLINE_BASELINE_COMMIT", snapshot(1));
     let deleted = publish(&mut producer, "ONLINE_BASELINE_COMMIT", snapshot(2));
     // Include Kafka's transaction control record after the application COMMIT.
-    let mut offsets = TopicPartitionList::new();
-    offsets
-        .add_partition_offset(&topic, 0, Offset::Offset(deleted.cursor.offset + 1))
-        .unwrap();
-    let result = admin
-        .delete_records(&offsets, &admin_options)
-        .await
-        .unwrap();
-    let partition = result.find_partition(&topic, 0).unwrap();
-    partition.error().unwrap();
-    let Offset::Offset(low) = partition.offset() else {
-        panic!("expected an absolute low watermark");
-    };
+    let low = delete_before(&kafka, &topic, deleted.cursor.offset + 1).await;
     assert!(low > old.cursor.offset);
     println!("expired_cursor={} low_watermark={low}", old.cursor.offset);
 
@@ -604,54 +662,22 @@ async fn attested_remote_checkpoint_follows_bounded_tail_and_respects_revocation
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let owner = format!("{base_url}/owner");
     let store = format!("{base_url}/objects");
-    let payload = encode_bootstrap(&boot).unwrap();
-    let manifest = Manifest {
-        schema_version: 2,
-        codec: CODEC.into(),
-        reference: boot.snapshot.reference.clone(),
-        cursor: ManifestCursor {
-            topic: topic.clone(),
-            partition: 0,
-            next_offset: boot.cursor.offset.to_string(),
-        },
-        payload: "bootstrap.pb".into(),
-        sha256: hex::encode(Sha256::digest(&payload)),
-        size: payload.len() as u64,
-    };
-    let raw_manifest = serde_json::to_vec(&manifest).unwrap();
-    let object_path = format!("/objects/public-v2/{}", manifest.sha256);
+    let (checkpoint, mut responses) = checkpoint_objects(&base_url, &boot);
     let recovery = RecoveryCatalog {
         schema_version: 2,
-        checkpoint: RemotePublication {
-            manifest_url: format!("{base_url}{object_path}/manifest.json"),
-            manifest_sha256: hex::encode(Sha256::digest(&raw_manifest)),
-            manifest,
-        },
+        checkpoint,
+        head_cursor: manifest_cursor(&head),
         head_reference: head.snapshot.reference,
-        head_cursor: ManifestCursor {
-            topic: topic.clone(),
-            partition: 0,
-            next_offset: head.cursor.offset.to_string(),
-        },
     };
     let mut stale = latest.clone();
     stale.snapshot.reference.block.timestamp_ms = now_ms().saturating_sub(120_000);
     let mut wrong = latest.clone();
     wrong.snapshot.reference.block.chain_key = "evm:1".into();
     wrong.snapshot.pools[0].chain_key = "evm:1".into();
-    type Responses = BTreeMap<String, (&'static str, Vec<u8>)>;
-    let responses = Responses::from([
+    responses.extend([
         (
             format!("/owner/internal/chains/{CHAIN}/checkpoint-recovery-catalog"),
             ("owner-token", serde_json::to_vec(&recovery).unwrap()),
-        ),
-        (
-            format!("{object_path}/manifest.json"),
-            ("store-token", raw_manifest),
-        ),
-        (
-            format!("{object_path}/bootstrap.pb"),
-            ("store-token", payload),
         ),
         (
             format!("/stale/internal/chains/{CHAIN}/bootstrap"),
@@ -710,4 +736,171 @@ async fn attested_remote_checkpoint_follows_bounded_tail_and_respects_revocation
     publish(&mut producer, "ONLINE_SCOPE_REVOKED", revoked);
     assert_unready(&Api::new(cfg).unwrap()).await;
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated Kafka broker in XONE_TEST_KAFKA_BROKER"]
+async fn solana_cold_router_rejects_readable_checkpoint_below_kafka_retention() {
+    const SOLANA: &str = "solana:localnet";
+    let (kafka, broker, topic, mut producer) = kafka_producer("solana-retention").await;
+    let mut baseline: Snapshot = serde_json::from_str(include_str!(
+        "../../../../integration/test/solana/baseline.json"
+    ))
+    .unwrap();
+    baseline.reference.block.timestamp_ms = now_ms();
+    let old = publish(&mut producer, "ONLINE_BASELINE_COMMIT", baseline);
+    let mut tail = old.snapshot.clone();
+    tail.reference.journal_seq += 1;
+    tail.reference.block.number_or_slot += 1;
+    tail.reference.block.parent_hash = tail.reference.block.hash;
+    tail.reference.block.hash = bs58::encode([6u8; 32]).into_string();
+    let head = publish(&mut producer, "BLOCK_COMMIT", tail);
+    let low = delete_before(&kafka, &topic, head.cursor.offset + 1).await;
+    assert!(low > head.cursor.offset && head.cursor.offset > old.cursor.offset);
+
+    let head_slot = head.snapshot.reference.block.number_or_slot;
+    let mut fresh = head.snapshot.clone();
+    fresh.reference.journal_seq += 1;
+    fresh.reference.writer_epoch += 1;
+    fresh.reference.online_generation += 1;
+    fresh.reference.block.number_or_slot += 9_000;
+    fresh.reference.block.hash = bs58::encode([7u8; 32]).into_string();
+    fresh.reference.block.parent_hash = bs58::encode([8u8; 32]).into_string();
+    fresh.reference.block.timestamp_ms = now_ms();
+    fresh.history_gaps.push(Gap {
+        from: head_slot + 1,
+        to: fresh.reference.block.number_or_slot - 1,
+        reason: "HEAD_FIRST_HISTORY_DECOUPLED".into(),
+    });
+    let fresh = publish(&mut producer, "ONLINE_BASELINE_COMMIT", fresh);
+    assert!(fresh.cursor.offset > low);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let owner = format!("{base_url}/owner");
+    let store = format!("{base_url}/objects");
+    let (checkpoint, mut responses) = checkpoint_objects(&base_url, &old);
+    let recovery = RecoveryCatalog {
+        schema_version: 2,
+        checkpoint: checkpoint.clone(),
+        head_cursor: manifest_cursor(&head),
+        head_reference: head.snapshot.reference,
+    };
+    let owner_path = format!("/owner/internal/chains/{SOLANA}");
+    responses.extend([
+        (
+            format!("{owner_path}/checkpoint-recovery-catalog"),
+            ("owner-token", serde_json::to_vec(&recovery).unwrap()),
+        ),
+        (
+            format!("{owner_path}/checkpoint-catalog"),
+            ("owner-token", serde_json::to_vec(&checkpoint).unwrap()),
+        ),
+    ]);
+    let current_ready = Arc::new(AtomicBool::new(false));
+    let payload_reads = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            &format!("{owner_path}/bootstrap"),
+            routing::get({
+                let current_ready = current_ready.clone();
+                let payload = encode_bootstrap(&fresh).unwrap();
+                move |headers: HeaderMap| {
+                    let payload = payload.clone();
+                    let ready = current_ready.load(Ordering::SeqCst);
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer owner-token");
+                        if ready {
+                            (StatusCode::OK, payload)
+                        } else {
+                            (StatusCode::SERVICE_UNAVAILABLE, vec![])
+                        }
+                    }
+                }
+            }),
+        )
+        .fallback(routing::get({
+            let payload_reads = payload_reads.clone();
+            move |State(responses): State<Arc<Responses>>, uri: Uri, headers: HeaderMap| {
+                let payload_reads = payload_reads.clone();
+                async move {
+                    let Some((token, body)) = responses.get(uri.path()) else {
+                        return (StatusCode::NOT_FOUND, vec![]);
+                    };
+                    assert_eq!(headers["authorization"], format!("Bearer {token}"));
+                    if uri.path().ends_with("/bootstrap.pb") {
+                        payload_reads.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, body.clone())
+                }
+            }
+        }))
+        .with_state(Arc::new(responses));
+    let owner_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut cfg = config_for_chain(SOLANA, broker, topic, owner.clone());
+    cfg.config.journal.checkpoint_store = Some(xone_config::CheckpointStore {
+        local_retention: None,
+        local_budget: None,
+        publish_interval_ms: 0,
+        base_url: store.clone(),
+        allow_plaintext_development: true,
+    });
+    cfg.config.journal.source_auth_tokens =
+        BTreeMap::from([(owner, "owner-token".into()), (store, "store-token".into())]);
+    let api = Api::new(cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let handler = api.handler();
+    let router_task = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    let client = reqwest::Client::builder().timeout(TIMEOUT).build().unwrap();
+    let pool = &fresh.snapshot.pools[0];
+    let caller = bs58::encode([9u8; 32]).into_string();
+    let request = json!({
+        "chainKey": SOLANA, "kind": "EXACT_IN",
+        "sellToken": pool.token0, "buyToken": pool.token1, "sellAmount": "1000",
+        "caller": caller, "recipient": caller,
+        "slippageBps": 50, "verification": "FAST"
+    });
+    let quote = || {
+        client
+            .post(format!("{api_url}/v1/quote"))
+            .bearer_auth(&api.config.token)
+            .json(&request)
+            .send()
+    };
+
+    api.sync_sources().await;
+    assert_eq!(payload_reads.load(Ordering::SeqCst), 2);
+    assert!(api.replica.last_reference(SOLANA).unwrap().is_none());
+    let response = quote().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "CHAIN_NOT_READY");
+
+    let released = Instant::now();
+    current_ready.store(true, Ordering::SeqCst);
+    api.sync_sources().await;
+    assert_eq!(get(&api, "/health/ready").await.0, StatusCode::OK);
+    let response = quote().await.unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["snapshotRef"], json!(fresh.snapshot.reference));
+    assert_eq!(body["verification"]["level"], "INDICATIVE");
+    assert_eq!(body["quality"]["historyIndependent"], true);
+    assert_eq!(
+        body["quality"]["historyGaps"],
+        json!(fresh.snapshot.history_gaps)
+    );
+    println!(
+        "expired_cursor={} expired_head_cursor={} low_watermark={low} current_cursor={} current_slot={} first_fast_ms={}",
+        old.cursor.offset,
+        recovery.head_cursor.next_offset,
+        fresh.cursor.offset,
+        fresh.snapshot.reference.block.number_or_slot,
+        released.elapsed().as_millis()
+    );
+    router_task.abort();
+    owner_task.abort();
 }

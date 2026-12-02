@@ -7077,6 +7077,10 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 旧在线检查点的 Kafka 游标过期（2026-12-03，P0-1）
+
+隔离 Kafka 4.2.0 删除旧检查点和尾部的记录后，最早可读游标为 8，旧检查点与目录尾部游标分别为 3 和 7。冷 Router 从受控 HTTP owner 和对象服务读取两次仍可用的旧在线检查点，并在当前基线接口返回 503 时保持无可用视图，正常报价 HTTP 返回 `503 CHAIN_NOT_READY`。此时 Kafka 已有游标 11 的新基线。当前 owner 开放该基线后，首笔 FAST 用时 464 毫秒，绑定 slot `809001`，保留 `800002–809000` 的历史缺口，报价等级为 `INDICATIVE`。五项 Kafka 恢复回归均通过。本轮使用 Solana localnet 状态样本，覆盖实际 Kafka 游标过期和正常 Router 的恢复路径。主网同源 Bank 与独立生产故障域验收仍待完成。 [Kafka 恢复测试](dex-router/crates/quote-api/tests/kafka_retention.rs)
+
 ## Solana 旧归档可读时的空盘恢复与撤权（2026-12-03，P0-1）
 
 扩展主网归档空盘验收。Parser 和 Router 用新的状态目录启动，故障代理拒绝冷 Parser 的全部当前 RPC 请求，仍可读取已独立核对的旧归档清单。测试要求所有配置的当前 RPC 均实际拒绝过请求，Parser 无可用基线，Router 的四份 FAST 请求均返回 `503 CHAIN_NOT_READY`。恢复当前源后，先核对较新 finalized 块、目标池及 FAST，再导入历史页。历史来源指纹沿用原配置。归档观察允许见证期间在线头前移，前提是队列仍有待办覆盖报价锚点。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py) · [复验用法](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网归档空盘恢复)
