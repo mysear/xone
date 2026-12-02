@@ -128,17 +128,18 @@ Parser revokes the old scope, and verifies the new session's native proof,
 finalized RPC block, and transferred balance.
 On macOS, use the plugin's `.dylib` path.
 
-Set `XONE_LIVE_YELLOWSTONE_ROUTER` to the absolute path of a `dex-router`
-binary built from the same checkout to include the public quote API in this
-test. The Router reads the Parser's HTTP development journal. The test checks
-eight address-free quotes at each stage of initial streaming, retained replay,
+To include the public quote API, set `XONE_LIVE_YELLOWSTONE_ROUTER` to the
+absolute path of a `dex-router` binary built from the same checkout and
+`XONE_LIVE_YELLOWSTONE_ROUTER_CONFIG` to the absolute path of its
+`config/config-test.yaml`. The Router reads the Parser's HTTP development
+journal. The test checks eight address-free quotes at each stage of initial streaming, retained replay,
 and validator restart. It verifies ExactIn and ExactOut in both directions on
 Raydium CPMM and across both DEXs, checks the committed Parser reference, and
 requires `NO_ROUTE` for the cross-DEX pair with a one-hop limit. During the
 validator outage, all eight requests must return HTTP 503 with `CHAIN_NOT_READY`.
 The test writes temporary quote responses to `XONE_LIVE_YELLOWSTONE_OUTPUT`.
 
-With `XONE_LIVE_YELLOWSTONE_ROUTER` set, use the same command with the filter
+With both Router variables set, use the same command with the filter
 `live_validator::native_validator_publishes_three_protocol_quotes` to verify
 Raydium CPMM, Raydium CLMM and Orca Whirlpools in the same graph. The test
 checks three consecutive native Banks, an account write, retained replay and

@@ -159,12 +159,18 @@ impl Router {
         chain: &xone_config::Chain,
     ) -> Self {
         assert!(binary.is_absolute());
+        let template = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER_CONFIG")
+            .map(PathBuf::from)
+            .expect(
+                "set XONE_LIVE_YELLOWSTONE_ROUTER_CONFIG to the absolute Router test config path",
+            );
+        assert!(
+            template.is_absolute(),
+            "Router test config path must be absolute"
+        );
+        let mut config: Value = serde_json::from_slice(&fs::read(template).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let mut config: Value = serde_json::from_slice(
-            &fs::read("../../../dex-router/config/config-test.yaml").unwrap(),
-        )
-        .unwrap();
         let mut owner = chain.clone();
         owner.rpc_urls.clear();
         owner.pools.clear();

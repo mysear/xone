@@ -178,12 +178,13 @@ cargo +1.90.0 fmt -p xone-config -p xone-solana-ingest -p xone-bank-source -- --
 ```
 
 From `chain-parser-rust`, run the controlled quote tests with a separately built
-Router binary. They cover competing CPMM and Whirlpools pools, a two-hop route
-whose CPMM vault changes in the next finalized block, and bidirectional Raydium
+Router binary and its `config/config-test.yaml`. They cover competing CPMM and
+Whirlpools pools, a two-hop route whose CPMM vault changes in the next finalized block, and bidirectional Raydium
 CLMM quotes across an AmmConfig fee change.
 
 ```sh
 XONE_LIVE_YELLOWSTONE_ROUTER=/absolute/path/to/dex-router \
+XONE_LIVE_YELLOWSTONE_ROUTER_CONFIG=/absolute/path/to/router/config/config-test.yaml \
   cargo +1.90.0 test --locked -p xone-solana-ingest --test normal_yellowstone \
   finalized_stream_quotes -- --ignored
 ```
