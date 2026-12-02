@@ -268,11 +268,35 @@ class LiveHistoryTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['offline_seconds'], 3600)
         self.assertEqual(run.call_args.kwargs['history_pages'], 2)
 
+    def test_live_outage_journal_distinguishes_first_baseline_from_later_quote(self):
+        def reference(slot, writer, generation, sequence):
+            return {'block': {'chain_key': process.CHAIN, 'number_or_slot': slot, 'hash': str(slot)},
+                    'writer_epoch': writer, 'canonical_epoch': 1,
+                    'online_generation': generation, 'journal_seq': sequence}
+
+        def record(ref, kind='ONLINE_BASELINE_COMMIT'):
+            return {'reference': ref, 'kind': kind}
+
+        before = reference(100, 1, 1, 4)
+        stopped = reference(101, 1, 2, 5)
+        first = reference(700, 2, 3, 6)
+        quoted = reference(705, 2, 4, 7)
+        rows = [record(stopped), record(first), record(quoted)]
+        self.assertEqual(process.live_outage_anchors(before, quoted, rows), (stopped, first))
+        self.assertEqual(process.live_outage_anchors(stopped, first, rows[1:]), (stopped, first))
+        for invalid, error in (
+            (rows[1:], 'live-outage-journal-continuity'),
+            ([record(stopped), record(first, 'ONLINE_SCOPE_REVOKED')], 'live-outage-journal-recovery-baseline'),
+            ([record(stopped)], 'live-outage-journal-recovery-missing'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(VerificationError, error):
+                process.live_outage_anchors(before, quoted, invalid)
+
     def test_live_outage_preserves_the_pending_gap_across_a_new_generation(self):
         before = {'block': {'number_or_slot': 100}, 'canonical_epoch': 1,
                   'online_generation': 1, 'writer_epoch': 1, 'journal_seq': 4}
         after = dict(before, block={'number_or_slot': 700}, online_generation=2, writer_epoch=2, journal_seq=5)
-        gap = {'from': 102, 'to': 699, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}
+        gap = {'from': 101, 'to': 699, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}
         queue = {'enabled': True, 'history_independent': True, 'revoked': False,
                  'records': 0, 'missing_ranges': [{'from': 100, 'to': 705}]}
         history_status = {'max_worker_share': 0, 'queue': queue}
@@ -285,6 +309,8 @@ class LiveHistoryTests(unittest.TestCase):
             process.live_outage_gap(before, dict(after, canonical_epoch=2), [gap], history_status)
         with self.assertRaisesRegex(VerificationError, 'live-outage-missing-gap'):
             process.live_outage_gap(before, after, [dict(gap, to=698)], history_status)
+        with self.assertRaisesRegex(VerificationError, 'live-outage-missing-gap'):
+            process.live_outage_gap(before, after, [{**gap, 'from': 102}], history_status)
         with self.assertRaisesRegex(VerificationError, 'live-outage-gap-not-in-queue'):
             process.live_outage_gap(before, after, [gap],
                                     dict(history_status, queue=dict(queue, missing_ranges=[])))

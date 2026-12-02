@@ -1211,13 +1211,40 @@ def validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offli
     require(witness_host and witness_host not in sources, 'live-outage-requires-independent-witness')
 
 
-def live_outage_gap(previous, recovered, gaps, history):
-    old_slot, new_slot = (ref['block']['number_or_slot'] for ref in (previous, recovered))
-    require(recovered['canonical_epoch'] == previous['canonical_epoch']
-            and all(recovered[key] > previous[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
+def live_outage_anchors(previous, quoted, records):
+    # The quote may follow a newer RPC refresh than the first post-restart baseline.
+    last = previous
+    for record in records:
+        current = record['reference']
+        require(current['journal_seq'] == last['journal_seq'] + 1
+                and current['block']['chain_key'] == quoted['block']['chain_key']
+                and current['canonical_epoch'] == quoted['canonical_epoch'],
+                'live-outage-journal-continuity')
+        if current['writer_epoch'] > previous['writer_epoch']:
+            require(record['kind'] == 'ONLINE_BASELINE_COMMIT'
+                    and current['writer_epoch'] == quoted['writer_epoch']
+                    and current['online_generation'] <= quoted['online_generation']
+                    and current['journal_seq'] <= quoted['journal_seq']
+                    and current['block']['number_or_slot'] <= quoted['block']['number_or_slot']
+                    and (current['journal_seq'] != quoted['journal_seq'] or current == quoted)
+                    and (current['block']['number_or_slot'] != quoted['block']['number_or_slot']
+                         or current['block'] == quoted['block']),
+                    'live-outage-journal-recovery-baseline')
+            return last, current
+        require(current['writer_epoch'] == previous['writer_epoch']
+                and current['block']['number_or_slot'] >= last['block']['number_or_slot'],
+                'live-outage-journal-continuity')
+        last = current
+    raise VerificationError('live-outage-journal-recovery-missing')
+
+
+def live_outage_gap(stopped, baseline, gaps, history):
+    old_slot, new_slot = (ref['block']['number_or_slot'] for ref in (stopped, baseline))
+    require(baseline['canonical_epoch'] == stopped['canonical_epoch']
+            and all(baseline[key] > stopped[key] for key in ('online_generation', 'writer_epoch', 'journal_seq')),
             'live-outage-recovery-fence')
     matching = [gap for gap in gaps if gap['reason'] == 'HEAD_FIRST_HISTORY_DECOUPLED'
-                and old_slot < gap['from'] <= gap['to'] == new_slot - 1]
+                and old_slot + 1 == gap['from'] <= gap['to'] == new_slot - 1]
     require(len(matching) == 1, 'live-outage-missing-gap')
     gap = matching[0]
     queue = history.get('queue') or {}
@@ -1375,7 +1402,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             return next((row for row in reply.get('body', {}).get('chains', [])
                          if row['chainKey'] == CHAIN), {})
 
-        def qualified(after=None, *, prefix='', writer_after=None, recovery_started=None):
+        def qualified(after=None, *, prefix='', writer_after=None, recovery_started=None, check_history_gaps=False):
             parser_alias, router_alias = prefix + 'parser', prefix + 'router'
             owner = 'http://' + configs[parser_alias]['api']['listen']
             address = 'http://' + configs[router_alias]['api']['listen']
@@ -1405,7 +1432,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                         snapshot = chain['snapshotRef']
                         if ((after is None or snapshot['block']['number_or_slot'] > after['block']['number_or_slot'])
                                 and (writer_after is None or snapshot['writer_epoch'] > writer_after)):
-                            if tracked or prefix or recovery_started is not None:
+                            if tracked or prefix or recovery_started is not None or check_history_gaps:
                                 if recovery_started is None:
                                     reply = read_http(f'{owner}/internal/chains/{CHAIN}/baseline', token)
                                     published = reply.get('body') or {}
@@ -1418,10 +1445,13 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                                 address, token, snapshot, pools, cross_dex=cross_dex,
                                 on_first_quote=(lambda: measure('first_fast_quote_ms'))
                                 if recovery_started is not None else None,
+                                expected_history_gaps=published['history_gaps'] if check_history_gaps else None,
                             )
                             observed = {'snapshot': snapshot, 'pools': available, 'quotes': quotes}
                             if recovery_started is not None:
-                                observed.update(timings=timings, history_gaps=published['history_gaps'])
+                                observed['timings'] = timings
+                            if recovery_started is not None or check_history_gaps:
+                                observed['history_gaps'] = published['history_gaps']
                             if witness_endpoint:
                                 observed['block_witness'] = live_block_witness(snapshot, witness_endpoint)
                             if tracked and (
@@ -1628,20 +1658,37 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             recovery_started = time.monotonic()
             start('parser')
             recovered = qualified(after=previous, writer_after=previous['writer_epoch'],
-                                  recovery_started=recovery_started)
+                                  recovery_started=recovery_started, check_history_gaps=True)
+            owner_url = f'http://127.0.0.1:{parser_port}/internal/chains/{CHAIN}'
+            journal = read_http(f'{owner_url}/journal?after={previous["journal_seq"]}', token)
+            require(journal['http_status'] == 200, 'live-outage-journal-unavailable')
+            stopped, first_baseline = live_outage_anchors(previous, recovered['snapshot'], journal['body'])
             history = live_history_read(history_url, token)
-            gap = live_outage_gap(previous, recovered['snapshot'], recovered.pop('history_gaps'), history)
+            gap = live_outage_gap(stopped, first_baseline, recovered['history_gaps'], history)
+            first_baseline_witness = (recovered['block_witness'] if first_baseline == recovered['snapshot']
+                                      else live_block_witness(first_baseline, witness_endpoint))
+            continued = qualified(after=recovered['snapshot'], check_history_gaps=True)
+            current = continued['snapshot']
+            quoted = recovered['snapshot']
+            require(current['writer_epoch'] == quoted['writer_epoch']
+                    and current['canonical_epoch'] == quoted['canonical_epoch']
+                    and current['online_generation'] > quoted['online_generation']
+                    and current['journal_seq'] > quoted['journal_seq'], 'live-outage-continued-fence')
+            require(gap in continued['history_gaps'], 'live-outage-continued-gap-missing')
             require(outage_binaries == {alias: capacity_binary(path) for alias, path in binaries.items()},
                     'live-outage-binary-changed-during-run')
             result['outage'] = {
                 'passed': True, 'planned_offline_seconds': offline_seconds, 'observed_offline_ms': observed_offline_ms,
                 'all_services_stopped_at_unix_ms': stopped_at, 'before_snapshot': previous,
+                'last_owner_snapshot': stopped, 'first_owner_baseline': first_baseline,
+                'first_owner_baseline_witness': first_baseline_witness,
                 'history_gap': gap, 'history_records': history['queue']['records'],
-                'cold_quote_refusals': refused, 'recovered': recovered, 'executables': outage_binaries,
+                'cold_quote_refusals': refused, 'recovered': recovered, 'continued': continued,
+                'executables': outage_binaries,
             }
-            latest = recovered
+            latest = continued
             if history_pages:
-                latest = run_history(recovered, outage_gap=gap)
+                latest = run_history(continued, outage_gap=gap)
         if browser_check:
             browser_input = dict(router=router_url, token=token, chain=CHAIN, pools=latest['pools'],
                                  markets=latest['quotes'], snapshot=latest['snapshot'],

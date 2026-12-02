@@ -127,7 +127,7 @@ CPU 增量要求窗口两端都有读数，缺失时显示为空。
 
 ### 主网停机恢复
 
-`live-quote --offline-seconds 3600` 使用真实计时关闭 Parser 和 Router。计时结束后，先用空状态启动 Router 并核对未就绪时的报价拒绝，再用原状态启动 Parser。报价恢复时历史暂停，验收检查停机缺口仍待回补。需指定与在线及历史来源均不同主机的 `--witness-endpoint` 核对 finalized 块。标准错误输出两服务均已退出后的计时标记，标准输出的最终 `outage` 报告包含实际停机时长、代次、缺口、首个基线和首笔 FAST 报价时间，以及二进制摘要。
+`live-quote --offline-seconds 3600` 使用真实计时关闭 Parser 和 Router。计时结束后，先用空状态启动 Router 并核对未就绪时的报价拒绝，再用原状态启动 Parser。报价恢复时历史暂停。验收从 Parser 的有界 journal 读取停机前最后一次提交和重启后首份基线，按两个槽位核对缺口边界。恢复报价与下一份 finalized 快照的双向 ExactIn、ExactOut 均须披露该缺口。需指定与在线及历史来源均不同主机的 `--witness-endpoint` 核对 finalized 块。标准错误输出两服务均已退出后的计时标记，标准输出的最终 `outage` 报告包含实际停机时长、journal 锚点、缺口、首个基线和首笔 FAST 时间、后续报价以及二进制摘要。
 
 同时指定 `--history-pages 2 --history-endpoint <历史 RPC>` 时，历史暂停状态跨重启保留，首笔报价通过后恢复历史 worker。常规归档门槛之外，见证过的连续归档必须实际进入本次停机缺口。报告的 `verified_outage_pages` 和 `verified_outage_slots` 分别记录相交页数和缺口内的覆盖槽位；补扫期间及之后继续核对在线代次和报价，同一在线快照的报价应相同。
 
