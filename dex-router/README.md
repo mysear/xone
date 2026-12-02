@@ -28,6 +28,8 @@ VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}
 
 内部状态源由本项目配置的journal.source_urls指定。开发源使用同一个内部测试凭据；生产多租户/隔离凭据和Kafka尚未接通。跨项目联调工具会自动生成临时凭据。
 
+配置历史 OP 仿真、授权原生币估值和至少两个候选的比较预算后，先用 `POST /v1/quotes/{id}/simulate` 的 `signedOpTransaction` 为各候选保存同一快照的签名仿真结果，再调用 `POST /v1/quotes/{id}/compare-signed-op`，请求体为 `{"alternateQuoteIds":["<其他报价 ID>"]}`。各报价须有相同的调用方、收款方、买卖币、滑点和订单金额约束。结果返回 `preferredQuoteId`、逐候选费用、交易与回执摘要及 `comparisonHash`。范围为请求列出的本地已签名交易的链费，授权或资金准备等额外操作另行评估。
+
 ## 范围与证据
 
 完整功能与未完成条件记录于上层 DEVELOPMENT_PROGRESS.md（唯一项目进度记录）。HTTP日志、重启和合成数据只能证明本地实现，不能替代Kafka事务、PG租约、真实链/协议数学、独立执行、多区HA及容量验收。

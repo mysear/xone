@@ -15,6 +15,7 @@ mod objective_bounds;
 mod preparation;
 pub mod price_publication;
 mod remote_checkpoint;
+mod signed_op_comparison;
 mod solana_simulation;
 mod transaction_economics;
 mod transaction_lifecycle;
@@ -427,6 +428,10 @@ impl Api {
                 post(evm_preparation::simulate),
             )
             .route("/v1/quotes/{id}/simulate", post(simulate_transaction))
+            .route(
+                "/v1/quotes/{id}/compare-signed-op",
+                post(signed_op_comparison::compare),
+            )
             .route("/internal/quotes/{id}/evidence", get(evidence))
             .route("/internal/chains/{chain}/status", get(chain_status))
             .route(

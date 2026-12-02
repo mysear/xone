@@ -3251,6 +3251,17 @@ mod tests {
 
     #[tokio::test]
     async fn historical_op_build_discloses_a_template_fee_reserve() {
+        historical_op_fixture(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a built dex-router simulation worker"]
+    async fn signed_op_comparison_uses_actual_execution_and_rollup_fees() {
+        let worker = PathBuf::from(std::env::var("XONE_OP_COMPARISON_WORKER").unwrap());
+        historical_op_fixture(Some(worker)).await;
+    }
+
+    async fn historical_op_fixture(worker: Option<PathBuf>) {
         use axum::{
             body::Body,
             http::{Request, StatusCode},
@@ -3274,6 +3285,7 @@ mod tests {
         environment["timestamp"] = (timestamp + 2).into();
         environment["fork"] = "op-regolith".into();
         transaction_context["chain_id"] = 10.into();
+        transaction_context["max_priority_fee_per_gas"] = Value::Null;
         for pool in &mut pools {
             pool.chain_key = chain.into();
             let v2 = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
@@ -3293,8 +3305,48 @@ mod tests {
         ] {
             attributes.extend(word.parse::<Amount>().unwrap().to_be_bytes().unwrap());
         }
+        let storage_word = |value: u64| format!("0x{value:064x}");
+        let mut accounts = original["accounts"].as_array().unwrap().clone();
+        let pair = accounts
+            .iter_mut()
+            .find(|account| account["address"] == pools[0].pool_id)
+            .unwrap();
+        let slot8 = pair["storage"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["slot"] == storage_word(8))
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        pair["storage"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["slot"] == storage_word(8))
+            .unwrap()["value"] = format!("0x{timestamp:08x}{}", &slot8[10..]).into();
+        let op_accounts = [
+            (
+                "15",
+                vec![
+                    json!({"slot":storage_word(1),"value":storage_word(30_000_000_000)}),
+                    json!({"slot":storage_word(5),"value":storage_word(188)}),
+                    json!({"slot":storage_word(6),"value":storage_word(684_000)}),
+                ],
+            ),
+            ("19", vec![]),
+            ("1a", vec![]),
+            ("1b", vec![]),
+        ];
+        for (suffix, storage) in op_accounts {
+            accounts.push(
+                json!({"address":format!("0x42000000000000000000000000000000000000{suffix}"),
+                "exists":true,"balance":"111","nonce":0,"code":"0x","storage":storage}),
+            );
+        }
         let state = json!({"schema_version":1,"fixture":{"schema_version":1,"state_anchor":anchor,
-            "execution_environment":environment,"accounts":original["accounts"],"block_hashes":[]},
+            "execution_environment":environment,"accounts":accounts,"block_hashes":[]},
             "executor":rpc.executor,"transaction_context":transaction_context,
             "op_attributes_calldata":format!("0x{}",hex::encode(&attributes))});
         let temporary = tempfile::NamedTempFile::new().unwrap();
@@ -3343,10 +3395,13 @@ mod tests {
             valid_until_ms: timestamp * 1000 + 10_000,
             market_feed: None,
         };
-        let message = signing_message(&observation).unwrap();
-        let book = PriceBook {
-            schema_version: 1,
-            prices: vec![SignedPrice {
+        let sell_policy = PricePolicy {
+            token: bound.plan.context.sell_token.clone(),
+            ..policy.clone()
+        };
+        let authorize = |observation: PriceObservation| {
+            let message = signing_message(&observation).unwrap();
+            SignedPrice {
                 observation,
                 signatures: signers
                     .iter()
@@ -3355,7 +3410,18 @@ mod tests {
                         signature: hex::encode(signer.sign(&message)),
                     })
                     .collect(),
-            }],
+            }
+        };
+        let book = PriceBook {
+            schema_version: 1,
+            prices: vec![
+                authorize(PriceObservation {
+                    token: sell_policy.token.clone(),
+                    policy_hash: sell_policy.identity().unwrap(),
+                    ..observation.clone()
+                }),
+                authorize(observation),
+            ],
         };
         serde_json::to_writer(price_file.as_file(), &book).unwrap();
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
@@ -3365,6 +3431,10 @@ mod tests {
         config.config.chains[0].genesis_hash = rpc.genesis_hash;
         config.config.routing.max_state_age_ms = 315_360_000_000;
         config.config.routing.max_splits = 2;
+        if worker.is_some() {
+            config.config.routing.quote_ttl_ms = 60_000;
+            config.config.simulation.timeout_ms = 20_000;
+        }
         let simulation = &mut config.config.simulation;
         simulation.backend = "revm-fixture".into();
         simulation.rpc_url.clear();
@@ -3375,13 +3445,20 @@ mod tests {
         simulation.max_memory_bytes = 16 << 20;
         simulation.concurrency = 1;
         simulation.max_gas = 15_000_000;
-        simulation.candidate_cost_max_plans = 1;
+        let max_plans = if worker.is_some() { 2 } else { 1 };
+        simulation.candidate_cost_max_plans = max_plans;
         simulation.native_valuation = Some(NativeValuationConfig {
             observations_file: price_file.path().to_str().unwrap().into(),
             publication_journal: None,
-            policies: vec![policy],
+            policies: vec![policy, sell_policy],
         });
-        let api = crate::Api::new(config).unwrap();
+        let mut api = crate::Api::new(config).unwrap();
+        let run_worker = worker.is_some();
+        if let Some(path) = worker {
+            let backend = Arc::get_mut(api.local_simulation.as_mut().unwrap()).unwrap();
+            backend.worker_sha256 = executable_sha256(&path).unwrap();
+            backend.worker_path = path;
+        }
         let mut reference = bound.plan.snapshot.clone();
         reference.block.chain_key = chain.into();
         reference.block.timestamp_ms = timestamp * 1000;
@@ -3405,10 +3482,10 @@ mod tests {
         exact_out["maxSellAmount"] =
             json!(Amount::checked(&bound.plan.allocation.sell_amount.0 * 2u8).unwrap());
         for quote in [
-            api.quote(serde_json::from_value(exact_in).unwrap())
+            api.quote(serde_json::from_value(exact_in.clone()).unwrap())
                 .await
                 .unwrap(),
-            api.quote_exact_out(serde_json::from_value(exact_out).unwrap())
+            api.quote_exact_out(serde_json::from_value(exact_out.clone()).unwrap())
                 .await
                 .unwrap(),
         ] {
@@ -3445,7 +3522,7 @@ mod tests {
             );
             let reserves = &ranking["preSignatureFeeReserves"];
             assert_eq!(reserves["quoteViewId"], quote["quoteViewId"]);
-            assert_eq!(reserves["maxPlans"], 1);
+            assert_eq!(reserves["maxPlans"], max_plans);
             assert_eq!(reserves["attemptedPlans"], 1);
             assert_eq!(reserves["budgetExhausted"], false);
             assert_eq!(reserves["unavailableReasons"], json!({}));
@@ -3504,6 +3581,9 @@ mod tests {
             assert_eq!(built["ready"], false);
             assert!(built["completeChainFeeNative"].is_null());
         }
+        if run_worker {
+            signed_op_compare_roundtrip(&api, exact_in, exact_out).await;
+        }
         let mut cached = api.cache.lock().unwrap().values().next().unwrap().clone();
         cached.response["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"]
             ["preSignatureFeeReserve"]["transactionTemplateHash"] = "other-template".into();
@@ -3518,6 +3598,210 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(failure.code, "OP_FEE_RESERVE_BINDING_MISMATCH");
+    }
+
+    async fn signed_op_compare_roundtrip(api: &crate::Api, exact_in: Value, exact_out: Value) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        async fn post(api: &crate::Api, path: &str, body: Value) -> (u16, Value) {
+            let response = api
+                .handler()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("authorization", format!("Bearer {}", api.config.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 2 << 20)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let mut prior_mode = None;
+        for (path, request, field, exact_out) in [
+            ("/v1/quote", exact_in, "buyTokenFee", false),
+            ("/v1/quote-exact-out", exact_out, "sellTokenFee", true),
+        ] {
+            let (status, primary) = post(api, path, request.clone()).await;
+            assert_eq!(status, 200, "{primary}");
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let mut alternate_request = request;
+            alternate_request["constraints"] = json!({"maxHops":1});
+            let (status, alternate) = post(api, path, alternate_request).await;
+            assert_eq!(status, 200, "{alternate}");
+            let ids = [
+                primary["quoteId"].as_str().unwrap(),
+                alternate["quoteId"].as_str().unwrap(),
+            ];
+            assert_ne!(ids[0], ids[1], "distinct candidate quote IDs");
+            assert_eq!(api.config.config.simulation.candidate_cost_max_plans, 2);
+            let comparison = format!("/v1/quotes/{}/compare-signed-op", ids[0]);
+            let body = json!({"alternateQuoteIds":[ids[1]]});
+            let (_, unavailable) = post(api, &comparison, body.clone()).await;
+            assert_eq!(
+                unavailable["error"],
+                "SIGNED_OP_COMPARISON_EVIDENCE_REQUIRED"
+            );
+            let mut outcomes = Vec::new();
+            for (index, id) in ids.iter().enumerate() {
+                let (status, built) = post(api, &format!("/v1/quotes/{id}/build"), json!({})).await;
+                assert_eq!(status, 200, "{built}");
+                let signed = sign_legacy_op_fixture(&built["rpcTransaction"], index == 1);
+                let wire = hex::decode(&signed["signedWire"].as_str().unwrap()[2..]).unwrap();
+                let data_gas: u128 = wire.iter().map(|b| if *b == 0 { 4 } else { 16 }).sum();
+                let expected_l1 = (data_gas + 188) * 30_000_000_000 * 684_000 / 1_000_000;
+                let (status, outcome) = post(
+                    api,
+                    &format!("/v1/quotes/{id}/simulate"),
+                    json!({"signedOpTransaction":signed}),
+                )
+                .await;
+                assert_eq!(status, 200, "{outcome}");
+                assert_eq!(outcome["verification"]["success"], true, "{outcome}");
+                let gas = u128::from(outcome["fees"]["evmGasUsed"].as_u64().unwrap());
+                let gas_price = u128::from_str_radix(
+                    &built["rpcTransaction"]["gasPrice"].as_str().unwrap()[2..],
+                    16,
+                )
+                .unwrap();
+                assert_eq!(outcome["costs"]["l1DataNative"], expected_l1.to_string());
+                assert_eq!(outcome["costs"]["gasNative"], (gas * gas_price).to_string());
+                assert_eq!(outcome["costs"]["operatorNative"], "0");
+                assert_eq!(
+                    outcome["costs"]["payerNetNativeDebit"],
+                    (gas * gas_price + expected_l1).to_string()
+                );
+                outcomes.push(outcome);
+            }
+            let (status, ranked) = post(api, &comparison, body.clone()).await;
+            assert_eq!(status, 200, "{ranked}");
+            assert_eq!(ranked["preferredQuoteId"], ids[1]);
+            let rows = ranked["candidates"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (row, measured) in rows.iter().zip(outcomes.iter()) {
+                assert_eq!(
+                    row["transactionHash"],
+                    measured["costs"]["sourceEvidence"]["transactionHash"]
+                );
+                let cost = &measured["costs"]["transactionEconomics"];
+                assert_eq!(row["feeAtoms"], cost[field]);
+                let amount = cost[if exact_out {
+                    "actualInput"
+                } else {
+                    "actualOutput"
+                }]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+                let fee = cost[field].as_str().unwrap().parse().unwrap();
+                assert_eq!(
+                    row["signedObjectiveAtoms"],
+                    xone_optimizer::cost_scoring::fee_adjusted_objective(&amount, &fee, exact_out)
+                        .to_string()
+                );
+            }
+            let (_, duplicate) =
+                post(api, &comparison, json!({"alternateQuoteIds":[ids[0]]})).await;
+            assert_eq!(duplicate["error"], "INVALID_SIGNED_OP_COMPARISON");
+            if let Some(other) = &prior_mode {
+                let (_, incompatible) =
+                    post(api, &comparison, json!({"alternateQuoteIds":[other]})).await;
+                assert_eq!(
+                    incompatible["error"],
+                    "SIGNED_OP_COMPARISON_INCOMPATIBLE_QUOTE"
+                );
+            } else {
+                prior_mode = Some(ids[0].to_owned());
+                {
+                    let mut cache = api.cache.lock().unwrap();
+                    cache
+                        .get_mut(ids[1])
+                        .unwrap()
+                        .simulation_evidence
+                        .as_mut()
+                        .unwrap()["costs"]["sourceEvidence"]["receiptHash"] = "0".repeat(64).into();
+                }
+                let (_, invalid) = post(api, &comparison, body).await;
+                assert_eq!(invalid["error"], "SIGNED_OP_COMPARISON_EVIDENCE_MISMATCH");
+            }
+        }
+    }
+
+    fn sign_legacy_op_fixture(tx: &Value, cheap: bool) -> Value {
+        use alloy_primitives::{keccak256, U256};
+        use secp256k1::{Message, Secp256k1, SecretKey};
+
+        fn encode_uint(value: U256) -> Vec<u8> {
+            let bytes = value.to_be_bytes::<32>();
+            alloy_rlp::encode(&bytes[bytes.iter().position(|b| *b != 0).unwrap_or(32)..])
+        }
+        fn list(bytes: Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: bytes.len(),
+            }
+            .encode(&mut out);
+            out.extend(bytes);
+            out
+        }
+        let number = |key: &str| tx[key].as_str().unwrap().parse::<U256>().unwrap();
+        let bytes =
+            |key: &str| hex::decode(tx[key].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
+        let parts = [
+            encode_uint(number("nonce")),
+            encode_uint(number("gasPrice")),
+            encode_uint(number("gas")),
+            alloy_rlp::encode(bytes("to").as_slice()),
+            encode_uint(number("value")),
+            alloy_rlp::encode(bytes("data").as_slice()),
+        ]
+        .concat();
+        let chain = number("chainId");
+        let unsigned = list([parts.clone(), encode_uint(chain), vec![0x80, 0x80]].concat());
+        let message = Message::from_digest(keccak256(&unsigned).into());
+        let mut secret = [0; 32];
+        // Known key of the offline V2 fixture.
+        secret[31] = 1;
+        let secret = SecretKey::from_slice(&secret).unwrap();
+        let signer = Secp256k1::new();
+        let signed = |attempt: u32| {
+            let mut entropy = [0; 32];
+            entropy[..4].copy_from_slice(&attempt.to_be_bytes());
+            let (recovery, signature) = signer
+                .sign_ecdsa_recoverable_with_noncedata(&message, &secret, &entropy)
+                .serialize_compact();
+            let v = chain * U256::from(2) + U256::from(35 + recovery.to_i32() as u64);
+            list(
+                [
+                    parts.clone(),
+                    encode_uint(v),
+                    encode_uint(U256::from_be_slice(&signature[..32])),
+                    encode_uint(U256::from_be_slice(&signature[32..])),
+                ]
+                .concat(),
+            )
+        };
+        let data_gas = |wire: &Vec<u8>| {
+            wire.iter()
+                .map(|byte| if *byte == 0 { 4 } else { 16 })
+                .sum::<u64>()
+        };
+        let wire = if cheap {
+            (0..1024).map(signed).min_by_key(data_gas).unwrap()
+        } else {
+            (0..32).map(signed).max_by_key(data_gas).unwrap()
+        };
+        json!({"transactionHash":format!("{:#x}",keccak256(&wire)),
+            "signedWire":format!("0x{}",hex::encode(wire))})
     }
 
     #[tokio::test]
