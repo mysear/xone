@@ -703,55 +703,102 @@ impl PublicSource {
         Ok([full, signatures])
     }
 
-    async fn bind_head(&mut self, c: &HistoryClaim) -> Result<(Value, Value)> {
-        let genesis = self.call("getGenesisHash", json!([])).await?;
-        if genesis.as_str() != Some(&c.dataset.genesis_hash) {
+    async fn head_receipts(&self, c: &HistoryClaim) -> Result<([RpcReceipt; 3], u64)> {
+        let (genesis, finalized, block) = tokio::try_join!(
+            self.receipt("getGenesisHash", json!([])),
+            self.receipt("getSlot", json!([{"commitment":"finalized"}])),
+            self.header_receipt(c.head.slot),
+        )?;
+        if value(&genesis)?.as_str() != Some(&c.dataset.genesis_hash) {
             return Err(err("HISTORY_GENESIS_MISMATCH"));
         }
-        let slot = self
-            .call("getSlot", json!([{"commitment":"finalized"}]))
-            .await?;
-        if slot.as_u64().ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))? < c.head.slot {
+        if value(&finalized)?
+            .as_u64()
+            .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
+            < c.head.slot
+        {
             return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
         }
-        let head_params = json!([c.head.slot,{"encoding":"json","transactionDetails":"none","rewards":false,"commitment":"finalized","maxSupportedTransactionVersion":0}]);
-        let h = self.call("getBlock", head_params.clone()).await?;
-        if h["blockhash"].as_str() != Some(&c.head.hash) {
+        let (hash, parent, previous) =
+            header(c.head.slot, &value(&block)?, xone_observability::now_ms())?;
+        if hash != c.head.hash || previous != c.head.parent_hash {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
-        Ok((head_params, h))
+        Ok(([genesis, finalized, block], parent))
+    }
+
+    async fn header_receipt(&self, slot: u64) -> Result<RpcReceipt> {
+        self.receipt(
+            "getBlock",
+            json!([slot, {
+                "encoding":"json","transactionDetails":"none","rewards":false,
+                "commitment":"finalized","maxSupportedTransactionVersion":0
+            }]),
+        )
+        .await
     }
 
     async fn retention_floor(mut self, c: &HistoryClaim) -> Result<u64> {
-        let (_, head) = self.bind_head(c).await?;
-        let (_, _, parent) = header(c.head.slot, &head, xone_observability::now_ms())?;
-        if parent != c.head.parent_hash {
-            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
-        }
+        self.head_receipts(c).await?;
         let floor = self
             .call("getFirstAvailableBlock", json!([]))
             .await?
             .as_u64()
             .filter(|slot| c.from < *slot && *slot < c.head.slot)
             .ok_or_else(|| err("HISTORY_RETENTION_UNKNOWN"))?;
-        let block = self
-            .call(
-                "getBlock",
-                json!([floor,{
-                    "encoding":"json","transactionDetails":"none","rewards":false,
-                    "commitment":"finalized","maxSupportedTransactionVersion":0
-                }]),
-            )
-            .await?;
+        let block = value(&self.header_receipt(floor).await?)?;
         header(floor, &block, xone_observability::now_ms())?;
         Ok(floor)
     }
 
-    async fn fetch(mut self, c: &HistoryClaim) -> Result<HistoryPage> {
-        let (head_params, h) = self.bind_head(c).await?;
-        let enumerated = self
-            .call("getBlocks", json!([c.from,c.to,{"commitment":"finalized"}]))
+    async fn successor_receipts(
+        &self,
+        c: &HistoryClaim,
+        head_parent: u64,
+    ) -> Result<(Vec<RpcReceipt>, u64)> {
+        if head_parent <= c.to {
+            return Ok((Vec::new(), head_parent));
+        }
+        let lookup = self
+            .receipt(
+                "getBlocksWithLimit",
+                json!([c.to+1,1,{"commitment":"finalized"}]),
+            )
             .await?;
+        let next = value(&lookup)?;
+        let rows = next
+            .as_array()
+            .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?;
+        let slot = match rows.as_slice() {
+            [] => return Err(err("HISTORY_RPC_UNAVAILABLE")),
+            [row] => row
+                .as_u64()
+                .filter(|s| c.to < *s && *s <= c.head.slot)
+                .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?,
+            _ => return Err(err("HISTORY_SUCCESSOR_UNKNOWN")),
+        };
+        if slot == c.head.slot {
+            return Ok((vec![lookup], head_parent));
+        }
+        let block = self.header_receipt(slot).await?;
+        let (_, parent, _) = header(slot, &value(&block)?, xone_observability::now_ms())?;
+        Ok((vec![lookup, block], parent))
+    }
+
+    async fn fetch(mut self, c: &HistoryClaim) -> Result<HistoryPage> {
+        let (opening, head_parent) = self.head_receipts(c).await?;
+        let ((enumeration, enumerated), (successor, right_parent)) = tokio::try_join!(
+            async {
+                let enumeration = self
+                    .receipt("getBlocks", json!([c.from,c.to,{"commitment":"finalized"}]))
+                    .await?;
+                let enumerated = value(&enumeration)?;
+                Ok((enumeration, enumerated))
+            },
+            self.successor_receipts(c, head_parent)
+        )?;
+        self.raw.extend(opening);
+        self.raw.push(enumeration);
         let listed = enumerated
             .as_array()
             .ok_or_else(|| err("HISTORY_ENUMERATION"))?;
@@ -766,11 +813,7 @@ impl PublicSource {
             }
             slots.push(slot);
         }
-        if slots.is_empty()
-            && h["parentSlot"]
-                .as_u64()
-                .is_some_and(|p| (c.from..=c.to).contains(&p))
-        {
+        if slots.is_empty() && right_parent >= c.from {
             return Err(err("HISTORY_COVERAGE_UNKNOWN"));
         }
         let mut produced = Vec::with_capacity(slots.len());
@@ -797,41 +840,12 @@ impl PublicSource {
                 self.raw.extend(receipts);
             }
         }
-        if h["parentSlot"].as_u64().is_none_or(|p| p > c.to) {
-            let next = self
-                .call(
-                    "getBlocksWithLimit",
-                    json!([c.to+1,1,{"commitment":"finalized"}]),
-                )
-                .await?;
-            let rows = next
-                .as_array()
-                .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?;
-            if rows.is_empty() {
-                return Err(err("HISTORY_RPC_UNAVAILABLE"));
-            }
-            if rows.len() != 1 {
-                return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
-            }
-            let slot = rows[0]
-                .as_u64()
-                .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?;
-            if slot <= c.to || slot > c.head.slot {
-                return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
-            }
-            if slot != c.head.slot {
-                let successor = self.call("getBlock",json!([slot,{"encoding":"json","transactionDetails":"none","rewards":false,"commitment":"finalized","maxSupportedTransactionVersion":0}])).await?;
-                if slots.is_empty()
-                    && header(slot, &successor, xone_observability::now_ms())?.1 >= c.from
-                {
-                    return Err(err("HISTORY_COVERAGE_UNKNOWN"));
-                }
-            }
+        self.raw.extend(successor);
+        let ([genesis, finalized, block], closing_parent) = self.head_receipts(c).await?;
+        if head_parent != closing_parent {
+            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
-        self.call("getBlock", head_params).await?;
-        self.call("getSlot", json!([{"commitment":"finalized"}]))
-            .await?;
-        self.call("getGenesisHash", json!([])).await?;
+        self.raw.extend([block, finalized, genesis]);
         Ok(HistoryPage {
             dataset: c.dataset.clone(),
             canonical_revision: c.canonical_revision,

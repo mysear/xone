@@ -90,6 +90,12 @@ response bytes as Base64. Readers also accept the numeric-byte arrays stored by
 older versions. Transfer limits use decoded bytes and storage quotas use the
 serialized page size.
 
+The opening and closing checks each read the genesis hash, finalized slot,
+and bound block header concurrently. The opening check completes before
+enumeration, and the closing check runs after all page evidence is read.
+Enumeration and successor lookup can overlap. The page keeps the same receipt
+order for replay, and a changed bound head or parent invalidates the page.
+
 New pages retain the block identities under `produced`. Transaction arrays and
 metadata are stored once, in the Base64 `raw` receipt for the same slot with
 `transactionDetails: full`. `HistoryPage::decode` reconstructs the arrays when
