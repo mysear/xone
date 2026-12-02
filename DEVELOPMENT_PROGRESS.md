@@ -7065,6 +7065,18 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网常规 Parser 使用 PublicNode 补扫，45.015 秒内连续归档 `476622973–476622976` 两页，共 19,630,656 字节。Solana 官方 RPC 独立核对 2,311 笔有序主签名。QuickNode 在线水位从 `476622973` 推进至 `476623144`，初始、补扫中和结束各通过四份双向两跳报价。下一历史槽位为 `476622977`，仍待补 167 槽，持续追赶和原生历史 Bank 门槛仍待验收。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
 
+## Solana 历史多源分配与独立读取期限（2026-12-03，P0-1）
+
+常规 Rust Parser 同次领取两页且至少两条历史 RPC 可用时，前页沿用原有来源顺序，后页优先访问下一可用端点。两页分别核对开闭锚点和完整区块及签名证据，每页仍在自己的字节预算和总期限内切换来源。成功页记录实际来源指纹，相邻边界继续按页顺序校验。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+历史读取支持 `history.solana_rpc_read_timeout_ms`，范围为 1–15,000 毫秒。未配置时沿用原有期限，在线 RPC 和归档仍采用各自的期限。以之前归档过的固定主网槽位 `476632003` 探测 PublicNode，完整视图返回 3,695,406 字节及 589 笔交易，单次读取耗时 6.522 秒。常规 Parser 回归中，700 毫秒期限在 `129` 处超时，独立设为 2,000 毫秒后接收需要 1,100 毫秒的枚举并连续提交至 `129`。另一回归确认后页优先使用第二端点，遇到 503 时从原游标交给第一端点，结果的来源指纹与实际提交者一致。 [调度与期限回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+主网用 PublicNode 和 Solana 官方 RPC 补扫、QuickNode 在线读取，配置双页和 15,000 毫秒读取期限。90.851 秒容量窗口中观察到两页同时读取，连续持久化推进 2 槽，另有 2 槽离散覆盖。同期 finalized 推进 427 槽，结束时连续积压 456 槽，未形成可供独立核对的已归档前缀。采样报出 `HISTORY_PAGE_BUDGET`，在线前、中、后各四份报价通过。持续追赶和原生历史 Bank 仍待验收。
+
+同配置按两页归档门槛复跑，通过 120.471 秒主网联验。连续归档 `476635391–476635397` 共两页，均由 PublicNode 提供。Pocket 独立核对 25,698,148 字节归档中的 2,511 笔有序交易主签名，12 份在线双向两跳报价全部通过。结束时在线水位为 `476635838`，总覆盖 9 槽，仍缺 438 槽。该复跑验证归档交付及报价，并记录实际来源指纹。 [主网复验](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Rust 配置与定向回归共 185 项通过、3 项独立环境用例跳过，Python 普通和优化模式各 49 项通过、2 项跳过。进度文档 17 项检查、Rust 格式和定向 Clippy 均通过。
+
 ## Solana 历史双页归档与本地回执（2026-12-03，P0-1）
 
 常规 Rust Parser 在双页模式下可同时准备和上传两份已落盘的历史页，并按页顺序完成本地回执写入。每份归档仍先校验远端原页再发布及读回清单，本地原件与容量只在回执和相邻边界一并落盘后释放。默认模式每轮处理一份。已有的条数、字节预算和后台墙钟占比继续约束调度。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

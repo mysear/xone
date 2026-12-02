@@ -230,13 +230,14 @@ class LiveHistoryTests(unittest.TestCase):
         with (
             patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
                                       '--history-pages', '2', '--witness-endpoint', 'witness',
-                                      '--history-capacity-seconds', '90']),
+                                      '--history-capacity-seconds', '90', '--history-rpc-read-timeout-ms', '15000']),
             patch.object(process, 'run_live_quote', return_value=report) as run,
             patch('builtins.print') as output,
             self.assertRaises(SystemExit) as result,
         ):
             process.main()
         self.assertEqual(run.call_args.kwargs['history_capacity_seconds'], 90)
+        self.assertEqual(run.call_args.kwargs['history_rpc_read_timeout_ms'], 15000)
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(json.loads(output.call_args.args[0]), report)
 

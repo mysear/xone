@@ -1329,6 +1329,7 @@ impl HistoryScheduler {
 pub struct HistoryRuntimeStatus {
     pub max_worker_share: f64,
     pub parallel_pages: u8,
+    pub rpc_read_timeout_ms: u64,
     pub closed: bool,
     pub last_work_ms: u64,
     pub cooldown_ms: u64,
@@ -1345,6 +1346,7 @@ pub struct HistoryRuntime {
     parallel_pages: u8,
     enabled: bool,
     timeout: Duration,
+    rpc_read_timeout: Duration,
     limits: HistoryLimits,
     status: Mutex<(u64, u64, String)>,
     archive: Option<Remote>,
@@ -1382,9 +1384,12 @@ impl HistoryRuntime {
         let scheduler = HistoryScheduler::new(h.max_worker_share)?;
         let timeout =
             Duration::from_millis(config.config.journal.request_timeout_ms.clamp(1, 5000));
-        let http = build_client(Duration::from_millis(
-            config.config.journal.request_timeout_ms,
-        ))?;
+        let rpc_read_timeout = h
+            .solana_rpc_read_timeout_ms
+            .map_or(timeout, Duration::from_millis);
+        let http = build_client(
+            Duration::from_millis(config.config.journal.request_timeout_ms).max(rpc_read_timeout),
+        )?;
         let archive = if h.solana_archive_offload {
             let journal = &config.config.journal;
             let store = journal
@@ -1451,6 +1456,7 @@ impl HistoryRuntime {
             parallel_pages: h.solana_parallel_pages.unwrap_or(1),
             enabled: h.enabled,
             timeout,
+            rpc_read_timeout,
             limits,
             status: Mutex::new((0, 0, String::new())),
             archive,
@@ -1486,6 +1492,7 @@ impl HistoryRuntime {
         Ok(HistoryRuntimeStatus {
             max_worker_share: self.share,
             parallel_pages: self.parallel_pages,
+            rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
             last_work_ms: s.0,
             cooldown_ms: s.1,
@@ -1518,6 +1525,25 @@ impl HistoryRuntime {
             .archive_receipt(dataset, revision, from, to)
     }
 
+    fn ready_sources<'a>(
+        &'a self,
+        key: &str,
+        preferred: Option<&str>,
+        now: tokio::time::Instant,
+    ) -> impl Iterator<Item = &'a HistorySource> + 'a {
+        let sources = &self.sources[key];
+        let preferred = preferred.and_then(|fingerprint| {
+            sources
+                .iter()
+                .position(|source| source.fingerprint == fingerprint)
+        });
+        preferred
+            .into_iter()
+            .chain((0..sources.len()).filter(move |i| Some(*i) != preferred))
+            .map(|i| &sources[i])
+            .filter(move |source| !source.cooling(now))
+    }
+
     async fn try_sources<T, Read>(
         &self,
         key: &str,
@@ -1529,21 +1555,11 @@ impl HistoryRuntime {
     where
         Read: Future<Output = Result<T>> + Send,
     {
-        let sources = &self.sources[key];
-        let preferred = preferred.and_then(|fingerprint| {
-            sources
-                .iter()
-                .position(|source| source.fingerprint == fingerprint)
-        });
-        let now = tokio::time::Instant::now();
-        let order = preferred
-            .into_iter()
-            .chain((0..sources.len()).filter(|i| Some(*i) != preferred))
-            .map(|i| &sources[i])
-            .filter(|source| !source.cooling(now))
+        let order = self
+            .ready_sources(key, preferred, tokio::time::Instant::now())
             .collect::<Vec<_>>();
         let available = order.len();
-        let mut last = err(if available < sources.len() {
+        let mut last = err(if available < self.sources[key].len() {
             "HISTORY_HTTP_RETRY_AFTER"
         } else {
             "HISTORY_SOURCE_UNREACHABLE"
@@ -1582,10 +1598,10 @@ impl HistoryRuntime {
         &self,
         key: &str,
         claim: &HistoryClaim,
+        preferred: Option<&str>,
         deadline: tokio::time::Instant,
     ) -> Result<HistoryRead> {
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
-        let preferred = claim.last_rpc_source_fingerprint.as_deref();
         match self
             .try_sources(key, preferred, deadline, &remaining, |source, end| {
                 source.fetch(claim, end)
@@ -1924,18 +1940,34 @@ impl HistoryRuntime {
             return Ok(false);
         };
 
+        let second = claims.next();
+        let alternate = second.as_ref().and_then(|_| {
+            self.ready_sources(
+                key,
+                first.last_rpc_source_fingerprint.as_deref(),
+                tokio::time::Instant::now(),
+            )
+            .nth(1)
+            .map(|source| source.fingerprint.as_str())
+        });
         let mut second_stop = stop.clone();
         let mut second_changes = changes.clone();
         let earlier = async {
-            let outcome = self.fetch_claim(key, &first, stop, changes).await;
+            let outcome = self.fetch_claim(key, &first, None, stop, changes).await;
             self.finish_claim(queue, first, outcome).await
         };
-        let Some(second) = claims.next() else {
+        let Some(second) = second else {
             return earlier.await;
         };
         let (first_result, mut second_outcome) = tokio::join!(
             earlier,
-            self.fetch_claim(key, &second, &mut second_stop, &mut second_changes)
+            self.fetch_claim(
+                key,
+                &second,
+                alternate,
+                &mut second_stop,
+                &mut second_changes
+            )
         );
         // The later page can finish its read early, but commits only after
         // the first claim settles so adjacent evidence is checked in order.
@@ -1953,16 +1985,18 @@ impl HistoryRuntime {
         &self,
         key: &str,
         claim: &HistoryClaim,
+        preferred: Option<&str>,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<Option<FetchedHistory>> {
         let source_started = tokio::time::Instant::now();
-        let deadline = source_started + self.timeout;
+        let deadline = source_started + self.rpc_read_timeout;
+        let preferred = preferred.or(claim.last_rpc_source_fingerprint.as_deref());
         let outcome = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(None),
             _ = changes.changed() => return Ok(None),
-            result = self.read_history(key, claim, deadline) => result,
+            result = self.read_history(key, claim, preferred, deadline) => result,
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(err("HISTORY_SOURCE_DEADLINE"));
@@ -1970,7 +2004,7 @@ impl HistoryRuntime {
         outcome.map(|read| {
             Some(FetchedHistory {
                 read,
-                source_has_headroom: source_started.elapsed() <= self.timeout / 2,
+                source_has_headroom: source_started.elapsed() <= self.rpc_read_timeout / 2,
             })
         })
     }

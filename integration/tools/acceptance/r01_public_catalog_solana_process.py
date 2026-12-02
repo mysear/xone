@@ -927,6 +927,7 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                                       and (capacity is None or capacity['passed'])),
                    'requested_pages': minimum_pages, 'quote_error': quote_error,
                    'parallel_pages': runtime.get('parallel_pages', 1),
+                   'rpc_read_timeout_ms': runtime.get('rpc_read_timeout_ms'),
                    'from': start, 'finalized_head': head, 'next_slot': next_slot,
                    'missing_slots': head - start - covered, 'covered_slots': covered,
                    'prefix_slots': prefix_slots,
@@ -942,11 +943,13 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
                    fallback_endpoint=None, verify_rpc_failover=False, source_evidence_bin=None,
                    history_pages=0, history_endpoints=(), history_parallel_pages=1,
-                   history_capacity_seconds=None):
+                   history_capacity_seconds=None, history_rpc_read_timeout_ms=None):
     require(history_parallel_pages == 1 or (history_pages and history_parallel_pages == 2),
             'live-history-parallel-pages-requires-history')
     require(history_capacity_seconds is None or (history_pages and 30 <= history_capacity_seconds <= 300),
             'live-history-capacity-requires-history-and-bounded-window')
+    require(history_rpc_read_timeout_ms is None or (history_pages and 1 <= history_rpc_read_timeout_ms <= 15000),
+            'live-history-rpc-read-timeout-requires-history-and-bounded-timeout')
     if verify_rpc_failover:
         require(fallback_endpoint and fallback_endpoint.rstrip('/') != endpoint.rstrip('/'),
                 'live-rpc-failover-requires-distinct-endpoints')
@@ -996,6 +999,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             configs['parser']['history'].update(enabled=True, solana_archive_offload=True)
             if history_parallel_pages == 2:
                 configs['parser']['history']['solana_parallel_pages'] = history_parallel_pages
+            if history_rpc_read_timeout_ms is not None:
+                configs['parser']['history']['solana_rpc_read_timeout_ms'] = history_rpc_read_timeout_ms
             if history_endpoints:
                 configs['parser']['history']['solana_rpc_urls'] = {CHAIN: list(history_endpoints)}
             configs['parser']['journal'].update(
@@ -1088,6 +1093,9 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             )
             require(result['history_backfill']['parallel_pages'] == history_parallel_pages,
                     'live-history-parallel-pages-mismatch')
+            require(history_rpc_read_timeout_ms is None
+                    or result['history_backfill']['rpc_read_timeout_ms'] == history_rpc_read_timeout_ms,
+                    'live-history-rpc-read-timeout-mismatch')
             allowed = {digest(json.dumps(['public-solana-rpc-history-v1', url], ensure_ascii=False,
                                          separators=(',', ':')).encode()) for url in history_endpoints or rpc_urls}
             require(all(page['rpc_source_fingerprint'] in allowed
@@ -1174,6 +1182,8 @@ def main():
                       help='maximum number of finalized history pages read together')
     live.add_argument('--history-capacity-seconds', type=int, choices=range(30, 301), metavar='30..300',
                       help='require independently verified backlog clearance faster than the finalized head')
+    live.add_argument('--history-rpc-read-timeout-ms', type=int, metavar='1..15000',
+                      help='set the total RPC deadline for each historical page and its fallbacks')
     live.add_argument('--advanced-clmm', action='store_true',
                       help='use the Raydium CLMM profile for rewards, orders and bitmap extension')
     live.add_argument('--account-batch-size', type=int, choices=range(2, 101), metavar='2..100',
@@ -1206,6 +1216,11 @@ def main():
             live.error('--history-parallel-pages 2 requires --history-pages')
         if args.history_capacity_seconds is not None and not args.history_pages:
             live.error('--history-capacity-seconds requires --history-pages')
+        if args.history_rpc_read_timeout_ms is not None:
+            if not args.history_pages:
+                live.error('--history-rpc-read-timeout-ms requires --history-pages')
+            if not 1 <= args.history_rpc_read_timeout_ms <= 15000:
+                live.error('--history-rpc-read-timeout-ms must be between 1 and 15000')
         if args.source_evidence_bin is not None and not args.source_evidence_bin.is_file():
             live.error('--source-evidence-bin must point to the built source-evidence-rust binary')
         with ExitStack() as stack:
@@ -1221,6 +1236,7 @@ def main():
                                     history_endpoints=args.history_endpoint,
                                     history_parallel_pages=args.history_parallel_pages,
                                     history_capacity_seconds=args.history_capacity_seconds,
+                                    history_rpc_read_timeout_ms=args.history_rpc_read_timeout_ms,
                                     source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
                                     **bank_inputs)
         print(json.dumps(report, indent=2))

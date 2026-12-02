@@ -21,6 +21,22 @@ fn solana_parallel_history_pages_are_optional_and_bounded() {
 }
 
 #[test]
+fn solana_history_rpc_read_timeout_is_optional_and_bounded() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    let mut history = serde_json::to_value(&cfg.history).unwrap();
+    assert!(history.get("solana_rpc_read_timeout_ms").is_none());
+    history["solana_rpc_read_timeout_ms"] = 15_000.into();
+    cfg.history = serde_json::from_value(history).unwrap();
+    assert!(cfg.validate("chain-parser-rust").is_ok());
+    for (timeout, valid) in [(0, false), (1, true), (15_001, false)] {
+        cfg.history.solana_rpc_read_timeout_ms = Some(timeout);
+        assert_eq!(cfg.validate("chain-parser-rust").is_ok(), valid);
+    }
+}
+
+#[test]
 fn solana_archive_limits_are_optional_and_bounded() {
     let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
         .unwrap()

@@ -147,6 +147,18 @@ keeps its original primary-endpoint fingerprint. Within that dataset, the
 last endpoint to commit a page is preferred after restart if still configured.
 Status exposes its fingerprint as `last_rpc_source_fingerprint`.
 
+With two leased pages and at least two ready URLs, the earlier page keeps
+the normal preference and the later page tries the next ready URL first.
+Each page can still retry on another endpoint within its own deadline and
+decoded-response budget. The later result still commits after the earlier
+attempt settles, with adjacent finalized block links checked at commit.
+
+Set `history.solana_rpc_read_timeout_ms` to 1–15000 ms to give each page and
+its source fallbacks a separate total deadline. The default inherits
+`journal.request_timeout_ms`, capped at 5000 ms for history. The override
+leaves the online RPC and archive deadlines in place. History status reports
+the effective page deadline as `rpc_read_timeout_ms`.
+
 When a history endpoint returns HTTP 429 or 503 with a valid `Retry-After`,
 the worker defers requests to that URL until the specified delay or date.
 The cooldown is shared across chains using the same configured history URL
