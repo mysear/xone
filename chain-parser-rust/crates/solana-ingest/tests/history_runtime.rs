@@ -114,6 +114,9 @@ impl Service<http::Request<tonic::body::Body>> for Geyser {
     fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
         let s = self.clone();
         Box::pin(async move {
+            if req.uri().path() != "/geyser.Geyser/Subscribe" {
+                return Ok(tonic::Status::unimplemented("method").into_http());
+            }
             Ok(tonic::server::Grpc::new(RawCodec)
                 .streaming(Subscribe(s), req)
                 .await)
@@ -512,7 +515,7 @@ async fn public_history_rpc(
                     .filter(|call| call["method"] == "getBlocks" && call["params"][0] == 2)
                     .count();
                 if attempts == 1 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    std::future::pending::<()>().await;
                 } else if attempts == 2 {
                     s.pending.send_replace(true);
                     s.release_first_page.acquire().await.unwrap().forget();
@@ -2266,6 +2269,14 @@ async fn conflicting_backup_signatures_cannot_advance_history() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     let (mut h, source, server) = setup(10).await;
+    // This fixture publishes one live bank and does not send heartbeats while history retries.
+    h.cfg.config.startup.max_baseline_age_ms = 8000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 8000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
@@ -2273,7 +2284,13 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
     let (url, http) = api(&parser).await;
-    let before: Value = baseline(&url).await.json().await.unwrap();
+    let before: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let status = wait_history(&url, |s| s["queue"]["records"] == 2).await;
     assert_eq!(status["queue"]["page_slots_hint"], 51);
     assert_eq!(status["queue"]["covered_ranges"][0]["from"], 1);
@@ -2292,7 +2309,13 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
         })
         .collect::<Vec<_>>();
     assert_eq!(ranges, [(1, 99), (1, 49), (50, 99)]);
-    let after: Value = baseline(&url).await.json().await.unwrap();
+    let after: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(before["reference"], after["reference"]);
     parser.close().await;
     http.abort();
@@ -2602,12 +2625,14 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
     h.cfg.config.history.solana_parallel_pages = Some(4);
     h.cfg.config.history.solana_archive_max_bytes = Some(160 << 20);
     h.cfg.config.history.solana_rpc_read_timeout_ms = Some(350);
+    // Keep the single fixture bank fresh through both waits for the retry and repair.
+    h.cfg.config.startup.max_baseline_age_ms = 15_000;
     h.cfg
         .config
         .yellowstone
         .get_mut("solana:localnet")
         .unwrap()
-        .idle_timeout_ms = 8000;
+        .idle_timeout_ms = 15_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
@@ -2615,6 +2640,13 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
     let (url, http) = api(&parser).await;
+    let before: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
         source.pending.subscribe().wait_for(|retry| *retry),
@@ -2640,7 +2672,14 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
     source.release_first_page.add_permits(1);
     let repaired = wait_history(&url, |s| s["queue"]["records"] == 5).await;
     assert_eq!(repaired["queue"]["covered_ranges"][0]["to"], 5);
-    assert!(baseline(&url).await.status().is_success());
+    let response = baseline(&url).await;
+    assert!(
+        response.status().is_success(),
+        "oldest-page retry lost the baseline: {}",
+        response.text().await.unwrap()
+    );
+    let after: Value = response.json().await.unwrap();
+    assert_eq!(before["reference"], after["reference"]);
     parser.close().await;
     http.abort();
     server.abort();

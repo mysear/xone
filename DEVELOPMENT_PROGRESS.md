@@ -7077,6 +7077,12 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 历史补扫并行回归夹具（2026-12-03，P0-1）
+
+默认并行复现了限流缩页后的在线基线读取失败。只发送一个 Bank 的 Yellowstone 夹具在补扫完成前触发空闲截止，重连时还把一元 `SubscribeReplayInfo` 误送进流式订阅。夹具现在只在订阅路径接收流式请求，其他方法返回标准未实现状态。限流缩页用例的基线时效和流空闲预算覆盖其历史等待窗口，并在核对前后在线引用时检查 HTTP 成功状态。
+
+最早超时页用例在完成修复后曾返回 `BASELINE_TOO_OLD`。为静态夹具基线覆盖两段历史等待，首次请求保持未完成直至现有 350 毫秒 RPC 截止触发。继续验证首次重试独占批次、同批其余页的覆盖和修复前后完全相同的在线引用。最终默认并行执行三轮，每轮 41 项全部通过，耗时分别为 22.08、22.16 和 23.02 秒。严格 Clippy 和格式检查通过。 [历史运行回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
 ## Solana 主网恢复后继续报价的缺口核对（2026-12-03，P0-1）
 
 实停验收从认证 journal 逐序定位停机前最后一次提交和新 writer 第一份基线。以两端槽位核对完整的停机缺口，独立 RPC 见证首基线、恢复报价和后续 finalized 快照。两阶段分别核对双向免地址 ExactIn、ExactOut 返回的缺口与各自 Parser 快照完全一致。等待后续报价时历史仍暂停，随后才开始可选历史回补。回归覆盖恢复首基线早于首笔报价以及 journal 序号中断、首记录不是基线、缺口首尾错误的拒绝。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
@@ -7091,7 +7097,7 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 HTTP development journal 与实际 PostgreSQL/Kafka 分别通过三种等效停机跨度。Kafka 旧游标 3 淘汰后，新游标为 11，三个场景恢复的槽位为 `474991169`、`475198169`、`481462169`。每种传输分别复核 12 份相邻下一槽的双向 ExactIn、ExactOut 报价，金额和历史缺口与恢复快照一致，在线代次及 journal 序号前进，writer 与 canonical epoch 保持。Kafka 首笔 FAST 分别为 1,530.921、1,555.818、1,548.549 毫秒，恢复阶段 Chromium 回归通过。Rust 服务定向 40 项通过、3 项可选测试未运行，严格 Clippy 和格式检查通过。 [受控进程验收](integration/tools/acceptance/r04_solana_head_first_recovery.py)
 
-历史运行套件串行复跑 41 项全部通过。此前两次并行运行中，限流后缩页测试均因订阅夹具缺少会话元数据报错，第二次另有最早超时页重试失败。并行稳定性仍待复验。
+历史运行套件串行复跑 41 项全部通过。此前两次并行运行中，限流后缩页测试均因订阅夹具缺少会话元数据报错，第二次另有最早超时页重试失败。该轮并行验证未通过。
 
 ## Solana PostgreSQL/Kafka 恢复发布历史缺口（2026-12-03，P0-1）
 
