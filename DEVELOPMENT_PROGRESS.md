@@ -7083,6 +7083,8 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 主网烟测实际同时停机 60,006 毫秒。冷 Router 四份请求返回 503。journal 停机锚点为 `476755740`，首基线和恢复报价锚定 `476756162`，首笔 FAST 用时 33,145.921 毫秒，历史记录为零。后续 finalized 槽 `476756222` 的四份双向两跳报价仍披露原停机缺口 `476755741–476756161`，并报告本次 RPC 跳槽 `476756163–476756221`。本轮实测使用调试构建。 [本地报告](integration/artifacts/local/r04-solana-outage-continued-smoke.json)
 
+30 天主网实停于 2026-12-03 07:43:31.535（UTC+8）确认 Parser 和 Router 同时退出，从槽 `476757193` 计时。最早恢复时间为 2027-01-02 07:43:31.535（UTC+8）。运行使用提交 `dee2029` 的验收脚本、独立保存的发布构建与持久验收目录。QuickNode 在线、PublicNode 备用、Solana 官方 RPC 独立见证。核对了计时进程、已退出的两个服务和启动二进制摘要。期满后将验证新基线、冷 Router 拒绝、两阶段 FAST 报价和完整停机缺口。 [启动与摘要](integration/artifacts/local/r04-solana-live-outage-2592000s.z5lqf4aa/run.json) · [停机标记](integration/artifacts/local/r04-solana-live-outage-2592000s.z5lqf4aa/status.log)
+
 ## Solana finalized 快照延续停机缺口（2026-12-03，P0-1）
 
 第二次 HEAD_FIRST 基线原先只披露本次停机缺口。解析器现在从同一份耐久在线快照读取上一锚点和已记录的 HEAD_FIRST 缺口。通过 finalized 锚点复验后，新快照继续披露这些区间。稳态 RPC 跳槽仍登记到历史队列，交易历史回补进度由 `history-status` 报告。发布时沿用同一个 RocksDB 提交结果更新内存元数据。三次连续重启和随后 160 次相邻槽刷新保持了三个准确的停机区间，历史队列仍合并为一个未领取任务。
