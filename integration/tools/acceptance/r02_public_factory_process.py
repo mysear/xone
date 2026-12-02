@@ -800,10 +800,9 @@ def stable_input_reference(call, pool):
     return required
 
 
-def stable_pool_reference(case, endpoint):
+def clone_pool_reference(case, endpoint):
     pool = case.static_pool
     tag = hex(case.quote_height)
-    amount = 10**18
 
     def call(to, data):
         return rpc(endpoint, 'eth_call', [dict(to=to, data=data), tag])
@@ -811,27 +810,33 @@ def stable_pool_reference(case, endpoint):
     def check_block():
         block = rpc(endpoint, 'eth_getBlockByNumber', [tag, False])
         require(block['number'] == tag and block['hash'] == case.quote_hash,
-                'STABLE_POOL_BLOCK_CHANGED')
+                'CLONE_POOL_BLOCK_CHANGED')
 
     check_block()
-    required_input = stable_input_reference(call, pool)
+    stable_required = stable_input_reference(call, pool) if uses_stable_curve(pool) else None
     references = []
     for sell in (pool['token0'], pool['token1']):
+        amount = 10**18
+        if stable_required is None:
+            decimals = int(call(sell, '0x313ce567'), 16)
+            require(0 <= decimals <= 18, 'CLONE_POOL_TOKEN_DECIMALS')
+            amount = 10**max(decimals - 2, 0)
         target = pool_amount_out(call, pool['id'], amount, sell)
-        required = required_input(target, sell, amount)
-        references.append((str(required), str(target)))
+        required = (stable_required(target, sell, amount) if stable_required else
+                    volatile_required_input(call, pool, target, sell))
+        references.append((str(amount), (str(required), str(target))))
     check_block()
-    return str(amount), tuple(references)
+    return tuple(references)
 
 
-def check_stable_pool_quotes(router, token, case, snapshot, reference):
+def check_clone_pool_quotes(router, token, case, snapshot, reference):
     pool = case.static_pool
-    amount, (forward_target, reverse_target) = reference
+    (forward_input, forward_target), (reverse_input, reverse_target) = reference
     path = [pool['id']]
-    forward = quote(router, token, case, pool['token0'], pool['token1'], amount, forward_target[1], path)
-    reverse = quote(router, token, case, pool['token1'], pool['token0'], amount, reverse_target[1], path)
+    forward = quote(router, token, case, pool['token0'], pool['token1'], forward_input, forward_target[1], path)
+    reverse = quote(router, token, case, pool['token1'], pool['token0'], reverse_input, reverse_target[1], path)
     require(forward['snapshotRef'] == reverse['snapshotRef'] == snapshot,
-            'STABLE_POOL_SNAPSHOT_CHANGED')
+            'CLONE_POOL_SNAPSHOT_CHANGED')
     exact_out = check_exact_out(router, token, case, snapshot, (
         (pool['token0'], pool['token1'], forward_target, path),
         (pool['token1'], pool['token0'], reverse_target, path),
@@ -1293,10 +1298,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     forward_amount, reverse_amount = case.forward_amount, case.reverse_amount
     reference_sources = quote_sources or case.sources
     exact_out = None
-    stable_reference = None
-    stable_successors = {}
-    if uses_stable_curve(case.static_pool):
-        stable_reference = checked_reference(case, reference_sources, stable_pool_reference)
+    clone_reference = None
+    clone_successors = {}
+    stable = uses_stable_curve(case.static_pool)
+    clone_quote_field = 'stable_pool_quotes' if stable else 'volatile_pool_quotes'
+    if stable or (
+            case.quote_successors and case.static_pool['protocol'] in
+            ('velodrome-v2-volatile', 'aerodrome-v2-volatile')):
+        clone_reference = checked_reference(case, reference_sources, clone_pool_reference)
     mixed_exact_out = None
     successors = []
     successor_direct = {}
@@ -1340,10 +1349,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             successor_direct[height] = direct
     else:
         mixed = None
-    if stable_reference is not None:
+    if clone_reference is not None:
         for successor, *_ in successors:
-            stable_successors[successor.quote_height] = checked_reference(
-                successor, reference_sources, stable_pool_reference,
+            clone_successors[successor.quote_height] = checked_reference(
+                successor, reference_sources, clone_pool_reference,
             )
     baseline_tip, admission_tip = case.settlement_heads or (case.creation_height - 1, case.creation_height)
     height = baseline_tip
@@ -1553,9 +1562,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         report = dict(initial=initial, absent=absent, admission=admitted, scope=scope, quote_options=options,
                       forward=forward, reverse=reverse, authority='fixed public RPC, local HTTP journal',
                       rpc_source_count=len(case.sources))
-        if stable_reference is not None:
-            report['stable_pool_quotes'] = check_stable_pool_quotes(
-                router, token, case, forward['snapshotRef'], stable_reference,
+        if clone_reference is not None:
+            report[clone_quote_field] = check_clone_pool_quotes(
+                router, token, case, forward['snapshotRef'], clone_reference,
             )
         if exact_out is not None:
             report['exact_out'] = check_direct_exact_out(
@@ -1584,9 +1593,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 report['restart']['exact_out'] = check_direct_exact_out(
                     router, token, case, current, forward_amount, reverse_amount, exact_out,
                 )
-            if stable_reference is not None:
-                report['restart']['stable_pool_quotes'] = check_stable_pool_quotes(
-                    router, token, case, current, stable_reference,
+            if clone_reference is not None:
+                report['restart'][clone_quote_field] = check_clone_pool_quotes(
+                    router, token, case, current, clone_reference,
                 )
             if mixed is not None:
                 report['restart']['cross_dex'] = check_cross_dex(
@@ -1607,9 +1616,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 router, token, successor, next_ref, exact_out_amounts, static_token,
             )
             verified = dict(snapshot=next_ref, exact_in=quotes, exact_out=exact_out_quotes)
-            if successor.quote_height in stable_successors:
-                verified['stable_pool_quotes'] = check_stable_pool_quotes(
-                    router, token, successor, next_ref, stable_successors[successor.quote_height],
+            if successor.quote_height in clone_successors:
+                verified[clone_quote_field] = check_clone_pool_quotes(
+                    router, token, successor, next_ref, clone_successors[successor.quote_height],
                 )
             if successor.quote_height in successor_direct:
                 direct_forward, direct_reverse, direct_exact_out = successor_direct[successor.quote_height]
