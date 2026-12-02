@@ -6987,6 +6987,14 @@ PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–4765605
 
 常规 Parser 从 PublicNode 读取主网，以本地独立对象 HTTP 服务将首份清单延迟 3 秒。延迟期间已领取另一个历史请求，归档计数仍为零。最终两份归档覆盖 `476578886–476578887`，原页分别为 3,415,504 和 3,030,512 字节，两个页及清单均复算摘要并匹配解析器回执。常规 Router 通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut，QuickNode 复核末次报价锚 `476579565`。槽位 `476578876` 的完整响应超过 4 MiB 单响应上限，仍保留缺口。PublicNode 与 QuickNode 针对该槽分别返回 4,654,632 和 4,654,623 解压字节，两者均有 699 笔交易。密集块处理和持续追赶标准继续待验收。
 
+## Solana finalized 密集交易块补扫（2026-12-02，P0-1）
+
+完整 `getBlock` 回执的解压后上限按 16 MiB 整页预算的 Base64 编码比率推导，为 12 MiB，并受 `journal.max_payload_bytes` 约束。签名列表和控制响应使用 4 MiB 上限。网络读取和归档恢复共用同一规则，仍独立执行解压响应总额、序列化页和本地存储配额检查。
+
+常规 Parser 回归先以超过 4 MiB 的完整块复现旧预算拒绝。修复后完整页可提交，将 `journal.max_payload_bytes` 配回 4 MiB 时仍保持零覆盖和原游标。对象服务回归使用同一密集块检查清单失败、回读、空库恢复和接续补扫。128 项 Rust 检查通过，3 项独立环境用例按默认配置跳过。 [密集块回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 从主网前一槽 `476578875` 的已固定归档冷恢复，从原缺口 `476578876` 接续。较宽页触发读取期限或整页预算后缩页，最终提交 `476578876–476578877`。首次观察窗口结束时页已落盘，复验沿用同一 RocksDB 和对象目录提交归档回执，并独立复算页与清单摘要。目标槽完整回执为 4,654,632 字节，699 笔交易的有序主签名及块哈希与 QuickNode 一致。双槽页实存 10,893,428 字节。常规 Router 的 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut 通过，QuickNode 复核最终报价锚 `476582153`。长期追赶速率和原生历史 Bank 仍待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

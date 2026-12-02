@@ -90,6 +90,12 @@ response bytes as Base64. Readers also accept the numeric-byte arrays stored by
 older versions. Transfer limits use decoded bytes and storage quotas use the
 serialized page size.
 
+Full `getBlock` responses can use up to three quarters of the 16 MiB page
+budget before Base64 encoding, subject to `journal.max_payload_bytes`. The
+ordinary 4 MiB per-response cap still applies to signatures and control
+requests. The aggregate decoded-response budget and the serialized page
+limit are checked separately. Archive restore uses the same response limits.
+
 The opening and closing checks each read the genesis hash, finalized slot,
 and bound block header concurrently. The opening check completes before
 enumeration, and the closing check runs after all page evidence is read.

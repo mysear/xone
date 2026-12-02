@@ -10,6 +10,8 @@ use std::{
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
 const MAX_HISTORY_BATCH_BYTES: usize = 16 << 20;
+const MAX_HISTORY_CONTROL_RESPONSE_BYTES: usize = 4 << 20;
+const MAX_HISTORY_FULL_RESPONSE_BYTES: usize = MAX_HISTORY_BATCH_BYTES / 4 * 3;
 // An additional page can add two edges, each with two 32-byte block
 // identities in Base58, slot numbers, and JSON delimiters.
 const PAGE_BOUNDARY_RESERVE_BYTES: u64 = 512;
@@ -37,7 +39,7 @@ impl Default for HistoryLimits {
             max_records: 4096,
             max_history_bytes: 64 << 20,
             page_slots: 128,
-            max_response_bytes: 4 << 20,
+            max_response_bytes: MAX_HISTORY_FULL_RESPONSE_BYTES,
             max_batch_bytes: MAX_HISTORY_BATCH_BYTES,
             lease_ms: 30000,
             retry_min_ms: 250,
@@ -47,6 +49,17 @@ impl Default for HistoryLimits {
     }
 }
 impl HistoryLimits {
+    pub(crate) fn response_limit(&self, method: &str, params: &serde_json::Value) -> usize {
+        let maximum = if method == "getBlock" && params[1]["transactionDetails"] == "full" {
+            // Base64 alone expands a full receipt by four bytes for every
+            // three. A larger body could never fit the stored page budget.
+            self.max_batch_bytes / 4 * 3
+        } else {
+            MAX_HISTORY_CONTROL_RESPONSE_BYTES
+        };
+        self.max_response_bytes.min(maximum)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.max_jobs == 0
             || self.max_jobs > 4096
@@ -57,7 +70,7 @@ impl HistoryLimits {
             || self.page_slots == 0
             || self.page_slots > 128
             || self.max_response_bytes == 0
-            || self.max_response_bytes > 4 << 20
+            || self.max_response_bytes > MAX_HISTORY_FULL_RESPONSE_BYTES
             || self.max_batch_bytes < self.max_response_bytes
             || self.max_batch_bytes > MAX_HISTORY_BATCH_BYTES
             || self.lease_ms == 0

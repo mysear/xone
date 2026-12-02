@@ -512,7 +512,7 @@ async fn public_history_rpc(
                 } else {
                     slot - 1
                 };
-                let transactions = if slot == 98 {
+                let mut transactions = if slot == 98 {
                     json!([{
                         "version": if mode == 9 { 2 } else { 1 },
                         "transaction": {
@@ -525,6 +525,9 @@ async fn public_history_rpc(
                 } else {
                     json!([])
                 };
+                if mode == 24 && slot == 98 && details == "full" {
+                    transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
+                }
                 let previous = if (mode == 11 && slot == 129)
                     || (mode == 13 && slot == 98 && details == "signatures")
                     || (mode == 16 && slot == 100)
@@ -856,6 +859,7 @@ async fn serve_history_archive(
             "/solana-history/v1/{digest}/{file}",
             axum::routing::get(archive_object).put(archive_object),
         )
+        .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(store);
     cfg.config.history.solana_archive_offload = true;
     cfg.config.history.solana_archive_max_pages = Some(max_pages);
@@ -939,7 +943,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
-    let (mut h, source, server) = setup(0).await;
+    let (mut h, source, server) = setup(24).await;
     let store = Arc::new(ArchiveStore::default());
     let objects = serve_history_archive(&mut h.cfg, store.clone(), 1).await;
 
@@ -1533,6 +1537,44 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
     parser.close().await;
     http.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dense_block_history_respects_the_configured_payload_limit() {
+    for payload_limit in [16 << 20, 4 << 20] {
+        let (mut h, _, server) = setup(24).await;
+        h.cfg.config.journal.max_payload_bytes = payload_limit;
+        h.cfg.config.history.solana_archive_max_pages = Some(1);
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 5000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 100));
+        h.send_block(&c, 100, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let state = wait_history(&url, |s| {
+            s["queue"]["records"] == 1 || s["queue"]["last_error"] == "HISTORY_RESPONSE_BUDGET"
+        })
+        .await;
+        if payload_limit > 4 << 20 {
+            assert_eq!(state["queue"]["records"], 1);
+            assert_eq!(state["queue"]["covered_ranges"][0]["to"], 99);
+            assert!(state["queue"]["bytes"].as_u64().unwrap() > 4 << 20);
+        } else {
+            assert_eq!(state["queue"]["records"], 0);
+            assert_eq!(state["queue"]["missing_ranges"][0]["from"], 1);
+        }
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

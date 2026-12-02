@@ -376,7 +376,9 @@ pub(crate) fn validate_page_evidence(
             .checked_add(r.response.len())
             .and_then(|n| n.checked_add(serde_json::to_vec(&r.params).ok()?.len()))
             .ok_or_else(|| err("HISTORY_RESPONSE_BUDGET"))?;
-        if r.response.len() > l.max_response_bytes || transferred > l.max_batch_bytes {
+        if r.response.len() > l.response_limit(&r.method, &r.params)
+            || transferred > l.max_batch_bytes
+        {
             return Err(err("HISTORY_RESPONSE_BUDGET"));
         }
         let mut v = value(r)?;
@@ -641,6 +643,7 @@ impl PublicSource {
     }
 
     async fn receipt(&self, method: &str, params: Value) -> Result<RpcReceipt> {
+        let maximum = self.limits.response_limit(method, &params);
         let cost = serde_json::to_vec(&params)
             .map_err(|_| err("HISTORY_ENCODING"))?
             .len();
@@ -668,7 +671,7 @@ impl PublicSource {
             if bytes
                 .len()
                 .checked_add(chunk.len())
-                .is_none_or(|n| n > self.limits.max_response_bytes)
+                .is_none_or(|n| n > maximum)
             {
                 return Err(err("HISTORY_RESPONSE_BUDGET"));
             }
