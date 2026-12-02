@@ -1774,10 +1774,16 @@ impl HistoryRuntime {
         &self,
         queue: &HistoryQueue,
         remote: &Remote,
-        page: HistoryArchivePage,
+        candidate: HistoryArchiveCandidate,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<bool> {
+        let reader = queue.clone();
+        let page = tokio::task::spawn_blocking(move || {
+            reader.prepare_archive(candidate, xone_observability::now_ms())
+        })
+        .await
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
         let receipt = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(false),
@@ -1894,12 +1900,10 @@ impl HistoryRuntime {
             });
             let candidate = if remote.is_some() {
                 let reader = queue.clone();
-                tokio::task::spawn_blocking(move || {
-                    reader.archive_candidate(xone_observability::now_ms())
-                })
-                .await
-                .map_err(|_| err("HISTORY_WORKER_JOIN"))
-                .and_then(|result| result)
+                tokio::task::spawn_blocking(move || reader.archive_candidate())
+                    .await
+                    .map_err(|_| err("HISTORY_WORKER_JOIN"))
+                    .and_then(|result| result)
             } else {
                 Ok(None)
             };
@@ -1907,8 +1911,8 @@ impl HistoryRuntime {
                 break;
             }
 
-            // Choose an already durable page before claiming work. Only its
-            // remote transfer overlaps the next page's replay.
+            // Choose an already durable page before claiming work. Its
+            // preparation and upload can overlap the next page's replay.
             let wait_for_archive = candidate
                 .as_ref()
                 .ok()

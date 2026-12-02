@@ -87,8 +87,9 @@ batch, with at most four concurrent RPC requests. These requests share the
 same decoded-response budget. Receipts are retained in slot order, and the
 queue verifies the page before the durable write. New receipts store the exact
 response bytes as Base64. Readers also accept the numeric-byte arrays stored by
-older versions. Transfer limits use decoded bytes and storage quotas use the
-serialized page size.
+older versions. The codec streams Base64 into the serialized page and decodes
+each receipt directly to bytes. Transfer limits use decoded bytes and storage
+quotas use the serialized page size.
 
 Full `getBlock` responses can use up to three quarters of the 16 MiB page
 budget before Base64 encoding, subject to `journal.max_payload_bytes`. The
@@ -240,13 +241,15 @@ local page. The receipt, needed boundary records, and quota accounting
 commit in one RocksDB batch. Upload failures leave the local evidence available,
 and retrying across a restart reuses identical remote objects.
 
-A scheduler turn can transfer one durable archive page while replaying the
-next page. The overlap requires room for a full page and its two boundary
-records, under both the local count and byte limits. With less room, the
-worker waits for the archive attempt before claiming more work. A page still
-leaves RocksDB only after both remote objects pass readback verification and
-the receipt commits locally. The turn charges elapsed wall time from both
-operations to the existing history duty cycle.
+A scheduler turn first selects one durable archive page and checks local
+capacity. Archive preparation, including decoding and hashing, can then run
+alongside replay of the next page and continue through upload. The overlap
+requires room for a full page and its two boundary records, under both the
+local count and byte limits. With less room, the worker waits for the archive
+attempt before claiming more work. A page leaves RocksDB after both remote
+objects pass readback verification and the receipt commits locally. The turn
+charges elapsed wall time from both operations to the existing history duty
+cycle.
 
 The history status reports total, local, and archived page counts, along
 with the dataset hash and any archive error. A local quota counts retained

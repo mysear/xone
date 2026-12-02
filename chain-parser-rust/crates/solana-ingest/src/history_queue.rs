@@ -322,11 +322,16 @@ pub struct HistoryRestoreResult {
     pub covered_ranges: Vec<Gap>,
 }
 
+pub(crate) struct HistoryArchiveCandidate {
+    suffix: String,
+    payload: Vec<u8>,
+    pub room_for_next_page: bool,
+}
+
 pub(crate) struct HistoryArchivePage {
     suffix: String,
     pub payload: Vec<u8>,
     pub manifest: HistoryArchiveManifest,
-    pub room_for_next_page: bool,
     edges: [history_runtime::HistoryEdge; 2],
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1254,34 +1259,46 @@ impl HistoryQueue {
         })
     }
 
-    pub(crate) fn archive_candidate(&self, now: u64) -> Result<Option<HistoryArchivePage>> {
-        let (suffix, payload, room_for_next_page) = {
-            let db = self.lock_history_operation(None)?;
-            let Some(state) = read(&db)? else {
-                return Ok(None);
-            };
-            if state.paused || state.local_records() == 0 {
-                return Ok(None);
-            }
-            let limits = &self.registration.limits;
-            let room_for_next_page = state.local_records() < limits.max_records
-                && state
-                    .bytes
-                    .checked_add(limits.max_batch_bytes as u64 + PAGE_BOUNDARY_RESERVE_BYTES)
-                    .is_some_and(|bytes| bytes <= limits.max_history_bytes);
-            let mut iter = db.db.raw_iterator();
-            iter.seek(PAGE_PREFIX.as_bytes());
-            iter.status().map_err(|_| err("HISTORY_READ"))?;
-            let (key, raw) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
-            let suffix = key
-                .strip_prefix(PAGE_PREFIX.as_bytes())
-                .and_then(|key| std::str::from_utf8(key).ok())
-                .ok_or_else(|| err("HISTORY_CORRUPT"))?;
-            if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
-                return Err(err("HISTORY_CORRUPT"));
-            }
-            (suffix.to_owned(), raw.to_vec(), room_for_next_page)
+    pub(crate) fn archive_candidate(&self) -> Result<Option<HistoryArchiveCandidate>> {
+        let db = self.lock_history_operation(None)?;
+        let Some(state) = read(&db)? else {
+            return Ok(None);
         };
+        if state.paused || state.local_records() == 0 {
+            return Ok(None);
+        }
+        let limits = &self.registration.limits;
+        let room_for_next_page = state.local_records() < limits.max_records
+            && state
+                .bytes
+                .checked_add(limits.max_batch_bytes as u64 + PAGE_BOUNDARY_RESERVE_BYTES)
+                .is_some_and(|bytes| bytes <= limits.max_history_bytes);
+        let mut iter = db.db.raw_iterator();
+        iter.seek(PAGE_PREFIX.as_bytes());
+        iter.status().map_err(|_| err("HISTORY_READ"))?;
+        let (key, raw) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
+        let suffix = key
+            .strip_prefix(PAGE_PREFIX.as_bytes())
+            .and_then(|key| std::str::from_utf8(key).ok())
+            .ok_or_else(|| err("HISTORY_CORRUPT"))?;
+        if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+        Ok(Some(HistoryArchiveCandidate {
+            suffix: suffix.to_owned(),
+            payload: raw.to_vec(),
+            room_for_next_page,
+        }))
+    }
+
+    pub(crate) fn prepare_archive(
+        &self,
+        candidate: HistoryArchiveCandidate,
+        now: u64,
+    ) -> Result<HistoryArchivePage> {
+        let HistoryArchiveCandidate {
+            suffix, payload, ..
+        } = candidate;
         let page: HistoryPage =
             serde_json::from_slice(&payload).map_err(|_| err("HISTORY_CORRUPT"))?;
         let dataset_revision = format!("{}/{:020}", hash(&page.dataset)?, page.canonical_revision);
@@ -1305,13 +1322,12 @@ impl HistoryQueue {
             page_sha256: hex::encode(Sha256::digest(&payload)),
             page_bytes: payload.len(),
         };
-        Ok(Some(HistoryArchivePage {
+        Ok(HistoryArchivePage {
             suffix,
             payload,
             manifest,
-            room_for_next_page,
             edges,
-        }))
+        })
     }
 
     pub(crate) fn finish_archive(
