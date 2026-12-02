@@ -245,6 +245,8 @@ def verify_archived_pages(root, archive_url, receipt_for, queue, start, count, e
                 and page['verification'] == 'PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2',
                 'live-history-archive-page')
         pages.append({'from': first, 'to': end, 'bytes': len(page_raw), 'sha256': page_sha,
+                      'manifest_sha256': receipt['manifest_sha256'],
+                      'canonical_revision': manifest['canonical_revision'],
                       'rpc_source_fingerprint': page['rpc_source_fingerprint'],
                       'produced': witness_page(page, endpoint)})
     return pages

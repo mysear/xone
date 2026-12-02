@@ -100,6 +100,12 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_process.py 
 
 报告从同一起止采样扣除初始水位和覆盖，分别给出 finalized 推进、连续持久化和独立核对后的速率。只有完整窗口保持积压、finalized 继续推进且已核验速率更高时，才输出预计清空剩余积压的时间并通过容量门槛。容量不足时仍输出观测报告，退出码为 1。
 
+### 主网归档空盘恢复
+
+在同一个命令里加 `--verify-history-restore`，即可将 `--history-pages` 指定数量的连续见证归档导入空盘 Parser。验收启动独立的 Parser 和 Router，复用本次对象服务，并暂停新 Parser 的历史 worker。先提交一份摘要错误的清单并核对覆盖仍为空，再按每批最多 64 MiB 的原始页字节提交有效清单。重复提交须新增零页。
+
+报告的 `history_restore` 记录每批耗时、恢复覆盖、恢复前后的在线报价，以及重启过程。测试停止冷恢复 Parser，确认 Router 撤回报价。重启后从同一目录读取全部归档回执，与已见证的原始页和清单摘要核对，并在新 writer epoch 验证报价。归档数量不足或恢复检查失败时保留报告并以状态码 1 退出。这个检查使用本机对象服务和真实主网归档。
+
 本目录定义公开 ProgramData 的部署身份绑定、完整 SBF 编译产物比较、sourcebank 输入格式及原生重放验收规则。资格必须由验证器根据原始字节和新的本地执行重算，不能从保存的 passed/status 字段取得。
 
 ## 原部署 SBF 执行

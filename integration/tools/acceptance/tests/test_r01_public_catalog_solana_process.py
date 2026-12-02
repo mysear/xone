@@ -119,6 +119,94 @@ class LiveWALReplayTests(unittest.TestCase):
 
 
 class LiveHistoryTests(unittest.TestCase):
+    def test_cold_restore_batches_and_verifies_all_persisted_receipts(self):
+        pages = [
+            dict(sha256=f'{slot:064x}', manifest_sha256=f'{slot + 1000:064x}',
+                 canonical_revision=4, bytes=16 << 20, **{'from': slot, 'to': slot})
+            for slot in range(100, 105)
+        ]
+        by_digest = {page['sha256']: page for page in pages}
+        by_slot = {page['from']: page for page in pages}
+        restored = set()
+        submitted = []
+        dataset = {'genesis_hash': 'genesis'}
+        archive = 'http://127.0.0.1:18000'
+        restarted = False
+
+        def coverage():
+            return [{'from': min(restored), 'to': max(restored)}] if restored else []
+
+        def request(url, token, body=None, *, timeout):
+            self.assertEqual(token, 'test-token')
+            if url.endswith('/history-status'):
+                return {'http_status': 200, 'body': {'queue': {
+                    'paused': True, 'revoked': False, 'canonical_revision': 4,
+                    'records': len(restored), 'archived_records': len(restored),
+                    'covered_ranges': coverage(), 'dataset': dataset, 'dataset_hash': 'dataset-pin',
+                }}}
+            if url.endswith('/history-restore'):
+                pins = body['pages']
+                if any(pin['manifest_sha256'] != by_digest[pin['page_sha256']]['manifest_sha256']
+                       for pin in pins):
+                    return {'http_status': 503, 'body': {'error': 'HISTORY_ARCHIVE_DIGEST'}}
+                slots = [by_digest[pin['page_sha256']]['from'] for pin in pins]
+                submitted.append(slots)
+                added = len(set(slots) - restored)
+                restored.update(slots)
+                return {'http_status': 200, 'body': {
+                    'restored': added, 'covered_ranges': coverage(), 'canonical_revision': 4,
+                }}
+            self.assertTrue(restarted)
+            end = int(url.rsplit('/', 1)[-1])
+            self.assertTrue(url.endswith(f'/history-archive/dataset-pin/4/{end}/{end}'))
+            page = by_slot[end]
+            obj = f'{archive}/solana-history/v1/{page["sha256"]}'
+            return {'http_status': 200, 'body': {
+                'manifest_sha256': page['manifest_sha256'],
+                'page_url': obj + '/page.json', 'manifest_url': obj + '/manifest.json',
+                'manifest': dict(dataset=dataset, canonical_revision=4, page_sha256=page['sha256'],
+                                 page_bytes=page['bytes'], **{'from': end, 'to': end}),
+            }}
+
+        before = {'snapshot': {'writer_epoch': 1, 'canonical_epoch': 8, 'block': {'number_or_slot': 109}}}
+
+        def restart(observed):
+            nonlocal restarted
+            self.assertEqual(observed, before)
+            restarted = True
+            return [{'http_status': 503}], {'snapshot': dict(before['snapshot'], writer_epoch=2)}
+
+        with patch.object(process, 'read_http', side_effect=request):
+            report = process.verify_live_history_restore(
+                'http://parser', 'test-token', archive, pages, lambda: before, restart)
+        self.assertEqual(submitted, [[103, 102, 101, 100], [104], [100, 101, 102, 103], [104]])
+        self.assertEqual([row['bytes'] for row in report['imports']], [64 << 20, 16 << 20])
+        self.assertEqual(report['repeat_restored'], 0)
+        self.assertTrue(report['bad_pin_rejected'])
+        self.assertTrue(report['passed'])
+
+    def test_cold_restore_requires_history_archives(self):
+        with self.assertRaisesRegex(VerificationError, 'live-history-restore-requires-archives'):
+            process.run_live_quote(
+                'https://online.invalid', 'parser', 'router', bank_directory=None, catalog=None,
+                verify_history_restore=True,
+            )
+
+    def test_failed_cold_restore_reports_failure_even_if_backfill_passed(self):
+        report = {'history_backfill': {'passed': True}, 'history_restore': {'passed': False}}
+        with (
+            patch.object(sys, 'argv', ['acceptance', 'live-quote', '--bank-directory', '.',
+                                      '--history-pages', '2', '--witness-endpoint', 'witness',
+                                      '--verify-history-restore']),
+            patch.object(process, 'run_live_quote', return_value=report) as run,
+            patch('builtins.print') as output,
+            self.assertRaises(SystemExit) as result,
+        ):
+            process.main()
+        self.assertTrue(run.call_args.kwargs['verify_history_restore'])
+        self.assertEqual(result.exception.code, 1)
+        self.assertEqual(json.loads(output.call_args.args[0]), report)
+
     def test_witness_rate_limit_retries_only_within_the_lookup_deadline(self):
         def limited(delay):
             return urllib.error.HTTPError('https://witness.invalid', 429, 'limited', {'Retry-After': delay}, None)
@@ -498,6 +586,8 @@ class LiveHistoryTests(unittest.TestCase):
                   patch.object(history, 'witness_page', return_value=[])):
                 verified = history.verify_archived_pages(root, origin, lambda *_: receipt, queue, 100, 1, 'witness')
                 self.assertEqual(verified[0]['sha256'], page_sha)
+                self.assertEqual(verified[0]['manifest_sha256'], receipt['manifest_sha256'])
+                self.assertEqual(verified[0]['canonical_revision'], 1)
                 page['rpc_source_fingerprint'] = 'source-b'
                 # A changed page must fail even if the receipt still carries the old digest.
                 (objects / 'page.json').write_bytes(json.dumps(page).encode())

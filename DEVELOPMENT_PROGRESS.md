@@ -7077,6 +7077,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 主网历史冷恢复可重复验收（2026-12-03，P0-1）
+
+`live-quote --verify-history-restore` 从已被独立 RPC 核对的连续归档启动空目录 Parser 和独立 Router。验收先提交错误清单摘要并确认历史覆盖为空，再按 64 MiB 上限分批导入已见证页面，复核连续覆盖和重复导入。随后停止恢复后的 Parser，检查 Router 撤回报价，重启同一目录后核对新 writer epoch、原始归档回执与报价。冷恢复结果单独写入 `history_restore`。 [主网命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网归档空盘恢复)
+
+QuickNode 在线、PublicNode 回补和恢复锚点、Solana 官方 RPC 独立见证。四份连续归档覆盖 `476691964–476691975`，共 27,993,470 字节和 3,211 笔有序主签名。拒绝错误摘要后，一批有效导入用时 2,914.128 毫秒，重复请求新增 0 页。冷 Parser 在 finalized 槽位 `476692672` 的恢复前后各通过四份报价。停机时四份请求返回 `503 CHAIN_NOT_READY`。同一目录重启后 writer epoch 从 1 升至 2，canonical epoch 为 1，四份原回执和连续覆盖仍可读，槽位 `476692765` 的四份报价通过。对象服务和进程使用本机隔离目录。主网持续追赶、原生历史 Bank 和独立故障域仍待验收。 [验收入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
+Python 普通和优化模式各 58 项通过、2 项独立环境用例跳过。测试覆盖 64 MiB 分批、原回执核对，以及冷恢复失败时独立的命令行退出状态。
+
 ## Solana 历史冷恢复并行读取与锚点复核（2026-12-03，P0-1）
 
 空历史索引恢复先核验整批清单的 SHA-256、数据集、修订与总字节数，再下载原始页。清单和原始页各最多四个并发请求。恢复保留每页精确大小和 SHA-256 核对，使用同一 finalized RPC 对当前头、归档头和末端父链去重并行复核。收到锚点冲突即拒绝恢复，即使同批另一个请求不可用。完整回执、边界与覆盖一起落盘。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)

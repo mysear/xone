@@ -967,6 +967,97 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
                    'quotes_after_backlog_created': during, 'quotes_after_archive': later}
 
 
+def verify_live_history_restore(parser_url, token, archive_url, pages, qualified, restart):
+    path = f'{parser_url}/internal/chains/{CHAIN}'
+
+    def read(suffix, body=None, *, timeout=10):
+        reply = read_http(path + suffix, token, body, timeout=timeout)
+        result = reply.get('body') or {}
+        require(reply['http_status'] == 200,
+                f'live-history-restore-http:{suffix}:{reply["http_status"]}:{result.get("error")}')
+        return result
+
+    first = pages[0]['from']
+    revision = pages[0]['canonical_revision']
+    cursor = first
+    batches = []
+    pins = []
+    batch_bytes = 0
+    for page in pages:
+        require(page['from'] == cursor and page['to'] >= cursor and page['canonical_revision'] == revision,
+                'live-history-restore-archive-range')
+        require(0 < page['bytes'] <= 16 << 20, 'live-history-restore-archive-size')
+        if batch_bytes + page['bytes'] > 64 << 20:
+            batches.append((pins, cursor - 1, batch_bytes))
+            pins, batch_bytes = [], 0
+        pins.append({'page_sha256': page['sha256'], 'manifest_sha256': page['manifest_sha256']})
+        batch_bytes += page['bytes']
+        cursor = page['to'] + 1
+    batches.append((pins, cursor - 1, batch_bytes))
+
+    def coverage(state, end):
+        return [(row['from'], row['to']) for row in state['covered_ranges']] == [(first, end)]
+
+    before = qualified()
+    initial = read('/history-status', {'paused': True})['queue']
+    require(initial['paused'] and not initial['revoked'] and initial['records'] == 0
+            and not initial['covered_ranges'], 'live-history-restore-initial-state')
+    invalid = copy.deepcopy(batches[0][0])
+    manifest = invalid[-1]['manifest_sha256']
+    invalid[-1]['manifest_sha256'] = ('0' if manifest[0] != '0' else '1') + manifest[1:]
+    rejected = read_http(path + '/history-restore', token, {'pages': invalid}, timeout=40)
+    require(rejected['http_status'] == 503
+            and (rejected.get('body') or {}).get('error') == 'HISTORY_ARCHIVE_DIGEST',
+            'live-history-restore-bad-pin-accepted')
+    empty = read('/history-status')['queue']
+    require(empty['records'] == 0 and not empty['covered_ranges'],
+            'live-history-restore-bad-pin-partial-write')
+
+    imports = []
+    for pins, end, size in batches:
+        started = time.monotonic()
+        restored = read('/history-restore', {'pages': list(reversed(pins))}, timeout=40)
+        elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+        require(restored['restored'] == len(pins) and restored['canonical_revision'] == revision
+                and coverage(restored, end), 'live-history-restore-coverage')
+        imports.append({'pages': len(pins), 'through': end, 'bytes': size, 'elapsed_ms': elapsed_ms})
+    after = qualified()
+    previous, current = before['snapshot'], after['snapshot']
+    require(all(current[key] == previous[key] for key in ('writer_epoch', 'canonical_epoch'))
+            and current['block']['number_or_slot'] >= previous['block']['number_or_slot'],
+            'live-history-restore-online-fence')
+    end = pages[-1]['to']
+    for pins, _, _ in batches:
+        repeated = read('/history-restore', {'pages': pins}, timeout=40)
+        require(repeated['restored'] == 0 and repeated['canonical_revision'] == revision
+                and coverage(repeated, end), 'live-history-restore-idempotence')
+
+    withdrawn, recovered = restart(after)
+    snapshot = recovered['snapshot']
+    require(snapshot['writer_epoch'] > current['writer_epoch']
+            and snapshot['canonical_epoch'] == current['canonical_epoch']
+            and snapshot['block']['number_or_slot'] >= current['block']['number_or_slot'],
+            'live-history-restore-restart-fence')
+    persisted = read('/history-status')['queue']
+    require(persisted['canonical_revision'] == revision and not persisted['revoked']
+            and persisted['records'] == persisted['archived_records'] == len(pages)
+            and coverage(persisted, end), 'live-history-restore-restart-coverage')
+    for page in pages:
+        receipt = read(f'/history-archive/{persisted["dataset_hash"]}/{revision}/{page["from"]}/{page["to"]}')
+        obj = f'{archive_url}/solana-history/v1/{page["sha256"]}'
+        manifest = receipt['manifest']
+        require(receipt['manifest_sha256'] == page['manifest_sha256']
+                and receipt['page_url'] == obj + '/page.json'
+                and receipt['manifest_url'] == obj + '/manifest.json'
+                and manifest['dataset'] == persisted['dataset'] and manifest['canonical_revision'] == revision
+                and manifest['page_sha256'] == page['sha256'] and manifest['page_bytes'] == page['bytes']
+                and (manifest['from'], manifest['to']) == (page['from'], page['to']),
+                'live-history-restore-restart-receipt')
+    return {'passed': True, 'from': first, 'to': end, 'imports': imports,
+            'bad_pin_rejected': True, 'repeat_restored': 0,
+            'before': before, 'after': after, 'withdrawn_quotes': withdrawn, 'recovered': recovered}
+
+
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
                    advanced_clmm=False, account_batch_size=None, reference_reader=None,
@@ -974,7 +1065,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    history_pages=0, history_endpoints=(), history_parallel_pages=1,
                    history_capacity_seconds=None, history_rpc_read_timeout_ms=None,
                    history_archive_max_bytes=None, history_capacity_backlog_slots=None,
-                   history_dedicated_rpc_pacing=False):
+                   history_dedicated_rpc_pacing=False, verify_history_restore=False):
+    require(not verify_history_restore or history_pages, 'live-history-restore-requires-archives')
     require(history_parallel_pages == 1 or (history_pages and 2 <= history_parallel_pages <= 8),
             'live-history-parallel-pages-requires-history')
     require(history_archive_max_bytes is None or (history_pages and 1 <= history_archive_max_bytes <= (4 << 30)),
@@ -1063,49 +1155,57 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             configs['router']['api']['cors_allowed_origins'] = ['http://127.0.0.1:5173']
         children = {}
         commands = {}
-        for alias, binary in (('parser', parser_bin), ('router', router_bin)):
+
+        def configure(alias, binary):
             configs[alias]['journal']['max_payload_bytes'] = 64 * 1024 * 1024
             config = root / (alias + '.json')
             config.write_text(json.dumps(configs[alias]))
             config.chmod(0o600)
             commands[alias] = [str(binary), '--config', str(config)]
 
-        def start(alias):
-            log = stack.enter_context((root / (alias + '.log')).open('a'))
+        def start(alias, processes=stack):
+            log = processes.enter_context((root / (alias + '.log')).open('a'))
             child = subprocess.Popen(commands[alias], stdout=log, stderr=subprocess.STDOUT)
-            stack.callback(stop, child)
+            processes.callback(stop, child)
             children[alias] = child
 
-        for alias in commands:
+        for alias, binary in (('parser', parser_bin), ('router', router_bin)):
+            configure(alias, binary)
             start(alias)
         router_url = f'http://127.0.0.1:{router_port}'
         publications = []
 
-        def scope():
-            reply = read_http(router_url + '/v1/quote-options', token)
+        def scope(address):
+            reply = read_http(address + '/v1/quote-options', token)
             return next((row for row in reply.get('body', {}).get('chains', [])
                          if row['chainKey'] == CHAIN), {})
 
-        def qualified(after=None):
+        def qualified(after=None, *, prefix='', writer_after=None):
+            parser_alias, router_alias = prefix + 'parser', prefix + 'router'
+            owner = 'http://' + configs[parser_alias]['api']['listen']
+            address = 'http://' + configs[router_alias]['api']['listen']
+            tracked = not prefix and source_evidence_bin is not None
             deadline = time.monotonic() + 75
-            while time.monotonic() < deadline and all(child.poll() is None for child in children.values()):
-                chain = scope()
+            while time.monotonic() < deadline and all(
+                    children[alias].poll() is None for alias in (parser_alias, router_alias)):
+                chain = scope(address)
                 if chain.get('ready'):
                     available = {pool['poolId']: pool['protocol'] for pool in chain['pools'] if pool['available']}
                     if available == expected:
                         snapshot = chain['snapshotRef']
-                        if after is None or snapshot['block']['number_or_slot'] > after['block']['number_or_slot']:
-                            if source_evidence_bin is not None:
-                                reply = read_http(f'http://127.0.0.1:{parser_port}/internal/chains/{CHAIN}/baseline', token)
+                        if ((after is None or snapshot['block']['number_or_slot'] > after['block']['number_or_slot'])
+                                and (writer_after is None or snapshot['writer_epoch'] > writer_after)):
+                            if tracked or prefix:
+                                reply = read_http(f'{owner}/internal/chains/{CHAIN}/baseline', token)
                                 published = reply.get('body') or {}
                                 if reply['http_status'] != 200 or published.get('reference') != snapshot:
                                     time.sleep(1)
                                     continue
-                            quotes = live_scope_quotes(router_url, token, snapshot, pools, cross_dex=cross_dex)
+                            quotes = live_scope_quotes(address, token, snapshot, pools, cross_dex=cross_dex)
                             observed = {'snapshot': snapshot, 'pools': available, 'quotes': quotes}
                             if witness_endpoint:
                                 observed['block_witness'] = live_block_witness(snapshot, witness_endpoint)
-                            if source_evidence_bin is not None and (
+                            if tracked and (
                                     not publications or publications[-1][0]['reference'] != snapshot):
                                 source = None
                                 if verify_rpc_failover:
@@ -1114,20 +1214,20 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                             return observed
                 time.sleep(1)
             diagnostic = {alias: (root / (alias + '.log')).read_bytes()[-800:].decode(errors='replace')
-                          for alias in children}
+                          for alias in (parser_alias, router_alias)}
             raise VerificationError(f'live-solana-pool-scope-unavailable: {diagnostic}')
 
-        def withdrawn_quotes(markets, timeout):
+        def withdrawn_quotes(markets, timeout, *, address=router_url):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                if not scope().get('ready'):
+                if not scope(address).get('ready'):
                     break
                 time.sleep(1)
             withdrawn = []
             for market in markets:
                 sell, buy = market['sell'], market['buy']
                 for path, request in live_quote_requests(sell, buy, len(market['exact_in_pools'])):
-                    reply = read_http(router_url + path, token, request)
+                    reply = read_http(address + path, token, request)
                     require(reply['http_status'] == 503 and reply['body'].get('error') == 'CHAIN_NOT_READY',
                             f'live-quote-not-withdrawn:{request["kind"]}:{sell}')
                     withdrawn.append({'kind': request['kind'], 'sell': sell, 'buy': buy, 'http_status': 503})
@@ -1157,6 +1257,43 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
             require(all(page['rpc_source_fingerprint'] in allowed
                         for page in result['history_backfill']['verified_pages']),
                     'live-history-archive-provider')
+            if verify_history_restore:
+                pages = result['history_backfill']['verified_pages'][:history_pages]
+                if len(pages) < history_pages:
+                    result['history_restore'] = {'passed': False, 'reason': 'VERIFIED_ARCHIVES_INCOMPLETE'}
+                else:
+                    cold_parser = f'http://127.0.0.1:{free_port()}'
+                    cold_router = f'http://127.0.0.1:{free_port()}'
+                    with ExitStack() as cold:
+                        for alias, binary, address in (
+                                ('parser', parser_bin, cold_parser), ('router', router_bin, cold_router)):
+                            name = 'cold-' + alias
+                            config = copy.deepcopy(configs[alias])
+                            config['api']['listen'] = urllib.parse.urlsplit(address).netloc
+                            config['state']['path'] = str(root / name / 'state')
+                            config['journal']['source_urls'] = [cold_parser]
+                            if alias == 'parser':
+                                config['history']['max_worker_share'] = 0.0
+                            else:
+                                config['journal']['source_auth_tokens'] = {cold_parser: token}
+                            configs[name] = config
+                            configure(name, binary)
+                            start(name, cold)
+
+                        def restart(observed):
+                            stop(children['cold-parser'])
+                            withdrawn = withdrawn_quotes(observed['quotes'], 30, address=cold_router)
+                            start('cold-parser', cold)
+                            recovered = qualified(prefix='cold-', writer_after=observed['snapshot']['writer_epoch'])
+                            return withdrawn, recovered
+
+                        try:
+                            result['history_restore'] = verify_live_history_restore(
+                                cold_parser, token, archive_url, pages,
+                                lambda: qualified(prefix='cold-'), restart,
+                            )
+                        except VerificationError as error:
+                            result['history_restore'] = {'passed': False, 'reason': str(error)}
         if verify_rpc_failover:
             fallback_rejected.clear()
             primary_enabled.clear()
@@ -1232,6 +1369,8 @@ def main():
     live.add_argument('--witness-endpoint', help='independent HTTP RPC for observed finalized block headers')
     live.add_argument('--history-pages', type=int, choices=range(1, 9), metavar='1..8', default=0,
                       help='minimum independently verified archived pages (exact target without a capacity window)')
+    live.add_argument('--verify-history-restore', action='store_true',
+                      help='restore witnessed history pages into an empty Parser and verify restart and quotes')
     live.add_argument('--history-endpoint', action='append', default=[],
                       help='finalized history-only RPC, repeat in failover order')
     live.add_argument('--history-parallel-pages', type=int, choices=range(1, 9), default=1,
@@ -1272,6 +1411,8 @@ def main():
             live.error('--verify-rpc-failover requires --fallback-endpoint')
         if args.history_pages and not args.witness_endpoint:
             live.error('--history-pages requires --witness-endpoint')
+        if args.verify_history_restore and not args.history_pages:
+            live.error('--verify-history-restore requires --history-pages')
         if args.history_endpoint and not args.history_pages:
             live.error('--history-endpoint requires --history-pages')
         if args.history_parallel_pages > 1 and not args.history_pages:
@@ -1311,10 +1452,13 @@ def main():
                                     history_capacity_backlog_slots=args.history_capacity_backlog_slots,
                                     history_rpc_read_timeout_ms=args.history_rpc_read_timeout_ms,
                                     history_archive_max_bytes=args.history_archive_max_bytes,
+                                    verify_history_restore=args.verify_history_restore,
                                     source_evidence_bin=args.source_evidence_bin.resolve() if args.source_evidence_bin else None,
                                     **bank_inputs)
         print(json.dumps(report, indent=2))
         if args.history_pages and not report['history_backfill']['passed']:
+            raise SystemExit(1)
+        if args.verify_history_restore and not report['history_restore']['passed']:
             raise SystemExit(1)
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
