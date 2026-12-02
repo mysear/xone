@@ -9,6 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use live_validator::ExpectedRoute;
 use prost::Message;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
@@ -26,6 +27,7 @@ use xone_solana_ingest::{
     rpc::Account,
     service::Parser,
     stream::*,
+    verify_archived_segment,
     yellowstone::{RawCodec, SubscribeRequest},
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2043,28 +2045,49 @@ async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
 async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
     let mut h = Harness::new().await;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
-    cfg.max_wal_records = 6;
+    cfg.max_wal_records = 8;
     cfg.max_replay_records = 4;
     cfg.archive_retention =
         Some(serde_json::from_value(json!({"max_segments":1,"max_bytes":8388608})).unwrap());
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
-    for slot in 100..=102 {
+    for slot in 100..=103 {
         let m = h.manifest(&c, slot);
         h.save_manifest(&m);
         h.send_block(&c, slot, true).await;
         wait(&parser, |s| s.committed_cursor >= (slot - 99) * 2).await;
     }
     let next = h.connection().await;
-    for slot in 103..=105 {
-        let m = h.manifest(&next, slot);
+    h.save_manifest(&h.manifest(&next, 104));
+    h.send_block(&next, 104, true).await;
+    wait(&parser, |s| s.committed_cursor == 2).await;
+    next.send.send(Ok(vec![255, 0, 128])).await.unwrap();
+    let recovered = h.connection().await;
+    assert_eq!(recovered.request.from_slot, Some(105));
+    recovered.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    for slot in 105..=106 {
+        let mut m = h.manifest(&recovered, slot);
+        if slot == 105 {
+            m.version = 2;
+            m.native_writes = m
+                .parent_accounts
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    row.write_slot = m.bank.slot;
+                    row.write_bank_id = m.bank.bank_id;
+                    row.write_version = slot - 98;
+                    row
+                })
+                .collect();
+        }
         h.save_manifest(&m);
-        h.send_block(&next, slot, true).await;
-        wait(&parser, |s| s.committed_cursor >= (slot - 102) * 2).await;
+        h.send_block(&recovered, slot, true).await;
+        wait(&parser, |s| s.committed_cursor >= 4 + (slot - 104) * 2).await;
     }
     let third = h.connection().await;
-    assert_ne!(third.session, next.session);
+    assert_ne!(third.session, recovered.session);
     assert_ne!(
         parser.stream_status("solana:localnet").unwrap().last_error,
         "WAL_SEGMENT_REFERENCES_PROTECTED"
@@ -2073,28 +2096,133 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
         "Budgeted second rotation status: {:?}",
         parser.stream_status("solana:localnet").unwrap()
     );
-    assert_eq!(
-        std::fs::read_dir(
-            h.directory
-                .0
-                .join("state/yellowstone/solana-localnet.archives")
-        )
-        .unwrap()
-        .count(),
-        1
-    );
+    let archives = h
+        .directory
+        .0
+        .join("state/yellowstone/solana-localnet.archives");
+    let mut segments = std::fs::read_dir(archives).unwrap();
+    let segment = segments.next().unwrap().unwrap().path();
+    assert!(segments.next().is_none());
     let (url, http) = api(&parser).await;
-    let m = h.manifest(&third, 106);
+    let m = h.manifest(&third, 107);
     h.save_manifest(&m);
-    h.send_block(&third, 106, true).await;
+    h.send_block(&third, 107, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.close().await;
     drop(parser);
     drop(c);
+    let old_session = next.session.clone();
+    let recovered_session = recovered.session.clone();
     drop(next);
+    drop(recovered);
     drop(third);
+
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap())
+            .unwrap();
+    let checksum = manifest["checksum"].as_str().unwrap();
+    let archive_files = || {
+        [segment.clone(), segment.join("NATIVE_MANIFESTS")]
+            .into_iter()
+            .flat_map(|path| std::fs::read_dir(path).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let hash = Sha256::digest(std::fs::read(&path).unwrap());
+                (path, hash)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let original = archive_files();
+    let report = verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).unwrap();
+    assert_eq!(report["evidence_only"], true);
+    assert_eq!(report["verified_frames"], 8);
+    assert_eq!(report["frames_outside_assembled_ranges"], 2);
+    let banks = report["banks"].as_array().unwrap();
+    let slots: Vec<_> = banks
+        .iter()
+        .map(|bank| bank["bank"]["slot"].as_u64().unwrap())
+        .collect();
+    assert_eq!(slots, vec![104, 105, 106]);
+    assert_eq!(banks[0]["manifest_version"], 1);
+    assert_eq!(banks[1]["manifest_version"], 2);
+    assert_eq!(banks[1]["account_version_count"], h.accounts.len());
+    assert_eq!(banks[0]["session_id"], old_session);
+    assert_eq!(banks[1]["session_id"], recovered_session);
+    assert_eq!(banks[0]["wal_generation"], 1);
+    assert_eq!(banks[1]["wal_generation"], 2);
+    assert_eq!(banks[2]["cursor"], manifest["commit"]["cursor"]);
+    assert_eq!(banks[2]["blockhash"], manifest["commit"]["blockhash"]);
+    assert_eq!(banks[2]["session_id"], manifest["commit"]["session_id"]);
+    if let Some(binary) = std::env::var_os("XONE_SOURCE_EVIDENCE_RUST") {
+        let config = h.directory.0.join("archive-audit.json");
+        write_json(&config, &h.cfg.config);
+        let output = std::process::Command::new(binary)
+            .args(["--verify-segment", "--config"])
+            .arg(config)
+            .args(["--chain", "solana:localnet", "--segment"])
+            .arg(&segment)
+            .args(["--checksum", checksum])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "offline command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            report
+        );
+    }
+    assert_eq!(
+        archive_files(),
+        original,
+        "offline verification writes to the archive"
+    );
+    assert_eq!(
+        verify_archived_segment(&h.cfg, "solana:localnet", &segment, &"0".repeat(64))
+            .unwrap_err()
+            .0,
+        "WAL_SEGMENT_EXPECTED_CHECKSUM"
+    );
+    let owner_manifest = segment.join("OWNER_SEGMENT.json");
+    let original_owner_manifest = std::fs::read(&owner_manifest).unwrap();
+    let mut wrong_bank = manifest.clone();
+    wrong_bank["checksum"] = json!("");
+    wrong_bank["commit"]["bank"]["bank_id"] = json!(12345);
+    let wrong_bank_checksum = xone_domain::hash(&wrong_bank).unwrap();
+    wrong_bank["checksum"] = json!(wrong_bank_checksum);
+    write_json(&owner_manifest, &wrong_bank);
+    assert_eq!(
+        verify_archived_segment(&h.cfg, "solana:localnet", &segment, &wrong_bank_checksum)
+            .unwrap_err()
+            .0,
+        "WAL_SEGMENT_TERMINAL_BANK"
+    );
+    std::fs::write(&owner_manifest, original_owner_manifest).unwrap();
+    let sidecar = segment
+        .join("NATIVE_MANIFESTS")
+        .join(manifest["native_refs"][0]["filename"].as_str().unwrap());
+    let body = std::fs::read(&sidecar).unwrap();
+    let mut altered: BankManifest = serde_json::from_slice(&body).unwrap();
+    altered.timestamp_ms += 1;
+    write_json(&sidecar, &altered);
+    assert_eq!(
+        verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum)
+            .unwrap_err()
+            .0,
+        "WAL_NATIVE_MANIFEST_DIGEST"
+    );
+    std::fs::remove_file(sidecar).unwrap();
+    assert_eq!(
+        verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum)
+            .unwrap_err()
+            .0,
+        "WAL_NATIVE_MANIFEST_INVENTORY"
+    );
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrequested_missing_dependency_does_not_block_boot_subset() {

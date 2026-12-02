@@ -21,8 +21,10 @@ pub mod manifest_recovery;
 
 pub mod owner_scope;
 
+mod segment_audit;
 mod storage_bytes;
 mod wal_segments;
+pub use segment_audit::verify_archived_segment;
 
 #[cfg(test)]
 extern crate self as xone_solana_ingest;

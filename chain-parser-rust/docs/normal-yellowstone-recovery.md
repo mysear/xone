@@ -467,6 +467,37 @@ committed slot. Unavailable/uncertain receiver state does not
 authorize GC. Without that endpoint the exporter retains files and stops at its
 explicit directory budget instead of deleting unknown references.
 
+### Offline verification of a sealed segment
+
+Use `--verify-segment` against a closed, immutable archive with the original
+source configuration, captured pool scope and admitted catalog revision. Supply
+the `OWNER_SEGMENT.json` checksum from a trusted record kept separately from the
+archive.
+
+```sh
+source-evidence-rust --verify-segment --config parser.yaml --chain solana:mainnet \
+  --segment /path/to/archived-segment --checksum "$TRUSTED_SEGMENT_SHA256"
+```
+
+The command opens RocksDB read-only and verifies the raw frame hash chain,
+recovery cursor, source sessions and native manifest inventory. It projects the
+recorded Yellowstone frames and runs the normal Bank assembler in replay mode,
+using the archived parent account and write proofs within each source session
+and WAL generation. The last reconstructed Bank must match the sealed owner
+receipt, including the cursor and its record digest. The report includes each
+replayed Bank's anchors and manifest digest and counts raw frames outside
+assembled ranges, including the tail of an abandoned session. A Bank with
+missing evidence inside an assembled range fails verification. A change in
+captured scope requires an archive and configuration that describe that scope.
+
+This command produces historical evidence without opening a transport,
+publishing state or granting online readiness.
+
+The `terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations` regression
+creates a sealed archive across two source sessions. Set
+`XONE_SOURCE_EVIDENCE_RUST` to the absolute path of the built binary when
+running the test to compare the command's JSON with the in-process audit.
+
 ## Reproducible checks and scope of evidence
 
 Use Rust 1.90.0 through rustup (the host also has an older system rustc):

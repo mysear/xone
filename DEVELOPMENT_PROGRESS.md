@@ -7077,6 +7077,14 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 封存 Yellowstone WAL 的离线原生 Bank 复验（2026-12-03，P0-1）
+
+`source-evidence-rust --verify-segment` 从可信记录取得封存清单摘要，只读检查 RocksDB 帧哈希链、恢复游标、来源会话及原生 Bank 清单。按来源会话和 WAL 代次使用常规解码器与 Bank 组装器重放父账户、写版本及 finalized 证据。末个 Bank 的标识、区块哈希和 WAL 游标必须与 owner 封存回执一致。归档旋转也复用只读读取，避免为检验新建 WAL 代次。未组装的原始帧单独计数，输出仅供离线复验。 [命令与证据范围](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
+
+常规 Parser 在本地 tonic 和 RocksDB 上完成两次预算触发的旋转。后一封存段包含两代 WAL 的八帧。命令在独立进程中复算槽位 `104–106`，覆盖 v1 与 v2 原生清单，并核对失败连接尾帧及重连首个 ping 的原始哈希。命令结果逐字段匹配进程内复验，归档目录的文件清单和每个文件的 SHA-256 均一致。错误外部摘要、修改后重新给定摘要的错误末 Bank、篡改及缺失原生清单均被拒绝。 [归档回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
+Rust 单元回归及普通 Yellowstone 集成回归通过，后者 23 项通过、5 项独立环境用例跳过。本轮封存证据来自受控本地流。Solana 主网同源原生 Bank 回放、持续追赶及独立故障域仍待验收。
+
 ## Solana 主网历史冷恢复可重复验收（2026-12-03，P0-1）
 
 `live-quote --verify-history-restore` 从已被独立 RPC 核对的连续归档启动空目录 Parser 和独立 Router。验收先提交错误清单摘要并确认历史覆盖为空，再按 64 MiB 上限分批导入已见证页面，复核连续覆盖和重复导入。随后停止恢复后的 Parser，检查 Router 撤回报价，重启同一目录后核对新 writer epoch、原始归档回执与报价。冷恢复结果单独写入 `history_restore`。 [主网命令](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网归档空盘恢复)

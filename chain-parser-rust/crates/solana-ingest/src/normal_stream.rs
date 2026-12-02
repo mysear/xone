@@ -410,7 +410,7 @@ impl Parser {
                     native_request.body["expires_ms"]=json!(0);
                     native_request.refresh()?;
                 }
-                let bank = event_bank(&event);
+                let bank = event.bank().cloned();
                 if let Some(bank) = bank {
                     if !published_in_session
                         && from.is_some_and(|from| bank.slot.saturating_sub(from) >= cfg.max_replay_slots)
@@ -699,16 +699,6 @@ impl Parser {
                 .release_manifest_refs(&completed_refs)?;
         }
         result
-    }
-}
-fn event_bank(event: &YellowstoneEvent) -> Option<BankId> {
-    match event {
-        YellowstoneEvent::Account(a) => Some(a.bank.clone()),
-        YellowstoneEvent::Transaction(t) => Some(t.bank.clone()),
-        YellowstoneEvent::Metadata(m) => Some(m.bank.clone()),
-        YellowstoneEvent::ProviderBlock(b) => Some(b.metadata.bank.clone()),
-        YellowstoneEvent::Slot(s) => Some(s.bank.clone()),
-        _ => None,
     }
 }
 fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {

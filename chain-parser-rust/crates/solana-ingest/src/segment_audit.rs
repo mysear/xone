@@ -1,0 +1,382 @@
+//! Offline verification of owner-sealed Yellowstone capture segments.
+use crate::{
+    bank_manifest::{AdmittedCatalog, BankManifest},
+    owner_scope::NativeManifestRef,
+    stream::{
+        project_yellowstone, Admission, BankId, CapturedFrame, FrameWal, FrameWalLimits,
+        ProjectedEvent, SkippedRangeProof, SourceSession, StreamAssembler, StreamLimits, WalCursor,
+    },
+    wal_segments,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+use xone_config::{Chain, ConfigSnapshot, YellowstoneConfig};
+use xone_domain::{err, Result};
+
+// The offline receipt cannot be passed to rotation as a live CommittedWal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchivedCommit {
+    chain: String,
+    source_id: String,
+    session_id: String,
+    wal_generation: u64,
+    cursor: WalCursor,
+    bank: BankId,
+    blockhash: String,
+    commit_id: String,
+}
+
+fn native_inventory(
+    directory: &Path,
+    refs: Vec<NativeManifestRef>,
+) -> Result<BTreeMap<String, BTreeMap<BankId, NativeManifestRef>>> {
+    let invalid = || err("WAL_NATIVE_MANIFEST_INVENTORY");
+    let mut names = BTreeSet::new();
+    let mut indexed = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for reference in refs {
+        if Path::new(&reference.filename)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(reference.filename.as_str())
+            || reference.bytes == 0
+            || !names.insert(reference.filename.clone())
+        {
+            return Err(invalid());
+        }
+        let (prefix, bank_id) = reference
+            .filename
+            .strip_suffix(".json")
+            .and_then(|name| name.rsplit_once('-'))
+            .ok_or_else(invalid)?;
+        let (session, slot) = prefix.rsplit_once('-').ok_or_else(invalid)?;
+        let bank = BankId {
+            slot: slot.parse().map_err(|_| invalid())?,
+            bank_id: bank_id.parse().map_err(|_| invalid())?,
+        };
+        if session.is_empty()
+            || reference.filename != format!("{session}-{}-{}.json", bank.slot, bank.bank_id)
+        {
+            return Err(invalid());
+        }
+        indexed
+            .entry(session.to_owned())
+            .or_default()
+            .insert(bank, reference);
+    }
+    let files: BTreeSet<_> = std::fs::read_dir(directory)
+        .map_err(|_| invalid())?
+        .map(|entry| {
+            entry
+                .ok()
+                .and_then(|file| file.file_name().into_string().ok())
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<_>>()?;
+    if names.is_empty() || files != names {
+        return Err(invalid());
+    }
+    Ok(indexed)
+}
+
+struct PendingBank {
+    blockhash: String,
+    sha256: String,
+    version: u32,
+    retained_bytes: usize,
+}
+#[derive(Serialize)]
+struct ReplayedBank {
+    bank: BankId,
+    blockhash: String,
+    parent_bank: BankId,
+    parent_blockhash: String,
+    source_id: String,
+    session_id: String,
+    wal_generation: u64,
+    cursor: WalCursor,
+    manifest_version: u32,
+    manifest_sha256: String,
+    account_count: usize,
+    account_version_count: usize,
+    transaction_count: usize,
+}
+struct Replay<'a> {
+    chain: &'a Chain,
+    cfg: &'a YellowstoneConfig,
+    catalog: AdmittedCatalog,
+    directory: PathBuf,
+    remaining: BTreeMap<String, BTreeMap<BankId, NativeManifestRef>>,
+    limits: StreamLimits,
+    sessions: BTreeSet<String>,
+    current: Option<(SourceSession, u64)>,
+    assembler: Option<StreamAssembler>,
+    pending: BTreeMap<BankId, PendingBank>,
+    banks: Vec<ReplayedBank>,
+    unassembled_frames: u64,
+}
+impl Replay<'_> {
+    fn admit(&mut self, record: CapturedFrame) -> Result<()> {
+        let source = &record.frame.source;
+        if !self.current.as_ref().is_some_and(|(active, generation)| {
+            active == source && *generation == record.wal_generation
+        }) {
+            if !self.pending.is_empty() {
+                return Err(err("WAL_NATIVE_UNCOMMITTED_BANK"));
+            }
+            if !self.sessions.insert(source.session_id.clone()) {
+                return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
+            }
+            self.current = Some((source.clone(), record.wal_generation));
+            self.assembler = None;
+        }
+        let Some(refs) = self
+            .remaining
+            .get(&source.session_id)
+            .filter(|refs| !refs.is_empty())
+        else {
+            // The WAL hash chain still covers frames from abandoned connections.
+            self.unassembled_frames += 1;
+            return Ok(());
+        };
+        let event = project_yellowstone(&record, self.limits)?;
+        if let Some(bank) = event.bank() {
+            if !self.pending.contains_key(bank) {
+                if let Some(reference) = refs.get(bank) {
+                    self.load_bank(&record, bank, reference.clone())?;
+                } else if self.assembler.is_some() {
+                    return Err(err("WAL_NATIVE_MANIFEST_REQUIRED"));
+                }
+            }
+        }
+        let Some(assembler) = self.assembler.as_mut() else {
+            self.unassembled_frames += 1;
+            return Ok(());
+        };
+        assembler.admit(
+            ProjectedEvent {
+                source: source.clone(),
+                sequence: record.frame.sequence,
+                event,
+            },
+            Admission::Replay,
+        )?;
+        if self
+            .pending
+            .values()
+            .try_fold(assembler.usage().bytes, |bytes, bank| {
+                bytes.checked_add(bank.retained_bytes)
+            })
+            .is_none_or(|bytes| bytes > self.limits.max_bytes)
+        {
+            return Err(err("STREAM_COMBINED_BUFFER_LIMIT"));
+        }
+        while let Some(bank) = assembler.commit_next()? {
+            let proof = self
+                .pending
+                .remove(&bank.bank)
+                .ok_or_else(|| err("WAL_NATIVE_MANIFEST_REQUIRED"))?;
+            if bank.blockhash != proof.blockhash {
+                return Err(err("WAL_NATIVE_BLOCKHASH"));
+            }
+            self.remaining
+                .get_mut(&source.session_id)
+                .and_then(|refs| refs.remove(&bank.bank))
+                .ok_or_else(|| err("WAL_NATIVE_MANIFEST_REQUIRED"))?;
+            self.banks.push(ReplayedBank {
+                bank: bank.bank,
+                blockhash: bank.blockhash,
+                parent_bank: bank.parent.bank,
+                parent_blockhash: bank.parent.blockhash,
+                source_id: source.source_id.clone(),
+                session_id: source.session_id.clone(),
+                wal_generation: record.wal_generation,
+                cursor: record.cursor.clone(),
+                manifest_version: proof.version,
+                manifest_sha256: proof.sha256,
+                account_count: bank.accounts.len(),
+                account_version_count: bank.account_versions.len(),
+                transaction_count: bank.transactions.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn load_bank(
+        &mut self,
+        record: &CapturedFrame,
+        bank: &BankId,
+        reference: NativeManifestRef,
+    ) -> Result<()> {
+        if self.pending.len() >= self.limits.max_slots {
+            return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
+        }
+        let source = &record.frame.source;
+        if source.source_id != self.cfg.source_id {
+            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+        }
+        let proof = BankManifest::load(
+            &self.directory.join(&reference.filename),
+            self.cfg,
+            self.chain,
+            &self.catalog,
+            source,
+            bank,
+        )?;
+        if xone_domain::hash(&proof.manifest)? != reference.sha256
+            || proof.manifest.bank.blockhash != reference.blockhash
+        {
+            return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
+        }
+        if self.assembler.is_none() {
+            let mut assembler = StreamAssembler::new(self.limits)?;
+            assembler.anchor_accounts(
+                proof.parent,
+                proof.parent_proof,
+                record.frame.sequence,
+                proof.scope,
+                record.wal_generation,
+            )?;
+            self.assembler = Some(assembler);
+        }
+        let assembler = self
+            .assembler
+            .as_mut()
+            .ok_or_else(|| err("STREAM_ANCHOR"))?;
+        if !proof.manifest.skipped_slots.is_empty() {
+            assembler.prove_skipped(SkippedRangeProof {
+                source: source.clone(),
+                parent: proof.manifest.parent.anchor(),
+                target: proof.manifest.bank.anchor(),
+                skipped_slots: proof.manifest.skipped_slots,
+            })?;
+        }
+        assembler.seal_native_versions(source, proof.native_writes)?;
+        assembler.seal_accounts(source, proof.completion)?;
+        self.pending.insert(
+            bank.clone(),
+            PendingBank {
+                blockhash: reference.blockhash,
+                sha256: reference.sha256,
+                version: proof.manifest.version,
+                retained_bytes: proof.retained_bytes,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Verify a closed archive against a manifest checksum obtained from a trusted
+/// inventory. Use the configuration and admitted catalog for its captured scope.
+pub fn verify_archived_segment(
+    config: &ConfigSnapshot,
+    chain_key: &str,
+    segment: &Path,
+    expected_checksum: &str,
+) -> Result<Value> {
+    let chain = config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == chain_key)
+        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+    let cfg = config
+        .config
+        .yellowstone
+        .get(chain_key)
+        .ok_or_else(|| err("YELLOWSTONE_CONFIG_REQUIRED"))?;
+    let max_bytes = cfg
+        .archive_retention
+        .as_ref()
+        .map_or(cfg.max_wal_bytes as u64, |retention| retention.max_bytes);
+    if !std::fs::symlink_metadata(segment).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        return Err(err("WAL_SEGMENT_LAYOUT"));
+    }
+    let stored_bytes = wal_segments::size(segment)?;
+    let manifest = wal_segments::read_manifest(segment, max_bytes)?;
+    if manifest.checksum != expected_checksum {
+        return Err(err("WAL_SEGMENT_EXPECTED_CHECKSUM"));
+    }
+    if stored_bytes > max_bytes || manifest.bytes == 0 || manifest.bytes > max_bytes {
+        return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
+    }
+    let commit: ArchivedCommit =
+        serde_json::from_value(manifest.commit).map_err(|_| err("WAL_SEGMENT_OWNER_BINDING"))?;
+    let wal = FrameWal::open_sealed(
+        segment,
+        chain_key,
+        FrameWalLimits {
+            max_frame_bytes: cfg.max_frame_bytes,
+            max_total_bytes: cfg.max_wal_bytes,
+            max_records: cfg.max_wal_records,
+        },
+    )?;
+    if wal.len() != commit.cursor.sequence || wal.recovery_cursor() != commit.cursor {
+        return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
+    }
+    let boundary = wal.read(commit.cursor.sequence)?;
+    if commit.chain != chain.key
+        || commit.source_id != cfg.source_id
+        || commit.source_id != boundary.frame.source.source_id
+        || commit.session_id != boundary.frame.source.session_id
+        || commit.wal_generation != boundary.wal_generation
+        || commit.cursor != boundary.cursor
+        || commit.commit_id.is_empty()
+    {
+        return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+    }
+    let directory = segment.join("NATIVE_MANIFESTS");
+    let mut replay = Replay {
+        chain,
+        cfg,
+        catalog: AdmittedCatalog::load(&config.resolve(&cfg.catalog_file), chain, cfg)?,
+        remaining: native_inventory(&directory, manifest.native_refs)?,
+        directory,
+        limits: StreamLimits {
+            max_bytes: cfg.max_stream_bytes,
+            max_slots: cfg.max_stream_slots,
+            max_updates: cfg.max_stream_updates,
+        },
+        sessions: BTreeSet::new(),
+        current: None,
+        assembler: None,
+        pending: BTreeMap::new(),
+        banks: Vec::new(),
+        unassembled_frames: 0,
+    };
+    wal.replay_from(&WalCursor::start(), |record| replay.admit(record))?;
+    if replay.sessions != manifest.sessions {
+        return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
+    }
+    if replay.remaining.values().any(|refs| !refs.is_empty()) || !replay.pending.is_empty() {
+        return Err(err("WAL_NATIVE_UNCOMMITTED_BANK"));
+    }
+    let last = replay
+        .banks
+        .last()
+        .ok_or_else(|| err("WAL_NATIVE_UNCOMMITTED_BANK"))?;
+    if last.bank != commit.bank
+        || last.blockhash != commit.blockhash
+        || last.cursor != commit.cursor
+        || last.source_id != commit.source_id
+        || last.session_id != commit.session_id
+        || last.wal_generation != commit.wal_generation
+    {
+        return Err(err("WAL_SEGMENT_TERMINAL_BANK"));
+    }
+    Ok(json!({
+        "scope":"offline-native-wal-segment",
+        "evidence_only":true,
+        "chain":chain_key,
+        "checksum":manifest.checksum,
+        "commit_id":commit.commit_id,
+        "catalog_identity":replay.catalog.identity()?,
+        "verified_frames":wal.len(),
+        "frames_outside_assembled_ranges":replay.unassembled_frames,
+        "banks":replay.banks,
+    }))
+}

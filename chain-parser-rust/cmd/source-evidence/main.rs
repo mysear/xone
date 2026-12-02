@@ -1,4 +1,4 @@
-//! Finite Yellowstone capture and offline replay of a parser's raw RPC input.
+//! Finite Yellowstone capture and offline replay of parser source archives.
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -78,6 +78,31 @@ async fn main() {
 }
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--verify-segment") {
+        const USAGE: &str = "usage: source-evidence-rust --verify-segment --config FILE --chain KEY --segment DIRECTORY --checksum SHA256";
+        let [_, _, config_flag, config, chain_flag, chain, segment_flag, segment, checksum_flag, checksum] =
+            args.as_slice()
+        else {
+            return Err(USAGE.into());
+        };
+        if config_flag != "--config"
+            || chain_flag != "--chain"
+            || segment_flag != "--segment"
+            || checksum_flag != "--checksum"
+        {
+            return Err(USAGE.into());
+        }
+        let config = xone_config::load(config, "chain-parser-rust").map_err(|e| e.0)?;
+        let report = xone_solana_ingest::verify_archived_segment(
+            &config,
+            chain,
+            Path::new(segment),
+            checksum,
+        )
+        .map_err(|e| e.0)?;
+        println!("{report}");
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--replay-rpc") {
         const USAGE: &str =
             "usage: source-evidence-rust --replay-rpc --config FILE --chain KEY [--read NUMBER]";

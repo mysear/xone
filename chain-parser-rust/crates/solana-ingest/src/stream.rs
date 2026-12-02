@@ -232,6 +232,18 @@ pub enum YellowstoneEvent {
         description: String,
     },
 }
+impl YellowstoneEvent {
+    pub(crate) fn bank(&self) -> Option<&BankId> {
+        match self {
+            Self::Account(update) => Some(&update.bank),
+            Self::Transaction(update) => Some(&update.bank),
+            Self::Metadata(metadata) => Some(&metadata.bank),
+            Self::ProviderBlock(block) => Some(&block.metadata.bank),
+            Self::Slot(update) => Some(&update.bank),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectedEvent {
     pub source: SourceSession,
@@ -1418,6 +1430,14 @@ fn text(v: &Value, key: &str) -> Result<String> {
 }
 impl FrameWal {
     pub fn open(path: &Path, chain: &str, limits: FrameWalLimits) -> Result<Self> {
+        Self::open_db(path, chain, limits, false)
+    }
+
+    pub(crate) fn open_sealed(path: &Path, chain: &str, limits: FrameWalLimits) -> Result<Self> {
+        Self::open_db(path, chain, limits, true)
+    }
+
+    fn open_db(path: &Path, chain: &str, limits: FrameWalLimits, read_only: bool) -> Result<Self> {
         if !chain.starts_with("solana:")
             || chain.len() <= 7
             || chain.len() > 128
@@ -1429,9 +1449,14 @@ impl FrameWal {
             return Err(err("STREAM_WAL_LIMITS"));
         }
         let mut options = Options::default();
-        options.create_if_missing(true);
+        options.create_if_missing(!read_only);
         options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
-        let db = DB::open(&options, path).map_err(|_| err("STREAM_WAL_OPEN"))?;
+        let db = if read_only {
+            DB::open_for_read_only(&options, path, false)
+        } else {
+            DB::open(&options, path)
+        }
+        .map_err(|_| err("STREAM_WAL_OPEN"))?;
         let mut wal = Self {
             db,
             path: path.into(),
@@ -1463,8 +1488,10 @@ impl FrameWal {
         }
         wal.verify()?;
         wal.verify_head()?;
-        wal.generation = wal.generation.checked_add(1).ok_or_else(corrupt)?;
-        wal.persist(None)?;
+        if !read_only {
+            wal.generation = wal.generation.checked_add(1).ok_or_else(corrupt)?;
+            wal.persist(None)?;
+        }
         Ok(wal)
     }
     pub fn generation(&self) -> u64 {

@@ -6,16 +6,16 @@ use std::{collections::BTreeSet, io::Write, path::Path};
 use xone_domain::{err, Result};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
-    version: u32,
-    commit: serde_json::Value,
-    sessions: BTreeSet<String>,
-    bytes: u64,
-    checksum: String,
+pub(crate) struct Manifest {
+    pub version: u32,
+    pub commit: serde_json::Value,
+    pub sessions: BTreeSet<String>,
+    pub bytes: u64,
+    pub checksum: String,
     #[serde(default)]
-    native_refs: Vec<crate::owner_scope::NativeManifestRef>,
+    pub native_refs: Vec<crate::owner_scope::NativeManifestRef>,
 }
-fn size(path: &Path) -> Result<u64> {
+pub(crate) fn size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
     let mut entries = 0usize;
     for item in std::fs::read_dir(path).map_err(|_| err("WAL_SEGMENT_READ"))? {
@@ -58,6 +58,23 @@ fn size(path: &Path) -> Result<u64> {
     }
     Ok(total)
 }
+pub(crate) fn read_manifest(path: &Path, max_bytes: u64) -> Result<Manifest> {
+    let mut manifest: Manifest = crate::bank_manifest::read_bounded(
+        &path.join("OWNER_SEGMENT.json"),
+        usize::try_from(max_bytes.min(4 * 1024 * 1024))
+            .map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
+    )?;
+    let checksum = std::mem::take(&mut manifest.checksum);
+    if xone_domain::hash(&manifest)? != checksum {
+        return Err(err("WAL_SEGMENT_CHECKSUM"));
+    }
+    manifest.checksum = checksum;
+    if manifest.version != 1 {
+        return Err(err("WAL_SEGMENT_SCHEMA"));
+    }
+    Ok(manifest)
+}
+
 /// Caller supplies live references read from the SAME owner ledger after commit.
 /// Protected segments are never evicted to make a budget pass.
 pub(crate) fn rotate(
@@ -114,19 +131,7 @@ pub(crate) fn rotate(
         if !p.is_dir() {
             return Err(err("WAL_SEGMENT_LAYOUT"));
         }
-        let mut m: Manifest = crate::bank_manifest::read_bounded(
-            &p.join("OWNER_SEGMENT.json"),
-            usize::try_from(max_bytes.min(4 * 1024 * 1024))
-                .map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
-        )?;
-        let checksum = std::mem::take(&mut m.checksum);
-        if xone_domain::hash(&m)? != checksum {
-            return Err(err("WAL_SEGMENT_CHECKSUM"));
-        }
-        m.checksum = checksum;
-        if m.version != 1 {
-            return Err(err("WAL_SEGMENT_SCHEMA"));
-        }
+        let m = read_manifest(&p, max_bytes)?;
         let stored = size(&p)?;
         total = total
             .checked_add(stored)
@@ -149,11 +154,10 @@ pub(crate) fn rotate(
             .map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
         total -= n;
     }
-    // Exact source-session inventory is read only after the capture worker released
-    // the lock; this opens a verification generation and cannot grant live authority.
+    // The capture worker has closed its writer before inventorying the archive.
     let mut sessions = BTreeSet::new();
     {
-        let wal = crate::stream::FrameWal::open(
+        let wal = crate::stream::FrameWal::open_sealed(
             active,
             &proof.chain,
             crate::stream::FrameWalLimits {
