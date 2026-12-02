@@ -242,8 +242,10 @@ original range within the shared deadline and byte budget. An invalid reply
 identity or inconsistent block identities fail page verification. After a
 complete wave, the worker estimates the next wave using the largest observed
 block and longest observed wave.
-If another wave and the closing metadata are unlikely to fit the page budget
-or source deadline, it can finish a prefix of the original claim.
+It issues a single-slot wave when the remaining byte budget can fit one
+observed block plus the closing metadata. If the next read and closing
+metadata are unlikely to fit the page budget or source deadline, it can
+finish a prefix of the original claim.
 
 When the exact listing contains one produced slot, the worker reads the
 claim's successor evidence alongside that block's transaction and signature
@@ -271,12 +273,15 @@ When a page fails with a response or storage budget error, a source deadline,
 or HTTP 429 without a valid `Retry-After`, the queue retries the same
 starting slot with half the failed width, down to one slot. The queue retains
 that width across restarts and uses it for fresh claims in the same dataset.
-After a full-width success
-that uses at most half the source deadline and one third of each page byte
-budget, the worker increases the next page width by one slot, up to the
-configured maximum. Retry delays count consecutive failures since the last
-committed page. The lease continues to bind each individual attempt. A failed
-attempt leaves the coverage cursor at its existing slot, including a single
+After a full-width success that uses at most half the source deadline, the
+worker estimates the cost of adding another slot from the retained full
+and signature receipts and the encoded block header. It can widen by one
+slot if the largest observed slot fits both the decoded response and stored
+page budgets, up to the configured maximum. An empty page uses one third of
+each byte budget as the widening threshold. Retry delays count consecutive
+failures since the last committed page. The lease continues to bind each
+individual attempt. A failed attempt leaves the coverage cursor at its
+existing slot, including a single
 oversized slot. The same finalized head and global history quotas apply to
 all page widths. Stored transaction evidence carries
 `historical_accounts_complete: false`.

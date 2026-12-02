@@ -402,7 +402,7 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
-    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58);
+    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58 | 64..=66);
     let last_parallel_slot = match mode {
         45 | 46 | 58 => 3,
         55 => 5,
@@ -636,7 +636,7 @@ async fn public_history_rpc(
                     .unwrap();
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            if matches!(mode, 45 | 46 | 48 | 55 | 56 | 58)
+            if matches!(mode, 45 | 46 | 48 | 55 | 56 | 58 | 64 | 65)
                 && slot == 2
                 && details == "full"
                 && !s.parallel_seed_failed.swap(true, Ordering::SeqCst)
@@ -721,6 +721,8 @@ async fn public_history_rpc(
                 let mut transactions = if slot == 98
                     || (matches!(mode, 25 | 26 | 57) && slot >= 98)
                     || (matches!(mode, 51 | 52) && slot == 99)
+                    || (matches!(mode, 64 | 65) && (2..=4).contains(&slot))
+                    || (mode == 66 && (1..=4).contains(&slot))
                 {
                     json!([{
                         "version": if mode == 9 { 2 } else { 1 },
@@ -742,6 +744,13 @@ async fn public_history_rpc(
                 }
                 if matches!(mode, 51 | 52) && matches!(slot, 98 | 99) && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!([""]);
+                }
+                if matches!(mode, 64 | 65) && (2..=4).contains(&slot) && details == "full" {
+                    let length = if mode == 64 { 9 << 19 } else { 7 << 20 };
+                    transactions[0]["meta"]["logMessages"] = json!(["x".repeat(length)]);
+                }
+                if mode == 66 && (1..=4).contains(&slot) && details == "full" {
+                    transactions[0]["meta"]["logMessages"] = json!(["x".repeat(7 << 19)]);
                 }
                 let previous = if (mode == 11 && slot == 129)
                     || (mode == 13 && slot == 98 && details == "signatures")
@@ -2595,6 +2604,106 @@ async fn first_retry_of_the_oldest_timed_out_parallel_page_gets_its_own_batch() 
     source.release_first_page.add_permits(1);
     let repaired = wait_history(&url, |s| s["queue"]["records"] == 5).await;
     assert_eq!(repaired["queue"]["covered_ranges"][0]["to"], 5);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_widens_when_another_observed_slot_fits_both_page_budgets() {
+    for (mode, expected_end, width) in [(64, 4, 2), (65, 3, 1)] {
+        let (mut h, source, server) = setup(mode).await;
+        h.cfg.config.history.solana_archive_max_pages = Some(3);
+        h.cfg.config.journal.request_timeout_ms = 5000;
+        h.cfg.config.startup.max_baseline_age_ms = 20_000;
+        h.cfg.config.history.solana_rpc_read_timeout_ms = Some(15_000);
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 15_000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 100));
+        h.send_block(&c, 100, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let state = wait_history_within(&url, Duration::from_secs(10), |s| {
+            s["queue"]["records"] == 3
+        })
+        .await;
+        let queue = &state["queue"];
+        assert_eq!(queue["covered_ranges"][0]["from"], 1);
+        assert_eq!(
+            queue["covered_ranges"][0]["to"], expected_end,
+            "mode={mode}"
+        );
+        assert_eq!(queue["jobs"][0]["next"], expected_end + 1);
+        assert_eq!(queue["page_slots_hint"], width);
+        let ranges: Vec<_> = source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "getBlocks")
+            .map(|call| {
+                (
+                    call["params"][0].as_u64().unwrap(),
+                    call["params"][1].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ranges, [(1, 99), (1, 1), (2, 2), (3, expected_end)]);
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_reads_one_more_slot_when_the_budget_cannot_fit_two() {
+    let (mut h, source, server) = setup(66).await;
+    h.cfg.config.history.solana_archive_max_pages = Some(1);
+    h.cfg.config.journal.request_timeout_ms = 5000;
+    h.cfg.config.startup.max_baseline_age_ms = 20_000;
+    h.cfg.config.history.solana_rpc_read_timeout_ms = Some(15_000);
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 15_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let state = wait_history_within(&url, Duration::from_secs(10), |s| {
+        s["queue"]["records"] == 1
+    })
+    .await;
+    let queue = &state["queue"];
+    assert_eq!(queue["covered_ranges"][0]["to"], 3);
+    assert_eq!(queue["jobs"][0]["next"], 4);
+    assert_eq!(queue["jobs"][0]["attempt"], 1);
+    let mut full_slots: Vec<_> = source
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| {
+            call["method"] == "getBlock" && call["params"][1]["transactionDetails"] == "full"
+        })
+        .map(|call| call["params"][0].as_u64().unwrap())
+        .collect();
+    full_slots.sort_unstable();
+    assert_eq!(full_slots, [1, 2, 3]);
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
     http.abort();

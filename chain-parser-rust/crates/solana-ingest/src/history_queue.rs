@@ -272,11 +272,49 @@ pub(crate) struct PreparedHistoryPage {
     bytes: Vec<u8>,
     left: history_runtime::HistoryEdge,
     right: history_runtime::HistoryEdge,
-    transferred: usize,
-    origin: HistoryPageOrigin,
+    can_widen: bool,
 }
 
 impl HistoryPage {
+    fn can_add_observed_slot(
+        &mut self,
+        transferred: usize,
+        stored: usize,
+        budget: usize,
+    ) -> Result<bool> {
+        if self.produced.is_empty() {
+            // An empty range gives no size sample for the next produced slot.
+            return Ok(transferred <= budget / 3 && stored <= budget / 3);
+        }
+        let mut slot_costs = BTreeMap::new();
+        for block in &self.produced {
+            let header = serde_json::to_vec(block).map_err(|_| err("HISTORY_ENCODING"))?;
+            slot_costs.insert(block.slot, (0usize, header.len() + 1));
+        }
+        for receipt in &mut self.raw {
+            if receipt.method == "getBlock"
+                && matches!(
+                    receipt.params[1]["transactionDetails"].as_str(),
+                    Some("full" | "signatures")
+                )
+            {
+                let slot = receipt.params[0]
+                    .as_u64()
+                    .ok_or_else(|| err("HISTORY_BLOCK_HEADER"))?;
+                let (wire, encoded) = slot_costs
+                    .get_mut(&slot)
+                    .ok_or_else(|| err("HISTORY_ENUMERATION_INCOMPLETE"))?;
+                let params =
+                    serde_json::to_vec(&receipt.params).map_err(|_| err("HISTORY_ENCODING"))?;
+                *wire += receipt.response.len() + params.len();
+                *encoded += receipt.encoded_len()? + 1;
+            }
+        }
+        Ok(slot_costs.values().all(|(wire, encoded)| {
+            transferred.saturating_add(*wire) <= budget && stored.saturating_add(*encoded) <= budget
+        }))
+    }
+
     /// Decode a stored page and reconstruct any omitted transaction arrays
     /// from the retained full-block RPC responses.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -1901,6 +1939,15 @@ impl HistoryQueue {
             block.transactions = serde_json::Value::Null;
         }
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
+        let limits = &self.registration.limits;
+        let can_widen = matches!(
+            origin,
+            HistoryPageOrigin::Rpc {
+                source_has_headroom: true
+            }
+        ) && page.to == c.to
+            && c.to - c.from + 1 < limits.page_slots
+            && page.can_add_observed_slot(transferred, bytes.len(), limits.max_batch_bytes)?;
         Ok(PreparedHistoryPage {
             claim: c.clone(),
             to: page.to,
@@ -1908,8 +1955,7 @@ impl HistoryQueue {
             bytes,
             left,
             right,
-            transferred,
-            origin,
+            can_widen,
         })
     }
 
@@ -1925,8 +1971,7 @@ impl HistoryQueue {
             bytes,
             left,
             right,
-            transferred,
-            origin,
+            can_widen,
         } = page;
         let c = &claim;
         // Preparation is independent of the current owner. Recheck the
@@ -2007,13 +2052,6 @@ impl HistoryQueue {
         let j = s.jobs.get_mut(&c.id).unwrap();
         let limit = self.registration.limits.page_slots;
         let width = j.page_slots.unwrap_or(limit).min(limit);
-        let headroom = self.registration.limits.max_batch_bytes / 3;
-        let source_has_headroom = matches!(
-            origin,
-            HistoryPageOrigin::Rpc {
-                source_has_headroom: true
-            }
-        );
         if to < c.to {
             let completed = to - c.from + 1;
             j.page_slots = Some(completed);
@@ -2021,12 +2059,7 @@ impl HistoryQueue {
                 s.page_slots_hint
                     .map_or(completed, |hint| hint.min(completed)),
             );
-        } else if source_has_headroom
-            && c.to - c.from + 1 == width
-            && width < limit
-            && transferred <= headroom
-            && bytes.len() <= headroom
-        {
+        } else if can_widen && c.to - c.from + 1 == width && width < limit {
             j.page_slots = Some(width + 1);
             if s.page_slots_hint == Some(width) {
                 s.page_slots_hint = Some(width + 1);

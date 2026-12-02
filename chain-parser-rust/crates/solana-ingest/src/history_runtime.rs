@@ -1253,9 +1253,11 @@ impl PublicSource {
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
         let mut singleton_successor = None;
-        // Two slots at a time, with both views of each slot sharing the
-        // response budget. Retain RPC evidence in slot order.
-        'waves: for batch in slots.chunks(2) {
+        let mut wave_limit = 2;
+        // Read up to two slots together and retain RPC evidence in slot order.
+        'waves: while produced.len() < slots.len() {
+            let tail = &slots[produced.len()..];
+            let batch = &tail[..wave_limit.min(tail.len())];
             let wave_started = tokio::time::Instant::now();
             let block_deadline = if batch.len() > 1 || !produced.is_empty() {
                 deadline
@@ -1326,11 +1328,10 @@ impl PublicSource {
             let remaining = self.remaining.load(Ordering::Relaxed);
             let page_left =
                 (self.limits.max_batch_bytes / 4 * 3).saturating_sub(initial_budget - remaining);
+            let available = remaining.min(page_left).saturating_sub(metadata_bytes);
+            wave_limit = available.checked_div(largest_block).unwrap_or(2).min(2);
             if incomplete_wave
-                || largest_block
-                    .saturating_mul(unread.min(2))
-                    .saturating_add(metadata_bytes)
-                    > remaining.min(page_left)
+                || wave_limit == 0
                 || longest_wave + metadata_reserve
                     >= deadline.saturating_duration_since(tokio::time::Instant::now())
             {
