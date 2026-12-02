@@ -358,9 +358,8 @@ func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Rec
 		t.Fatal("V3 swap post-state differs from the proven Coreth storage")
 	}
 	anchor := checkAvalancheHistoricalV3ParentQuote(t, block, pool, proof, parentSettlement, fact.Amount1In.String(), fact.Amount0Out.String(), words[64:96])
-	pinned := map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}
-	prestate, absent := checkAvalancheHistoricalAccessState(t, full, anchor, pinned)
-	checkAvalancheHistoricalV3Execution(t, full, signed, receipts[0], prestate, absent, proof)
+	prestate, absent, poststate := checkAvalancheHistoricalAccessState(t, full, anchor, proof.Account.StateAnchor)
+	checkAvalancheHistoricalV3Execution(t, full, signed, receipts[0], prestate, absent, poststate)
 }
 
 func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool config.PoolConfig, post VerifiedContractAccountCommitment, settlement json.RawMessage, amountIn, amountOut string, postPrice []byte) ExecutionStateAnchor {
@@ -437,8 +436,11 @@ func checkAvalancheHistoricalV3ParentQuote(t *testing.T, block RawBlock, pool co
 	return anchor
 }
 
-func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anchor ExecutionStateAnchor, pinned map[string]any) (map[common.Address]minedEVMAccount, map[common.Address]bool) {
+func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anchor, postAnchor ExecutionStateAnchor) (
+	map[common.Address]minedEVMAccount, map[common.Address]bool, map[common.Address]VerifiedContractAccountCommitment) {
 	t.Helper()
+	pinned := map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}
+	postPinned := map[string]any{"blockHash": postAnchor.BlockHash, "requireCanonical": true}
 	var block struct {
 		Miner        string
 		Transactions []map[string]json.RawMessage
@@ -488,8 +490,9 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 		}
 	}
 	state := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-contract-storage/testdata/avalanche-99661976-v3-access-state.json.gz")
-	if len(keysByAddress) != 22 || slotCount != 59 || len(state) != 44 {
-		t.Fatal("historical access prestate inventory changed")
+	post := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-contract-storage/testdata/avalanche-99661976-v3-post-access-state.json.gz")
+	if len(keysByAddress) != 22 || slotCount != 59 || len(state) != 44 || len(post) != 22 {
+		t.Fatal("historical access state inventory changed")
 	}
 	const chainKey = "evm:43114"
 	genesis, _ := knownBodyGenesis(chainKey)
@@ -501,6 +504,7 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 	}
 	prestate := make(map[common.Address]minedEVMAccount, len(keysByAddress))
 	absent := make(map[common.Address]bool)
+	poststate := make(map[common.Address]VerifiedContractAccountCommitment, len(keysByAddress))
 	for address, logical := range keysByAddress {
 		mapped := make(map[string]bool, len(logical))
 		physical := make([]string, 0, len(logical))
@@ -516,7 +520,8 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 			physical = append(physical, k)
 		}
 		sort.Strings(physical)
-		raw := state.checkedResult(t, address+"-eth_getProof", "eth_getProof", []any{address, physical, pinned})
+		name := address + "-eth_getProof"
+		raw := state.checkedResult(t, name, "eth_getProof", []any{address, physical, pinned})
 		proof, err := VerifyContractAccountProof(ctx, source, anchor, logical, raw, 1<<20)
 		if err != nil || proof.Account.Address != address || len(proof.Bindings) != len(logical) {
 			t.Fatal("historical access account proof", address, err)
@@ -527,6 +532,12 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 			t.Fatal("historical access state code mismatch", address, err)
 		}
 		decoded := common.HexToAddress(address)
+		raw = post.checkedResult(t, name, "eth_getProof", []any{address, physical, postPinned})
+		final, err := VerifyContractAccountProof(ctx, source, postAnchor, logical, raw, 1<<20)
+		if err != nil || final.Account.Address != address || len(final.Bindings) != len(logical) {
+			t.Fatal("historical post-state account proof", address, err)
+		}
+		poststate[decoded] = final
 		if !proof.Account.Exists {
 			absent[decoded] = true
 			continue
@@ -545,7 +556,7 @@ func checkAvalancheHistoricalAccessState(t *testing.T, full json.RawMessage, anc
 		}
 		prestate[decoded] = minedEVMAccount{Balance: (*hexutil.Big)(balance), Nonce: proof.Account.Nonce, Code: common.FromHex(code), Storage: storage}
 	}
-	return prestate, absent
+	return prestate, absent, poststate
 }
 
 func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig, pinned map[string]any, proof VerifiedContractAccountCommitment) {

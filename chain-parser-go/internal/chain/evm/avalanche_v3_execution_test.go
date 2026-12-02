@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -110,7 +111,7 @@ func (db *avalancheReplayState) GetStorageRoot(address common.Address) common.Ha
 func (db *avalancheReplayState) GetRefund() uint64 { return 0 }
 
 func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, signed *types.Transaction, mined Receipt,
-	accounts map[common.Address]minedEVMAccount, absent map[common.Address]bool, post VerifiedContractAccountCommitment) {
+	accounts map[common.Address]minedEVMAccount, absent map[common.Address]bool, post map[common.Address]VerifiedContractAccountCommitment) {
 	t.Helper()
 	var header types.Header
 	if err := json.Unmarshal(full, &header); err != nil ||
@@ -169,11 +170,30 @@ func checkAvalancheHistoricalV3Execution(t *testing.T, full json.RawMessage, sig
 		t.Fatalf("replayed receipt differs: status %d/%d, gas %d/%d, logs %d/%d (%v, %v)",
 			got.Status, want.Status, got.CumulativeGasUsed, want.CumulativeGasUsed, len(got.Logs), len(want.Logs), gotErr, wantErr)
 	}
-	pool := common.HexToAddress(post.Account.Address)
-	for _, slot := range []common.Hash{{}, common.HexToHash("0x4")} {
-		value, err := post.StorageValue(slot.Hex())
-		if err != nil || db.GetState(pool, slot) != common.HexToHash(value) {
-			t.Fatalf("replayed pool slot %s differs from settled state (%v)", slot, err)
+	// Coreth credits the base fee to the blackhole coinbase in addition to the tip.
+	baseFeeTotal := new(big.Int).Mul(header.BaseFee, new(big.Int).SetUint64(got.GasUsed))
+	baseFee, overflow := uint256.FromBig(baseFeeTotal)
+	if overflow || !db.Exist(header.Coinbase) {
+		t.Fatal("invalid base fee credit")
+	}
+	db.AddBalance(header.Coinbase, baseFee, tracing.BalanceIncreaseRewardTransactionFee)
+	for address, proof := range post {
+		if db.Exist(address) != proof.Account.Exists {
+			t.Fatalf("replayed account %s existence differs from settled state", address)
+		}
+		if proof.Account.Exists {
+			balance, err := hexutil.DecodeBig(proof.Account.Balance)
+			if err != nil || db.GetBalance(address).CmpBig(balance) != 0 ||
+				db.GetNonce(address) != proof.Account.Nonce || db.GetCodeHash(address) != common.HexToHash(proof.Account.CodeHash) {
+				t.Fatalf("replayed account %s differs from settled balance, nonce or code (%v)", address, err)
+			}
+		}
+		for _, binding := range proof.Bindings {
+			value, err := proof.StorageValue(binding.LogicalKey)
+			slot := common.HexToHash(binding.LogicalKey)
+			if err != nil || db.GetState(address, slot) != common.HexToHash(value) {
+				t.Fatalf("replayed account %s slot %s differs from settled state (%v)", address, slot, err)
+			}
 		}
 	}
 }
