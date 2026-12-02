@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新：2026-12-01。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新：2026-12-02。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -6746,6 +6746,14 @@ Arbitrum 高度 528,150,486 的验收现可选用同块保留的 5 个账户补�
 官方 RPC 的三池基线请求包含 41 个账户，诊断复现了响应体截断。PublicNode 的匿名接口明确限制每批 10 个账户。新增 `solana_rpc_account_batch_size`，允许在 finalized 模式从 2–100 地址选择批量上限；每批保留一个 Clock 地址，沿用同 slot、Clock、块锚点和总响应预算检查。小于 100 地址的池范围在配置较低上限后能完成分片解析，并可从 WAL 原样回放。
 
 分片、CPMM 和源 WAL 共 30 项通过，Rust 和 Go 配置检查及 39 项 Python 回归通过。用新编译的 Parser 分别复验官方 RPC 和 PublicNode，两个端点都因分片 slot 不一致拒绝发布。主网三池组装仍待完成。该轮隔离构建、测试数据和日志已清理。 [配置说明](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-http-account-batching)
+
+## Solana 主网三池高级 CLMM 报价（2026-12-02，P0-1）
+
+当前 Raydium CLMM 样本在 rewards 配置下返回 `RAYCLMM_TICK_STATE_UNSUPPORTED`。启用已有的 `raydium-clmm-advanced` 配置后，常规 Parser 和 Router 在 finalized slot `476387588` 发布 Raydium CPMM、Raydium CLMM 和 Orca 三个池。USDT ↔ USDC 的四份免地址两跳报价共享该快照，方向分别选择 CLMM 或 Orca。一跳限制返回 `NO_ROUTE`。双向 ExactIn 的输出为 954675 和 962248，ExactOut 所需输入为 15122 和 15000，均按最小单位计。
+
+公网验收工具新增 `--fallback-endpoint`，可向常规 Parser 配置第二个 finalized HTTP RPC。本地账户分片及主备回归 16 项通过。Python 公网验收工具测试在普通和优化模式各通过 37 项，各跳过 2 项。 [联验入口](integration/tools/acceptance/r01_public_catalog_solana_process.py)
+
+主备联验由 QuickNode 发布 slot `476387397`，之后本地代理对主源返回 HTTP 503。Solana 官方备用 RPC 的首次大账户响应被截断，Parser 撤销旧范围，随后发布 slots `476387575` 和 `476387716`。writer epoch 和 canonical epoch 保持为 1，在线代次从 1 进到 3，journal 游标为 1、3、4。三个快照各通过四份免地址双向两跳 ExactIn、ExactOut 及一跳限制检查。主网 Yellowstone 同源连续流和原生历史 Bank 验收仍待完成。
 
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 

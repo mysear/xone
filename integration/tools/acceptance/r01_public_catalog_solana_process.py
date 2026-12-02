@@ -671,7 +671,8 @@ def live_block_witness(snapshot, endpoint):
 
 def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog, cross_dex=None,
                    refresh_count=0, restart_parser=False, witness_endpoint=None, browser_check=False,
-                   advanced_clmm=False, account_batch_size=None, reference_reader=None):
+                   advanced_clmm=False, account_batch_size=None, reference_reader=None,
+                   fallback_endpoint=None):
     labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
@@ -692,7 +693,10 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
         parser_port, router_port = free_port(), free_port()
         token = secrets.token_urlsafe(32)
         configs = make_configs(fixtures[0], root, 'http://127.0.0.1:1', parser_port, router_port, token)
-        configs['parser']['chains'][0].update(rpc_urls=[endpoint], pools=pools)
+        rpc_urls = [endpoint]
+        if fallback_endpoint:
+            rpc_urls.append(fallback_endpoint)
+        configs['parser']['chains'][0].update(rpc_urls=rpc_urls, pools=pools)
         if account_batch_size is not None:
             configs['parser']['chains'][0]['solana_rpc_account_batch_size'] = account_batch_size
         configs['parser']['startup']['max_baseline_age_ms'] = 120000
@@ -803,6 +807,7 @@ def main():
     run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
+    live.add_argument('--fallback-endpoint', help='secondary finalized HTTP RPC for the Parser')
     live.add_argument('--cross-dex', nargs='?', const='orca', choices=('orca', 'clmm', 'both'),
                       help='verify two-hop routing through Raydium CPMM with Orca, Raydium CLMM or both')
     live.add_argument('--restart-parser', action='store_true', help='verify quote withdrawal and live Parser recovery')
@@ -839,6 +844,7 @@ def main():
             report = run_live_quote(args.endpoint, args.parser_bin.resolve(), args.router_bin.resolve(),
                                     cross_dex=args.cross_dex, refresh_count=args.refresh_count,
                                     advanced_clmm=args.advanced_clmm, account_batch_size=args.account_batch_size,
+                                    fallback_endpoint=args.fallback_endpoint,
                                     restart_parser=args.restart_parser,
                                     witness_endpoint=args.witness_endpoint, browser_check=args.browser_check, **bank_inputs)
         print(json.dumps(report, indent=2))
