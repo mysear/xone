@@ -6891,6 +6891,14 @@ PublicNode 和 QuickNode 的两次常规主网试跑在读取截止及存储预�
 
 QuickNode 主网试跑在同一绑定头 `476482839` 下写入 `476482830–476482833` 和 `476482834–476482835`，在线基线继续推进到 `476483343`。关闭后重开 RocksDB，按单页读取预算核对两页的 13 和 11 份原始响应及持久化边界。`476482834` 的块哈希为 `ADoegqpmoRpbyTft8BqGJcuGjkHSaFRhVNKR2veU4KYt`，其父块 `476482833` 的哈希为 `EKd8GGqURqsKgqt4SUxCwcrJ2nfH2DbwdFrwzRRGv61d`。Solana 官方 RPC 和 PublicNode 独立重查结果一致。主网同源 Yellowstone 和原生历史 Bank 验收继续开放。
 
+## Solana finalized 历史交易签名顺序核对（2026-12-02，P0-1）
+
+每个产出块同时保留 finalized `getBlock(full)` 和 `getBlock(signatures)` 的原始响应。提交历史页前核对区块哈希、父块身份、交易主签名数量和顺序，并拒绝重复主签名。漏交易、缺少列表或父哈希冲突均保留游标和已发布在线基线。新页记录校验版本 V2，旧 V1 页仍可读取并为相邻页提供边界证据。
+
+Solana 官方 RPC、PublicNode 和 QuickNode 对固定 slot `476473874` 返回同一个区块和相同顺序的 207 个主签名，与封存的 legacy、v0 和 v1 完整交易逐项匹配。87 项 Rust 回归通过，3 项需独立 PostgreSQL 和 Kafka 的测试按默认配置跳过。签名列表覆盖交易集合和顺序，meta 与原生历史 Bank 仍需独立来源验收。 [公开签名夹具](chain-parser-rust/test/fixtures/solana/mainnet-get-block-signatures-476473874.json.gz) · [历史运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history) · [Solana getBlock](https://solana.com/developers/docs/rpc/http/getblock)
+
+用 PublicNode 运行常规 Parser，在线刷新周期设为 30 秒。历史页在响应期限、存储页预算触发后缩至单块，提交 slot `476545112`。停机后重开 RocksDB，读取 11 份原始响应，逐项核对 326 个主签名及父块身份。Solana 官方 RPC 和 QuickNode 重查得到一致的签名列表，与归档的块哈希和签名数相同。常规 Router 在 slots `476545112` 和 `476545548` 共通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut。QuickNode 和 8 秒刷新周期的 PublicNode 试跑未在各自观察窗口内提交历史页，持续历史吞吐仍待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

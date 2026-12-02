@@ -435,6 +435,7 @@ async fn public_history_rpc(
         }
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
+            let details = body["params"][1]["transactionDetails"].as_str().unwrap();
             if mode == 3 && slot == 98 {
                 Value::Null
             } else {
@@ -458,14 +459,30 @@ async fn public_history_rpc(
                 } else {
                     json!([])
                 };
-                let previous = if mode == 11 && slot == 129 {
+                let previous = if (mode == 11 && slot == 129)
+                    || (mode == 13 && slot == 98 && details == "signatures")
+                {
                     blockhash(77)
                 } else {
                     blockhash(parent)
                 };
-                json!({"blockhash":blockhash(slot), "previousBlockhash":previous,
-                       "parentSlot":parent, "blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0},
-                       "transactions":transactions})
+                let mut block = json!({"blockhash":blockhash(slot), "previousBlockhash":previous,
+                       "parentSlot":parent, "blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0}});
+                match details {
+                    "full" => {
+                        block["transactions"] = if mode == 12 { json!([]) } else { transactions }
+                    }
+                    "signatures" if mode != 14 => {
+                        block["signatures"] = json!(transactions
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|tx| &tx["transaction"]["signatures"][0])
+                            .collect::<Vec<_>>());
+                    }
+                    _ => {}
+                }
+                block
             }
         }
         _ => panic!("history requested an account-state method: {method}"),
@@ -601,11 +618,25 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
         .unwrap();
         let pages = q.pages(1).unwrap();
         assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].verification,
+            "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2"
+        );
         assert!(!pages[0].historical_accounts_complete);
         assert_eq!(pages[0].skipped[0].from, 1);
         assert_eq!(pages[0].skipped[0].to, 97);
         assert_eq!(pages[0].produced[0].transactions[0]["meta"]["fee"], 5000);
         assert_eq!(pages[0].produced[0].transactions[0]["version"], 1);
+        assert_eq!(
+            pages[0]
+                .raw
+                .iter()
+                .filter(
+                    |r| r.method == "getBlock" && r.params[1]["transactionDetails"] == "signatures"
+                )
+                .count(),
+            pages[0].produced.len()
+        );
         assert_eq!(
             pages[0].produced[0].transactions[0]["transaction"]["message"]["transactionConfig"]
                 ["computeUnitLimit"],
@@ -692,7 +723,7 @@ async fn rate_limited_history_retries_the_same_boundary_in_a_smaller_page() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_identity_future_and_unknown_history_never_advance_or_block_online() {
-    for mode in [1, 2, 3, 6, 7, 9] {
+    for mode in [1, 2, 3, 6, 7, 9, 12, 13, 14] {
         let (mut h, _, server) = setup(mode).await;
         let parser = Parser::new(h.cfg.clone()).unwrap();
         parser.start().await.unwrap();
@@ -707,6 +738,17 @@ async fn wrong_identity_future_and_unknown_history_never_advance_or_block_online
         .await;
         assert_eq!(state["queue"]["records"], 0);
         assert_eq!(state["queue"]["jobs"][0]["next"], 1);
+        if mode == 12 || mode == 13 {
+            assert_eq!(
+                state["queue"]["last_error"],
+                "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+            );
+        } else if mode == 14 {
+            assert_eq!(
+                state["queue"]["last_error"],
+                "HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"
+            );
+        }
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
         http.abort();

@@ -134,7 +134,7 @@ fn empty_page(c: &HistoryClaim) -> HistoryPage {
         dataset: c.dataset.clone(),
         canonical_revision: c.canonical_revision,
         history_epoch: c.epoch.clone(),
-        verification: "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_RAW_V1".into(),
+        verification: "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2".into(),
         historical_accounts_complete: false,
         skipped: vec![xone_domain::Gap {
             from: c.from,
@@ -217,14 +217,32 @@ fn linked_page(c: &HistoryClaim, block: HistoryBlock, successor: HistoryBlock) -
             response: response(json!([successor.slot])),
         });
     }
-    for (b, details) in [(&block, "full"), (&successor, "none")] {
+    for (b, details) in [
+        (&block, "full"),
+        (&block, "signatures"),
+        (&successor, "none"),
+    ] {
         if details == "none" && successor_is_head {
             continue;
+        }
+        let mut result = json!({"blockhash":b.hash,"previousBlockhash":b.parent_hash,"parentSlot":b.parent_slot,"blockTime":1});
+        match details {
+            "full" => result["transactions"] = b.transactions.clone(),
+            "signatures" => {
+                result["signatures"] = json!(b
+                    .transactions
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|tx| &tx["transaction"]["signatures"][0])
+                    .collect::<Vec<_>>())
+            }
+            _ => {}
         }
         page.raw.push(RpcReceipt {
             method: "getBlock".into(),
             params: json!([b.slot,{"encoding":"json","transactionDetails":details,"commitment":"finalized","maxSupportedTransactionVersion":1}]),
-            response: response(json!({"blockhash":b.hash,"previousBlockhash":b.parent_hash,"parentSlot":b.parent_slot,"blockTime":1,"transactions":b.transactions})),
+            response: response(result),
         });
     }
     page.produced = vec![block];
@@ -286,9 +304,12 @@ fn adjacent_pages_compare_both_block_hashes_after_reopen_in_either_order() {
             if matches!(archived_format, Archive::DenseWithoutSuccessor) {
                 // The oldest dense pages proved the last block, before successor capture.
                 let mut archived = page(&first, 1, 2);
+                archived.verification = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_RAW_V1".into();
                 archived.raw.retain(|r| {
                     r.method != "getBlocksWithLimit"
-                        && (r.method != "getBlock" || r.params[0] != second_slot)
+                        && (r.method != "getBlock"
+                            || (r.params[0] != second_slot
+                                && r.params[1]["transactionDetails"] != "signatures"))
                 });
                 let key = format!(
                     "history_replay/v1/{namespace}/{:020}/{:020}-{:020}",

@@ -72,6 +72,16 @@ transaction metadata and inline v1 resource configuration. Legacy and v0
 records remain supported. A full response that exceeds the advertised version
 or omits the v1 configuration fails validation.
 
+For each produced slot, the worker also fetches a signatures-only block from
+the same finalized RPC. The page verifier requires the same block and parent
+identity, and exact order and uniqueness of the primary transaction signatures.
+An absent or conflicting list leaves the coverage cursor at the same slot.
+New pages retain both raw responses under
+`PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2`. Existing V1
+archives remain readable and can still anchor adjacent pages. This comparison
+checks consistency between RPC responses. Bank and transaction metadata
+authority still depend on the configured source.
+
 New pages verify the link to the first finalized block after the page, even
 when the page ends at a produced slot. The bound head supplies the evidence
 when its parent is within or before the page. Otherwise the worker retains

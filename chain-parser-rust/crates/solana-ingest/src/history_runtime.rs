@@ -3,7 +3,7 @@ use crate::{history_queue::*, rpc::Rpc, store::Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
+const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
 
 fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
     match transaction.get("version") {
@@ -55,6 +56,52 @@ mod transaction_version_tests {
                 count
             );
         }
+        let witnesses = include_bytes!(
+            "../../../test/fixtures/solana/mainnet-get-block-signatures-476473874.json.gz"
+        );
+        let witnesses: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&witnesses[..]))
+                .expect("decode the public signature responses");
+        let slot = witnesses["slot"].as_u64().unwrap();
+        assert_eq!(witnesses["request"]["params"][0], slot);
+        assert_eq!(witnesses["request"]["params"][1]["commitment"], "finalized");
+        assert_eq!(
+            witnesses["request"]["params"][1]["transactionDetails"],
+            "signatures"
+        );
+        let expected_header = header(slot, block, u64::MAX).unwrap();
+        let observations = witnesses["observations"].as_array().unwrap();
+        assert_eq!(observations.len(), 3);
+        for observation in observations {
+            let raw = observation["response"].as_str().unwrap();
+            let witnessed = value(&RpcReceipt {
+                method: "getBlock".into(),
+                params: witnesses["request"]["params"].clone(),
+                response: raw.as_bytes().to_vec(),
+            })
+            .unwrap();
+            assert_eq!(header(slot, &witnessed, u64::MAX).unwrap(), expected_header);
+            verify_block_signatures(transactions, &witnessed["signatures"]).unwrap();
+        }
+        let mut reordered: Vec<_> = transactions
+            .iter()
+            .map(|tx| tx["transaction"]["signatures"][0].clone())
+            .collect();
+        reordered.swap(0, 1);
+        assert_eq!(
+            verify_block_signatures(transactions, &Value::Array(reordered))
+                .unwrap_err()
+                .0,
+            "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+        );
+        let duplicated = vec![transactions[0].clone(), transactions[0].clone()];
+        let signature = &transactions[0]["transaction"]["signatures"][0];
+        assert_eq!(
+            verify_block_signatures(&duplicated, &json!([signature, signature]))
+                .unwrap_err()
+                .0,
+            "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+        );
         let mut legacy = transactions
             .iter()
             .find(|tx| tx["version"] == "legacy")
@@ -109,6 +156,22 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
         return Err(err("HISTORY_TRANSACTION_VERSION"));
     }
     Ok(tx)
+}
+
+fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()> {
+    let mismatch = || err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH");
+    let signatures = witness.as_array().ok_or_else(mismatch)?;
+    if transactions.len() != signatures.len() {
+        return Err(mismatch());
+    }
+    let mut seen = BTreeSet::new();
+    for (transaction, signature) in transactions.iter().zip(signatures) {
+        let primary = signature.as_str().ok_or_else(mismatch)?;
+        if transaction["transaction"]["signatures"][0] != *signature || !seen.insert(primary) {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
 }
 
 fn value(r: &RpcReceipt) -> Result<Value> {
@@ -209,7 +272,7 @@ pub(crate) fn validate_page(
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
         || p.history_epoch != c.epoch
-        || p.verification != "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_RAW_V1"
+        || p.verification != PAGE_VERIFICATION
         || p.historical_accounts_complete
         || p.genesis_hash != c.dataset.genesis_hash
         || p.source_fingerprint != c.dataset.source_fingerprint
@@ -220,7 +283,7 @@ pub(crate) fn validate_page(
         || p.to >= c.head.slot
         || p.to - p.from >= l.page_slots
         || p.head.timestamp_ms > now.saturating_add(30000)
-        || p.raw.len() > l.page_slots as usize + 9
+        || p.raw.len() > 2 * l.page_slots as usize + 9
     {
         return Err(err("HISTORY_PAGE_IDENTITY_OR_FUTURE"));
     }
@@ -232,6 +295,7 @@ pub(crate) fn validate_page(
     let mut successor_slot = None;
     let mut successor_headers = BTreeMap::new();
     let mut blocks = BTreeMap::new();
+    let mut signature_witnesses = BTreeMap::new();
     let mut transferred = 0usize;
     for r in &p.raw {
         transferred = transferred
@@ -331,7 +395,22 @@ pub(crate) fn validate_page(
                         return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
                     }
                 } else {
-                    if slot < p.from || slot > p.to || r.params[1]["transactionDetails"] != "full" {
+                    if slot < p.from || slot > p.to {
+                        return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
+                    }
+                    if r.params[1]["transactionDetails"] == "signatures" {
+                        let signatures = v
+                            .get("signatures")
+                            .ok_or_else(|| err("HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"))?;
+                        if signature_witnesses
+                            .insert(slot, (h, parent, previous, signatures.clone()))
+                            .is_some()
+                        {
+                            return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
+                        }
+                        continue;
+                    }
+                    if r.params[1]["transactionDetails"] != "full" {
                         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
                     }
                     let tx = block_transactions(&r.params[1], &v)?;
@@ -363,6 +442,9 @@ pub(crate) fn validate_page(
         || p.produced.len() != enumerated.len()
     {
         return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
+    }
+    if !signature_witnesses.keys().eq(blocks.keys()) {
+        return Err(err("HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"));
     }
     if p.skipped != skipped_ranges(p.from, p.to, &enumerated) {
         return Err(err("HISTORY_SKIP_PROOF"));
@@ -405,6 +487,16 @@ pub(crate) fn validate_page(
     let mut previous: Option<&HistoryBlock> = None;
     for (provided, slot) in p.produced.iter().zip(enumerated) {
         let b = &blocks[&slot];
+        let (hash, parent_slot, parent_hash, signatures) = &signature_witnesses[&slot];
+        if hash != &b.hash || *parent_slot != b.parent_slot || parent_hash != &b.parent_hash {
+            return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
+        }
+        verify_block_signatures(
+            b.transactions
+                .as_array()
+                .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?,
+            signatures,
+        )?;
         if provided.slot != b.slot
             || provided.hash != b.hash
             || provided.parent_slot != b.parent_slot
@@ -552,6 +644,10 @@ impl PublicSource {
                 parent_hash,
                 transactions: b["transactions"].clone(),
             });
+            self.call("getBlock", json!([slot, {
+                "encoding":"json", "transactionDetails":"signatures", "rewards":false,
+                "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
+            }])).await?;
         }
         if h["parentSlot"].as_u64().is_none_or(|p| p > c.to) {
             let next = self
@@ -585,7 +681,7 @@ impl PublicSource {
             dataset: c.dataset.clone(),
             canonical_revision: c.canonical_revision,
             history_epoch: c.epoch.clone(),
-            verification: "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_RAW_V1".into(),
+            verification: PAGE_VERIFICATION.into(),
             historical_accounts_complete: false,
             skipped: skipped_ranges(c.from, c.to, &slots),
             genesis_hash: c.dataset.genesis_hash.clone(),
