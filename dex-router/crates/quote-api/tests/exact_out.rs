@@ -5,7 +5,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::{hash, scope_hash, Snapshot};
+use xone_domain::{hash, scope_hash, Gap, Snapshot};
 use xone_execution_plan::exact_out::{verify, ExactOutPlan};
 use xone_quote_api::Api;
 
@@ -471,6 +471,77 @@ async fn source_allowlist_applies_to_both_quote_modes_and_addressless_estimates(
                 assert_eq!(denied["error"], "NO_ROUTE");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn addressless_estimates_disclose_history_gaps_and_pool_exclusions_from_their_snapshot() {
+    let f = data();
+    let mut snapshot = source(&f);
+    let height = snapshot.reference.block.number_or_slot;
+    snapshot.history_gaps = vec![Gap {
+        from: height - 3,
+        to: height - 1,
+        reason: "HEAD_FIRST_HISTORY_DECOUPLED".into(),
+    }];
+    let mut excluded =
+        serde_json::from_str::<Snapshot>(include_str!("../../../test/fixtures/evm/baseline.json"))
+            .unwrap()
+            .pools
+            .remove(0);
+    excluded.pool_id = "0x000000000000000000000000000000000000abcd".into();
+    excluded.token0 = snapshot.pools[0].token0.clone();
+    excluded.token1 = snapshot.pools[0].token1.clone();
+    excluded.token_behavior = "unknown".into();
+    let excluded_id = excluded.pool_id.clone();
+    let mut adapters = [
+        snapshot.pools[0].adapter_version.clone(),
+        excluded.adapter_version.clone(),
+    ];
+    adapters.sort();
+    snapshot.reference.adapter_set_hash = hash(&adapters).unwrap();
+    snapshot.pools.push(excluded);
+    snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
+    let api = api(&snapshot);
+    let mut exact_out = request(&f);
+    let fields = exact_out.as_object_mut().unwrap();
+    fields.remove("caller");
+    fields.remove("recipient");
+    let exact_in = json!({
+        "chainKey": exact_out["chainKey"], "kind": "EXACT_IN",
+        "sellToken": exact_out["sellToken"], "buyToken": exact_out["buyToken"],
+        "sellAmount": f["grid"]["best_required_input"], "slippageBps": 50, "verification": "FAST",
+    });
+    let estimates = [("/v1/quote", exact_in), ("/v1/quote-exact-out", exact_out)];
+
+    for (url, body) in &estimates {
+        let (status, quote) = call(&api, "POST", url, body.clone(), true).await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["estimateOnly"], true);
+        assert_eq!(quote["snapshotRef"], json!(snapshot.reference));
+        let quality = &quote["quality"];
+        assert_eq!(quality["historyIndependent"], true);
+        assert_eq!(quality["historyGaps"], json!(snapshot.history_gaps));
+        assert_eq!(
+            quality["excludedPools"][&excluded_id],
+            "TOKEN_BEHAVIOR_UNSUPPORTED"
+        );
+        assert!(!quality["candidatePoolIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(excluded_id)));
+    }
+
+    snapshot.reference.journal_seq += 1;
+    snapshot.reference.online_generation += 1;
+    snapshot.history_gaps.clear();
+    api.replica.install_baseline(snapshot.clone()).unwrap();
+    for (url, body) in estimates {
+        let (status, quote) = call(&api, "POST", url, body, true).await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["snapshotRef"], json!(snapshot.reference));
+        assert_eq!(quote["quality"]["historyIndependent"], true);
+        assert_eq!(quote["quality"]["historyGaps"], json!([]));
     }
 }
 

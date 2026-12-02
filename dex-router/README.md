@@ -20,7 +20,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、buyToken、sellAmount（字符串）、caller、recipient、slippageBps、verification=FAST。响应包含quoteId、SnapshotRef、QuoteView/图/策略版本、整数输入输出/退款、路线及质量范围。
 
-`POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。
+`POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。估算的 `quality` 包含候选池、排除池及原因。`historyIndependent` 标明当前快照可独立报价，`historyGaps` 列出该快照记录的历史缺口。
 
 新报价计算中若恰遇正常快照前进，Router 可在原请求期限内用新视图完整重算一次。重算需要相同的链、解析权威、writer epoch、canonical epoch、池范围和适配器版本，并核对区块和日志水位前进。相邻区块还须核对父哈希。回滚、下线及权威切换沿用原拒绝语义。`/metrics` 的 `xone_quote_refresh_retries_total` 统计触发的重算次数。
 

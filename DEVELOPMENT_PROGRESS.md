@@ -7077,6 +7077,12 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## 恢复报价披露快照历史缺口（2026-12-03，P0-1）
+
+免地址 ExactIn 和 ExactOut 在 `quality` 中返回当前快照记录的 `historyGaps`、`historyIndependent` 及排除池原因。ExactOut 保留图层已确认的排除原因，例如无可达流动性的 LFJ 池。前端在报价详情显示快照对应的槽位或区块范围。有缺口的快照推进到新代次后，报价按新快照披露，空缺口返回空列表。 [报价接口](dex-router/README.md#接口) · [HTTP 回归](dex-router/crates/quote-api/tests/exact_out.rs)
+
+使用封存 Raydium CPMM 池在正常 Parser、HTTP development journal 和 Router 上复跑 1 小时、1 天、30 天的受控槽位跨度。冷 Router 各返回 503，历史落盘记录均为零。重启后首笔 FAST 分别为 1,004.686、991.931 和 1,012.377 毫秒，报告披露 `474982170–474991168`、`474982170–475198168`、`474982170–481462168`。恢复后 12 份双向免地址报价逐项匹配 Parser 的缺口，Chromium 复核 12 份显示。使用发布 Parser `bf723a8f00daa169fea6162033e314b988c937ed3c8be0b46030877dfe43e08f` 和本轮调试构建 Router `a30a7241a7231609c9085255cad4f4106b435991f424947b87b7e874dd997ef8`。Rust 定向回归 36 项、前端单测 27 项通过，Python Solana 验收工具 67 项通过、2 项跳过。该轮使用受控槽位跨度，已启动的 1 小时和 24 小时主网实停演练仍在计时。 [复验入口](integration/tools/acceptance/r04_solana_head_first_recovery.py) · [运行说明](integration/README.md)
+
 ## Solana 旧在线检查点的 Kafka 游标过期（2026-12-03，P0-1）
 
 隔离 Kafka 4.2.0 删除旧检查点和尾部的记录后，最早可读游标为 8，旧检查点与目录尾部游标分别为 3 和 7。冷 Router 从受控 HTTP owner 和对象服务读取两次仍可用的旧在线检查点，并在当前基线接口返回 503 时保持无可用视图，正常报价 HTTP 返回 `503 CHAIN_NOT_READY`。此时 Kafka 已有游标 11 的新基线。当前 owner 开放该基线后，首笔 FAST 用时 464 毫秒，绑定 slot `809001`，保留 `800002–809000` 的历史缺口，报价等级为 `INDICATIVE`。五项 Kafka 恢复回归均通过。本轮使用 Solana localnet 状态样本，覆盖实际 Kafka 游标过期和正常 Router 的恢复路径。主网同源 Bank 与独立生产故障域验收仍待完成。 [Kafka 恢复测试](dex-router/crates/quote-api/tests/kafka_retention.rs)

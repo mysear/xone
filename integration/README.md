@@ -290,7 +290,7 @@ printf '%s  %s\n' 2cca847d8d1f8403ad16f223ca49beee4198c716afc0576d10a83f69c82234
 
 `public-solana-replay-test` 依次用 Solana 官方端点和 Pocket 作为账户来源，重启同一个 Rust 解析器，每次用另一端点复核 finalized slot 的块哈希、父哈希和时间。两次发布后关闭解析器，从原始 RPC 归档重放两个池快照。输出包含实际端点、slot、读取编号、调用次数、不同响应数及快照摘要。重启后的发布序号和代次由在线服务分配，验收分别核对它们是否推进，以及来源状态能否重放。命令退出时删除本次归档。
 
-Solana 长缺口的受控进程验收使用仓库封存的 Raydium CPMM 池数据。按每槽 400 毫秒构造相当于 1 小时、1 天和 30 天的槽位跨度，重新启动保留旧状态的正式 Parser 和空状态的 Router。历史 worker 的执行配额为零，报告记录旧锚点复核、缺口、首个合格基线、首个报价范围及首笔 FAST 报价耗时。测试使用本机 HTTP development journal 和可重复的槽位推进模型。
+Solana 长缺口的受控进程验收使用仓库封存的 Raydium CPMM 池数据。按每槽 400 毫秒构造相当于 1 小时、1 天和 30 天的槽位跨度，重新启动保留旧状态的正式 Parser 和空状态的 Router。历史 worker 的执行配额为零，报告记录旧锚点复核、缺口、首个合格基线、首个报价范围及首笔 FAST 报价耗时。测试使用本机 HTTP development journal 和可重复的槽位推进模型，并逐项核对免地址 ExactIn、ExactOut 返回的缺口与 Parser 快照一致。启动本机前端后，附加 `--browser` 可复验 Chromium 中的缺口显示。
 
 ```sh
 python3.11 -B integration/tools/acceptance/r04_solana_head_first_recovery.py \

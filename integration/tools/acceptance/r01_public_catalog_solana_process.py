@@ -610,7 +610,8 @@ def live_quote_requests(sell, buy, hops):
     )
 
 
-def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False, on_first_quote=None):
+def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False, on_first_quote=None,
+                      expected_history_gaps=None):
     ids = {pool['id'] for pool in pools}
     mint_a, mint_b = pools[0]['token0'], pools[0]['token1']
     hops = 1
@@ -642,6 +643,10 @@ def live_scope_quotes(router_url, token, snapshot, pools, *, cross_dex=False, on
         q_in, q_out = quotes
         require(all(q['estimateOnly'] and q['snapshotRef'] == snapshot for q in (q_in, q_out)),
                 'live-quote-snapshot-or-mode')
+        if expected_history_gaps is not None:
+            require(all(q['quality'].get('historyIndependent') is True
+                        and q['quality'].get('historyGaps') == expected_history_gaps
+                        for q in (q_in, q_out)), 'live-quote-history-gaps')
         require(all(set(q['quality'].get('candidatePoolIds', [])) == ids for q in (q_in, q_out)),
                 'live-quote-candidate-scope')
         in_paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in q_in['routes']]

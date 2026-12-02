@@ -114,6 +114,18 @@ async fn lfj_http_options_only_offer_directions_with_reachable_liquidity() {
         } else {
             assert_eq!(pool["unavailableReason"], "LFJ_NO_REACHABLE_LIQUIDITY");
             assert_eq!(pool["directions"], json!([]));
+            let mut request = req(&f, &v3, true, "5");
+            request["chainKey"] = json!(v3.chain_key);
+            let fields = request.as_object_mut().unwrap();
+            fields.remove("caller");
+            fields.remove("recipient");
+            let (status, quote) = call(&api, "/v1/quote-exact-out", request).await;
+            assert_eq!(status, StatusCode::OK, "{quote}");
+            assert_eq!(
+                quote["quality"]["excludedPools"][&lfj.pool_id],
+                "LFJ_NO_REACHABLE_LIQUIDITY"
+            );
+            assert_eq!(quote["quality"]["candidatePoolIds"], json!([v3.pool_id]));
         }
     }
 }

@@ -664,7 +664,8 @@ pub fn search(
     if pools.iter().any(|p| p.chain_key != graph.chain_key) {
         return Err(err("CROSS_CHAIN_GRAPH"));
     }
-    let mut excluded = xone_domain::unavailable_pool_reasons(pools.iter())?;
+    let mut excluded = graph.excluded_pools.clone();
+    excluded.extend(xone_domain::unavailable_pool_reasons(pools.iter())?);
     for p in pools {
         if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
             || (funds.is_some() && estimate_only_protocol(&p.protocol))

@@ -63,6 +63,13 @@ export function snapshotView(q) {
   const b = q.snapshotRef?.block || {};
   return `${b.chain_key || b.chainKey || q.chainKey || '—'} / ${b.number_or_slot ?? b.numberOrSlot ?? '—'}`;
 }
+export function snapshotHistoryGaps(quote) {
+  const gaps = quote.quality?.historyGaps;
+  if (!Array.isArray(gaps) || !gaps.length) return null;
+  const unit = quote.chainKey?.startsWith('solana:') ? '槽位' : '区块';
+  const ranges = gaps.map(({from, to}) => from === to ? String(from) : `${from}–${to}`);
+  return `${unit} ${ranges.join('、')}`;
+}
 export function snapshotTimestamp(snapshot) {
   const timestamp = snapshot?.block?.timestamp_ms ?? snapshot?.block?.timestampMs;
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0) return null;

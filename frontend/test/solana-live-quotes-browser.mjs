@@ -4,7 +4,7 @@ import {createRequire} from 'node:module';
 
 const require = createRequire(import.meta.url);
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
-const {router, token, chain, pools, markets, snapshot, hops} = JSON.parse(readFileSync(0, 'utf8'));
+const {router, token, chain, pools, markets, snapshot, hops, historyGaps} = JSON.parse(readFileSync(0, 'utf8'));
 const url = new URL('http://127.0.0.1:5173');
 url.searchParams.set('api', router);
 
@@ -95,6 +95,17 @@ try {
         await page.locator('#result .route').filter({hasText: tokens.join(' → ')}).waitFor();
         await page.locator('#result .route').filter({hasText: edges.map(edge => edge.pool_id).join(' → ')}).waitFor();
         await page.locator('#result .details > div').filter({hasText: snapshotLabel}).waitFor();
+        if (historyGaps !== undefined) {
+          assert.equal(quote.quality.historyIndependent, true);
+          assert.deepEqual(quote.quality.historyGaps, historyGaps);
+          const history = page.locator('#result .details > div').filter({hasText: '快照记录的历史缺口'});
+          if (historyGaps.length) {
+            const ranges = historyGaps.map(({from, to}) => from === to ? String(from) : `${from}–${to}`);
+            await history.filter({hasText: `槽位 ${ranges.join('、')}`}).waitFor();
+          } else {
+            assert.equal(await history.count(), 0);
+          }
+        }
       }
     }
   }

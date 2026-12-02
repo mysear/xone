@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {positiveInteger,boundedInteger,routeView,estimateCandidatePools,snapshotView,snapshotTimestamp,escapeHtml,protocolBindingsMatch,singlePreparationPool,evmPreparationPools,evmPreparedSimulationAvailable,evmPreparedEvidenceMatches,evmFeeRequest} from '../src/model.js';
+import {positiveInteger,boundedInteger,routeView,estimateCandidatePools,snapshotView,snapshotHistoryGaps,snapshotTimestamp,escapeHtml,protocolBindingsMatch,singlePreparationPool,evmPreparationPools,evmPreparedSimulationAvailable,evmPreparedEvidenceMatches,evmFeeRequest} from '../src/model.js';
 test('raw amounts retain precision above Number.MAX_SAFE_INTEGER and reject decimal/exponent/overflow',()=>{
   assert.equal(positiveInteger('9007199254740993123456','数量'),'9007199254740993123456');assert.equal(positiveInteger('000123','数量'),'123');
   for(const v of ['0','-1','1e18','0.1','NaN','Infinity',' 10','1'.repeat(1000),(1n<<256n).toString()])assert.throws(()=>positiveInteger(v,'数量'));
@@ -22,6 +22,14 @@ test('estimate candidates count distinct quoted pools by protocol', () => {
   assert.deepEqual(estimateCandidatePools({}, chain), []);
 });
 test('snapshot uses the public snake_case block identity and markup is escaped',()=>{assert.equal(snapshotView({snapshotRef:{block:{chain_key:'solana:mainnet-beta',number_or_slot:300000000}}}),'solana:mainnet-beta / 300000000');assert.equal(escapeHtml('<script a="1">&'), '&lt;script a=&quot;1&quot;&gt;&amp;');});
+
+test('quote history gaps show the snapshot range and chain unit when present', () => {
+  const quality = {historyGaps: [{from: 10, to: 10}, {from: 15, to: 18}]};
+  assert.equal(snapshotHistoryGaps({chainKey: 'solana:mainnet', quality}), '槽位 10、15–18');
+  assert.equal(snapshotHistoryGaps({chainKey: 'evm:1', quality}), '区块 10、15–18');
+  assert.equal(snapshotHistoryGaps({quality: {historyGaps: []}}), null);
+  assert.equal(snapshotHistoryGaps({}), null);
+});
 
 test('pool snapshot shows the Router block timestamp in UTC',()=>{
   assert.equal(snapshotTimestamp({block:{timestamp_ms:Date.UTC(2026,10,28,9,8,7)}}),'2026-11-28 09:08:07 UTC');

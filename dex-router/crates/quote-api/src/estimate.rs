@@ -192,6 +192,7 @@ fn calculate(
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "excludedPools": view.graph.excluded_pools,
                     "candidatePoolIds": candidates.candidates.iter()
                         .flat_map(|path| &path.edges)
                         .map(|edge| edge.pool_id.as_str())
@@ -246,6 +247,7 @@ fn calculate(
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "excludedPools": candidates.excluded_pools,
                     "candidatePoolIds": candidates.candidates.iter()
                         .flat_map(|path| &path.edges)
                         .map(|edge| edge.pool_id.as_str())
@@ -255,7 +257,10 @@ fn calculate(
             (response, bounds)
         }
     };
-    objective_bounds.publish(&mut response["quality"]);
+    let quality = &mut response["quality"];
+    quality["historyIndependent"] = json!(true);
+    quality["historyGaps"] = json!(view.history_gaps);
+    objective_bounds.publish(quality);
     response["chainKey"] = json!(view.reference.block.chain_key);
     response["snapshotRef"] = json!(view.reference);
     response["quoteViewId"] = json!(view.view_id);

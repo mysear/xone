@@ -15,7 +15,7 @@ import time
 from configuration import save_config
 from r01_public_catalog_solana_bank import CLOCK, account_bytes
 from r01_public_catalog_solana_process import (
-    CHAIN, FixedBankRPC, archived_live_bank_inputs,
+    CHAIN, ROOT, FixedBankRPC, archived_live_bank_inputs,
     capacity_binary, free_port, live_quote_requests, live_scope_quotes, make_configs,
     read_http, router_scope_ready,
 )
@@ -90,7 +90,7 @@ def await_http(process, probe, ready, deadline, label):
     require(False, f'{label}:timeout:last-http-status:{last_status}')
 
 
-def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
+def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds, *, browser_check=False):
     old_slot = fixture.slot
     gap_slots = outage_seconds * 1000 // SLOT_DURATION_MS
     server = fixture.serve()
@@ -126,7 +126,9 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
             initial = baseline(owner, time.monotonic() + STARTUP_TIMEOUT_SECONDS)
             with running(router_bin, directory / 'initial-router', router) as replica:
                 await_scope(replica, initial['reference'], time.monotonic() + STARTUP_TIMEOUT_SECONDS)
-                initial_quotes = live_scope_quotes(router_url, token, initial['reference'], pools)
+                initial_quotes = live_scope_quotes(
+                    router_url, token, initial['reference'], pools, expected_history_gaps=initial['history_gaps'],
+                )
 
         recovery_trace_start = len(fixture.trace)
         fixture.advance(gap_slots)
@@ -155,7 +157,14 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
                 quote_ms = round((time.monotonic() - started) * 1000, 3)
                 require(first['snapshotRef'] == ref and first['grossBuyAmount'] == initial_quotes[0]['exact_in_output'],
                         'recovered-first-quote-value-or-anchor')
-                quotes = live_scope_quotes(router_url, token, ref, pools)
+                gap = {'from': old_slot + 1, 'to': fixture.slot - 1, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}
+                require(gap in recovered['history_gaps'], 'recovered-baseline-gap')
+                require(first['quality'].get('historyIndependent') is True
+                        and first['quality'].get('historyGaps') == recovered['history_gaps'],
+                        'recovered-first-quote-history-gaps')
+                quotes = live_scope_quotes(
+                    router_url, token, ref, pools, expected_history_gaps=recovered['history_gaps'],
+                )
                 require(quotes == initial_quotes, 'recovered-quote-values')
                 history = read_http(f'{parser_url}/internal/chains/{CHAIN}/history-status', token)
                 require(history['http_status'] == 200, 'recovered-history-status')
@@ -163,8 +172,6 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
                 require(queue['enabled'] and queue['history_independent']
                         and history['body']['max_worker_share'] == 0.0 and queue['records'] == 0,
                         'history-disabled-work-during-recovery')
-                gap = {'from': old_slot + 1, 'to': fixture.slot - 1, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}
-                require(gap in recovered['history_gaps'], 'recovered-baseline-gap')
                 jobs = queue['jobs']
                 require(len(jobs) == 1, 'recovery-gap-job-count')
                 job = jobs[0]
@@ -173,6 +180,14 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
                 require(ref['online_generation'] > initial['reference']['online_generation']
                         and ref['writer_epoch'] > initial['reference']['writer_epoch']
                         and ref['canonical_epoch'] == initial['reference']['canonical_epoch'], 'recovered-generation-fence')
+                if browser_check:
+                    browser_input = dict(router=router_url, token=token, chain=CHAIN,
+                                         pools={pool['id']: pool['protocol']}, markets=quotes, snapshot=ref,
+                                         hops=1, historyGaps=recovered['history_gaps'])
+                    subprocess.run(
+                        ['node', str(ROOT / 'frontend/test/solana-live-quotes-browser.mjs')],
+                        input=json.dumps(browser_input), text=True, check=True, timeout=90,
+                    )
 
         trace = fixture.trace[recovery_trace_start:]
         methods = Counter(row['request']['method'] for row in trace)
@@ -187,6 +202,7 @@ def recover_case(directory, parser_bin, router_bin, fixture, outage_seconds):
         return {
             'equivalent_offline_seconds': outage_seconds, 'slot_advance': gap_slots,
             'initial_snapshot': initial['reference'], 'recovered_snapshot': ref, 'history_gap': gap,
+            'quote_history_gaps': first['quality']['historyGaps'],
             'history_records': queue['records'], 'history_jobs': len(queue['jobs']),
             'cold_quote_without_owner_http_status': unavailable['http_status'],
             'first_qualified_baseline_ms': baseline_ms, 'first_qualified_scope_ms': scope_ms,
@@ -202,6 +218,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--parser-bin', required=True, type=Path)
     cli.add_argument('--router-bin', required=True, type=Path)
+    cli.add_argument('--browser', action='store_true', help='verify gap display with the frontend on 127.0.0.1:5173')
     args = cli.parse_args()
     parser_bin, router_bin = (str(path.resolve(strict=True)) for path in (args.parser_bin, args.router_bin))
     binaries = {name: capacity_binary(path) for name, path in (('parser', Path(parser_bin)), ('router', Path(router_bin)))}
@@ -209,14 +226,16 @@ def main():
         cases = []
         for outage in OUTAGE_SECONDS:
             fixture = RecoveryBankRPC('cpmm', **inputs)
-            cases.append(recover_case(Path(tmp) / str(outage), parser_bin, router_bin, fixture, outage))
+            cases.append(recover_case(
+                Path(tmp) / str(outage), parser_bin, router_bin, fixture, outage, browser_check=args.browser,
+            ))
     require(binaries == {name: capacity_binary(path) for name, path in (
         ('parser', Path(parser_bin)), ('router', Path(router_bin)),
     )}, 'recovery-binary-changed')
     print(json.dumps({
         'passed': True, 'gap_model': 'controlled_slot_advance', 'slot_duration_ms': SLOT_DURATION_MS,
         'measured_wallclock_outage': False, 'transport': 'http-development',
-        'quote_verification': 'FAST', 'binaries': binaries, 'cases': cases,
+        'quote_verification': 'FAST', 'browser_quotes_verified': args.browser, 'binaries': binaries, 'cases': cases,
     }, indent=2))
 
 
