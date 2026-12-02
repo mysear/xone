@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"xone/chain-parser-go/internal/config"
@@ -94,6 +95,7 @@ func (capture avalancheHistoricalCapture) result(t *testing.T, name string) json
 
 const avalancheHistoryHeight = 99661976
 const avalancheHistoryRoot = "0x676718ee981ca6567fdf997424169a96c2e020f48e0e03181f103b6b2aa27668"
+const avalancheHistoricalV3SwapTx = "0x53535e60a1005724914e6160bca180afa23c736fa9ad5c83d5af3ca5ec93c048"
 
 func loadAvalancheContractHistory(t *testing.T) (*contractStorageFixture, avalancheHistoricalCapture) {
 	t.Helper()
@@ -177,6 +179,7 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 	if err != nil || len(receipts) != 1 {
 		t.Fatal("native receipt coverage", len(receipts), err)
 	}
+	checkAvalancheHistoricalSignedSwap(t, ctx, block, f.full, receipts[0])
 	shifted := "0x01" + strings.Repeat("00", 31)
 	var stateAnchor ExecutionStateAnchor
 	for _, account := range accounts {
@@ -255,9 +258,35 @@ func TestContractStorageRecapturedAvalancheHistoricalHeight(t *testing.T) {
 	}
 }
 
+func checkAvalancheHistoricalSignedSwap(t *testing.T, ctx context.Context, block RawBlock, full json.RawMessage, receipt Receipt) {
+	t.Helper()
+	proof, err := VerifyChainBlockJSON(ctx, "evm:43114", full, 1<<20)
+	if err != nil || proof.Block.Hash != block.Hash || len(proof.RawTransactions) != 1 ||
+		receipt.TxHash != avalancheHistoricalV3SwapTx || receipt.TxIndex != "0x0" || receipt.Status != "0x1" {
+		t.Fatal("signed swap body or receipt changed", err)
+	}
+	capture := loadAvalancheHistoricalCapture(t, "../../../test/fixtures/native-contract-storage/testdata/avalanche-99661976-v3-signed.json.gz")
+	result := capture.checkedResult(t, "signed-swap", "eth_getRawTransactionByHash", []any{avalancheHistoricalV3SwapTx})
+	var raw string
+	if err := json.Unmarshal(result, &raw); err != nil || raw != proof.RawTransactions[0] {
+		t.Fatal("public signed bytes differ from the verified body", err)
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(common.FromHex(raw)); err != nil {
+		t.Fatal(err)
+	}
+	const chainID = 43114
+	sender, err := types.Sender(types.LatestSignerForChainID(big.NewInt(chainID)), &tx)
+	if err != nil || tx.Hash() != common.HexToHash(avalancheHistoricalV3SwapTx) ||
+		sender != common.HexToAddress("0x6c10ebad1c2aee050840dac670abfc0774b675e0") ||
+		tx.Type() != types.DynamicFeeTxType || tx.ChainId().Uint64() != chainID ||
+		tx.To() == nil || *tx.To() != common.HexToAddress("0xde9d7290959b6060860b983b32f2d65b2701ebc2") {
+		t.Fatal("historical signed swap envelope changed", err)
+	}
+}
+
 func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Receipt, pool config.PoolConfig, proof VerifiedContractAccountCommitment, parentSettlement json.RawMessage) {
 	t.Helper()
-	const tx = "0x53535e60a1005724914e6160bca180afa23c736fa9ad5c83d5af3ca5ec93c048"
 	const recipient = "0x29deccd2f4fdb046d24585d01b1dcdfb902acacd"
 	ref, err := blockReference("evm:43114", block)
 	if err != nil {
@@ -269,7 +298,7 @@ func checkAvalancheHistoricalV3Swap(t *testing.T, block RawBlock, receipts []Rec
 		t.Fatal("expected one verified V3 swap", facts, err)
 	}
 	fact := facts[0]
-	if fact.TxHash != tx || fact.TxIndex != 0 || fact.LogIndex != 8 ||
+	if fact.TxHash != avalancheHistoricalV3SwapTx || fact.TxIndex != 0 || fact.LogIndex != 8 ||
 		fact.Amount0In.String() != "0" || fact.Amount1Out.String() != "0" ||
 		fact.Amount1In.String() != "206696" || fact.Amount0Out.String() != "24911487507242034" {
 		t.Fatal("historical V3 swap amounts or identity changed", fact)
