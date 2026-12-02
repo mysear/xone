@@ -91,10 +91,14 @@ impl HistoryRegistration {
         Ok(Self {
             chain_key: chain.into(),
             genesis_hash: genesis.into(),
-            source_fingerprint: hash(&("public-solana-rpc-history-v1", source))?,
+            source_fingerprint: Self::rpc_fingerprint(source)?,
             enabled,
             limits,
         })
+    }
+
+    pub(crate) fn rpc_fingerprint(source: &str) -> Result<String> {
+        hash(&("public-solana-rpc-history-v1", source))
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +159,8 @@ pub struct HistoryClaim {
     pub from: u64,
     pub to: u64,
     pub head: HistoryHead,
+    #[serde(default)]
+    pub(crate) last_rpc_source_fingerprint: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RpcReceipt {
@@ -182,6 +188,8 @@ pub struct HistoryPage {
     pub skipped: Vec<Gap>,
     pub genesis_hash: String,
     pub source_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_source_fingerprint: Option<String>,
     pub from: u64,
     pub to: u64,
     pub head: HistoryHead,
@@ -229,17 +237,18 @@ pub struct HistoryArchivePin {
 
 impl HistoryArchivePin {
     pub(crate) fn validate(&self) -> Result<()> {
-        let hex = |value: &str| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        };
-        if !hex(&self.page_sha256) || !hex(&self.manifest_sha256) {
+        if !is_sha256(&self.page_sha256) || !is_sha256(&self.manifest_sha256) {
             return Err(err("HISTORY_ARCHIVE_IDENTITY"));
         }
         Ok(())
     }
+}
+
+pub(crate) fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 pub(crate) struct RestoreTarget {
@@ -284,6 +293,8 @@ struct State {
     enabled: bool,
     #[serde(default)]
     page_slots_hint: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_rpc_source_fingerprint: Option<String>,
     #[serde(default)]
     blocked_bytes_at: Option<u64>,
     jobs: BTreeMap<String, HistoryJob>,
@@ -308,6 +319,7 @@ pub struct HistoryStatus {
     pub revoked: bool,
     pub epoch: String,
     pub page_slots_hint: Option<u64>,
+    pub last_rpc_source_fingerprint: Option<String>,
     pub jobs: Vec<HistoryJob>,
     pub covered_ranges: Vec<Gap>,
     pub missing_ranges: Vec<Gap>,
@@ -369,6 +381,10 @@ fn validate_state(state: &State) -> Result<()> {
         || state
             .page_slots_hint
             .is_some_and(|width| !(1..=128).contains(&width))
+        || state
+            .last_rpc_source_fingerprint
+            .as_deref()
+            .is_some_and(|source| !is_sha256(source) || state.records == 0)
         || (state.records == 0 && state.bytes != 0)
         || (state.records != 0 && state.bytes == 0)
         || state.archived_records > state.records
@@ -699,6 +715,10 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             .as_ref()
             .filter(|_| same)
             .and_then(|s| s.page_slots_hint),
+        last_rpc_source_fingerprint: previous
+            .as_ref()
+            .filter(|_| same)
+            .and_then(|s| s.last_rpc_source_fingerprint.clone()),
         blocked_bytes_at: previous
             .as_ref()
             .filter(|_| same)
@@ -856,6 +876,9 @@ impl HistoryQueue {
             revoked: s.as_ref().is_some_and(|s| s.revoked),
             epoch: s.as_ref().map_or_else(String::new, |s| s.epoch.clone()),
             page_slots_hint: s.as_ref().and_then(|s| s.page_slots_hint),
+            last_rpc_source_fingerprint: s
+                .as_ref()
+                .and_then(|s| s.last_rpc_source_fingerprint.clone()),
             jobs: s
                 .as_ref()
                 .map_or_else(Vec::new, |s| s.jobs.values().cloned().collect()),
@@ -1397,6 +1420,7 @@ impl HistoryQueue {
             from,
             to: j.claim_end(from, self.registration.limits.page_slots),
             head: j.bound_head.clone(),
+            last_rpc_source_fingerprint: s.last_rpc_source_fingerprint.clone(),
         };
         save(&mut db, &s, &self.registration.limits)?;
         Ok(Some(claim))
@@ -1635,6 +1659,7 @@ impl HistoryQueue {
         merge_covered(&mut s.covered, c.from, page.to);
         s.records += 1;
         s.bytes += stored_bytes;
+        s.last_rpc_source_fingerprint = page.rpc_source_fingerprint;
         s.last_error.clear();
         s.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
         prune_completed(&mut s, &self.registration.limits);
@@ -1699,6 +1724,7 @@ mod state_tests {
             revoked: false,
             enabled: true,
             page_slots_hint: None,
+            last_rpc_source_fingerprint: None,
             blocked_bytes_at: None,
             jobs,
             covered: vec![],

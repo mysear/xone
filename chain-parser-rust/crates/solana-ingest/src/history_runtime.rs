@@ -1,9 +1,15 @@
 //! Normal public history RPC worker. Network I/O never holds the online actor.
-use crate::{checkpoint_remote::Remote, history_queue::*, rpc::Rpc, store::Store};
+use crate::{
+    checkpoint_remote::Remote,
+    history_queue::*,
+    rpc::{provider_deadline, Rpc},
+    store::Store,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -17,6 +23,7 @@ const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
 const RESTORE_MAX_PAGES: usize = 8;
 const RESTORE_MAX_BYTES: usize = 64 << 20;
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
     match transaction.get("version") {
@@ -178,6 +185,12 @@ fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()
 
 fn value(r: &RpcReceipt) -> Result<Value> {
     let mut v: Value = serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?;
+    if v["jsonrpc"] == "2.0"
+        && v["id"] == 1
+        && (v["error"]["code"].as_i64().is_some() || v.get("result").is_some_and(Value::is_null))
+    {
+        return Err(err("HISTORY_RPC_UNAVAILABLE"));
+    }
     if v["jsonrpc"] != "2.0" || v["id"] != 1 || !v["error"].is_null() || v["result"].is_null() {
         return Err(err("HISTORY_RPC_UNKNOWN"));
     }
@@ -337,6 +350,9 @@ pub(crate) fn validate_page_evidence(
         || p.historical_accounts_complete
         || p.genesis_hash != p.dataset.genesis_hash
         || p.source_fingerprint != p.dataset.source_fingerprint
+        || p.rpc_source_fingerprint
+            .as_deref()
+            .is_some_and(|source| !is_sha256(source))
         || p.from > p.to
         || p.to >= p.head.slot
         || p.to - p.from >= l.page_slots
@@ -601,12 +617,18 @@ pub(crate) fn skipped_ranges(from: u64, to: u64, produced: &[u64]) -> Vec<xone_d
     }
     ranges
 }
+#[derive(Clone)]
+struct HistorySource {
+    url: String,
+    fingerprint: String,
+}
+
 struct PublicSource {
     rpc: Rpc,
-    url: String,
+    source: HistorySource,
     limits: HistoryLimits,
     raw: Vec<RpcReceipt>,
-    remaining: AtomicUsize,
+    remaining: Arc<AtomicUsize>,
 }
 impl PublicSource {
     fn charge(&self, bytes: usize) -> Result<()> {
@@ -626,7 +648,7 @@ impl PublicSource {
         let mut response = self
             .rpc
             .http
-            .post(&self.url)
+            .post(&self.source.url)
             .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
             .send()
             .await
@@ -689,7 +711,7 @@ impl PublicSource {
         let slot = self
             .call("getSlot", json!([{"commitment":"finalized"}]))
             .await?;
-        if slot.as_u64().is_none_or(|s| s < c.head.slot) {
+        if slot.as_u64().ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))? < c.head.slot {
             return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
         }
         let head_params = json!([c.head.slot,{"encoding":"json","transactionDetails":"none","rewards":false,"commitment":"finalized","maxSupportedTransactionVersion":0}]);
@@ -748,6 +770,9 @@ impl PublicSource {
             let rows = next
                 .as_array()
                 .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?;
+            if rows.is_empty() {
+                return Err(err("HISTORY_RPC_UNAVAILABLE"));
+            }
             if rows.len() != 1 {
                 return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
             }
@@ -774,6 +799,7 @@ impl PublicSource {
             skipped: skipped_ranges(c.from, c.to, &slots),
             genesis_hash: c.dataset.genesis_hash.clone(),
             source_fingerprint: c.dataset.source_fingerprint.clone(),
+            rpc_source_fingerprint: Some(self.source.fingerprint.clone()),
             from: c.from,
             to: c.to,
             head: c.head.clone(),
@@ -802,14 +828,17 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
             http: reqwest::Client::new(),
             max_bytes: 512,
         },
-        url,
+        source: HistorySource {
+            url,
+            fingerprint: String::new(),
+        },
         limits: HistoryLimits {
             max_response_bytes: 512,
             max_batch_bytes: 1024,
             ..HistoryLimits::default()
         },
         raw: Vec::new(),
-        remaining: AtomicUsize::new(1024),
+        remaining: Arc::new(AtomicUsize::new(1024)),
     };
     let [full, signatures] = source.block_receipts(123).await.unwrap();
     assert_eq!(full.response, signatures.response);
@@ -875,7 +904,7 @@ pub struct HistoryRuntimeStatus {
 }
 pub struct HistoryRuntime {
     queues: BTreeMap<String, HistoryQueue>,
-    urls: BTreeMap<String, String>,
+    sources: BTreeMap<String, Vec<HistorySource>>,
     rpc: Rpc,
     share: f64,
     enabled: bool,
@@ -918,7 +947,7 @@ impl HistoryRuntime {
             None
         };
         let mut queues = BTreeMap::new();
-        let mut urls = BTreeMap::new();
+        let mut sources = BTreeMap::new();
         let mut limits = HistoryLimits::default();
         limits.max_history_bytes = h
             .solana_archive_max_bytes
@@ -929,11 +958,11 @@ impl HistoryRuntime {
             .min(config.config.journal.max_payload_bytes);
         limits.validate()?;
         for chain in &config.config.chains {
-            let url = chain.rpc_urls.first().cloned().unwrap_or_default();
+            let primary = chain.rpc_urls.first().map_or("", String::as_str);
             let reg = HistoryRegistration::new(
                 &chain.key,
                 &chain.genesis_hash,
-                &url,
+                primary,
                 h.enabled,
                 limits.clone(),
             )?;
@@ -941,12 +970,24 @@ impl HistoryRuntime {
                 chain.key.clone(),
                 HistoryQueue::open(stores[&chain.key].clone(), reg)?,
             );
-            urls.insert(chain.key.clone(), url);
+            let mut seen = BTreeSet::new();
+            let configured = chain
+                .rpc_urls
+                .iter()
+                .filter(|url| seen.insert(*url))
+                .map(|url| {
+                    Ok(HistorySource {
+                        url: url.clone(),
+                        fingerprint: HistoryRegistration::rpc_fingerprint(url)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            sources.insert(chain.key.clone(), configured);
         }
         let (control, _) = watch::channel(0);
         Ok(Arc::new(Self {
             queues,
-            urls,
+            sources,
             rpc,
             share: scheduler.share,
             enabled: h.enabled,
@@ -1016,6 +1057,58 @@ impl HistoryRuntime {
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?
             .archive_receipt(dataset, revision, from, to)
     }
+
+    async fn try_sources<T, Read>(
+        &self,
+        key: &str,
+        preferred: Option<&str>,
+        deadline: tokio::time::Instant,
+        read: impl Fn(PublicSource) -> Read,
+    ) -> Result<T>
+    where
+        Read: Future<Output = Result<T>> + Send,
+    {
+        let sources = &self.sources[key];
+        let preferred = preferred.and_then(|fingerprint| {
+            sources
+                .iter()
+                .position(|source| source.fingerprint == fingerprint)
+        });
+        let order = preferred
+            .into_iter()
+            .chain((0..sources.len()).filter(|i| Some(*i) != preferred));
+        let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
+        let mut last = err("HISTORY_SOURCE_UNREACHABLE");
+        for (index, source) in order.enumerate() {
+            let end = provider_deadline(deadline, sources.len() - index);
+            let reader = PublicSource {
+                rpc: self.rpc.clone(),
+                source: sources[source].clone(),
+                limits: self.limits.clone(),
+                raw: Vec::new(),
+                remaining: remaining.clone(),
+            };
+            match tokio::time::timeout_at(end, read(reader)).await {
+                Ok(Ok(result)) => return Ok(result),
+                Ok(Err(e))
+                    if matches!(
+                        e.0.as_str(),
+                        "HISTORY_SOURCE_UNREACHABLE"
+                            | "HISTORY_HTTP_RATE_LIMIT"
+                            | "HISTORY_HTTP_STATUS"
+                            | "HISTORY_RPC_UNAVAILABLE"
+                            | "HISTORY_FINALIZED_HEAD_UNKNOWN"
+                    ) =>
+                {
+                    last = e
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => last = err("HISTORY_SOURCE_DEADLINE"),
+            }
+        }
+        Err(last)
+    }
+
     pub(crate) async fn restore_archive(
         &self,
         key: &str,
@@ -1048,9 +1141,10 @@ impl HistoryRuntime {
         let target = tokio::task::spawn_blocking(move || reader.restore_target())
             .await
             .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        let pages = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.prepare_restore(key, remote, &target, &pins),
+        let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
+        let pages = tokio::time::timeout_at(
+            deadline,
+            self.prepare_restore(key, remote, &target, &pins, deadline),
         )
         .await
         .map_err(|_| err("HISTORY_RESTORE_DEADLINE"))??;
@@ -1070,6 +1164,7 @@ impl HistoryRuntime {
         remote: &Remote,
         target: &RestoreTarget,
         pins: &[HistoryArchivePin],
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<RestorePage>> {
         let mut remaining = RESTORE_MAX_BYTES;
         let mut pages = Vec::with_capacity(pins.len());
@@ -1122,48 +1217,47 @@ impl HistoryRuntime {
             anchors.push((*slot, block.clone(), Some(*parent), parent_hash.clone()));
             pages.push(restored);
         }
-        let mut source = PublicSource {
-            rpc: self.rpc.clone(),
-            url: self.urls[key].clone(),
-            limits: self.limits.clone(),
-            raw: Vec::new(),
-            remaining: AtomicUsize::new(self.limits.max_batch_bytes),
-        };
-        if source.call("getGenesisHash", json!([])).await?.as_str()
-            != Some(&target.dataset.genesis_hash)
-        {
-            return Err(err("HISTORY_GENESIS_MISMATCH"));
-        }
-        if source
-            .call("getSlot", json!([{"commitment":"finalized"}]))
-            .await?
-            .as_u64()
-            .is_none_or(|slot| slot < target.head.slot)
-        {
-            return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
-        }
-        let mut verified = BTreeMap::new();
-        for (slot, block, parent_slot, parent_hash) in anchors {
-            if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(slot) {
-                let v = source
-                    .call(
-                        "getBlock",
-                        json!([slot,{
-                            "encoding":"json","transactionDetails":"none","rewards":false,
-                            "commitment":"finalized","maxSupportedTransactionVersion":0
-                        }]),
-                    )
-                    .await?;
-                entry.insert(header(slot, &v, xone_observability::now_ms())?);
-            }
-            let (observed, parent, previous) = &verified[&slot];
-            if *observed != block
-                || *previous != parent_hash
-                || parent_slot.is_some_and(|s| s != *parent)
+        let anchors = &anchors;
+        self.try_sources(key, None, deadline, |mut source| async move {
+            if source.call("getGenesisHash", json!([])).await?.as_str()
+                != Some(&target.dataset.genesis_hash)
             {
-                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                return Err(err("HISTORY_GENESIS_MISMATCH"));
             }
-        }
+            if source
+                .call("getSlot", json!([{"commitment":"finalized"}]))
+                .await?
+                .as_u64()
+                .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
+                < target.head.slot
+            {
+                return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
+            }
+            let mut verified = BTreeMap::new();
+            for (slot, block, parent_slot, parent_hash) in anchors {
+                if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(*slot) {
+                    let v = source
+                        .call(
+                            "getBlock",
+                            json!([slot,{
+                                "encoding":"json","transactionDetails":"none","rewards":false,
+                                "commitment":"finalized","maxSupportedTransactionVersion":0
+                            }]),
+                        )
+                        .await?;
+                    entry.insert(header(*slot, &v, xone_observability::now_ms())?);
+                }
+                let (observed, parent, previous) = &verified[slot];
+                if observed != block
+                    || previous != parent_hash
+                    || parent_slot.is_some_and(|s| s != *parent)
+                {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
+            Ok(())
+        })
+        .await?;
         pages.sort_unstable_by_key(|p| p.receipt.manifest.from);
         Ok(pages)
     }
@@ -1309,17 +1403,16 @@ impl HistoryRuntime {
                     continue;
                 }
             };
-            let source = PublicSource {
-                rpc: self.rpc.clone(),
-                url: self.urls[key].clone(),
-                limits: self.limits.clone(),
-                raw: Vec::new(),
-                remaining: AtomicUsize::new(self.limits.max_batch_bytes),
-            };
             let mut cancelled = false;
             let source_started = tokio::time::Instant::now();
             let deadline = source_started + self.timeout;
-            let mut outcome = tokio::select! {biased;_=stop.changed()=>{cancelled=true;Err(err("HISTORY_CANCELLED"))},_=changes.changed()=>{cancelled=true;Err(err("HISTORY_CANCELLED"))},r=tokio::time::timeout_at(deadline,source.fetch(&claim))=>r.unwrap_or_else(|_|Err(err("HISTORY_SOURCE_DEADLINE")))};
+            let mut outcome = tokio::select! {
+                biased;
+                _ = stop.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
+                _ = changes.changed() => { cancelled = true; Err(err("HISTORY_CANCELLED")) },
+                result = self.try_sources(key, claim.last_rpc_source_fingerprint.as_deref(), deadline,
+                    |source| source.fetch(&claim)) => result,
+            };
             if tokio::time::Instant::now() >= deadline {
                 outcome = Err(err("HISTORY_SOURCE_DEADLINE"));
             }

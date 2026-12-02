@@ -379,6 +379,7 @@ async fn baseline(url: &str) -> reqwest::Response {
 
 struct PublicHistoryRpc {
     genesis: String,
+    label: &'static str,
     mode: std::sync::atomic::AtomicUsize,
     head: std::sync::atomic::AtomicU64,
     calls: std::sync::Mutex<Vec<Value>>,
@@ -392,6 +393,12 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
+    if mode == 18 {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
+        );
+    }
     if method == "getBlocks" && mode == 4 {
         s.pending.send_replace(true);
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -437,6 +444,14 @@ async fn public_history_rpc(
         "getBlock" => {
             let slot = body["params"][0].as_u64().unwrap();
             let details = body["params"][1]["transactionDetails"].as_str().unwrap();
+            if mode == 17 && slot == 98 && details == "full" {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(
+                        json!({"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Block cleaned up"}}),
+                    ),
+                );
+            }
             if mode == 15 && (98..=99).contains(&slot) && matches!(details, "full" | "signatures") {
                 s.block_wave.wait().await;
                 if slot == 98 && details == "full" {
@@ -497,9 +512,39 @@ async fn public_history_rpc(
     };
     (
         axum::http::StatusCode::OK,
-        axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result})),
+        axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result,"test_source":s.label})),
     )
 }
+async fn history_rpc(
+    genesis: &str,
+    label: &'static str,
+    mode: usize,
+) -> (
+    String,
+    std::sync::Arc<PublicHistoryRpc>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (pending, _) = tokio::sync::watch::channel(false);
+    let state = std::sync::Arc::new(PublicHistoryRpc {
+        genesis: genesis.into(),
+        label,
+        mode: std::sync::atomic::AtomicUsize::new(mode),
+        head: std::sync::atomic::AtomicU64::new(100),
+        calls: std::sync::Mutex::new(Vec::new()),
+        pending,
+        block_wave: tokio::sync::Barrier::new(4),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route("/", axum::routing::post(public_history_rpc))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (url, state, server)
+}
+
 async fn setup(
     mode: usize,
 ) -> (
@@ -508,25 +553,11 @@ async fn setup(
     tokio::task::JoinHandle<()>,
 ) {
     let mut h = Harness::new().await;
-    let (pending, _) = tokio::sync::watch::channel(false);
-    let state = std::sync::Arc::new(PublicHistoryRpc {
-        genesis: h.cfg.config.chains[0].genesis_hash.clone(),
-        mode: std::sync::atomic::AtomicUsize::new(mode),
-        head: std::sync::atomic::AtomicU64::new(100),
-        calls: std::sync::Mutex::new(Vec::new()),
-        pending,
-        block_wave: tokio::sync::Barrier::new(4),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    h.cfg.config.chains[0].rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+    let chain = &mut h.cfg.config.chains[0];
+    let (url, state, server) = history_rpc(&chain.genesis_hash, "primary", mode).await;
+    chain.rpc_urls = vec![url];
     h.cfg.config.history.enabled = true;
     h.cfg.config.history.max_worker_share = 0.15;
-    let app = axum::Router::new()
-        .route("/", axum::routing::post(public_history_rpc))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
     (h, state, server)
 }
 async fn history_status(url: &str) -> Value {
@@ -905,6 +936,10 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     h.cfg.config.history.max_worker_share = 0.0;
     h.cfg.token = "cold-history-restore-test-token".into();
     source.head.store(102, Ordering::SeqCst);
+    let (backup_url, backup, backup_server) =
+        history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 0).await;
+    backup.head.store(102, Ordering::SeqCst);
+    h.cfg.config.chains[0].rpc_urls.push(backup_url);
 
     let cold = Parser::new(h.cfg.clone()).unwrap();
     cold.start().await.unwrap();
@@ -984,6 +1019,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .await
         .unwrap();
     assert_eq!(conflicting["error"], "HISTORY_RESTORE_CANONICAL_CONFLICT");
+    assert!(backup.calls.lock().unwrap().is_empty());
     let still_empty = client
         .get(&status_url)
         .bearer_auth(&h.cfg.token)
@@ -998,7 +1034,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(still_empty["queue"]["records"], 0);
     assert_eq!(still_empty["queue"]["covered_ranges"], json!([]));
 
-    source.mode.store(0, Ordering::SeqCst);
+    source.mode.store(18, Ordering::SeqCst);
     let result = restore(pins.clone())
         .send()
         .await
@@ -1011,6 +1047,12 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(result["restored"], 2);
     assert_eq!(result["covered_ranges"][0]["from"], 1);
     assert_eq!(result["covered_ranges"][0]["to"], 100);
+    assert!(backup
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r["method"] == "getBlock" && r["params"][0] == 102));
     let repeated = restore(pins)
         .send()
         .await
@@ -1064,6 +1106,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     drop(c);
 
     let call_count = source.calls.lock().unwrap().len();
+    source.mode.store(0, Ordering::SeqCst);
     source.head.store(103, Ordering::SeqCst);
     h.cfg.config.history.max_worker_share = 0.15;
     h.cfg.token.clear();
@@ -1086,7 +1129,151 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     resumed.close().await;
     http.abort();
     objects.abort();
+    backup_server.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_failover_refetches_the_whole_page_and_retains_the_dataset() {
+    use xone_solana_ingest::{history_queue::*, store::Store};
+
+    for mode in [10, 17, 4] {
+        let (mut h, primary, primary_server) = setup(mode).await;
+        let (backup_url, backup, backup_server) =
+            history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 0).await;
+        h.cfg.config.chains[0].rpc_urls.push(backup_url.clone());
+        h.cfg.config.journal.request_timeout_ms = 800;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, 100));
+        h.send_block(&c, 100, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        let before: Value = baseline(&url).await.json().await.unwrap();
+        let state = wait_history(&url, |s| s["queue"]["records"] == 1).await;
+        let queue = &state["queue"];
+        assert_eq!(queue["covered_ranges"][0]["from"], 1);
+        assert_eq!(queue["covered_ranges"][0]["to"], 99);
+        assert_eq!(queue["jobs"][0]["attempt"], 1);
+        assert!(queue["page_slots_hint"].is_null());
+        let chain = &h.cfg.config.chains[0];
+        let registration = HistoryRegistration::new(
+            &chain.key,
+            &chain.genesis_hash,
+            &chain.rpc_urls[0],
+            true,
+            HistoryLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            queue["dataset"]["source_fingerprint"],
+            registration.source_fingerprint
+        );
+        let backup_fingerprint =
+            xone_domain::hash(&("public-solana-rpc-history-v1", &backup_url)).unwrap();
+        assert_eq!(queue["last_rpc_source_fingerprint"], backup_fingerprint);
+        assert!(!queue.to_string().contains(&backup_url));
+        let requested = |source: &PublicHistoryRpc| {
+            source
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r["method"] == "getBlocks")
+                .map(|r| {
+                    (
+                        r["params"][0].as_u64().unwrap(),
+                        r["params"][1].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(requested(&primary), [(1, 99)]);
+        assert_eq!(requested(&backup), [(1, 99)]);
+        let after: Value = baseline(&url).await.json().await.unwrap();
+        assert_eq!(before["reference"], after["reference"]);
+        parser.close().await;
+        http.abort();
+        let _ = http.await;
+        drop(parser);
+        drop(c);
+
+        {
+            let db = std::sync::Arc::new(std::sync::Mutex::new(
+                Store::open(
+                    &h.directory.0.join("state/solana-localnet"),
+                    &chain.owner_service,
+                    chain.assignment_version,
+                )
+                .unwrap(),
+            ));
+            let q = HistoryQueue::open(db, registration).unwrap();
+            let pages = q.pages(1).unwrap();
+            let page = &pages[0];
+            assert_eq!(
+                page.rpc_source_fingerprint.as_deref(),
+                Some(backup_fingerprint.as_str())
+            );
+            assert!(page
+                .raw
+                .iter()
+                .all(
+                    |r| serde_json::from_slice::<Value>(&r.response).unwrap()["test_source"]
+                        == "backup"
+                ));
+        }
+
+        if mode == 17 {
+            primary.mode.store(0, Ordering::SeqCst);
+            for source in [&primary, &backup] {
+                source.head.store(101, Ordering::SeqCst);
+            }
+            let resumed = Parser::new(h.cfg.clone()).unwrap();
+            resumed.start().await.unwrap();
+            let c = h.connection().await;
+            h.save_manifest(&h.manifest(&c, 101));
+            h.send_block(&c, 101, true).await;
+            wait(&resumed, |s| s.phase == "LIVE").await;
+            let (url, http) = api(&resumed).await;
+            let status = wait_history(&url, |s| s["queue"]["records"] == 2).await;
+            assert_eq!(status["queue"]["dataset_hash"], queue["dataset_hash"]);
+            assert_eq!(status["queue"]["covered_ranges"][0]["to"], 100);
+            assert_eq!(requested(&primary), [(1, 99)]);
+            assert_eq!(requested(&backup), [(1, 99), (100, 100)]);
+            resumed.close().await;
+            http.abort();
+        }
+        backup_server.abort();
+        primary_server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_backup_signatures_cannot_advance_history() {
+    let (mut h, _, primary) = setup(17).await;
+    let (backup_url, _, backup) =
+        history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 13).await;
+    h.cfg.config.chains[0].rpc_urls.push(backup_url);
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let state = wait_history(&url, |s| {
+        s["queue"]["last_error"] == "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+    })
+    .await;
+    assert_eq!(state["queue"]["records"], 0);
+    assert_eq!(state["queue"]["jobs"][0]["next"], 1);
+    assert!(state["queue"]["last_rpc_source_fingerprint"].is_null());
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    backup.abort();
+    primary.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

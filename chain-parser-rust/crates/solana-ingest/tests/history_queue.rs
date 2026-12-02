@@ -143,6 +143,7 @@ fn empty_page(c: &HistoryClaim) -> HistoryPage {
         }],
         genesis_hash: c.dataset.genesis_hash.clone(),
         source_fingerprint: c.dataset.source_fingerprint.clone(),
+        rpc_source_fingerprint: None,
         from: c.from,
         to: c.to,
         head: c.head.clone(),

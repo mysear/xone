@@ -36,7 +36,7 @@ pub struct Rpc {
     pub max_bytes: usize,
 }
 
-fn provider_deadline(deadline: Instant, remaining_providers: usize) -> Instant {
+pub(crate) fn provider_deadline(deadline: Instant, remaining_providers: usize) -> Instant {
     if remaining_providers == 1 {
         return deadline;
     }

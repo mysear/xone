@@ -6947,6 +6947,14 @@ PublicNode 主网验收从本地独立对象 HTTP 服务将 `476560553–4765605
 
 常规 Parser 从 PublicNode 连续归档 `476563576–476563585`，两页包含 2,523 笔交易。核对原始完整回执和签名回执内的区块、父块和交易顺序，并复算两个对象摘要。两页实存 11,565,979 和 12,681,461 字节，按原内嵌格式重算分别为 20,115,020 和 22,074,716 字节。两页均从超过 16 MiB 上限缩至可存，合计减少约 42.5%。QuickNode 独立核对两页首块的签名列表和最终报价锚 `476564373`。常规 Router 在补扫前后通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut。读期限仍触发过缩页，长期追赶和原生历史 Bank 继续待验收。
 
+## Solana finalized 历史补扫 RPC 故障切换（2026-12-02，P0-1）
+
+配置多个 `rpc_urls` 后，主源限流、超时、落后或无法提供所需区块时，补扫在原游标和绑定 finalized 头上从备用源整页重读。所有尝试共用原有期限和解压响应预算。成功页记录实际来源指纹，保留已有数据集身份、覆盖范围和游标。重启优先使用仍在配置中的上次成功源。冷恢复也可在来源不可用时用备用源重查全部锚点，明确的规范锚冲突继续拒绝导入。
+
+常规 Parser 回归覆盖 HTTP 429、旧块清理和读超时三类故障，三例均用备用源在第一次领取后完整提交 `1–99`，原始回执逐条来自备用源。保留原 RocksDB 重启，从 slot `100` 接续且不回读已提交范围。备用源签名冲突保持零覆盖，在线基线仍可读；冷恢复验证主源争议锚冲突拒绝及主源限流后的备源恢复。119 项 Rust 检查通过，3 项独立环境用例按默认配置跳过。 [切源回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+主网进程以 QuickNode 代理为首选、PublicNode 为备用。代理对首选源的三次 `getBlocks` 注入 HTTP 429，PublicNode 从原游标提交 `476566638–476566639`。重启同一 RocksDB 后，数据集摘要不变，读取沿用 PublicNode 并接续到 `476566641`，期间首选源未收到新的历史区间请求。常规 Router 在重启前后通过 8 份 Raydium CPMM 双向免地址 ExactIn、ExactOut，QuickNode 独立复核最终报价锚 `476567182`。持续限流、长期回补吞吐、独立生产故障域和原生历史 Bank 继续待验收。
+
 ## Solana 连续流池目录校验（2026-12-01，P0-1）
 
 建立 Yellowstone 会话时完整验证一次池目录及配置。收帧、提交前和读取快照时继续核对目录标识，目录变化会撤销旧范围并重新注册。清理重复的全量配置验证。Yellowstone、RPC 分片和源 WAL 共 38 项回归通过，5 项独立环境联验未运行。该轮隔离源码、编译产物、测试数据和日志已清理，未创建 Docker 资源。 [连续流入口](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)

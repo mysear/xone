@@ -97,6 +97,17 @@ reading a page and accepts earlier pages with inline `produced[].transactions`.
 Cold recovery still verifies each full receipt against its ordered signature
 receipt and checks the adjacent block links before restoring coverage.
 
+The history worker uses the chain's configured `rpc_urls`. It retries the
+entire page from its original cursor on another endpoint after an unavailable
+RPC result, HTTP failure, rate limit, stale finalized head, or provider timeout.
+Attempts share one read deadline and decoded-response budget. A successful
+page contains evidence from one endpoint, checks the same bound head, and
+records `rpc_source_fingerprint` separately from the dataset fingerprint.
+Genesis, canonical link, and signature conflicts reject the page. The dataset
+keeps its original primary-endpoint fingerprint. Within that dataset, the
+last endpoint to commit a page is preferred after restart if still configured.
+Status exposes its fingerprint as `last_rpc_source_fingerprint`.
+
 An ordinary finalized HTTP refresh with a checked previous anchor can advance
 the online generation while an existing history page continues under its
 admitted finalized head and lease. The refresh queues any new uncovered
@@ -132,8 +143,8 @@ budget, the worker increases the next page width by one slot, up to the
 configured maximum. Retry delays count consecutive failures since the last
 committed page. The lease continues to bind each individual attempt. A failed
 attempt leaves the coverage cursor at its existing slot, including a single
-oversized slot. The same source, finalized head, and global history quotas
-apply to all page widths. Stored transaction evidence carries
+oversized slot. The same finalized head and global history quotas apply to
+all page widths. Stored transaction evidence carries
 `historical_accounts_complete: false`.
 
 The Solana parser accepts optional `history.solana_archive_max_bytes` and
@@ -175,7 +186,9 @@ up to eight pages and 64 MiB of original page data from one canonical revision.
 
 The owner verifies both digests, replays the stored RPC evidence, and
 rechecks the live head, the archived heads and the pages' terminal slot
-links against its configured finalized RPC source. All receipts, boundaries
+links against one configured finalized RPC source. An unavailable source
+causes the entire anchor check to retry on a backup within the same deadline.
+An anchor conflict rejects the import. All receipts, boundaries
 and coverage for one request commit together. Repeating a completed import
 is idempotent. When history resumes, the queue fills holes from the first
 recovered slot through the current finalized head and skips recovered
