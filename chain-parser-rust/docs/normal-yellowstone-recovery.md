@@ -102,12 +102,15 @@ enumeration, and the closing check runs after all page evidence is read.
 Enumeration and successor lookup can overlap. The page keeps the same receipt
 order for replay, and a changed bound head or parent invalidates the page.
 
-New pages retain the block identities under `produced`. Transaction arrays and
-metadata are stored once, in the Base64 `raw` receipt for the same slot with
-`transactionDetails: full`. `HistoryPage::decode` reconstructs the arrays when
-reading a page and accepts earlier pages with inline `produced[].transactions`.
-Cold recovery still verifies each full receipt against its ordered signature
-receipt and checks the adjacent block links before restoring coverage.
+During collection, the worker reads the block identity from each full receipt
+and keeps the exact response bytes. It builds the transaction arrays during
+blocking page verification, which checks the full receipts and ordered
+signatures before the durable write. New pages store the identities under
+`produced` and the transaction arrays and metadata in the Base64 `raw` receipt
+for each slot with `transactionDetails: full`. `HistoryPage::decode`
+reconstructs the arrays and accepts earlier pages with inline
+`produced[].transactions`. Cold recovery verifies the full and signature
+receipts and checks the adjacent block links before restoring coverage.
 
 The history worker uses the chain's configured `rpc_urls`. It retries the
 entire page from its original cursor on another endpoint after an unavailable

@@ -435,6 +435,19 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     assert!(legacy.len() > limits.max_batch_bytes);
     assert!(duplicated.len() > limits.max_batch_bytes);
     let legacy = HistoryPage::decode(&legacy).unwrap();
+    let mut invalid = page.clone();
+    invalid.produced[0].transactions = serde_json::Value::Null;
+    assert_eq!(
+        q.complete(&claim, invalid, now).unwrap_err().0,
+        "HISTORY_FACT_MISMATCH"
+    );
+    let mut invalid = page.clone();
+    invalid.produced[0].transactions[0]["meta"]["fee"] = json!(1);
+    assert_eq!(
+        q.complete(&claim, invalid, now).unwrap_err().0,
+        "HISTORY_FACT_MISMATCH"
+    );
+    assert_eq!(q.status().unwrap().records, 0);
     q.complete(&claim, page, now).unwrap();
     let stored = q.pages(1).unwrap().pop().unwrap();
     assert!(stored

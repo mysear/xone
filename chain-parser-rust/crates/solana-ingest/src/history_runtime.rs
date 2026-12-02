@@ -5,7 +5,7 @@ use crate::{
     rpc::{provider_deadline, Rpc},
     store::Store,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,14 +40,23 @@ fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
 #[cfg(test)]
 mod transaction_version_tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn public_mainnet_block_preserves_legacy_v0_and_v1_transactions() {
         let source =
             include_bytes!("../../../test/fixtures/solana/mainnet-get-block-v1-476473874.json.gz");
-        let response: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&source[..]))
-            .expect("decode the public getBlock response");
-        let block = &response["result"];
+        let slot = 476473874;
+        let mut receipt = RpcReceipt {
+            method: "getBlock".into(),
+            params: json!([slot, {"maxSupportedTransactionVersion": 1}]),
+            response: Vec::new(),
+        };
+        flate2::read::GzDecoder::new(&source[..])
+            .read_to_end(&mut receipt.response)
+            .expect("decompress the public getBlock response");
+        let body = value(&receipt).expect("decode the public getBlock response");
+        let block = &body;
         assert_eq!(
             block["blockhash"],
             "E8YDD3gXKBftB5DKgBaX9JHboUaurcVQTNzyeCgWZcZT"
@@ -71,7 +80,7 @@ mod transaction_version_tests {
         let witnesses: Value =
             serde_json::from_reader(flate2::read::GzDecoder::new(&witnesses[..]))
                 .expect("decode the public signature responses");
-        let slot = witnesses["slot"].as_u64().unwrap();
+        assert_eq!(witnesses["slot"], slot);
         assert_eq!(witnesses["request"]["params"][0], slot);
         assert_eq!(witnesses["request"]["params"][1]["commitment"], "finalized");
         assert_eq!(
@@ -79,6 +88,12 @@ mod transaction_version_tests {
             "signatures"
         );
         let expected_header = header(slot, block, u64::MAX).unwrap();
+        let fetched = fetched_block_header(slot, &receipt, u64::MAX).unwrap();
+        assert_eq!(
+            (fetched.hash, fetched.parent_slot, fetched.parent_hash),
+            expected_header
+        );
+        assert!(fetched.transactions.is_null());
         let observations = witnesses["observations"].as_array().unwrap();
         assert_eq!(observations.len(), 3);
         for observation in observations {
@@ -241,6 +256,24 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
 fn hash32(s: &str) -> bool {
     bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
 }
+fn validate_header_fields(
+    slot: u64,
+    hash: &str,
+    previous: &str,
+    parent: u64,
+    time: Option<u64>,
+    now: u64,
+) -> Result<()> {
+    if !hash32(hash)
+        || !hash32(previous)
+        || (slot != 0 && parent >= slot)
+        || (slot == 0 && parent != 0)
+        || time.is_some_and(|t| t.saturating_mul(1000) > now.saturating_add(30000))
+    {
+        return Err(err("HISTORY_BLOCK_HEADER_OR_FUTURE"));
+    }
+    Ok(())
+}
 fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     let h = v["blockhash"]
         .as_str()
@@ -251,17 +284,54 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     let parent = v["parentSlot"]
         .as_u64()
         .ok_or_else(|| err("HISTORY_BLOCK_HEADER"))?;
-    if !hash32(h)
-        || !hash32(p)
-        || (slot != 0 && parent >= slot)
-        || (slot == 0 && parent != 0)
-        || v["blockTime"]
-            .as_u64()
-            .is_some_and(|t| t.saturating_mul(1000) > now.saturating_add(30000))
-    {
-        return Err(err("HISTORY_BLOCK_HEADER_OR_FUTURE"));
-    }
+    validate_header_fields(slot, h, p, parent, v["blockTime"].as_u64(), now)?;
     Ok((h.into(), parent, p.into()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockHeaderFields {
+    blockhash: String,
+    previous_blockhash: String,
+    parent_slot: u64,
+    block_time: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct BlockHeaderReply {
+    jsonrpc: String,
+    id: u64,
+    error: Option<serde::de::IgnoredAny>,
+    result: BlockHeaderFields,
+}
+
+fn fetched_block_header(slot: u64, receipt: &RpcReceipt, now: u64) -> Result<HistoryBlock> {
+    // Skip the transaction body until the blocking page verifier needs it.
+    // The general decoder preserves RPC error and compatibility semantics
+    // when a reply cannot be read as the usual successful block shape.
+    let (hash, parent_slot, parent_hash) =
+        match serde_json::from_slice::<BlockHeaderReply>(&receipt.response) {
+            Ok(reply) if reply.jsonrpc == "2.0" && reply.id == 1 && reply.error.is_none() => {
+                let h = reply.result;
+                validate_header_fields(
+                    slot,
+                    &h.blockhash,
+                    &h.previous_blockhash,
+                    h.parent_slot,
+                    h.block_time,
+                    now,
+                )?;
+                (h.blockhash, h.parent_slot, h.previous_blockhash)
+            }
+            _ => header(slot, &value(receipt)?, now)?,
+        };
+    Ok(HistoryBlock {
+        slot,
+        hash,
+        parent_slot,
+        parent_hash,
+        transactions: Value::Null,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -325,6 +395,7 @@ pub(crate) fn validate_page(
     p: &HistoryPage,
     l: &HistoryLimits,
     now: u64,
+    require_transactions: bool,
 ) -> Result<(HistoryEdge, HistoryEdge, usize)> {
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
@@ -335,7 +406,7 @@ pub(crate) fn validate_page(
     {
         return Err(err("HISTORY_PAGE_IDENTITY_OR_FUTURE"));
     }
-    if p.produced.iter().any(|block| block.transactions.is_null()) {
+    if require_transactions && p.produced.iter().any(|block| block.transactions.is_null()) {
         return Err(err("HISTORY_FACT_MISMATCH"));
     }
     validate_page_evidence(p, l, now)
@@ -923,16 +994,11 @@ impl PublicSource {
             let incomplete_wave = batch.len() > 1 && second.is_none();
             for (&slot, receipts) in batch.iter().zip(std::iter::once(first).chain(second)) {
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
-                let mut block = value(&receipts[0])?;
-                let (hash, parent_slot, parent_hash) =
-                    header(slot, &block, xone_observability::now_ms())?;
-                produced.push(HistoryBlock {
+                produced.push(fetched_block_header(
                     slot,
-                    hash,
-                    parent_slot,
-                    parent_hash,
-                    transactions: block["transactions"].take(),
-                });
+                    &receipts[0],
+                    xone_observability::now_ms(),
+                )?);
                 block_evidence.extend(receipts);
             }
             let unread = range.slots.len() - produced.len();
@@ -1597,11 +1663,13 @@ impl HistoryRuntime {
                 let job = claim.clone();
                 let source_has_headroom = source_started.elapsed() <= self.timeout / 2;
                 tokio::task::spawn_blocking(move || match read {
-                    HistoryRead::Page(page) => owner.complete_with_source_headroom(
+                    HistoryRead::Page(page) => owner.commit_page(
                         &job,
                         *page,
                         xone_observability::now_ms(),
-                        source_has_headroom,
+                        HistoryPageOrigin::Rpc {
+                            source_has_headroom,
+                        },
                     ),
                     HistoryRead::RetentionFloor(floor) => {
                         owner.defer_retention(&job, floor, xone_observability::now_ms())

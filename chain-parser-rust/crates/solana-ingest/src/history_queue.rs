@@ -243,6 +243,11 @@ pub struct HistoryPage {
     pub raw: Vec<RpcReceipt>,
 }
 
+pub(crate) enum HistoryPageOrigin {
+    Caller,
+    Rpc { source_has_headroom: bool },
+}
+
 impl HistoryPage {
     /// Decode a stored page and reconstruct any omitted transaction arrays
     /// from the retained full-block RPC responses.
@@ -1654,17 +1659,22 @@ impl HistoryQueue {
         save(&mut db, &s, &self.registration.limits)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
-        self.complete_with_source_headroom(c, page, now, false)
+        self.commit_page(c, page, now, HistoryPageOrigin::Caller)
     }
-    pub(crate) fn complete_with_source_headroom(
+    pub(crate) fn commit_page(
         &self,
         c: &HistoryClaim,
         mut page: HistoryPage,
         now: u64,
-        source_has_headroom: bool,
+        origin: HistoryPageOrigin,
     ) -> Result<()> {
-        let (left, right, transferred) =
-            history_runtime::validate_page(c, &page, &self.registration.limits, now)?;
+        let (left, right, transferred) = history_runtime::validate_page(
+            c,
+            &page,
+            &self.registration.limits,
+            now,
+            matches!(origin, HistoryPageOrigin::Caller),
+        )?;
         for block in &mut page.produced {
             block.transactions = serde_json::Value::Null;
         }
@@ -1753,6 +1763,12 @@ impl HistoryQueue {
         let limit = self.registration.limits.page_slots;
         let width = j.page_slots.unwrap_or(limit).min(limit);
         let headroom = self.registration.limits.max_batch_bytes / 3;
+        let source_has_headroom = matches!(
+            origin,
+            HistoryPageOrigin::Rpc {
+                source_has_headroom: true
+            }
+        );
         if page.to < c.to {
             let completed = page.to - c.from + 1;
             j.page_slots = Some(completed);
