@@ -1,10 +1,88 @@
 //! Sushi Trident ConstantProductPool at b4f1e3bd. All amounts are BentoBox shares.
 use num_bigint::BigUint;
-use num_traits::One;
+use num_traits::{One, Zero};
 use xone_domain::{err, Amount, Result};
 
 const FEE_DENOMINATOR: u32 = 10_000;
 const MAX_RESERVE: u128 = (1 << 112) - 1;
+const MINIMUM_SHARE_BALANCE: u128 = 1_000;
+
+/// BentoBox 534471f9 vault accounting for one admitted standard token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BentoToken {
+    pub elastic: u128,
+    pub base: u128,
+    pub liquid_balance: u128,
+}
+
+impl BentoToken {
+    fn to_shares(self, amount: u128, round_up: bool) -> Result<u128> {
+        if self.elastic == 0 {
+            return Ok(amount);
+        }
+        mul_div(amount, self.base, self.elastic, round_up)
+    }
+
+    fn to_amount(self, shares: u128, round_up: bool) -> Result<u128> {
+        if self.base == 0 {
+            return Ok(shares);
+        }
+        mul_div(shares, self.elastic, self.base, round_up)
+    }
+
+    fn deposit(&mut self, amount: u128) -> Result<u128> {
+        let shares = self.to_shares(amount, false)?;
+        let base = self.base.checked_add(shares).ok_or_else(vault_width)?;
+        if base < MINIMUM_SHARE_BALANCE || shares == 0 {
+            return Err(err("TRIDENT_BENTO_ZERO_DEPOSIT"));
+        }
+        *self = Self {
+            base,
+            elastic: self.elastic.checked_add(amount).ok_or_else(vault_width)?,
+            liquid_balance: self
+                .liquid_balance
+                .checked_add(amount)
+                .ok_or_else(vault_width)?,
+        };
+        Ok(shares)
+    }
+
+    fn withdraw(&mut self, shares: u128) -> Result<u128> {
+        let amount = self.to_amount(shares, false)?;
+        let base = self.base.checked_sub(shares).ok_or_else(vault_width)?;
+        if base != 0 && base < MINIMUM_SHARE_BALANCE {
+            return Err(err("TRIDENT_BENTO_MINIMUM_SHARES"));
+        }
+        *self = Self {
+            base,
+            elastic: self.elastic.checked_sub(amount).ok_or_else(vault_width)?,
+            liquid_balance: self
+                .liquid_balance
+                .checked_sub(amount)
+                .ok_or_else(|| err("TRIDENT_BENTO_LIQUIDITY"))?,
+        };
+        Ok(amount)
+    }
+}
+
+fn vault_width() -> xone_domain::Error {
+    err("TRIDENT_BENTO_TOTAL_WIDTH")
+}
+
+fn mul_div(amount: u128, numerator: u128, denominator: u128, round_up: bool) -> Result<u128> {
+    let product = BigUint::from(amount) * numerator;
+    let quotient = &product / denominator;
+    let remainder = round_up && !(&product % denominator).is_zero();
+    u128::try_from(quotient + u8::from(remainder)).map_err(|_| vault_width())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetSwap {
+    pub input: u128,
+    pub output: u128,
+    pub shares: ShareSwap,
+    pub next_vaults: [BentoToken; 2],
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
@@ -23,6 +101,52 @@ pub struct ShareSwap {
 }
 
 impl State {
+    /// Quotes a wallet deposit, pool swap, then withdrawal by shares.
+    pub fn quote_asset_exact_in(
+        &self,
+        mut vaults: [BentoToken; 2],
+        input: u128,
+        zero_for_one: bool,
+        timestamp: u64,
+    ) -> Result<AssetSwap> {
+        for (vault, balance) in vaults.iter().zip(self.balances) {
+            if vault.elastic == 0 || vault.base == 0 || balance > vault.base {
+                return Err(err("TRIDENT_BENTO_BALANCE"));
+            }
+        }
+        let from = usize::from(!zero_for_one);
+        let shares = self.quote_exact_in(vaults[from].deposit(input)?, zero_for_one, timestamp)?;
+        let output = vaults[1 - from].withdraw(shares.output)?;
+        if output == 0 {
+            return Err(err("INSUFFICIENT_OUTPUT"));
+        }
+        Ok(AssetSwap {
+            input,
+            output,
+            shares,
+            next_vaults: vaults,
+        })
+    }
+
+    /// Derives input with native share rounding and settles the actual wallet output.
+    pub fn quote_asset_exact_out(
+        &self,
+        vaults: [BentoToken; 2],
+        target: u128,
+        zero_for_one: bool,
+        timestamp: u64,
+    ) -> Result<AssetSwap> {
+        let from = usize::from(!zero_for_one);
+        let target_shares = vaults[1 - from].to_shares(target, true)?;
+        let required = self.quote_exact_out(target_shares, zero_for_one, timestamp)?;
+        let input = vaults[from].to_amount(required.input, true)?;
+        let swap = self.quote_asset_exact_in(vaults, input, zero_for_one, timestamp)?;
+        if swap.output < target {
+            return Err(err("TRIDENT_ASSET_TARGET"));
+        }
+        Ok(swap)
+    }
+
     fn check(&self) -> Result<()> {
         if self.fee > FEE_DENOMINATOR
             || self
