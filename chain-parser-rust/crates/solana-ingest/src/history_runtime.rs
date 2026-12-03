@@ -904,14 +904,6 @@ pub(crate) fn validate_page(
     validate_page_evidence_with_cancel(p, l, now, cancelled)
 }
 
-pub(crate) fn validate_page_evidence(
-    p: &HistoryPage,
-    l: &HistoryLimits,
-    now: u64,
-) -> Result<(HistoryEdge, HistoryEdge, usize)> {
-    validate_page_evidence_with_cancel(p, l, now, &|| false)
-}
-
 fn validate_page_evidence_with_cancel(
     p: &HistoryPage,
     l: &HistoryLimits,
@@ -2929,6 +2921,9 @@ impl HistoryRuntime {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
         tokio::task::spawn_blocking(move || {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(err("HISTORY_RESTORE_DEADLINE"));
+            }
             queue.restore_archives(&target, pages, xone_observability::now_ms())
         })
         .await
@@ -2990,6 +2985,10 @@ impl HistoryRuntime {
             let expected_dataset = target.dataset.clone();
             let latest = target.head.slot;
             let (page_head, restored) = tokio::task::spawn_blocking(move || {
+                let expired = || tokio::time::Instant::now() >= deadline;
+                if expired() {
+                    return Err(err("HISTORY_RESTORE_DEADLINE"));
+                }
                 let page: HistoryPage =
                     serde_json::from_slice(&bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
                 let manifest = &receipt.manifest;
@@ -3001,8 +3000,19 @@ impl HistoryRuntime {
                 {
                     return Err(err("HISTORY_ARCHIVE_IDENTITY"));
                 }
-                let (left, right, _) =
-                    validate_page_evidence(&page, &limits, xone_observability::now_ms())?;
+                let (left, right, _) = validate_page_evidence_with_cancel(
+                    &page,
+                    &limits,
+                    xone_observability::now_ms(),
+                    &expired,
+                )
+                .map_err(|error| {
+                    if error.0 == "HISTORY_CANCELLED" {
+                        err("HISTORY_RESTORE_DEADLINE")
+                    } else {
+                        error
+                    }
+                })?;
                 Ok((
                     page.head,
                     RestorePage {
