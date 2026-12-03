@@ -289,6 +289,7 @@ fn next_array(
     let min_index = xone_domain::raydium_clmm::MIN_TICK.div_euclid(span);
     let max_index = xone_domain::raydium_clmm::MAX_TICK.div_euclid(span);
     loop {
+        crate::work_budget::charge_traversal()?;
         index += if left { -1 } else { 1 };
         if state.bitmap_extension.is_some() {
             // The full extension proves empty arrays only inside the original
