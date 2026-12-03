@@ -1254,26 +1254,32 @@ async fn ensure_pool_scope(
         if *s.stream_stop.borrow() {
             return failure(StatusCode::SERVICE_UNAVAILABLE, "PARSER_NOT_STARTED");
         }
-        let max_jobs = s.config.config.yellowstone[&chain].max_catalog_pools;
-        if let Err(error) = s.stores[&chain]
-            .lock()
-            .map_err(|_| err("STATE_LOCK_POISONED"))
-            .and_then(|mut db| db.request_scope(&requested.pool_ids, generation, max_jobs))
-        {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, &error.0);
+        let current = s.current(&chain).ok();
+        let missing: Vec<_> = requested
+            .pool_ids
+            .iter()
+            .filter(|id| {
+                current
+                    .as_ref()
+                    .is_none_or(|snapshot| !snapshot.pools.iter().any(|pool| &pool.pool_id == *id))
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let max_jobs = s.config.config.yellowstone[&chain].max_catalog_pools;
+            if let Err(error) = s.stores[&chain]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))
+                .and_then(|mut db| db.request_scope(&missing, generation, max_jobs))
+            {
+                return failure(StatusCode::SERVICE_UNAVAILABLE, &error.0);
+            }
         }
-        let missing = s.current(&chain).is_ok_and(|v| {
-            requested
-                .pool_ids
-                .iter()
-                .any(|id| !v.pools.iter().any(|p| p.pool_id == *id))
-        });
-        if missing {
+        if current.is_some() && !missing.is_empty() {
             let recovery = s.clone();
             let recovery_chain = config.clone();
-            let ids = requested.pool_ids.clone();
             let task = spawn_owned_scope_recovery(actor.take().expect("scope actor"), async move {
-                recovery.restore_cached_scope(&recovery_chain, &ids).await
+                recovery.restore_cached_scope(&recovery_chain, &missing).await
             });
             if !matches!(task.await, Ok(Ok(()))) {
                 return failure(
@@ -1288,11 +1294,12 @@ async fn ensure_pool_scope(
         }
     }
     let fresh = |snapshot: &Snapshot| {
-        snapshot.reference.block.timestamp_ms <= now_ms() + 30000
-            && now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
+        let now = now_ms();
+        snapshot.reference.block.timestamp_ms <= now.saturating_add(30_000)
+            && now.saturating_sub(snapshot.reference.block.timestamp_ms)
                 <= s.config.config.startup.max_baseline_age_ms
     };
-    if s.current(&chain).is_err() || s.current(&chain).is_ok_and(|v| !fresh(&v)) {
+    if !s.current(&chain).is_ok_and(|snapshot| fresh(&snapshot)) {
         if s.source.is_none() && s.config.config.yellowstone.contains_key(&chain) {
             return failure(
                 StatusCode::SERVICE_UNAVAILABLE,
