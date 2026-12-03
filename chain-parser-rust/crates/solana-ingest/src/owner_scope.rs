@@ -1252,6 +1252,7 @@ impl Store {
         ids: &[String],
         expected: u64,
         max_pools: usize,
+        admitted: &std::collections::BTreeSet<&str>,
     ) -> xone_domain::Result<()> {
         let mut l = load(self)
             .map_err(|e| err(&e.to_string()))?
@@ -1265,9 +1266,12 @@ impl Store {
         }
         let mut pending: std::collections::BTreeSet<_> =
             l.demands.values().flatten().cloned().collect();
-        let previous_count = pending.len();
+        let existing_count = pending.len();
+        pending.retain(|id| admitted.contains(id.as_str()));
+        let removed = pending.len() != existing_count;
+        let admitted_count = pending.len();
         pending.extend(ids.iter().cloned());
-        if pending.len() == previous_count {
+        if !removed && pending.len() == admitted_count {
             return Ok(());
         }
         if pending.len() > max_pools {

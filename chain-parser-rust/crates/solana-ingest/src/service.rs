@@ -1206,12 +1206,14 @@ async fn ensure_pool_scope(
             )
         }
     };
+    let admitted_ids: std::collections::BTreeSet<_> =
+        config.pools.iter().map(|pool| pool.id.as_str()).collect();
     let mut seen = std::collections::BTreeSet::new();
     for id in &requested.pool_ids {
         if id.is_empty() || !seen.insert(id.clone()) {
             return failure(StatusCode::BAD_REQUEST, "INVALID_POOL_SCOPE");
         }
-        if !config.pools.iter().any(|p| p.id == *id) {
+        if !admitted_ids.contains(id.as_str()) {
             return failure(StatusCode::NOT_FOUND, "POOL_NOT_IN_ADMITTED_CATALOG");
         }
     }
@@ -1270,7 +1272,7 @@ async fn ensure_pool_scope(
             if let Err(error) = s.stores[&chain]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))
-                .and_then(|mut db| db.request_scope(&missing, generation, max_pools))
+                .and_then(|mut db| db.request_scope(&missing, generation, max_pools, &admitted_ids))
             {
                 return failure(StatusCode::SERVICE_UNAVAILABLE, &error.0);
             }
