@@ -646,7 +646,6 @@ fn evaluate_path_in_place(
         propagate_curve_meta_base(pools, &q.next_pool);
         amount = q.amount_out;
         propagate_bin_currency(pools, &q.next_pool);
-        pools.insert(e.pool_id.clone(), q.next_pool.clone());
         let hop_funds = funds.map(|f| Funds {
             sender: f.sender,
             recipient: if hop + 1 == path.len() {
@@ -664,6 +663,7 @@ fn evaluate_path_in_place(
             &amount,
             hop_funds,
         )?;
+        pools.insert(e.pool_id.clone(), q.next_pool);
     }
     Ok(amount)
 }

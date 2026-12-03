@@ -33,16 +33,16 @@ pub(super) fn propagate(
     output: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<()> {
-    let owners: Vec<_> = pools
-        .values()
-        .filter(|p| {
-            p.pool_id != selected.pool_id
-                && (p.pool_id == token_in || p.pool_id == token_out)
-                && p.multi_asset
-                    .as_ref()
+    let owners: Vec<_> = [Some(token_in), (token_out != token_in).then_some(token_out)]
+        .into_iter()
+        .flatten()
+        .filter(|id| {
+            *id != selected.pool_id.as_str()
+                && pools
+                    .get(*id)
+                    .and_then(|p| p.multi_asset.as_ref())
                     .is_some_and(|s| s.managed_v2.is_some())
         })
-        .map(|p| p.pool_id.clone())
         .collect();
     if owners.is_empty() {
         return Ok(());
@@ -60,7 +60,7 @@ pub(super) fn propagate(
         return Err(err("MANAGED_V2_EXTERNAL_BPT_FUNDS_ALIAS_UNSUPPORTED"));
     }
     for id in owners {
-        let owner = pools.get_mut(&id).ok_or_else(|| err("MISSING_POOL"))?;
+        let owner = pools.get_mut(id).ok_or_else(|| err("MISSING_POOL"))?;
         let s = owner
             .multi_asset
             .as_mut()
