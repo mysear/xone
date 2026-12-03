@@ -176,7 +176,7 @@ func (s *Store) stageReorg(branch []domain.Snapshot, facts *domain.FactBatch, ma
 			}
 		} else if facts == nil {
 			p := branch[i-1].Reference.Block
-			if r.Block.Number != p.Number+1 || r.Block.ParentHash != p.Hash {
+			if !r.Block.Extends(p) {
 				return errors.New("REORG_STAGE_CONTINUITY")
 			}
 		}

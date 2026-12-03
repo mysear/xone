@@ -195,7 +195,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			if first.Number != last.Number || first.ParentHash != last.ParentHash {
 				return errors.New("FACT_REORG_ANCESTOR")
 			}
-		} else if tip.Hash != last.ParentHash || last.Number == 0 || tip.Number != last.Number-1 {
+		} else if !last.Extends(tip) {
 			return errors.New("FACT_REORG_ANCESTOR")
 		}
 	}

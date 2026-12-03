@@ -553,6 +553,10 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 			return errors.New("REORG_BEGIN_REQUIRED")
 		}
 		settlement := u.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(u.NormalizedFacts.DecoderVersion)
+		if facts := u.NormalizedFacts; facts != nil &&
+			(len(facts.RevertedBlocks) == 0 || facts.RevertedBlocks[0] != s.reorg.Reference.Block) {
+			return errors.New("REORG_COMMIT_MISMATCH")
+		}
 		if raw, closer, err := s.db.Get([]byte("online/reorg-stage")); err == nil {
 			var branch []domain.Snapshot
 			err = json.Unmarshal(raw, &branch)
@@ -571,6 +575,15 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 				}
 				if _, err = s.settlementReorgOldTips(s.reorg.Reference, branch[0].Reference.Block, u.NormalizedFacts.RevertedBlocks); err != nil {
 					return err
+				}
+			} else if facts := u.NormalizedFacts; facts != nil {
+				if len(facts.Blocks) != len(branch)-1 || !facts.RevertedBlocks[len(facts.RevertedBlocks)-1].Extends(branch[0].Reference.Block) {
+					return errors.New("REORG_STAGE_FACTS_CONFLICT")
+				}
+				for i, block := range facts.Blocks {
+					if block.Block != branch[i+1].Reference.Block {
+						return errors.New("REORG_STAGE_FACTS_CONFLICT")
+					}
 				}
 			}
 		} else if !errors.Is(err, pebble.ErrNotFound) {
