@@ -1973,8 +1973,12 @@ impl HistoryQueue {
         c: &HistoryClaim,
         first_available: u64,
         now: u64,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         let mut db = self.lock_history_operation(Some(c.lease_until_ms))?;
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         let mut state = self.state(&db)?;
         let job = self.valid(&db, &mut state, c, now)?;
         if first_available <= c.from || first_available >= c.head.slot {
@@ -2017,6 +2021,9 @@ impl HistoryQueue {
         };
         let mut batch = WriteBatch::default();
         batch.put(KEY, metadata);
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         if xone_observability::now_ms() >= c.lease_until_ms {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
@@ -2541,8 +2548,12 @@ mod state_tests {
             let now = xone_observability::now_ms();
             let old = queue.claim(now).unwrap().unwrap();
             assert_eq!((old.from, old.to), (1, 2));
-            queue.defer_retention(&old, 2, now).unwrap();
-            assert!(queue.defer_retention(&old, 2, now).is_err());
+            assert_eq!(
+                queue.defer_retention(&old, 2, now, &|| true).unwrap_err().0,
+                "HISTORY_CANCELLED"
+            );
+            queue.defer_retention(&old, 2, now, &|| false).unwrap();
+            assert!(queue.defer_retention(&old, 2, now, &|| false).is_err());
             let status = queue.status().unwrap();
             assert_eq!(status.jobs.len(), max_jobs);
             assert!(status.covered_ranges.is_empty());

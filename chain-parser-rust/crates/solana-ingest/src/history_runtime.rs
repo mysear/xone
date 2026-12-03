@@ -3890,7 +3890,7 @@ impl HistoryRuntime {
                             .commit_prepared_page_with_cancel(*page, now, &cancelled)
                             .map(Some),
                         PreparedHistoryRead::RetentionFloor(floor) => owner
-                            .defer_retention(&job, floor, now)
+                            .defer_retention(&job, floor, now, &cancelled)
                             .map(|_| None),
                     }
                 })
