@@ -48,6 +48,25 @@ pub fn evaluate_allocation_with_funds(
 ) -> Result<Allocation> {
     evaluate_allocation_context(pools, routes, activation_cost, Some(funds))
 }
+fn validate_path_tokens(state: &BTreeMap<String, Pool>, path: &PathQuote) -> Result<()> {
+    if path.edges.is_empty() || path.tokens.len() != path.edges.len() + 1 {
+        return Err(err("INVALID_ALLOCATION_PATH"));
+    }
+    for (i, edge) in path.edges.iter().enumerate() {
+        let pool = state
+            .get(&edge.pool_id)
+            .ok_or_else(|| err("MISSING_POOL"))?;
+        let from = edge.from_token.as_deref().unwrap_or(if edge.zero_for_one {
+            &pool.token0
+        } else {
+            &pool.token1
+        });
+        if path.tokens[i] != from || path.tokens[i + 1] != edge.to {
+            return Err(err("ALLOCATION_PATH_TOKEN_MISMATCH"));
+        }
+    }
+    Ok(())
+}
 fn evaluate_allocation_context(
     pools: &[Pool],
     routes: &[AllocatedRoute],
@@ -82,25 +101,10 @@ fn evaluate_allocation_context(
         .last()
         .ok_or_else(|| err("INVALID_PATH"))?;
     for route in routes {
-        if route.amount_in.0.is_zero()
-            || route.path.edges.is_empty()
-            || route.path.tokens.len() != route.path.edges.len() + 1
-        {
+        if route.amount_in.0.is_zero() {
             return Err(err("INVALID_ALLOCATION_PATH"));
         }
-        for (i, edge) in route.path.edges.iter().enumerate() {
-            let pool = state
-                .get(&edge.pool_id)
-                .ok_or_else(|| err("MISSING_POOL"))?;
-            let from = edge.from_token.as_deref().unwrap_or(if edge.zero_for_one {
-                &pool.token0
-            } else {
-                &pool.token1
-            });
-            if route.path.tokens[i] != from || route.path.tokens[i + 1] != edge.to {
-                return Err(err("ALLOCATION_PATH_TOKEN_MISMATCH"));
-            }
-        }
+        validate_path_tokens(&state, &route.path)?;
         if route.path.tokens.first() != Some(sell) || route.path.tokens.last() != Some(buy) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }

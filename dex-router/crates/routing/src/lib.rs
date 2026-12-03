@@ -376,6 +376,29 @@ fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
     })
 }
 
+pub struct ExactInSnapshot<'a> {
+    pools: &'a BTreeMap<String, Pool>,
+    blocked: BTreeMap<String, String>,
+    funds: Option<Funds<'a>>,
+}
+
+impl<'a> ExactInSnapshot<'a> {
+    pub fn new(pools: &'a BTreeMap<String, Pool>, funds: Option<Funds<'a>>) -> Result<Self> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
+        validate_exact_in_funds(has_managed_v2(pools), funds)?;
+        Ok(Self {
+            pools,
+            blocked: exact_in_unavailable(pools)?,
+            funds,
+        })
+    }
+
+    pub fn quote(&self, edges: &[Edge], input: &Amount) -> Result<Amount> {
+        replay_exact_in(self.pools, &self.blocked, edges, input, self.funds)
+            .map(|(amount, _)| amount)
+    }
+}
+
 fn validate_exact_in_funds(has_managed_v2: bool, funds: Option<Funds<'_>>) -> Result<()> {
     if let (true, Some(funds)) = (has_managed_v2, funds) {
         for address in [funds.sender, funds.recipient] {
