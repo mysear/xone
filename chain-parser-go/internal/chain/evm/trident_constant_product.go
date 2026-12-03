@@ -3,6 +3,7 @@ package evm
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -15,6 +16,7 @@ import (
 type TridentConstantProductRead struct {
 	Pool, Factory, MasterDeployer, BentoBox                 string
 	PoolCode, FactoryCode, MasterDeployerCode, BentoBoxCode string
+	TokenImplementations                                    [2]*domain.TridentContractIdentity
 	Tokens, TokenCode                                       [2]string
 	Fee                                                     uint32
 	TWAP                                                    bool
@@ -52,6 +54,12 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 			return state, errors.New("TRIDENT_CONTRACT_PROXY")
 		}
 	}
+	for i, token := range request.Tokens {
+		if err := a.verifyTridentTokenImplementation(ctx, block, anchor, token, request.TokenCode[i], request.TokenImplementations[i]); err != nil {
+			return state, err
+		}
+	}
+
 	call := func(to, signature, args string, words int) ([]byte, error) {
 		return a.stableCall(ctx, to, singletonSelector(signature)+args, anchor, words)
 	}
@@ -153,4 +161,34 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 		}
 	}
 	return state, nil
+}
+
+func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, code string, expected *domain.TridentContractIdentity) error {
+	const polygonUSDC = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"
+	const polygonUSDCProxyCode = "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba"
+	const implementationSlot = "0x44f6e2e8884cba1236b7f22f351fa5d88b17292b7e0225ca47e5ecdf6055cdd6"
+	if block.ChainKey != "evm:137" || token != polygonUSDC {
+		if expected != nil {
+			return errors.New("TRIDENT_TOKEN_PROXY_UNSUPPORTED")
+		}
+		return nil
+	}
+	if code != polygonUSDCProxyCode || expected == nil || expected.Address == token || expected.Address == domain.SingletonZeroAddress ||
+		domain.ValidateEVMIdentity(expected.Address, expected.CodeSHA256) != nil {
+		return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
+	}
+	var storage string
+	if err := a.Client.Call(ctx, "eth_getStorageAt", []any{token, implementationSlot, anchor}, &storage); err != nil {
+		return err
+	}
+	getter, err := a.stableCall(ctx, token, singletonSelector("implementation()"), anchor, 1)
+	if err != nil {
+		return err
+	}
+	want := "0x" + strings.Repeat("0", 24) + expected.Address[2:]
+	if storage != want || "0x"+hex.EncodeToString(getter) != want {
+		return errors.New("TRIDENT_TOKEN_IMPLEMENTATION_MISMATCH")
+	}
+	_, err = a.verifyCode(ctx, expected.Address, expected.CodeSHA256, anchor)
+	return err
 }

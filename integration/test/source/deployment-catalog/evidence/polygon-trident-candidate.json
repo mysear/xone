@@ -38,9 +38,17 @@
       "implementation_getter": {
         "address": "0xdd9185db084f5c4fff3b4f70e7ba62123b812226",
         "code_sha256": "70c4effdb442fd1c4fbc0c38157693206f991f43cada6eeafd52f6607e1907a3"
+      },
+      "implementation_slot": {
+        "key": "0x44f6e2e8884cba1236b7f22f351fa5d88b17292b7e0225ca47e5ecdf6055cdd6",
+        "value": "0x000000000000000000000000355b8e02e7f5301e6fac9b7cac1d6d9c86c0343f",
+        "sources": [
+          "https://polygon-bor-rpc.publicnode.com",
+          "https://polygon.gateway.tenderly.co"
+        ]
       }
     }
   ],
-  "evidence_scope": "Code digests matched on two RPC endpoints. Factory address derivation, MasterDeployer membership and pool getters observed on the primary endpoint. Proxy implementation storage, source-to-runtime comparison, and execution qualification are pending.",
+  "evidence_scope": "Code digests matched on two RPC endpoints. Factory address derivation, MasterDeployer membership and pool getters observed on the primary endpoint. The token implementation getter and storage slot conflict at this block; fixture is ineligible until the conflicting state evidence is resolved.",
   "code_digest_witness": "https://polygon.gateway.tenderly.co"
 }

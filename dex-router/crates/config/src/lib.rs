@@ -442,6 +442,7 @@ config_struct!(TridentConfig {
     factory: xone_domain::trident::ContractIdentity,
     master_deployer: xone_domain::trident::ContractIdentity,
     bento_box: xone_domain::trident::ContractIdentity,
+    token_implementations: Option<[Option<xone_domain::trident::ContractIdentity>; 2]>,
     expected_token_code_sha256: [String; 2],
     token_policy: String,
     twap: bool,

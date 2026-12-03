@@ -6,13 +6,14 @@ import (
 )
 
 type TridentConfig struct {
-	ExpectedPoolCodeSHA256  string                         `json:"expected_pool_code_sha256"`
-	Factory                 domain.TridentContractIdentity `json:"factory"`
-	MasterDeployer          domain.TridentContractIdentity `json:"master_deployer"`
-	BentoBox                domain.TridentContractIdentity `json:"bento_box"`
-	ExpectedTokenCodeSHA256 []string                       `json:"expected_token_code_sha256"`
-	TokenPolicy             string                         `json:"token_policy"`
-	TWAP                    *bool                          `json:"twap"`
+	ExpectedPoolCodeSHA256  string                            `json:"expected_pool_code_sha256"`
+	Factory                 domain.TridentContractIdentity    `json:"factory"`
+	MasterDeployer          domain.TridentContractIdentity    `json:"master_deployer"`
+	BentoBox                domain.TridentContractIdentity    `json:"bento_box"`
+	TokenImplementations    []*domain.TridentContractIdentity `json:"token_implementations,omitempty"`
+	ExpectedTokenCodeSHA256 []string                          `json:"expected_token_code_sha256"`
+	TokenPolicy             string                            `json:"token_policy"`
+	TWAP                    *bool                             `json:"twap"`
 }
 
 func (p PoolConfig) validateTrident(chain string) bool {
@@ -24,6 +25,21 @@ func (p PoolConfig) validateTrident(chain string) bool {
 		p.RaydiumCLMM != nil || p.OrcaWhirlpool != nil || p.RaydiumCPMM != nil || p.SingletonCL != nil || p.Stable != nil || p.V2 != nil || p.V3 != nil {
 		return false
 	}
+	if len(v.TokenImplementations) != 0 && len(v.TokenImplementations) != 2 {
+		return false
+	}
+	for i, mint := range [2]string{p.Token0, p.Token1} {
+		var implementation *domain.TridentContractIdentity
+		if len(v.TokenImplementations) == 2 {
+			implementation = v.TokenImplementations[i]
+		}
+		proxy := chain == "evm:137" && mint == "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"
+		if proxy != (implementation != nil) || implementation != nil && (implementation.Address == mint || implementation.Address == domain.SingletonZeroAddress ||
+			domain.ValidateEVMIdentity(implementation.Address, implementation.CodeSHA256) != nil) {
+			return false
+		}
+	}
+
 	seen := make(map[string]bool)
 	for _, identity := range []domain.TridentContractIdentity{v.Factory, v.MasterDeployer, v.BentoBox,
 		{Address: p.ID, CodeSHA256: v.ExpectedPoolCodeSHA256}, {Address: p.Token0, CodeSHA256: v.ExpectedTokenCodeSHA256[0]},
