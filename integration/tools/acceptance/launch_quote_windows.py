@@ -61,6 +61,19 @@ def window_coverage(report, chain):
             raise ValueError('expected one live quote bank matching the archived Bank')
         report = {'live_router_quotes': report['live_router_quotes']}
     elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:
+        if 'consecutive_windows' in report:
+            windows = report['consecutive_windows']
+            heights = [window['snapshot_ref']['block']['number_or_slot'] for window in windows]
+            if (not 2 <= len(heights) <= 4 or heights != list(range(heights[0], heights[0] + len(heights)))
+                    or windows[-1]['snapshot_ref'] != report['snapshot_ref']):
+                raise ValueError('pinned quotes do not cover consecutive verified blocks')
+            rows = []
+            for index, window in enumerate(windows):
+                batch = window_coverage(dict(window, pool_id=report['pool_id']), chain)
+                for row in batch:
+                    row['report_location'] = f"consecutive_windows/{index}/{row['report_location']}"
+                rows.extend(batch)
+            return rows
         reference = report['snapshot_ref']
         if not report['quotes'] or any(quote['snapshotRef'] != reference for quote in report['quotes']):
             raise ValueError('pinned quotes do not match the verified snapshot')
@@ -170,6 +183,7 @@ def main():
                            '--go-binary', str(args.evm_parser.resolve()),
                            '--replay-binary', str(args.evm_window_replay.resolve()),
                            '--quote-binary', str(args.router.resolve()),
+                           '--quote-blocks', '2',
                            '--capture-directory', str(directory / case)]
                 if protocol in V3_PROBE_PROTOCOLS:
                     command.append('--require-dual-quoter')

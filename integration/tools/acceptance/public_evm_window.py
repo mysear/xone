@@ -616,6 +616,27 @@ def capture_v3_quoter(target, block, endpoint, *, bind_pool=False):
     return capture_quote_observations(endpoint, lambda read: v3_quote_amounts(target, block, read, bind_pool=bind_pool))
 
 
+def capture_window_quote_batch(target, reference, quotes, primary, sources):
+    protocol = target['public_pool_probe']['protocol']
+    block = reference['block']
+    evidence = dict(snapshot_ref=reference, quotes=quotes)
+    if sources is not None:
+        require(valid_quoter_sources(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
+
+        def capture_quotes(url):
+            if protocol in OP_STACK_V2_PROBE_CHAINS:
+                return capture_quote_observations(url, lambda read: op_stack_v2_quote_amounts(
+                    target, block, quotes, read))
+            return capture_v3_quoter(target, block, url, bind_pool=True)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            evidence['quoter_observations'] = dict(zip(sources, workers.map(capture_quotes, sources)))
+        evidence['quoter_rpc_urls'] = sources
+    elif protocol in V3_PROBE_PROTOCOLS:
+        evidence['quoter_observations'] = capture_v3_quoter(target, block, primary)
+    return evidence
+
+
 def replay_v3_quoter(target, block, observations, *, bind_pool=False):
     count = 8 if bind_pool or target['public_pool_probe']['protocol'] == 'pancake-v3' else 7
     return replay_quote_observations(observations, count, lambda read: v3_quote_amounts(
@@ -748,13 +769,15 @@ def replay_op_stack_v2_router(binary, target, config, online):
     return dict(blocks=len(records), quotes=total)
 
 
-def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None):
+def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None,
+            quote_blocks=1):
     chain, = config['chains']
     witness = state_witness(chain)
     path = f"/internal/chains/{chain['key']}"
     first = None
     current = None
     checked_sequence = 0
+    quote_batches = {}
     with owner_process(binary, config, directory) as (process, read, log), ExitStack() as stack:
         router = start_quote_router(stack, quote_binary, config) if quote_binary is not None else None
         archive = Path(config['state']['path']) / 'raw-evidence' / chain['key'].replace(':', '-')
@@ -786,6 +809,12 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                     f"journal_seq={actual['journal_seq']} {parser_log_tail(log)}"
                 )
             last_sequence = current['reference']['journal_seq']
+            if router is not None and quote_blocks > 1 and last_sequence not in quote_batches:
+                batch = observe_quotes(target, current, *router)
+                if batch is not None:
+                    quote_batches[last_sequence] = batch
+                    quote_batches = {seq: quotes for seq, quotes in quote_batches.items()
+                                     if seq > last_sequence - quote_blocks}
             if require_swaps:
                 last_sequence = min(last_sequence, MAX_SWAP_WINDOW_BLOCKS + 1)
             if last_sequence > max(minimum, checked_sequence):
@@ -805,7 +834,13 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
                             for block in (record.get('normalized_facts') or {}).get('blocks', [])):
                         quotes = None
                         if router is not None:
-                            quotes = observe_quotes(target, record, *router)
+                            if quote_blocks > 1:
+                                sequences = range(sequence - quote_blocks + 1, sequence + 1)
+                                if any(seq not in quote_batches for seq in sequences):
+                                    break
+                                quotes = [quote_batches[seq] for seq in sequences]
+                            else:
+                                quotes = observe_quotes(target, record, *router)
                             if quotes is None:
                                 break
                         return first, end, prefix, first_check, successor, quotes
@@ -1153,6 +1188,23 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
     if 'swap_witness' in online:
         require(result.get('history'), 'PUBLIC_WINDOW_HISTORY_EVIDENCE_REQUIRED')
         result['swap_witness'] = online['swap_witness']
+    verify_window_quotes(chain, online, result)
+    if 'quote_windows' in online:
+        windows = online['quote_windows']
+        require(isinstance(windows, list) and 2 <= len(windows) <= min(4, len(online['records'])),
+                'PUBLIC_WINDOW_CONSECUTIVE_QUOTE_COUNT')
+        checks = []
+        for record, window in zip(online['records'][-len(windows):], windows):
+            require(window['snapshot_ref'] == record['reference'], 'PUBLIC_WINDOW_QUOTE_SNAPSHOT')
+            evidence = {}
+            verify_window_quotes(chain, dict(window, records=[record]), evidence)
+            require(len(evidence.get('quote_checks', [])) == 4, 'PUBLIC_WINDOW_QUOTE_COVERAGE')
+            checks.append(dict(evidence, snapshot_ref=window['snapshot_ref']))
+        result['consecutive_quote_checks'] = checks
+    return result
+
+
+def verify_window_quotes(chain, online, result):
     if 'quotes' in online:
         pool, = chain['pools']
         probe = dict(pool, pool=pool['id'])
@@ -1201,7 +1253,6 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
                  sell_token=request['sellToken'], buy_token=request['buyToken'])
             for request, quote in zip(quote_requests(target, exact_out=exact_out), quotes)
         ]
-    return result
 
 
 def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia=None, quote_binary=None):
@@ -1354,6 +1405,8 @@ def main(argv=None):
                         help='use two HTTPS sources for the selected pool\'s original contract quotes')
     parser.add_argument('--require-dual-quoter', action='store_true',
                         help='check the original contract quotes on both configured RPC sources')
+    parser.add_argument('--quote-blocks', type=int, choices=range(1, 5), default=1,
+                        help='number of consecutive blocks with full Router quotes')
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
@@ -1369,6 +1422,8 @@ def main(argv=None):
         target = dict(target, public_pool_probe=alternative)
     quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
     op_stack = OP_STACK_V2_PROBE_CHAINS.get(quote_scope[1]) == quote_scope[0]
+    if args.quote_blocks > 1 and (args.quote_binary is None or args.replay_directory is not None):
+        parser.error('--quote-blocks requires a live quote capture')
     if args.quote_binary is not None and (args.replay_directory is not None and not op_stack or
             quote_scope not in SWAP_WITNESSES and
             not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
@@ -1444,6 +1499,8 @@ def main(argv=None):
         with workspace as tmp:
             directory = Path(tmp)
             capture_options = {} if args.quote_binary is None else {'quote_binary': args.quote_binary.resolve()}
+            if args.quote_blocks > 1:
+                capture_options['quote_blocks'] = args.quote_blocks
             first, last, records, first_check, successor, quotes = capture(
                 args.go_binary.resolve(), config, target, directory, args.commits, args.window_timeout,
                 args.require_swaps, **capture_options)
@@ -1451,27 +1508,18 @@ def main(argv=None):
             last_check = check_window_pool(target, witness, last, config['startup']['max_baseline_age_ms'])
             online = dict(first=first, last=last, records=records, pool_checks=[first_check, last_check])
             if quotes is not None:
-                online['quotes'] = quotes
                 protocol = chain['pools'][0]['protocol']
+                sources = None
                 if (protocol == 'pancake-v3' or protocol in OP_STACK_V2_PROBE_CHAINS
                         or args.quoter_rpc_urls is not None or args.require_dual_quoter):
-                    block = last['reference']['block']
                     sources = args.quoter_rpc_urls or chain['rpc_urls']
-                    require(valid_quoter_sources(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
-                    if protocol in OP_STACK_V2_PROBE_CHAINS:
-                        def capture_quotes(url):
-                            return capture_quote_observations(url, lambda read: op_stack_v2_quote_amounts(
-                                target, block, quotes, read))
-                    else:
-                        def capture_quotes(url):
-                            return capture_v3_quoter(target, block, url, bind_pool=True)
-                    with ThreadPoolExecutor(max_workers=2) as workers:
-                        observations = workers.map(capture_quotes, sources)
-                        online['quoter_observations'] = dict(zip(sources, observations))
-                    online['quoter_rpc_urls'] = sources
-                elif protocol in V3_PROBE_PROTOCOLS:
-                    online['quoter_observations'] = capture_v3_quoter(
-                        target, last['reference']['block'], last_check['rpc'])
+                batches = [quotes] if args.quote_blocks == 1 else quotes
+                evidence = [capture_window_quote_batch(
+                    target, record['reference'], batch, last_check['rpc'], sources)
+                    for record, batch in zip(records[-len(batches):], batches)]
+                online.update({key: value for key, value in evidence[-1].items() if key != 'snapshot_ref'})
+                if args.quote_blocks > 1:
+                    online['quote_windows'] = evidence
             if 'rpc_records' in first_check or 'rpc_records' in last_check:
                 first_records, last_records = first_check.pop('rpc_records'), last_check.pop('rpc_records')
                 verify_pool_witness(target, chain, first_check, first_records)
@@ -1492,12 +1540,18 @@ def main(argv=None):
                         json.dump(online, output)
             result = replay_report(args.replay_binary.resolve(), directory, config, chain, online, ancestry=ancestry)
             if retained is not None and 'quotes' in online:
+                verified = {
+                    'snapshot_ref': online['records'][-1]['reference'],
+                    'pool_id': chain['pools'][0]['id'],
+                    'quotes': online['quotes'],
+                }
+                if 'quote_windows' in online:
+                    verified['consecutive_windows'] = [
+                        dict(snapshot_ref=batch['snapshot_ref'], quotes=batch['quotes'])
+                        for batch in online['quote_windows']
+                    ]
                 with (directory / 'verified-quotes.json').open('x', encoding='utf-8') as output:
-                    json.dump({
-                        'snapshot_ref': online['records'][-1]['reference'],
-                        'pool_id': chain['pools'][0]['id'],
-                        'quotes': online['quotes'],
-                    }, output)
+                    json.dump(verified, output)
             print(json.dumps(result), flush=True)
     except (KeyError, TypeError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'{args.chain} public EVM window FAILED {error}', file=sys.stderr, flush=True)
