@@ -460,6 +460,8 @@ def read_replay_json(command, stage, maximum, timeout_seconds=45):
                                        timeout=timeout_seconds, check=False)
         except subprocess.TimeoutExpired as error:
             raise VerificationError(f'{stage}-timeout') from error
+        except OSError as error:
+            raise VerificationError(f'{stage}-launch') from error
         if completed.returncode != 0:
             diagnostics.seek(0)
             code = diagnostics.read(128).strip()
@@ -469,7 +471,10 @@ def read_replay_json(command, stage, maximum, timeout_seconds=45):
         output.seek(0)
         raw = output.read(maximum + 1)
         require(len(raw) <= maximum, f'{stage}-output-limit')
-    report = json.loads(raw)
+    try:
+        report = json.loads(raw)
+    except (UnicodeError, ValueError) as error:
+        raise VerificationError(f'{stage}-output-json') from error
     require(isinstance(report, dict), f'{stage}-output-shape')
     return report
 
