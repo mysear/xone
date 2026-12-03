@@ -301,7 +301,7 @@ impl Solver<'_, '_, '_> {
 
     /// For a given subset and cumulative target, only the smallest input
     /// can improve a completion when the independent paths settle exactly.
-    fn independent_grid(&mut self, splits: usize) -> Result<()> {
+    fn independent_grid(&mut self, splits: usize) -> Result<bool> {
         #[derive(Clone)]
         struct Cell {
             input: BigUint,
@@ -324,8 +324,9 @@ impl Solver<'_, '_, '_> {
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<Amount>>::new();
         let mut best_mask: Option<usize> = None;
+        let mut needs_ordered_replay = false;
         let refinement = (|| {
-            for mask in 0..count {
+            'states: for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
                     continue;
                 }
@@ -369,10 +370,14 @@ impl Solver<'_, '_, '_> {
                                     }
                                     self.evaluations += 1;
                                     let target = Amount::checked(target)?;
-                                    let quote = snapshot
-                                        .quote(&path.edges, &target)
-                                        .ok()
-                                        .filter(|quote| quote.amount_out == target);
+                                    let quote = snapshot.quote(&path.edges, &target).ok();
+                                    if quote.as_ref().is_some_and(|quote| quote.amount_out > target) {
+                                        // Gross output is a tie-breaker and has a width limit.
+                                        // One minimum-input cell cannot represent both constraints.
+                                        needs_ordered_replay = true;
+                                        break 'states;
+                                    }
+                                    let quote = quote.filter(|quote| quote.amount_out == target);
                                     entry.insert(quote.map(|quote| quote.amount_in))
                                 }
                             };
@@ -452,7 +457,7 @@ impl Solver<'_, '_, '_> {
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
         }
-        Ok(())
+        Ok(!needs_ordered_replay)
     }
 
     fn enumerate(
@@ -851,7 +856,10 @@ fn optimize_inner<'a>(
         }
         if solver.supports_independent_grid() {
             used_independent_grid = true;
-            return solver.independent_grid(splits);
+            if solver.independent_grid(splits)? {
+                return Ok(());
+            }
+            used_independent_grid = false;
         }
         let mut seeds = BTreeSet::new();
         if splits >= 3 && count > limits.max_evaluations {
