@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V23";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V24";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1260,10 +1260,13 @@ fn search_candidates_inner(
         |candidate| &candidate.edges,
         |candidate| fundable(candidate).then(|| candidate.output_target()),
     );
-    if let Some(full) = &fallback {
-        if let Some(index) = candidates.iter().position(|candidate| candidate.edges == full.edges) {
-            candidates.remove(index);
-        }
+    let fallback_rank = fallback.as_ref().and_then(|full| {
+        candidates
+            .iter()
+            .position(|candidate| candidate.edges == full.edges)
+    });
+    if let Some(rank) = fallback_rank {
+        candidates.remove(rank);
     }
     let remaining = budget.max_candidates - usize::from(fallback.is_some());
     if candidates.len() > remaining {
@@ -1287,7 +1290,8 @@ fn search_candidates_inner(
     }
     candidates.truncate(remaining);
     if let Some(full) = fallback {
-        candidates.push(full);
+        let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));
+        candidates.insert(rank, full);
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {

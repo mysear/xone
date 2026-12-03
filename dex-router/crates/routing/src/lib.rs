@@ -398,7 +398,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V16";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V17";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
@@ -1677,13 +1677,13 @@ fn search_candidates_inner(
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
         // proven full-order fallback solely because of those probe rates.
-        let fallback = found
+        let fallback_rank = found
             .iter()
             .enumerate()
             .filter(|(_, p)| p.0.amount_in == *input)
             .max_by(|(_, a), (_, b)| a.0.amount_out.cmp(&b.0.amount_out))
             .map(|(index, _)| index);
-        let fallback = fallback.map(|index| found.remove(index));
+        let fallback = fallback_rank.map(|index| (index, found.remove(index)));
         let remaining = budget.max_candidates - usize::from(fallback.is_some());
         if split_parts > 1
             && (fallback.is_none() || refinement.is_none_or(|limits| Instant::now() < limits.cutoff))
@@ -1702,8 +1702,8 @@ fn search_candidates_inner(
             )?;
         }
         found.truncate(remaining);
-        if let Some(path) = fallback {
-            found.push(path);
+        if let Some((rank, path)) = fallback {
+            found.insert(rank.min(found.len()), path);
         }
         exhausted = true;
     }
