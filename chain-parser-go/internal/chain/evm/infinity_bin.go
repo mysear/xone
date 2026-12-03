@@ -259,34 +259,41 @@ func (a *Adapter) readInfinityBin(ctx context.Context, p config.PoolConfig, anch
 			}
 		}
 	}
-	for i, bid := range binIDs {
+	readBin := func(bid uint32) (domain.InfinityBinEntry, error) {
 		bin, e := call(v.Manager, singletonSelector("getBin(bytes32,uint24)")+id+word(uint64(bid)), 4)
 		if e != nil {
-			return domain.Pool{}, e
+			return domain.InfinityBinEntry{}, e
 		}
 		r0, e := wordUint(bin[:32], 128)
 		if e != nil {
-			return domain.Pool{}, e
+			return domain.InfinityBinEntry{}, e
 		}
 		r1, e := wordUint(bin[32:64], 128)
 		if e != nil {
-			return domain.Pool{}, e
+			return domain.InfinityBinEntry{}, e
 		}
 		shares, e := wordUint(bin[96:128], 256)
 		if e != nil {
-			return domain.Pool{}, e
+			return domain.InfinityBinEntry{}, e
 		}
 		packedReserve, e := ext(singletonMappingSlot(new(big.Int).SetUint64(uint64(bid)).FillBytes(make([]byte, 32)), singletonSlotOffset(base, 1)))
 		if e != nil {
-			return domain.Pool{}, e
+			return domain.InfinityBinEntry{}, e
 		}
 		want := new(big.Int).Or(new(big.Int).Set(r0), new(big.Int).Lsh(new(big.Int).Set(r1), 128))
 		storedShares, e := ext(singletonMappingSlot(new(big.Int).SetUint64(uint64(bid)).FillBytes(make([]byte, 32)), singletonSlotOffset(base, 2)))
 		if e != nil {
-			return domain.Pool{}, e
+			return domain.InfinityBinEntry{}, e
 		}
 		if packedReserve.Cmp(want) != 0 || storedShares.Cmp(shares) != 0 {
-			return fail("INFINITY_BIN_BIN_STORAGE_MISMATCH")
+			return domain.InfinityBinEntry{}, errors.New("INFINITY_BIN_BIN_STORAGE_MISMATCH")
+		}
+		return domain.InfinityBinEntry{ID: bid, Reserve0: domain.Amount(r0.String()), Reserve1: domain.Amount(r1.String()), TotalShares: domain.Amount(shares.String())}, nil
+	}
+	for i, bid := range binIDs {
+		bin, e := readBin(bid)
+		if e != nil {
+			return domain.Pool{}, e
 		}
 		for _, left := range []bool{true, false} {
 			direction := uint64(0)
@@ -308,7 +315,7 @@ func (a *Adapter) readInfinityBin(ctx context.Context, p config.PoolConfig, anch
 				return fail("INFINITY_BIN_TREE_GETTER_MISMATCH")
 			}
 		}
-		s.Bins = append(s.Bins, domain.InfinityBinEntry{ID: bid, Reserve0: domain.Amount(r0.String()), Reserve1: domain.Amount(r1.String()), TotalShares: domain.Amount(shares.String())})
+		s.Bins = append(s.Bins, bin)
 	}
 	// Native burn removes membership at the locked minimum share while leaving
 	// active ID and rounding dust. Read that first bin separately from the tree.
@@ -317,39 +324,15 @@ func (a *Adapter) readInfinityBin(ctx context.Context, p config.PoolConfig, anch
 		found = found || bid == s.ActiveID
 	}
 	if !found {
-		bin, e := call(v.Manager, singletonSelector("getBin(bytes32,uint24)")+id+word(uint64(s.ActiveID)), 4)
+		bin, e := readBin(s.ActiveID)
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		r0, e := wordUint(bin[:32], 128)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		r1, e := wordUint(bin[32:64], 128)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		shares, e := wordUint(bin[96:128], 256)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		if shares.Sign() != 0 || r0.Sign() != 0 || r1.Sign() != 0 {
-			if shares.Cmp(big.NewInt(1000)) != 0 {
+		if bin.TotalShares != "0" || bin.Reserve0 != "0" || bin.Reserve1 != "0" {
+			if bin.TotalShares != "1000" {
 				return fail("INFINITY_BIN_DETACHED_SHARES")
 			}
-			stored, e := ext(singletonMappingSlot(new(big.Int).SetUint64(uint64(s.ActiveID)).FillBytes(make([]byte, 32)), singletonSlotOffset(base, 1)))
-			if e != nil {
-				return domain.Pool{}, e
-			}
-			want := new(big.Int).Or(new(big.Int).Set(r0), new(big.Int).Lsh(new(big.Int).Set(r1), 128))
-			storedShare, e := ext(singletonMappingSlot(new(big.Int).SetUint64(uint64(s.ActiveID)).FillBytes(make([]byte, 32)), singletonSlotOffset(base, 2)))
-			if e != nil {
-				return domain.Pool{}, e
-			}
-			if stored.Cmp(want) != 0 || storedShare.Cmp(shares) != 0 {
-				return fail("INFINITY_BIN_BIN_STORAGE_MISMATCH")
-			}
-			s.DetachedActive = &domain.InfinityBinEntry{ID: s.ActiveID, Reserve0: domain.Amount(r0.String()), Reserve1: domain.Amount(r1.String()), TotalShares: domain.Amount(shares.String())}
+			s.DetachedActive = &bin
 		}
 	}
 	profile, _ := domain.Protocol(p.Protocol)
