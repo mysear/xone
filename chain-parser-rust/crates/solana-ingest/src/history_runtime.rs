@@ -2482,7 +2482,10 @@ impl HistoryRuntime {
                 )
                 .await
                 .map(HistoryRead::RetentionFloor)
-                .map_err(|_| cause)
+                .map_err(|error| match error.0.as_str() {
+                    "HISTORY_RESPONSE_BUDGET" | "HISTORY_SOURCE_DEADLINE" => error,
+                    _ => cause,
+                })
             }
             Err(cause) => Err(cause),
         }
