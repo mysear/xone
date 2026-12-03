@@ -241,6 +241,9 @@ def main():
                  'solana-source', 'router-replay', 'router-config', 'solana-requests'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--solana-witness', required=True)
+    parser.add_argument('--additional-solana-window', nargs=3, type=Path, action='append', default=[],
+                        metavar=('SOURCE', 'ROUTER_CONFIG', 'REQUESTS'),
+                        help='capture another Solana scope and merge its verified quote coverage')
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--solana-capture-timeout', type=int, default=300)
     parser.add_argument('--slipstream-static-case', type=Path,
@@ -339,17 +342,21 @@ def main():
                                        chain='evm:8453', required_profile='aerodrome-slipstream', slipstream_bound=True)
         outcomes.append(outcome)
         observations.extend(rows)
-    command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
-               '--parser', str(args.solana_parser.resolve()), '--auditor', str(args.solana_auditor.resolve()),
-               '--source', str(args.solana_source.resolve()), '--witness-endpoint', args.solana_witness,
-               '--router-replay', str(args.router_replay.resolve()), '--router-config', str(args.router_config.resolve()),
-               '--quote-requests', str(args.solana_requests.resolve()), '--live-router', str(args.router.resolve()),
-               '--witness-transaction-metadata',
-               '--output', str(directory / 'solana'), '--timeout', str(args.solana_capture_timeout)]
-    outcome, rows = execute_window('solana', command, directory, 'evidence.json', args.case_timeout,
-                                   chain='solana:mainnet-beta')
-    outcomes.append(outcome)
-    observations.extend(rows)
+    solana_windows = [(args.solana_source, args.router_config, args.solana_requests),
+                      *args.additional_solana_window]
+    for index, (source, router_config, requests) in enumerate(solana_windows):
+        case = 'solana' if index == 0 else f'solana-{index + 1}'
+        command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
+                   '--parser', str(args.solana_parser.resolve()), '--auditor', str(args.solana_auditor.resolve()),
+                   '--source', str(source.resolve()), '--witness-endpoint', args.solana_witness,
+                   '--router-replay', str(args.router_replay.resolve()), '--router-config', str(router_config.resolve()),
+                   '--quote-requests', str(requests.resolve()), '--live-router', str(args.router.resolve()),
+                   '--witness-transaction-metadata',
+                   '--output', str(directory / case), '--timeout', str(args.solana_capture_timeout)]
+        outcome, rows = execute_window(case, command, directory, 'evidence.json', args.case_timeout,
+                                       chain='solana:mainnet-beta')
+        outcomes.append(outcome)
+        observations.extend(rows)
     result = summarize(targets, observations)
     result['windows'] = outcomes
     evidence_index = directory / 'quote-coverage.jsonl'
