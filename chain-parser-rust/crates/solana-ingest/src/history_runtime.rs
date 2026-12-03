@@ -1259,7 +1259,7 @@ fn validate_page_evidence_with_cancel(
     } else if parent < p.from && !blocks.is_empty() {
         return Err(err("HISTORY_ENUMERATION_HEAD_PARENT"));
     }
-    let right = if parent > p.to {
+    let mut right = if parent > p.to {
         let slot = successor_slot.ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
         let (hash, parent, previous, height) = if slot == p.head.slot {
             (
@@ -1324,16 +1324,30 @@ fn validate_page_evidence_with_cancel(
         previous = Some(b);
     }
     verify_block_height(&mut last_height, p.produced.len(), right.successor_height)?;
-    let left = p
-        .produced
-        .first()
-        .map(|first| {
-            let mut edge = HistoryEdge::from_block(first);
-            let ((_, height), _) = &blocks[&first.slot];
-            edge.successor_height = *height;
-            edge
-        })
-        .unwrap_or_else(|| right.clone());
+    // Verified parent links count produced blocks even when individual
+    // getBlock responses omit their height. Retain both derived boundaries
+    // so adjacent pages compare the same heights at their shared edge.
+    let first_height = if let Some((index, height)) = last_height {
+        right.successor_height = Some(
+            height
+                .checked_add((p.produced.len() - index) as u64)
+                .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?,
+        );
+        Some(
+            height
+                .checked_sub(index as u64)
+                .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?,
+        )
+    } else {
+        None
+    };
+    let left = if let Some(first) = p.produced.first() {
+        let mut edge = HistoryEdge::from_block(first);
+        edge.successor_height = first_height;
+        edge
+    } else {
+        right.clone()
+    };
     let head = VerifiedHistoryHead {
         parent,
         height: head_time_and_height.and_then(|facts| facts.1),
