@@ -692,6 +692,14 @@ struct PathPrefix {
     score: Option<PrefixScore>,
 }
 
+fn can_finish_prefix_as_native_pair(edges: &[Edge]) -> bool {
+    edges.last().is_some_and(|edge| {
+        edge.from_token.is_none()
+            && !edge.orca_two_hop
+            && xone_domain::orca::supports_swap_profile(&edge.protocol)
+    }) && !edges.len().checked_sub(2).is_some_and(|i| edges[i].orca_two_hop)
+}
+
 #[derive(Default)]
 struct PrefixScore {
     rate: Option<(Amount, Amount)>,
@@ -1646,9 +1654,9 @@ fn search_candidates_inner(
                         prefix_budget_exhausted |= score.limited;
                         // The next edge can settle an Orca intermediate token
                         // vault-to-vault even when the standalone prefix fails.
-                        let can_start_native_two_hop = e.from_token.is_none()
-                            && xone_domain::orca::supports_swap_profile(&e.protocol)
-                            && !next.len().checked_sub(2).is_some_and(|i| next[i].orca_two_hop);
+                        let can_start_native_two_hop = can_finish_prefix_as_native_pair(&next)
+                            && (next.len() + 1 < budget.max_hops
+                                || graph.edges_between(&e.to, buy).next().is_some());
                         if score.rate.is_none() && !score.limited && !can_start_native_two_hop {
                             continue;
                         }
@@ -1720,8 +1728,29 @@ fn search_candidates_inner(
                         })
                         .max()
                         .map(|(_, std::cmp::Reverse(index))| index);
+                    let mut kept_full_order = full_order_index;
                     if let Some(index) = full_order_index.filter(|&index| index >= label_limit) {
                         scored.swap(label_limit - 1, index);
+                        kept_full_order = Some(label_limit - 1);
+                    }
+                    // A standalone rate cannot rank an unpriced prefix that
+                    // can settle through a native pair on the next hop.
+                    let needs_native_pair = |index: usize| {
+                        let (prefix, rate, _) = &scored[index];
+                        rate.is_none()
+                            && can_finish_prefix_as_native_pair(&prefix.edges)
+                            && (prefix.edges.len() + 1 < budget.max_hops
+                                || graph.edges_between(&token, buy).next().is_some())
+                    };
+                    if !(0..label_limit).any(needs_native_pair) {
+                        if let Some(native) = (label_limit..scored.len()).find(|&i| needs_native_pair(i)) {
+                            let replace = (0..label_limit)
+                                .rev()
+                                .find(|&index| Some(index) != kept_full_order);
+                            if let Some(index) = replace {
+                                scored.swap(index, native);
+                            }
+                        }
                     }
                 }
                 queue.extend(
