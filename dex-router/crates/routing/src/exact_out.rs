@@ -800,6 +800,8 @@ fn search_candidates(
     };
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
+    let mut intermediate_probes = 0;
+    let mut intermediate_budget_hit = false;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         execution.check_budget()?;
         for (from, edge) in incoming.get(&token).into_iter().flatten() {
@@ -842,13 +844,45 @@ fn search_candidates(
                 evaluations += 1;
                 let full = probe_path(&next_edges, output);
                 let stop_after_full = from == sell && cutoff_reached(full.as_ref());
-                let proposed = if &probe == output || stop_after_full {
-                    full.clone()
+                let split = if &probe == output || stop_after_full {
+                    None
                 } else {
                     execution.check_budget()?;
                     evaluations += 1;
                     probe_path(&next_edges, &probe)
                 };
+                let mut proposed = full
+                    .iter()
+                    .chain(split.iter())
+                    .min_by(|a, b| compare_input_rates(a, b))
+                    .cloned();
+                // A small target can round to zero while the complete order
+                // exceeds liquidity. Try distinct interior split targets.
+                if proposed.is_none() {
+                    let mut previous = probe.clone();
+                    for part in 2..budget.split_parts {
+                        let target = Amount(&output.0 * part / budget.split_parts);
+                        if target <= previous || &target >= output {
+                            continue;
+                        }
+                        if intermediate_probes >= budget.max_expansions {
+                            intermediate_budget_hit = true;
+                            break;
+                        }
+                        execution.check_budget()?;
+                        if cutoff_reached(fallback.as_ref()) {
+                            refinement_deadline_hit = true;
+                            break 'search;
+                        }
+                        intermediate_probes += 1;
+                        evaluations += 1;
+                        proposed = probe_path(&next_edges, &target);
+                        if proposed.is_some() {
+                            break;
+                        }
+                        previous = target;
+                    }
+                }
                 if from == sell {
                     // Reserve a candidate slot only for a full order the caller
                     // can fund. Its split-size probe can still compete below.
@@ -862,14 +896,14 @@ fn search_candidates(
                             fallback = Some(q.clone());
                         }
                     }
-                    if let Some(candidate) = proposed.or(full) {
+                    if let Some(candidate) = proposed {
                         candidates.push(candidate);
                     }
                     if stop_after_full {
                         refinement_deadline_hit = true;
                         break 'search;
                     }
-                } else if let Some(label) = proposed.or_else(|| full.clone()) {
+                } else if let Some(label) = proposed {
                     if let Some(full) = full {
                         if full_order_suffixes
                             .get(from)
@@ -943,7 +977,10 @@ fn search_candidates(
     Ok(ExactOutSearchResult {
         candidates,
         excluded_pools: excluded,
-        budget_exhausted: exhausted || dropped_labels > 0 || refinement_deadline_hit,
+        budget_exhausted: exhausted
+            || intermediate_budget_hit
+            || dropped_labels > 0
+            || refinement_deadline_hit,
         refinement_deadline_hit,
         expansions,
         evaluations,
