@@ -1004,6 +1004,18 @@ fn search_candidates_inner(
             if tokens.contains(from) || edges.iter().any(|e| e.pool_id == edge.pool_id) {
                 continue;
             }
+            let can_pair = can_pair && edges.first().is_some_and(|next| {
+                state.get(&next.pool_id).is_some_and(|second| {
+                    xone_protocol_math::orca_two_hop::validate_pair(
+                        (pool, edge.zero_for_one),
+                        (second, next.zero_for_one),
+                    )
+                    .is_ok()
+                })
+            });
+            if requires_native_pair && !can_pair {
+                continue;
+            }
             if let Some(limit) = execution.max_pools_per_hop {
                 if from != sell {
                     // Preserve one continuation when terminal pools can only

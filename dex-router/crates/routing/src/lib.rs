@@ -1483,6 +1483,13 @@ fn search_candidates_inner(
                 if used || !can_pair_orca(&next[first], &next[first + 1]) {
                     return None;
                 }
+                let first_edge = &next[first];
+                let first_pool = base.get(&first_edge.pool_id)?;
+                xone_protocol_math::orca_two_hop::validate_pair(
+                    (first_pool, first_edge.zero_for_one),
+                    (pool, e.zero_for_one),
+                )
+                .ok()?;
                 let mut paired = next.clone();
                 paired[first].orca_two_hop = true;
                 Some(paired)

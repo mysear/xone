@@ -14,6 +14,11 @@ pub struct TwoHopSwap {
     pub intermediate_fee: u64,
 }
 
+/// Check the amount-independent requirements of the native instruction.
+pub fn validate_pair(first: (&Pool, bool), second: (&Pool, bool)) -> Result<()> {
+    Pair::new(first, second).map(|_| ())
+}
+
 /// Quotes the original vault-to-vault instruction. Each hop is required to
 /// consume its complete input, as in the router's other atomic swap paths.
 pub fn quote_exact_in(
