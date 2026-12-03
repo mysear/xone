@@ -266,18 +266,12 @@ fn calculate_inner(
                     .iter()
                     .flat_map(|route| route.path.edges.iter().map(|edge| edge.pool_id.as_str())),
             )?;
-            let response = json!({
+            let mut response = json!({
                 "kind": "EXACT_IN", "protocolViewIds": bindings, "sellAmount": sell,
-                "sellToken": endpoints.0, "buyToken": endpoints.1,
                 "consumedIn": allocation.sell_amount, "grossBuyAmount": allocation.gross_buy_amount,
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
-                    "optimalityClaim": "HEURISTIC_WITHIN_SCOPE",
-                    "candidateScope": view.pools.iter()
-                        .filter(|pool| !view.graph.excluded_pools.contains_key(&pool.pool_id))
-                        .map(|pool| &pool.pool_id)
-                        .collect::<Vec<_>>(),
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -319,6 +313,10 @@ fn calculate_inner(
                         .collect::<BTreeSet<_>>()
                 }
             });
+            response["quality"]["candidateScope"] = json!(view.pools.iter()
+                .filter(|pool| !view.graph.excluded_pools.contains_key(&pool.pool_id))
+                .map(|pool| &pool.pool_id)
+                .collect::<Vec<_>>());
             (
                 response,
                 bounds,
@@ -389,22 +387,15 @@ fn calculate_inner(
                     .iter()
                     .flat_map(|route| route.edges.iter().map(|edge| edge.pool_id.as_str())),
             )?;
-            let response = json!({
+            let mut response = json!({
                 "kind": "EXACT_OUT", "protocolViewIds": bindings, "buyAmount": buy,
-                "sellToken": endpoints.0, "buyToken": endpoints.1,
                 "requiredSellAmount": allocation.required_input, "grossBuyAmount": allocation.gross_output(),
-                "inputBudget": allocation.input_budget, "maxSellAmount": max_sell, "refund": "0",
                 "minBuyAmount": allocation.target_output,
                 "outputSurplus": Amount(&allocation.gross_output().0 - &allocation.target_output.0),
                 "intermediateSurplus": allocation.intermediate_surplus()?,
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
-                    "optimalityClaim": "HEURISTIC_WITHIN_SCOPE",
-                    "candidateScope": view.pools.iter()
-                        .filter(|pool| !candidates.excluded_pools.contains_key(&pool.pool_id))
-                        .map(|pool| &pool.pool_id)
-                        .collect::<Vec<_>>(),
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
@@ -445,6 +436,13 @@ fn calculate_inner(
                         .collect::<BTreeSet<_>>()
                 }
             });
+            response["inputBudget"] = json!(allocation.input_budget);
+            response["maxSellAmount"] = json!(max_sell);
+            response["refund"] = json!("0");
+            response["quality"]["candidateScope"] = json!(view.pools.iter()
+                .filter(|pool| !candidates.excluded_pools.contains_key(&pool.pool_id))
+                .map(|pool| &pool.pool_id)
+                .collect::<Vec<_>>());
             (
                 response,
                 bounds,
@@ -467,10 +465,13 @@ fn calculate_inner(
         quality["singleRouteBaseline"] = baseline;
     }
     quality["historyIndependent"] = json!(true);
+    quality["optimalityClaim"] = json!("HEURISTIC_WITHIN_SCOPE");
     quality["historyGaps"] = json!(view.history_gaps);
     quality["source"] = json!(view.source);
     objective_bounds.publish(quality);
     response["chainKey"] = json!(view.reference.block.chain_key);
+    response["sellToken"] = json!(endpoints.0);
+    response["buyToken"] = json!(endpoints.1);
     response["snapshotRef"] = json!(view.reference);
     response["quoteViewId"] = json!(view.view_id);
     response["graphVersion"] = json!(view.graph_version);

@@ -471,12 +471,12 @@ fn prioritize_split_capacity<T>(
     }
     // Prefer fully fundable capacity when no cover has been found yet.
     // A larger, unaffordable probe can still compete as the final shard.
-    let funded_capacity = |candidate: &T| {
-        probe(candidate)
-            .filter(|(_, input)| max_input.is_none_or(|cap| *input <= cap))
-            .map(|(amount, _)| amount)
-    };
-    candidates.sort_by(|a, b| funded_capacity(b).cmp(&funded_capacity(a)));
+    let funded = |&(_, input): &(&Amount, &Amount)| max_input.is_none_or(|cap| input <= cap);
+    candidates.sort_by(|a, b| {
+        let left = probe(a).filter(funded).map(|(amount, _)| amount);
+        let right = probe(b).filter(funded).map(|(amount, _)| amount);
+        right.cmp(&left)
+    });
     if let Some(cover) = disjoint_cover(&mut candidates.iter(), false)? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
