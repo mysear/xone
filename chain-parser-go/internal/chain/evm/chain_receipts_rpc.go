@@ -498,7 +498,12 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 		return empty, err
 	}
 	bodyCopy := body
-	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: 1, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy, OPFeeParent: opFeeParent}
+	version := uint64(1)
+	if len(opFeeParent) != 0 {
+		version = nativeReceiptEvidenceWithOPParent
+		coverage.OPParentBaseFeeProven = true
+	}
+	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: version, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy, OPFeeParent: opFeeParent}
 	coverage.ProofBytesUsed += r.limits.MaxBytes - r.budget.remaining
 	return coverage, nil
 }

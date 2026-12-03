@@ -6,6 +6,22 @@ import (
 	"testing"
 )
 
+func TestNativeEvidenceWithOPParentRequiresParentResponse(t *testing.T) {
+	const chain = "evm:8453"
+	genesis, err := knownBodyGenesis(chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := NativeReceiptEvidence{
+		SchemaVersion: nativeReceiptEvidenceWithOPParent, ChainKey: chain,
+		GenesisHash: genesis, NativeSemanticsID: "base", Kind: "own-header-receipts",
+	}
+	_, err = VerifyNativeReceiptEvidence(t.Context(), chain, RawBlock{}, evidence, nativeProofTestLimits())
+	if err == nil || err.Error() != "OP_HEADER_FEE_PARENT_MISSING" {
+		t.Fatalf("missing parent: got %v", err)
+	}
+}
+
 func TestNativeEvidenceArchiveRoundTripReverifiesAuthorities(t *testing.T) {
 	target, proof := retainedSAEProof(t)
 	coverage, err := VerifySAEExecutionProof(context.Background(), target, proof, nativeProofTestLimits())

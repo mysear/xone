@@ -63,6 +63,7 @@ type VerifiedReceiptCoverage struct {
 	opMessagePasserRoot           string
 	OPRegolithFeeInputs           *OPRegolithFeeInputs       `json:"op_regolith_fee_inputs,omitempty"`
 	OPPackedFeeInputs             *OPPackedFeeInputs         `json:"op_packed_fee_inputs,omitempty"`
+	OPParentBaseFeeProven         bool                       `json:"op_parent_base_fee_proven,omitempty"`
 	ProofBytesUsed                int                        `json:"proof_bytes_used"`
 	Evidence                      *NativeReceiptEvidence     `json:"evidence,omitempty"`
 	NativeSemantics               *NativeSemanticsDescriptor `json:"native_semantics,omitempty"`

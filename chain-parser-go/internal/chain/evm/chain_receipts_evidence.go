@@ -25,6 +25,8 @@ type NativeReceiptEvidence struct {
 	BorObservedReceipts []Receipt              `json:"bor_observed_receipts,omitempty"`
 }
 
+const nativeReceiptEvidenceWithOPParent = 2
+
 func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target RawBlock, evidence NativeReceiptEvidence, limits ReceiptProofLimits) (VerifiedReceiptCoverage, error) {
 	var out VerifiedReceiptCoverage
 	if err := limits.validate(); err != nil {
@@ -37,10 +39,15 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 	if err != nil {
 		return out, err
 	}
-	if evidence.SchemaVersion != 1 || evidence.ChainKey != chainKey || !strings.EqualFold(evidence.GenesisHash, genesis) || evidence.NativeSemanticsID == "" {
+	hasParent := len(evidence.OPFeeParent) != 0
+	if (evidence.SchemaVersion != 1 && evidence.SchemaVersion != nativeReceiptEvidenceWithOPParent) ||
+		evidence.ChainKey != chainKey || !strings.EqualFold(evidence.GenesisHash, genesis) || evidence.NativeSemanticsID == "" {
 		return out, errors.New("NATIVE_EVIDENCE_IDENTITY")
 	}
-	if len(evidence.OPFeeParent) != 0 && evidence.Kind != "own-header-receipts" {
+	if evidence.SchemaVersion == nativeReceiptEvidenceWithOPParent && !hasParent {
+		return out, errors.New("OP_HEADER_FEE_PARENT_MISSING")
+	}
+	if hasParent && evidence.Kind != "own-header-receipts" {
 		return out, errors.New("NATIVE_EVIDENCE_AUTHORITY_INVALID")
 	}
 	switch evidence.Kind {
@@ -67,17 +74,17 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 		if e != nil {
 			return out, e
 		}
-		// Older archives did not retain the parent response.
-		if len(evidence.OPFeeParent) != 0 {
+		if !sameReceiptAnchor(target, header.Block) {
+			return out, errors.New("NATIVE_EVIDENCE_TARGET_IDENTITY")
+		}
+		// Version 1 archives can predate parent retention.
+		if hasParent {
 			if err = budget.charge(len(evidence.OPFeeParent)); err != nil {
 				return out, err
 			}
 			if err = verifyOPFeeParent(ctx, chainKey, header, evidence.OPFeeParent); err != nil {
 				return out, err
 			}
-		}
-		if !sameReceiptAnchor(target, header.Block) {
-			return out, errors.New("NATIVE_EVIDENCE_TARGET_IDENTITY")
 		}
 		if chainKey == "evm:137" || header.SettledHeight != nil {
 			return out, errors.New("NATIVE_EVIDENCE_AUTHORITY_INVALID")
@@ -119,6 +126,7 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 	if out.NativeSemanticsID != evidence.NativeSemanticsID {
 		return VerifiedReceiptCoverage{}, errors.New("NATIVE_EVIDENCE_SEMANTICS_MISMATCH")
 	}
+	out.OPParentBaseFeeProven = hasParent
 	copy := evidence
 	out.Evidence = &copy
 	return out, nil
