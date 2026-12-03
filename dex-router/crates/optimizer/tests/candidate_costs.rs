@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use xone_domain::{err, Amount, Pool, Snapshot};
+use xone_domain::{err, protocols::V2State, Amount, Pool, Snapshot};
 use xone_optimizer::cost_scoring::CandidateCost;
 use xone_optimizer::{Allocation, OptimizationExecution, OptimizationLimits, RefinementExecution};
 use xone_routing::{Budget, Graph, PathQuote};
@@ -33,12 +33,34 @@ fn pool(id: &str, from: &str, to: &str, x: u128, y: u128) -> Pool {
     p.reserve1 = amount(y);
     p
 }
+
+const SELL: &str = "0x0000000000000000000000000000000000000011";
+const BUY: &str = "0x0000000000000000000000000000000000000022";
+
+fn bound_pool(id: u8, x: u128, y: u128) -> Pool {
+    let mut p = pool(&format!("0x{id:040x}"), SELL, BUY, x, y);
+    p.v2 = Some(V2State {
+        swap: None,
+        factory: format!("0x{}", "44".repeat(20)),
+        code_sha256: "aa".repeat(32),
+    });
+    p
+}
 fn paths(pools: &[Pool], input: u128, parts: usize) -> Vec<PathQuote> {
+    paths_for_pair(pools, "A", "C", input, parts)
+}
+fn paths_for_pair(
+    pools: &[Pool],
+    sell: &str,
+    buy: &str,
+    input: u128,
+    parts: usize,
+) -> Vec<PathQuote> {
     xone_routing::search(
         &Graph::build(pools).unwrap(),
         pools,
-        "A",
-        "C",
+        sell,
+        buy,
         &amount(input),
         Budget {
             split_parts: parts,
@@ -60,18 +82,18 @@ fn execution() -> OptimizationExecution<'static> {
 #[test]
 fn over_subdivided_atomic_orders_score_every_distinct_allocation_once() {
     let pools = [
-        pool("a", "A", "C", 10_000, 45_000),
-        pool("b", "A", "C", 10_000, 40_000),
-        pool("c", "A", "C", 10_000, 35_000),
+        bound_pool(1, 10_000, 45_000),
+        bound_pool(2, 10_000, 40_000),
+        bound_pool(3, 10_000, 35_000),
     ];
     let target = amount(3);
     let budget = limits(16, 3, 21);
-    let exact_in = paths(&pools, 3, 16);
+    let exact_in = paths_for_pair(&pools, SELL, BUY, 3, 16);
     let exact_out = xone_routing::exact_out::search(
         &Graph::build(&pools).unwrap(),
         &pools,
-        "A",
-        "C",
+        SELL,
+        BUY,
         &target,
         Budget {
             split_parts: 16,
@@ -179,18 +201,15 @@ fn exact_in_seeded_splits_are_scored_only_once_within_the_bounded_search() {
 
 #[test]
 fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
-    let pools = [
-        pool("a", "A", "C", 10_000, 15_000),
-        pool("b", "A", "C", 10_000, 12_000),
-    ];
+    let pools = [bound_pool(1, 10_000, 15_000), bound_pool(2, 10_000, 12_000)];
     let input = amount(101);
     let output = amount(100);
-    let exact_in = paths(&pools, 101, 2);
+    let exact_in = paths_for_pair(&pools, SELL, BUY, 101, 2);
     let exact_out = xone_routing::exact_out::search(
         &Graph::build(&pools).unwrap(),
         &pools,
-        "A",
-        "C",
+        SELL,
+        BUY,
         &output,
         Budget {
             split_parts: 2,
@@ -212,7 +231,7 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
     let limits = limits(2, 1, 16);
     for priced in [false, true] {
         let assess = |pool_id: &str| {
-            if pool_id == "a" {
+            if pool_id == pools[0].pool_id {
                 CandidateCost::ExecutionRejected
             } else if priced {
                 CandidateCost::Priced(amount(3))
@@ -241,18 +260,18 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
         .unwrap();
         assert_eq!(
             result_in.optimization.allocation.routes[0].path.edges[0].pool_id,
-            "b"
+            pools[1].pool_id
         );
         assert_eq!(
             result_out.optimization.allocation.routes[0].edges[0].pool_id,
-            "b"
+            pools[1].pool_id
         );
         assert_eq!(
             result_in.optimization.single_route_baseline.unwrap().routes[0]
                 .path
                 .edges[0]
                 .pool_id,
-            "b"
+            pools[1].pool_id
         );
         assert_eq!(
             result_out
@@ -262,7 +281,7 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
                 .routes[0]
                 .edges[0]
                 .pool_id,
-            "b"
+            pools[1].pool_id
         );
         for ranking in [&result_in.ranking, &result_out.ranking] {
             assert_eq!(ranking.evaluated_candidates, 2);

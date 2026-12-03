@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use xone_domain::{Amount, Pool, Snapshot};
+use xone_domain::{protocols::V2State, Amount, Pool, Snapshot};
 use xone_optimizer::{
     evaluate_allocation, optimize_with_limits, optimize_with_refinement_cutoff, AllocatedRoute,
     OptimizationExecution, OptimizationLimits,
@@ -25,12 +25,34 @@ fn pool(id: &str, a: &str, b: &str, x: u64, y: u64) -> Pool {
     p.reserve1 = amount(y);
     p
 }
+
+const SELL: &str = "0x0000000000000000000000000000000000000011";
+const BUY: &str = "0x0000000000000000000000000000000000000022";
+
+fn bound_pool(id: u8, x: u64, y: u64) -> Pool {
+    let mut p = pool(&format!("0x{id:040x}"), SELL, BUY, x, y);
+    p.v2 = Some(V2State {
+        swap: None,
+        factory: format!("0x{}", "44".repeat(20)),
+        code_sha256: "aa".repeat(32),
+    });
+    p
+}
 fn candidates(pools: &[Pool], input: u64, parts: usize) -> Vec<PathQuote> {
+    candidates_for_pair(pools, "A", "C", input, parts)
+}
+fn candidates_for_pair(
+    pools: &[Pool],
+    sell: &str,
+    buy: &str,
+    input: u64,
+    parts: usize,
+) -> Vec<PathQuote> {
     xone_routing::search(
         &Graph::build(pools).unwrap(),
         pools,
-        "A",
-        "C",
+        sell,
+        buy,
         &amount(input),
         Budget {
             split_parts: parts,
@@ -89,10 +111,7 @@ fn refinement_cutoff_keeps_a_complete_exact_in_allocation_and_honors_cancellatio
 fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
     use xone_optimizer::{exact_out, optimize_with_costs_and_refinement, RefinementExecution};
 
-    let pools = [
-        pool("a", "A", "C", 1000, 2000),
-        pool("b", "A", "C", 1000, 1100),
-    ];
+    let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 1100)];
     let input = amount(100);
     let output = amount(181);
     let limits = OptimizationLimits {
@@ -107,7 +126,7 @@ fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
         funds: None,
     };
     let cutoff = start + Duration::from_secs(5);
-    let paths = candidates(&pools, 100, 32);
+    let paths = candidates_for_pair(&pools, SELL, BUY, 100, 32);
     let inside = optimize_with_refinement_cutoff(
         &pools,
         &paths,
@@ -148,8 +167,8 @@ fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
     let reverse = xone_routing::exact_out::search(
         &graph,
         &pools,
-        "A",
-        "C",
+        SELL,
+        BUY,
         &output,
         Budget {
             split_parts: 32,
@@ -187,10 +206,7 @@ fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
 fn margin_guided_integer_split_improves_both_grid_objectives() {
     use xone_optimizer::exact_out;
 
-    let pools = [
-        pool("a", "A", "C", 1000, 2000),
-        pool("b", "A", "C", 1000, 2000),
-    ];
+    let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
     let limits = OptimizationLimits {
         parts: 3,
         max_splits: 2,
@@ -204,7 +220,7 @@ fn margin_guided_integer_split_improves_both_grid_objectives() {
     };
     let cutoff = start + Duration::from_secs(5);
     let input = amount(102);
-    let paths = candidates(&pools, 102, limits.parts);
+    let paths = candidates_for_pair(&pools, SELL, BUY, 102, limits.parts);
     let fixed =
         optimize_with_limits(&pools, &paths, &input, &Amount::zero(), limits, execution()).unwrap();
     let guided = optimize_with_refinement_cutoff(
@@ -234,8 +250,8 @@ fn margin_guided_integer_split_improves_both_grid_objectives() {
     let reverse = xone_routing::exact_out::search(
         &graph,
         &pools,
-        "A",
-        "C",
+        SELL,
+        BUY,
         &target,
         Budget {
             split_parts: 3,

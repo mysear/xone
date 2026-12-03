@@ -7259,6 +7259,8 @@ Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态
 
 指定 dRPC 按高度读取、每批最多 256 槽后，`avalanche-lfj-settled-window` 在主网通过。Parser 用时 54.368 秒发布 `98608164` 基线并继续结算 `98608170`、`98608171`，验证 1,209 个活跃 bin 及末块的三个 Swap 日志。12 份双向 ExactIn、ExactOut 报价与 Avalanche 官方 RPC 和 Tenderly 的同块原合约结果一致。该次联验遇到归档来源临时错误后在原预算内恢复。报告 SHA-256 为 `8beb91e98487c1bfb8dcc2c6eb35a4c79f38f7dd796ef93db7ef05cab4a4f5dc`。动态发现与重启用例仍待主网复验。 [固定结算验收](integration/tools/acceptance/r02_public_factory_process.py)
 
+动态发现主网复验已读取 `32617460` 的发现块，目录在归档状态证明不可用时保持未就绪。独立探测中，dRPC 对 `32617460` 和 `32617508` 的 Factory 状态返回 HTTP 400、错误码 `27`，Tenderly 对创建块证明返回 `-32602`。该窗口的动态池准入、报价和重启验收仍需这段历史的可用状态证明。 [动态发现验收](integration/tools/acceptance/r02_public_factory_process.py)
+
 ## Base Aerodrome Slipstream 报价状态证明（2026-12-03，开发中）
 
 原版 Slipstream 可启用 `slipstream_state_proof`。两个报价 profile 共用 Factory 双向登记、克隆和实现代码、价格、流动性、bitmap 和 tick 证明。带费用上下文的池继续校验动态及自定义费用、调用方折扣、Voter、奖励字段和预言机观测。代币余额使用已证明的代码和存储，在所选调用方上下文中执行 `balanceOf`。Base USDC 代理每块核验已审阅的实现指针。固定块发现、重启和连续子块已接入证明模式，功能回归和真实数据联验随批执行。 [状态证明](chain-parser-go/internal/chain/evm/slipstream_native_state.go) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)
@@ -7302,6 +7304,8 @@ Uniswap V2、SushiSwap V2 与固定费率 Pancake V2 的金额界保留各条路
 ## 独立储备池的网格外整数拆单（2026-12-03，开发中）
 
 正常报价与估算可用独立储备型 V2 路径的共同边际价格生成网格外候选。ExactIn 分配输入，ExactOut 分配目标输出，累计整数边界守恒原子单位。候选共用原评估次数、截止时间、拆单上限、路径回放及费用排序，固定网格继续按原有策略搜索。结果披露额外评估数量和选中方案是否位于网格外。新增双池回归对照三份固定网格，102 个输入的输出由 191 提高到 192，108 个输出的输入由 57 降到 56，并覆盖只允许 56 个输入时的完整成交。功能回归随批运行。 [候选生成](dex-router/crates/optimizer/src/reserve_curve_bound.rs) · [整数分配回归](dex-router/crates/optimizer/tests/grid_oracle.rs)
+
+双向金额和费用排序回归使用符合规范地址要求、带 Factory 与代码身份的 V2 池夹具。补齐夹具后，费用候选的 9 项回归及整数网格的 10 项回归全部通过，覆盖拒绝模拟失败的路径、3 原子单位的 21 种不同分配、金额界停止及网格外优化。 [费用回归](dex-router/crates/optimizer/tests/candidate_costs.rs) · [网格回归](dex-router/crates/optimizer/tests/grid_oracle.rs)
 
 ## 标准 V2 共享 DAG 的多分支整数拆单（2026-12-03，开发中）
 
