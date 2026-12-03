@@ -400,7 +400,25 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 			return nil, errors.New("PROTOCOL_UNSUPPORTED")
 		}
 		var pool domain.Pool
-		if profile.Family == "infinity-bin" {
+		if p.Protocol == domain.TridentProtocol {
+			v := p.TridentConstantProduct
+			if v == nil || v.TWAP == nil || len(v.ExpectedTokenCodeSHA256) != 2 || p.FeeNumerator > domain.TridentFeeDenominator {
+				return nil, errors.New("TRIDENT_CONFIG_REQUIRED")
+			}
+			observed, err := stateReader.ReadTridentConstantProduct(ctx, TridentConstantProductRead{
+				Pool: p.ID, PoolCode: v.ExpectedPoolCodeSHA256, Factory: v.Factory.Address, FactoryCode: v.Factory.CodeSHA256,
+				MasterDeployer: v.MasterDeployer.Address, MasterDeployerCode: v.MasterDeployer.CodeSHA256,
+				BentoBox: v.BentoBox.Address, BentoBoxCode: v.BentoBox.CodeSHA256, Tokens: [2]string{p.Token0, p.Token1},
+				TokenCode: [2]string(v.ExpectedTokenCodeSHA256), Fee: uint32(p.FeeNumerator), TWAP: *v.TWAP,
+			}, ref)
+			e = err
+			if e == nil {
+				pool = domain.Pool{TridentConstantProduct: &observed, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol,
+					Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: p.FeeNumerator,
+					FeeDenominator: domain.TridentFeeDenominator, AdapterVersion: profile.AdapterVersion, TokenBehavior: "standard"}
+				e = pool.Validate()
+			}
+		} else if profile.Family == "infinity-bin" {
 			pool, e = stateReader.readInfinityBin(ctx, p, anchor, ref)
 		} else if profile.Family == "singleton-advanced" {
 			v := p.SingletonAdvanced

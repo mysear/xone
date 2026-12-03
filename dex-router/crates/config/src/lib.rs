@@ -437,7 +437,16 @@ pub struct PumpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_program_upgrade: Option<TokenProgramUpgradeConfig>,
 }
-config_struct!(PoolConfig {pump:Option<PumpConfig>,meteora:Option<MeteoraConfig>,pancake_bsc_lm:Option<PancakeBscLmConfig>,pancake_lm:Option<PancakeLmConfig>,slipstream_context:Option<SlipstreamContextConfig>,lfj:Option<LfjConfig>,infinity_bin:Option<InfinityBinConfig>,singleton_advanced:Option<SingletonAdvancedPoolConfig>,multi_asset:Option<MultiAssetConfig>,weighted:Option<WeightedPoolConfig>,raydium_clmm:Option<RaydiumCLMMConfig>,orca_whirlpool:Option<OrcaWhirlpoolConfig>,raydium_cpmm:Option<RaydiumCPMMConfig>,singleton_cl:Option<SingletonCLPoolConfig>,id:String,protocol:String,token0:String,token1:String,fee_numerator:u64,fee_denominator:u64,program_id:String,accounts:Vec<String>,v3:Option<V3PoolConfig>,v2:Option<V2PoolConfig>,stable:Option<StablePoolConfig>});
+config_struct!(TridentConfig {
+    expected_pool_code_sha256: String,
+    factory: xone_domain::trident::ContractIdentity,
+    master_deployer: xone_domain::trident::ContractIdentity,
+    bento_box: xone_domain::trident::ContractIdentity,
+    expected_token_code_sha256: [String; 2],
+    token_policy: String,
+    twap: bool,
+});
+config_struct!(PoolConfig {trident_constant_product:Option<TridentConfig>,pump:Option<PumpConfig>,meteora:Option<MeteoraConfig>,pancake_bsc_lm:Option<PancakeBscLmConfig>,pancake_lm:Option<PancakeLmConfig>,slipstream_context:Option<SlipstreamContextConfig>,lfj:Option<LfjConfig>,infinity_bin:Option<InfinityBinConfig>,singleton_advanced:Option<SingletonAdvancedPoolConfig>,multi_asset:Option<MultiAssetConfig>,weighted:Option<WeightedPoolConfig>,raydium_clmm:Option<RaydiumCLMMConfig>,orca_whirlpool:Option<OrcaWhirlpoolConfig>,raydium_cpmm:Option<RaydiumCPMMConfig>,singleton_cl:Option<SingletonCLPoolConfig>,id:String,protocol:String,token0:String,token1:String,fee_numerator:u64,fee_denominator:u64,program_id:String,accounts:Vec<String>,v3:Option<V3PoolConfig>,v2:Option<V2PoolConfig>,stable:Option<StablePoolConfig>});
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chain {
@@ -1272,6 +1281,36 @@ impl Config {
                 }
                 if p.lfj.is_some() {
                     return Err(err("LFJ_CONFIG_PROTOCOL"));
+                }
+                if p.protocol == xone_domain::trident::PROFILE {
+                    let v = p.trident_constant_product.as_ref().ok_or_else(fail)?;
+                    let denominator = u64::from(xone_domain::trident::FEE_DENOMINATOR);
+                    if !c.key.starts_with("evm:") || v.token_policy != "standard"
+                        || p.token0 >= p.token1 || p.fee_denominator != denominator || p.fee_numerator > denominator
+                        || !p.program_id.is_empty() || !p.accounts.is_empty()
+                        || [p.infinity_bin.is_some(), p.singleton_advanced.is_some(), p.lfj.is_some(),
+                            p.pancake_bsc_lm.is_some(), p.pancake_lm.is_some(), p.slipstream_context.is_some(),
+                            p.multi_asset.is_some(), p.weighted.is_some(), p.raydium_clmm.is_some(), p.orca_whirlpool.is_some(),
+                            p.raydium_cpmm.is_some(), p.singleton_cl.is_some(), p.stable.is_some(), p.v2.is_some(), p.v3.is_some(),
+                            p.pump.is_some(), p.meteora.is_some()].into_iter().any(|present| present)
+                    {
+                        return Err(fail());
+                    }
+                    let mut addresses = std::collections::BTreeSet::new();
+                    for (address, code) in [(&p.id, &v.expected_pool_code_sha256),
+                        (&p.token0, &v.expected_token_code_sha256[0]), (&p.token1, &v.expected_token_code_sha256[1]),
+                        (&v.factory.address, &v.factory.code_sha256), (&v.master_deployer.address, &v.master_deployer.code_sha256),
+                        (&v.bento_box.address, &v.bento_box.code_sha256)] {
+                        if xone_domain::protocols::validate_address(address).is_err()
+                            || address == xone_domain::singleton::ZERO_ADDRESS || !addresses.insert(address)
+                            || code.len() != 64 || code != &code.to_ascii_lowercase() || hex::decode(code).is_err() {
+                            return Err(fail());
+                        }
+                    }
+                    continue;
+                }
+                if p.trident_constant_product.is_some() {
+                    return Err(fail());
                 }
                 if p.infinity_bin.is_some() && p.protocol != xone_domain::infinity_bin::PROFILE {
                     return Err(fail());

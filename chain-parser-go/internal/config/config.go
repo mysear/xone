@@ -288,15 +288,16 @@ func (v SingletonAdvancedPoolConfig) StateAt(blockHash string) domain.SingletonA
 }
 
 type PoolConfig struct {
-	PancakeBscLm      *PancakeBscLmConfig          `json:"pancake_bsc_lm,omitempty"`
-	PancakeLm         *PancakeLmConfig             `json:"pancake_lm,omitempty"`
-	SlipstreamContext *SlipstreamContextConfig     `json:"slipstream_context,omitempty"`
-	Lfj               *LfjConfig                   `json:"lfj,omitempty"`
-	InfinityBin       *InfinityBinConfig           `json:"infinity_bin,omitempty"`
-	SingletonAdvanced *SingletonAdvancedPoolConfig `json:"singleton_advanced,omitempty"`
-	MultiAsset        *MultiAssetConfig            `json:"multi_asset,omitempty"`
-	Weighted          *WeightedPoolConfig          `json:"weighted,omitempty"`
-	RaydiumCLMM       *RaydiumCLMMConfig           `json:"raydium_clmm,omitempty"`
+	TridentConstantProduct *TridentConfig               `json:"trident_constant_product,omitempty"`
+	PancakeBscLm           *PancakeBscLmConfig          `json:"pancake_bsc_lm,omitempty"`
+	PancakeLm              *PancakeLmConfig             `json:"pancake_lm,omitempty"`
+	SlipstreamContext      *SlipstreamContextConfig     `json:"slipstream_context,omitempty"`
+	Lfj                    *LfjConfig                   `json:"lfj,omitempty"`
+	InfinityBin            *InfinityBinConfig           `json:"infinity_bin,omitempty"`
+	SingletonAdvanced      *SingletonAdvancedPoolConfig `json:"singleton_advanced,omitempty"`
+	MultiAsset             *MultiAssetConfig            `json:"multi_asset,omitempty"`
+	Weighted               *WeightedPoolConfig          `json:"weighted,omitempty"`
+	RaydiumCLMM            *RaydiumCLMMConfig           `json:"raydium_clmm,omitempty"`
 
 	OrcaWhirlpool *OrcaWhirlpoolConfig `json:"orca_whirlpool,omitempty"`
 
@@ -869,6 +870,15 @@ func (c Config) Validate(expected string) error {
 		}
 		for _, p := range ch.Pools {
 			profile, known := domain.Protocol(p.Protocol)
+			if p.Protocol == domain.TridentProtocol {
+				if !p.validateTrident(ch.Key) {
+					return invalid()
+				}
+				continue
+			}
+			if p.TridentConstantProduct != nil {
+				return invalid()
+			}
 			if p.Protocol == domain.PancakeBscLmProtocol {
 				if !p.validatePancakeBscLm(ch.Key) {
 					return invalid()

@@ -17,6 +17,8 @@ type ProtocolProfile struct {
 
 func Protocol(name string) (ProtocolProfile, bool) {
 	switch name {
+	case TridentProtocol:
+		return ProtocolProfile{Family: "trident", AdapterVersion: TridentAdapter, FeeDenominator: TridentFeeDenominator, RequireIdentity: true}, true
 	case V2CompleteProtocol:
 		return ProtocolProfile{Family: "v2", AdapterVersion: V2CompleteAdapterVersion, FeeNumerator: 3, FeeDenominator: 1000, RequireIdentity: true}, true
 	case "pancake-infinity-bin":

@@ -25,6 +25,7 @@ impl Fixture {
     fn archived() -> Self {
         let ids: Vec<_> = (1..=6).map(key).collect();
         let pool = PoolConfig {
+            trident_constant_product: None,
             pancake_bsc_lm: None,
             pancake_lm: None,
             slipstream_context: None,
