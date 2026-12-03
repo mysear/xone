@@ -152,6 +152,7 @@ pub(super) fn refine(
                     amount,
                     quantity,
                     count,
+                    || true,
                 )
                 .into_iter()
                 .filter(|proposal| proposal.len() == count)

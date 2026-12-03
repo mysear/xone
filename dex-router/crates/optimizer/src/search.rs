@@ -148,6 +148,7 @@ pub(super) fn off_grid_proposals<'a>(
     total: &Amount,
     limits: OptimizationLimits,
     quantity: Quantity,
+    can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
     if total.0 <= BigUint::from(limits.parts) || limits.max_splits < 2 {
         return Vec::new();
@@ -195,6 +196,7 @@ pub(super) fn off_grid_proposals<'a>(
         total,
         quantity,
         limits.max_splits,
+        can_continue,
     )
     .into_iter()
     .filter(|proposal| {
@@ -328,7 +330,9 @@ impl Solver<'_, '_, '_> {
                 ..self.limits
             },
             Quantity::Input,
+            || self.check_time().is_ok(),
         );
+        self.check_time()?;
         for proposal in candidates {
             if self.evaluations == self.limits.max_evaluations {
                 break;

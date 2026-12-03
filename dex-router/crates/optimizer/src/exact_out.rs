@@ -264,7 +264,9 @@ impl Solver<'_, '_, '_> {
             self.output,
             self.limits,
             Quantity::Output,
+            || self.check().is_ok(),
         );
+        self.check()?;
         for candidate in candidates {
             if self.evaluations == self.limits.max_evaluations {
                 break;

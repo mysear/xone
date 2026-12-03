@@ -258,6 +258,7 @@ pub(super) fn reserve_split_proposals<'a>(
     amount: &Amount,
     quantity: Quantity,
     max_splits: usize,
+    can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
     let Some(index) = PoolIndex::new(pools) else {
         return Vec::new();
@@ -277,6 +278,7 @@ pub(super) fn reserve_split_proposals<'a>(
         &amount.0,
         quantity,
         max_splits,
+        can_continue,
     )
 }
 

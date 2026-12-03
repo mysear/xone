@@ -67,12 +67,16 @@ fn bracket_slopes(
     max_rate: (&BigUint, &BigUint),
     amount: &BigUint,
     quantity: Quantity,
-) -> (BigUint, [u32; 2]) {
+    can_continue: impl Fn() -> bool,
+) -> Option<(BigUint, [u32; 2])> {
     let denominator = max_rate.1 * SLOPE_PARTS;
     let (mut lower, mut upper) = (0, SLOPE_PARTS);
     // The search only selects slopes to evaluate. Each resulting line is a
     // bound regardless of the integer approximation to the marginal demand.
     while upper - lower > 1 {
+        if !can_continue() {
+            return None;
+        }
         let mid = (lower + upper) / 2;
         let numerator = max_rate.0 * mid;
         let total = curves
@@ -85,11 +89,14 @@ fn bracket_slopes(
             upper = mid;
         }
     }
-    (denominator, [lower, upper])
+    Some((denominator, [lower, upper]))
 }
 
 fn envelopes(curves: &[Curve], max_rate: (&BigUint, &BigUint), input: &BigUint) -> Vec<Envelope> {
-    let (denominator, slopes) = bracket_slopes(curves, max_rate, input, Quantity::Input);
+    let Some((denominator, slopes)) = bracket_slopes(curves, max_rate, input, Quantity::Input, || true)
+    else {
+        return Vec::new();
+    };
     slopes
         .into_iter()
         .filter(|&slope| slope > 0)
@@ -117,13 +124,20 @@ pub(super) fn split_proposals(
     amount: &BigUint,
     quantity: Quantity,
     max_splits: usize,
+    can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
     if !(2..=MAX_CURVES).contains(&curves.len()) || max_splits < 2 {
         return Vec::new();
     }
-    let (denominator, slopes) = bracket_slopes(curves, max_rate, amount, quantity);
+    let Some((denominator, slopes)) = bracket_slopes(curves, max_rate, amount, quantity, &can_continue)
+    else {
+        return Vec::new();
+    };
     let mut proposals = Vec::new();
     for slope in slopes.into_iter().filter(|&slope| slope > 0) {
+        if !can_continue() {
+            break;
+        }
         let numerator = max_rate.0 * slope;
         let mut weights = curves
             .iter()
