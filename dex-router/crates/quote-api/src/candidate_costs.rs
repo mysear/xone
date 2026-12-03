@@ -1054,7 +1054,8 @@ pub(crate) fn disclose(
     let exact_out = quote["kind"] == "EXACT_OUT";
     let cost = audited_cost(execution, binding, context, input, output, exact_out)?;
     let economics = &execution["costs"]["transactionEconomics"];
-    if ranking["priceBookHash"].is_string() && !valuation_matches(ranking, economics) {
+    let has_price_book = ranking["priceBookHash"].is_string() && !economics.is_null();
+    if has_price_book && !valuation_matches(ranking, economics) {
         return Err(bad());
     }
     let original = quote["costs"].clone();
@@ -1089,6 +1090,12 @@ pub(crate) fn disclose(
     costs["selectedPlanHash"] = plan_hash.into();
     costs["completeQuoteCosts"] = false.into();
     costs["quoteRankingApplied"] = ranking["costAdjustmentApplied"].clone();
+    costs["tokenValuationStatus"] = if cost.is_some() {
+        "CONFIGURED_ORACLE_AUTHORIZED_WITH_PER_SIDE_AVAILABILITY"
+    } else {
+        "UNAVAILABLE"
+    }
+    .into();
     if ranking["costAdjustmentApplied"] == true {
         let cost = cost.ok_or_else(bad)?;
         let (amount, token) = if exact_out {
@@ -1109,19 +1116,11 @@ pub(crate) fn disclose(
             "chainFeeCompleteness": costs["chainFeeCompleteness"],
         });
     }
-    costs["tokenValuationStatus"] = if costs["transactionEconomics"]["buyTokenFee"].is_string()
-        || costs["transactionEconomics"]["sellTokenFee"].is_string()
-    {
-        "CONFIGURED_ORACLE_AUTHORIZED_WITH_PER_SIDE_AVAILABILITY"
-    } else {
-        "UNAVAILABLE"
-    }
-    .into();
     costs["sourceEvidence"] = json!({"kind":"SAME_SELECTED_PLAN_LOCAL_EXECUTION",
         "planHash":plan_hash,"bindingHash":binding,"bundleHash":execution["bundleHash"],
         "workerHash":execution["workerHash"],"quoteViewId":quote["quoteViewId"],
         "snapshotRef":quote["snapshotRef"],"productionVerified":false});
-    if ranking["priceBookHash"].is_string() {
+    if has_price_book {
         costs["sourceEvidence"]["priceBookHash"] = ranking["priceBookHash"].clone();
         costs["sourceEvidence"]["publicationRevision"] = ranking["publicationRevision"].clone();
     }
@@ -2043,10 +2042,13 @@ mod tests {
             assert_eq!(quote, original);
             let (context, mut ranking, mut quote) = disclosure_record(exact, "4");
             ranking["costAdjustmentApplied"] = false.into();
-            ranking["selectedExecution"]["costs"]["transactionEconomics"]["buyTokenFee"] =
-                Value::Null;
-            ranking["selectedExecution"]["costs"]["transactionEconomics"]["sellTokenFee"] =
-                Value::Null;
+            let fee_key = if exact { "sellTokenFee" } else { "buyTokenFee" };
+            ranking["priceBookHash"] = "prices".into();
+            ranking["publicationRevision"] = 1.into();
+            let economics = &mut ranking["selectedExecution"]["costs"]["transactionEconomics"];
+            economics["priceBookHash"] = "prices".into();
+            economics["publicationRevision"] = 1.into();
+            economics[fee_key] = Value::Null;
             ranking["candidateExecutions"]["plan"] = ranking["selectedExecution"].clone();
             disclose(
                 &mut quote,
@@ -2060,6 +2062,21 @@ mod tests {
             assert_eq!(quote["costs"]["gasNative"], "3");
             assert_eq!(quote["costs"]["tokenValuationStatus"], "UNAVAILABLE");
             assert_eq!(quote["costs"]["quoteRankingApplied"], false);
+
+            ranking["selectedExecution"]["costs"]["transactionEconomics"] = Value::Null;
+            ranking["candidateExecutions"]["plan"] = ranking["selectedExecution"].clone();
+            disclose(
+                &mut quote,
+                &ranking,
+                &context,
+                "plan",
+                &"12".parse().unwrap(),
+                &"10".parse().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(quote["costs"]["gasNative"], "3");
+            assert_eq!(quote["costs"]["tokenValuationStatus"], "UNAVAILABLE");
+            assert!(quote["costs"]["sourceEvidence"]["priceBookHash"].is_null());
         }
     }
     #[test]
