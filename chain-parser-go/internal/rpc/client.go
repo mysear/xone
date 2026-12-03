@@ -568,6 +568,18 @@ func isEVMHash(hash string) bool {
 // domains or consensus. It is used for fork recovery, never as a provider vote
 // that can silently outvote a conflicting response.
 func (c *Client) ConfirmEVMBlock(ctx context.Context, number uint64, hash, parent string) error {
+	return c.confirmEVMBlock(ctx, number, hash, parent, "")
+}
+
+// ConfirmEVMBlockAtTime also checks the timestamp used to price the block.
+func (c *Client) ConfirmEVMBlockAtTime(ctx context.Context, number uint64, hash, parent string, timestampMS uint64) error {
+	if timestampMS%1000 != 0 {
+		return errors.New("TIMESTAMP_INVALID")
+	}
+	return c.confirmEVMBlock(ctx, number, hash, parent, fmt.Sprintf("0x%x", timestampMS/1000))
+}
+
+func (c *Client) confirmEVMBlock(ctx context.Context, number uint64, hash, parent, timestamp string) error {
 	ctx, cancel := callContext(ctx, c.HTTP.Timeout)
 	defer cancel()
 	seen := map[string]bool{}
@@ -585,9 +597,10 @@ func (c *Client) ConfirmEVMBlock(ctx context.Context, number uint64, hash, paren
 			continue
 		}
 		var b struct {
-			Number string `json:"number"`
-			Hash   string `json:"hash"`
-			Parent string `json:"parentHash"`
+			Number    string `json:"number"`
+			Hash      string `json:"hash"`
+			Parent    string `json:"parentHash"`
+			Timestamp string `json:"timestamp"`
 		}
 		if e := c.attempt(ctx, url, "eth_getBlockByNumber", []any{tag, false}, &b); e != nil {
 			if errors.Is(e, ErrRecordingFailed) {
@@ -601,7 +614,8 @@ func (c *Client) ConfirmEVMBlock(ctx context.Context, number uint64, hash, paren
 			}
 			return errors.New("FORK_CONFIRMATION_UNAVAILABLE")
 		}
-		if b.Number != tag || !SameEVMHash(b.Hash, hash) || !SameEVMHash(b.Parent, parent) {
+		if b.Number != tag || !SameEVMHash(b.Hash, hash) || !SameEVMHash(b.Parent, parent) ||
+			(timestamp != "" && !strings.EqualFold(b.Timestamp, timestamp)) {
 			return errors.New("FORK_PROVIDER_DISAGREEMENT")
 		}
 		confirmed++

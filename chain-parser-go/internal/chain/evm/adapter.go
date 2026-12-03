@@ -498,7 +498,7 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 }
 
 func (a *Adapter) ConfirmBlock(ctx context.Context, block domain.BlockRef) error {
-	return a.Client.ConfirmEVMBlock(ctx, block.Number, block.Hash, block.ParentHash)
+	return a.Client.ConfirmEVMBlockAtTime(ctx, block.Number, block.Hash, block.ParentHash, block.TimestampMS)
 }
 
 // checkedEVMTimestampMS bounds the source seconds before multiplying. Testing
