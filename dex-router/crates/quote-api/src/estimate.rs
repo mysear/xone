@@ -91,12 +91,7 @@ impl Api {
                 let (result, usage) =
                     xone_protocol_math::work_budget::with_traversal_budget(limit, calculate)?;
                 let mut response = result?;
-                response["quality"]["traversalBudget"] = serde_json::json!({
-                    "version": 1, "maxTouchedTicks": usage.limit,
-                    "consumedSteps": usage.consumed, "budgetExhausted": usage.exhausted,
-                    "candidatePolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
-                    "counting": xone_protocol_math::work_budget::COUNTING_RULE
-                });
+                response["quality"]["traversalBudget"] = super::traversal_budget_report(usage);
                 Ok(response)
             } else {
                 calculate()

@@ -486,7 +486,7 @@ impl Api {
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
         if let Some(usage) = traversal_usage {
-            quality["traversalBudget"] = json!({"version":1, "maxTouchedTicks":usage.limit, "consumedSteps":usage.consumed, "budgetExhausted":usage.exhausted, "candidatePolicy":xone_routing::CANDIDATE_TRAVERSAL_POLICY, "counting":xone_protocol_math::work_budget::COUNTING_RULE});
+            quality["traversalBudget"] = super::traversal_budget_report(usage);
         }
         if let Some(baseline) = optimized
             .single_route_baseline
