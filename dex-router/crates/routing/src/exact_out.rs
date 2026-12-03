@@ -932,9 +932,10 @@ fn search_candidates_inner(
         replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
             .map(|(quote, _)| quote)
     };
-    let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()])]);
+    let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()], false)]);
     let mut next_tokens = Vec::new();
     let mut next_labels = BTreeMap::<String, Vec<ExactOutPathQuote>>::new();
+    let mut native_suffixes = BTreeMap::<String, Vec<(Vec<Edge>, Vec<String>)>>::new();
     let mut full_order_suffixes = BTreeMap::<String, ExactOutPathQuote>::new();
     let mut dropped_labels = 0;
     let label_limit = budget.max_candidates.max(4);
@@ -952,7 +953,7 @@ fn search_candidates_inner(
     let mut full_quote_over_input_limit = false;
     let mut hop_group = 0;
     let mut continuation_counts = BTreeMap::new();
-    'search: while let Some((token, edges, tokens)) = queue.pop_front() {
+    'search: while let Some((token, edges, tokens, requires_native_pair)) = queue.pop_front() {
         hop_group += 1;
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
@@ -1023,6 +1024,9 @@ fn search_candidates_inner(
             for (variant, next_edges) in
                 [Some(next_edges), paired].into_iter().flatten().enumerate()
             {
+                if requires_native_pair && variant == 0 {
+                    continue;
+                }
                 if evaluations >= budget.max_expansions {
                     exhausted = true;
                     break 'search;
@@ -1177,8 +1181,7 @@ fn search_candidates_inner(
                     }
                 } else if let Some(label) = proposed {
                     if execution.max_pools_per_hop.is_some() {
-                        // Failed reverse probes consume search work but do
-                        // not create a viable continuation.
+                        // Viable reverse probes occupy a continuation slot.
                         hop_pools.insert(edge.pool_id.as_str());
                         continuation_counts.insert(hop_group, hop_pools.len());
                     }
@@ -1202,6 +1205,32 @@ fn search_candidates_inner(
                         if labels.len() > label_limit {
                             labels.pop();
                             dropped_labels += 1;
+                        }
+                    } else {
+                        dropped_labels += 1;
+                    }
+                } else if !requires_native_pair && edges.len() + 2 <= budget.max_hops
+                    && next_edges.first().is_some_and(|first| {
+                        !first.orca_two_hop && first.from_token.is_none()
+                            && xone_domain::orca::supports_swap_profile(&first.protocol)
+                    })
+                {
+                    // An unfunded intermediate account can prevent this suffix
+                    // from quoting alone. The preceding Orca hop may transfer
+                    // directly between the vaults of the same two-hop instruction.
+                    let suffixes = native_suffixes.entry(from.clone()).or_default();
+                    if suffixes.len() < label_limit {
+                        let path_tokens = std::iter::once(from.clone())
+                            .chain(tokens.iter().cloned())
+                            .collect();
+                        suffixes.push((next_edges, path_tokens));
+                        next_labels.entry(from.clone()).or_insert_with(|| {
+                            next_tokens.push(from.clone());
+                            Vec::new()
+                        });
+                        if execution.max_pools_per_hop.is_some() {
+                            hop_pools.insert(edge.pool_id.as_str());
+                            continuation_counts.insert(hop_group, hop_pools.len());
                         }
                     } else {
                         dropped_labels += 1;
@@ -1230,11 +1259,17 @@ fn search_candidates_inner(
                         labels.push(full);
                     }
                 }
+                let remaining_labels = label_limit.saturating_sub(labels.len());
                 queue.extend(
                     labels
                         .into_iter()
-                        .map(|path| (token.clone(), path.edges, path.tokens)),
+                        .map(|path| (token.clone(), path.edges, path.tokens, false)),
                 );
+                if let Some(suffixes) = native_suffixes.remove(&token) {
+                    dropped_labels += suffixes.len().saturating_sub(remaining_labels);
+                    queue.extend(suffixes.into_iter().take(remaining_labels)
+                        .map(|(edges, tokens)| (token.clone(), edges, tokens, true)));
+                }
             }
         }
     }
