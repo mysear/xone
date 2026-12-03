@@ -595,6 +595,7 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
     }
     let mut owners = std::collections::BTreeMap::new();
     let mut token_identity = None;
+    let mut mints = std::collections::BTreeMap::new();
     for p in rows {
         let mut mutable = vec![p.pool_id.clone()];
         if let Some(m) = &p.meteora {
@@ -613,6 +614,20 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
                 return Err(err("METEORA_SHARED_PROGRAM_VERSION"));
             }
             token_identity = Some(identity);
+            let token0 = m.token2022.as_ref().map(|token| {
+                (
+                    &token.programdata,
+                    token.deployed_slot,
+                    &token.program_code_sha256,
+                    token.bank_epoch,
+                    &token.mint_data,
+                )
+            });
+            for (mint, identity) in [(&p.token0, token0), (&p.token1, None)] {
+                if mints.insert(mint, identity).is_some_and(|old| old != identity) {
+                    return Err(err("METEORA_SHARED_MINT_STATE"));
+                }
+            }
         }
         if let Some(m) = &p.orca_whirlpool {
             mutable.extend([m.vault0.clone(), m.vault1.clone(), m.oracle.clone()]);
