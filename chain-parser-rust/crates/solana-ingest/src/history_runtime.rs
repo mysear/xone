@@ -2632,10 +2632,19 @@ struct ArchiveBatch<'a> {
     meter: Option<&'a HistoryTurnWork>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub struct ReplayBatchStatus {
+    claimed: usize,
+    committed: usize,
+    prepared_full_ranges: usize,
+    rpc_pressured: usize,
+}
+
 struct ReplayWindow {
     maximum: u8,
     limit: u8,
     full_successes: u8,
+    last_batch: Option<ReplayBatchStatus>,
 }
 
 impl ReplayWindow {
@@ -2644,6 +2653,7 @@ impl ReplayWindow {
             maximum,
             limit: maximum,
             full_successes: 0,
+            last_batch: None,
         }
     }
 
@@ -2678,6 +2688,7 @@ struct LastHistoryTurn {
     error: String,
     archive_error: String,
     replay_parallel_pages: Option<u8>,
+    last_replay_batch: Option<ReplayBatchStatus>,
 }
 
 struct HistoryWorker {
@@ -2697,6 +2708,7 @@ pub struct HistoryRuntimeStatus {
     pub process_parallel_pages: usize,
     pub available_process_pages: usize,
     pub replay_parallel_pages: u8,
+    pub last_replay_batch: Option<ReplayBatchStatus>,
     pub shared_closing_head_reads: u64,
     pub rpc_read_timeout_ms: u64,
     pub closed: bool,
@@ -2752,13 +2764,13 @@ async fn finish_in_order<R, T, F>(
     reads: impl Stream<Item = R>,
     count: usize,
     mut finish: impl FnMut(T) -> F,
-) -> Result<usize>
+) -> (usize, Result<()>)
 where
     R: Future<Output = T>,
     F: Future<Output = Result<bool>>,
 {
     if count == 0 {
-        return Ok(0);
+        return (0, Ok(()));
     }
     let (send, mut ready) = tokio::sync::mpsc::channel(count);
     let read = async move {
@@ -2771,11 +2783,13 @@ where
         }
     };
     let settle = async {
-        let mut result = Ok(0);
+        let mut saved = 0;
+        let mut result = Ok(());
         while let Some(page) = ready.recv().await {
             let settled = finish(page).await;
+            saved += usize::from(matches!(&settled, Ok(true)));
             result = match (result, settled) {
-                (Ok(saved), Ok(next)) => Ok(saved + usize::from(next)),
+                (Ok(()), Ok(_)) => Ok(()),
                 (Err(previous), Err(next))
                     if source_budget_or_availability_error(&previous)
                         && !source_budget_or_availability_error(&next) =>
@@ -2785,7 +2799,7 @@ where
                 (Err(error), _) | (_, Err(error)) => Err(error),
             };
         }
-        result
+        (saved, result)
     };
     // Keep reading while prior results settle. The stream yields in input
     // order, and the bounded channel holds at most this turn's pages.
@@ -2944,6 +2958,7 @@ impl HistoryRuntime {
             process_parallel_pages: self.replay_page_limit,
             available_process_pages: self.replay_page_slots.available_permits(),
             replay_parallel_pages: s.replay_parallel_pages.unwrap_or(worker.parallel_pages),
+            last_replay_batch: s.last_replay_batch,
             shared_closing_head_reads: worker.shared_closing_head_reads.load(Ordering::Relaxed),
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
@@ -3617,7 +3632,7 @@ impl HistoryRuntime {
             )
             .await
         });
-        let result = finish_in_order(reads, batch.limit, |uploaded| async move {
+        let (archived, result) = finish_in_order(reads, batch.limit, |uploaded| async move {
             if self.history_cancelled(stop, changes) {
                 return Ok(false);
             }
@@ -3635,7 +3650,7 @@ impl HistoryRuntime {
         if let Some((work, meter)) = work.zip(batch.meter) {
             meter.charge(work.elapsed()?);
         }
-        result.map(|archived| archived != 0)
+        result.map(|()| archived != 0)
     }
 
     fn history_cancelled(
@@ -3772,7 +3787,7 @@ impl HistoryRuntime {
         let count = reads.len();
         let mut pressured = 0;
         let mut full_pages = 0;
-        let result = finish_in_order(stream::iter(reads), count, |(claim, outcome, slot)| {
+        let (committed, result) = finish_in_order(stream::iter(reads), count, |(claim, outcome, slot)| {
             full_pages += usize::from(matches!(
                 &outcome,
                 Ok(Some(PreparedHistoryRead::Page(page))) if page.fills_claim()
@@ -3799,14 +3814,20 @@ impl HistoryRuntime {
             }
         })
         .await;
+        window.last_batch = Some(ReplayBatchStatus {
+            claimed: count,
+            committed,
+            prepared_full_ranges: full_pages,
+            rpc_pressured: pressured,
+        });
         if !self.history_cancelled(stop, changes) {
             window.observe(
                 count as u8,
                 pressured,
-                full_pages == count && result.as_ref().is_ok_and(|&committed| committed == count),
+                full_pages == count && committed == count,
             );
         }
-        result.map(|committed| committed != 0)
+        result.map(|()| committed != 0)
     }
 
     async fn fetch_claim(
@@ -4146,6 +4167,7 @@ impl HistoryRuntime {
             }
             if let Ok(mut s) = worker.status.lock() {
                 s.replay_parallel_pages = Some(replay_window.limit);
+                s.last_replay_batch = replay_window.last_batch;
                 if remote.is_some() {
                     s.archive_error = archived
                         .as_ref()
