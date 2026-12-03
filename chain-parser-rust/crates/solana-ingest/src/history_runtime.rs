@@ -2742,6 +2742,7 @@ impl HistoryRuntime {
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<Option<UploadedHistory>> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
         if self.history_cancelled(stop, changes) {
             return Ok(None);
         }
@@ -2754,11 +2755,14 @@ impl HistoryRuntime {
         if self.history_cancelled(stop, changes) {
             return Ok(None);
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(err("HISTORY_ARCHIVE_DEADLINE"));
+        }
         let receipt = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(None),
             _ = changes.changed() => return Ok(None),
-            result = tokio::time::timeout(self.timeout, remote.archive_history(&page)) => {
+            result = tokio::time::timeout_at(deadline, remote.archive_history(&page)) => {
                 result.map_err(|_| err("HISTORY_ARCHIVE_DEADLINE"))??
             }
         };
