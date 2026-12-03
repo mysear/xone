@@ -150,6 +150,28 @@ def read_witness(endpoint, method, params):
     return rpc_result(read_witness_record(endpoint, method, params)['response'])
 
 
+def verify_transaction_metadata(archived, observed):
+    archived_meta, observed_meta = archived['meta'], observed['meta']
+    require('err' in archived_meta and 'err' in observed_meta
+            and type(archived_meta.get('fee')) is int and archived_meta['fee'] >= 0,
+            'live-history-witness-transaction-metadata')
+    for field in ('err', 'fee', 'computeUnitsConsumed', 'costUnits'):
+        expected, actual = archived_meta.get(field), observed_meta.get(field)
+        require(type(expected) is type(actual) and expected == actual,
+                'live-history-witness-transaction-metadata')
+    for metadata in (archived_meta, observed_meta):
+        error = metadata['err']
+        expected_status = {'Ok': None} if error is None else {'Err': error}
+        require(metadata.get('status', expected_status) == expected_status,
+                'live-history-witness-transaction-status')
+    # Older history pages may have used an RPC request without a version ceiling.
+    archived_digest = rpc_transaction_projection_sha256(
+        archived['transaction'], archived_meta, archived.get('version', 'legacy'))
+    observed_digest = rpc_transaction_projection_sha256(
+        observed['transaction'], observed_meta, observed.get('version'))
+    require(archived_digest == observed_digest, 'live-history-witness-transaction-projection')
+
+
 def witness_page(page, endpoint, *, transaction_metadata=False):
     def read(method, params):
         return read_witness(endpoint, method, params)
@@ -232,12 +254,7 @@ def witness_page(page, endpoint, *, transaction_metadata=False):
         result = {'slot': slot, 'hash': entry['hash'], 'transactions': len(primary)}
         if transaction_metadata:
             for archived, observed in zip(transactions, witness['transactions'], strict=True):
-                for field in ('err', 'fee', 'computeUnitsConsumed', 'costUnits'):
-                    left, right = archived['meta'].get(field), observed['meta'].get(field)
-                    require(type(left) is type(right) and left == right, 'live-history-witness-transaction-metadata')
-                require(rpc_transaction_projection_sha256(archived['transaction'], archived['meta'], archived.get('version'))
-                        == rpc_transaction_projection_sha256(observed['transaction'], observed['meta'], observed.get('version')),
-                        'live-history-witness-transaction-projection')
+                verify_transaction_metadata(archived, observed)
             result['transaction_metadata_verified'] = True
             result['transaction_witness_response_sha256'] = witness_record['raw_response_sha256']
         evidence.append(result)
