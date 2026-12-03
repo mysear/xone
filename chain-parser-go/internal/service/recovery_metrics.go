@@ -38,6 +38,9 @@ func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
 		fmt.Fprintf(w, "xone_history_gap_range_count{chain=%q} %d\nxone_history_lag_blocks{chain=%q} %d\nxone_history_baseline_registration_pending{chain=%q} %d\n", chain, len(status.Queue.Gaps), chain, status.Queue.LagBlocks, chain, pending)
 		fmt.Fprintf(w, "xone_history_backlog_blocks{chain=%q} %d\nxone_history_unqueued_blocks{chain=%q} %d\n",
 			chain, status.Queue.BacklogBlocks, chain, status.Queue.UnqueuedBlocks)
+		if status.RepairETASeconds != nil {
+			fmt.Fprintf(w, "xone_history_repair_eta_seconds{chain=%q} %.3f\n", chain, *status.RepairETASeconds)
+		}
 	}
 }
 

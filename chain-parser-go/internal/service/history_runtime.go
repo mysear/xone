@@ -79,6 +79,7 @@ type HistoryRuntimeStatus struct {
 	LastError                        string
 	CompletedBlocks                  uint64
 	LastCompletedAt                  time.Time
+	RepairETASeconds                 *float64 `json:",omitempty"`
 	Queue                            reducer.HistoryQueueStatus
 }
 type HistoryRuntime struct {
@@ -103,7 +104,11 @@ type HistoryRuntime struct {
 	rawRecoveryError        string
 	completedBlocks         uint64
 	lastCompletedAt         time.Time
+	lastScopeCompletion     time.Time
+	completionInterval      time.Duration
 }
+
+const historyCompletionSampleMaxAge = time.Minute
 
 func NewHistoryRuntime(o HistoryRuntimeOptions) (*HistoryRuntime, error) {
 	if o.Queue == nil || o.Config.Namespace != "history" || o.Config.OnlineWrite || math.IsNaN(o.Config.MaxShare) || math.IsInf(o.Config.MaxShare, 0) || o.Config.MaxShare < 0 {
@@ -263,7 +268,18 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 			e = r.sink.Complete(ctx, claim, facts, candidates, rawGroups...)
 			if e == nil {
 				r.completedBlocks++
-				r.lastCompletedAt = time.Now()
+				now := time.Now()
+				interval := now.Sub(r.lastScopeCompletion)
+				switch {
+				case interval <= 0 || interval > historyCompletionSampleMaxAge:
+					r.completionInterval = 0
+				case r.completionInterval == 0:
+					r.completionInterval = interval
+				default:
+					r.completionInterval += (interval - r.completionInterval) / 4
+				}
+				r.lastScopeCompletion = now
+				r.lastCompletedAt = now
 			}
 		} else if e == nil {
 			e = context.Canceled
@@ -352,6 +368,8 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 	st := HistoryRuntimeStatus{Enabled: r.options.Config.Enabled, Paused: r.paused || r.options.Config.MaxShare == 0, Running: r.stepCancel != nil, Closed: r.closed, MaxShare: r.options.Config.MaxShare, LastWork: r.lastWork, Cooldown: r.cooldown, LastError: r.lastError}
 	st.CompletedBlocks = r.completedBlocks
 	st.LastCompletedAt = r.lastCompletedAt
+	interval := r.completionInterval
+	lastScopeCompletion := r.lastScopeCompletion
 	if st.LastError == "" {
 		st.LastError = r.rawRecoveryError
 	}
@@ -363,6 +381,16 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 		st.Queue.ScopeStale = true
 		st.Queue.Complete = false
 		st.Queue.Covered = nil
+	}
+	if e == nil && !st.Queue.ScopeStale {
+		if st.Queue.Complete {
+			done := 0.0
+			st.RepairETASeconds = &done
+		} else if st.Enabled && !st.Paused && !st.Closed && st.LastError == "" &&
+			interval > 0 && time.Since(lastScopeCompletion) <= historyCompletionSampleMaxAge {
+			eta := float64(st.Queue.BacklogBlocks) * interval.Seconds()
+			st.RepairETASeconds = &eta
+		}
 	}
 	return st, e
 }
@@ -421,6 +449,8 @@ func (r *HistoryRuntime) suspendScope() {
 
 func (r *HistoryRuntime) suspendScopeLocked() {
 	r.scopePending = true
+	r.lastScopeCompletion = time.Time{}
+	r.completionInterval = 0
 	if r.stepCancel != nil {
 		r.stepCancel()
 	}
