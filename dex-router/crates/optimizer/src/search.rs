@@ -8,7 +8,7 @@ use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
 use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
@@ -641,13 +641,15 @@ impl Solver<'_, '_, '_> {
         max_splits: usize,
         completed: &mut BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<()> {
-        let seed_budget = self.limits.max_evaluations / 3;
+        let ceiling = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 3;
+        let mut scored_prefixes = BTreeMap::new();
         for splits in 3..=max_splits {
-            let quota = seed_budget / (max_splits - 2);
-            if quota == 0 {
+            let remaining_budget = ceiling.saturating_sub(self.evaluations);
+            if remaining_budget < splits {
                 break;
             }
-            let end = self.evaluations.saturating_add(quota);
+            let quota = (remaining_budget / (max_splits - splits + 1)).max(splits);
+            let end = self.evaluations + quota;
             let mut beam: Vec<(Vec<(usize, usize)>, BigUint)> = vec![(vec![], BigUint::zero())];
             for depth in 0..splits {
                 let used = self.limits.parts * depth / splits;
@@ -672,8 +674,17 @@ impl Solver<'_, '_, '_> {
                                 self.evaluate(&proposal)?;
                                 completed.insert(proposal);
                             }
-                        } else if let Some(allocation) = self.evaluate(&proposal)? {
-                            next.push((proposal, allocation.net_buy_amount.0));
+                        } else {
+                            let score = match scored_prefixes.entry(proposal.clone()) {
+                                Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(entry) => entry.insert(
+                                    self.evaluate(&proposal)?
+                                        .map(|allocation| allocation.net_buy_amount.0),
+                                ),
+                            };
+                            if let Some(net) = score {
+                                next.push((proposal, net.clone()));
+                            }
                         }
                     }
                     if self.evaluations >= layer_end || self.exhausted {
