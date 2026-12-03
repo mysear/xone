@@ -696,6 +696,17 @@ fn source_budget_or_availability_error(error: &xone_domain::Error) -> bool {
     can_shorten_transaction_read(error) || error.0 == "HISTORY_SOURCE_DEADLINE"
 }
 
+fn source_retry_priority(error: &xone_domain::Error) -> u8 {
+    match error.0.as_str() {
+        "HISTORY_RESPONSE_BUDGET" => 4,
+        // These observations can trigger a retention-floor probe.
+        "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN" => 3,
+        "HISTORY_SOURCE_DEADLINE" => 2,
+        "HISTORY_HTTP_RETRY_AFTER" => 0,
+        _ => 1,
+    }
+}
+
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
     let mut missing = BTreeMap::new();
     for block in &mut page.produced {
@@ -2909,11 +2920,11 @@ impl HistoryRuntime {
                 proof_reserve: 0,
                 rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
             };
-            match tokio::time::timeout_at(end, read(reader, end)).await {
+            let failure = match tokio::time::timeout_at(end, read(reader, end)).await {
                 Ok(Ok(result)) => return Ok(result),
                 // Another RPC may serialize the same finalized block more
                 // compactly. Retry within the original transfer budget.
-                Ok(Err(e)) if e.0 == RPC_RESPONSE_LIMIT => last = err("HISTORY_RESPONSE_BUDGET"),
+                Ok(Err(e)) if e.0 == RPC_RESPONSE_LIMIT => err("HISTORY_RESPONSE_BUDGET"),
                 Ok(Err(e))
                     if source_read_unavailable(&e)
                         || matches!(
@@ -2924,10 +2935,13 @@ impl HistoryRuntime {
                                 | "HISTORY_SOURCE_DEADLINE"
                         ) =>
                 {
-                    last = e
+                    e
                 }
                 Ok(Err(e)) => return Err(e),
-                Err(_) => last = err("HISTORY_SOURCE_DEADLINE"),
+                Err(_) => err("HISTORY_SOURCE_DEADLINE"),
+            };
+            if source_retry_priority(&failure) >= source_retry_priority(&last) {
+                last = failure;
             }
         }
         Err(last)
