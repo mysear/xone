@@ -569,6 +569,14 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             require(estimate.get('buyAmount') == request['buyAmount']
                     and estimate.get('minBuyAmount') == request['buyAmount'],
                     'historical-router-replay-exact-out-amount-binding')
+            amounts = (estimate.get('grossBuyAmount'), estimate.get('outputSurplus'),
+                       request['buyAmount'])
+            require(all(isinstance(amount, str) and 0 < len(amount) <= 78
+                        and amount.isascii() and amount.isdecimal() for amount in amounts),
+                    'historical-router-replay-output-surplus')
+            gross, surplus, target = map(int, amounts)
+            require(target > 0 and gross == target + surplus,
+                    'historical-router-replay-output-surplus')
         if estimate['kind'] == 'EXACT_OUT' and 'maxSellAmount' in request:
             amounts = (estimate.get('requiredSellAmount'), estimate.get('unusedInputBudget'),
                        request['maxSellAmount'])
