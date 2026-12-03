@@ -339,7 +339,6 @@ func (r *CatalogRuntime) begin(ctx context.Context, anchor ingest.CatalogAnchor,
 	sort.SliceStable(blocks, func(i, j int) bool {
 		return blocks[i].Namespace == ingest.CatalogOnline && blocks[j].Namespace != ingest.CatalogOnline
 	})
-	historyBudget := time.Duration(r.options.Config.TimeoutMS) * time.Millisecond / 4
 	var historyCtx context.Context
 	historyError := ""
 	for _, saved := range blocks {
@@ -356,7 +355,7 @@ func (r *CatalogRuntime) begin(ctx context.Context, anchor ingest.CatalogAnchor,
 			}
 			if historyCtx == nil {
 				var cancel context.CancelFunc
-				historyCtx, cancel = context.WithTimeout(ctx, historyBudget)
+				historyCtx, cancel = r.historyContext(ctx)
 				defer cancel()
 			}
 			replayCtx = historyCtx
@@ -576,7 +575,7 @@ func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAn
 		if len(candidates) > 0 {
 			admitCtx, cancel := ctx, func() {}
 			if ns == ingest.CatalogHistory {
-				admitCtx, cancel = context.WithTimeout(ctx, time.Duration(r.options.Config.TimeoutMS)*time.Millisecond/4)
+				admitCtx, cancel = r.historyContext(ctx)
 			}
 			err := r.admit(admitCtx, ns, candidates, revision)
 			cancel()
@@ -597,6 +596,15 @@ func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAn
 		}
 	}
 	return nil
+}
+
+func (r *CatalogRuntime) historyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := time.Duration(r.options.Config.TimeoutMS) * time.Millisecond / 4
+	if deadline, ok := ctx.Deadline(); ok {
+		// Preserve time for the online fence and publication after optional history.
+		budget = min(budget, time.Until(deadline)/4)
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // Revoke may run while RPC is in flight. Epoch cancellation and revision checks
