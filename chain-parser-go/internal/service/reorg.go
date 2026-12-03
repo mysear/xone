@@ -84,6 +84,15 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e != nil {
 		return e
 	}
+	if head.ChainKey != ch.Key ||
+		(head.Hash == old.Reference.Block.Hash && head != old.Reference.Block) {
+		return errors.New("REORG_HEAD_IDENTITY")
+	}
+	candidate := old
+	candidate.Reference.Block = head
+	if e = bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+		return e
+	}
 	if e = a.ConfirmBlock(ctx, head); e != nil {
 		return e
 	}
@@ -164,8 +173,8 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		if err != nil {
 			return err
 		}
-		first := facts[0].Block
-		if !first.Extends(previous.Reference.Block) {
+		if len(facts) == 0 || !facts[0].Block.Extends(previous.Reference.Block) ||
+			facts[len(facts)-1].Block != nextBlock || nextBlock.Number > head.Number {
 			return errors.New("REORG_BRANCH_CONTINUITY")
 		}
 		next := previous
