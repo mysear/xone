@@ -984,6 +984,9 @@ fn search_candidates_inner(
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
             }
+            if e.to != buy && edges.len() + 1 == budget.max_hops {
+                continue;
+            }
             if let Some(limit) = execution.max_pools_per_hop {
                 if !hop_pools.contains(e.pool_id.as_str()) && hop_pools.len() >= limit {
                     pool_limit_hit = true;
