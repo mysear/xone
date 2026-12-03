@@ -38,15 +38,14 @@ func (s *Service) recordHistoryBaseline(ctx context.Context, chain config.Chain,
 		}
 		s.historyMu.Lock()
 		s.historyRuntime[chain.Key] = opened
-		delete(s.historyInitErrors, chain.Key)
 		s.historyMu.Unlock()
 		history = opened
-		if e = history.Start(lifetime); e != nil {
-			s.setHistoryInitError(chain.Key, e)
-			return
-		}
 	} else if err := history.UpdateScope(ctx, scope, snapshot.Reference); err != nil {
 		s.setHistoryInitError(chain.Key, err)
+		return
+	}
+	if e := history.Start(lifetime); e != nil {
+		s.setHistoryInitError(chain.Key, e)
 		return
 	}
 	// This is a bounded local namespace write after the owner commit. A source or
@@ -59,13 +58,26 @@ func (s *Service) recordHistoryBaseline(ctx context.Context, chain config.Chain,
 	delete(s.historyInitErrors, chain.Key)
 	s.historyMu.Unlock()
 }
+func (s *Service) retryHistoryBaseline(ctx context.Context, chain config.Chain) {
+	s.historyMu.Lock()
+	pending := s.historyInitErrors[chain.Key] != ""
+	s.historyMu.Unlock()
+	if pending {
+		if snapshot, ready := s.stores[chain.Key].Current(); ready {
+			s.recordHistoryBaseline(ctx, chain, snapshot)
+		}
+	}
+}
 func (s *Service) setHistoryInitError(key string, err error) {
 	s.historyMu.Lock()
+	previous := s.historyInitErrors[key]
 	if s.historyInitErrors != nil {
 		s.historyInitErrors[key] = err.Error()
 	}
 	s.historyMu.Unlock()
-	s.log.Event("warn", "history_background_retry", map[string]any{"chain_key": key, "error_code": err.Error(), "history_blocks_readiness": false})
+	if previous != err.Error() {
+		s.log.Event("warn", "history_background_retry", map[string]any{"chain_key": key, "error_code": err.Error(), "history_blocks_readiness": false})
+	}
 }
 func (s *Service) addNormalHistoryStatus(ctx context.Context, key string, status map[string]any) {
 	s.historyMu.Lock()

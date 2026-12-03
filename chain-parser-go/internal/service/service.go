@@ -567,10 +567,11 @@ func (s *Service) tickChain(ctx context.Context, chain config.Chain, actor *chai
 			}
 		}
 	}
-	if s.source != nil {
+	if !eligible {
 		return
 	}
-	if !eligible {
+	s.retryHistoryBaseline(ctx, chain)
+	if s.source != nil {
 		return
 	}
 	if e := s.syncChain(ctx, chain); e != nil {
