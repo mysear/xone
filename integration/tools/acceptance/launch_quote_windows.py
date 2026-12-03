@@ -145,8 +145,11 @@ def main():
                         help='fixed Base Slipstream deployment capture directory')
     parser.add_argument('--slipstream-static-getters', type=Path,
                         help='MPT-bound getter evidence for the fixed deployment')
-    parser.add_argument('--slipstream-quoter-rpc-url', action='append', default=[],
-                        help='two Base RPC endpoints for fixed-block QuoterV2 evidence')
+    slipstream_quoter = parser.add_mutually_exclusive_group()
+    slipstream_quoter.add_argument('--slipstream-quoter-rpc-url', action='append', default=[],
+                                   help='two Base RPC endpoints for fixed-block QuoterV2 evidence')
+    slipstream_quoter.add_argument('--slipstream-quoter-report', type=Path,
+                                   help='retained bound report for offline QuoterV2 reference replay')
     parser.add_argument('--require-bidirectional-coverage', action='store_true',
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
     parser.add_argument('--require-configured-deployment-coverage', action='store_true',
@@ -161,11 +164,12 @@ def main():
         parser.error('the case timeout must exceed the Solana capture timeout')
     directory = args.output.resolve()
     static_slipstream = bool(args.slipstream_static_case or args.slipstream_static_getters
-                             or args.slipstream_quoter_rpc_url)
+                             or args.slipstream_quoter_rpc_url or args.slipstream_quoter_report)
     if static_slipstream:
         if (args.slipstream_static_case is None or args.slipstream_static_getters is None
-                or not valid_quoter_sources(args.slipstream_quoter_rpc_url)):
-            parser.error('static Slipstream requires the capture, getter evidence and two distinct HTTPS RPC hosts')
+                or (args.slipstream_quoter_report is None
+                    and not valid_quoter_sources(args.slipstream_quoter_rpc_url))):
+            parser.error('static Slipstream requires the capture, getter evidence and either a retained report or two distinct HTTPS RPC hosts')
         if not directory.is_relative_to((ROOT / 'integration/artifacts/local').resolve()):
             parser.error('static Slipstream requires output under integration/artifacts/local')
     directory.mkdir(mode=0o700)
@@ -210,8 +214,11 @@ def main():
                    '--parser-bin', str(args.evm_parser.resolve()),
                    '--router-bin', str(args.router.resolve()),
                    '--out', str(directory / case), '--check-slipstream-exact-out']
-        for url in args.slipstream_quoter_rpc_url:
-            command.extend(('--slipstream-quoter-rpc-url', url))
+        if args.slipstream_quoter_report is not None:
+            command.extend(('--slipstream-quoter-report', str(args.slipstream_quoter_report.resolve())))
+        else:
+            for url in args.slipstream_quoter_rpc_url:
+                command.extend(('--slipstream-quoter-rpc-url', url))
         outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
                                        chain='evm:8453', required_profile='aerodrome-slipstream')
         outcomes.append(outcome)

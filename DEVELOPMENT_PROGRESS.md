@@ -28,6 +28,10 @@ ExactOut 在同一预算内比较终点物理池，按可出资的整单输入�
 
 数学层预算入口进一步核对到 `protocol-math/src/v3.rs` 的 ExactIn 和 ExactOut 循环、`raydium_clmm.rs` 的 tick 与 bitmap 遍历、`orca.rs` 的 Whirlpool 遍历，以及 `singleton.rs` 和 `lfj.rs` 的 bin 遍历。这些循环读取池状态的 `max_steps`，V3 的逐步 trace 只在单次数学调用中生成。请求级预算需要在循环发生时累计，包括失败探测的工作量，并贯穿候选搜索与分配重算；仅统计成功报价 trace 或修改某个池的 `max_steps` 无法证明请求累计上限。后续已增加同步计算范围内的累计计数，接入上述循环、Meteora 与 Infinity Bin，并提供可选配置 `routing.max_touched_ticks`。正式双向报价和估价入口已包裹计算范围，成功响应发布 `traversalBudget`。Pancake BSC LM、Pancake LM 和 Slipstream 上下文适配器复用 V3 trace 入口，沿用同一循环计数。分配器已增加预算耗尽时保留现有可行方案的处理。候选搜索已增加遍历预算截断时保留成功候选的处理。源码进一步核对确认 `execution-plan/src/lib.rs` 和 `exact_out.rs` 的构建入口校验分配并生成承诺，入口未调用协议交换数学；计划构建的重复数学重算疑点已排除。候选搜索已限制在剩余遍历配额的一半，保留剩余配额给分配重算。可选配置 `routing.max_pools_per_hop` 已接入正式报价、在线估价与历史估价。每次路径扩展按物理池去重计数，优先考虑能完成路线的池，成功响应通过 `candidateSearch.poolLimitHit` 标记池数截断。统一编译和回归仍待运行。该批代码尚未取得运行验证。
 
+2026-12-04，EVM 历史补扫接入持久化待登记基线、队列容量重试、相邻区间复用和在线代次租约失效。撤销在线范围时取消旧补扫 RPC，新范围绑定后恢复。Solana 队列新增容量指标，范围重绑定保留待恢复槽位，字节预算不足时优先保留当前规范版本的任务进度。
+
+本批报价开发已接入整单回退与分片候选的预算预留、容量探测组合和网格评估去重。固定 EVM 池的验收入口可以采集相邻区块上的四种报价，并校验父哈希及同块金额。Base 静态 Slipstream 的固定块验收可以采集双源 QuoterV2 原始响应，也可以复用留存证据离线运行。统一回归、主网联验和性能验收尚未执行。
+
 <a id="chain-parsing-and-quotes-2026-11-30"></a>
 
 ## 首批链的区块解析与兑换量计算（2026-11-30）
