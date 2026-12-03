@@ -659,6 +659,28 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 			return HistoryClaim{}, ErrHistoryIdle
 		}
 	}
+	pending, e := q.store.pendingHistoryBaseline()
+	if e != nil {
+		return HistoryClaim{}, e
+	}
+	registered := false
+	if pending.Block.ChainKey != "" {
+		ref := q.store.durable
+		previousJobs := append([]HistoryJob(nil), d.Jobs...)
+		e = q.addBaseline(ctx, &d, ref, q.store.durableGaps)
+		if e == nil {
+			e = q.consumePendingBaseline(ctx, &d, ref, b)
+		}
+		switch {
+		case e == nil:
+			registered = true
+		case errors.Is(e, ErrHistoryCapacity):
+			// Existing jobs can still progress and free room for a future claim.
+			d.Jobs = previousJobs
+		default:
+			return HistoryClaim{}, e
+		}
+	}
 	for i := range d.Jobs {
 		j := &d.Jobs[i]
 		if j.Done || now.Before(j.RetryAt) {
@@ -676,7 +698,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		c := HistoryClaim{Height: j.Next, From: j.From, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
 		return c, q.save(ctx, d, b)
 	}
-	if switched {
+	if switched || registered {
 		if e = q.save(ctx, d, b); e != nil {
 			return HistoryClaim{}, e
 		}
