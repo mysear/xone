@@ -487,6 +487,10 @@ fn max_path_rate<'a>(
                 return None;
             }
             if effective_input_reserve.is_some() {
+                // Compose with a linear upper bound for hops without a
+                // finite reserve model. Linear hops preserve the curvature
+                // already contributed by any preceding reserve hop.
+                curvature *= &*denominator;
                 if matches!(
                     *edge_scope,
                     Scope::StandardUniswapV2 | Scope::WithReserveV2 | Scope::WithPancakeV2
@@ -502,17 +506,18 @@ fn max_path_rate<'a>(
                     } else {
                         pool.fee_denominator - pool.fee_numerator
                     };
-                    curvature = &*denominator * &curvature + &output_rate * fee_factor;
-                } else {
-                    effective_input_reserve = None;
-                    curves.clear();
+                    curvature += &output_rate * fee_factor;
                 }
             }
             output_rate *= &*numerator;
             input_rate *= &*denominator;
             scope = scope.max(*edge_scope);
         }
-        if let Some(reserve) = &mut effective_input_reserve {
+        if curvature.is_zero() {
+            // A completely linear path has no finite effective reserve.
+            effective_input_reserve = None;
+            curves.clear();
+        } else if let Some(reserve) = &mut effective_input_reserve {
             // Rounding B/C up relaxes this path's finite-size curve.
             *reserve += (&input_rate + &curvature - BigUint::one()) / &curvature;
             curves.push(Curve {
