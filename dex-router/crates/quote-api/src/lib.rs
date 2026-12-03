@@ -977,13 +977,16 @@ impl Api {
         if expires <= now_ms() {
             return Err(err("QUOTE_EXPIRED"));
         }
+        let response = cached.response.clone();
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
         let capacity = (self.config.config.api.requests_per_minute as usize).clamp(16, 10000);
         if cache.len() >= capacity {
             if let Some(k) = cache.keys().next().cloned() {
                 cache.remove(&k);
             }
         }
-        let response = cached.response.clone();
         cache.insert(quote_id.clone(), cached);
         drop(cache);
         self.logger.event("info","quote_completed",json!({"quote_id":quote_id,"chain_key":request.chain_key,"quote_view_id":view.view_id,"graph_version":view.graph_version,"canonical_epoch":view.reference.canonical_epoch,"online_generation":view.reference.online_generation,"economic_policy_hash":self.config.economic_hash,"verification":response["verification"]["level"]}));

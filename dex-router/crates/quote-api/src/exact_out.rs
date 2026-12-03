@@ -661,6 +661,9 @@ impl Api {
             if expires <= now_ms() {
                 return Err(err("QUOTE_EXPIRED"));
             }
+            if Instant::now() >= deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
             let capacity = (self.config.config.api.requests_per_minute as usize).clamp(16, 10000);
             if cache.len() >= capacity {
                 if let Some(key) = cache.keys().next().cloned() {
