@@ -323,30 +323,22 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 					return err
 				}
 			}
-			if settlement {
-				tips, err := s.reorgOldTips(old.Reference, branch[0].Reference.Block, unit.NormalizedFacts.RevertedBlocks, true)
-				if err != nil {
-					return err
+			var reverted []domain.BlockRef
+			if unit.NormalizedFacts != nil {
+				reverted = unit.NormalizedFacts.RevertedBlocks
+			}
+			tips, err := s.reorgOldTips(old.Reference, branch[0].Reference.Block, reverted, settlement)
+			if err != nil {
+				return err
+			}
+			for _, hash := range tips {
+				if e = batch.Delete([]byte("undo/"+hash), nil); e != nil {
+					return e
 				}
-				for _, hash := range tips {
-					if e = batch.Delete([]byte("undo/"+hash), nil); e != nil {
-						return e
-					}
+				if settlement {
 					if e = batch.Delete([]byte(settlementUndoPrefix+hash), nil); e != nil {
 						return e
 					}
-				}
-			} else {
-				// Remove only the replaced branch's exact hashes.
-				for child := old.Reference; child.Block.Number > branch[0].Reference.Block.Number; {
-					if e = batch.Delete([]byte("undo/"+child.Block.Hash), nil); e != nil {
-						return e
-					}
-					previous, _, err := s.readUndo(child, false)
-					if err != nil {
-						return err
-					}
-					child = previous.Reference
 				}
 			}
 			for _, span := range spans {

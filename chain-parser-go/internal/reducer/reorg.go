@@ -182,17 +182,8 @@ func (s *Store) stageReorg(branch []domain.Snapshot, facts *domain.FactBatch, ma
 		}
 	}
 	if facts == nil {
-		ancestor := branch[0].Reference.Block
-		old := begin
-		for old.Block.Number > ancestor.Number {
-			parent, _, err := s.readUndo(old, false)
-			if err != nil {
-				return err
-			}
-			old = parent.Reference
-		}
-		if old.Block != ancestor {
-			return errors.New("REORG_STAGE_ANCESTOR")
+		if _, err := s.reorgOldTips(begin, branch[0].Reference.Block, nil, false); err != nil {
+			return err
 		}
 	}
 	b, e := json.Marshal(branch)
@@ -264,16 +255,19 @@ func (s *Store) reorgOldTips(child domain.SnapshotRef, anchor domain.BlockRef, e
 		identityError = "REORG_UNDO_SETTLEMENT_IDENTITY"
 	}
 	var tips []string
+	verify := expected != nil
 	for child.Block.Number > anchor.Number {
 		parent, blocks, err := s.readUndo(child, settlement)
 		if err != nil {
 			return nil, err
 		}
-		if len(blocks) > len(expected) || !slices.Equal(blocks, expected[:len(blocks)]) {
-			return nil, errors.New(identityError)
+		if verify {
+			if len(blocks) > len(expected) || !slices.Equal(blocks, expected[:len(blocks)]) {
+				return nil, errors.New(identityError)
+			}
+			expected = expected[len(blocks):]
 		}
 		tips = append(tips, child.Block.Hash)
-		expected = expected[len(blocks):]
 		child = parent.Reference
 	}
 	if child.Block != anchor || len(expected) != 0 {
