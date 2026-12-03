@@ -105,6 +105,7 @@ struct ReplayedBank {
     cursor: WalCursor,
     manifest_version: u32,
     manifest_sha256: String,
+    catalog_identity: String,
     account_count: usize,
     account_version_count: usize,
     transaction_count: usize,
@@ -201,7 +202,9 @@ fn materialize_bank(
 struct Replay<'a> {
     chain: &'a Chain,
     cfg: &'a YellowstoneConfig,
-    catalog: AdmittedCatalog,
+    catalog: Option<(String, AdmittedCatalog)>,
+    catalog_directory: PathBuf,
+    legacy_catalog_path: PathBuf,
     directory: PathBuf,
     remaining: BTreeMap<String, BTreeMap<BankId, NativeManifestRef>>,
     limits: StreamLimits,
@@ -212,7 +215,7 @@ struct Replay<'a> {
     banks: Vec<ReplayedBank>,
     unassembled_frames: u64,
     target_bank: Option<(u64, &'a str)>,
-    selected_bank: Option<ArchivedBankEvidence>,
+    selected_bank: Option<(String, ArchivedBankEvidence)>,
 }
 
 fn archived_chain(catalog: &AdmittedCatalog, boot: &Chain, pool_ids: &[String]) -> Result<Chain> {
@@ -247,6 +250,7 @@ impl Replay<'_> {
             }
             self.current = Some((source.clone(), record.wal_generation));
             self.assembler = None;
+            self.catalog = None;
         }
         let Some(refs) = self
             .remaining
@@ -271,6 +275,10 @@ impl Replay<'_> {
             self.unassembled_frames += 1;
             return Ok(());
         };
+        let (catalog_identity, catalog) = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| err("WAL_NATIVE_CATALOG_REQUIRED"))?;
         assembler.admit(
             ProjectedEvent {
                 source: source.clone(),
@@ -301,8 +309,11 @@ impl Replay<'_> {
                 if self.selected_bank.is_some() {
                     return Err(err("WAL_ARCHIVED_BANK_AMBIGUOUS"));
                 }
-                let chain = archived_chain(&self.catalog, self.chain, &proof.pool_ids)?;
-                self.selected_bank = Some(materialize_bank(&chain, &bank, &proof, &record)?);
+                let chain = archived_chain(catalog, self.chain, &proof.pool_ids)?;
+                self.selected_bank = Some((
+                    catalog_identity.clone(),
+                    materialize_bank(&chain, &bank, &proof, &record)?,
+                ));
             }
             self.remaining
                 .get_mut(&source.session_id)
@@ -319,6 +330,7 @@ impl Replay<'_> {
                 cursor: record.cursor.clone(),
                 manifest_version: proof.version,
                 manifest_sha256: proof.sha256,
+                catalog_identity: catalog_identity.clone(),
                 account_count: bank.accounts.len(),
                 account_version_count: bank.account_versions.len(),
                 transaction_count: bank.transactions.len(),
@@ -345,12 +357,30 @@ impl Replay<'_> {
         } else {
             &reference.load_pool_ids
         };
-        let chain = archived_chain(&self.catalog, self.chain, load_pool_ids)?;
+        if self.catalog.is_none() {
+            let path = if reference.catalog_identity.is_empty() {
+                self.legacy_catalog_path.clone()
+            } else if xone_domain::native_valuation::canonical_hex(&reference.catalog_identity, 32) {
+                self.catalog_directory.join(format!("{}.json", reference.catalog_identity))
+            } else {
+                return Err(err("WAL_NATIVE_CATALOG_DIGEST"));
+            };
+            let catalog = AdmittedCatalog::load(&path, self.chain, self.cfg)?;
+            self.catalog = Some((catalog.identity()?, catalog));
+        }
+        let (identity, catalog) = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| err("WAL_NATIVE_CATALOG_REQUIRED"))?;
+        if !reference.catalog_identity.is_empty() && &reference.catalog_identity != identity {
+            return Err(err("WAL_NATIVE_CATALOG_DIGEST"));
+        }
+        let chain = archived_chain(catalog, self.chain, load_pool_ids)?;
         let proof = BankManifest::load(
             &self.directory.join(&reference.filename),
             self.cfg,
             &chain,
-            &self.catalog,
+            catalog,
             source,
             bank,
         )?;
@@ -501,7 +531,9 @@ fn replay_archived_segment(
     let mut replay = Replay {
         chain,
         cfg,
-        catalog: AdmittedCatalog::load(&config.resolve(&cfg.catalog_file), chain, cfg)?,
+        catalog: None,
+        catalog_directory: segment.join("NATIVE_CATALOGS"),
+        legacy_catalog_path: config.resolve(&cfg.catalog_file),
         remaining: native_inventory(&directory, manifest.native_refs)?,
         directory,
         limits: StreamLimits {
@@ -551,16 +583,17 @@ fn replay_archived_segment(
         "chain":chain_key,
         "checksum":manifest.checksum,
         "commit_id":commit.commit_id,
-        "catalog_identity":replay.catalog.identity()?,
+        "catalog_identity":last.catalog_identity,
         "verified_frames":wal.len(),
         "uncommitted_tail_frames":wal.len() - commit.cursor.sequence,
         "frames_outside_assembled_ranges":replay.unassembled_frames,
         "banks":replay.banks,
     });
     if target_bank.is_some() {
-        let selected = replay
+        let (catalog_identity, selected) = replay
             .selected_bank
             .ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
+        report["catalog_identity"] = catalog_identity.into();
         let evidence = json!({"archive_checksum":manifest.checksum,"catalog_identity":report["catalog_identity"],
             "genesis_hash":chain.genesis_hash,"selected":selected});
         report["bank_evidence"] = evidence;

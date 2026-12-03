@@ -555,6 +555,10 @@ writer closes before the segment is verified and atomically renamed into an
 archive. Native observation manifests are copied, digest-checked and fsynced into the
 segment before releasing their active-segment references. New active segments use fresh
 source sessions; archive/checkpoint state cannot restore live scope by itself.
+Each session's first owner commit preserves its admitted catalog by digest in
+`NATIVE_CATALOGS`. The offline auditor uses the digest referenced by that
+session's manifest records, including when one sealed segment spans multiple
+catalog revisions. Legacy segments continue to use the configured catalog.
 
 Current snapshot, prepared Unit, admitted/running jobs and unresolved publication
 intents protect sessions from eviction. Terminal job/commit audit metadata alone

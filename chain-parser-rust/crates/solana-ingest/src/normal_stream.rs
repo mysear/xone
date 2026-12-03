@@ -393,6 +393,7 @@ impl Parser {
             let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
             let mut intermediate_manifests = Vec::<crate::owner_scope::NativeManifestRef>::new();
             let mut published_in_session = false;
+            let mut archived_catalog = false;
             let mut replay_sufficient = false;
             let mut replay_parent = None;
             let mut finalized_block_deadline = None;
@@ -583,6 +584,7 @@ impl Parser {
                             bytes: proof.source_bytes as u64,
                             pool_ids: proof.pool_ids,
                             load_pool_ids: Vec::new(),
+                            catalog_identity: identity.clone(),
                         });
                         continue;
                     }
@@ -692,6 +694,10 @@ impl Parser {
                         if snapshot.history_gaps.len() > cfg.max_wal_records {
                             return Err(err("STREAM_HISTORY_GAP_LIMIT"));
                         }
+                    }
+                    if !archived_catalog {
+                        crate::wal_segments::persist_catalog(&path, &catalog, &identity)?;
+                        archived_catalog = true;
                     }
                     let mut material=material;material.source=snapshot.source.clone();
                     self.commit_snapshot(&target,snapshot.clone(),false,Some(material.clone())).await?;

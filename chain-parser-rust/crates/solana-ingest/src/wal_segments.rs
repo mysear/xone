@@ -29,7 +29,9 @@ pub(crate) fn size(path: &Path) -> Result<u64> {
                 .checked_add(item.metadata().map_err(|_| err("WAL_SEGMENT_READ"))?.len())
                 .ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
             entries += 1;
-        } else if kind.is_dir() && item.file_name() == "NATIVE_MANIFESTS" {
+        } else if kind.is_dir()
+            && (item.file_name() == "NATIVE_MANIFESTS" || item.file_name() == "NATIVE_CATALOGS")
+        {
             for native in std::fs::read_dir(item.path()).map_err(|_| err("WAL_SEGMENT_READ"))? {
                 let native = native.map_err(|_| err("WAL_SEGMENT_READ"))?;
                 if !native
@@ -104,6 +106,27 @@ pub(crate) fn recover_rotated_refs(
             .map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
     }
     Ok(manifest.native_refs)
+}
+
+pub(crate) fn persist_catalog(
+    active: &Path,
+    catalog: &crate::bank_manifest::AdmittedCatalog,
+    identity: &str,
+) -> Result<()> {
+    let directory = active.join("NATIVE_CATALOGS");
+    std::fs::create_dir_all(&directory).map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    let data = serde_json::to_vec(catalog).map_err(|_| err("WAL_NATIVE_CATALOG_ENCODING"))?;
+    let temp = directory.join("catalog.tmp");
+    let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    file.write_all(&data)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    std::fs::rename(&temp, directory.join(format!("{identity}.json")))
+        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    std::fs::File::open(&directory)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| std::fs::File::open(active)?.sync_all())
+        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))
 }
 
 /// Caller supplies live references read from the SAME owner ledger after commit.
