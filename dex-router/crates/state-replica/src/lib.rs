@@ -306,15 +306,19 @@ impl Replica {
                 }
             }
         } else {
-            if r.reference == old.reference
-                && r.pools == old.pools
+            if r.reference.journal_seq == old.reference.journal_seq
                 && (r.kind == "BLOCK_COMMIT" || r.kind == "REORG_COMMIT")
             {
+                if r.reference != old.reference || r.pools != old.pools {
+                    old.valid.store(false, Ordering::Release);
+                    return Err(err("DUPLICATE_CONTENT_CONFLICT"));
+                }
                 if !old.is_valid() {
                     return Err(err("REANCHOR_REQUIRED"));
                 }
                 if let Some(expected) = &old.applied_fact_digest {
                     if hash(&(&r.kind, &r.normalized_facts))? != *expected {
+                        old.valid.store(false, Ordering::Release);
                         return Err(err("DUPLICATE_CONTENT_CONFLICT"));
                     }
                 }
