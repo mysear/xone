@@ -86,6 +86,14 @@ def window_coverage(report, chain):
                 raise ValueError('pinned quotes do not cover consecutive verified blocks')
             rows = []
             for index, window in enumerate(windows):
+                checks = window['quote_checks']
+                if len(checks) != 4 or len(window['quotes']) != len(checks) or any(
+                    (quote['kind'], quote['grossBuyAmount'],
+                     quote.get('requiredSellAmount', quote.get('consumedIn')))
+                    != (check['kind'], check['gross_buy_amount'], check['sell_amount'])
+                    for quote, check in zip(window['quotes'], checks)
+                ):
+                    raise ValueError(f'pinned quote results differ from replay at block {heights[index]}')
                 batch = window_coverage(dict(window, pool_id=report['pool_id']), chain)
                 if missing_directions(batch):
                     raise ValueError(f'pinned quotes are incomplete at block {heights[index]}')
@@ -154,6 +162,11 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
                            quoter_hash_pinned=bound['slipstream_quoter_hash_pinned'])
         if consecutive_blocks and not report_data.get('consecutive_windows'):
             raise ValueError('missing consecutive pinned quote evidence')
+        if consecutive_blocks and required_profile in V3_PROBE_PROTOCOLS and any(
+            window.get('quoter_source_count') != 2 or window.get('quoter_hash_pinned') is not True
+            for window in report_data['consecutive_windows']
+        ):
+            raise ValueError('pinned V3 windows require two block-hash-bound quoter sources')
         if required_pool is not None and report_data.get('pool_id') != required_pool:
             raise ValueError(f'pinned quote report does not match configured pool {required_pool}')
         rows = window_coverage(report_data, chain)

@@ -1571,8 +1571,11 @@ def main(argv=None):
                 }
                 if 'quote_windows' in online:
                     verified['consecutive_windows'] = [
-                        dict(snapshot_ref=batch['snapshot_ref'], quotes=batch['quotes'])
-                        for batch in online['quote_windows']
+                        dict(snapshot_ref=batch['snapshot_ref'], quotes=batch['quotes'],
+                             quote_checks=check['quote_checks'],
+                             quoter_source_count=len(check.get('quoter_rpc_urls', [])),
+                             quoter_hash_pinned=check.get('quoter_hash_pinned', False))
+                        for batch, check in zip(online['quote_windows'], result['consecutive_quote_checks'], strict=True)
                     ]
                 with (directory / 'verified-quotes.json').open('x', encoding='utf-8') as output:
                     json.dump(verified, output)
