@@ -3554,9 +3554,17 @@ impl HistoryRuntime {
             return Ok(false);
         };
         let owner = queue.clone();
-        self.archive_owner_operation(stop, changes, move || owner.finish_archive(&page, &receipt))
-            .await
-            .map(Option::unwrap_or_default)
+        let archive_stop = stop.clone();
+        let archive_changes = changes.clone();
+        self.archive_owner_operation(stop, changes, move || {
+            owner.finish_archive(&page, &receipt, &|| {
+                *archive_stop.borrow()
+                    || archive_stop.has_changed().is_err()
+                    || archive_changes.has_changed().unwrap_or(true)
+            })
+        })
+        .await
+        .map(Option::unwrap_or_default)
     }
 
     async fn archive_pages(
