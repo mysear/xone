@@ -151,11 +151,8 @@ func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile,
 		if gas == previous && (!zeroAllowed || r.GasUsed != "0x0") {
 			return nil, errors.New("RECEIPT_CUMULATIVE_GAS_ORDER")
 		}
-		if r.GasUsed != "" {
-			used, err := canonicalIndex(r.GasUsed)
-			if err != nil || used != gas-previous {
-				return nil, errors.New("RECEIPT_GAS_USED_INVALID")
-			}
+		if err := validateReceiptGasUsed(r.GasUsed, gas-previous); err != nil {
+			return nil, err
 		}
 		previous = gas
 		outcome := decoded.PostState

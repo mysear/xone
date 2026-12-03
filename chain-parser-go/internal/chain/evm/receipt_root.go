@@ -82,22 +82,30 @@ func VerifyReceiptRoot(ctx context.Context, block RawBlock, receipts []Receipt) 
 		return errors.New("RECEIPT_ROOT_MISSING_OR_INVALID")
 	}
 	ordered := make(types.Receipts, len(receipts))
+	gasUsed := make([]string, len(receipts))
 	for i := range receipts {
 		if ctx.Err() != nil {
 			return errors.New("RPC_DEADLINE")
 		}
 		r := &receipts[i]
 		index, _ := canonicalIndex(r.TxIndex) // checked by ValidateReceipts
+		if r.invalidChainEncoding {
+			return errors.New("RECEIPT_CHAIN_FIELDS_INVALID")
+		}
 		decoded, err := consensusReceipt(r)
 		if err != nil {
 			return err
 		}
 		ordered[index] = decoded
+		gasUsed[index] = r.GasUsed
 	}
 	var previous uint64
-	for _, receipt := range ordered {
+	for index, receipt := range ordered {
 		if receipt.CumulativeGasUsed <= previous {
 			return errors.New("RECEIPT_CUMULATIVE_GAS_ORDER")
+		}
+		if err := validateReceiptGasUsed(gasUsed[index], receipt.CumulativeGasUsed-previous); err != nil {
+			return err
 		}
 		previous = receipt.CumulativeGasUsed
 	}
@@ -107,6 +115,17 @@ func VerifyReceiptRoot(ctx context.Context, block RawBlock, receipts []Receipt) 
 	}
 	if root != common.HexToHash(block.ReceiptsRoot) {
 		return errors.New("RECEIPT_ROOT_MISMATCH")
+	}
+	return nil
+}
+
+func validateReceiptGasUsed(value string, expected uint64) error {
+	if value == "" {
+		return nil
+	}
+	used, err := canonicalIndex(value)
+	if err != nil || used != expected {
+		return errors.New("RECEIPT_GAS_USED_INVALID")
 	}
 	return nil
 }
