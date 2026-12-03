@@ -1108,6 +1108,18 @@ fn search_candidates_inner(
     candidates.sort_by(compare_input_rates);
     if candidates.len() > budget.max_candidates {
         exhausted = true;
+        if fallback.is_none() && budget.split_parts > 1 {
+            crate::prioritize_split_capacity(
+                &mut candidates,
+                budget.max_candidates,
+                output,
+                |candidate| {
+                    refinement
+                        .is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
+                        .then(|| candidate.output_target())
+                },
+            );
+        }
     }
     candidates.truncate(budget.max_candidates);
     if let Some(full) = fallback {

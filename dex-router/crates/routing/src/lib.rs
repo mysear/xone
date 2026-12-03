@@ -324,6 +324,29 @@ pub struct SearchResult {
 }
 pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V2";
 
+/// Keep price ordering when the leading probes have enough aggregate volume.
+/// Otherwise retain larger probes first so truncation leaves the allocator
+/// with as much observed capacity as the path limit permits.
+fn prioritize_split_capacity<T>(
+    candidates: &mut [T],
+    limit: usize,
+    target: &Amount,
+    capacity: impl Fn(&T) -> Option<&Amount>,
+) {
+    if limit <= 1 || candidates.len() <= limit {
+        return;
+    }
+    let retained: num_bigint::BigUint = candidates[..limit]
+        .iter()
+        .filter_map(&capacity)
+        .map(|amount| &amount.0)
+        .sum();
+    if retained < target.0 {
+        // Stable sorting preserves the rate ordering for equal capacities.
+        candidates.sort_by(|a, b| capacity(b).cmp(&capacity(a)));
+    }
+}
+
 struct PathPrefix {
     tokens: Vec<String>,
     edges: Vec<Edge>,
@@ -1273,6 +1296,11 @@ fn search_candidates_inner(
             .filter(|p| p.0.amount_in == *input)
             .max_by(|a, b| a.0.amount_out.cmp(&b.0.amount_out))
             .cloned();
+        if fallback.is_none() && budget.split_parts > 1 {
+            prioritize_split_capacity(&mut found, budget.max_candidates, input, |candidate| {
+                Some(&candidate.0.amount_in)
+            });
+        }
         found.truncate(budget.max_candidates);
         if let Some(path) = fallback {
             let retained = found
