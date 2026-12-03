@@ -127,6 +127,8 @@ pub struct Routing {
     pub quote_ttl_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_touched_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pools_per_hop: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -605,6 +607,7 @@ impl Default for Routing {
     fn default() -> Self {
         Self {
             max_touched_ticks: None,
+            max_pools_per_hop: None,
             max_hops: 0,
             max_candidates: 0,
             max_expansions: 0,
@@ -1037,6 +1040,7 @@ impl Config {
                 r.split_parts,
             ) || !(1..=8).contains(&r.max_splits)
                 || r.max_touched_ticks == Some(0)
+                || r.max_pools_per_hop.is_some_and(|limit| limit == 0)
                 || r.max_state_age_ms == 0
                 || r.quote_ttl_ms == 0
             {
