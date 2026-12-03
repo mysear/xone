@@ -137,18 +137,7 @@ impl Estimate {
     }
 }
 
-pub(super) fn calculate(
-    request: Estimate,
-    view: &QuoteView,
-    routing: &xone_config::Routing,
-    cancelled: &AtomicBool,
-    deadline: Instant,
-) -> Result<Value> {
-    let limits = request.limits(routing)?;
-    calculate_with_limits(request, view, routing, limits, cancelled, deadline)
-}
-
-fn calculate_with_limits(
+pub(super) fn calculate_with_limits(
     request: Estimate,
     view: &QuoteView,
     routing: &xone_config::Routing,
