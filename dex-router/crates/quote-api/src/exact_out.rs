@@ -656,7 +656,7 @@ impl Api {
         )
         .await?;
         let response = cached.response.clone();
-        {
+        let retired = {
             let mut cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
             self.check_view(&view)?;
             if expires <= now_ms() {
@@ -665,14 +665,12 @@ impl Api {
             if Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
-            let capacity = (self.config.config.api.requests_per_minute as usize).clamp(16, 10000);
-            if cache.len() >= capacity {
-                if let Some(key) = cache.keys().next().cloned() {
-                    cache.remove(&key);
-                }
-            }
-            cache.insert(quote_id.clone(), cached);
-        }
+            cache_gc::insert_quote(
+                &mut cache, quote_id.clone(), cached, self.quote_cache_capacity(), &request.chain_key,
+                |entry| (&entry.view.reference.block.chain_key, entry.expires),
+            )
+        };
+        drop(retired);
         self.logger.event("info", "exact_out_quote_completed", json!({"quote_id": quote_id,
             "chain_key": request.chain_key, "quote_view_id": view.view_id, "verification": response["verification"]["level"]}));
         self.observe_successful_quote(&view, &response);

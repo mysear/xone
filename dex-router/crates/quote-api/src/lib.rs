@@ -1045,14 +1045,12 @@ impl Api {
         if Instant::now() >= deadline {
             return Err(err("BUDGET_EXHAUSTED"));
         }
-        let capacity = (self.config.config.api.requests_per_minute as usize).clamp(16, 10000);
-        if cache.len() >= capacity {
-            if let Some(k) = cache.keys().next().cloned() {
-                cache.remove(&k);
-            }
-        }
-        cache.insert(quote_id.clone(), cached);
+        let retired = cache_gc::insert_quote(
+            &mut cache, quote_id.clone(), cached, self.quote_cache_capacity(), &request.chain_key,
+            |entry| (&entry.view.reference.block.chain_key, entry.expires),
+        );
         drop(cache);
+        drop(retired);
         self.logger.event("info","quote_completed",json!({"quote_id":quote_id,"chain_key":request.chain_key,"quote_view_id":view.view_id,"graph_version":view.graph_version,"canonical_epoch":view.reference.canonical_epoch,"online_generation":view.reference.online_generation,"economic_policy_hash":self.config.economic_hash,"verification":response["verification"]["level"]}));
         self.observe_successful_quote(&view, &response);
         Ok(response)

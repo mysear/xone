@@ -51,7 +51,49 @@ fn reclaim<T>(cache: &Mutex<BTreeMap<String, T>>, keep: impl Fn(&T) -> bool) -> 
     drop(retired);
     Ok(count)
 }
+
+pub(super) fn insert_quote<T>(
+    cache: &mut BTreeMap<String, T>,
+    key: String,
+    value: T,
+    (global_capacity, chain_capacity): (usize, usize),
+    chain: &str,
+    metadata: impl Fn(&T) -> (&str, u64),
+) -> Option<T> {
+    if cache.contains_key(&key) {
+        return cache.insert(key, value);
+    }
+    let mut chain_entries = 0;
+    let mut oldest_chain = None;
+    let mut oldest_global = None;
+    for (id, entry) in cache.iter() {
+        let (entry_chain, deadline) = metadata(entry);
+        let candidate = (deadline, id);
+        oldest_global = Some(oldest_global.map_or(candidate, |old| std::cmp::min(old, candidate)));
+        if entry_chain == chain {
+            chain_entries += 1;
+            oldest_chain = Some(oldest_chain.map_or(candidate, |old| std::cmp::min(old, candidate)));
+        }
+    }
+    let victim = if chain_entries >= chain_capacity {
+        oldest_chain
+    } else if cache.len() >= global_capacity {
+        oldest_chain.or(oldest_global)
+    } else {
+        None
+    }
+    .map(|(_, id)| id.clone());
+    let retired = victim.and_then(|id| cache.remove(&id));
+    cache.insert(key, value);
+    retired
+}
+
 impl Api {
+    pub(super) fn quote_cache_capacity(&self) -> (usize, usize) {
+        let global = self.config.config.api.requests_per_minute.clamp(16, 10000) as usize;
+        let chains = self.config.config.chains.len().max(1);
+        (global, (global / chains).max(1))
+    }
     pub(crate) fn prune_cached_views(&self, clock_ms: u64) -> Result<Pruned> {
         // Each request retains its own Arc, so removing a cache owner cannot
         // release a snapshot still held by an in-flight request.
