@@ -246,8 +246,17 @@ func (r *CatalogRuntime) verifyHTTPBlock(ctx context.Context, client *rpc.Client
 	}
 	// Bind the archived receipts root and transaction order to today's canonical
 	// HTTP header at the creation height, including during restart/reorg replay.
+	// Older archives predate these header projections. Ignore their absence
+	// from the archived header, while comparing them on all new archives.
+	comparable := current
+	if proof.Header.GasUsed == "" {
+		comparable.GasUsed = ""
+	}
+	if proof.Header.LogsBloom == "" {
+		comparable.LogsBloom = ""
+	}
 	expected, _ := json.Marshal(proof.Header)
-	actual, _ := json.Marshal(current)
+	actual, _ := json.Marshal(comparable)
 	if string(expected) != string(actual) {
 		return ingest.ErrFactoryStale
 	}
