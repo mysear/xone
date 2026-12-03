@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from configuration import ROOT
+from public_rpc_smoke import V3_PROBE_PROTOCOLS
 from quote_window_coverage import MAX_REPORT_BYTES, missing_directions, observed_quote_coverage, summarize
 from r02_public_factory_process import CASES
 
@@ -170,6 +171,8 @@ def main():
                            '--replay-binary', str(args.evm_window_replay.resolve()),
                            '--quote-binary', str(args.router.resolve()),
                            '--capture-directory', str(directory / case)]
+                if protocol in V3_PROBE_PROTOCOLS:
+                    command.append('--require-dual-quoter')
                 outcome, rows = execute_window(
                     case, command, directory, 'verified-quotes.json', args.case_timeout,
                     chain=target['chain_key'], required_profile=protocol,

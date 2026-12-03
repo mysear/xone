@@ -1352,6 +1352,8 @@ def main(argv=None):
                         help='check address-free quotes through Router, or each retained OP Stack V2 block in replay')
     parser.add_argument('--quoter-rpc-urls', nargs=2, metavar=('FIRST', 'SECOND'),
                         help='use two HTTPS sources for the selected pool\'s original contract quotes')
+    parser.add_argument('--require-dual-quoter', action='store_true',
+                        help='check the original contract quotes on both configured RPC sources')
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
@@ -1372,6 +1374,9 @@ def main(argv=None):
             not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
         parser.error('--quote-binary requires a supported live window or a retained OP Stack V2 window')
     contract_quotes = quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS or op_stack
+    if args.require_dual_quoter and (not contract_quotes or args.quote_binary is None
+                                     or args.replay_directory is not None):
+        parser.error('--require-dual-quoter requires a live contract quote capture')
     if args.quoter_rpc_urls is not None and (not contract_quotes or args.quote_binary is None
                                              or args.replay_directory is not None
                                              or not valid_quoter_sources(args.quoter_rpc_urls)):
@@ -1448,7 +1453,8 @@ def main(argv=None):
             if quotes is not None:
                 online['quotes'] = quotes
                 protocol = chain['pools'][0]['protocol']
-                if protocol == 'pancake-v3' or protocol in OP_STACK_V2_PROBE_CHAINS or args.quoter_rpc_urls is not None:
+                if (protocol == 'pancake-v3' or protocol in OP_STACK_V2_PROBE_CHAINS
+                        or args.quoter_rpc_urls is not None or args.require_dual_quoter):
                     block = last['reference']['block']
                     sources = args.quoter_rpc_urls or chain['rpc_urls']
                     require(valid_quoter_sources(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
