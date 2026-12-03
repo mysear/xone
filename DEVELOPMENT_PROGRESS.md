@@ -37,6 +37,8 @@ Solana 历史页按已产块数量校验高度，RPC 缺少中间块高度时保
 
 截至提交 `523c0fa5`，Go Parser 构建、Solana Parser 和 Router 报价服务的编译检查通过。首批链的实际解析、双向整数报价差分、恢复故障和性能验收仍待统一执行。
 
+截至提交 `d315dd46`，Go Parser 的 `go build ./...` 和 Router 的 `cargo check --offline -p xone-quote-api` 通过。本批补齐了 EVM 换源和连续提交边界、Avalanche 结算事实校验、Router 写入代次与检查点冲突处理，以及双向报价按链隔离的计算名额、去重锁和缓存配额。首批部署覆盖要求同一快照内完成双模式双方向的报价。功能回归和主网联验尚未运行。
+
 首批链联验支持重复传入 `--additional-solana-window SOURCE ROUTER_CONFIG REQUESTS`。每个窗口单独采集和校验同 Bank 报价与原程序复算，首批协议覆盖从验证通过的窗口汇总。
 
 可重复传入 `--archived-solana-window CAPTURE_DIRECTORY ROUTER_CONFIG` 合并已封存窗口的覆盖。联验会从原采集目录读取封存校验值、报价请求和实时观测，重新校验 RPC 见证并执行原程序路径复算。
