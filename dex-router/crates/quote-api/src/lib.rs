@@ -845,7 +845,7 @@ impl Api {
         .into();
         objective_bounds.publish(&mut response["quality"]);
         if let Some(usage) = traversal_usage {
-            response["quality"]["traversalBudget"] = json!({"version":1, "maxTouchedTicks":usage.limit, "consumedSteps":usage.consumed, "budgetExhausted":usage.exhausted, "counting":xone_protocol_math::work_budget::COUNTING_RULE});
+            response["quality"]["traversalBudget"] = json!({"version":1, "maxTouchedTicks":usage.limit, "consumedSteps":usage.consumed, "budgetExhausted":usage.exhausted, "candidatePolicy":xone_routing::CANDIDATE_TRAVERSAL_POLICY, "counting":xone_protocol_math::work_budget::COUNTING_RULE});
         }
         if let Some(baseline) = single_route_baseline {
             response["quality"]["singleRouteBaseline"] = baseline;
@@ -2499,7 +2499,7 @@ async fn quote_options(
             "maxExpansions": config.routing.max_expansions,
             "maxTouchedTicks": config.routing.max_touched_ticks,
             "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
-            "candidateTraversalPolicy": "HALF_REMAINING_STEPS_V1",
+            "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
             "splitParts": config.routing.split_parts,
             "quoteTimeoutMs": config.api.quote_timeout_ms,
             "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,

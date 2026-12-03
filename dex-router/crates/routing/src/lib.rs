@@ -862,6 +862,8 @@ pub fn search_with_refinement_cutoff(
     )
 }
 
+pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_V1";
+
 fn search_candidates(
     graph: &Graph,
     pools: &[Pool],

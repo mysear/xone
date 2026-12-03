@@ -94,6 +94,7 @@ impl Api {
                 response["quality"]["traversalBudget"] = serde_json::json!({
                     "version": 1, "maxTouchedTicks": usage.limit,
                     "consumedSteps": usage.consumed, "budgetExhausted": usage.exhausted,
+                    "candidatePolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
                     "counting": xone_protocol_math::work_budget::COUNTING_RULE
                 });
                 Ok(response)
