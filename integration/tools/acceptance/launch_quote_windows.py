@@ -63,13 +63,18 @@ def window_coverage(report, chain):
     elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:
         if 'consecutive_windows' in report:
             windows = report['consecutive_windows']
-            heights = [window['snapshot_ref']['block']['number_or_slot'] for window in windows]
+            blocks = [window['snapshot_ref']['block'] for window in windows]
+            heights = [block['number_or_slot'] for block in blocks]
             if (not 2 <= len(heights) <= 4 or heights != list(range(heights[0], heights[0] + len(heights)))
-                    or windows[-1]['snapshot_ref'] != report['snapshot_ref']):
+                    or windows[-1]['snapshot_ref'] != report['snapshot_ref']
+                    or windows[-1]['quotes'] != report['quotes']
+                    or any(child['parent_hash'] != parent['hash'] for parent, child in zip(blocks, blocks[1:]))):
                 raise ValueError('pinned quotes do not cover consecutive verified blocks')
             rows = []
             for index, window in enumerate(windows):
                 batch = window_coverage(dict(window, pool_id=report['pool_id']), chain)
+                if missing_directions(batch):
+                    raise ValueError(f'pinned quotes are incomplete at block {heights[index]}')
                 for row in batch:
                     row['report_location'] = f"consecutive_windows/{index}/{row['report_location']}"
                 rows.extend(batch)
@@ -90,7 +95,8 @@ def window_coverage(report, chain):
     return rows
 
 
-def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None):
+def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None,
+                   consecutive_blocks=False):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
@@ -107,7 +113,10 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
             data = artifact.read(MAX_REPORT_BYTES + 1)
         if len(data) > MAX_REPORT_BYTES:
             raise ValueError('report size limit')
-        rows = window_coverage(json.loads(data), chain)
+        report_data = json.loads(data)
+        if consecutive_blocks and not report_data.get('consecutive_windows'):
+            raise ValueError('missing consecutive pinned quote evidence')
+        rows = window_coverage(report_data, chain)
         if required_profile is not None and missing_directions(
             row for row in rows if row['protocol'] == required_profile
         ):
@@ -189,7 +198,7 @@ def main():
                     command.append('--require-dual-quoter')
                 outcome, rows = execute_window(
                     case, command, directory, 'verified-quotes.json', args.case_timeout,
-                    chain=target['chain_key'], required_profile=protocol,
+                    chain=target['chain_key'], required_profile=protocol, consecutive_blocks=True,
                 )
                 outcomes.append(outcome)
                 observations.extend(rows)
