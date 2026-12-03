@@ -107,3 +107,28 @@ pub fn check_traversal_budget() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_cutoff_leaves_reserved_work_for_allocation() {
+        let (result, total) = with_traversal_budget(2, || {
+            let (result, phase) = with_traversal_phase(1, || {
+                charge_traversal()?;
+                charge_traversal()
+            });
+            assert!(result.is_err());
+            assert!(phase.unwrap().exhausted);
+            check_traversal_budget()?;
+            charge_traversal()?;
+            charge_traversal()
+        })
+        .unwrap();
+        assert_eq!(result.unwrap_err().0, "TRAVERSAL_BUDGET_EXHAUSTED");
+        assert_eq!(total.consumed, 2);
+        assert!(total.exhausted);
+        assert!(traversal_usage().is_none());
+    }
+}
