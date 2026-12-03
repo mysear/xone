@@ -1929,22 +1929,6 @@ impl HistoryQueue {
                 }
             }
         }
-        let resume = s.last_error == "HISTORY_FACT_BUDGET"
-            || s.source_status == "QUOTA_PAUSED"
-            || s.blocked_bytes_at.is_some();
-        if resume {
-            s.last_error.clear();
-            s.blocked_bytes_at = None;
-            s.source_status = "UNKNOWN".into();
-            for job in s.jobs.values_mut().filter(|job| {
-                job.phase != HistoryPhase::Running && job.last_error == "HISTORY_FACT_BUDGET"
-            }) {
-                job.phase = HistoryPhase::Pending;
-                job.due_ms = 0;
-                job.last_error.clear();
-                job.consecutive_failures = 0;
-            }
-        }
         let session_changed = s.session != db.scope_session;
         if session_changed {
             s.epoch = hash(&(&s.epoch, db.scope_session))?;
@@ -1952,6 +1936,28 @@ impl HistoryQueue {
             for j in s.jobs.values_mut() {
                 j.release_running_claim();
             }
+        }
+        let mut resume = s.blocked_bytes_at.take().is_some();
+        if s.last_error == "HISTORY_FACT_BUDGET" {
+            s.last_error.clear();
+            resume = true;
+        }
+        if s.source_status == "QUOTA_PAUSED" {
+            s.source_status = "UNKNOWN".into();
+            resume = true;
+        }
+        // Archival frees quota at the queue level. A sibling commit may
+        // already have cleared its global error while this job is in backoff.
+        for job in s.jobs.values_mut().filter(|job| {
+            job.last_error == "HISTORY_FACT_BUDGET"
+                && (job.phase != HistoryPhase::Running || job.lease_until_ms <= now)
+        }) {
+            job.release_running_claim();
+            job.phase = HistoryPhase::Pending;
+            job.due_ms = 0;
+            job.last_error.clear();
+            job.consecutive_failures = 0;
+            resume = true;
         }
         // Give the earliest gap one retry without fresh sibling reads. A
         // second failure returns to ordinary scheduling and backoff. Apply
