@@ -112,12 +112,25 @@ func VerifyReceiptRoot(ctx context.Context, block RawBlock, receipts []Receipt) 
 	if err := validateBlockReceiptGas(block.GasUsed, previous); err != nil {
 		return err
 	}
+	if err := validateBlockReceiptBloom(block.LogsBloom, types.MergeBloom(ordered)); err != nil {
+		return err
+	}
 	root := types.DeriveSha(ordered, trie.NewStackTrie(nil))
 	if ctx.Err() != nil {
 		return errors.New("RPC_DEADLINE")
 	}
 	if root != common.HexToHash(block.ReceiptsRoot) {
 		return errors.New("RECEIPT_ROOT_MISMATCH")
+	}
+	return nil
+}
+
+func validateBlockReceiptBloom(headerBloom string, combined types.Bloom) error {
+	if headerBloom == "" {
+		return nil
+	}
+	if !receiptHex(headerBloom, len(combined)) || types.BytesToBloom(common.FromHex(headerBloom)) != combined {
+		return errors.New("RECEIPT_BLOCK_BLOOM_MISMATCH")
 	}
 	return nil
 }

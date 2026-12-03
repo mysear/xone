@@ -49,6 +49,7 @@ type RawBlock struct {
 	Transactions       []string `json:"transactions"`
 	ReceiptsRoot       string   `json:"receiptsRoot"`
 	GasUsed            string   `json:"gasUsed,omitempty"`
+	LogsBloom          string   `json:"logsBloom,omitempty"`
 }
 type Log struct {
 	BlockHash   string   `json:"blockHash"`

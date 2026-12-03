@@ -93,6 +93,7 @@ func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile,
 		ordered[index] = &receipts[i]
 	}
 	var previous uint64
+	var combinedBloom types.Bloom
 	for i, r := range ordered {
 		if ctx.Err() != nil {
 			return nil, errors.New("RPC_DEADLINE")
@@ -155,6 +156,9 @@ func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile,
 			return nil, err
 		}
 		previous = gas
+		for j, bits := range decoded.Bloom {
+			combinedBloom[j] |= bits
+		}
 		outcome := decoded.PostState
 		if len(outcome) == 0 {
 			outcome = []byte{}
@@ -178,6 +182,9 @@ func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile,
 		encoded[i] = payload
 	}
 	if err := validateBlockReceiptGas(block.GasUsed, previous); err != nil {
+		return nil, err
+	}
+	if err := validateBlockReceiptBloom(block.LogsBloom, combinedBloom); err != nil {
 		return nil, err
 	}
 	return encoded, nil
