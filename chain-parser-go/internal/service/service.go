@@ -722,8 +722,14 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			}
 			return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, e)
 		}
+		if block.Number != h {
+			return errors.New("INGEST_BLOCK_HEIGHT_MISMATCH")
+		}
 		if block.ParentHash != current.Reference.Block.Hash {
 			return s.recoverFork(ctx, ch, current, a)
+		}
+		if h == head.Number && (block.Hash != head.Hash || block.ParentHash != head.ParentHash) {
+			return errObservedHeadChanged
 		}
 		next := current
 		next.Reference.Block = block

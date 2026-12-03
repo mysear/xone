@@ -27,6 +27,8 @@ const rawStagedProvider = "derived-state-from-recorded-rpc"
 const rawStagedSwapProvider = "derived-state-from-recorded-rpc/v2"
 const rawStagedSwapDecoderVersion = "staged-state/public-adapter-v2"
 
+var errObservedHeadChanged = errors.New("INGEST_OBSERVED_HEAD_CHANGED")
+
 func stagedProvider(chain config.Chain, pools []domain.Pool) string {
 	switch evm.SwapJournalDecoder(chain, pools) {
 	case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
@@ -121,7 +123,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				// height-based staging. Require the terminal block to match.
 				if observedHead != nil && block.Height == target &&
 					(block.Hash != observedHead.Hash || block.ParentHash != observedHead.ParentHash) {
-					return errors.New("STAGING_OBSERVED_HEAD_CHANGED")
+					return errObservedHeadChanged
 				}
 				actual, ok := s.stores[ch.Key].Current()
 				if !ok || actual.Reference != current.Reference || actual.Reference.Block.Number != expected.Height || actual.Reference.Block.Hash != expected.Hash {
