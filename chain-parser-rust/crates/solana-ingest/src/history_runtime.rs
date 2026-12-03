@@ -1466,6 +1466,23 @@ fn short_source_cooldowns_reserve_attempt_time() {
         history_attempt_deadline(deadline, &[&active, &standby]),
         deadline
     );
+    // The third provider cannot return before the first attempt ends,
+    // but it can still be ready after both active providers have tried.
+    let second_active = HistorySource {
+        retry_at: Arc::default(),
+        ..active.clone()
+    };
+    let third = HistorySource {
+        retry_at: Arc::default(),
+        ..active.clone()
+    };
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(9);
+    third.defer_until(now + Duration::from_secs(5));
+    assert!(
+        history_attempt_deadline(deadline, &[&active, &second_active, &third])
+            < now + Duration::from_secs(4)
+    );
 }
 
 fn retry_after_delay(value: &reqwest::header::HeaderValue, now: SystemTime) -> Option<Duration> {
