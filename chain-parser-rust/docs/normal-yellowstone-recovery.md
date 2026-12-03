@@ -547,6 +547,10 @@ never gate current scope readiness.
 Only `Store::committed_wal` can mint the normal committed capability from the
 actual same-batch owner proof and provenance. The capture worker checks chain,
 source/session, WAL generation, cursor and record digest before checkpointing.
+The owner batch also saves a durable receipt for restart. The Parser can use
+it to advance a stale WAL checkpoint after verifying the original frame.
+Archive recovery accepts that receipt after scope revocation without granting
+online scope authority.
 A segment rotates from a verified owner checkpoint. If capture hits capacity
 between committed Banks, the segment manifest binds the later raw frames by
 their terminal sequence and digest. Offline audit verifies the entire frame

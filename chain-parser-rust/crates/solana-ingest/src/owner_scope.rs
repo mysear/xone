@@ -865,6 +865,16 @@ pub(crate) fn apply_scope_batch(
         cursor: intent.publication.cursor,
         commit_id: hash(&(intent.unit_hash.clone(), c, intent.attempt, intent.session))?,
     };
+    if let Ok(evidence) = serde_json::from_str::<crate::service::StreamEvidence>(&s.source) {
+        if proof.cursor != evidence.wal_cursor {
+            return Err(err("SCOPE_WAL_CURSOR_MISMATCH"));
+        }
+        let stored = StoredWalCommit { reference: s.reference.clone(), proof: proof.clone() };
+        batch.put(
+            NATIVE_WAL_CHECKPOINT_KEY,
+            serde_json::to_vec(&stored).map_err(|_| err("SCOPE_WAL_CHECKPOINT_ENCODING"))?,
+        );
+    }
     let published = s
         .pools
         .iter()
@@ -1096,22 +1106,34 @@ pub struct CommittedWal {
     pub(crate) blockhash: String,
     pub(crate) commit_id: String,
 }
-impl Store {
-    pub fn committed_wal(&self) -> xone_domain::Result<CommittedWal> {
-        let snapshot = self
-            .persisted_snapshot()?
-            .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
-        let evidence: crate::service::StreamEvidence = serde_json::from_str(&snapshot.source)
-            .map_err(|_| err("SCOPE_RAW_PROVENANCE_REQUIRED"))?;
-        let l = load(self)
-            .map_err(|e| err(&e.to_string()))?
-            .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
-        let proof = self.checked_scope_commit(&l, &snapshot.reference)?;
-        if proof.proof.cursor != evidence.wal_cursor {
+const NATIVE_WAL_CHECKPOINT_KEY: &[u8] = b"scope/native-wal-checkpoint/v1";
+
+#[derive(Serialize, Deserialize)]
+struct StoredWalCommit {
+    reference: SnapshotRef,
+    proof: OnlineScopeCommit,
+}
+
+fn wal_reference_matches(saved: &SnapshotRef, current: &SnapshotRef) -> bool {
+    if saved.journal_seq > current.journal_seq {
+        return false;
+    }
+    let mut reference = current.clone();
+    reference.journal_seq = saved.journal_seq;
+    &reference == saved
+}
+
+impl CommittedWal {
+    fn from_evidence(
+        snapshot: &Snapshot,
+        evidence: crate::service::StreamEvidence,
+        proof: &OnlineScopeCommit,
+    ) -> xone_domain::Result<Self> {
+        if proof.cursor != evidence.wal_cursor {
             return Err(err("SCOPE_WAL_CURSOR_MISMATCH"));
         }
-        Ok(CommittedWal {
-            chain: snapshot.reference.block.chain_key,
+        Ok(Self {
+            chain: snapshot.reference.block.chain_key.clone(),
             source_id: evidence.source_id,
             session_id: evidence.session_id,
             wal_generation: evidence.wal_generation,
@@ -1123,9 +1145,56 @@ impl Store {
                 slot: snapshot.reference.block.number_or_slot,
                 bank_id: evidence.bank_id,
             },
-            blockhash: snapshot.reference.block.hash,
-            commit_id: proof.proof.commit_id.clone(),
+            blockhash: snapshot.reference.block.hash.clone(),
+            commit_id: proof.commit_id.clone(),
         })
+    }
+}
+impl Store {
+    pub fn committed_wal(&self) -> xone_domain::Result<CommittedWal> {
+        let snapshot = self
+            .persisted_snapshot()?
+            .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
+        let evidence: crate::service::StreamEvidence = serde_json::from_str(&snapshot.source)
+            .map_err(|_| err("SCOPE_RAW_PROVENANCE_REQUIRED"))?;
+        let l = load(self)
+            .map_err(|e| err(&e.to_string()))?
+            .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
+        let proof = self.checked_scope_commit(&l, &snapshot.reference)?;
+        CommittedWal::from_evidence(&snapshot, evidence, &proof.proof)
+    }
+
+    // Archive and WAL recovery use the durable receipt even after the online
+    // scope's session, lease, or freshness has been invalidated.
+    pub(crate) fn recover_committed_wal(&self) -> xone_domain::Result<CommittedWal> {
+        let snapshot = self
+            .persisted_snapshot()?
+            .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
+        let evidence = serde_json::from_str::<crate::service::StreamEvidence>(&snapshot.source)
+            .map_err(|_| err("SCOPE_RAW_PROVENANCE_REQUIRED"))?;
+        if let Some(raw) = self
+            .db
+            .get(NATIVE_WAL_CHECKPOINT_KEY)
+            .map_err(|_| err("SCOPE_WAL_CHECKPOINT_READ"))?
+        {
+            let stored: StoredWalCommit =
+                serde_json::from_slice(&raw).map_err(|_| err("SCOPE_WAL_CHECKPOINT_ENCODING"))?;
+            if !wal_reference_matches(&stored.reference, &snapshot.reference) {
+                return Err(err("SCOPE_WAL_CHECKPOINT_BINDING"));
+            }
+            return CommittedWal::from_evidence(&snapshot, evidence, &stored.proof);
+        }
+        let ledger = load(self)
+            .map_err(|e| err(&e.to_string()))?
+            .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
+        let commit = ledger.commits.values()
+            .filter(|commit| {
+                wal_reference_matches(&commit.reference, &snapshot.reference)
+                    && commit.proof.cursor == evidence.wal_cursor
+            })
+            .max_by_key(|commit| commit.reference.journal_seq)
+            .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
+        CommittedWal::from_evidence(&snapshot, evidence, &commit.proof)
     }
     pub(crate) fn protected_wal_sessions(
         &self,

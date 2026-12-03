@@ -262,7 +262,7 @@ impl Parser {
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             if !store.active_manifest_refs()?.is_empty() {
-                let proof = store.committed_wal()?;
+                let proof = store.recover_committed_wal()?;
                 let max_bytes = cfg
                     .archive_retention
                     .as_ref()
@@ -279,7 +279,7 @@ impl Parser {
             max_slots: cfg.max_stream_slots,
             max_updates: cfg.max_stream_updates,
         };
-        let wal = FrameWal::open(
+        let mut wal = FrameWal::open(
             &path,
             &chain.key,
             FrameWalLimits {
@@ -288,6 +288,19 @@ impl Parser {
                 max_records: cfg.max_wal_records,
             },
         )?;
+        let durable_commit = {
+            let _actor = self.chain_actors[&chain.key].lock().await;
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if store.active_manifest_refs()?.is_empty() {
+                None
+            } else {
+                let proof = store.recover_committed_wal()?;
+                wal.commit_checkpoint(&proof)?;
+                Some(proof)
+            }
+        };
         let recovered = wal.recovery_cursor();
         let interrupted_rotation = path
             .join("NATIVE_MANIFESTS")
@@ -295,10 +308,7 @@ impl Parser {
             .map_err(|_| err("WAL_SEGMENT_READ"))?;
         if interrupted_rotation || wal.len() >= cfg.max_wal_records as u64 {
             let _actor = self.chain_actors[&chain.key].lock().await;
-            let proof = self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?
-                .committed_wal()?;
+            let proof = durable_commit.ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
             if proof.cursor != recovered {
                 return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
             }
@@ -764,7 +774,7 @@ impl Parser {
                 None => self.stores[&chain.key]
                     .lock()
                     .map_err(|_| err("STATE_LOCK_POISONED"))?
-                    .committed_wal()?,
+                    .recover_committed_wal()?,
             };
             self.rotate_stream_wal(chain, cfg, &path, proof).await?;
             return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
