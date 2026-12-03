@@ -5,66 +5,75 @@ struct PoolAccounts<'a> {
     pool: &'a Pool,
     writable: Vec<&'a str>,
     read_only: Vec<&'a str>,
+    mint_decimals: [u32; 2],
+    spl_token_digest: &'a str,
 }
 
 fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
-    let (mut writable, mut read_only) = if let Some(state) = &pool.raydium_cpmm {
-        // The observation PDA is derived from this pool's key and is not
-        // part of the CPMM quote state.
-        (
-            vec![state.vault0.as_str(), &state.vault1],
-            vec![
-                state.program_id.as_str(),
-                &state.programdata,
-                &state.amm_config,
-                &state.authority,
-            ],
-        )
-    } else if let Some(state) = &pool.raydium_clmm {
-        let mut writable = vec![state.vault0.as_str(), &state.vault1, &state.observation];
-        writable.extend(state.tick_arrays.iter().map(|array| array.address.as_str()));
-        writable.extend(
-            state
-                .bitmap_extension
-                .iter()
-                .map(|bitmap| bitmap.address.as_str()),
-        );
-        writable.extend(
-            state
-                .reward_infos
-                .iter()
-                .filter(|reward| reward.initialized())
-                .map(|reward| reward.token_vault.as_str()),
-        );
-        (
-            writable,
-            vec![
-                state.program_id.as_str(),
-                &state.programdata,
-                &state.amm_config,
-            ],
-        )
-    } else if let Some(state) = &pool.orca_whirlpool {
-        let mut writable = vec![state.vault0.as_str(), &state.vault1, &state.oracle];
-        writable.extend(state.tick_arrays.iter().map(|array| array.address.as_str()));
-        writable.extend(
-            state
-                .reward_infos
-                .iter()
-                .filter(|reward| reward.initialized())
-                .map(|reward| reward.vault.as_str()),
-        );
-        (
-            writable,
-            vec![
-                state.program_id.as_str(),
-                &state.programdata,
-                &state.whirlpools_config,
-            ],
-        )
-    } else {
-        return None;
-    };
+    let (mut writable, mut read_only, mint_decimals, spl_token_digest) =
+        if let Some(state) = &pool.raydium_cpmm {
+            // The observation PDA is derived from this pool's key and is not
+            // part of the CPMM quote state.
+            (
+                vec![state.vault0.as_str(), &state.vault1],
+                vec![
+                    state.program_id.as_str(),
+                    &state.programdata,
+                    &state.amm_config,
+                    &state.authority,
+                ],
+                [state.mint0_decimals, state.mint1_decimals],
+                state.token_program_code_sha256.as_str(),
+            )
+        } else if let Some(state) = &pool.raydium_clmm {
+            let mut writable = vec![state.vault0.as_str(), &state.vault1, &state.observation];
+            writable.extend(state.tick_arrays.iter().map(|array| array.address.as_str()));
+            writable.extend(
+                state
+                    .bitmap_extension
+                    .iter()
+                    .map(|bitmap| bitmap.address.as_str()),
+            );
+            writable.extend(
+                state
+                    .reward_infos
+                    .iter()
+                    .filter(|reward| reward.initialized())
+                    .map(|reward| reward.token_vault.as_str()),
+            );
+            (
+                writable,
+                vec![
+                    state.program_id.as_str(),
+                    &state.programdata,
+                    &state.amm_config,
+                ],
+                [state.mint0_decimals, state.mint1_decimals],
+                state.token_program_code_sha256.as_str(),
+            )
+        } else if let Some(state) = &pool.orca_whirlpool {
+            let mut writable = vec![state.vault0.as_str(), &state.vault1, &state.oracle];
+            writable.extend(state.tick_arrays.iter().map(|array| array.address.as_str()));
+            writable.extend(
+                state
+                    .reward_infos
+                    .iter()
+                    .filter(|reward| reward.initialized())
+                    .map(|reward| reward.vault.as_str()),
+            );
+            (
+                writable,
+                vec![
+                    state.program_id.as_str(),
+                    &state.programdata,
+                    &state.whirlpools_config,
+                ],
+                [state.mint0_decimals, state.mint1_decimals],
+                state.token_program_code_sha256.as_str(),
+            )
+        } else {
+            return None;
+        };
     writable.push(&pool.pool_id);
     read_only.extend([
         pool.token0.as_str(),
@@ -76,6 +85,8 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
         pool,
         writable,
         read_only,
+        mint_decimals,
+        spl_token_digest,
     })
 }
 
@@ -99,9 +110,16 @@ pub(crate) fn blocked_pools<'a>(
             .orca_whirlpool
             .as_ref()
             .and_then(|state| state.token_2022.as_ref());
-        for (mint, first) in [(&entry.pool.token0, true), (&entry.pool.token1, false)] {
-            let binding = token_2022.and_then(|state| {
-                let asset = if first { &state.token0 } else { &state.token1 };
+        for (index, mint) in [&entry.pool.token0, &entry.pool.token1]
+            .into_iter()
+            .enumerate()
+        {
+            let token_2022_binding = token_2022.and_then(|state| {
+                let asset = if index == 0 {
+                    &state.token0
+                } else {
+                    &state.token1
+                };
                 asset.as_ref().map(|asset| {
                     (
                         state.programdata.as_str(),
@@ -111,6 +129,13 @@ pub(crate) fn blocked_pools<'a>(
                     )
                 })
             });
+            let binding = (
+                entry.mint_decimals[index],
+                token_2022_binding
+                    .is_none()
+                    .then_some(entry.spl_token_digest),
+                token_2022_binding,
+            );
             let key = (entry.pool.chain_key.as_str(), mint.as_str());
             if *mint_bindings.entry(key).or_insert(binding) != binding {
                 conflicting_mints.insert(key);
