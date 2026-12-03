@@ -3812,7 +3812,13 @@ impl HistoryRuntime {
             return Ok(None);
         }
         let source_started = tokio::time::Instant::now();
-        let deadline = source_started + self.rpc_read_timeout;
+        let lease_remaining = Duration::from_millis(
+            claim.lease_until_ms.saturating_sub(xone_observability::now_ms()),
+        );
+        if lease_remaining.is_zero() {
+            return Err(err("HISTORY_STALE_CLAIM"));
+        }
+        let deadline = source_started + self.rpc_read_timeout.min(lease_remaining);
         let preferred = preferred.or(claim.last_rpc_source_fingerprint.as_deref());
         let outcome = tokio::select! {
             biased;
@@ -3820,6 +3826,9 @@ impl HistoryRuntime {
             _ = changes.changed() => return Ok(None),
             result = self.read_history(key, claim, preferred, deadline, heads) => result,
         };
+        if xone_observability::now_ms() >= claim.lease_until_ms {
+            return Err(err("HISTORY_STALE_CLAIM"));
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(err("HISTORY_SOURCE_DEADLINE"));
         }
@@ -3850,6 +3859,7 @@ impl HistoryRuntime {
         let source_has_headroom = fetched.source_has_headroom;
         let (prepared, work) = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
+            let lease_expired = || xone_observability::now_ms() >= claim.lease_until_ms;
             let ReadHistoryPage {
                 page,
                 deferred_slot,
@@ -3863,11 +3873,17 @@ impl HistoryRuntime {
                     deferred_slot,
                 },
                 &|| {
-                    *stop.borrow()
+                    lease_expired()
+                        || *stop.borrow()
                         || stop.has_changed().is_err()
                         || changes.has_changed().unwrap_or(true)
                 },
             );
+            let prepared = if lease_expired() {
+                Err(err("HISTORY_STALE_CLAIM"))
+            } else {
+                prepared
+            };
             (prepared, started.elapsed())
         })
         .await
