@@ -102,6 +102,7 @@ type HistoryQueueStatus struct {
 	PendingBaseline                                                                               *domain.Gap
 	FactBlocks                                                                                    uint64
 	Bytes                                                                                         int
+	MaxJobs, MaxBytes                                                                             int
 }
 type historyQueueDisk struct {
 	Version                                              int
@@ -922,6 +923,8 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	}
 	st := HistoryQueueStatus{Chain: d.Chain, Dataset: "configured swap pools and factory deployments", DatasetID: d.DatasetID, Revision: d.Revision, CurrentRevision: q.revision(), CanonicalEpoch: d.CanonicalEpoch, DecoderVersion: q.options.DecoderVersion, Authority: "public-block-complete-receipts-root-and-configured-witnesses", Canonicality: "RPC-observed; finality and independent consensus not established", Jobs: d.Jobs, FactBlocks: d.FactBlocks, Bytes: d.Bytes}
 	st.ScopeStale = d.Revision != st.CurrentRevision || d.OwnerScope != q.store.durable.ScopeHash
+	st.MaxJobs = q.options.MaxJobs
+	st.MaxBytes = q.options.MaxBytes
 	for i, j := range d.Jobs {
 		if st.ScopeStale {
 			j.Next = j.From

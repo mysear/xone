@@ -19,7 +19,12 @@ func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
 	s.historyMu.Unlock()
 	for chain, runtime := range runtimes {
 		status, err := runtime.SourceStatus(ctx)
-		if err != nil || status.Queue.ScopeStale {
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(w, "xone_history_queue_jobs{chain=%q} %d\nxone_history_queue_job_limit{chain=%q} %d\nxone_history_retained_bytes{chain=%q} %d\nxone_history_retained_byte_limit{chain=%q} %d\n",
+			chain, len(status.Queue.Jobs), chain, status.Queue.MaxJobs, chain, status.Queue.Bytes, chain, status.Queue.MaxBytes)
+		if status.Queue.ScopeStale {
 			continue
 		}
 		pending := 0
