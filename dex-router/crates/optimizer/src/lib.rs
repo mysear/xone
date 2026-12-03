@@ -180,8 +180,12 @@ impl AllocationExecution<'_> {
         let Some(index) = constant_product_bound::PoolIndex::new(pools) else {
             return Ok(None);
         };
-        let bound = index.evaluate_while(paths, objective, || self.check(true).is_ok())?;
+        let bound = index.evaluate_while(paths, objective, || self.check(true).is_ok());
         self.check(true)?;
+        let bound = match bound {
+            Err(error) if error.0 == constant_product_bound::BOUND_MISMATCH => None,
+            result => result?,
+        };
         Ok(bound.filter(constant_product_bound::Bound::is_tight))
     }
 

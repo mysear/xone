@@ -6,7 +6,7 @@ use std::{
 use xone_domain::{hash, Amount, Result};
 use xone_optimizer::{
     constant_product_bound::{
-        Bound, GraphBoundEvaluation, GraphBoundUnavailable, Objective, PoolIndex,
+        Bound, GraphBoundEvaluation, GraphBoundUnavailable, Objective, PoolIndex, BOUND_MISMATCH,
     },
     exact_out::ExactOutAllocation,
     Allocation, OptimizationLimits,
@@ -71,6 +71,7 @@ pub(super) fn exact_out_baseline(
 pub(super) struct QuoteBounds {
     allocation_scope: Value,
     retained: Option<Bound>,
+    retained_mismatch: bool,
     graph: Option<GraphBoundEvaluation>,
     stopped_at_bound: bool,
     off_grid_evaluations: usize,
@@ -123,6 +124,8 @@ impl QuoteBounds {
         quality["retainedAllocationScope"] = self.allocation_scope;
         if let Some(bound) = self.retained {
             quality["objectiveBound"] = json!(bound);
+        } else if self.retained_mismatch {
+            quality["objectiveBoundUnavailable"] = json!(GraphBoundUnavailable::AmountMismatch);
         }
         match self.graph {
             Some(GraphBoundEvaluation::Available(bound)) => {
@@ -178,6 +181,7 @@ pub(super) fn evaluate<'a>(
         off_grid_pending: allocation.off_grid_pending,
         selected_outside_grid: allocation.selected_outside_grid,
         retained: allocation.attained,
+        retained_mismatch: false,
         graph: None,
     };
     let budget_reason = || {
@@ -206,7 +210,10 @@ pub(super) fn evaluate<'a>(
         return Ok(bounds);
     };
     if bounds.retained.is_none() {
-        bounds.retained = index.evaluate_controlled(paths, objective, &search.control)?;
+        match index.evaluate_controlled(paths, objective, &search.control) {
+            Err(error) if error.0 == BOUND_MISMATCH => bounds.retained_mismatch = true,
+            result => bounds.retained = result?,
+        }
     }
     if search.graph_truncated {
         bounds.graph = Some(if let Some(reason) = budget_reason() {

@@ -88,7 +88,10 @@ pub enum GraphBoundUnavailable {
     TraversalLimit,
     NoPath,
     ModelUnavailable,
+    AmountMismatch,
 }
+
+pub const BOUND_MISMATCH: &str = "CONSTANT_PRODUCT_BOUND_MISMATCH";
 
 pub enum GraphBoundEvaluation {
     Available(GraphBound),
@@ -203,10 +206,16 @@ impl<'a> PoolIndex<'a> {
             objective,
             Coverage::Graph,
             || !scan.interrupted(),
-        )?;
+        );
         if scan.interrupted() {
             return Ok(Unavailable(Interrupted, usage));
         }
+        let bound = match bound {
+            Err(error) if error.0 == BOUND_MISMATCH => {
+                return Ok(Unavailable(GraphBoundUnavailable::AmountMismatch, usage));
+            }
+            result => result?,
+        };
         let Some(bound) = bound else {
             return Ok(Unavailable(ModelUnavailable, usage));
         };
@@ -510,7 +519,7 @@ fn evaluate_index<'a>(
                 limit = limit.min(tighter);
             }
             if limit < selected_output.0 {
-                return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
+                return Err(err(BOUND_MISMATCH));
             }
             let gap = &limit - &selected_output.0;
             ("GROSS_OUTPUT_UPPER_BOUND", limit, gap)
@@ -523,7 +532,7 @@ fn evaluate_index<'a>(
             let (numerator, denominator) = if let Some(reserve) = effective_input_reserve {
                 let output_capacity = &output_rate * &reserve;
                 if scaled_output >= output_capacity {
-                    return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
+                    return Err(err(BOUND_MISMATCH));
                 }
                 let denominator = output_capacity - &scaled_output;
                 (scaled_output * reserve, denominator)
@@ -541,7 +550,7 @@ fn evaluate_index<'a>(
                 limit = limit.max(tighter);
             }
             if limit > selected_input.0 {
-                return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
+                return Err(err(BOUND_MISMATCH));
             }
             let gap = &selected_input.0 - &limit;
             ("REQUIRED_INPUT_LOWER_BOUND", limit, gap)
