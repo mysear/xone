@@ -443,13 +443,22 @@ fn replay_exact_out(
         && edges.iter().all(|edge| {
             xone_domain::protocols::solana_atomic_swap_program(&edge.protocol).is_some()
         });
+    let legacy_cpmm_estimate = edges
+        .iter()
+        .any(|edge| edge.protocol == xone_domain::raydium::LEGACY_PROFILE)
+        && edges.len() <= 8
+        && edges.iter().all(|edge| {
+            edge.protocol == xone_domain::raydium::LEGACY_PROFILE
+                || (edge.protocol != xone_domain::raydium::PROFILE
+                    && xone_domain::protocols::solana_atomic_swap_program(&edge.protocol).is_some())
+        });
     let mixed_solana_estimate = funds.is_none()
         && chain.is_some_and(|key| key.starts_with("solana:"))
-        && matches!(edges, [first, last] if
-            (xone_domain::raydium::adapter(&first.protocol).is_some()
+        && (legacy_cpmm_estimate || matches!(edges, [first, last] if
+            (first.protocol == xone_domain::raydium::PROFILE
                 && solana_concentrated(&last.protocol))
-            || (xone_domain::raydium::adapter(&last.protocol).is_some()
-                && solana_concentrated(&first.protocol)));
+            || (last.protocol == xone_domain::raydium::PROFILE
+                && solana_concentrated(&first.protocol))));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
