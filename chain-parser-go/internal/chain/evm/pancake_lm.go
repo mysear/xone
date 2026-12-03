@@ -176,15 +176,42 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	if s.ObservationCardinalityNext == 0 || s.ObservationCardinalityNext > c.MaxObservations {
 		return fail("PANCAKE_LM_OBSERVATION_LIMIT")
 	}
-	if e = r.readObservations(p.ID, s, c.TickReadMulticall); e != nil {
+	var multicall *pinnedMulticallReader
+	if c.TickReadMulticall {
+		address, digest := v3MulticallDeployment(a.Chain.Key)
+		if _, e = a.verifyCode(ctx, address, digest, anchor); e != nil {
+			return domain.Pool{}, fmt.Errorf("PANCAKE_LM_MULTICALL_CODE: %w", e)
+		}
+		multicall = &pinnedMulticallReader{client: a.Client, address: address, anchor: anchor, height: block.Number}
+	}
+	if e = r.readObservations(multicall, p.ID, s); e != nil {
 		return domain.Pool{}, e
 	}
-	for _, t := range core.Ticks {
-		value := r.call(p.ID, "ticks(int24)", signedArg(t.Tick), 8)
-		full := domain.PancakeLedgerTick{Tick: t.Tick, LiquidityGross: domain.Amount(r.unsigned(value, 0, 128).String()), LiquidityNet: r.signed(value, 1, 128), FeeGrowthOutside0: domain.Amount(r.unsigned(value, 2, 256).String()), FeeGrowthOutside1: domain.Amount(r.unsigned(value, 3, 256).String()), TickCumulativeOutside: r.signed(value, 4, 56), SecondsPerLiquidityOutsideX128: domain.Amount(r.unsigned(value, 5, 160).String()), SecondsOutside: uint32(r.unsigned(value, 6, 32).Uint64()), Initialized: r.unsigned(value, 7, 1).Uint64() == 1}
-		s.Ticks = append(s.Ticks, full)
-		value = r.call(lmAddress, "lmTicks(int24)", signedArg(t.Tick), 3)
-		lm.Ticks = append(lm.Ticks, domain.PancakeLmTick{Tick: t.Tick, LiquidityGross: domain.Amount(r.unsigned(value, 0, 128).String()), LiquidityNet: r.signed(value, 1, 128), RewardGrowthOutside: domain.Amount(r.unsigned(value, 2, 256).String())})
+	tickArg := func(index int) string { return signedArg(core.Ticks[index].Tick) }
+	if e = r.readIndexedViews(multicall, p.ID, "ticks(int24)", len(core.Ticks), 8, tickArg, func(index int, value []byte) {
+		s.Ticks = append(s.Ticks, domain.PancakeLedgerTick{
+			Tick:                           core.Ticks[index].Tick,
+			LiquidityGross:                 domain.Amount(r.unsigned(value, 0, 128).String()),
+			LiquidityNet:                   r.signed(value, 1, 128),
+			FeeGrowthOutside0:              domain.Amount(r.unsigned(value, 2, 256).String()),
+			FeeGrowthOutside1:              domain.Amount(r.unsigned(value, 3, 256).String()),
+			TickCumulativeOutside:          r.signed(value, 4, 56),
+			SecondsPerLiquidityOutsideX128: domain.Amount(r.unsigned(value, 5, 160).String()),
+			SecondsOutside:                 uint32(r.unsigned(value, 6, 32).Uint64()),
+			Initialized:                    r.unsigned(value, 7, 1).Uint64() == 1,
+		})
+	}); e != nil {
+		return domain.Pool{}, e
+	}
+	if e = r.readIndexedViews(multicall, lmAddress, "lmTicks(int24)", len(core.Ticks), 3, tickArg, func(index int, value []byte) {
+		lm.Ticks = append(lm.Ticks, domain.PancakeLmTick{
+			Tick:                core.Ticks[index].Tick,
+			LiquidityGross:      domain.Amount(r.unsigned(value, 0, 128).String()),
+			LiquidityNet:        r.signed(value, 1, 128),
+			RewardGrowthOutside: domain.Amount(r.unsigned(value, 2, 256).String()),
+		})
+	}); e != nil {
+		return domain.Pool{}, e
 	}
 	deployer := r.addr(c.ExpectedFactory, "poolDeployer()", "")
 	if r.err != nil {
@@ -235,43 +262,42 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	return pool, nil
 }
 
-func (r *pancakeRead) readObservations(pool string, state *domain.PancakeLmState, useMulticall bool) error {
-	const signature = "observations(uint256)"
-	appendObservation := func(value []byte) {
+func (r *pancakeRead) readObservations(multicall *pinnedMulticallReader, pool string, state *domain.PancakeLmState) error {
+	arg := func(index int) string { return fmt.Sprintf("%064x", index) }
+	return r.readIndexedViews(multicall, pool, "observations(uint256)", int(state.ObservationCardinalityNext), 4, arg, func(_ int, value []byte) {
 		state.Observations = append(state.Observations, domain.PancakeObservation{
 			BlockTimestamp:                    uint32(r.unsigned(value, 0, 32).Uint64()),
 			TickCumulative:                    r.signed(value, 1, 56),
 			SecondsPerLiquidityCumulativeX128: domain.Amount(r.unsigned(value, 2, 160).String()),
 			Initialized:                       r.unsigned(value, 3, 1).Uint64() == 1,
 		})
-	}
+	})
+}
+
+func (r *pancakeRead) readIndexedViews(multicall *pinnedMulticallReader, target, signature string, count, words int, arg func(int) string, consume func(int, []byte)) error {
 	if r.err != nil {
 		return r.err
 	}
-	count := int(state.ObservationCardinalityNext)
-	if !useMulticall {
+	if multicall == nil {
 		for index := 0; index < count && r.err == nil; index++ {
-			appendObservation(r.call(pool, signature, fmt.Sprintf("%064x", index), 4))
+			consume(index, r.call(target, signature, arg(index), words))
 		}
 		return r.err
 	}
-	address, digest := v3MulticallDeployment(r.adapter.Chain.Key)
-	if _, err := r.adapter.verifyCode(r.ctx, address, digest, r.anchor); err != nil {
-		return fmt.Errorf("PANCAKE_LM_OBSERVATION_MULTICALL_CODE: %w", err)
-	}
-	reader := pinnedMulticallReader{client: r.adapter.Client, address: address, pool: pool, anchor: r.anchor, height: state.BlockNumber}
+	reader := *multicall
+	reader.pool = target
 	selector := strings.TrimPrefix(singletonSelector(signature), "0x")
 	for start := 0; start < count; start += v3MulticallTickLimit {
 		calls := make([]multicallView, min(v3MulticallTickLimit, count-start))
 		for index := range calls {
-			calls[index] = multicallView{data: fmt.Sprintf("%s%064x", selector, start+index), words: 4}
+			calls[index] = multicallView{data: selector + arg(start+index), words: words}
 		}
-		values, err := reader.read(r.ctx, calls, "PANCAKE_LM_OBSERVATION_MULTICALL")
+		values, err := reader.read(r.ctx, calls, "PANCAKE_LM_MULTICALL")
 		if err != nil {
 			return err
 		}
-		for _, value := range values {
-			appendObservation(value)
+		for index, value := range values {
+			consume(start+index, value)
 		}
 		if r.err != nil {
 			return r.err
