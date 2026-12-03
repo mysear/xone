@@ -916,12 +916,16 @@ impl Api {
                 &plan.allocation.sell_amount,
                 &plan.allocation.gross_buy_amount,
             )?;
+            let off_grid = response["quality"]["allocationSearch"]["offGridEvaluations"].is_number();
+            response["quality"]["optimalityClaim"] =
+                match (ranking["costAdjustmentApplied"] == true, off_grid) {
+                    (true, true) => "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS",
+                    (true, false) => "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID",
+                    (false, true) => "MAXIMUM_RAW_OUTPUT_WITHIN_EVALUATED_ALLOCATIONS",
+                    (false, false) => "MAXIMUM_RAW_OUTPUT_WITHIN_EVALUATED_ORDERED_GRID",
+                }
+                .into();
             response["quality"]["costRanking"] = ranking;
-            response["quality"]["optimalityClaim"] = if response["quality"]["allocationSearch"]["offGridEvaluations"].is_number() {
-                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS_OR_UNIFORM_RAW_FALLBACK"
-            } else {
-                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID_OR_UNIFORM_RAW_FALLBACK"
-            }.into();
         }
         let mut cached = Cached {
             view: view.clone(),

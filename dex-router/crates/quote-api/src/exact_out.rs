@@ -598,12 +598,15 @@ impl Api {
                 &plan.allocation.required_input,
                 plan.allocation.gross_output(),
             )?;
+            if ranking["costAdjustmentApplied"] == true {
+                response["quality"]["optimalityClaim"] = if optimized.off_grid_evaluations > 0 {
+                    "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
+                } else {
+                    "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID"
+                }
+                .into();
+            }
             response["quality"]["costRanking"] = ranking;
-            response["quality"]["optimalityClaim"] = if optimized.off_grid_evaluations > 0 {
-                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS_OR_UNIFORM_RAW_FALLBACK"
-            } else {
-                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID_OR_UNIFORM_RAW_FALLBACK"
-            }.into();
         }
         let mut cached = ExactOutCached {
             view: view.clone(),
