@@ -55,6 +55,7 @@ pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub adjacency: BTreeMap<String, Arc<Vec<Edge>>>,
+    incoming: Arc<BTreeMap<String, Vec<(String, Edge)>>>,
     pub chain_key: String,
     /// Canonical pools retained in the source view but unavailable to this engine.
     pub excluded_pools: BTreeMap<String, String>,
@@ -282,6 +283,18 @@ impl Graph {
         next.excluded_pools = excluded_pools;
         next.topologies = topologies;
         next.pool_order = pool_order;
+        // Preserve the order of the forward buckets when transposing the graph.
+        // Requests filter direction-specific ExactOut availability as needed.
+        let mut incoming = BTreeMap::<String, Vec<(String, Edge)>>::new();
+        for (source, edges) in &next.adjacency {
+            for edge in edges.iter() {
+                incoming
+                    .entry(edge.to.clone())
+                    .or_default()
+                    .push((source.clone(), edge.clone()));
+            }
+        }
+        next.incoming = Arc::new(incoming);
         Ok(Some(next))
     }
 }

@@ -8,7 +8,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V2";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V3";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -862,30 +862,6 @@ fn search_candidates_inner(
                 .or_insert_with(|| "EXACT_OUT_PROTOCOL_UNSUPPORTED".into());
         }
     }
-    let mut incoming: BTreeMap<String, Vec<(String, Edge)>> = BTreeMap::new();
-    for (from, edges) in &graph.adjacency {
-        execution.check_budget()?;
-        for edge in edges.iter() {
-            execution.check_budget()?;
-            if excluded.contains_key(&edge.pool_id) {
-                continue;
-            }
-            let p = state
-                .get(&edge.pool_id)
-                .ok_or_else(|| err("MISSING_POOL"))?;
-            if !xone_protocol_math::exact_out::supports_pair(p, from, &edge.to) {
-                continue;
-            }
-            let (source, target) = edge_tokens(p, edge)?;
-            if source != from {
-                return Err(err("EXACT_OUT_GRAPH_TOKEN_BINDING"));
-            }
-            incoming
-                .entry(target.to_owned())
-                .or_default()
-                .push((source.to_owned(), edge.clone()));
-        }
-    }
     let probe = Amount((&output.0 / budget.split_parts).max(num_bigint::BigUint::one()));
     let mut interior_targets = Vec::new();
     if &probe < output {
@@ -927,7 +903,7 @@ fn search_candidates_inner(
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
-        let neighbors = incoming.get(&token).into_iter().flatten();
+        let neighbors = graph.incoming.get(&token).into_iter().flatten();
         let prioritize_terminal = execution.max_pools_per_hop.is_some();
         let terminal = neighbors
             .clone()
@@ -944,6 +920,17 @@ fn search_candidates_inner(
                 break;
             }
             expansions += 1;
+            if excluded.contains_key(&edge.pool_id) {
+                continue;
+            }
+            let pool = state.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+            if !xone_protocol_math::exact_out::supports_pair(pool, from, &edge.to) {
+                continue;
+            }
+            let (source, target) = edge_tokens(pool, edge)?;
+            if source != from.as_str() || target != token.as_str() {
+                return Err(err("EXACT_OUT_GRAPH_TOKEN_BINDING"));
+            }
             if tokens.contains(from) || edges.iter().any(|e| e.pool_id == edge.pool_id) {
                 continue;
             }
