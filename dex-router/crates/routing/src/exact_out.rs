@@ -1258,7 +1258,7 @@ fn search_candidates_inner(
     crate::retain_unique_ranked_routes(
         &mut candidates,
         |candidate| &candidate.edges,
-        |candidate| candidate.output_target() == output && fundable(candidate),
+        |candidate| fundable(candidate).then(|| candidate.output_target()),
     );
     if candidates.len() > budget.max_candidates {
         exhausted = true;

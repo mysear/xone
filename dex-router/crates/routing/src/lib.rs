@@ -600,22 +600,23 @@ fn capacity_truncation_checks_combined_exact_out_input() {
 fn retain_unique_ranked_routes<T>(
     candidates: &mut Vec<T>,
     edges: impl Fn(&T) -> &[Edge],
-    fills_order: impl Fn(&T) -> bool,
+    capacity: impl Fn(&T) -> Option<&Amount>,
 ) {
     let keep = {
-        let full_routes: BTreeSet<_> = candidates
-            .iter()
-            .filter(|candidate| fills_order(candidate))
-            .map(&edges)
-            .collect();
-        let mut seen = BTreeSet::new();
-        candidates
-            .iter()
-            .map(|candidate| {
-                let path = edges(candidate);
-                (fills_order(candidate) || !full_routes.contains(path)) && seen.insert(path)
-            })
-            .collect::<Vec<_>>()
+        let mut best_by_route = BTreeMap::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let best: &mut usize = best_by_route.entry(edges(candidate)).or_insert(index);
+            // Keep the largest usable probe so the later capacity pass can
+            // combine shards using their demonstrated integer amounts.
+            if capacity(candidate) > capacity(&candidates[*best]) {
+                *best = index;
+            }
+        }
+        let mut keep = vec![false; candidates.len()];
+        for index in best_by_route.into_values() {
+            keep[index] = true;
+        }
+        keep
     };
     let mut keep = keep.into_iter();
     candidates.retain(|_| keep.next() == Some(true));
@@ -1669,7 +1670,7 @@ fn search_candidates_inner(
     retain_unique_ranked_routes(
         &mut found,
         |candidate| &candidate.0.edges,
-        |candidate| candidate.0.amount_in == *input,
+        |candidate| Some(&candidate.0.amount_in),
     );
     if found.len() > budget.max_candidates {
         // Small-capacity probes may have a better average rate while being
