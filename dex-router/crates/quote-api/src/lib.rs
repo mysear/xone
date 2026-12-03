@@ -559,6 +559,9 @@ impl Api {
             if let Some(backend) = &cost_backend {
                 backend.check_current_prices()?;
             }
+            if Instant::now() >= deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
             self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
