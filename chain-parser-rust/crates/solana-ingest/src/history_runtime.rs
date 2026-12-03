@@ -2924,6 +2924,9 @@ impl HistoryRuntime {
         if let Some(task) = self.task.lock().await.take() {
             let _ = task.await;
         }
+        // An archive request can outlive the worker task while its owner
+        // write is finishing. Wait for that write before closing the runtime.
+        let _restore = self.restore_gate.lock().await;
     }
     pub fn status(&self, key: &str) -> Result<HistoryRuntimeStatus> {
         let q = self.queues.get(key).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
@@ -3164,14 +3167,19 @@ impl HistoryRuntime {
             .clone();
         let reader = queue.clone();
         let mut changes = self.workers[key].control.subscribe();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(err("HISTORY_RESTORE_STALE"));
+        }
         let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
-        let target = tokio::time::timeout_at(
-            deadline,
-            tokio::task::spawn_blocking(move || reader.restore_target()),
-        )
-        .await
-        .map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
-        .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        let target = tokio::select! {
+            biased;
+            _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
+            result = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || reader.restore_target()),
+            ) => result.map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
+                .map_err(|_| err("HISTORY_WORKER_JOIN"))??,
+        };
         let pages = tokio::select! {
             biased;
             _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
