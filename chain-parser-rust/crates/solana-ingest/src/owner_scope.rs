@@ -882,8 +882,10 @@ pub(crate) fn apply_scope_batch(
         .iter()
         .map(|p| p.pool_id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    l.demands
-        .retain(|_, ids| !ids.iter().all(|id| published.contains(id.as_str())));
+    l.demands.retain(|_, ids| {
+        ids.retain(|id| !published.contains(id.as_str()));
+        !ids.is_empty()
+    });
     l.record_native_manifest(s)
         .map_err(|error| err(&error.to_string()))?;
     l.commits.insert(
@@ -1249,8 +1251,8 @@ impl Store {
         &mut self,
         ids: &[String],
         expected: u64,
-        max_jobs: usize,
-    ) -> xone_domain::Result<String> {
+        max_pools: usize,
+    ) -> xone_domain::Result<()> {
         let mut l = load(self)
             .map_err(|e| err(&e.to_string()))?
             .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
@@ -1261,21 +1263,25 @@ impl Store {
         {
             return Err(err("POOL_SCOPE_GENERATION_CHANGED"));
         }
-        let mut ids = ids.to_vec();
-        ids.sort();
-        ids.dedup();
-        let id = hash(&(expected, &ids))?;
-        if l.demands.len() >= max_jobs && !l.demands.contains_key(&id) {
+        let mut pending: std::collections::BTreeSet<_> =
+            l.demands.values().flatten().cloned().collect();
+        let previous_count = pending.len();
+        pending.extend(ids.iter().cloned());
+        if pending.len() == previous_count {
+            return Ok(());
+        }
+        if pending.len() > max_pools {
             return Err(err("SCOPE_DEMAND_BUDGET"));
         }
-        l.demands.insert(id.clone(), ids);
+        let pending: Vec<_> = pending.into_iter().collect();
+        let id = hash(&(expected, &pending))?;
+        l.demands = BTreeMap::from([(id, pending)]);
         let mut batch = WriteBatch::default();
         batch.put(
             KEY,
             encoded(&l, l.max_bytes).map_err(|e| err(&e.to_string()))?,
         );
-        self.owner_write(batch)?;
-        Ok(id)
+        self.owner_write(batch)
     }
 }
 

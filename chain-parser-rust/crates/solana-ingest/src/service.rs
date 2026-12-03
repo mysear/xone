@@ -1266,11 +1266,11 @@ async fn ensure_pool_scope(
             .cloned()
             .collect();
         if !missing.is_empty() {
-            let max_jobs = s.config.config.yellowstone[&chain].max_catalog_pools;
+            let max_pools = s.config.config.yellowstone[&chain].max_catalog_pools;
             if let Err(error) = s.stores[&chain]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))
-                .and_then(|mut db| db.request_scope(&missing, generation, max_jobs))
+                .and_then(|mut db| db.request_scope(&missing, generation, max_pools))
             {
                 return failure(StatusCode::SERVICE_UNAVAILABLE, &error.0);
             }
