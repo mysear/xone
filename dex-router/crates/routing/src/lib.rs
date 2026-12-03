@@ -372,7 +372,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V6";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V7";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1233,7 +1233,7 @@ fn search_candidates_inner(
                         if execution.max_pools_per_hop.is_some() {
                             hop_pools.insert(e.pool_id.as_str());
                         }
-                        found.push((path, probe_out, probe_in, hop_group));
+                        found.push((path, probe_out, probe_in, hop_group, false));
                     }
                     if exhausted || refinement_deadline_hit {
                         break 'search;
@@ -1343,16 +1343,25 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     if let Some(limit) = execution.max_pools_per_hop {
-        // Compare terminal pools using the quotes observed under the request budget.
+        // Reserve a single full-order fallback per hop. The remaining slots
+        // compare split-size rates even when a path can also fill the order.
+        let mut full_by_group = BTreeMap::<usize, usize>::new();
+        for (index, candidate) in found.iter().enumerate() {
+            if candidate.0.amount_in == *input
+                && full_by_group
+                    .get(&candidate.3)
+                    .is_none_or(|&best| found[best].0.amount_out < candidate.0.amount_out)
+            {
+                full_by_group.insert(candidate.3, index);
+            }
+        }
+        for index in full_by_group.into_values() {
+            found[index].4 = true;
+        }
         found.sort_by(|a, b| {
-            a.3.cmp(&b.3).then_with(|| {
-                match (a.0.amount_in == *input, b.0.amount_in == *input) {
-                    (true, true) => b.0.amount_out.cmp(&a.0.amount_out),
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    (false, false) => compare_output_rates((&a.1, &a.2), (&b.1, &b.2)),
-                }
-            })
+            a.3.cmp(&b.3)
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| compare_output_rates((&a.1, &a.2), (&b.1, &b.2)))
         });
         let mut group = 0;
         let mut retained = BTreeSet::new();
