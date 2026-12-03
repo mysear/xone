@@ -644,6 +644,12 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                             and amounts[-1] == path.get('amount_out')
                             and all(archived_quote_amount(amount, label) > 0 for amount in amounts),
                             'historical-router-replay-hop-amounts')
+                    surplus = path.get('intermediate_surplus', {})
+                    require(isinstance(surplus, dict)
+                            and surplus.keys() <= set(tokens[1:-1])
+                            and all(archived_quote_amount(amount, label) > 0
+                                    for amount in surplus.values()),
+                            'historical-router-replay-intermediate-surplus')
                 used_pools = set()
                 previous_paired = False
                 for index, edge in enumerate(edges):
