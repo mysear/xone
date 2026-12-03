@@ -925,10 +925,7 @@ fn search_candidates_inner(
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
-        if !execution.can_continue()? {
-            exhausted = true;
-            break 'search;
-        }
+        execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
         let neighbors = incoming.get(&token).into_iter().flatten();
         let prioritize_terminal = execution.max_pools_per_hop.is_some();
@@ -937,10 +934,7 @@ fn search_candidates_inner(
             .filter(|(from, _)| prioritize_terminal && from == sell);
         let remaining = neighbors.filter(|(from, _)| !prioritize_terminal || from != sell);
         for (from, edge) in terminal.chain(remaining) {
-            if !execution.can_continue()? {
-                exhausted = true;
-                break 'search;
-            }
+            execution.check_deadline()?;
             if cutoff_reached(fallback.as_ref()) {
                 refinement_deadline_hit = true;
                 break 'search;
@@ -1004,7 +998,8 @@ fn search_candidates_inner(
                     } else {
                         balanced.next()
                     } {
-                        if evaluations >= budget.max_expansions || !execution.can_continue()? {
+                        execution.check_deadline()?;
+                        if evaluations >= budget.max_expansions {
                             exhausted = true;
                             break;
                         }
@@ -1082,10 +1077,7 @@ fn search_candidates_inner(
         }
         if queue.is_empty() {
             for token in next_tokens.drain(..) {
-                if !execution.can_continue()? {
-                    exhausted = true;
-                    break 'search;
-                }
+                execution.check_deadline()?;
                 if cutoff_reached(fallback.as_ref()) {
                     refinement_deadline_hit = true;
                     break 'search;

@@ -826,14 +826,6 @@ impl SearchExecution<'_> {
         xone_protocol_math::work_budget::check_traversal_budget()
     }
 
-    fn can_continue(&self) -> Result<bool> {
-        self.check_deadline()?;
-        Ok(
-            !xone_protocol_math::work_budget::traversal_usage()
-                .is_some_and(|usage| usage.exhausted),
-        )
-    }
-
     fn check_deadline(&self) -> Result<()> {
         if self.control.as_ref().is_some_and(|control| {
             control.cancel.load(Ordering::Relaxed) || Instant::now() >= control.deadline
@@ -899,7 +891,9 @@ pub fn search_with_refinement_cutoff(
     )
 }
 
-pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_V1";
+// The protocol math enforces the phase ceiling. Search can still consider
+// paths that need no tick or bin traversal under its own expansion budget.
+pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_ALLOW_ZERO_TRAVERSAL_PATHS_V2";
 
 fn with_candidate_traversal_limit<T>(
     search: impl FnOnce() -> T,
@@ -1011,10 +1005,7 @@ fn search_candidates_inner(
     let balanced = balanced_split_probes(&probes[1..], input).collect::<Vec<_>>();
     let mut pool_limit_hit = false;
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
-        if !execution.can_continue()? {
-            exhausted = true;
-            break 'search;
-        }
+        execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
         let neighbors = graph
@@ -1028,10 +1019,7 @@ fn search_candidates_inner(
             .filter(|edge| prioritize_terminal && edge.to == buy);
         let remaining = neighbors.filter(|edge| !prioritize_terminal || edge.to != buy);
         for e in terminal.chain(remaining) {
-            if !execution.can_continue()? {
-                exhausted = true;
-                break 'search;
-            }
+            execution.check_deadline()?;
             if cutoff_reached(has_full_path) {
                 refinement_deadline_hit = true;
                 break 'search;
@@ -1091,10 +1079,7 @@ fn search_candidates_inner(
                         } else {
                             balanced[probe_index - 1]
                         };
-                        if !execution.can_continue()? {
-                            exhausted = true;
-                            break;
-                        }
+                        execution.check_deadline()?;
                         if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
                             break;
@@ -1164,6 +1149,7 @@ fn search_candidates_inner(
                                     "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED",
                                     "ORCA_ADAPTIVE_PARTIAL_FILL_UNSUPPORTED",
                                     "ORCA_TWO_HOP_PARTIAL_FILL",
+                                    "TRAVERSAL_BUDGET_EXHAUSTED",
                                     "INSUFFICIENT_OUTPUT",
                                 ]
                                 .contains(&e.0.as_str())
@@ -1198,10 +1184,7 @@ fn search_candidates_inner(
         }
         if queue.is_empty() {
             for token in next_tokens_by_order.drain(..) {
-                if !execution.can_continue()? {
-                    exhausted = true;
-                    break 'search;
-                }
+                execution.check_deadline()?;
                 if cutoff_reached(has_full_path) {
                     refinement_deadline_hit = true;
                     break 'search;
@@ -1220,10 +1203,7 @@ fn search_candidates_inner(
                     let mut rate: Option<(Amount, &Amount)> = None;
                     let mut full_order_output = None;
                     for amount in &probes {
-                        if !execution.can_continue()? {
-                            exhausted = true;
-                            break 'search;
-                        }
+                        execution.check_deadline()?;
                         if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
                             break 'search;
