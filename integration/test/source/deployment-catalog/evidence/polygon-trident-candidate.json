@@ -1,0 +1,46 @@
+{
+  "chain_key": "evm:137",
+  "block_number": 98424090,
+  "block_hash": "0xe4c17e623f6e77cc82acc18a8fa3c0ac13328cd099301c3a2ee61dcaca3f1a84",
+  "block_time_utc": "2026-12-03T23:47:04Z",
+  "rpc": "https://polygon-bor-rpc.publicnode.com",
+  "trident_revision": "b4f1e3bdaa8ebfbb8881c9794b03cb439879171c",
+  "pool": {
+    "address": "0x846fea3d94976ef9862040d9fba9c391aa75a44b",
+    "code_sha256": "8666830efcf6938ee21ca4d6a87a6edb4392f55b57b32c02b9a31388a0351998",
+    "fee": 5,
+    "twap": false,
+    "reserve_shares": [
+      "5174365029532060969801",
+      "349523138"
+    ]
+  },
+  "factory": {
+    "address": "0x28890e3c0aa9b4b48b1a716f46c9abc9b12abfab",
+    "code_sha256": "cfc90fcb7e42abd2eaa09cc146e0b053edeac5525731571281aae0ba3efbf47c"
+  },
+  "master_deployer": {
+    "address": "0x2f28678432edf5243955054cc04a32b18ca63c97",
+    "code_sha256": "e447d704995f0581c804f65f4994e29c9e935065aea35160fd61e186c075ea8e"
+  },
+  "bento_box": {
+    "address": "0x0319000133d3ada02600f0875d2cf03d442c3367",
+    "code_sha256": "c8f2e87f9e67d88c5b97b36cac2d696652547354476bafd841d80eda0fbf118c"
+  },
+  "tokens": [
+    {
+      "address": "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270",
+      "code_sha256": "8fed8796bbfae1aaaead209063306112f355df34a9f6ba78d23c66e13fc19502"
+    },
+    {
+      "address": "0x2791bca1f2de4661ed88a30c99a7a9449aa84174",
+      "code_sha256": "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba",
+      "implementation_getter": {
+        "address": "0xdd9185db084f5c4fff3b4f70e7ba62123b812226",
+        "code_sha256": "70c4effdb442fd1c4fbc0c38157693206f991f43cada6eeafd52f6607e1907a3"
+      }
+    }
+  ],
+  "evidence_scope": "Code digests matched on two RPC endpoints. Factory address derivation, MasterDeployer membership and pool getters observed on the primary endpoint. Proxy implementation storage, source-to-runtime comparison, and execution qualification are pending.",
+  "code_digest_witness": "https://polygon.gateway.tenderly.co"
+}
