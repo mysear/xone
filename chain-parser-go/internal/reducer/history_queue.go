@@ -1005,18 +1005,24 @@ func (q *HistoryQueue) RawReceiptPage(ctx context.Context, after string, limit i
 		group := strings.TrimPrefix(string(it.Key()), "history/raw-receipts/")
 		next = group
 		scanned++
-		_, c, e := q.store.db.Get([]byte("history/raw-acks/" + group))
+		ack, c, e := q.store.db.Get([]byte("history/raw-acks/" + group))
 		if e == nil {
+			var receipt struct{ CommitID string }
+			acknowledged := json.Unmarshal(it.Value(), &receipt) == nil &&
+				validHistoryID(receipt.CommitID) && bytes.Equal(ack, []byte(receipt.CommitID))
 			c.Close()
-		} else if errors.Is(e, pebble.ErrNotFound) {
-			p, e := q.rawReceiptLocked(group)
-			if e != nil {
-				return nil, "", e
+			if acknowledged {
+				ok = it.Next()
+				continue
 			}
-			pending = append(pending, p)
-		} else {
+		} else if !errors.Is(e, pebble.ErrNotFound) {
 			return nil, "", e
 		}
+		p, e := q.rawReceiptLocked(group)
+		if e != nil {
+			return nil, "", e
+		}
+		pending = append(pending, p)
 		ok = it.Next()
 	}
 	if !ok {
