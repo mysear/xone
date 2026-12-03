@@ -352,6 +352,41 @@ func TestHistoryQueueRecoversUnregisteredBaselineAfterHeadAdvance(t *testing.T) 
 	})
 }
 
+func TestHistoryQueueExtendsCompletedAdjacentRangeAtJobLimit(t *testing.T) {
+	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	queue := historyQueue(t, store, 1)
+	ctx := context.Background()
+	if err = queue.Enqueue(ctx, []domain.Gap{{From: 1, To: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := queue.Claim(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = queue.Complete(ctx, claim, historyBatch(1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = queue.Enqueue(ctx, []domain.Gap{{From: 2, To: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim(ctx, time.Now())
+	if err != nil || claim.From != 1 || claim.Height != 2 {
+		t.Fatalf("extended claim: %+v, error: %v", claim, err)
+	}
+	if err = queue.Complete(ctx, claim, historyBatch(2), nil); err != nil {
+		t.Fatal(err)
+	}
+	status, err := queue.Status(ctx)
+	if err != nil || !status.Complete || len(status.Covered) != 1 ||
+		status.Covered[0].From != 1 || status.Covered[0].To != 2 {
+		t.Fatalf("coverage after extending completed job: %+v, error: %v", status, err)
+	}
+}
+
 func checkUnregisteredBaselineAfterHeadAdvance(t *testing.T, replaceEpoch bool) {
 	t.Helper()
 	dir := t.TempDir()
