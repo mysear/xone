@@ -586,8 +586,8 @@ impl Api {
             let traversal_limit = routing.max_touched_ticks;
             let calculate = || {
                 let _permit = permit;
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(err("CANCELLED"));
+                if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    return Err(err("BUDGET_EXHAUSTED"));
                 }
                 let max_hops = req
                     .constraints
