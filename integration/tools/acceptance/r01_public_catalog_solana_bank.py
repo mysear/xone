@@ -560,6 +560,15 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         for estimate in estimates),
                 'historical-router-replay-timeout-binding')
     for estimate, request in zip(estimates, request_rows):
+        if estimate['kind'] == 'EXACT_IN' and 'sellAmount' in request:
+            require(estimate.get('sellAmount') == request['sellAmount']
+                    and estimate.get('consumedIn') == request['sellAmount']
+                    and estimate.get('refund') == '0',
+                    'historical-router-replay-exact-in-amount-binding')
+        if estimate['kind'] == 'EXACT_OUT' and 'buyAmount' in request:
+            require(estimate.get('buyAmount') == request['buyAmount']
+                    and estimate.get('minBuyAmount') == request['buyAmount'],
+                    'historical-router-replay-exact-out-amount-binding')
         if estimate['kind'] == 'EXACT_OUT' and 'maxSellAmount' in request:
             amounts = (estimate.get('requiredSellAmount'), estimate.get('unusedInputBudget'),
                        request['maxSellAmount'])
