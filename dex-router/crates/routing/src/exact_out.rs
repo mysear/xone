@@ -62,6 +62,23 @@ pub fn estimate_only_protocol(protocol: &str) -> bool {
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
+fn singleton_family(protocol: &str) -> Option<&'static str> {
+    match protocol {
+        "uniswap-v4" | "uniswap-v4-advanced" => Some("uniswap-v4"),
+        "pancake-infinity-cl" | "pancake-infinity-cl-advanced" => Some("pancake-infinity-cl"),
+        xone_domain::infinity_bin::PROFILE => Some(xone_domain::infinity_bin::PROFILE),
+        _ => None,
+    }
+}
+
+fn singleton_manager(pool: &Pool) -> Option<&str> {
+    pool.infinity_bin
+        .as_ref()
+        .map(|state| state.manager.as_str())
+        .or_else(|| pool.singleton_cl.as_ref().map(|state| state.manager.as_str()))
+        .or_else(|| pool.singleton_advanced.as_ref().map(|state| state.snapshot.manager.as_str()))
+}
+
 fn validate_funds(pools: &BTreeMap<String, Pool>, funds: Funds<'_>) -> Result<()> {
     if pools
         .values()
@@ -482,12 +499,6 @@ fn replay_exact_out(
             xone_domain::raydium::adapter(&edge.protocol).is_some()
                 || solana_concentrated(&edge.protocol)
         });
-    let singleton_family = |protocol: &str| match protocol {
-        "uniswap-v4" | "uniswap-v4-advanced" => Some("uniswap-v4"),
-        "pancake-infinity-cl" | "pancake-infinity-cl-advanced" => Some("pancake-infinity-cl"),
-        xone_domain::infinity_bin::PROFILE => Some(xone_domain::infinity_bin::PROFILE),
-        _ => None,
-    };
     // Wallet-free estimates replay within one manager family. The factory
     // check below still requires all of its legs to use the same manager.
     let singleton_estimate = funds.is_none()
@@ -621,12 +632,8 @@ fn replay_exact_out(
                 .as_ref()
                 .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?
                 .factory
-        } else if let Some(state) = &pool.infinity_bin {
-            &state.manager
-        } else if let Some(state) = &pool.singleton_cl {
-            &state.manager
-        } else if let Some(state) = &pool.singleton_advanced {
-            &state.snapshot.manager
+        } else if let Some(manager) = singleton_manager(pool) {
+            manager
         } else if pool.protocol == "balancer-v2-stable2" {
             &pool
                 .stable
@@ -1002,6 +1009,19 @@ fn search_candidates_inner(
                 continue;
             }
             let pool = state.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+            let next_pool = edges.first().map(|next| {
+                state.get(&next.pool_id).ok_or_else(|| err("MISSING_POOL"))
+            }).transpose()?;
+            if let Some(next_pool) = next_pool {
+                let family = singleton_family(&pool.protocol);
+                let next_family = singleton_family(&next_pool.protocol);
+                if (family.is_some() || next_family.is_some())
+                    && (funds.is_some() || family != next_family
+                        || singleton_manager(pool) != singleton_manager(next_pool))
+                {
+                    continue;
+                }
+            }
             if !xone_protocol_math::exact_out::supports_pair(pool, from, &edge.to) {
                 continue;
             }
@@ -1012,14 +1032,12 @@ fn search_candidates_inner(
             if tokens.contains(from) || edges.iter().any(|e| e.pool_id == edge.pool_id) {
                 continue;
             }
-            let can_pair = can_pair && edges.first().is_some_and(|next| {
-                state.get(&next.pool_id).is_some_and(|second| {
+            let can_pair = can_pair && edges.first().zip(next_pool).is_some_and(|(next, second)| {
                     xone_protocol_math::orca_two_hop::validate_pair(
                         (pool, edge.zero_for_one),
                         (second, next.zero_for_one),
                     )
                     .is_ok()
-                })
             });
             if requires_native_pair && !can_pair {
                 continue;
