@@ -146,9 +146,10 @@ func TestPublicCatalogFixedReceiptRoot(t *testing.T) {
 		}
 		var fixture struct {
 			blockInput
-			ChainKey string    `json:"chain_key"`
-			Header   reference `json:"header"`
-			SAE      *struct {
+			ChainKey    string     `json:"chain_key"`
+			Header      reference  `json:"header"`
+			OPFeeParent *reference `json:"op_fee_parent"`
+			SAE         *struct {
 				GenesisHash     string       `json:"genesis_hash"`
 				SettlingHeaders []reference  `json:"settling_headers"`
 				Window          []blockInput `json:"window"`
@@ -163,6 +164,20 @@ func TestPublicCatalogFixedReceiptRoot(t *testing.T) {
 			commitment, err := VerifyChainHeaderJSON(t.Context(), fixture.ChainKey, header)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if fixture.OPFeeParent != nil {
+				var parent json.RawMessage
+				params := readRPC(t, *fixture.OPFeeParent, "eth_getBlockByHash", &parent)
+				var hash string
+				var full bool
+				if len(params) != 2 || json.Unmarshal(params[0], &hash) != nil ||
+					hash != commitment.Block.ParentHash || string(params[1]) == "null" ||
+					json.Unmarshal(params[1], &full) != nil || full {
+					t.Fatal("parent request does not point to the verified block's parent header")
+				}
+				if err := verifyOPFeeParent(t.Context(), fixture.ChainKey, commitment, parent); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if commitment.SettledHeight != nil {
 				if fixture.SAE == nil || len(fixture.SAE.Window) == 0 || len(fixture.SAE.Window) > 32 ||

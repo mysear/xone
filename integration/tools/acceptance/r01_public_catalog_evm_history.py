@@ -237,6 +237,17 @@ def capture_receipts(directory):
         header = rpc(ROOT, saved['witness'], 'eth_getBlockByNumber', [hex(anchor['height']), False])
         require(header['hash'] == anchor['hash'] and header['number'] == hex(anchor['height']),
                 'RECEIPT_HEADER_ANCHOR')
+        genesis_height = {10: 105235063, 8453: 0}.get(anchor['chain_id'])
+        if genesis_height is not None and anchor['height'] > genesis_height:
+            for endpoint in saved['endpoints']:
+                ref, parent = call(endpoint, 'eth_getBlockByHash',
+                                   [header['parentHash'], False], 'op-fee-parent')
+                if (isinstance(parent, dict)
+                        and parent.get('hash') == header['parentHash']
+                        and parent.get('number') == hex(anchor['height'] - 1)):
+                    result['op_fee_parent'] = ref
+                    break
+            require('op_fee_parent' in result, 'FIXED_OP_FEE_PARENT_UNAVAILABLE')
         result['receipts'] = capture_block_receipts(saved['endpoints'], header, call)
     write_new(output, (json.dumps(result, indent=2) + '\n').encode())
     return result

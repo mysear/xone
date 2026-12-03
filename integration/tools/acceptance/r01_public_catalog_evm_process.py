@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from r01_public_catalog import ROOT,load_json,read_blob,require,public_rpc_endpoint,sha256
+from r01_public_catalog import ROOT,load_json,read_blob,require,public_rpc_endpoint,rpc,sha256
 from r01_public_catalog_capture import write_new,reference
 from r01_public_catalog_evm_history import CHAINS
 from r01_public_catalog_evm_seed import curl_read
@@ -129,6 +129,16 @@ class FixedRPC:
             wire=load_json(header_path);block=wire.get('response',{}).get('result');require(wire['method']=='eth_getBlockByNumber' and isinstance(block,dict) and wire['params']==[block['number'],False],'NORMAL_AUXILIARY_HEADER_WIRE');require(block['number'] not in ['0x0',hex(self.height)],'NORMAL_AUXILIARY_HEADER_REPLACEMENT');self.auxiliary_headers[block['number']]=block
         p=source/'canonical-native-receipts.json'
         if p.exists():self.receipts={r['transactionHash']:r for r in load_json(p).get('response',{}).get('result',[]) or []}
+        self.op_fee_parent = None
+        receipt_input = source / 'receipt-input.json'
+        if receipt_input.is_file():
+            ref = load_json(receipt_input).get('op_fee_parent')
+            if ref is not None:
+                parent_hash = self.header['parentHash']
+                parent = rpc(ROOT, ref, 'eth_getBlockByHash', [parent_hash, False])
+                require(parent['number'] == hex(self.height - 1) and parent['hash'] == parent_hash,
+                        'NORMAL_OP_FEE_PARENT_ANCHOR')
+                self.op_fee_parent = parent
     def check_anchor(self,anchor):
         if isinstance(anchor,dict):require(anchor=={'blockHash':self.header['hash'],'requireCanonical':True},'NORMAL_WRONG_FIXED_HASH')
         else:require(anchor==hex(self.height),'NORMAL_WRONG_FIXED_H')
@@ -141,6 +151,8 @@ class FixedRPC:
             if len(params)>1 and not params[1]:header['transactions']=[x['hash'] if isinstance(x,dict) else x for x in header['transactions']]
             return header
         if method=='eth_getBlockByHash':
+            if self.op_fee_parent is not None and params == [self.op_fee_parent['hash'], False]:
+                return copy.deepcopy(self.op_fee_parent)
             require(params[0]==self.header['hash'],'NORMAL_UNRECORDED_HEADER');return self.dispatch('eth_getBlockByNumber',[hex(self.height),params[1]])
         if method=='eth_getCode':
             self.check_anchor(params[1]);require(params[0].lower() in self.code,'NORMAL_UNPROVEN_CODE');return self.code[params[0].lower()]
