@@ -602,6 +602,12 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                 require(type(max_splits) is int and type(path_count) is int
                         and len(routes) <= max_splits <= path_count,
                         'historical-router-replay-split-limit')
+                if isinstance(search, dict):
+                    max_candidates = search.get('maxCandidates')
+                    retained_paths = search.get('retainedPaths')
+                    require(type(max_candidates) is int and type(retained_paths) is int
+                            and retained_paths == path_count <= max_candidates,
+                            'historical-router-replay-candidate-count')
             constraints = request.get('constraints')
             requested_hops = constraints.get('maxHops') if isinstance(constraints, dict) else None
             max_hops = search.get('maxHops') if isinstance(search, dict) else requested_hops
