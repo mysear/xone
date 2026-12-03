@@ -3163,6 +3163,7 @@ impl HistoryRuntime {
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?
             .clone();
         let reader = queue.clone();
+        let mut changes = self.workers[key].control.subscribe();
         let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
         let target = tokio::time::timeout_at(
             deadline,
@@ -3171,13 +3172,15 @@ impl HistoryRuntime {
         .await
         .map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
         .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        let pages = tokio::time::timeout_at(
-            deadline,
-            self.prepare_restore(key, remote, &target, &pins, deadline),
-        )
-        .await
-        .map_err(|_| err("HISTORY_RESTORE_DEADLINE"))??;
-        if self.closed.load(Ordering::SeqCst) {
+        let pages = tokio::select! {
+            biased;
+            _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
+            result = tokio::time::timeout_at(
+                deadline,
+                self.prepare_restore(key, remote, &target, &pins, deadline),
+            ) => result.map_err(|_| err("HISTORY_RESTORE_DEADLINE"))??,
+        };
+        if self.closed.load(Ordering::SeqCst) || changes.has_changed().unwrap_or(true) {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
         let (_request_lifetime, active) = watch::channel(());
@@ -3185,9 +3188,18 @@ impl HistoryRuntime {
             // Keep the gate until the blocking write exits, including when
             // the request future is dropped while the write is queued.
             let _gate = gate;
-            queue.restore_archives(&target, pages, xone_observability::now_ms(), || {
-                tokio::time::Instant::now() >= deadline || active.has_changed().is_err()
-            })
+            let stale = || changes.has_changed().unwrap_or(true);
+            queue
+                .restore_archives(&target, pages, xone_observability::now_ms(), || {
+                    tokio::time::Instant::now() >= deadline || active.has_changed().is_err() || stale()
+                })
+                .map_err(|error| {
+                    if error.0 == "HISTORY_RESTORE_DEADLINE" && stale() {
+                        err("HISTORY_RESTORE_STALE")
+                    } else {
+                        error
+                    }
+                })
         })
         .await
         .map_err(|_| err("HISTORY_WORKER_JOIN"))?
