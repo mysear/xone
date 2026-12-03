@@ -976,7 +976,7 @@ fn search_candidates(
                     for amount in &probes {
                         if !execution.can_continue()? {
                             exhausted = true;
-                            break 'search;
+                            break;
                         }
                         if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
@@ -1059,7 +1059,7 @@ fn search_candidates(
                     if let (Some(path), Some((output, input))) = (candidate, rate) {
                         found.push((path, output, input));
                     }
-                    if refinement_deadline_hit {
+                    if exhausted || refinement_deadline_hit {
                         break 'search;
                     }
                 } else if next.len() < budget.max_hops {
