@@ -3322,14 +3322,23 @@ impl HistoryRuntime {
             deadline,
             &remaining,
             |source, _| async move {
-                if source.call("getGenesisHash", json!([])).await?.as_str()
-                    != Some(&target.dataset.genesis_hash)
-                {
-                    return Err(err("HISTORY_GENESIS_MISMATCH"));
-                }
-                if source
-                    .call("getSlot", json!([{"commitment":"finalized"}]))
-                    .await?
+                let genesis = async {
+                    if source.call("getGenesisHash", json!([])).await?.as_str()
+                        != Some(&target.dataset.genesis_hash)
+                    {
+                        return Err(err("HISTORY_GENESIS_MISMATCH"));
+                    }
+                    Ok(())
+                };
+                let mut genesis = std::pin::pin!(genesis);
+                let mut finalized = std::pin::pin!(
+                    source.call("getSlot", json!([{"commitment":"finalized"}]))
+                );
+                let finalized = tokio::select! {
+                    result = &mut genesis => { result?; finalized.await? }
+                    result = &mut finalized => { genesis.await?; result? }
+                };
+                if finalized
                     .as_u64()
                     .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
                     < target.head.slot
@@ -3362,7 +3371,7 @@ impl HistoryRuntime {
                     if let Err(error) = result {
                         // A conflicting reply must reject the import even if a
                         // sibling request has already reported unavailability.
-                        if !source_read_unavailable(&error) {
+                        if !source_read_unavailable(&error) && error.0 != RPC_RESPONSE_LIMIT {
                             return Err(error);
                         }
                         unavailable.get_or_insert(error);
