@@ -508,8 +508,7 @@ fn prioritize_split_capacity<T>(
         let cover = disjoint_cover(&mut ordered, false)?;
         let cover = match cover {
             Some(cover) => Some(cover),
-            None => disjoint_cover(&mut candidates.iter(), true)?
-                .or(disjoint_cover(&mut candidates.iter().skip(1), true)?),
+            None => disjoint_cover(&mut candidates.iter(), true)?,
         };
         if let Some(cover) = cover {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
