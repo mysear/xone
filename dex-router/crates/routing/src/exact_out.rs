@@ -755,6 +755,7 @@ fn search_candidates(
     let mut excluded = graph.excluded_pools.clone();
     excluded.extend(xone_domain::unavailable_pool_reasons(pools.iter())?);
     for p in pools {
+        execution.check_budget()?;
         if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
             || (funds.is_some() && estimate_only_protocol(&p.protocol))
         {
@@ -767,6 +768,7 @@ fn search_candidates(
     for (from, edges) in &graph.adjacency {
         execution.check_budget()?;
         for edge in edges.iter() {
+            execution.check_budget()?;
             if excluded.contains_key(&edge.pool_id) {
                 continue;
             }
@@ -909,6 +911,11 @@ fn search_candidates(
         }
         if queue.is_empty() {
             for token in next_tokens.drain(..) {
+                execution.check_budget()?;
+                if cutoff_reached(fallback.as_ref()) {
+                    refinement_deadline_hit = true;
+                    break 'search;
+                }
                 let mut labels = next_labels.remove(&token).unwrap_or_default();
                 if let Some(full) = full_order_suffixes.remove(&token) {
                     if !labels.iter().any(|label| label.edges == full.edges) {
