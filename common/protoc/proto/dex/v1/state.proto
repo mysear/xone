@@ -192,7 +192,7 @@ message PoolState {
  string token0 = 4; string token1 = 5; Amount reserve0 = 6; Amount reserve1 = 7;
  uint64 fee_numerator = 8; uint64 fee_denominator = 9; string adapter_version = 10;
  string token_behavior = 11; V3State v3 = 20; V2State v2 = 21; StableState stable = 22; SingletonCLState singleton_cl = 23; RaydiumCPMMState raydium_cpmm = 24; OrcaWhirlpoolState orca_whirlpool = 25; RaydiumCLMMState raydium_clmm = 26; WeightedState weighted = 27; MultiAssetState multi_asset = 28; SingletonAdvancedState singleton_advanced = 29; InfinityBinState infinity_bin = 30; LfjState lfj = 31; SlipstreamState slipstream_context = 32; PancakeLmState pancake_lm = 33;
- PancakeBscLmState pancake_bsc_lm = 34; MeteoraState meteora = 35; PumpState pump = 36; reserved 12 to 19;
+ PancakeBscLmState pancake_bsc_lm = 34; MeteoraState meteora = 35; PumpState pump = 36; TridentConstantProductState trident_constant_product = 37; reserved 12 to 19;
 }
 message CanonicalRecord {
  SnapshotRef snapshot = 1; string record_id = 2; bytes payload_hash = 3;
@@ -770,4 +770,25 @@ message CurveNGOracleRate {
  bytes selector = 4;
  optional uint32 token_decimals = 5;
  Amount observed_rate = 6;
+}
+message TridentContractIdentity {
+ string address = 1; bytes code_sha256 = 2; reserved 3 to 9;
+}
+message TridentBentoTokenState {
+ bytes token_code_sha256 = 1;
+ Amount reserve_shares = 2; Amount balance_shares = 3;
+ Amount elastic = 4; Amount base = 5; Amount liquid_balance = 6;
+ Amount price_cumulative_last = 7;
+ reserved 8 to 19;
+}
+message TridentConstantProductState {
+ bytes pool_code_sha256 = 1;
+ TridentContractIdentity factory = 2;
+ TridentContractIdentity master_deployer = 3;
+ TridentContractIdentity bento_box = 4;
+ repeated TridentBentoTokenState tokens = 5;
+ optional uint32 fee = 6; optional bool twap = 7;
+ optional uint32 block_timestamp_last = 8;
+ bytes block_hash = 9; optional uint64 timestamp_ms = 10;
+ reserved 11 to 19;
 }

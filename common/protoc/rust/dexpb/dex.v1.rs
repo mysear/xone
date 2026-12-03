@@ -593,6 +593,8 @@ pub struct PoolState {
     pub meteora: ::core::option::Option<MeteoraState>,
     #[prost(message, optional, tag = "36")]
     pub pump: ::core::option::Option<PumpState>,
+    #[prost(message, optional, tag = "37")]
+    pub trident_constant_product: ::core::option::Option<TridentConstantProductState>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CanonicalRecord {
@@ -1943,4 +1945,51 @@ pub struct CurveNgOracleRate {
     pub token_decimals: ::core::option::Option<u32>,
     #[prost(message, optional, tag = "6")]
     pub observed_rate: ::core::option::Option<Amount>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TridentContractIdentity {
+    #[prost(string, tag = "1")]
+    pub address: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub code_sha256: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TridentBentoTokenState {
+    #[prost(bytes = "vec", tag = "1")]
+    pub token_code_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub reserve_shares: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "3")]
+    pub balance_shares: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "4")]
+    pub elastic: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "5")]
+    pub base: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "6")]
+    pub liquid_balance: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "7")]
+    pub price_cumulative_last: ::core::option::Option<Amount>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TridentConstantProductState {
+    #[prost(bytes = "vec", tag = "1")]
+    pub pool_code_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub factory: ::core::option::Option<TridentContractIdentity>,
+    #[prost(message, optional, tag = "3")]
+    pub master_deployer: ::core::option::Option<TridentContractIdentity>,
+    #[prost(message, optional, tag = "4")]
+    pub bento_box: ::core::option::Option<TridentContractIdentity>,
+    #[prost(message, repeated, tag = "5")]
+    pub tokens: ::prost::alloc::vec::Vec<TridentBentoTokenState>,
+    #[prost(uint32, optional, tag = "6")]
+    pub fee: ::core::option::Option<u32>,
+    #[prost(bool, optional, tag = "7")]
+    pub twap: ::core::option::Option<bool>,
+    #[prost(uint32, optional, tag = "8")]
+    pub block_timestamp_last: ::core::option::Option<u32>,
+    #[prost(bytes = "vec", tag = "9")]
+    pub block_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, optional, tag = "10")]
+    pub timestamp_ms: ::core::option::Option<u64>,
 }
