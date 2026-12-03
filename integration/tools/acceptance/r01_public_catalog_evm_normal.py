@@ -13,7 +13,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from r01_public_catalog import ROOT,load_json,read_blob,require
+from r01_public_catalog import ROOT,json_blob,load_json,read_blob,require
 from r01_public_catalog_capture import reference,write_new
 from r01_public_catalog_evm_process import V2_FEES,normal_profile,words,call_key,captured_calls,FixedRPC,run as normal_run
 from public_evm_window import capture_quote_observations, replay_quote_observations, valid_quoter_sources
@@ -186,7 +186,8 @@ def slipstream_exact_out_reference(row, case, getter_calls, read):
 
 def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
             *, reverse_expected_amount=None, getter_timeout_seconds=180,
-            check_slipstream_exact_out=False, slipstream_quoter_rpc_urls=()):
+            check_slipstream_exact_out=False, slipstream_quoter_rpc_urls=(),
+            slipstream_quoter_report=None):
     require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 180,'NORMAL_PROCESS_TIMEOUT_BUDGET')
     require(type(getter_timeout_seconds) is int and 1 <= getter_timeout_seconds <= 600,
             'NORMAL_GETTER_TIMEOUT_BUDGET')
@@ -214,23 +215,35 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     quoter_input = None
     quoter_reverse_input = None
     quoter_evidence = None
-    if slipstream_quoter_rpc_urls:
-        require(check_slipstream_exact_out and valid_quoter_sources(list(slipstream_quoter_rpc_urls)),
-                'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
+    if slipstream_quoter_rpc_urls or slipstream_quoter_report is not None:
+        require(check_slipstream_exact_out and not (slipstream_quoter_rpc_urls and slipstream_quoter_report),
+                'NORMAL_SLIPSTREAM_QUOTER_SCOPE')
         getter_calls = {call_key(call['to'], call['data']): call['value']
                         for call in actual['calls']}
         def verify_quoter(read):
             return slipstream_exact_out_reference(row, case, getter_calls, read)
 
-        quoter_evidence = {
-            'anchor': row['anchor'],
-            'sources': [
-                dict(host=urlsplit(url).hostname, observations=capture_quote_observations(url, verify_quoter))
-                for url in slipstream_quoter_rpc_urls
-            ],
-        }
+        if slipstream_quoter_report is not None:
+            retained = load_json(slipstream_quoter_report)
+            require(retained['id'] == row['id'] and retained['anchor'] == row['anchor'],
+                    'NORMAL_SLIPSTREAM_QUOTER_REPORT_ANCHOR')
+            quoter_evidence = json_blob(ROOT, retained['slipstream_quoter_observations'])
+        else:
+            require(valid_quoter_sources(list(slipstream_quoter_rpc_urls)),
+                    'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
+            quoter_evidence = {
+                'anchor': row['anchor'],
+                'sources': [
+                    dict(host=urlsplit(url).hostname, observations=capture_quote_observations(url, verify_quoter))
+                    for url in slipstream_quoter_rpc_urls
+                ],
+            }
+        sources = quoter_evidence['sources']
+        require(quoter_evidence['anchor'] == row['anchor'] and isinstance(sources, list) and len(sources) == 2
+                and all(isinstance(source['host'], str) and source['host'] for source in sources)
+                and sources[0]['host'] != sources[1]['host'], 'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
         first, second = (replay_quote_observations(source['observations'], 9, verify_quoter)
-                         for source in quoter_evidence['sources'])
+                         for source in sources)
         require(first == second, 'NORMAL_SLIPSTREAM_QUOTER_DISAGREEMENT')
         quoter_input, quoter_reverse_output, quoter_reverse_input = first
         require(reverse_expected_amount in (None, quoter_reverse_output),
@@ -278,8 +291,11 @@ def main():
     parser.add_argument('--reverse-expected-amount', help='Expected reverse output in atomic units, for the forward output as input')
     parser.add_argument('--check-slipstream-exact-out', action='store_true',
                         help='Check the wallet-free quote against the sealed exact-input upper bound')
-    parser.add_argument('--slipstream-quoter-rpc-url', action='append', default=[],
+    quoter = parser.add_mutually_exclusive_group()
+    quoter.add_argument('--slipstream-quoter-rpc-url', action='append', default=[],
                         help='Supply two Base RPC URLs for the same-block QuoterV2 comparison')
+    quoter.add_argument('--slipstream-quoter-report', type=Path,
+                        help='Replay the dual-source evidence from a retained bound report')
     args = parser.parse_args()
     output = args.out.resolve()
     require(output.is_relative_to((ROOT/'integration/artifacts/local').resolve()) and output.name.startswith('r01-public-'),
@@ -288,7 +304,8 @@ def main():
                      args.router_bin, args.record_getter_rejection, args.timeout_seconds,
                      reverse_expected_amount=args.reverse_expected_amount,
                      check_slipstream_exact_out=args.check_slipstream_exact_out,
-                     slipstream_quoter_rpc_urls=args.slipstream_quoter_rpc_url)
+                     slipstream_quoter_rpc_urls=args.slipstream_quoter_rpc_url,
+                     slipstream_quoter_report=args.slipstream_quoter_report)
     if (args.reverse_expected_amount is not None or args.check_slipstream_exact_out) and report['remaining']:
         raise SystemExit(1)
 if __name__=='__main__':main()
