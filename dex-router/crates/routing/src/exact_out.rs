@@ -905,8 +905,6 @@ fn search_candidates_inner(
     let mut probed_output = Amount::zero();
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
-    let mut intermediate_probes = 0;
-    let mut intermediate_budget_hit = false;
     let mut pool_limit_hit = false;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         if !execution.can_continue()? {
@@ -961,6 +959,10 @@ fn search_candidates_inner(
             for (variant, next_edges) in
                 [Some(next_edges), paired].into_iter().flatten().enumerate()
             {
+                if evaluations >= budget.max_expansions {
+                    exhausted = true;
+                    break 'search;
+                }
                 if variant > 0 {
                     if expansions >= budget.max_expansions {
                         exhausted = true;
@@ -973,11 +975,11 @@ fn search_candidates_inner(
                 let stop_after_full = from == sell && cutoff_reached(full.as_ref(), &probed_output);
                 let split = if &probe == output || stop_after_full {
                     None
+                } else if evaluations >= budget.max_expansions || !execution.can_continue()? {
+                    // Keep the completed full-order probe before yielding.
+                    exhausted = true;
+                    None
                 } else {
-                    if !execution.can_continue()? {
-                        exhausted = true;
-                        break 'search;
-                    }
                     evaluations += 1;
                     probe_path(&next_edges, &probe)
                 };
@@ -988,13 +990,9 @@ fn search_candidates_inner(
                     .cloned();
                 // A small target can round to zero while the complete order
                 // exceeds liquidity. Try distinct interior split targets.
-                if proposed.is_none() {
+                if proposed.is_none() && !exhausted {
                     for target in &interior_targets {
-                        if intermediate_probes >= budget.max_expansions {
-                            intermediate_budget_hit = true;
-                            break;
-                        }
-                        if !execution.can_continue()? {
+                        if evaluations >= budget.max_expansions || !execution.can_continue()? {
                             exhausted = true;
                             break 'search;
                         }
@@ -1002,7 +1000,6 @@ fn search_candidates_inner(
                             refinement_deadline_hit = true;
                             break 'search;
                         }
-                        intermediate_probes += 1;
                         evaluations += 1;
                         proposed = probe_path(&next_edges, target);
                         if proposed.is_some() {
@@ -1061,6 +1058,9 @@ fn search_candidates_inner(
                         dropped_labels += 1;
                     }
                 }
+                if exhausted {
+                    break 'search;
+                }
             }
         }
         if exhausted {
@@ -1097,7 +1097,6 @@ fn search_candidates_inner(
         execution.check_budget()?;
         if exhausted
             || pool_limit_hit
-            || intermediate_budget_hit
             || dropped_labels > 0
             || refinement_deadline_hit
         {
@@ -1127,7 +1126,6 @@ fn search_candidates_inner(
         excluded_pools: excluded,
         budget_exhausted: exhausted
             || pool_limit_hit
-            || intermediate_budget_hit
             || dropped_labels > 0
             || refinement_deadline_hit,
         refinement_deadline_hit,

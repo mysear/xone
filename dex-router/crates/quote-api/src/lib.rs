@@ -770,6 +770,7 @@ impl Api {
                     "maxHops": search_budget.max_hops,
                     "maxCandidates": search_budget.max_candidates,
                     "maxExpansions": search_budget.max_expansions,
+                    "maxPathEvaluations": search_budget.max_expansions,
                     "maxPoolsPerHop": routing.max_pools_per_hop,
                     "probeParts": search_budget.split_parts,
                     "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
