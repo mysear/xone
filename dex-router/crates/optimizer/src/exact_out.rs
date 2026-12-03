@@ -19,7 +19,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    exact_out::{evaluate_path_context, ExactOutPathQuote},
+    exact_out::{compare_input_rates, evaluate_path_context, ExactOutPathQuote},
     Edge, Funds,
 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -719,6 +719,8 @@ fn optimize_inner<'a>(
     if !(1..=100).contains(&limits.parts)
         || !(1..=MAX_SPLITS).contains(&limits.max_splits)
         || limits.max_evaluations == 0
+        || limits.max_evaluations > 1_000_000
+        || paths.len() > 256
         || output.0.is_zero()
         || output.0.bits() > 256
         || max_input.0.bits() > 256
@@ -776,8 +778,7 @@ fn optimize_inner<'a>(
     seeds.sort_by(|a, b| {
         (b.output_target() == output)
             .cmp(&(a.output_target() == output))
-            .then_with(|| a.amount_in.0.cmp(&b.amount_in.0))
-            .then_with(|| b.amount_out.cmp(&a.amount_out))
+            .then_with(|| compare_input_rates(a, b))
     });
     let seeded = (|| {
         for path in seeds {

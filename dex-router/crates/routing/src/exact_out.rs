@@ -43,7 +43,7 @@ pub struct ExactOutSearchResult {
     pub dropped_labels: usize,
 }
 
-fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std::cmp::Ordering {
+pub fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std::cmp::Ordering {
     (&a.amount_in.0 * &b.output_target().0)
         .cmp(&(&b.amount_in.0 * &a.output_target().0))
         .then_with(|| b.output_target().cmp(a.output_target()))
@@ -732,7 +732,7 @@ fn search_candidates(
         || budget.max_hops == 0
         || budget.max_candidates == 0
         || budget.max_expansions == 0
-        || budget.split_parts == 0
+        || !(1..=100).contains(&budget.split_parts)
     {
         return Err(err("EXACT_OUT_SEARCH_BUDGET"));
     }
