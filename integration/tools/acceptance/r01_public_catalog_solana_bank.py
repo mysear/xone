@@ -422,8 +422,8 @@ def archive_signature_params(slot, transaction_metadata=False):
                    'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
 
 
-def rpc_transaction_projection_sha256(signed, meta):
-    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V1\0')
+def rpc_transaction_projection_sha256(signed, meta, version):
+    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V2\0')
     label = 'historical-bank-witness-transaction-projection'
 
     def integer(value):
@@ -448,7 +448,7 @@ def rpc_transaction_projection_sha256(signed, meta):
                 and all(type(index) is int and 0 <= index < 256 for index in values), label)
         framed(bytes(values))
 
-    def instructions(values):
+    def instructions(values, *, inner=False):
         require(isinstance(values, list), label)
         integer(len(values))
         for instruction in values:
@@ -458,7 +458,14 @@ def rpc_transaction_projection_sha256(signed, meta):
             require(isinstance(data, str), label)
             indexes(accounts)
             framed(b58decode(data) if data else b'')
+            if inner:
+                height = instruction.get('stackHeight')
+                checksum.update(bytes([height is not None]))
+                if height is not None:
+                    integer(height)
 
+    require(version == 'legacy' or type(version) is int and version == 0, label)
+    checksum.update(bytes([version != 'legacy']))
     message = signed['message']
     loaded = meta.get('loadedAddresses')
     if loaded is None:
@@ -494,7 +501,7 @@ def rpc_transaction_projection_sha256(signed, meta):
     integer(len(inner))
     for group in inner:
         integer(group.get('index'))
-        instructions(group['instructions'])
+        instructions(group['instructions'], inner=True)
     return checksum.hexdigest()
 
 
@@ -546,7 +553,8 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                     and archived.get('instruction_count') == len(message['instructions'])
                     and archived.get('inner_instruction_count') == sum(len(group['instructions']) for group in inner),
                     'historical-bank-witness-instruction-count')
-            require(archived.get('projection_sha256') == rpc_transaction_projection_sha256(signed, meta),
+            require(archived.get('projection_sha256') == rpc_transaction_projection_sha256(
+                        signed, meta, observed.get('version')),
                     'historical-bank-witness-transaction-projection')
             units = meta.get('computeUnitsConsumed')
             require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)

@@ -2175,7 +2175,13 @@ pub(crate) fn transaction_projection_sha256(
     let message = fields(tx.bytes(2)?, limits)?;
     let status = fields(&update.meta, limits)?;
     let mut digest = Sha256::new();
-    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V1\0");
+    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V2\0");
+    let version = if message.optional_bytes(7)?.is_some() {
+        2u8
+    } else {
+        u8::from(message.boolean(5)?)
+    };
+    digest.update([version]);
     for (owner, field) in [(&tx, 1), (&message, 2), (&status, 12), (&status, 13)] {
         let values = owner.repeated(field);
         digest.update((owner.repeated(field).count() as u64).to_le_bytes());
@@ -2195,12 +2201,12 @@ pub(crate) fn transaction_projection_sha256(
         hash_projection_bytes(&mut digest, lookup.optional_bytes(2)?.unwrap_or_default());
         hash_projection_bytes(&mut digest, lookup.optional_bytes(3)?.unwrap_or_default());
     }
-    hash_projection_instructions(&mut digest, &message, 4, limits)?;
+    hash_projection_instructions(&mut digest, &message, 4, false, limits)?;
     digest.update((status.repeated(5).count() as u64).to_le_bytes());
     for group in status.repeated(5) {
         let group = fields(group?, limits)?;
         digest.update(group.number(1)?.to_le_bytes());
-        hash_projection_instructions(&mut digest, &group, 2, limits)?;
+        hash_projection_instructions(&mut digest, &group, 2, true, limits)?;
     }
     Ok(hex::encode(digest.finalize()))
 }
@@ -2214,6 +2220,7 @@ fn hash_projection_instructions(
     digest: &mut Sha256,
     owner: &Fields<'_>,
     field: u32,
+    inner: bool,
     limits: StreamLimits,
 ) -> Result<()> {
     digest.update((owner.repeated(field).count() as u64).to_le_bytes());
@@ -2222,6 +2229,13 @@ fn hash_projection_instructions(
         digest.update(instruction.number(1)?.to_le_bytes());
         hash_projection_bytes(digest, instruction.optional_bytes(2)?.unwrap_or_default());
         hash_projection_bytes(digest, instruction.optional_bytes(3)?.unwrap_or_default());
+        if inner {
+            let height = instruction.optional_number(4)?;
+            digest.update([u8::from(height.is_some())]);
+            if let Some(height) = height {
+                digest.update(height.to_le_bytes());
+            }
+        }
     }
     Ok(())
 }
