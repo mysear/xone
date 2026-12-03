@@ -38,6 +38,32 @@ fn economic_hash_includes_recipient_and_slippage() {
     let b = build(&changed, &allocation, &s.reference, "policy").unwrap();
     assert_ne!(a.plan_hash, b.plan_hash);
     assert!(evm_transaction(&a, "0x0000000000000000000000000000000000000001", &[]).is_err());
+
+    let mut malformed = allocation.clone();
+    let mut empty_route = allocation.routes[0].clone();
+    empty_route.amount_in = Amount::zero();
+    empty_route.amount_out = Amount::zero();
+    empty_route.path.amount_in = Amount::zero();
+    empty_route.path.amount_out = Amount::zero();
+    malformed.routes.push(empty_route);
+    assert_eq!(
+        build(&context, &malformed, &s.reference, "policy").unwrap_err().0,
+        "EXACT_IN_INVALID_ALLOCATION"
+    );
+
+    let target = "0x0000000000000000000000000000000000000001";
+    let mut context = context;
+    context.caller = target.into();
+    context.recipient = target.into();
+    let mut refundable = allocation;
+    refundable.refund = "1".parse().unwrap();
+    let plan = build(&context, &refundable, &s.reference, "policy").unwrap();
+    assert_eq!(
+        evm_transaction(&plan, target, &[target.into()])
+            .unwrap_err()
+            .0,
+        "EXECUTION_ADAPTER_UNSUPPORTED"
+    );
 }
 
 #[test]

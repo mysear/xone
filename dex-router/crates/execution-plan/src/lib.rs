@@ -86,7 +86,10 @@ pub fn build(
         || delivered != allocation.gross_buy_amount.0
         || allocation.net_buy_amount > allocation.gross_buy_amount
         || allocation.routes.iter().any(|route| {
-            route.path.amount_in != route.amount_in || route.path.amount_out != route.amount_out
+            route.amount_in == Amount::zero()
+                || route.amount_out == Amount::zero()
+                || route.path.amount_in != route.amount_in
+                || route.path.amount_out != route.amount_out
         })
     {
         return Err(err("EXACT_IN_INVALID_ALLOCATION"));
@@ -169,7 +172,10 @@ pub fn evm_transaction(plan: &Plan, target: &str, allowlist: &[String]) -> Resul
     address(target)?;
     address(&plan.context.caller)?;
     let recipient = address(&plan.context.recipient)?;
-    if !plan.context.chain_key.starts_with("evm:") || plan.allocation.routes.len() != 1 {
+    if !plan.context.chain_key.starts_with("evm:")
+        || plan.allocation.routes.len() != 1
+        || plan.allocation.refund != Amount::zero()
+    {
         return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
     let route = &plan.allocation.routes[0];
