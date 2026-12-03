@@ -611,17 +611,24 @@ func TestNumberedAccountProofUsesOnlyTheCommittedTargetState(t *testing.T) {
 }
 
 func TestDedicatedAccountProofSource(t *testing.T) {
-	for _, fault := range []string{"", "bad-node", "wrong-chain", "wrong-genesis"} {
+	for _, fault := range []string{"", "number-only", "bad-node", "wrong-chain", "wrong-genesis"} {
 		t.Run("proof/"+fault, func(t *testing.T) {
 			bank := newV2ProofBank(t, "")
 			a := bank.adapter(t, "")
 			a.Chain.ProofRPCURL = bank.adapter(t, fault).Client.URLs[0]
+			a.Chain.ProofRPCBlockNumber = fault == "number-only"
 			digest := sha256.Sum256([]byte(a.Chain.ProofRPCURL))
 			proofID := fmt.Sprintf("rpc-%x", digest[:12])
 			methods := map[string]int{}
 			a.Client.SetRecorder(func(_ context.Context, source, method string, params json.RawMessage, _ []byte) error {
 				if method == "eth_getProof" && source != proofID {
 					return fmt.Errorf("proof recorded on body witness")
+				}
+				if method == "eth_getProof" && a.Chain.ProofRPCBlockNumber {
+					var values []json.RawMessage
+					if json.Unmarshal(params, &values) != nil || len(values) != 3 || string(values[2]) != fmt.Sprintf(`"0x%x"`, bank.bank.StateAnchor.Number) {
+						return fmt.Errorf("archive proof did not start with the committed height")
+					}
 				}
 				if source == proofID {
 					if method != "eth_chainId" && method != "eth_getProof" && !(method == "eth_getBlockByNumber" && string(params) == `["0x0",false]`) {
@@ -632,7 +639,7 @@ func TestDedicatedAccountProofSource(t *testing.T) {
 				return nil
 			})
 			_, pools, err := a.ReadState(context.Background(), fmt.Sprintf("0x%x", bank.bank.StateAnchor.Number), true)
-			if fault == "" {
+			if fault == "" || fault == "number-only" {
 				if err != nil || len(pools) != 1 || methods["eth_getProof"] != 6 || methods["eth_chainId"] != 1 || methods["eth_getBlockByNumber"] != 1 {
 					t.Fatal(err, methods)
 				}

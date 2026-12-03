@@ -65,6 +65,15 @@ func TestAccountProofRPCConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	chain.ProofRPCBlockNumber = true
+	if err = cfg.Config.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_PROOF_RPC_URL" {
+		t.Fatalf("number selector without a dedicated RPC: %v", err)
+	}
+	chain.ProofRPCURL = "https://proof.example/rpc"
+	if err = cfg.Config.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	chain.ProofRPCBlockNumber = false
 	for _, raw := range []string{"file:///proof", "/rpc", "https://user:pass@source.example", "https://source.example/#fragment", "https://source.example/a b"} {
 		chain.ProofRPCURL = raw
 		if err = cfg.Config.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_PROOF_RPC_URL" {

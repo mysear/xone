@@ -17,16 +17,17 @@ import (
 )
 
 type nativeProofReader struct {
-	fullBodyDigest [32]byte
-	numberedProof  bool
-	ctx            context.Context
-	cancel         context.CancelFunc
-	client         *rpc.Client
-	baseMaxBytes   int
-	budget         receiptProofBudget
-	chainKey       string
-	genesis        string
-	limits         ReceiptProofLimits
+	fullBodyDigest      [32]byte
+	numberedProof       bool
+	preferNumberedProof bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	client              *rpc.Client
+	baseMaxBytes        int
+	budget              receiptProofBudget
+	chainKey            string
+	genesis             string
+	limits              ReceiptProofLimits
 }
 
 func newNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofLimits) (*nativeProofReader, error) {
@@ -83,7 +84,7 @@ func newNativeProofScope(ctx context.Context, a *Adapter, limits ReceiptProofLim
 		cancel()
 		return nil, nil, errors.New("NO_HEALTHY_PROVIDER")
 	}
-	r := &nativeProofReader{ctx: ctx, cancel: cancel, baseMaxBytes: a.Client.MaxBytes, budget: receiptProofBudget{remaining: limits.MaxBytes}, chainKey: a.Chain.Key, genesis: genesis, limits: limits}
+	r := &nativeProofReader{ctx: ctx, cancel: cancel, baseMaxBytes: a.Client.MaxBytes, budget: receiptProofBudget{remaining: limits.MaxBytes}, chainKey: a.Chain.Key, genesis: genesis, limits: limits, preferNumberedProof: proofURL != "" && a.Chain.ProofRPCBlockNumber}
 	return r, providers, nil
 }
 
@@ -814,7 +815,7 @@ func (a *Adapter) readNativeContractAccountProof(ctx context.Context, anchor Exe
 func (r *nativeProofReader) proveExecutionAccount(anchor ExecutionStateAnchor, address string, physicalKeys []string) (VerifiedAccountCommitment, error) {
 	var empty VerifiedAccountCommitment
 	args := []any{strings.ToLower(address), physicalKeys, map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}}
-	useNumber := r.numberedProof
+	useNumber := r.preferNumberedProof || r.numberedProof
 	var raw json.RawMessage
 	var err error
 	if !useNumber {

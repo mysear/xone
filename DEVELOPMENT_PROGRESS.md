@@ -7247,6 +7247,10 @@ Base 稳定池混合用例在初始高度 `63467851` 观察到 dRPC 对哈希请
 
 以 dRPC 作为 Base 专用状态证明源，正常 Parser 通过初始基线和两池目标范围提交。推进到 `63467853` 时出现 `RPC_PROOF_WINDOW_UNAVAILABLE`，后续重新建立基线并记录历史缺口。公开 dRPC 可为所测地址返回 `63467852–63467854` 按高度查询的单槽证明。这些单槽响应与已通过的基线保留为阶段证据。完整连续窗口需要所有所需账户、存储和块证据同时可用。 [连续窗口](integration/tools/acceptance/r02_public_factory_process.py)
 
+对 `63467853` 重查完整键集，dRPC 按高度返回工厂 6 项、池 9 项、实现和 L2 消息传递器的账户证明。相同查询按块哈希时，工厂、实现和消息传递器均返回缺状态。专用归档证明源现可配置 `proof_rpc_block_number`，每次直接读取目标高度并核验已承诺的状态根。默认的哈希请求与回退、历史传输绑定和单块证明预算继续生效。 [Parser 配置](chain-parser-go/README.md) · [联验命令](integration/test/source/deployment-catalog/README.md)
+
+启用按高度取证后，`base-aerodrome-stable-uniswap` 在主网通过完整固定用例。Parser 从 `63467851` 发布初始范围并发现新池，连续推进至报价块 `63467857`，重启恢复后继续核验 `63467858–63467859`。Base 官方 RPC 与 Tenderly 保留为块、回执及原合约金额对照，dRPC 提供状态证明。Aerodrome 稳定池、Uniswap V3 单池及两者混合路由的双向 ExactIn、ExactOut 均通过。验收报告 SHA-256 为 `4be2c2699522b0c020df2330ad18c81f8a2cf8ccab3c25bc55fc3fd03376e211`。Go 定向配置与账户证明回归及 4 项 Python 验收代理回归通过。早期 Aerodrome 工厂发现窗口 `3647440–3647441` 仍需可用归档证明。 [固定块验收](integration/tools/acceptance/r02_public_factory_process.py)
+
 ## Avalanche LFJ v2.1 报价状态证明（2026-12-03，开发中）
 
 Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态目录复用同块 Factory 注册证明和原部署身份，核对注册的 bin step、池地址和路由标记。两代经核对的 v2.1 池实现使用同一布局，报价直接读取经 Coreth 执行状态根证明的动态费参数、储备、协议费、三层 bin 索引、各 bin 储备与份额及预言机样本。池的实际代币余额由绑定字节码和存储的 `balanceOf` 核对，已核对的 Avalanche USDC 和 USDT 代理每块验证实现指针。固定结算窗口与工厂发现接入证明模式，功能、真实 RPC 预算及主网联验随批执行。 [状态读取](chain-parser-go/internal/chain/evm/lfj_native_state.go) · [代币证明](chain-parser-go/internal/chain/evm/avalanche_token_balance.go)

@@ -340,6 +340,7 @@ type RPCRateLimitConfig struct {
 type Chain struct {
 	OPOrigin               *OPOriginConfig       `json:"op_l1_origin,omitempty"`
 	ProofRPCURL            string                `json:"proof_rpc_url,omitempty"`
+	ProofRPCBlockNumber    bool                  `json:"proof_rpc_block_number,omitempty"`
 	RPCRetry               *RPCRetryConfig       `json:"rpc_retry,omitempty"`
 	RPCRateLimit           *RPCRateLimitConfig   `json:"rpc_rate_limit,omitempty"`
 	BeaconFinality         *BeaconFinalityConfig `json:"beacon_finality,omitempty"`
@@ -772,6 +773,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.PancakeV3Journal && (ch.Key != "evm:56" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_PANCAKE_V3_JOURNAL")
+		}
+		if ch.ProofRPCBlockNumber && ch.ProofRPCURL == "" {
+			return errors.New("CONFIG_PROOF_RPC_URL")
 		}
 		if ch.ProofRPCURL != "" {
 			u, err := url.Parse(ch.ProofRPCURL)

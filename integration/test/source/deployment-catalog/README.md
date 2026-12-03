@@ -72,6 +72,8 @@ Aerodrome V2 和 Velodrome V2 的连续窗口使用 `public_evm_window.py --op-s
 
 配置 `XONE_EVM_STATE_PROOF_RPC` 可为 `r02_public_factory_process.py` 的状态证明用例指定能读取目标高度的归档 RPC。常规块与回执源、独立合约报价源按用例保留。Go Parser 仍校验归档源链身份及目标块状态根，日志记录 RPC 方法、HTTP 状态和 JSON-RPC 错误码。
 
+归档源按区块高度提供证明时可加 `--proof-rpc-block-number`。Base 稳定池连续用例可搭配 `XONE_EVM_STATE_PROOF_RPC=https://base.drpc.org` 和 `--case base-aerodrome-stable-uniswap --op-stack-v2-state-proof --restart-owner` 复验。
+
 若公共 RPC 仅在 `latest` 保留证明，使用前一轮 BSC 原池执行目录推导账户与存储键，包括新 callback 地址对应的余额及授权键。工具保留批量原始响应，验证账户和存储证明与同一块的根一致。原池执行后再核对实际读取集，并从独立 RPC 保存后续 finalized 观测和同高度块头。
 
 ```sh

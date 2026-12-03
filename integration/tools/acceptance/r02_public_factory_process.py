@@ -735,6 +735,13 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
     return f'http://127.0.0.1:{server.server_port}'
 
 
+def configure_proof_rpc(stack, chain, source, current_height, block_number):
+    if source:
+        chain['proof_rpc_url'] = proxy(stack, source, current_height)
+        if block_number:
+            chain['proof_rpc_block_number'] = True
+
+
 def stop(child):
     if child.poll() is None:
         child.terminate()
@@ -1328,7 +1335,7 @@ def lfj_window_swaps(endpoint, case, first):
 
 
 def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False, settled=False,
-                  lfj_v21_state_proof=False, proof_rpc=None):
+                  lfj_v21_state_proof=False, proof_rpc=None, proof_rpc_block_number=False):
     case = replace(CASES['avalanche'], new_pool=LFJ_POOL['id'])
     pools = [LFJ_POOL]
     if settled or os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1':
@@ -1376,8 +1383,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
             )
         if lfj_v21_state_proof:
             parser_cfg['chains'][0]['lfj_v21_state_proof'] = True
-            if proof_rpc:
-                parser_cfg['chains'][0]['proof_rpc_url'] = proxy(stack, proof_rpc, lambda: head)
+            configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: head, proof_rpc_block_number)
         started = time.monotonic()
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         wait(owner, parser + '/health/ready', token, lambda _: True, timeout=90)
@@ -1395,6 +1401,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         if lfj_v21_state_proof:
             report['lfj_v21_state_proof'] = True
             report['dedicated_proof_rpc'] = bool(proof_rpc)
+            report['proof_rpc_block_number'] = proof_rpc_block_number
         if settled:
             report.update(startup_seconds=startup_seconds, successors=[])
             previous = quotes['exact_in'][0]['snapshotRef']
@@ -1480,7 +1487,8 @@ V2_WINDOWS = {
 }
 
 
-def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_proof=False, proof_rpc=None):
+def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_proof=False,
+                  proof_rpc=None, proof_rpc_block_number=False):
     case = window.case
     first, end = case.probe_height, case.quote_height
     captured = prefetch_receipts(case)
@@ -1535,8 +1543,7 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
             parser_cfg['chains'][0]['sushiswap_v2_journal'] = True
         if sushi_v2_state_proof:
             parser_cfg['chains'][0]['sushiswap_v2_state_proof'] = True
-            if proof_rpc:
-                parser_cfg['chains'][0]['proof_rpc_url'] = proxy(stack, proof_rpc, lambda: head)
+            configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: head, proof_rpc_block_number)
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         wait(owner, parser + '/health/ready', token, lambda _: True, timeout=90)
         router_cfg = config_for('dex-router', out / 'router', token, router_port)
@@ -1586,13 +1593,14 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
     if sushi_v2_state_proof:
         report['sushiswap_v2_state_proof'] = True
         report['dedicated_proof_rpc'] = bool(proof_rpc)
+        report['proof_rpc_block_number'] = proof_rpc_block_number
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None,
         uniswap_v2_state_proof=False, pancake_v2_state_proof=False, pancake_v3_state_proof=False,
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
-        sushi_v2_state_proof=False, proof_rpc=None):
+        sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
@@ -1722,8 +1730,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             parser_cfg['chains'][0]['sushiswap_v2_journal'] = True
         if sushi_v2_state_proof:
             parser_cfg['chains'][0]['sushiswap_v2_state_proof'] = True
-        if proof_rpc:
-            parser_cfg['chains'][0]['proof_rpc_url'] = proxy(stack, proof_rpc, lambda: height)
+        configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: height, proof_rpc_block_number)
         if polygon_v3:
             parser_cfg['chains'][0]['uniswap_v3_journal'] = True
         if case.lfj_quote_inputs:
@@ -1900,6 +1907,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             if lfj_v21_state_proof:
                 report['lfj_v21_state_proof'] = True
                 report['dedicated_proof_rpc'] = bool(proof_rpc)
+                report['proof_rpc_block_number'] = proof_rpc_block_number
             if restart_owner:
                 recovery = recover_scope(current)
                 current = recovery['scope']['snapshot_ref']
@@ -1935,6 +1943,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             if sushi_v2_state_proof:
                 report['sushiswap_v2_state_proof'] = True
                 report['dedicated_proof_rpc'] = bool(proof_rpc)
+                report['proof_rpc_block_number'] = proof_rpc_block_number
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return
         forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
@@ -1960,6 +1969,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['sushiswap_v2_state_proof'] = True
         if proof_rpc:
             report['dedicated_proof_rpc'] = True
+            report['proof_rpc_block_number'] = proof_rpc_block_number
         if direct_static_reference is not None:
             report[static_quote_field] = check_static_pool_quotes(
                 router, token, case, forward['snapshotRef'], direct_static_reference,
@@ -2059,6 +2069,8 @@ if __name__ == '__main__':
                       help='verify Base Slipstream quote inputs against the native execution state root')
     args.add_argument('--sushiswap-v2-state-proof', action='store_true',
                       help='read Arbitrum SushiSwap V2 reserves from native account proofs')
+    args.add_argument('--proof-rpc-block-number', action='store_true',
+                      help='send the pinned block number to the dedicated proof RPC')
     opts = args.parse_args()
     if opts.uniswap_v2_state_proof and opts.case != 'ethereum':
         args.error('--uniswap-v2-state-proof requires --case ethereum')
@@ -2077,6 +2089,8 @@ if __name__ == '__main__':
     proof_rpc = os.environ.get('XONE_EVM_STATE_PROOF_RPC', '').strip() if proof_enabled else ''
     if not proof_rpc and opts.sushiswap_v2_state_proof:
         proof_rpc = os.environ.get('XONE_ARBITRUM_STATE_PROOF_RPC', '').strip()
+    if opts.proof_rpc_block_number and not proof_rpc:
+        args.error('--proof-rpc-block-number requires a state proof option and a dedicated proof RPC')
     if opts.op_stack_v2_state_proof:
         candidate = CASES.get(opts.case)
         factory_version = {'evm:8453': 'aerodrome-v2', 'evm:10': 'velodrome-v2'}.get(candidate.chain) if candidate else None
@@ -2123,11 +2137,13 @@ if __name__ == '__main__':
         router_binary = opts.router_bin and opts.router_bin.resolve()
         if opts.case in V2_WINDOWS:
             run_v2_window(Path(output), parser_binary, router_binary, V2_WINDOWS[opts.case],
-                          sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc)
+                          sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc,
+                          proof_rpc_block_number=opts.proof_rpc_block_number)
         elif opts.case in lfj_cases:
             run_lfj_quote(Path(output), parser_binary, router_binary, opts.lfj_rpc_replay,
                           mixed=opts.case == 'avalanche-lfj-v3', settled=opts.case == 'avalanche-lfj-settled-window',
-                          lfj_v21_state_proof=opts.lfj_v21_state_proof, proof_rpc=proof_rpc)
+                          lfj_v21_state_proof=opts.lfj_v21_state_proof, proof_rpc=proof_rpc,
+                          proof_rpc_block_number=opts.proof_rpc_block_number)
         else:
             run(Path(output), parser_binary, router_binary, case, restart_owner=opts.restart_owner,
                 quote_sources=quote_sources, uniswap_v2_state_proof=opts.uniswap_v2_state_proof,
@@ -2136,5 +2152,6 @@ if __name__ == '__main__':
                 op_stack_v2_state_proof=opts.op_stack_v2_state_proof,
                 lfj_v21_state_proof=opts.lfj_v21_state_proof,
                 slipstream_state_proof=opts.slipstream_state_proof,
-                sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc)
+                sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc,
+                proof_rpc_block_number=opts.proof_rpc_block_number)
     print(f'Passed public factory process acceptance for {opts.case}')
