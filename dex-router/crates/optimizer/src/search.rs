@@ -153,6 +153,25 @@ pub(super) fn capacity_seed<'a>(
     target: &Amount,
     max_splits: usize,
     input_limit: Option<&Amount>,
+    probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone,
+) -> Option<Vec<(usize, BigUint)>> {
+    let attempts = std::iter::once(None).chain((0..4).map(Some));
+    attempts.into_iter().find_map(|skip| {
+        greedy_capacity_seed(
+            target,
+            max_splits,
+            input_limit,
+            probes.clone().enumerate().filter_map(|(rank, probe)| {
+                (skip != Some(rank)).then_some(probe)
+            }),
+        )
+    })
+}
+
+fn greedy_capacity_seed<'a>(
+    target: &Amount,
+    max_splits: usize,
+    input_limit: Option<&Amount>,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
 ) -> Option<Vec<(usize, BigUint)>> {
     let mut used_pools = BTreeSet::new();
@@ -160,7 +179,10 @@ pub(super) fn capacity_seed<'a>(
     let mut used_input = BigUint::zero();
     let mut proposal = Vec::new();
     for (index, capacity, input, edges) in probes {
-        if capacity.0.is_zero() || edges.iter().any(|edge| used_pools.contains(edge.pool_id.as_str())) {
+        if capacity.0.is_zero()
+            || (proposal.is_empty() && capacity >= target)
+            || edges.iter().any(|edge| used_pools.contains(edge.pool_id.as_str()))
+        {
             continue;
         }
         if let Some(limit) = input_limit {
@@ -182,6 +204,25 @@ pub(super) fn capacity_seed<'a>(
         used_pools.extend(edges.iter().map(|edge| edge.pool_id.as_str()));
     }
     None
+}
+
+#[test]
+fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "target".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let paths = [vec![edge("a"), edge("b")], vec![edge("a")], vec![edge("b")]];
+    let half: Amount = "5".parse().unwrap();
+    let target: Amount = "10".parse().unwrap();
+    let seed = capacity_seed(&target, 2, Some(&target), paths.iter().enumerate().map(
+        |(index, path)| (index, &half, &half, path.as_slice()),
+    ));
+    assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
 }
 
 pub(super) fn on_grid<'a>(
