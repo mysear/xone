@@ -1254,24 +1254,30 @@ fn search_candidates_inner(
                     break 'search;
                 }
                 let mut labels = next_labels.remove(&token).unwrap_or_default();
+                let suffixes = native_suffixes.remove(&token).unwrap_or_default();
+                // Standalone prices cannot rank a suffix that only settles
+                // as part of a native instruction. Keep one slot for it.
+                let priced_limit = label_limit - usize::from(!suffixes.is_empty());
                 if let Some(full) = full_order_suffixes.remove(&token) {
-                    if !labels.iter().any(|label| label.edges == full.edges) {
-                        // This suffix was scored but fell outside the split-probe beam.
-                        labels.pop();
+                    if !labels.iter().take(priced_limit).any(|label| label.edges == full.edges) {
+                        labels.retain(|label| label.edges != full.edges);
+                        let retained = labels.len().min(priced_limit - 1);
+                        dropped_labels += labels.len() - retained;
+                        labels.truncate(retained);
                         labels.push(full);
                     }
                 }
+                dropped_labels += labels.len().saturating_sub(priced_limit);
+                labels.truncate(priced_limit);
                 let remaining_labels = label_limit.saturating_sub(labels.len());
                 queue.extend(
                     labels
                         .into_iter()
                         .map(|path| (token.clone(), path.edges, path.tokens, false)),
                 );
-                if let Some(suffixes) = native_suffixes.remove(&token) {
-                    dropped_labels += suffixes.len().saturating_sub(remaining_labels);
-                    queue.extend(suffixes.into_iter().take(remaining_labels)
-                        .map(|(edges, tokens)| (token.clone(), edges, tokens, true)));
-                }
+                dropped_labels += suffixes.len().saturating_sub(remaining_labels);
+                queue.extend(suffixes.into_iter().take(remaining_labels)
+                    .map(|(edges, tokens)| (token.clone(), edges, tokens, true)));
             }
         }
     }
