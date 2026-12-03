@@ -2404,6 +2404,9 @@ impl HistoryRuntime {
             let Some(index) = ready.next() else {
                 break;
             };
+            if remaining.load(Ordering::Relaxed) == 0 {
+                return Err(err("HISTORY_RESPONSE_BUDGET"));
+            }
             let end = provider_deadline(deadline, 1 + ready.count());
             let source = untried.remove(index);
             let reader = PublicSource {
