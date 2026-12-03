@@ -102,7 +102,7 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	legacy.Protocol = "pancake-v3"
 	legacy.PancakeLm = nil
 	legacy.V3 = &config.V3PoolConfig{ExpectedCodeSHA256: c.ExpectedCodeSHA256, ExpectedFactory: c.ExpectedFactory, ExpectedFactoryCodeSHA256: c.ExpectedFactoryCodeSHA256, TickWordRadius: c.TickWordRadius, MaxInitializedTicks: c.MaxInitializedTicks, MaxSteps: c.MaxSteps}
-	pool, e := a.readV3Context(ctx, legacy, anchor, v3ReadContext{allowKnownPancakeLm: true})
+	pool, e := a.readV3Context(ctx, legacy, anchor, v3ReadContext{expectedPancakeLm: c.ExpectedLmPool})
 	if e != nil {
 		return domain.Pool{}, e
 	}

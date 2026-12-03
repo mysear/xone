@@ -57,14 +57,14 @@ func floorDiv(n, d int32) int32 {
 }
 
 type v3ReadContext struct {
-	allowKnownPancakeLm         bool
+	expectedPancakeLm           string
 	allowKnownSlipstreamModules bool
 	origin                      string
 	height                      uint64
 }
 
 func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor map[string]any, options v3ReadContext) (domain.Pool, error) {
-	if options.allowKnownPancakeLm && (p.Protocol != "pancake-v3" || options.allowKnownSlipstreamModules) {
+	if options.expectedPancakeLm != "" && (p.Protocol != "pancake-v3" || options.allowKnownSlipstreamModules) {
 		return domain.Pool{}, errors.New("V3_PRIVATE_READ_CONTEXT")
 	}
 	if options.allowKnownSlipstreamModules && (p.Protocol != "aerodrome-slipstream" || domain.ValidateEVMAddress(options.origin) != nil) {
@@ -197,14 +197,19 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		if !options.allowKnownPancakeLm {
-			pointer, e := wordUint(lm, 160)
-			if e != nil {
-				return domain.Pool{}, e
-			}
-			if pointer.Sign() != 0 {
-				return domain.Pool{}, &PancakeLmPointerError{PoolID: p.ID, code: "PANCAKE_LM_POOL_UNSUPPORTED", observed: fmt.Sprintf("0x%040x", pointer)}
-			}
+		pointer, e := wordUint(lm, 160)
+		if e != nil {
+			return domain.Pool{}, e
+		}
+		observed := fmt.Sprintf("0x%040x", pointer)
+		expected := options.expectedPancakeLm
+		code := "PANCAKE_LM_POINTER"
+		if expected == "" {
+			expected = domain.SingletonZeroAddress
+			code = "PANCAKE_LM_POOL_UNSUPPORTED"
+		}
+		if observed != expected {
+			return domain.Pool{}, &PancakeLmPointerError{PoolID: p.ID, code: code, observed: observed}
 		}
 	}
 	state := &domain.V3State{Implementation: v.ExpectedImplementation, ImplementationCodeSHA256: v.ExpectedImplementationCodeSHA256, FactoryCodeSHA256: v.ExpectedFactoryCodeSHA256, FeeProtocol: feeProtocol, SqrtPriceX96: domain.Amount(price.String()), Tick: int32(tick.Int64()), Liquidity: domain.Amount(liquidity.String()), TickSpacing: space, Factory: v.ExpectedFactory, CodeSHA256: v.ExpectedCodeSHA256, MaxSteps: v.MaxSteps, TickWords: []domain.V3BitmapWord{}}
