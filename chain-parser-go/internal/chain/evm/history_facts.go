@@ -38,7 +38,7 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	if b.Number != tag {
 		return empty, nil, errors.New("HISTORY_BLOCK_HEIGHT")
 	}
-	ref, e := blockReference(a.Chain.Key, b)
+	observed, e := blockReference(a.Chain.Key, b)
 	if e != nil {
 		return empty, nil, e
 	}
@@ -47,8 +47,26 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	if e != nil {
 		return empty, nil, e
 	}
+	ref, e := blockReference(a.Chain.Key, b)
+	if e != nil {
+		return empty, nil, e
+	}
+	if ref != observed {
+		return empty, nil, errors.New("HISTORY_ANCHOR_CHANGED")
+	}
 	version := HistorySwapDecoderVersion(a.Chain)
 	facts, e := decodeSwapFactsContext(ctx, ref, receipts, a.Chain.Pools, version)
+	if e != nil {
+		return empty, nil, e
+	}
+	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{{Block: ref, Swaps: facts}}}
+	if e = ctx.Err(); e != nil {
+		return empty, nil, e
+	}
+	if e = batch.Validate("BLOCK_COMMIT", ref); e != nil {
+		return empty, nil, e
+	}
+	candidates, e := a.historyCandidates(ctx, ref, receipts)
 	if e != nil {
 		return empty, nil, e
 	}
@@ -62,17 +80,6 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	if !sameReceiptAnchor(b, after) {
 		return empty, nil, errors.New("HISTORY_ANCHOR_CHANGED")
 	}
-	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{{Block: ref, Swaps: facts}}}
-	if e = ctx.Err(); e != nil {
-		return empty, nil, e
-	}
-	if e = batch.Validate("BLOCK_COMMIT", ref); e != nil {
-		return empty, nil, e
-	}
-	candidates, e := a.historyCandidates(ctx, ref, receipts)
-	if e != nil {
-		return empty, nil, e
-	}
 	if a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		if a.OnHistoryEvidence == nil {
 			return empty, nil, errors.New("HISTORY_NATIVE_EVIDENCE_SINK_REQUIRED")
@@ -84,6 +91,9 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 		if err = a.OnHistoryEvidence(ctx, record); err != nil {
 			return empty, nil, err
 		}
+	}
+	if e = ctx.Err(); e != nil {
+		return empty, nil, e
 	}
 	return batch, candidates, nil
 }
