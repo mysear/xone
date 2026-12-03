@@ -28,6 +28,13 @@ pub const INFINITY_CL: &str = "pancake-infinity-cl-advanced";
 pub const INFINITY_BIN: &str = "pancake-infinity-bin";
 pub(crate) const MAX_EXECUTION_AMOUNT: u128 = i128::MAX as u128;
 
+pub(crate) fn uses_signed_deltas(edges: &[Edge]) -> bool {
+    matches!(
+        edges,
+        [edge] if matches!(edge.protocol.as_str(), "uniswap-v4-advanced" | INFINITY_CL | INFINITY_BIN)
+    )
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundInfinityVault {
     pub vault: String,

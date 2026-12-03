@@ -120,7 +120,17 @@ pub fn build(
             return Err(err("EXACT_IN_INVALID_ALLOCATION_PATH"));
         }
     }
-    let minimum = minimum_output(&allocation.gross_buy_amount, context.slippage_bps)?;
+    let mut minimum = minimum_output(&allocation.gross_buy_amount, context.slippage_bps)?;
+    if let [route] = allocation.routes.as_slice() {
+        if v4_single::uses_signed_deltas(&route.path.edges) {
+            let cap = Amount::checked(v4_single::MAX_EXECUTION_AMOUNT.into())?;
+            if allocation.sell_amount > cap || allocation.gross_buy_amount > cap {
+                return Err(err("V4_SINGLE_AMOUNT_RANGE"));
+            }
+            // A zero minimum produced by rounding is invalid for this executor.
+            minimum = minimum.max(Amount::checked(1u8.into())?);
+        }
+    }
     let hash = hash(
         &serde_json::json!({"context":context,"snapshot":snapshot,"allocation":allocation,"min_buy_amount":minimum,"economic_policy_hash":policy}),
     )?;

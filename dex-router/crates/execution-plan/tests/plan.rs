@@ -4,7 +4,7 @@ use xone_optimizer::*;
 use xone_routing::*;
 
 #[test]
-fn singleton_exact_out_commits_the_signed_delta_limit() {
+fn singleton_plans_commit_executable_signed_delta_limits() {
     use xone_optimizer::exact_out::ExactOutAllocation;
     use xone_routing::exact_out::ExactOutPathQuote;
 
@@ -62,6 +62,37 @@ fn singleton_exact_out_commits_the_signed_delta_limit() {
         .unwrap();
         assert_eq!(plan.max_sell_amount, cap);
         xone_execution_plan::exact_out::verify(&plan).unwrap();
+
+        let route = &allocation.routes[0];
+        let mut exact_in = Allocation {
+            sell_amount: cap.clone(),
+            gross_buy_amount: output.clone(),
+            net_buy_amount: output.clone(),
+            refund: Amount::zero(),
+            routes: vec![AllocatedRoute {
+                path: PathQuote {
+                    edges: route.edges.clone(),
+                    tokens: route.tokens.clone(),
+                    amount_in: cap.clone(),
+                    amount_out: output.clone(),
+                },
+                amount_in: cap.clone(),
+                amount_out: output.clone(),
+            }],
+        };
+        let plan = build(&context, &exact_in, &snapshot.reference, "policy").unwrap();
+        assert_eq!(plan.min_buy_amount, output);
+        verify_plan_hash(&plan).unwrap();
+
+        exact_in.sell_amount = Amount::checked(&cap.0 + 1u8).unwrap();
+        exact_in.routes[0].amount_in = exact_in.sell_amount.clone();
+        exact_in.routes[0].path.amount_in = exact_in.sell_amount.clone();
+        assert_eq!(
+            build(&context, &exact_in, &snapshot.reference, "policy")
+                .unwrap_err()
+                .0,
+            "V4_SINGLE_AMOUNT_RANGE"
+        );
     }
 }
 

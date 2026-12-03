@@ -467,19 +467,14 @@ pub fn build(
         context.slippage_bps,
     )?;
     if let [route] = allocation.routes.as_slice() {
-        if let [edge] = route.edges.as_slice() {
-            if matches!(
-                edge.protocol.as_str(),
-                "uniswap-v4-advanced" | crate::v4_single::INFINITY_CL | crate::v4_single::INFINITY_BIN
-            ) {
-                // The executor and the pool manager settle signed 128-bit deltas.
-                // Commit the executable cap before publishing the quote.
-                let cap = Amount::checked(crate::v4_single::MAX_EXECUTION_AMOUNT.into())?;
-                if allocation.required_input > cap || allocation.target_output > cap {
-                    return Err(err("V4_SINGLE_AMOUNT_RANGE"));
-                }
-                maximum = maximum.min(cap);
+        if crate::v4_single::uses_signed_deltas(&route.edges) {
+            // The executor and the pool manager settle signed 128-bit deltas.
+            // Commit the executable cap before publishing the quote.
+            let cap = Amount::checked(crate::v4_single::MAX_EXECUTION_AMOUNT.into())?;
+            if allocation.required_input > cap || allocation.target_output > cap {
+                return Err(err("V4_SINGLE_AMOUNT_RANGE"));
             }
+            maximum = maximum.min(cap);
         }
     }
     let minimum = allocation.target_output.clone();
