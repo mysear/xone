@@ -959,12 +959,17 @@ fn search_candidates_inner(
         }
         let mut hop_pools = BTreeSet::new();
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
-        for e in graph
+        let neighbors = graph
             .adjacency
             .get(source)
             .into_iter()
-            .flat_map(|edges| edges.iter())
-        {
+            .flat_map(|edges| edges.iter());
+        let prioritize_terminal = execution.max_pools_per_hop.is_some();
+        let terminal = neighbors
+            .clone()
+            .filter(|edge| prioritize_terminal && edge.to == buy);
+        let remaining = neighbors.filter(|edge| !prioritize_terminal || edge.to != buy);
+        for e in terminal.chain(remaining) {
             if !execution.can_continue()? {
                 exhausted = true;
                 break 'search;

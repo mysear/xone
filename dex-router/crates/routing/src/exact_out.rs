@@ -908,7 +908,13 @@ fn search_candidates_inner(
             break 'search;
         }
         let mut hop_pools = BTreeSet::new();
-        for (from, edge) in incoming.get(&token).into_iter().flatten() {
+        let neighbors = incoming.get(&token).into_iter().flatten();
+        let prioritize_terminal = execution.max_pools_per_hop.is_some();
+        let terminal = neighbors
+            .clone()
+            .filter(|(from, _)| prioritize_terminal && from == sell);
+        let remaining = neighbors.filter(|(from, _)| !prioritize_terminal || from != sell);
+        for (from, edge) in terminal.chain(remaining) {
             if !execution.can_continue()? {
                 exhausted = true;
                 break 'search;
