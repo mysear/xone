@@ -649,6 +649,13 @@ fn replay_exact_out(
             amounts[i] = quote_edge(p, &edges[i], &amounts[i + 1], funds)?.amount_in;
         }
     }
+    let solana = chain.is_some_and(|key| key.starts_with("solana:"));
+    if solana && amounts.iter().any(|amount| amount.0.bits() > 64) {
+        return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+    }
+    if amounts.iter().any(|amount| amount.0.bits() > 256) {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
     let mut candidate = pools.clone();
     let mut intermediate_surplus = BTreeMap::new();
     let mut native_second = None;
@@ -694,6 +701,12 @@ fn replay_exact_out(
             })
         {
             return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
+        }
+        if solana && q.amount_out.0.bits() > 64 {
+            return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+        }
+        if q.amount_out.0.bits() > 256 {
+            return Err(err("AMOUNT_OVERFLOW"));
         }
         if i + 1 == edges.len() && surplus_template {
             amounts[i + 1] = q.amount_out;
