@@ -2107,7 +2107,7 @@ fn project_transaction_instructions(
     limits: StreamLimits,
 ) -> Result<(u64, u64)> {
     let versioned = message.boolean(5)?;
-    let has_config = message.optional_bytes(7)?.is_some();
+    let has_config = transaction_config(message, limits)?.is_some();
     let mut expected_loaded = [0u64; 2];
     for lookup in message.repeated(6) {
         let lookup = fields(lookup?, limits)?;
@@ -2187,7 +2187,7 @@ pub(crate) fn transaction_projection_sha256(
     let status = fields(&update.meta, limits)?;
     let mut digest = Sha256::new();
     digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V5\0");
-    let config = message.optional_bytes(7)?;
+    let config = transaction_config(&message, limits)?;
     let version = if config.is_some() {
         2u8
     } else {
@@ -2195,15 +2195,9 @@ pub(crate) fn transaction_projection_sha256(
     };
     digest.update([version]);
     if let Some(config) = config {
-        let config = fields(config, limits)?;
-        config.allowed(&[1, 2, 3, 4])?;
-        for field in [1, 2, 3, 4] {
-            let value = config.optional_number(field)?;
+        for value in config {
             digest.update([u8::from(value.is_some())]);
             if let Some(value) = value {
-                if field != 1 && value > u64::from(u32::MAX) {
-                    return Err(proto_error());
-                }
                 digest.update(value.to_le_bytes());
             }
         }
@@ -2260,6 +2254,25 @@ pub(crate) fn transaction_projection_sha256(
         hash_projection_bytes(&mut digest, data.optional_bytes(2)?.unwrap_or_default());
     }
     Ok(hex::encode(digest.finalize()))
+}
+
+fn transaction_config(
+    message: &Fields<'_>,
+    limits: StreamLimits,
+) -> Result<Option<[Option<u64>; 4]>> {
+    let Some(config) = message.optional_bytes(7)? else {
+        return Ok(None);
+    };
+    let config = fields(config, limits)?;
+    config.allowed(&[1, 2, 3, 4])?;
+    let mut values = [None; 4];
+    for (value, field) in values.iter_mut().zip(1..=4) {
+        *value = config.optional_number(field)?;
+        if field != 1 && value.is_some_and(|value| value > u64::from(u32::MAX)) {
+            return Err(proto_error());
+        }
+    }
+    Ok(Some(values))
 }
 
 fn hash_projection_balances(

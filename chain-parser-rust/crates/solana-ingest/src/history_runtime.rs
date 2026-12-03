@@ -34,13 +34,28 @@ const RESTORE_PARALLEL_READS: usize = 4;
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
+    let config = &transaction["transaction"]["message"]["transactionConfig"];
     match transaction.get("version") {
-        None => advertised == 0,
-        Some(version) if version == "legacy" => true,
+        None => advertised == 0 && config.is_null(),
+        Some(version) if version == "legacy" => config.is_null(),
         Some(version) => version.as_u64().is_some_and(|n| {
             n <= advertised
-                && (n != 1
-                    || transaction["transaction"]["message"]["transactionConfig"].is_object())
+                && if n == 1 {
+                    config.as_object().is_some_and(|fields| {
+                        fields.iter().all(|(name, value)| {
+                            let max = match name.as_str() {
+                                "priorityFee" => u64::MAX,
+                                "computeUnitLimit" | "loadedAccountsDataSizeLimit" | "heapSize" => {
+                                    u64::from(u32::MAX)
+                                }
+                                _ => return false,
+                            };
+                            value.is_null() || value.as_u64().is_some_and(|value| value <= max)
+                        })
+                    })
+                } else {
+                    config.is_null()
+                }
         }),
     }
 }
