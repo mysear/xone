@@ -407,7 +407,7 @@ fn prioritize_split_capacity<T>(
     if limit <= 1 || candidates.len() <= limit {
         return;
     }
-    let disjoint_cover = |probes: &[T]| {
+    let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>| {
         let mut pools = BTreeSet::new();
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
@@ -442,17 +442,31 @@ fn prioritize_split_capacity<T>(
         }
         None
     };
-    if disjoint_cover(&candidates[..limit]).is_some() {
+    if disjoint_cover(&mut candidates[..limit].iter()).is_some() {
         return;
     }
-    if let Some(cover) = disjoint_cover(candidates) {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter()) {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return;
     }
     // Stable sorting preserves the rate ordering for equal capacities.
     candidates.sort_by(|a, b| probe(b).map(|p| p.0).cmp(&probe(a).map(|p| p.0)));
-    if let Some(cover) = disjoint_cover(candidates) {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter()) {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+        return;
+    }
+    if max_input.is_some() {
+        // A large or favorable-rate shard can spend too much of the input
+        // budget to complete the order. Try cheap shards without changing
+        // the capacity ordering unless they cover the target together.
+        let mut affordable: Vec<_> = candidates
+            .iter()
+            .filter_map(|candidate| probe(candidate).map(|(_, input)| (input, candidate)))
+            .collect();
+        affordable.sort_by_key(|(input, _)| *input);
+        if let Some(cover) = disjoint_cover(&mut affordable.into_iter().map(|(_, route)| route)) {
+            candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+        }
     }
 }
 
@@ -488,8 +502,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
 fn capacity_truncation_checks_combined_exact_out_input() {
     let shard: Amount = "50".parse().unwrap();
     let cap: Amount = "100".parse().unwrap();
-    let expensive: Amount = "60".parse().unwrap();
-    let cheap: Amount = "40".parse().unwrap();
+    let large: Amount = "80".parse().unwrap();
     let edge = |id: &str| Edge {
         pool_id: id.into(),
         protocol: "uniswap-v2".into(),
@@ -499,9 +512,9 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         orca_two_hop: false,
     };
     let mut probes = [
-        (shard.clone(), expensive.clone(), vec![edge("first")]),
-        (shard.clone(), expensive, vec![edge("second")]),
-        (shard, cheap, vec![edge("third")]),
+        (large.clone(), large, vec![edge("first")]),
+        (shard.clone(), shard.clone(), vec![edge("second")]),
+        (shard.clone(), shard, vec![edge("third")]),
     ];
     prioritize_split_capacity(
         &mut probes,
@@ -511,7 +524,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
     );
-    assert_eq!(probes[0].2[0].pool_id, "first");
+    assert_eq!(probes[0].2[0].pool_id, "second");
     assert_eq!(probes[1].2[0].pool_id, "third");
 }
 
