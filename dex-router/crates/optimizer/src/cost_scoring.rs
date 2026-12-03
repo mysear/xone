@@ -142,8 +142,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         self.rejected > 0
     }
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
+        // Only completed checks belong in the ranking counters. A cutoff
+        // during pricing can still return the best completed allocation.
+        let result = (self.evaluator)(allocation)?;
         self.evaluated += 1;
-        let cost = match (self.evaluator)(allocation)? {
+        let cost = match result {
             CandidateCost::Priced(cost) => cost,
             CandidateCost::Unavailable => {
                 self.unavailable += 1;
