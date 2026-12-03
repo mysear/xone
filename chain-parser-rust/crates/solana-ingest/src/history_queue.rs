@@ -1359,8 +1359,12 @@ impl HistoryQueue {
         let mut staged_edges = BTreeMap::<u64, (history_runtime::HistoryEdge, usize)>::new();
         let mut restored = 0;
         let mut added_bytes = 0u64;
+        let limits = &self.registration.limits;
 
         for page in pages {
+            if expired() {
+                return Err(err("HISTORY_RESTORE_DEADLINE"));
+            }
             let manifest = &page.receipt.manifest;
             if manifest.dataset != state.dataset
                 || manifest.canonical_revision != revision
@@ -1447,12 +1451,18 @@ impl HistoryQueue {
                 batch.put(edge_key, encoded);
             }
             added_bytes += bytes.len() as u64;
+            if state
+                .bytes
+                .checked_add(added_bytes)
+                .is_none_or(|bytes| bytes > limits.max_history_bytes)
+            {
+                return Err(err("HISTORY_FACT_BUDGET"));
+            }
             batch.put(key, bytes);
             merge_covered(&mut state.covered, manifest.from, manifest.to);
             restored += 1;
         }
         if restored != 0 {
-            let limits = &self.registration.limits;
             state.canonical_revision = revision;
             state.bytes = state
                 .bytes
@@ -1463,7 +1473,10 @@ impl HistoryQueue {
                 .records
                 .checked_add(restored as u64)
                 .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
-            state.archived_records += restored as u64;
+            state.archived_records = state
+                .archived_records
+                .checked_add(restored as u64)
+                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
             let mut pending = state
                 .jobs
                 .values()
