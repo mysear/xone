@@ -59,6 +59,14 @@ def window_coverage(report, chain):
         if len(banks) != 1:
             raise ValueError('expected one live quote bank matching the archived Bank')
         report = {'live_router_quotes': report['live_router_quotes']}
+    elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:
+        reference = report['snapshot_ref']
+        if not report['quotes'] or any(quote['snapshotRef'] != reference for quote in report['quotes']):
+            raise ValueError('pinned quotes do not match the verified snapshot')
+        rows = observed_quote_coverage({'quotes': report['quotes']})
+        if not rows or any(row['chain'] != chain or row['pool_id'] != report['pool_id'] for row in rows):
+            raise ValueError('pinned quotes do not match the verified pool')
+        return rows
     rows = observed_quote_coverage(report)
     if block is not None:
         rows = [row for row in rows if
@@ -163,7 +171,7 @@ def main():
                            '--quote-binary', str(args.router.resolve()),
                            '--capture-directory', str(directory / case)]
                 outcome, rows = execute_window(
-                    case, command, directory, 'online-window.json', args.case_timeout,
+                    case, command, directory, 'verified-quotes.json', args.case_timeout,
                     chain=target['chain_key'], required_profile=protocol,
                 )
                 outcomes.append(outcome)

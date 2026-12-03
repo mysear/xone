@@ -1485,6 +1485,13 @@ def main(argv=None):
                     with (directory / 'online-window.json').open('x') as output:
                         json.dump(online, output)
             result = replay_report(args.replay_binary.resolve(), directory, config, chain, online, ancestry=ancestry)
+            if retained is not None and 'quotes' in online:
+                with (directory / 'verified-quotes.json').open('x', encoding='utf-8') as output:
+                    json.dump({
+                        'snapshot_ref': online['records'][-1]['reference'],
+                        'pool_id': chain['pools'][0]['id'],
+                        'quotes': online['quotes'],
+                    }, output)
             print(json.dumps(result), flush=True)
     except (KeyError, TypeError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'{args.chain} public EVM window FAILED {error}', file=sys.stderr, flush=True)
