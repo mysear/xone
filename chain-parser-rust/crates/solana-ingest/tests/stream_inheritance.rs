@@ -115,6 +115,7 @@ fn headers(a: &mut StreamAssembler, seq: u64, slot: u64, parent_slot: u64) {
             blockhash: format!("hash-{slot}"),
             executed_transaction_count: 0,
             block_height: None,
+            block_time: None,
             entry_count: 0,
         }),
     )
@@ -357,6 +358,7 @@ fn absent_skip_proof_never_turns_a_numeric_gap_into_a_commit() {
             blockhash: "hash-13".into(),
             executed_transaction_count: 0,
             block_height: None,
+            block_time: None,
             entry_count: 0,
         }),
     );
@@ -543,6 +545,7 @@ fn inherited_accounts_and_verified_skips_do_not_promote_replay_to_live() {
                 blockhash: "hash-13".into(),
                 executed_transaction_count: 0,
                 block_height: None,
+                block_time: None,
                 entry_count: 0,
             }),
         ),
@@ -594,6 +597,7 @@ fn an_unproven_gap_revokes_ready_before_a_commit_is_attempted() {
             blockhash: "hash-14".into(),
             executed_transaction_count: 0,
             block_height: None,
+            block_time: None,
             entry_count: 0,
         }),
     )
@@ -664,6 +668,7 @@ fn higher_finalized_bank_blocks_ready_until_its_independent_barriers_commit() {
             blockhash: "hash-12".into(),
             executed_transaction_count: 0,
             block_height: None,
+            block_time: None,
             entry_count: 0,
         }),
     )
@@ -705,6 +710,7 @@ fn merely_processed_future_frames_preserve_the_tagged_immutable_old_tip() {
             blockhash: "hash-12".into(),
             executed_transaction_count: 0,
             block_height: None,
+            block_time: None,
             entry_count: 0,
         }),
     )

@@ -66,6 +66,7 @@ impl Parser {
             bank: bank.bank.clone(),
             blockhash: bank.blockhash.clone(),
             block_height: bank.block_height,
+            block_time: bank.block_time,
             parent: bank.parent.clone(),
             accounts,
             account_versions: bank

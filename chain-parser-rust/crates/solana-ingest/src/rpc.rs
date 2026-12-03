@@ -1350,6 +1350,11 @@ fn decode_bank_scope(
     timestamp_ms: u64,
     exact_scope: bool,
 ) -> Result<Snapshot> {
+    if bank.block_time.is_some_and(|time| {
+        u64::try_from(time).ok() != Some(timestamp_ms / 1000)
+    }) {
+        return Err(err("BANK_BLOCK_TIME_MISMATCH"));
+    }
     let required = required_scope(ch)?;
     let values = bank
         .accounts

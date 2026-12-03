@@ -97,6 +97,7 @@ pub struct BlockMetadata {
     pub parent: ParentBank,
     pub blockhash: String,
     pub block_height: Option<u64>,
+    pub block_time: Option<i64>,
     /// Only meaningful for a complete unfiltered transaction subscription.
     pub executed_transaction_count: u64,
     /// Retained evidence; not an account-completion proof.
@@ -296,6 +297,7 @@ pub struct CommittedBank {
     pub bank: BankId,
     pub blockhash: String,
     pub block_height: Option<u64>,
+    pub block_time: Option<i64>,
     pub parent: BankAnchor,
     pub accounts: BTreeMap<Pubkey, Arc<AccountUpdate>>,
     pub account_versions: BTreeMap<(Pubkey, u64), Arc<AccountUpdate>>,
@@ -1228,6 +1230,7 @@ impl StreamAssembler {
         }
         let blockhash = metadata.blockhash.clone();
         let block_height = metadata.block_height;
+        let block_time = metadata.block_time;
         let b = self.slots.remove(&bank).expect("candidate exists");
         self.parent_accounts = accounts.clone();
         self.parent_bytes = parent_bytes;
@@ -1235,6 +1238,7 @@ impl StreamAssembler {
             bank: bank.clone(),
             blockhash: blockhash.clone(),
             block_height,
+            block_time,
             parent: tip.clone(),
             accounts,
             account_versions: b.versions,
@@ -2376,6 +2380,16 @@ fn project_block_height(block: &Fields<'_>, limits: StreamLimits) -> Result<Opti
         .transpose()
 }
 
+fn project_block_time(block: &Fields<'_>, limits: StreamLimits) -> Result<Option<i64>> {
+    block.optional_bytes(4)?
+        .map(|raw| {
+            let timestamp = fields(raw, limits)?;
+            timestamp.allowed(&[1])?;
+            Ok(timestamp.number(1)? as i64)
+        })
+        .transpose()
+}
+
 fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let f = fields(raw, limits)?;
     f.allowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;
@@ -2396,6 +2410,7 @@ fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
         bank: bank.clone(),
         blockhash: f.hash(2)?,
         block_height: project_block_height(&f, limits)?,
+        block_time: project_block_time(&f, limits)?,
         parent: ParentBank {
             slot: f.number(7)?,
             blockhash: f.hash(8)?,
@@ -2550,6 +2565,7 @@ pub fn project_yellowstone(
                 },
                 blockhash: m.hash(2)?,
                 block_height: project_block_height(&m, limits)?,
+                block_time: project_block_time(&m, limits)?,
                 parent: ParentBank {
                     slot: m.number(6)?,
                     blockhash: m.hash(7)?,

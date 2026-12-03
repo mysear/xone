@@ -69,6 +69,7 @@ fn meta(slot: u64) -> BlockMetadata {
         blockhash: format!("hash-{slot}"),
         executed_transaction_count: 1,
         block_height: None,
+        block_time: None,
         entry_count: 0,
     }
 }

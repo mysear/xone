@@ -14,6 +14,7 @@ fn bank(slot: u64) -> CommittedBank {
         bank: bank.clone(),
         blockhash: format!("bank{slot}"),
         block_height: None,
+        block_time: None,
         parent: BankAnchor {
             bank: BankId {
                 slot: slot - 1,
