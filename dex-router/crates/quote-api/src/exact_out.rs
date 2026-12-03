@@ -157,6 +157,10 @@ impl Api {
                 })
         };
         if let Some((cached_view, expires, mut response, evidence)) = existing {
+            let _verification_permit = verified_backend
+                .as_ref()
+                .map(|_| self.acquire_quote_capacity(&request.chain_key))
+                .transpose()?;
             if verified_backend.is_some() {
                 self.recheck_verified_quote(evidence.as_ref(), &cached_view, expires, deadline)
                     .await?;
@@ -183,7 +187,8 @@ impl Api {
             self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
-        let permit = self.acquire_quote_capacity(&request.chain_key)?;
+        let _quote_permit = Arc::new(self.acquire_quote_capacity(&request.chain_key)?);
+        let worker_permit = _quote_permit.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let routing = self.config.config.routing.clone();
@@ -204,7 +209,7 @@ impl Api {
         let task = tokio::task::spawn_blocking(move || {
             let traversal_limit = routing.max_touched_ticks;
             let calculate = || {
-                let _permit = permit;
+                let _permit = worker_permit;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }
