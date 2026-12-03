@@ -622,17 +622,22 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                 tokens, edges = path.get('tokens'), path.get('edges')
                 require(isinstance(tokens, list) and isinstance(edges, list) and edges
                         and len(tokens) == len(edges) + 1
+                        and all(isinstance(token, str) for token in tokens)
+                        and len(set(tokens)) == len(tokens)
                         and (max_hops is None or len(edges) <= max_hops)
                         and tokens[0] == request.get('sellToken')
                         and tokens[-1] == request.get('buyToken')
                         and all(isinstance(edge, dict) and edge.get('to') == token
                                 for edge, token in zip(edges, tokens[1:])),
                         'historical-router-replay-route-path')
+                used_pools = set()
                 for index, edge in enumerate(edges):
                     pool_id = edge.get('pool_id')
                     pool = archived_pools.get(pool_id) if isinstance(pool_id, str) else None
                     require(pool is not None and edge.get('protocol') == pool['protocol'],
                             'historical-router-replay-route-pool')
+                    require(pool_id not in used_pools, 'historical-router-replay-route-pool-cycle')
+                    used_pools.add(pool_id)
                     direction = edge.get('zero_for_one')
                     require(type(direction) is bool, 'historical-router-replay-route-direction')
                     multi_asset = pool.get('multi_asset')
