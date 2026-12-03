@@ -498,6 +498,21 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
             .0,
         "HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"
     );
+    let mut mismatched_time = invalid.clone();
+    let witness = mismatched_time
+        .raw
+        .iter_mut()
+        .find(|receipt| receipt.params[1]["transactionDetails"] == "signatures")
+        .unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&witness.response).unwrap();
+    body["result"]["blockTime"] = json!(body["result"]["blockTime"].as_u64().unwrap_or(0) + 1);
+    witness.response = serde_json::to_vec(&body).unwrap();
+    assert_eq!(
+        HistoryPage::decode(&serde_json::to_vec(&mismatched_time).unwrap())
+            .unwrap_err()
+            .0,
+        "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+    );
     assert_eq!(
         q.complete(&claim, invalid, now).unwrap_err().0,
         "HISTORY_FACT_MISMATCH"

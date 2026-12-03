@@ -651,7 +651,9 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
         }
         let transactions = block_transactions(&receipt.params[1], &body)?;
         let signatures = value(witness)?;
-        if header(slot, &signatures, now)? != (hash, parent_slot, parent_hash) {
+        if header(slot, &signatures, now)? != (hash, parent_slot, parent_hash)
+            || signatures["blockTime"] != body["blockTime"]
+        {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
         verify_block_signatures(transactions, &signatures["signatures"])?;
@@ -698,7 +700,11 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     let parent = v["parentSlot"]
         .as_u64()
         .ok_or_else(|| err("HISTORY_BLOCK_HEADER"))?;
-    validate_header_fields(slot, h, p, parent, v["blockTime"].as_u64(), now)?;
+    let time = v["blockTime"].as_u64();
+    if time.is_none() && !v["blockTime"].is_null() {
+        return Err(err("HISTORY_BLOCK_HEADER_OR_FUTURE"));
+    }
+    validate_header_fields(slot, h, p, parent, time, now)?;
     Ok((h.into(), parent, p.into()))
 }
 
@@ -968,11 +974,12 @@ pub(crate) fn validate_page_evidence(
                         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
                     }
                     if r.params[1]["transactionDetails"] == "signatures" {
+                        let time = v["blockTime"].as_u64();
                         let signatures = v
                             .get("signatures")
                             .ok_or_else(|| err("HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"))?;
                         if signature_witnesses
-                            .insert(slot, (h, parent, previous, signatures.clone()))
+                            .insert(slot, (h, parent, previous, time, signatures.clone()))
                             .is_some()
                         {
                             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
@@ -986,13 +993,16 @@ pub(crate) fn validate_page_evidence(
                     if blocks
                         .insert(
                             slot,
-                            HistoryBlock {
-                                slot,
-                                hash: h,
-                                parent_slot: parent,
-                                parent_hash: previous,
-                                transactions: v["transactions"].take(),
-                            },
+                            (
+                                v["blockTime"].as_u64(),
+                                HistoryBlock {
+                                    slot,
+                                    hash: h,
+                                    parent_slot: parent,
+                                    parent_hash: previous,
+                                    transactions: v["transactions"].take(),
+                                },
+                            ),
                         )
                         .is_some()
                     {
@@ -1022,7 +1032,7 @@ pub(crate) fn validate_page_evidence(
     if parent >= p.from && parent <= p.to {
         if blocks
             .last_key_value()
-            .is_none_or(|(slot, b)| *slot != parent || b.hash != p.head.parent_hash)
+            .is_none_or(|(slot, (_, block))| *slot != parent || block.hash != p.head.parent_hash)
         {
             return Err(err("HISTORY_ENUMERATION_HEAD_PARENT"));
         }
@@ -1039,7 +1049,7 @@ pub(crate) fn validate_page_evidence(
                 .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?
         };
         match blocks.last_key_value() {
-            Some((last, block)) if parent == *last && previous == block.hash => {}
+            Some((last, (_, block))) if parent == *last && previous == block.hash => {}
             None if parent < p.from => {}
             _ => return Err(err("HISTORY_COVERAGE_UNKNOWN")),
         }
@@ -1055,9 +1065,11 @@ pub(crate) fn validate_page_evidence(
     };
     let mut previous: Option<&HistoryBlock> = None;
     for (provided, slot) in p.produced.iter().zip(enumerated) {
-        let b = &blocks[&slot];
-        let (hash, parent_slot, parent_hash, signatures) = &signature_witnesses[&slot];
-        if hash != &b.hash || *parent_slot != b.parent_slot || parent_hash != &b.parent_hash {
+        let (block_time, b) = &blocks[&slot];
+        let (hash, parent_slot, parent_hash, witness_time, signatures) = &signature_witnesses[&slot];
+        if hash != &b.hash || *parent_slot != b.parent_slot || parent_hash != &b.parent_hash
+            || witness_time != block_time
+        {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
         verify_block_signatures(
