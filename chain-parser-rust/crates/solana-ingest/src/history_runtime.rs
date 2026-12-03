@@ -2900,8 +2900,11 @@ impl HistoryRuntime {
             archive,
         } = turn;
         let sources = &self.sources[key];
-        let now = tokio::time::Instant::now();
-        if !sources.is_empty() && sources.iter().all(|source| source.cooling(now)) {
+        let sources_cooling = || {
+            let now = tokio::time::Instant::now();
+            !sources.is_empty() && sources.iter().all(|source| source.cooling(now))
+        };
+        if sources_cooling() {
             return Ok(false);
         }
         let reader = queue.clone();
@@ -2920,6 +2923,9 @@ impl HistoryRuntime {
                 slots.map_err(|_| err("HISTORY_WORKER_JOIN"))?
             }
         };
+        if self.history_cancelled(stop, changes) || sources_cooling() {
+            return Ok(false);
+        }
         let claims = HistoryTurnWork::elapsed(meter, async move {
             tokio::task::spawn_blocking(move || {
                 reader.claim_pages(xone_observability::now_ms(), parallel_pages)
