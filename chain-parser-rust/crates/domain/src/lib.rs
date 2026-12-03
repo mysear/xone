@@ -599,6 +599,7 @@ impl Snapshot {
             return Err(err("INVALID_SNAPSHOT"));
         }
         let mut seen = BTreeSet::new();
+        let mut solana_bank_clock = None;
         validate_pool_dependencies(self.pools.iter())?;
         for p in &self.pools {
             if let Some(stamp) = p
@@ -759,6 +760,20 @@ impl Snapshot {
                 .is_some_and(|s| s.bank_slot != r.block.number_or_slot)
             {
                 return Err(err("RAYDIUM_SNAPSHOT_BANK"));
+            }
+            let clock = if let Some(state) = &p.raydium_cpmm {
+                Some((state.bank_epoch, state.bank_unix_timestamp))
+            } else if let Some(state) = &p.raydium_clmm {
+                Some((state.bank_epoch, state.bank_unix_timestamp))
+            } else {
+                p.orca_whirlpool
+                    .as_ref()
+                    .map(|state| (state.bank_epoch, state.bank_unix_timestamp))
+            };
+            if let Some(clock) = clock {
+                if *solana_bank_clock.get_or_insert(clock) != clock {
+                    return Err(err("SOLANA_SNAPSHOT_CLOCK_CONFLICT"));
+                }
             }
             p.validate()?;
             if p.chain_key != r.block.chain_key || !seen.insert(&p.pool_id) {
