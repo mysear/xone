@@ -761,6 +761,13 @@ fn optimize_inner<'a>(
         over_budget: false,
         scorer,
     };
+    let splits = limits.max_splits;
+    let seed_limit = limits.single_route_seed_limit(
+        paths.len(),
+        splits,
+        paths.iter().any(|path| path.output_target() == output),
+    );
+    let seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();
     seeds.sort_by(|a, b| {
         (b.output_target() == output)
@@ -768,7 +775,7 @@ fn optimize_inner<'a>(
             .then_with(|| compare_input_rates(a, b))
     });
     let seeded = (|| {
-        for path in seeds {
+        for path in seeds.into_iter().take(seed_limit) {
             solver.evaluate(
                 &[ExactOutProposal {
                     edges: path.edges.clone(),
@@ -785,13 +792,13 @@ fn optimize_inner<'a>(
     let single_route_baseline = solver.best.clone();
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
-    let splits = limits.max_splits;
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             return Ok(());
         }
-        if solver.execution.refinement_until.is_some()
+        if !seed_limited
+            && solver.execution.refinement_until.is_some()
             && solver.scorer.is_none()
             && count > limits.max_evaluations
         {
@@ -814,10 +821,10 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if solver.execution.refinement_until.is_some() {
+        if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid()?;
         }
-        if solver.supports_independent_grid() {
+        if !seed_limited && solver.supports_independent_grid() {
             used_independent_grid = true;
             return solver.independent_grid(splits);
         }
@@ -836,7 +843,7 @@ fn optimize_inner<'a>(
     let (refinement_deadline_hit, traversal_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.best.is_some())?;
-    solver.exhausted |= refinement_deadline_hit || traversal_exhausted;
+    solver.exhausted |= seed_limited || refinement_deadline_hit || traversal_exhausted;
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"

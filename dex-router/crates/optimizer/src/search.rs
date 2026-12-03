@@ -108,6 +108,21 @@ impl OptimizationLimits {
     pub fn distinct_parts(self, amount: &Amount) -> usize {
         self.parts.min(amount.0.to_usize().unwrap_or(usize::MAX))
     }
+
+    pub(super) fn single_route_seed_limit(
+        self,
+        path_count: usize,
+        splits: usize,
+        has_full_probe: bool,
+    ) -> usize {
+        if splits > 1 && !has_full_probe && path_count >= self.max_evaluations {
+            // The entire budget could go to full-amount replays even though
+            // the search found only partial routes. Leave room for splits.
+            self.max_evaluations / 2
+        } else {
+            path_count
+        }
+    }
 }
 
 pub(super) fn on_grid<'a>(
@@ -292,8 +307,9 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
-    fn seed_single_routes(&mut self) -> Result<()> {
+    fn seed_single_routes(&mut self, limit: usize) -> Result<()> {
         if self.execution.refinement_until.is_none()
+            && limit == self.paths.len()
             && self.limits.max_evaluations >= self.paths.len()
         {
             return self.enumerate(&mut Vec::new(), self.limits.parts, 1, &BTreeSet::new());
@@ -313,7 +329,7 @@ impl Solver<'_, '_, '_> {
                 })
                 .then_with(|| right.amount_out.cmp(&left.amount_out))
         });
-        for path in order {
+        for path in order.into_iter().take(limit) {
             self.evaluate(&[(path, self.limits.parts)])?;
             if self.exhausted {
                 break;
@@ -789,7 +805,13 @@ fn optimize_inner<'a>(
     };
     let splits = limits.max_splits.min(paths.len()).min(limits.parts);
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
-    let seeded = solver.seed_single_routes();
+    let seed_limit = limits.single_route_seed_limit(
+        paths.len(),
+        splits,
+        paths.iter().any(|path| path.amount_in == *input),
+    );
+    let seed_limited = seed_limit < paths.len();
+    let seeded = solver.seed_single_routes(seed_limit);
     let single_route_baseline = solver.best.clone();
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
@@ -800,7 +822,8 @@ fn optimize_inner<'a>(
         }
         // All single routes already competed. For a large gross-only grid,
         // a matching off-grid bound also proves no enumerated split can win.
-        if solver.execution.refinement_until.is_some()
+        if !seed_limited
+            && solver.execution.refinement_until.is_some()
             && solver.scorer.is_none()
             && solver.cost.0.is_zero()
             && count > limits.max_evaluations
@@ -819,10 +842,10 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if solver.execution.refinement_until.is_some() {
+        if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid(splits)?;
         }
-        if solver.supports_independent_grid() {
+        if !seed_limited && solver.supports_independent_grid() {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());
@@ -843,7 +866,7 @@ fn optimize_inner<'a>(
     let (refinement_deadline_hit, traversal_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.best.is_some())?;
-    solver.exhausted |= refinement_deadline_hit || traversal_exhausted;
+    solver.exhausted |= seed_limited || refinement_deadline_hit || traversal_exhausted;
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
