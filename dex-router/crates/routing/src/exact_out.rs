@@ -872,9 +872,15 @@ fn search_candidates(
     let mut intermediate_probes = 0;
     let mut intermediate_budget_hit = false;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
-        execution.check_budget()?;
+        if !execution.can_continue()? {
+            exhausted = true;
+            break 'search;
+        }
         for (from, edge) in incoming.get(&token).into_iter().flatten() {
-            execution.check_budget()?;
+            if !execution.can_continue()? {
+                exhausted = true;
+                break 'search;
+            }
             if cutoff_reached(fallback.as_ref()) {
                 refinement_deadline_hit = true;
                 break 'search;
@@ -916,7 +922,10 @@ fn search_candidates(
                 let split = if &probe == output || stop_after_full {
                     None
                 } else {
-                    execution.check_budget()?;
+                    if !execution.can_continue()? {
+                        exhausted = true;
+                        break 'search;
+                    }
                     evaluations += 1;
                     probe_path(&next_edges, &probe)
                 };
@@ -933,7 +942,10 @@ fn search_candidates(
                             intermediate_budget_hit = true;
                             break;
                         }
-                        execution.check_budget()?;
+                        if !execution.can_continue()? {
+                            exhausted = true;
+                            break 'search;
+                        }
                         if cutoff_reached(fallback.as_ref()) {
                             refinement_deadline_hit = true;
                             break 'search;
@@ -999,7 +1011,10 @@ fn search_candidates(
         }
         if queue.is_empty() {
             for token in next_tokens.drain(..) {
-                execution.check_budget()?;
+                if !execution.can_continue()? {
+                    exhausted = true;
+                    break 'search;
+                }
                 if cutoff_reached(fallback.as_ref()) {
                     refinement_deadline_hit = true;
                     break 'search;
@@ -1020,7 +1035,10 @@ fn search_candidates(
             }
         }
     }
-    execution.check_budget()?;
+    execution.check_deadline()?;
+    if candidates.is_empty() {
+        execution.check_budget()?;
+    }
     candidates.sort_by(compare_input_rates);
     if candidates.len() > budget.max_candidates {
         exhausted = true;
@@ -1036,7 +1054,7 @@ fn search_candidates(
             candidates.push(full);
         }
     }
-    execution.check_budget()?;
+    execution.check_deadline()?;
     Ok(ExactOutSearchResult {
         candidates,
         excluded_pools: excluded,

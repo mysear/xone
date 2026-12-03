@@ -786,12 +786,25 @@ impl SearchExecution<'_> {
     }
 
     fn check_budget(&self) -> Result<()> {
+        self.check_deadline()?;
+        xone_protocol_math::work_budget::check_traversal_budget()
+    }
+
+    fn can_continue(&self) -> Result<bool> {
+        self.check_deadline()?;
+        Ok(
+            !xone_protocol_math::work_budget::traversal_usage()
+                .is_some_and(|usage| usage.exhausted),
+        )
+    }
+
+    fn check_deadline(&self) -> Result<()> {
         if self.control.as_ref().is_some_and(|control| {
             control.cancel.load(Ordering::Relaxed) || Instant::now() >= control.deadline
         }) {
             return Err(err("BUDGET_EXHAUSTED"));
         }
-        xone_protocol_math::work_budget::check_traversal_budget()
+        Ok(())
     }
 }
 pub fn search_bounded(
@@ -905,7 +918,10 @@ fn search_candidates(
         }
     }
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
-        execution.check_budget()?;
+        if !execution.can_continue()? {
+            exhausted = true;
+            break 'search;
+        }
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
         for e in graph
             .adjacency
@@ -913,7 +929,10 @@ fn search_candidates(
             .into_iter()
             .flat_map(|edges| edges.iter())
         {
-            execution.check_budget()?;
+            if !execution.can_continue()? {
+                exhausted = true;
+                break 'search;
+            }
             if cutoff_reached(has_full_path) {
                 refinement_deadline_hit = true;
                 break 'search;
@@ -955,7 +974,10 @@ fn search_candidates(
                     let mut candidate = None;
                     let mut rate: Option<(Amount, Amount)> = None;
                     for amount in &probes {
-                        execution.check_budget()?;
+                        if !execution.can_continue()? {
+                            exhausted = true;
+                            break 'search;
+                        }
                         if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
                             break;
@@ -1059,7 +1081,10 @@ fn search_candidates(
         }
         if queue.is_empty() {
             for token in next_tokens_by_order.drain(..) {
-                execution.check_budget()?;
+                if !execution.can_continue()? {
+                    exhausted = true;
+                    break 'search;
+                }
                 if cutoff_reached(has_full_path) {
                     refinement_deadline_hit = true;
                     break 'search;
@@ -1078,7 +1103,10 @@ fn search_candidates(
                     let mut rate: Option<(Amount, &Amount)> = None;
                     let mut full_order_output = None;
                     for amount in &probes {
-                        execution.check_budget()?;
+                        if !execution.can_continue()? {
+                            exhausted = true;
+                            break 'search;
+                        }
                         if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
                             break 'search;
@@ -1136,7 +1164,10 @@ fn search_candidates(
             }
         }
     }
-    execution.check_budget()?;
+    execution.check_deadline()?;
+    if found.is_empty() {
+        execution.check_budget()?;
+    }
     found.sort_by(|a, b| {
         compare_output_rates((&a.1, &a.2), (&b.1, &b.2)).then_with(|| a.0.tokens.cmp(&b.0.tokens))
     });
@@ -1160,7 +1191,7 @@ fn search_candidates(
         }
         exhausted = true;
     }
-    execution.check_budget()?;
+    execution.check_deadline()?;
     Ok(SearchResult {
         candidates: found.into_iter().map(|p| p.0).collect(),
         budget_exhausted: exhausted
