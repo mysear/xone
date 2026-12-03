@@ -235,7 +235,11 @@ $('quoteForm').addEventListener('submit',async event=>{
   } catch(e) {
     if (seq!==state.quoteSeq) return;
     let message=e.name==='AbortError'?'计算超时':e.message;
-    if (e.message==='NO_ROUTE') {
+    if (e.message==='TRAVERSAL_BUDGET_EXHAUSTED') {
+      message='报价达到池状态遍历上限，未能完成本次兑换量计算。';
+    } else if (e.message==='BUDGET_EXHAUSTED') {
+      message='报价达到计算预算，未能完成本次兑换量计算。';
+    } else if (e.message==='NO_ROUTE') {
       const hops=Number(maxHopsInput.value);
       const kind=$('quoteKind').value;
       const limit=state.metadata.limits.maxHops;
