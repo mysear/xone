@@ -257,7 +257,7 @@ fn refine_flow(
     exact_out: bool,
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&[BigUint]) -> Option<SharedFlowQuote>,
-) -> Option<SharedFlowQuote> {
+) -> SharedFlowQuote {
     const MAX_REPLAYS: usize = 32;
     let indexes = graph
         .order
@@ -275,7 +275,7 @@ fn refine_flow(
     }
 
     let atom = BigUint::from(1u8);
-    let mut best = Some(incumbent);
+    let mut best = incumbent;
     let mut pairs = Vec::new();
     for token in &graph.order {
         let node = &graph.nodes[token];
@@ -285,35 +285,50 @@ fn refine_flow(
             &node.outgoing
         };
         for &donor in indexes {
-            if weights[donor] <= atom {
-                continue;
-            }
             for &receiver in indexes.iter().filter(|&&index| index != donor) {
                 pairs.push((donor, receiver));
             }
         }
     }
-    let mut attempted = BTreeSet::new();
-    // Visit all split sites at each scale before spending budget on the
-    // next scale. Leave every admitted arc with a positive weight.
-    for divisor in [None, Some(2u8), Some(8), Some(1)] {
-        for &(donor, receiver) in &pairs {
-            if attempted.len() >= MAX_REPLAYS || !can_continue() {
-                return best;
+    let mut attempted = BTreeSet::from([weights.clone()]);
+    let mut remaining = MAX_REPLAYS;
+    loop {
+        let mut next_weights = None;
+        // Compare neighbors of the same allocation in each pass, then
+        // carry the best allocation forward so changes can compound.
+        for divisor in [None, Some(2u8), Some(8), Some(1)] {
+            for &(donor, receiver) in &pairs {
+                if remaining == 0 || !can_continue() {
+                    return best;
+                }
+                if weights[donor] <= atom {
+                    continue;
+                }
+                let transferable = &weights[donor] - &atom;
+                let delta = divisor.map_or_else(|| atom.clone(), |d| transferable / d);
+                if delta.is_zero() {
+                    continue;
+                }
+                let mut proposal = weights.clone();
+                proposal[donor] -= &delta;
+                proposal[receiver] += &delta;
+                if !attempted.insert(proposal.clone()) {
+                    continue;
+                }
+                remaining -= 1;
+                if let Some(candidate) = replay(&proposal) {
+                    if candidate.improves_on(&best, exact_out) {
+                        best = candidate;
+                        next_weights = Some(proposal);
+                    }
+                }
             }
-            let transferable = &weights[donor] - &atom;
-            let delta = divisor.map_or_else(|| atom.clone(), |d| transferable / d);
-            if delta.is_zero() || !attempted.insert((donor, receiver, delta.clone())) {
-                continue;
-            }
-            weights[donor] -= &delta;
-            weights[receiver] += &delta;
-            best = preferred_flow(best, replay(&weights), exact_out);
-            weights[donor] += &delta;
-            weights[receiver] -= &delta;
         }
+        let Some(next) = next_weights else {
+            return best;
+        };
+        weights = next;
     }
-    best
 }
 
 pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
@@ -360,17 +375,23 @@ pub fn quote_exact_in_with_budget(
         },
         false,
     )?;
-    refine_flow(&graph, incumbent, false, can_continue, |weights| {
-        replay_exact_in(
-            &graph,
-            state.clone(),
-            allocation,
-            0,
-            &mut false,
-            Some(weights),
-            can_continue,
-        )
-    })
+    Some(refine_flow(
+        &graph,
+        incumbent,
+        false,
+        can_continue,
+        |weights| {
+            replay_exact_in(
+                &graph,
+                state.clone(),
+                allocation,
+                0,
+                &mut false,
+                Some(weights),
+                can_continue,
+            )
+        },
+    ))
 }
 
 fn replay_exact_in(
@@ -466,18 +487,24 @@ pub fn quote_exact_out_with_budget(
         },
         true,
     )?;
-    refine_flow(&graph, incumbent, true, can_continue, |weights| {
-        replay_exact_out(
-            &graph,
-            state.clone(),
-            allocation,
-            funds,
-            0,
-            &mut false,
-            Some(weights),
-            can_continue,
-        )
-    })
+    Some(refine_flow(
+        &graph,
+        incumbent,
+        true,
+        can_continue,
+        |weights| {
+            replay_exact_out(
+                &graph,
+                state.clone(),
+                allocation,
+                funds,
+                0,
+                &mut false,
+                Some(weights),
+                can_continue,
+            )
+        },
+    ))
 }
 
 fn replay_exact_out(

@@ -30,6 +30,16 @@ pub struct SharedFlowQuote {
     pub steps: Vec<FlowStep>,
 }
 
+impl SharedFlowQuote {
+    fn improves_on(&self, other: &Self, exact_out: bool) -> bool {
+        if exact_out {
+            self.sell_amount < other.sell_amount
+        } else {
+            self.buy_amount > other.buy_amount
+        }
+    }
+}
+
 pub type SharedSuffixQuote = SharedFlowQuote;
 
 /// Replay fan-in through a shared physical suffix on a private snapshot.
@@ -380,14 +390,11 @@ fn preferred_flow(
     exact_out: bool,
 ) -> Option<SharedFlowQuote> {
     match (basis, adjusted) {
-        (Some(basis), Some(adjusted)) => {
-            let improves = if exact_out {
-                adjusted.sell_amount < basis.sell_amount
-            } else {
-                adjusted.buy_amount > basis.buy_amount
-            };
-            Some(if improves { adjusted } else { basis })
-        }
+        (Some(basis), Some(adjusted)) => Some(if adjusted.improves_on(&basis, exact_out) {
+            adjusted
+        } else {
+            basis
+        }),
         (basis, adjusted) => basis.or(adjusted),
     }
 }
