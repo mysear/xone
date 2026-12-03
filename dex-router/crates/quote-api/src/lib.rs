@@ -585,12 +585,13 @@ impl Api {
             .lock_quote_flight(&request.chain_key, &request_hash, deadline)
             .await?;
         let existing = {
-            let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
-            cache.retain(|_, c| c.expires > now_ms());
+            let cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
+            let clock_ms = now_ms();
             cache
                 .values()
                 .find(|c| {
                     c.request_hash == request_hash
+                        && c.expires > clock_ms
                         && c.view.is_valid()
                         && state_policy::can_reuse_quote(&c.response)
                 })

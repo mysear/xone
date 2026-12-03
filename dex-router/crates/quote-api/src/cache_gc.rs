@@ -60,7 +60,7 @@ pub(super) fn insert_quote<T>(
     chain: &str,
     metadata: impl Fn(&T) -> (&str, u64),
 ) -> Option<T> {
-    if cache.contains_key(&key) {
+    if cache.len() < chain_capacity || cache.contains_key(&key) {
         return cache.insert(key, value);
     }
     let mut chain_entries = 0;
