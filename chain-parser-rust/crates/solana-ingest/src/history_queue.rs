@@ -384,6 +384,17 @@ pub(crate) struct RestoreTarget {
     pub head: HistoryHead,
     epoch: String,
     revision: u64,
+    records: u64,
+}
+
+impl RestoreTarget {
+    pub(crate) fn accepts_revision(&self, incoming: u64) -> bool {
+        accepts_restore_revision(self.revision, self.records, incoming)
+    }
+}
+
+fn accepts_restore_revision(current: u64, records: u64, incoming: u64) -> bool {
+    incoming == current || (records == 0 && incoming > current)
 }
 
 pub(crate) struct RestorePage {
@@ -1297,6 +1308,7 @@ impl HistoryQueue {
             head: state.head,
             epoch: state.epoch,
             revision: state.canonical_revision,
+            records: state.records,
         })
     }
 
@@ -1328,9 +1340,7 @@ impl HistoryQueue {
             .receipt
             .manifest
             .canonical_revision;
-        if revision != state.canonical_revision
-            && (state.records != 0 || revision < state.canonical_revision)
-        {
+        if !accepts_restore_revision(state.canonical_revision, state.records, revision) {
             return Err(err("HISTORY_RESTORE_REVISION"));
         }
         let dataset_revision = format!("{}/{revision:020}", hash(&state.dataset)?);

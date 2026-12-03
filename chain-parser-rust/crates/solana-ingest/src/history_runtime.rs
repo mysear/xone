@@ -2955,6 +2955,9 @@ impl HistoryRuntime {
             .ok_or_else(|| err("HISTORY_RESTORE_LIMIT"))?
             .manifest
             .canonical_revision;
+        if !target.accepts_revision(revision) {
+            return Err(err("HISTORY_RESTORE_REVISION"));
+        }
         for receipt in &receipts {
             let manifest = &receipt.manifest;
             remaining = remaining
