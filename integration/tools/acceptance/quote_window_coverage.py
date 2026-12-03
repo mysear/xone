@@ -98,6 +98,7 @@ def summarize(targets, observations):
                       if len({protocol_family(profile)
                               for profile in row.get('route_protocols', ())}) > 1]
     rows = []
+    cross_protocol_combinations = []
     deployments = []
     for target in targets.values():
         chain = target['chain_key']
@@ -147,6 +148,8 @@ def summarize(targets, observations):
                          'missing_cross_protocol_directions': missing_directions(
                              cross_protocol_rows, minimum_hops=2),
                          'missing_multihop_directions': missing_directions(rows_for_family, minimum_hops=2)})
+            if len(target['planned_protocols']) > 1:
+                cross_protocol_combinations.append(rows[-1])
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'configured_deployments': deployments,
             'configured_deployment_coverage_complete': bool(deployments)
@@ -154,7 +157,9 @@ def summarize(targets, observations):
             'bidirectional_coverage_complete': bool(rows)
             and all(not row['missing_directions'] for row in rows),
             'bidirectional_multihop_coverage_complete': bool(rows)
-            and all(not row['missing_multihop_directions'] for row in rows)}
+            and all(not row['missing_multihop_directions'] for row in rows),
+            'bidirectional_cross_protocol_coverage_complete': bool(cross_protocol_combinations)
+            and all(not row['missing_cross_protocol_directions'] for row in cross_protocol_combinations)}
 
 
 def main():
