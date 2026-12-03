@@ -1094,14 +1094,20 @@ fn search_candidates_inner(
                         {
                             proposed = Some(partial);
                         }
-                        if !full_is_usable && evaluations < budget.max_expansions
-                            && !cutoff_reached(fallback.as_ref())
-                        {
+                        if !full_is_usable {
                             // A balanced shard establishes feasibility. One
                             // larger probe can reveal capacity needed for an
                             // uneven split without a linear search of the grid.
                             let index = interior_targets.partition_point(|amount| amount <= target);
                             if let Some(larger) = interior_targets.get(index) {
+                                if evaluations >= budget.max_expansions {
+                                    exhausted = true;
+                                    break;
+                                }
+                                if cutoff_reached(fallback.as_ref()) {
+                                    refinement_deadline_hit = true;
+                                    break;
+                                }
                                 execution.check_deadline()?;
                                 evaluations += 1;
                                 if let Ok(quote) = probe_path(&next_edges, larger) {
