@@ -149,7 +149,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 		}
 		if i > 0 {
 			p := f.Blocks[i-1].Block
-			if b.Block.Number <= p.Number || b.Block.Number-p.Number != 1 || b.Block.ParentHash != p.Hash {
+			if !b.Block.Extends(p) {
 				return errors.New("FACT_BLOCK_SEQUENCE")
 			}
 		}
@@ -180,7 +180,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 		}
 		if i > 0 {
 			p := f.RevertedBlocks[i-1]
-			if b.Number >= p.Number || p.Number-b.Number != 1 || p.ParentHash != b.Hash {
+			if !p.Extends(b) {
 				return errors.New("FACT_REVERT_SEQUENCE")
 			}
 		}

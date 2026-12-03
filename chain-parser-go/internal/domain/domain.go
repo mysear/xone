@@ -95,6 +95,14 @@ type BlockRef struct {
 	ParentHash  string `json:"parent_hash"`
 	TimestampMS uint64 `json:"timestamp_ms"`
 }
+
+// Extends reports whether this is the consecutive child of previous.
+func (b BlockRef) Extends(previous BlockRef) bool {
+	return b.ChainKey == previous.ChainKey && b.Number > previous.Number &&
+		b.Number-previous.Number == 1 && b.ParentHash == previous.Hash &&
+		b.TimestampMS >= previous.TimestampMS
+}
+
 type SnapshotRef struct {
 	Block                  BlockRef `json:"block"`
 	CanonicalEpoch         uint64   `json:"canonical_epoch"`

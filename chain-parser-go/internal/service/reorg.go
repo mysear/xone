@@ -160,7 +160,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 			return err
 		}
 		first := facts[0].Block
-		if first.Number != previous.Reference.Block.Number+1 || first.ParentHash != previous.Reference.Block.Hash {
+		if !first.Extends(previous.Reference.Block) {
 			return errors.New("REORG_BRANCH_CONTINUITY")
 		}
 		next := previous

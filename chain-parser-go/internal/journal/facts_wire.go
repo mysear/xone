@@ -164,5 +164,5 @@ func (u Unit) Extends(previous domain.BlockRef) bool {
 	if u.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(u.NormalizedFacts.DecoderVersion) && len(u.NormalizedFacts.Blocks) != 0 {
 		first = u.NormalizedFacts.Blocks[0].Block
 	}
-	return first.ChainKey == previous.ChainKey && first.Number > previous.Number && first.Number-previous.Number == 1 && first.ParentHash == previous.Hash
+	return first.Extends(previous)
 }

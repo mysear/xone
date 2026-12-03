@@ -179,7 +179,7 @@ func (s *Store) Commit(snapshot domain.Snapshot) error {
 		}
 		return errors.New("DUPLICATE_CONTENT_CONFLICT")
 	}
-	if r.JournalSeq != old.JournalSeq+1 || r.Block.Number != old.Block.Number+1 || r.Block.ParentHash != old.Block.Hash {
+	if r.JournalSeq != old.JournalSeq+1 || !r.Block.Extends(old.Block) {
 		return errors.New("NON_CONTIGUOUS_BLOCK")
 	}
 	if r.ScopeHash != old.ScopeHash {
