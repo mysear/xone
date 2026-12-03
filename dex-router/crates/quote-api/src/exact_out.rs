@@ -454,13 +454,14 @@ impl Api {
                     "maxExpansions": self.config.config.routing.max_expansions,
                     "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
                     "droppedLabels": candidates.dropped_labels,
+                    "expansions": candidates.expansions,
+                    "pathEvaluations": candidates.evaluations,
                     "probeParts": if self.config.config.routing.max_splits > 1 { self.config.config.routing.split_parts } else { 1 }
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,
                     "refinementDeadlineHit": optimized.refinement_deadline_hit,
                     "strategy": if optimized.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
-                    "gridParts": self.config.config.routing.split_parts, "maxSplits": self.config.config.routing.max_splits,
-                    "eachCandidateAtMostOnce": true},
+                    "budgetExhausted": optimized.budget_exhausted},
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
         if let Some(baseline) = optimized

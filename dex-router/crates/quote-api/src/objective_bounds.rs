@@ -60,6 +60,14 @@ pub(super) struct AllocationBounds {
 
 impl QuoteBounds {
     pub(super) fn publish(self, quality: &mut Value) {
+        for key in [
+            "gridParts",
+            "maxSplits",
+            "maxEvaluations",
+            "eachCandidateAtMostOnce",
+        ] {
+            quality["allocationSearch"][key] = self.allocation_scope[key].clone();
+        }
         quality["retainedAllocationScope"] = self.allocation_scope;
         if let Some(bound) = self.retained {
             quality["objectiveBound"] = json!(bound);

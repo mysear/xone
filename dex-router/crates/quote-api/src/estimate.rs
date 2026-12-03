@@ -226,9 +226,6 @@ pub(super) fn calculate(
                     "allocationSearch": {
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
-                        "maxEvaluations": limits.max_evaluations,
-                        "maxSplits": limits.max_splits,
-                        "gridParts": limits.distinct_parts(&sell),
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                         "refinementDeadlineHit": result.refinement_deadline_hit
                     },
@@ -319,9 +316,6 @@ pub(super) fn calculate(
                     "allocationSearch": {
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
-                        "maxEvaluations": limits.max_evaluations,
-                        "maxSplits": limits.max_splits,
-                        "gridParts": limits.distinct_parts(&buy),
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                         "refinementDeadlineHit": result.refinement_deadline_hit
                     },
