@@ -21,6 +21,7 @@ type NativeReceiptEvidence struct {
 	SAE                 *SAEExecutionProof     `json:"sae,omitempty"`
 	Bor                 *BorReceiptProof       `json:"bor,omitempty"`
 	Block               *ExecutionReceiptBlock `json:"block,omitempty"`
+	OPFeeParent         json.RawMessage        `json:"op_fee_parent,omitempty"`
 	BorObservedReceipts []Receipt              `json:"bor_observed_receipts,omitempty"`
 }
 
@@ -38,6 +39,9 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 	}
 	if evidence.SchemaVersion != 1 || evidence.ChainKey != chainKey || !strings.EqualFold(evidence.GenesisHash, genesis) || evidence.NativeSemanticsID == "" {
 		return out, errors.New("NATIVE_EVIDENCE_IDENTITY")
+	}
+	if len(evidence.OPFeeParent) != 0 && evidence.Kind != "own-header-receipts" {
+		return out, errors.New("NATIVE_EVIDENCE_AUTHORITY_INVALID")
 	}
 	switch evidence.Kind {
 	case "sae-settling-window":
@@ -62,6 +66,15 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 		header, e := VerifyChainHeaderJSON(ctx, chainKey, block.Header)
 		if e != nil {
 			return out, e
+		}
+		// Older archives did not retain the parent response.
+		if len(evidence.OPFeeParent) != 0 {
+			if err = budget.charge(len(evidence.OPFeeParent)); err != nil {
+				return out, err
+			}
+			if err = verifyOPFeeParent(ctx, chainKey, header, evidence.OPFeeParent); err != nil {
+				return out, err
+			}
 		}
 		if !sameReceiptAnchor(target, header.Block) {
 			return out, errors.New("NATIVE_EVIDENCE_TARGET_IDENTITY")

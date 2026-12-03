@@ -1,14 +1,20 @@
 package evm
 
 import (
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
 
-const opHoloceneTime = uint64(1736445601)
+const (
+	opCanyonTime   = uint64(1704992401)
+	opHoloceneTime = uint64(1736445601)
+)
 
 // These parent-independent rules follow the pinned op-geth beacon engine.
 // Base starts at Bedrock, while OP Mainnet includes pre-Bedrock history.
@@ -79,4 +85,82 @@ func verifyOPFeeExtraData(timestamp uint64, extra []byte) error {
 		return errors.New("OP_HEADER_FEE_EXTRA_DATA_ZERO_PARAMS")
 	}
 	return nil
+}
+
+func verifyOPParentBaseFee(parent, child *types.Header) error {
+	if parent.Number.Uint64() >= child.Number.Uint64() ||
+		child.Number.Uint64()-parent.Number.Uint64() != 1 ||
+		child.ParentHash != parent.Hash() || child.Time <= parent.Time {
+		return errors.New("OP_HEADER_FEE_PARENT_IDENTITY")
+	}
+	if parent.BaseFee == nil || child.BaseFee == nil ||
+		parent.BaseFee.Sign() < 0 || parent.BaseFee.BitLen() > 256 ||
+		child.BaseFee.Sign() < 0 || child.BaseFee.BitLen() > 256 {
+		return errors.New("OP_HEADER_BASE_FEE_ENCODING")
+	}
+	denominator, elasticity := uint64(50), uint64(6)
+	if child.Time >= opCanyonTime {
+		denominator = 250
+	}
+	metered := parent.GasUsed
+	var floor uint64
+	if parent.Time >= opHoloceneTime {
+		if err := verifyOPFeeExtraData(parent.Time, parent.Extra); err != nil {
+			return err
+		}
+		denominator = uint64(binary.BigEndian.Uint32(parent.Extra[1:5]))
+		elasticity = uint64(binary.BigEndian.Uint32(parent.Extra[5:9]))
+		if parent.Time >= opJovianTime {
+			if parent.BlobGasUsed == nil {
+				return errors.New("OP_HEADER_ECOTONE_BLOB_FIELDS")
+			}
+			metered = max(metered, *parent.BlobGasUsed)
+			floor = binary.BigEndian.Uint64(parent.Extra[9:])
+		}
+	}
+	target := parent.GasLimit / elasticity
+	if target == 0 {
+		return errors.New("OP_HEADER_BASE_FEE_TARGET")
+	}
+	want := new(big.Int).Set(parent.BaseFee)
+	if metered != target {
+		delta := max(metered, target) - min(metered, target)
+		change := new(big.Int).Mul(new(big.Int).SetUint64(delta), parent.BaseFee)
+		change.Quo(change, new(big.Int).SetUint64(target))
+		change.Quo(change, new(big.Int).SetUint64(denominator))
+		if metered > target {
+			if change.Sign() == 0 {
+				change.SetUint64(1)
+			}
+			want.Add(want, change)
+		} else {
+			want.Sub(want, change)
+		}
+	}
+	if minimum := new(big.Int).SetUint64(floor); want.Cmp(minimum) < 0 {
+		want.Set(minimum)
+	}
+	if child.BaseFee.Cmp(want) != 0 {
+		return errors.New("OP_HEADER_BASE_FEE_MISMATCH")
+	}
+	return nil
+}
+
+func (header ChainHeaderCommitment) needsOPFeeParent(chainKey string) bool {
+	if header.opFeeHeader == nil {
+		return false
+	}
+	height := header.opFeeHeader.Number.Uint64()
+	return height > 0 && (chainKey != "evm:10" || height > opBedrockHeight)
+}
+
+func verifyOPFeeParent(ctx context.Context, chainKey string, child ChainHeaderCommitment, raw json.RawMessage) error {
+	if !child.needsOPFeeParent(chainKey) {
+		return errors.New("OP_HEADER_FEE_PARENT_UNEXPECTED")
+	}
+	parent, err := VerifyChainHeaderJSON(ctx, chainKey, raw)
+	if err != nil {
+		return err
+	}
+	return verifyOPParentBaseFee(parent.opFeeHeader, child.opFeeHeader)
 }

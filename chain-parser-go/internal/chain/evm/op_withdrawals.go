@@ -50,8 +50,7 @@ func checkOPMessagePasserRoot(account VerifiedAccountCommitment, root string) er
 // the header commits to the message passer's storage root instead of the
 // empty list's trie. Checking that storage root requires separate state proof.
 func verifyOPWithdrawalFields(header *types.Header, list json.RawMessage) error {
-	const canyon = 1704992401
-	if header.Time < canyon {
+	if header.Time < opCanyonTime {
 		if header.WithdrawalsHash != nil || (len(list) != 0 && !bytes.Equal(list, []byte("null"))) {
 			return errors.New("OP_WITHDRAWALS_BEFORE_CANYON")
 		}

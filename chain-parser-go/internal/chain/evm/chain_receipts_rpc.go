@@ -452,6 +452,16 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 	if !sameReceiptAnchor(target, header.Block) {
 		return empty, errors.New("NATIVE_PROOF_TARGET_IDENTITY")
 	}
+	var opFeeParent json.RawMessage
+	if header.needsOPFeeParent(r.chainKey) {
+		opFeeParent, err = r.call("eth_getBlockByHash", []any{header.Block.ParentHash, false})
+		if err != nil {
+			return empty, err
+		}
+		if err = verifyOPFeeParent(r.ctx, r.chainKey, header, opFeeParent); err != nil {
+			return empty, err
+		}
+	}
 	if r.chainKey == "evm:137" {
 		return r.readBorReceiptCoverage(header.Block, body, mode)
 	}
@@ -488,7 +498,7 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 		return empty, err
 	}
 	bodyCopy := body
-	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: 1, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy}
+	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: 1, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy, OPFeeParent: opFeeParent}
 	coverage.ProofBytesUsed += r.limits.MaxBytes - r.budget.remaining
 	return coverage, nil
 }
