@@ -388,6 +388,15 @@ fn replay_exact_out(
     output: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+    if edges.is_empty() || output.0.is_zero() {
+        return Err(err("EXACT_OUT_INVALID_PATH"));
+    }
+    if output.0.bits() > 256 {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
+    if chain.is_some_and(|key| key.starts_with("solana:")) && output.0.bits() > 64 {
+        return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+    }
     crate::validate_orca_two_hop_edges(edges)?;
     let aerodrome_estimate = funds.is_none()
         && edges.iter().all(|edge| {

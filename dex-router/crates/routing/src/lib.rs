@@ -433,6 +433,12 @@ fn replay_exact_in(
     input: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+    if path.is_empty() || input == &Amount::zero() {
+        return Err(err("INVALID_PATH"));
+    }
+    if input.0.bits() > 256 {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
     validate_orca_two_hop_edges(path)?;
     for edge in path {
         if let Some(reason) = blocked.get(&edge.pool_id) {
