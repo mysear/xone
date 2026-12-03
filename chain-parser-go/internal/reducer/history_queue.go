@@ -223,12 +223,15 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 		previousJobs := append([]HistoryJob(nil), d.Jobs...)
 		e = q.registerBaseline(context.Background(), &d, saved, s.durableGaps, batch)
 		if e != nil {
-			if !errors.Is(e, ErrHistoryCapacity) || len(previousJobs) == 0 {
+			if !errors.Is(e, ErrHistoryCapacity) {
 				return nil, e
 			}
-			// Keep the prior queue runnable. The owner can retry the baseline
-			// after nearby jobs finish without losing the durable marker.
+			// Keep the queue inspectable and runnable. Older owners may
+			// have committed this baseline before durable markers existed.
 			d.Jobs = previousJobs
+			if e = s.stageHistoryBaseline(batch, saved); e != nil {
+				return nil, e
+			}
 		}
 	}
 	if e = q.save(context.Background(), d, batch); e != nil {
