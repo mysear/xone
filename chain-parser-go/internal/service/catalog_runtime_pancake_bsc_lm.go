@@ -55,6 +55,7 @@ func bindCatalogPancakeBscLm(ctx context.Context, client *rpc.Client, policy *co
 				return ingest.ErrFactoryAdmission
 			}
 		}
+		pool.V3.TickReadMulticall = policy.TickReadMulticall
 		return nil
 	}
 	lmDigest, err := readDigest(lm)
@@ -82,7 +83,7 @@ func bindCatalogPancakeBscLm(ctx context.Context, client *rpc.Client, policy *co
 			ExpectedCake: policy.Cake, ExpectedWeth: policy.Weth, ExpectedPositionManager: policy.PositionManager,
 			ExpectedToken0CodeSHA256: token0, ExpectedToken1CodeSHA256: token1, TokenPolicy: "standard",
 			TickWordRadius: core.TickWordRadius, MaxInitializedTicks: core.MaxInitializedTicks, MaxSteps: core.MaxSteps,
-			MaxObservations: policy.MaxObservations,
+			MaxObservations: policy.MaxObservations, TickReadMulticall: policy.TickReadMulticall,
 		},
 		Predecessors: predecessors,
 	}

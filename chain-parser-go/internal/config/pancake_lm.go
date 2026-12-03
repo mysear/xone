@@ -20,6 +20,7 @@ type PancakeLmConfig struct {
 	ExpectedToken1CodeSHA256     string `json:"expected_token1_code_sha256"`
 	TokenPolicy                  string `json:"token_policy"`
 	TickWordRadius               uint32 `json:"tick_word_radius"`
+	TickReadMulticall            bool   `json:"tick_read_multicall,omitempty"`
 	MaxInitializedTicks          uint32 `json:"max_initialized_ticks"`
 	MaxSteps                     uint32 `json:"max_steps"`
 	MaxObservations              uint32 `json:"max_observations"`
@@ -28,6 +29,9 @@ type PancakeLmConfig struct {
 func (p PoolConfig) validatePancakeLm(chain string) bool {
 	c := p.PancakeLm
 	if c == nil || p.Protocol != domain.PancakeLmProtocol || !strings.HasPrefix(chain, "evm:") || domain.ValidateChain(chain) != nil || c.TokenPolicy != "standard" || p.FeeNumerator >= 1000000 || p.FeeDenominator != 1000000 || p.ProgramID != "" || len(p.Accounts) != 0 {
+		return false
+	}
+	if c.TickReadMulticall && !SupportsV3TickMulticall(chain, "pancake-v3") {
 		return false
 	}
 	for _, present := range []bool{p.SlipstreamContext != nil, p.Lfj != nil, p.InfinityBin != nil, p.SingletonAdvanced != nil, p.MultiAsset != nil, p.Weighted != nil, p.RaydiumCLMM != nil, p.OrcaWhirlpool != nil, p.RaydiumCPMM != nil, p.SingletonCL != nil, p.Stable != nil, p.V2 != nil, p.V3 != nil} {

@@ -21,6 +21,7 @@ type PancakeBscLmDiscoveryConfig struct {
 	PositionManager      string            `json:"position_manager"`
 	TokenCodeSHA256      map[string]string `json:"token_code_sha256"`
 	MaxObservations      uint32            `json:"max_observations"`
+	TickReadMulticall    bool              `json:"tick_read_multicall,omitempty"`
 }
 
 func (c Chain) validPancakeBscLmStateProof() bool {
