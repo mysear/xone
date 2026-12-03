@@ -152,6 +152,9 @@ fn calculate_with_limits(
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<Value> {
+    if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
     let run = || {
         calculate_inner(
             request,
