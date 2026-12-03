@@ -1948,6 +1948,9 @@ impl PublicSource {
                 found = &mut lookup => (found?, None),
                 result = &mut candidate_read => (lookup.await?, Some(result)),
             };
+            if found.1 == c.head.slot {
+                return Ok((vec![found.0], head_parent));
+            }
             let matched_header = if found.1 == candidate {
                 Some(match candidate_result {
                     Some(result) => result?,
@@ -1959,9 +1962,6 @@ impl PublicSource {
             };
             (found, matched_header)
         };
-        if slot == c.head.slot {
-            return Ok((vec![lookup], head_parent));
-        }
         let block = match matched_header {
             Some(block) => block,
             None => self.header_receipt(slot).await?,
@@ -2072,11 +2072,15 @@ impl PublicSource {
             let tail = &slots[produced.len()..];
             let batch = &tail[..wave_limit.min(tail.len())];
             let wave_started = tokio::time::Instant::now();
+            let reserved_deadline = deadline
+                .checked_sub(metadata_reserve)
+                .filter(|end| *end > wave_started);
+            if !produced.is_empty() && reserved_deadline.is_none() {
+                deferred_slot = Some(batch[0]);
+                break;
+            }
             let block_deadline = if batch.len() > 1 || !produced.is_empty() {
-                deadline
-                    .checked_sub(metadata_reserve)
-                    .filter(|end| *end > wave_started)
-                    .unwrap_or(deadline)
+                reserved_deadline.unwrap_or(deadline)
             } else {
                 deadline
             };
