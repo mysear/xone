@@ -889,13 +889,29 @@ fn verify_block_height(
 ) -> Result<()> {
     if let Some(height) = height {
         if last_known.is_some_and(|(index, previous)| {
-            previous.checked_add((produced_index - index) as u64) != Some(height)
+            produced_index
+                .checked_sub(index)
+                .and_then(|distance| previous.checked_add(distance as u64))
+                != Some(height)
         }) {
             return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
         }
         *last_known = Some((produced_index, height));
     }
     Ok(())
+}
+
+#[test]
+fn history_height_checks_preserve_the_last_observed_height() {
+    let mut observed = None;
+    verify_block_height(&mut observed, 0, Some(20)).unwrap();
+    verify_block_height(&mut observed, 1, None).unwrap();
+    assert_eq!(
+        verify_block_height(&mut observed, 2, Some(21)).unwrap_err().0,
+        "HISTORY_BLOCK_HEIGHT_CONFLICT"
+    );
+    verify_block_height(&mut observed, 2, Some(22)).unwrap();
+    assert_eq!(observed, Some((2, 22)));
 }
 
 #[derive(Deserialize)]
