@@ -482,10 +482,18 @@ fn replay_exact_out(
             xone_domain::raydium::adapter(&edge.protocol).is_some()
                 || solana_concentrated(&edge.protocol)
         });
-    // Same-manager Bin estimates can replay the shared Vault balances in
-    // forward order. Funded requests still require a settlement template.
-    let bin_estimate = funds.is_none()
-        && edges.iter().all(|edge| edge.protocol == xone_domain::infinity_bin::PROFILE);
+    let singleton_family = |protocol: &str| match protocol {
+        "uniswap-v4" | "uniswap-v4-advanced" => Some("uniswap-v4"),
+        "pancake-infinity-cl" | "pancake-infinity-cl-advanced" => Some("pancake-infinity-cl"),
+        xone_domain::infinity_bin::PROFILE => Some(xone_domain::infinity_bin::PROFILE),
+        _ => None,
+    };
+    // Wallet-free estimates replay within one manager family. The factory
+    // check below still requires all of its legs to use the same manager.
+    let singleton_estimate = funds.is_none()
+        && singleton_family(&edges[0].protocol).is_some_and(|family| {
+            edges.iter().all(|edge| singleton_family(&edge.protocol) == Some(family))
+        });
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -511,11 +519,10 @@ fn replay_exact_out(
                 ));
         // The callback-funded CL templates have only been admitted for one
         // physical pool. It cannot silently become a V2 or mixed multi-hop route.
+        let singleton = singleton_family(&pool.protocol).is_some();
         let single_pool_evm = matches!(
             pool.protocol.as_str(),
-            "uniswap-v4"
-                | "pancake-infinity-cl"
-                | "balancer-v2-stable2"
+            "balancer-v2-stable2"
                 | "balancer-v2-weighted2-equal"
                 | "balancer-v2-weighted2-static"
                 | "balancer-v2-weighted-multi"
@@ -523,7 +530,7 @@ fn replay_exact_out(
                 | "balancer-v2-managed-fees"
                 | "balancer-v2-composable-regular"
                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
-        ) || (pool.infinity_bin.is_some() && !bin_estimate)
+        ) || (singleton && !singleton_estimate)
             || curve_single_pool
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
@@ -556,10 +563,7 @@ fn replay_exact_out(
             && edges.len() != 1
         {
             return Err(err(if single_pool_evm {
-                if matches!(
-                    pool.protocol.as_str(),
-                    "uniswap-v4" | "pancake-infinity-cl" | "pancake-infinity-bin"
-                ) {
+                if singleton {
                     "EXACT_OUT_SINGLETON_SINGLE_POOL_ONLY"
                 } else if curve {
                     "EXACT_OUT_CURVE_SINGLE_POOL_ONLY"
