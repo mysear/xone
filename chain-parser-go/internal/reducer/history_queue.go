@@ -1126,7 +1126,10 @@ func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandi
 	return out, e
 }
 func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef) error {
-	heights := []uint64{block.Number + 1}
+	heights := make([]uint64, 0, 2)
+	if block.Number < ^uint64(0) {
+		heights = append(heights, block.Number+1)
+	}
 	if block.Number > 0 {
 		heights = append(heights, block.Number-1)
 	}
@@ -1210,23 +1213,22 @@ func checkHistoryAnchor(block, anchor domain.BlockRef) error {
 	if anchor.ChainKey == "" {
 		return nil
 	}
-	if block.Number == anchor.Number && block != anchor {
+	if block.ChainKey != anchor.ChainKey ||
+		((block.Number == anchor.Number || block.Hash == anchor.Hash) && block != anchor) {
 		return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+	}
+	if (block.Number < anchor.Number && block.TimestampMS > anchor.TimestampMS) ||
+		(block.Number > anchor.Number && block.TimestampMS < anchor.TimestampMS) {
+		return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
 	}
 	if anchor.Number > 0 && block.Number == anchor.Number-1 {
 		if block.Hash != anchor.ParentHash {
 			return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
 		}
-		if block.TimestampMS > anchor.TimestampMS {
-			return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
-		}
 	}
 	if block.Number > 0 && block.Number-1 == anchor.Number {
 		if block.ParentHash != anchor.Hash {
 			return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
-		}
-		if block.TimestampMS < anchor.TimestampMS {
-			return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
 		}
 	}
 	return nil
