@@ -170,6 +170,7 @@ pub fn replay_with_authority(
             budget,
             limits,
             config.config.routing.max_pools_per_hop,
+            config.config.routing.max_touched_ticks,
             &cancelled,
             deadline,
         )?;

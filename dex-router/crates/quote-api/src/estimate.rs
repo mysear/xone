@@ -86,26 +86,16 @@ impl Api {
         let policy = request.state_policy.take();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let calculate = || {
-                calculate(
-                    request,
-                    &worker_view,
-                    budget,
-                    limits,
-                    max_pools_per_hop,
-                    &cancelled,
-                    deadline,
-                )
-            };
-            if let Some(limit) = traversal_limit {
-                let (result, usage) =
-                    xone_protocol_math::work_budget::with_traversal_budget(limit, calculate)?;
-                let mut response = result?;
-                response["quality"]["traversalBudget"] = super::traversal_budget_report(usage);
-                Ok(response)
-            } else {
-                calculate()
-            }
+            calculate(
+                request,
+                &worker_view,
+                budget,
+                limits,
+                max_pools_per_hop,
+                traversal_limit,
+                &cancelled,
+                deadline,
+            )
         });
         let mut response =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
@@ -148,6 +138,37 @@ impl Estimate {
 }
 
 pub(super) fn calculate(
+    request: Estimate,
+    view: &QuoteView,
+    budget: Budget,
+    limits: OptimizationLimits,
+    max_pools_per_hop: Option<usize>,
+    traversal_limit: Option<u64>,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<Value> {
+    let run = || {
+        calculate_inner(
+            request,
+            view,
+            budget,
+            limits,
+            max_pools_per_hop,
+            cancelled,
+            deadline,
+        )
+    };
+    if let Some(limit) = traversal_limit {
+        let (result, usage) = xone_protocol_math::work_budget::with_traversal_budget(limit, run)?;
+        let mut response = result?;
+        response["quality"]["traversalBudget"] = super::traversal_budget_report(usage);
+        Ok(response)
+    } else {
+        run()
+    }
+}
+
+fn calculate_inner(
     request: Estimate,
     view: &QuoteView,
     budget: Budget,
