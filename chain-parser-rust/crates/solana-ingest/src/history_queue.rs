@@ -190,7 +190,11 @@ impl HistoryJob {
 
     fn release_running_claim(&mut self) {
         if self.phase == HistoryPhase::Running {
-            self.phase = HistoryPhase::Pending;
+            self.phase = if self.due_ms == 0 {
+                HistoryPhase::Pending
+            } else {
+                HistoryPhase::Backoff
+            };
             self.lease_until_ms = 0;
             self.claim_head = None;
         }
@@ -557,13 +561,13 @@ impl State {
             .map(|job| job.id.clone())
     }
 
-    fn oldest_deadline_retry(&self) -> Option<&HistoryJob> {
+    fn oldest_deadline_retry(&self, now: u64) -> Option<&HistoryJob> {
         self.jobs
             .values()
             .filter(|job| job.next.is_some())
             .min_by_key(|job| (job.next, job.from))
             .filter(|job| {
-                job.phase == HistoryPhase::Backoff
+                (job.phase != HistoryPhase::Running || job.lease_until_ms <= now)
                     && job.consecutive_failures == 1
                     && job.last_error == "HISTORY_SOURCE_DEADLINE"
             })
@@ -1952,7 +1956,7 @@ impl HistoryQueue {
         // Give the earliest gap one retry without fresh sibling reads. A
         // second failure returns to ordinary scheduling and backoff. Apply
         // the same ordering if the scheduler could reserve only one permit.
-        let deadline_retry = s.oldest_deadline_retry();
+        let deadline_retry = s.oldest_deadline_retry(now);
         let next = match deadline_retry {
             Some(job) if job.due_ms <= now => Some(job.id.clone()),
             Some(_) => None,
@@ -2203,9 +2207,7 @@ impl HistoryQueue {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
         let j = self.valid(&db, &mut s, c, now)?;
-        j.phase = HistoryPhase::Pending;
-        j.lease_until_ms = 0;
-        j.claim_head = None;
+        j.release_running_claim();
         save_claim_state(&mut db, &s, &self.registration.limits, c)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
@@ -2576,6 +2578,10 @@ mod state_tests {
         let due = now + 2 * limits.retry_min_ms;
         assert!(queue.claim(due - 1).unwrap().is_none());
         assert!(queue.claim_pages(due - 1, 4).unwrap().is_empty());
+        let retry = queue.claim_pages(due, 4).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!((retry[0].from, retry[0].to), (1, 1));
+        queue.cancel(&retry[0], due).unwrap();
         let retry = queue.claim_pages(due, 4).unwrap();
         assert_eq!(retry.len(), 1);
         assert_eq!((retry[0].from, retry[0].to), (1, 1));
