@@ -164,6 +164,7 @@ impl Replica {
             if old.reference.journal_seq == s.reference.journal_seq
                 && (old.reference != s.reference || old.pools != s.pools)
             {
+                old.fence_journal_conflict();
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
             }
             if old.reference == s.reference
