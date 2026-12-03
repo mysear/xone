@@ -102,6 +102,10 @@ func (r *CatalogRuntime) DiscoverHeight(ctx context.Context, ns ingest.CatalogNa
 			return nil, err
 		}
 	}
+	receipts, err = receiptsInTransactionOrder(receipts)
+	if err != nil {
+		return nil, err
+	}
 	proof := factoryHTTPProof{Header: header, Receipts: receipts}
 	remaining := r.options.Config.MaxBytes
 	logs := 0
@@ -157,6 +161,23 @@ func (r *CatalogRuntime) DiscoverHeight(ctx context.Context, ns ingest.CatalogNa
 		return err
 	})
 	return candidates, err
+}
+
+func receiptsInTransactionOrder(receipts []evm.Receipt) ([]evm.Receipt, error) {
+	if receipts == nil {
+		return nil, nil
+	}
+	ordered := make([]evm.Receipt, len(receipts))
+	seen := make([]bool, len(receipts))
+	for _, receipt := range receipts {
+		index, err := strconv.ParseUint(trimRuntimeHex(receipt.TxIndex), 16, 64)
+		if err != nil || index >= uint64(len(ordered)) || seen[index] {
+			return nil, ingest.ErrFactoryEvent
+		}
+		seen[index] = true
+		ordered[index] = receipt
+	}
+	return ordered, nil
 }
 
 // observesFactoryCreation limits retained proofs to the configured deployment

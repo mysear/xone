@@ -74,11 +74,19 @@ func (r *CatalogRuntime) verifyFactoryHTTPProof(ctx context.Context, p factoryHT
 	if err = evm.VerifyNativeBusinessCoverage(chain, coverage); err != nil {
 		return err
 	}
-	expected, err := json.Marshal(coverage.CanonicalReceipts)
+	expectedReceipts, err := receiptsInTransactionOrder(coverage.CanonicalReceipts)
 	if err != nil {
 		return err
 	}
-	actual, err := json.Marshal(p.Receipts)
+	actualReceipts, err := receiptsInTransactionOrder(p.Receipts)
+	if err != nil {
+		return err
+	}
+	expected, err := json.Marshal(expectedReceipts)
+	if err != nil {
+		return err
+	}
+	actual, err := json.Marshal(actualReceipts)
 	if err != nil {
 		return err
 	}
