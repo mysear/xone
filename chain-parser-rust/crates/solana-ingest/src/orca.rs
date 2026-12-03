@@ -53,10 +53,18 @@ pub fn oracle_address(p: &PoolConfig) -> Result<String> {
     Ok(pda(&[b"oracle", &pubkey(&p.id)?], &pubkey(PROGRAM_ID)?)?.0)
 }
 
-/// A static Oracle can be absent. A sparse array must have an explicit
-/// system-owned observation in the bank.
+/// A static Oracle can be absent.
 pub fn decode_rpc_account(id: &str, oracle: &str, v: &Value) -> Result<RpcAccount> {
-    if id != oracle && v["owner"].as_str() != Some(SYSTEM) {
+    decode_rpc_account_with_sparse(id, oracle, v, false)
+}
+
+pub(crate) fn decode_rpc_account_with_sparse(
+    id: &str,
+    oracle: &str,
+    v: &Value,
+    sparse_array: bool,
+) -> Result<RpcAccount> {
+    if id != oracle && !(sparse_array && v.is_null()) && v["owner"].as_str() != Some(SYSTEM) {
         return RpcAccount::decode(v);
     }
     if v.is_null() {
@@ -87,6 +95,18 @@ pub fn decode_rpc_account(id: &str, oracle: &str, v: &Value) -> Result<RpcAccoun
         executable: false,
         lamports,
     })
+}
+
+pub(crate) fn sparse_array_ids<'a>(p: &PoolConfig, ids: &'a [String]) -> &'a [String] {
+    if matches!(
+        p.protocol.as_str(),
+        "orca-whirlpools-adaptive-dynamic" | orca_token_2022::PROFILE
+    ) {
+        let count = p.orca_whirlpool.as_ref().map_or(0, |config| config.tick_array_starts.len());
+        &ids[11..11 + count]
+    } else {
+        &[]
+    }
 }
 
 pub(crate) fn supports_profile(protocol: &str) -> bool {

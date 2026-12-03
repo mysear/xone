@@ -724,6 +724,7 @@ impl BaselineReader<'_> {
         let mut orca_ids = BTreeSet::new();
         let mut orca_oracles = BTreeSet::new();
         let mut adaptive_oracles = BTreeSet::new();
+        let mut sparse_orca_arrays = BTreeSet::new();
         for p in &ch.pools {
             match p.protocol.as_str() {
                 xone_domain::pump::PROFILE
@@ -765,7 +766,11 @@ impl BaselineReader<'_> {
                     ) {
                         adaptive_oracles.insert(crate::orca::oracle_address(p)?);
                     }
-                    orca_ids.extend(crate::orca::required_accounts(p)?);
+                    let required = crate::orca::required_accounts(p)?;
+                    sparse_orca_arrays.extend(
+                        crate::orca::sparse_array_ids(p, &required).iter().cloned(),
+                    );
+                    orca_ids.extend(required);
                     orca_oracles.insert(crate::orca::oracle_address(p)?);
                 }
                 xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
@@ -889,7 +894,9 @@ impl BaselineReader<'_> {
                     if adaptive_oracles.contains(id) {
                         crate::orca::decode_adaptive_rpc_account(&values[id])?
                     } else {
-                        crate::orca::decode_rpc_account(id, oracle, &values[id])?
+                        crate::orca::decode_rpc_account_with_sparse(
+                            id, oracle, &values[id], sparse_orca_arrays.contains(id),
+                        )?
                     },
                 ))
             })
@@ -1428,19 +1435,22 @@ fn decode_bank_scope(
             | xone_domain::orca_token_2022::PROFILE => {
                 let oracle = crate::orca::oracle_address(p)?;
                 let adaptive = p.protocol.contains("adaptive");
-                let a = crate::orca::required_accounts(p)?
-                    .into_iter()
+                let required = crate::orca::required_accounts(p)?;
+                let sparse = crate::orca::sparse_array_ids(p, &required);
+                let a = required
+                    .iter()
                     .map(|k| {
-                        let v = &values[&k];
+                        let v = &values[k];
                         Ok((
                             k.clone(),
-                            if adaptive && k == oracle {
+                            if adaptive && k == &oracle {
                                 crate::orca::decode_adaptive_rpc_account(v)?
                             } else {
-                                crate::orca::decode_rpc_account(
-                                    &k,
-                                    if k == oracle { &oracle } else { "" },
+                                crate::orca::decode_rpc_account_with_sparse(
+                                    k,
+                                    if k == &oracle { &oracle } else { "" },
                                     v,
+                                    sparse.contains(k),
                                 )?
                             },
                         ))

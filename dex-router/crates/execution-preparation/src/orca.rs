@@ -381,7 +381,9 @@ pub(super) fn verify_leg_bank(
             return Err(bad());
         }
         if a.layout == "sparse" {
-            raw(bank, &a.address, SYSTEM, &[])?;
+            if !matches!(bank.get(&a.address), Some(None)) {
+                raw(bank, &a.address, SYSTEM, &[])?;
+            }
         } else {
             raw(bank, &a.address, o::PROGRAM_ID, &array_bytes(p, a)?)?;
         }
