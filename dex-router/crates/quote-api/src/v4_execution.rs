@@ -2,7 +2,6 @@ use super::{err, json, now_ms, Api, Result, Value};
 use std::time::{Duration, Instant};
 use xone_domain::{hash, singleton::ZERO_ADDRESS, Amount};
 use xone_execution_plan::v4_single::{self, Executor, INFINITY_BIN, INFINITY_CL};
-use xone_protocol_math::work_budget::with_traversal_deadline;
 use xone_routing::Funds;
 
 const PROFILE: &str = "uniswap-v4-advanced";
@@ -100,7 +99,7 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
             else {
                 return Ok(None);
             };
-            let replay = with_traversal_deadline(deadline, || {
+            let replay = api.replay_for_build(deadline, || {
                 xone_optimizer::evaluate_allocation_with_funds(
                     &quote.view.pools,
                     std::slice::from_ref(route),
@@ -143,7 +142,7 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
                 return Ok(None);
             };
             let allocation = &quote.plan.allocation;
-            let replay = with_traversal_deadline(deadline, || {
+            let replay = api.replay_for_build(deadline, || {
                 xone_optimizer::exact_out::evaluate_allocation(
                     &quote.view.pools,
                     &[xone_optimizer::exact_out::ExactOutProposal {

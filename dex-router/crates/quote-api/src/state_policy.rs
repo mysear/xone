@@ -1,5 +1,6 @@
 use super::*;
 use xone_domain::{BlockRef, SnapshotRef};
+use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_deadline};
 
 impl Api {
     pub(super) fn search_policy_hash(&self) -> Result<String> {
@@ -8,6 +9,27 @@ impl Api {
 
     pub(super) fn search_policy_limits(&self) -> Value {
         search_policy_limits(&self.config)
+    }
+
+    pub(super) fn replay_for_build<T>(
+        &self,
+        deadline: Instant,
+        replay: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        let replay = || with_traversal_deadline(deadline, replay);
+        let result = if let Some(limit) = self.config.config.routing.max_touched_ticks {
+            let (result, _) = with_traversal_budget(limit, replay)?;
+            result?
+        } else {
+            replay()?
+        };
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        Ok(result)
     }
 }
 

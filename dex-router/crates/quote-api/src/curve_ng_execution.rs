@@ -64,7 +64,7 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
     check()?;
     api.check_cached_state_policy(view, &quote.response, deadline)
         .await?;
-    let bound = curve_ng::bind(&quote.plan, &view.pools, target)?;
+    let bound = api.replay_for_build(deadline, || curve_ng::bind(&quote.plan, &view.pools, target))?;
     let chain = api
         .config
         .config
