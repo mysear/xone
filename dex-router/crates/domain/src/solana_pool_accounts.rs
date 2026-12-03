@@ -43,13 +43,21 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                     .filter(|reward| reward.initialized())
                     .map(|reward| reward.token_vault.as_str()),
             );
+            let mut read_only = vec![
+                state.program_id.as_str(),
+                &state.programdata,
+                &state.amm_config,
+            ];
+            read_only.extend(
+                state
+                    .reward_infos
+                    .iter()
+                    .filter(|reward| reward.initialized())
+                    .map(|reward| reward.token_mint.as_str()),
+            );
             (
                 writable,
-                vec![
-                    state.program_id.as_str(),
-                    &state.programdata,
-                    &state.amm_config,
-                ],
+                read_only,
                 [state.mint0_decimals, state.mint1_decimals],
                 state.token_program_code_sha256.as_str(),
                 (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp),
@@ -69,6 +77,13 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                 &state.programdata,
                 &state.whirlpools_config,
             ];
+            read_only.extend(
+                state
+                    .reward_infos
+                    .iter()
+                    .filter(|reward| reward.initialized())
+                    .map(|reward| reward.mint.as_str()),
+            );
             if let Some(token_2022) = &state.token_2022 {
                 read_only.extend([crate::spl_token_2022::PROGRAM, &token_2022.programdata]);
             }
@@ -169,9 +184,7 @@ pub(crate) fn blocked_pools<'a>(
         let id = entry.pool.pool_id.as_str();
         for &account in &entry.read_only {
             if let Some(&writer) = writers.get(&(entry.pool.chain_key.as_str(), account)) {
-                if writer != id {
-                    blocked.extend([writer, id]);
-                }
+                blocked.extend([writer, id]);
             }
         }
     }
