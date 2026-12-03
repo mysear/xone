@@ -49,21 +49,53 @@ pub fn evaluate_allocation_with_funds(
     evaluate_allocation_context(pools, routes, activation_cost, Some(funds))
 }
 fn validate_path_tokens(state: &BTreeMap<String, Pool>, path: &PathQuote) -> Result<()> {
-    if path.edges.is_empty() || path.tokens.len() != path.edges.len() + 1 {
+    validate_token_binding(&path.edges, &path.tokens, |id| state.get(id))
+}
+
+fn validate_token_binding<'a>(
+    edges: &[xone_routing::Edge],
+    tokens: &[String],
+    pool_for: impl Fn(&str) -> Option<&'a Pool>,
+) -> Result<()> {
+    if edges.is_empty() || tokens.len() != edges.len() + 1 {
         return Err(err("INVALID_ALLOCATION_PATH"));
     }
-    for (i, edge) in path.edges.iter().enumerate() {
-        let pool = state
-            .get(&edge.pool_id)
-            .ok_or_else(|| err("MISSING_POOL"))?;
+    for (i, edge) in edges.iter().enumerate() {
+        let pool = pool_for(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
         let from = edge.from_token.as_deref().unwrap_or(if edge.zero_for_one {
             &pool.token0
         } else {
             &pool.token1
         });
-        if path.tokens[i] != from || path.tokens[i + 1] != edge.to {
+        if tokens[i] != from || tokens[i + 1] != edge.to {
             return Err(err("ALLOCATION_PATH_TOKEN_MISMATCH"));
         }
+    }
+    Ok(())
+}
+
+fn validate_candidate_pair<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = (&'a [xone_routing::Edge], &'a [String])>,
+) -> Result<()> {
+    let mut by_id = BTreeMap::new();
+    let chain = pools.first().map(|pool| pool.chain_key.as_str());
+    for pool in pools {
+        if Some(pool.chain_key.as_str()) != chain {
+            return Err(err("CROSS_CHAIN_ROUTE"));
+        }
+        if by_id.insert(pool.pool_id.as_str(), pool).is_some() {
+            return Err(err("DUPLICATE_PHYSICAL_POOL"));
+        }
+    }
+    let mut pair = None;
+    for (edges, tokens) in paths {
+        validate_token_binding(edges, tokens, |id| by_id.get(id).copied())?;
+        let endpoints = (&tokens[0], &tokens[edges.len()]);
+        if pair.is_some_and(|previous| previous != endpoints) {
+            return Err(err("ALLOCATION_TOKEN_MISMATCH"));
+        }
+        pair = Some(endpoints);
     }
     Ok(())
 }

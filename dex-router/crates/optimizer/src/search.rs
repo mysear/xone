@@ -470,11 +470,6 @@ impl Solver<'_, '_, '_> {
             .map(|pool| (pool.pool_id.clone(), pool.clone()))
             .collect();
         let snapshot = xone_routing::ExactInSnapshot::new(&pools, self.execution.runtime.funds)?;
-        let valid_paths: Vec<_> = self
-            .paths
-            .iter()
-            .map(|path| super::validate_path_tokens(&pools, path).is_ok())
-            .collect();
         let width = self.limits.parts + 1;
         let solana = self
             .pools
@@ -528,15 +523,11 @@ impl Solver<'_, '_, '_> {
                                 }
                                 self.evaluations += 1;
                                 let amount = Amount::checked(input)?;
-                                let quote = if valid_paths[index] {
-                                    snapshot
-                                        .quote(&self.paths[index].edges, &amount)
-                                        .ok()
-                                        .filter(|output| output.0.bits() <= amount_bits)
-                                        .map(|output| output.0)
-                                } else {
-                                    None
-                                };
+                                let quote = snapshot
+                                    .quote(&self.paths[index].edges, &amount)
+                                    .ok()
+                                    .filter(|output| output.0.bits() <= amount_bits)
+                                    .map(|output| output.0);
                                 quotes.insert(key.clone(), quote);
                             }
                             let Some(output) = quotes.get(&key).and_then(|q| q.as_ref()) else {
@@ -895,6 +886,10 @@ fn optimize_inner<'a>(
     {
         return Err(err("EXACT_IN_DUPLICATE_CANDIDATE"));
     }
+    super::validate_candidate_pair(
+        pools,
+        paths.iter().map(|path| (path.edges.as_slice(), path.tokens.as_slice())),
+    )?;
     let limits = OptimizationLimits {
         parts: limits.distinct_parts(input),
         ..limits

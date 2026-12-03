@@ -812,6 +812,10 @@ fn optimize_inner<'a>(
     {
         return Err(err("EXACT_OUT_DUPLICATE_CANDIDATE"));
     }
+    super::validate_candidate_pair(
+        pools,
+        paths.iter().map(|path| (path.edges.as_slice(), path.tokens.as_slice())),
+    )?;
     let mut solver = Solver {
         pools,
         paths,
