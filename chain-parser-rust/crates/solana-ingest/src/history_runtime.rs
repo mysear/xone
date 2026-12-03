@@ -1999,6 +1999,7 @@ impl PublicSource {
             read.block.hash != hash
                 || read.block.parent_slot != edge.predecessor.0
                 || read.block.parent_hash != edge.predecessor.1
+                || matches!((edge.successor_height, read.height), (Some(a), Some(b)) if a != b)
         }) {
             return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
         }
@@ -2070,7 +2071,7 @@ impl PublicSource {
         if observed != expected.hash
             || previous != expected.parent_hash
             || expected.parent.is_some_and(|slot| slot != parent)
-            || expected.height.is_some_and(|height| facts.1 != Some(height))
+            || matches!((expected.height, facts.1), (Some(a), Some(b)) if a != b)
         {
             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
         }
