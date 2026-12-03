@@ -20,9 +20,15 @@ pub struct QuoteView {
     pub history_gaps: Vec<Gap>,
     pub protocol_views: BTreeMap<String, ProtocolQuoteView>,
     valid: Arc<AtomicBool>,
+    journal_conflict: Arc<AtomicBool>,
     applied_fact_digest: Option<String>,
 }
 impl QuoteView {
+    fn fence_journal_conflict(&self) {
+        self.journal_conflict.store(true, Ordering::Release);
+        self.valid.store(false, Ordering::Release);
+    }
+
     pub fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire)
     }
@@ -151,6 +157,11 @@ impl Replica {
         let previous = views.get(&s.reference.block.chain_key);
         if let Some(old) = previous {
             if old.reference.journal_seq == s.reference.journal_seq
+                && old.journal_conflict.load(Ordering::Acquire)
+            {
+                return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+            }
+            if old.reference.journal_seq == s.reference.journal_seq
                 && (old.reference != s.reference || old.pools != s.pools)
             {
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
@@ -216,6 +227,7 @@ impl Replica {
             source: s.source,
             history_gaps: s.history_gaps,
             valid,
+            journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: None,
         });
         if let Some(old) = previous {
@@ -310,7 +322,7 @@ impl Replica {
                 && (r.kind == "BLOCK_COMMIT" || r.kind == "REORG_COMMIT")
             {
                 if r.reference != old.reference || r.pools != old.pools {
-                    old.valid.store(false, Ordering::Release);
+                    old.fence_journal_conflict();
                     return Err(err("DUPLICATE_CONTENT_CONFLICT"));
                 }
                 if !old.is_valid() {
@@ -318,7 +330,7 @@ impl Replica {
                 }
                 if let Some(expected) = &old.applied_fact_digest {
                     if hash(&(&r.kind, &r.normalized_facts))? != *expected {
-                        old.valid.store(false, Ordering::Release);
+                        old.fence_journal_conflict();
                         return Err(err("DUPLICATE_CONTENT_CONFLICT"));
                     }
                 }
@@ -431,6 +443,7 @@ impl Replica {
             source: old.source.clone(),
             history_gaps: snapshot.history_gaps,
             valid,
+            journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: Some(applied_fact_digest),
         });
         reorgs.remove(&r.reference.block.chain_key);
