@@ -441,7 +441,12 @@ fn replay_exact_out(
             matches!(
                 (chain, edge.protocol.as_str()),
                 ("evm:1", "uniswap-v2" | "uniswap-v2-complete" | "uniswap-v3")
-                    | ("evm:56", "pancake-v2" | "pancake-v3")
+                    | (
+                        "evm:56",
+                        "pancake-v2" | "pancake-v3"
+                            | xone_domain::pancake_bsc_lm::PROFILE
+                            | xone_domain::pancake_lm::PROFILE
+                    )
                     | ("evm:137", "uniswap-v2" | "uniswap-v3")
                     | ("evm:42161", "sushiswap-v2" | "uniswap-v3")
                     | (
@@ -515,11 +520,14 @@ fn replay_exact_out(
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
             || solana_concentrated(&pool.protocol) && !launch_solana_estimate && !atomic_solana
+            || !launch_evm_estimate
+                && matches!(
+                    pool.protocol.as_str(),
+                    xone_domain::pancake_bsc_lm::PROFILE | xone_domain::pancake_lm::PROFILE
+                )
             || matches!(
                 pool.protocol.as_str(),
-                xone_domain::pancake_bsc_lm::PROFILE
-                    | xone_domain::pancake_lm::PROFILE
-                    | xone_domain::meteora::PROFILE
+                xone_domain::meteora::PROFILE
                     | xone_domain::meteora_token2022::PROFILE
                     | xone_domain::meteora::REWARDS_PROFILE
                     | xone_domain::meteora::BITMAP_PROFILE
