@@ -333,8 +333,8 @@ func (r *CatalogRuntime) Begin(ctx context.Context, anchor ingest.CatalogAnchor,
 	sort.SliceStable(blocks, func(i, j int) bool {
 		return blocks[i].Namespace == ingest.CatalogOnline && blocks[j].Namespace != ingest.CatalogOnline
 	})
-	historyCtx, historyCancel := context.WithTimeout(ctx, time.Duration(r.options.Config.TimeoutMS)*time.Millisecond/4)
-	defer historyCancel()
+	historyBudget := time.Duration(r.options.Config.TimeoutMS) * time.Millisecond / 4
+	var historyCtx context.Context
 	historyError := ""
 	for _, saved := range blocks {
 		if saved.Namespace != ingest.CatalogOnline && saved.Namespace != ingest.CatalogHistory {
@@ -347,6 +347,11 @@ func (r *CatalogRuntime) Begin(ctx context.Context, anchor ingest.CatalogAnchor,
 		if saved.Namespace == ingest.CatalogHistory {
 			if historyError != "" {
 				continue
+			}
+			if historyCtx == nil {
+				var cancel context.CancelFunc
+				historyCtx, cancel = context.WithTimeout(ctx, historyBudget)
+				defer cancel()
 			}
 			replayCtx = historyCtx
 		}
