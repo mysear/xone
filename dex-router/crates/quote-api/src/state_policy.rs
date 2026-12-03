@@ -298,7 +298,9 @@ impl Api {
                     }
                 }
             }
-            if !wait_for_fresh_state || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD")
+            if refresh_retried
+                || !wait_for_fresh_state
+                || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD")
             {
                 return result;
             }
@@ -311,8 +313,16 @@ impl Api {
                 }
                 let current = self.replica.view(chain)?;
                 if current.view_id != view.view_id {
-                    view = current;
-                    break;
+                    match self.check_view(&current) {
+                        Ok(()) => {
+                            refresh_retried = true;
+                            self.metrics.refresh_retries.fetch_add(1, Ordering::Relaxed);
+                            view = current;
+                            break;
+                        }
+                        Err(error) if error.0 == "STATE_TOO_OLD" => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 tokio::time::sleep_until((now + interval).min(deadline).into()).await;
             }
