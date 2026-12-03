@@ -103,6 +103,7 @@ type CatalogRuntime struct {
 	candidates              map[ingest.CatalogNamespace]map[string]ingest.FactoryCandidate
 	staged                  map[string]RuntimeCatalogEntry
 	client                  *rpc.Client
+	failedProvider          string
 	cancel                  context.CancelFunc
 	online, history         RuntimeCatalogSnapshot
 }
@@ -362,6 +363,7 @@ func (r *CatalogRuntime) begin(ctx context.Context, anchor ingest.CatalogAnchor,
 				candidates[ingest.CatalogHistory] = map[string]ingest.FactoryCandidate{}
 				continue
 			}
+			r.noteProviderFailure(revision, client, e)
 			return e
 		}
 		for _, c := range found {
@@ -411,9 +413,13 @@ func (r *CatalogRuntime) discover(ctx context.Context, namespace ingest.CatalogN
 	}
 	r.mu.Lock()
 	d := r.discovery
+	client := r.client
 	r.mu.Unlock()
 	candidates, err := d.Discover(ctx, b)
 	if err != nil {
+		if namespace == ingest.CatalogOnline {
+			r.noteProviderFailure(revision, client, err)
+		}
 		return nil, err
 	}
 	if len(candidates) == 0 {
@@ -491,6 +497,7 @@ func (r *CatalogRuntime) admit(ctx context.Context, namespace ingest.CatalogName
 	}
 	r.mu.Lock()
 	d := r.discovery
+	client := r.client
 	anchor := r.anchor
 	for _, c := range candidates {
 		if got, ok := r.candidates[namespace][c.ID]; !ok || got != c {
@@ -504,6 +511,9 @@ func (r *CatalogRuntime) admit(ctx context.Context, namespace ingest.CatalogName
 	}
 	err := d.Admit(ctx, namespace, anchor, candidates)
 	if err != nil {
+		if namespace == ingest.CatalogOnline {
+			r.noteProviderFailure(revision, client, err)
+		}
 		r.failAdmission(revision, namespace)
 		return err
 	}
@@ -824,6 +834,18 @@ func catalogCodeDigest(code string) (string, error) {
 // Replay and admission then use only the selected provider.
 func (r *CatalogRuntime) selectAnchorClient(ctx context.Context, anchor ingest.CatalogAnchor) (*rpc.Client, error) {
 	clients := r.options.Providers.QualifiedClients(anchor)
+	r.mu.Lock()
+	failed := r.failedProvider
+	r.mu.Unlock()
+	if failed != "" {
+		for i, client := range clients {
+			if client.Providers()[0].ID == failed {
+				copy(clients[i:], clients[i+1:])
+				clients[len(clients)-1] = client
+				break
+			}
+		}
+	}
 	deadline, _ := ctx.Deadline() // Catalog operations always supply a deadline.
 	last := error(ErrProviderGate)
 	for i, client := range clients {
@@ -842,6 +864,20 @@ func (r *CatalogRuntime) selectAnchorClient(ctx context.Context, anchor ingest.C
 		last = err
 	}
 	return nil, last
+}
+
+func (r *CatalogRuntime) noteProviderFailure(revision uint64, client *rpc.Client, err error) {
+	if client == nil {
+		return
+	}
+	switch rpc.Classify(err) {
+	case rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.BudgetExceeded, rpc.AccessDenied:
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.revision == revision && !r.closed {
+			r.failedProvider = client.Providers()[0].ID
+		}
+	}
 }
 
 // verifyAnchor checks exact HTTP header identity and method-specific selector
