@@ -26,6 +26,9 @@ enum Fields {
     TokenBalances,
     TokenBalance,
     TokenAmount,
+    LogMessages,
+    LogMessage,
+    ReturnData,
     Shape,
     Full,
     Complete,
@@ -91,6 +94,12 @@ impl Visitor<'_> for Key {
             (Meta, "preTokenBalances") => ("preTokenBalances", TokenBalances),
             (Meta, "postTokenBalances") => ("postTokenBalances", TokenBalances),
             (Meta, "innerInstructions") => ("innerInstructions", InnerInstructionGroups),
+            (Meta, "logMessages") => ("logMessages", LogMessages),
+            (Meta, "returnData") => ("returnData", ReturnData),
+            (Meta, "computeUnitsConsumed") => ("computeUnitsConsumed", Full),
+            (Meta, "costUnits") => ("costUnits", Full),
+            (ReturnData, "programId") => ("programId", Full),
+            (ReturnData, "data") => ("data", Full),
             (InnerInstructionGroup, "index") => ("index", Full),
             (InnerInstructionGroup, "instructions") => ("instructions", Instructions),
             (TokenBalance, "accountIndex") => ("accountIndex", Full),
@@ -171,6 +180,18 @@ impl<'de> Visitor<'de> for Fields {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        if matches!(self, Self::LogMessages) {
+            // Keep the shape needed for validation without retaining log text.
+            let mut strings_only = true;
+            while let Some(value) = seq.next_element_seed(Self::LogMessage)? {
+                strings_only &= value == true;
+            }
+            return Ok(if strings_only {
+                Value::Array(Vec::new())
+            } else {
+                Value::Bool(false)
+            });
+        }
         let element = match self {
             Self::Complete => Some(Self::Complete),
             Self::Transactions => Some(Self::Transaction),
@@ -222,6 +243,9 @@ impl<'de> Visitor<'de> for Fields {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        if matches!(self, Self::LogMessage) {
+            return Ok(Value::Bool(true));
+        }
         if matches!(self, Self::Complete) {
             return Ok(value.into());
         }

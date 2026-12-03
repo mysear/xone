@@ -6,6 +6,7 @@ use crate::{
     rpc::{build_client, provider_deadline},
     store::Store,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -231,7 +232,8 @@ mod transaction_version_tests {
                 "signatures": [signature],
             },
             "meta": {"err": null, "fee": 5000, "preBalances": [6000], "postBalances": [1000],
-                     "logMessages": ["keep the exact raw receipt"]},
+                     "logMessages": ["keep the exact raw receipt"], "returnData": null,
+                     "computeUnitsConsumed": 100, "costUnits": 200},
         });
         for (path, bad) in [
             ("/version", json!(2)),
@@ -251,6 +253,11 @@ mod transaction_version_tests {
             ("/meta", Value::Null),
             ("/meta/fee", json!("5000")),
             ("/meta/postBalances", json!([])),
+            ("/meta/logMessages", json!([1])),
+            ("/meta/returnData", json!({"programId": bs58::encode([1u8; 32]).into_string(),
+                                       "data": ["*", "base64"]})),
+            ("/meta/computeUnitsConsumed", json!(-1)),
+            ("/meta/costUnits", json!("200")),
         ] {
             let mut bad_tx = tx.clone();
             *bad_tx.pointer_mut(path).unwrap() = bad;
@@ -336,7 +343,26 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
     if tx.iter().any(|t| !valid_transaction_balances(t)) {
         return Err(err("HISTORY_TRANSACTION_BALANCES"));
     }
+    if tx.iter().any(|t| !valid_execution_metadata(&t["meta"])) {
+        return Err(err("HISTORY_TRANSACTION_EXECUTION_METADATA"));
+    }
     Ok(tx)
+}
+
+fn valid_execution_metadata(meta: &Value) -> bool {
+    let logs = &meta["logMessages"];
+    let returned = &meta["returnData"];
+    (logs.is_null() || logs.as_array().is_some_and(|lines| lines.iter().all(Value::is_string)))
+        && ["computeUnitsConsumed", "costUnits"]
+            .iter()
+            .all(|field| meta[*field].is_null() || meta[*field].is_u64())
+        && (returned.is_null()
+            || (returned["programId"].as_str().is_some_and(hash32)
+                && returned["data"].as_array().is_some_and(|data| {
+                    matches!(data.as_slice(), [encoded, encoding]
+                        if encoding == "base64"
+                            && encoded.as_str().is_some_and(|data| STANDARD.decode(data).is_ok()))
+                })))
 }
 
 fn transaction_account_counts(transaction: &Value) -> (usize, usize) {

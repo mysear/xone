@@ -185,6 +185,9 @@ During collection, the worker reads the block identities from both views and
 requires them to agree. During blocking verification of compact pages, the
 normal JSON decoder walks the full receipt and retains the block identity,
 transaction version, required metadata and ordered signatures for comparison.
+Both page verification modes validate the shape of optional program logs,
+return data, and compute and cost units. Compact verification preserves log
+text in the raw receipt and checks its shape without retaining a second copy.
 Expanded facts use the complete decoded transactions for comparison. New
 pages store the identities under
 `produced` and the transaction arrays and metadata in the Base64 `raw` receipt
