@@ -249,8 +249,8 @@ fn select_flow(
     preferred_flow(replay(0, &mut changed), adjusted, exact_out)
 }
 
-// Reprice the entire graph after transferring one atom between incident
-// arcs. All other nodes retain their incumbent proportions as amounts change.
+// Reprice the entire graph after transferring amounts between incident arcs.
+// Other nodes retain their incumbent proportions as amounts change.
 fn refine_flow(
     graph: &Graph<'_>,
     incumbent: SharedFlowQuote,
@@ -276,7 +276,7 @@ fn refine_flow(
 
     let atom = BigUint::from(1u8);
     let mut best = Some(incumbent);
-    let mut remaining = MAX_REPLAYS;
+    let mut pairs = Vec::new();
     for token in &graph.order {
         let node = &graph.nodes[token];
         let indexes = if exact_out {
@@ -289,16 +289,28 @@ fn refine_flow(
                 continue;
             }
             for &receiver in indexes.iter().filter(|&&index| index != donor) {
-                if remaining == 0 || !can_continue() {
-                    return best;
-                }
-                remaining -= 1;
-                weights[donor] -= &atom;
-                weights[receiver] += &atom;
-                best = preferred_flow(best, replay(&weights), exact_out);
-                weights[donor] += &atom;
-                weights[receiver] -= &atom;
+                pairs.push((donor, receiver));
             }
+        }
+    }
+    let mut attempted = BTreeSet::new();
+    // Visit all split sites at each scale before spending budget on the
+    // next scale. Leave every admitted arc with a positive weight.
+    for divisor in [None, Some(2u8), Some(8), Some(1)] {
+        for &(donor, receiver) in &pairs {
+            if attempted.len() >= MAX_REPLAYS || !can_continue() {
+                return best;
+            }
+            let transferable = &weights[donor] - &atom;
+            let delta = divisor.map_or_else(|| atom.clone(), |d| transferable / d);
+            if delta.is_zero() || !attempted.insert((donor, receiver, delta.clone())) {
+                continue;
+            }
+            weights[donor] -= &delta;
+            weights[receiver] += &delta;
+            best = preferred_flow(best, replay(&weights), exact_out);
+            weights[donor] += &delta;
+            weights[receiver] -= &delta;
         }
     }
     best
