@@ -9,6 +9,8 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+
+	"xone/chain-parser-go/internal/provenance"
 )
 
 func (header ChainHeaderCommitment) needsEthereumFeeParent() bool {
@@ -53,5 +55,5 @@ func verifyEthereumParentBaseFee(parent, child *types.Header) error {
 	if err := eip1559.VerifyEIP1559Header(config, parent, child); err != nil {
 		return fmt.Errorf("ETH_HEADER_FEE_TRANSITION: %w", err)
 	}
-	return nil
+	return provenance.VerifyMainnetBlobGasTransition(parent, child)
 }
