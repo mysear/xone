@@ -268,6 +268,7 @@ fn calculate_inner(
             )?;
             let response = json!({
                 "kind": "EXACT_IN", "protocolViewIds": bindings, "sellAmount": sell,
+                "sellToken": endpoints.0, "buyToken": endpoints.1,
                 "consumedIn": allocation.sell_amount, "grossBuyAmount": allocation.gross_buy_amount,
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
@@ -390,7 +391,9 @@ fn calculate_inner(
             )?;
             let response = json!({
                 "kind": "EXACT_OUT", "protocolViewIds": bindings, "buyAmount": buy,
+                "sellToken": endpoints.0, "buyToken": endpoints.1,
                 "requiredSellAmount": allocation.required_input, "grossBuyAmount": allocation.gross_output(),
+                "inputBudget": allocation.input_budget, "maxSellAmount": max_sell, "refund": "0",
                 "minBuyAmount": allocation.target_output,
                 "outputSurplus": Amount(&allocation.gross_output().0 - &allocation.target_output.0),
                 "intermediateSurplus": allocation.intermediate_surplus()?,
