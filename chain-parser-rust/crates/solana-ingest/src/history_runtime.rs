@@ -1907,15 +1907,22 @@ impl PublicSource {
     }
 
     async fn retention_floor(self, c: &HistoryClaim) -> Result<u64> {
-        self.head_receipts(c).await?;
-        let floor = self
-            .call("getFirstAvailableBlock", json!([]))
-            .await?
+        // Let the floor request overlap the anchor reads, but interpret its
+        // result only after checking the source's chain and finalized head.
+        let (head, floor) = tokio::join!(
+            self.head_receipts(c),
+            self.call("getFirstAvailableBlock", json!([]))
+        );
+        let (_, head_parent) = head?;
+        let floor = floor?
             .as_u64()
-            .filter(|slot| c.from < *slot && *slot < c.head.slot)
+            .filter(|slot| c.from < *slot && *slot <= head_parent)
             .ok_or_else(|| err("HISTORY_RETENTION_UNKNOWN"))?;
         let block = value(&self.header_receipt(floor).await?)?;
-        header(floor, &block, xone_observability::now_ms())?;
+        let (hash, _, _) = header(floor, &block, xone_observability::now_ms())?;
+        if floor == head_parent && hash != c.head.parent_hash {
+            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
+        }
         Ok(floor)
     }
 
