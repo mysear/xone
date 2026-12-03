@@ -347,6 +347,15 @@ fn prioritize_split_capacity<T>(
     }
 }
 
+fn balanced_split_probes<'a>(
+    partial: &'a [Amount],
+    total: &Amount,
+) -> impl Iterator<Item = &'a Amount> {
+    let half = &total.0 / 2u32;
+    let pivot = partial.partition_point(|amount| amount.0 <= half);
+    partial[..pivot].iter().rev().chain(&partial[pivot..])
+}
+
 struct PathPrefix {
     tokens: Vec<String>,
     edges: Vec<Edge>,
@@ -1002,6 +1011,7 @@ fn search_candidates_inner(
             probes.push(amount);
         }
     }
+    let balanced = balanced_split_probes(&probes[1..], input).collect::<Vec<_>>();
     let mut pool_limit_hit = false;
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
         if !execution.can_continue()? {
@@ -1078,7 +1088,12 @@ fn search_candidates_inner(
                 if e.to == buy {
                     let mut candidate = None;
                     let mut rate: Option<(Amount, Amount)> = None;
-                    for amount in &probes {
+                    for probe_index in 0..probes.len() {
+                        let amount = if probe_index == 0 || candidate.is_some() {
+                            &probes[probe_index]
+                        } else {
+                            balanced[probe_index - 1]
+                        };
                         if !execution.can_continue()? {
                             exhausted = true;
                             break;

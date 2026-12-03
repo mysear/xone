@@ -876,6 +876,9 @@ fn search_candidates_inner(
     }
     let probe = Amount((&output.0 / budget.split_parts).max(num_bigint::BigUint::one()));
     let mut interior_targets = Vec::new();
+    if &probe < output {
+        interior_targets.push(probe.clone());
+    }
     let mut previous = probe.clone();
     for part in 2..budget.split_parts {
         let target = Amount(&output.0 * part / budget.split_parts);
@@ -884,6 +887,8 @@ fn search_candidates_inner(
             interior_targets.push(target);
         }
     }
+    let balanced_targets =
+        crate::balanced_split_probes(&interior_targets, output).collect::<Vec<_>>();
     let chain = Some(graph.chain_key.as_str());
     let probe_path = |edges: &[Edge], amount: &Amount| {
         replay_exact_out(&state, chain, &excluded, edges, amount, funds)
@@ -975,36 +980,36 @@ fn search_candidates_inner(
                 evaluations += 1;
                 let full = probe_path(&next_edges, output);
                 let stop_after_full = from == sell && cutoff_reached(full.as_ref(), &probed_output);
-                let split = if &probe == output || stop_after_full {
-                    None
-                } else if evaluations >= budget.max_expansions || !execution.can_continue()? {
-                    // Keep the completed full-order probe before yielding.
-                    exhausted = true;
-                    None
-                } else {
-                    evaluations += 1;
-                    probe_path(&next_edges, &probe)
-                };
-                let mut proposed = full
-                    .iter()
-                    .chain(split.iter())
-                    .min_by(|a, b| compare_input_rates(a, b))
-                    .cloned();
-                // A small target can round to zero while the complete order
-                // exceeds liquidity. Try distinct interior split targets.
-                if proposed.is_none() && !exhausted {
-                    for target in &interior_targets {
+                let mut proposed = full.clone();
+                if !stop_after_full {
+                    let full_is_usable = full.as_ref().is_some_and(|path| {
+                        from != sell
+                            || refinement.is_none_or(|(_, max_input)| &path.amount_in <= max_input)
+                    });
+                    let mut small = interior_targets.first();
+                    let mut balanced = balanced_targets.iter().copied();
+                    while let Some(target) = if full_is_usable {
+                        small.take()
+                    } else {
+                        balanced.next()
+                    } {
                         if evaluations >= budget.max_expansions || !execution.can_continue()? {
                             exhausted = true;
-                            break 'search;
+                            break;
                         }
                         if cutoff_reached(fallback.as_ref(), &probed_output) {
                             refinement_deadline_hit = true;
                             break 'search;
                         }
                         evaluations += 1;
-                        proposed = probe_path(&next_edges, target);
-                        if proposed.is_some() {
+                        if let Some(partial) = probe_path(&next_edges, target) {
+                            if !full_is_usable
+                                || proposed.as_ref().is_none_or(|best| {
+                                    compare_input_rates(&partial, best).is_lt()
+                                })
+                            {
+                                proposed = Some(partial);
+                            }
                             break;
                         }
                     }
