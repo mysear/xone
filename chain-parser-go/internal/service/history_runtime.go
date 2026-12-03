@@ -264,7 +264,7 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	if e == nil {
 		r.mu.Lock()
 		e = ctx.Err()
-		if e == nil && !r.closed && !r.paused {
+		if e == nil && !r.closed && !r.paused && !r.scopePending {
 			e = r.sink.Complete(ctx, claim, facts, candidates, rawGroups...)
 			if e == nil {
 				r.completedBlocks++
@@ -347,6 +347,10 @@ func (r *HistoryRuntime) setRawRecoveryError(code string) {
 }
 func (r *HistoryRuntime) Pause(paused bool) {
 	r.mu.Lock()
+	if r.paused != paused {
+		r.lastScopeCompletion = time.Time{}
+		r.completionInterval = 0
+	}
 	r.paused = paused
 	if paused && r.stepCancel != nil {
 		r.stepCancel()
@@ -382,12 +386,12 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 		st.Queue.Complete = false
 		st.Queue.Covered = nil
 	}
-	if e == nil && !st.Queue.ScopeStale {
+	if e == nil && !st.Queue.ScopeStale && st.Enabled && !st.Paused && !st.Closed {
 		if st.Queue.Complete {
 			done := 0.0
 			st.RepairETASeconds = &done
-		} else if st.Enabled && !st.Paused && !st.Closed && st.LastError == "" &&
-			interval > 0 && time.Since(lastScopeCompletion) <= historyCompletionSampleMaxAge {
+		} else if st.LastError == "" && interval > 0 &&
+			time.Since(lastScopeCompletion) <= historyCompletionSampleMaxAge {
 			eta := float64(st.Queue.BacklogBlocks) * interval.Seconds()
 			st.RepairETASeconds = &eta
 		}
