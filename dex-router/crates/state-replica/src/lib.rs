@@ -185,7 +185,10 @@ impl Replica {
             }
             return Err(err("NO_QUOTE_CAPABLE_SCOPE"));
         }
-        let graph_version = previous.map_or(1, |old| old.graph_version + 1);
+        let graph_version = previous
+            .map_or(0, |old| old.graph_version)
+            .checked_add(1)
+            .ok_or_else(|| err("GRAPH_VERSION_OVERFLOW"))?;
         let view_id = hash(&s.reference)?;
         let valid = Arc::new(AtomicBool::new(true));
         let protocol_views = protocol_view::partition(
@@ -275,7 +278,12 @@ impl Replica {
                 return Ok(());
             }
             if r.kind != "REORG_COMMIT"
-                || r.reference.journal_seq != begin.reference.journal_seq + 1
+                || r.reference.journal_seq
+                    != begin
+                        .reference
+                        .journal_seq
+                        .checked_add(1)
+                        .ok_or_else(|| err("SEQUENCE_OVERFLOW"))?
                 || r.reference.canonical_epoch != begin.reference.canonical_epoch
                 || r.reference.writer_epoch != begin.reference.writer_epoch
                 || r.reference.online_generation != begin.reference.online_generation
@@ -302,7 +310,13 @@ impl Replica {
                     Err(err("REANCHOR_REQUIRED"))
                 };
             }
-            if r.reference.journal_seq != old.reference.journal_seq + 1 {
+            if r.reference.journal_seq
+                != old
+                    .reference
+                    .journal_seq
+                    .checked_add(1)
+                    .ok_or_else(|| err("SEQUENCE_OVERFLOW"))?
+            {
                 return Err(err("JOURNAL_SEQUENCE_GAP"));
             }
             if r.reference.online_generation != old.reference.online_generation {
@@ -381,7 +395,10 @@ impl Replica {
             old.valid.clone()
         };
         let view_id = hash(&r.reference)?;
-        let graph_version = old.graph_version + u64::from(changed);
+        let graph_version = old
+            .graph_version
+            .checked_add(u64::from(changed))
+            .ok_or_else(|| err("GRAPH_VERSION_OVERFLOW"))?;
         let protocol_views = protocol_view::partition(
             &r.pools,
             &graph,
