@@ -5,6 +5,7 @@ use crate::{
     reserve_curve_bound::Quantity,
     search::{
         independent_paths, off_grid_proposals, on_grid, proposal_count, MAX_INDEPENDENT_GRID_PARTS,
+        MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
     MAX_SPLITS, REFINEMENT_CUTOFF,
@@ -939,7 +940,10 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if off_grid.len() == 0 && solver.supports_independent_grid() {
+        if off_grid.len() == 0
+            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
+            && solver.supports_independent_grid()
+        {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());

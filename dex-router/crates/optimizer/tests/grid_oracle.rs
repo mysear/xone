@@ -609,7 +609,7 @@ fn split_size_ranking_keeps_a_small_pool_that_full_order_ranking_discards() {
 }
 
 #[test]
-fn unfinished_capacity_search_does_not_claim_that_no_allocation_exists() {
+fn one_evaluation_can_verify_a_balanced_split_of_partial_routes() {
     let first: Pool =
         serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
     let mut second = first.clone();
@@ -631,7 +631,7 @@ fn unfinished_capacity_search_does_not_claim_that_no_allocation_exists() {
     )
     .unwrap()
     .candidates;
-    let error = optimize_with_limits(
+    let limited = optimize_with_limits(
         &pools,
         &paths,
         &input,
@@ -646,9 +646,11 @@ fn unfinished_capacity_search_does_not_claim_that_no_allocation_exists() {
             funds: None,
         },
     )
-    .err()
     .unwrap();
-    assert_eq!(error.0, "BUDGET_EXHAUSTED");
+    assert_eq!(limited.evaluations, 1);
+    assert_eq!(limited.allocation.routes.len(), 2);
+    assert_eq!(limited.allocation.sell_amount, input);
+    assert!(limited.budget_exhausted && !limited.grid_exhaustive);
     let complete = optimize_with_limits(
         &pools,
         &paths,

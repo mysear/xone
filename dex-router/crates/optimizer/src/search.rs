@@ -16,6 +16,8 @@ use xone_routing::{Edge, PathQuote};
 
 pub const MAX_SPLITS: usize = 8;
 pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
+// A grid split needs at least two shard probes and one complete replay.
+pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
 fn isolated_pool_accounting(pool: &Pool) -> bool {
     let family = xone_domain::protocols::protocol(&pool.protocol).map(|profile| profile.family);
@@ -993,7 +995,10 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if off_grid.len() == 0 && solver.supports_independent_grid() {
+        if off_grid.len() == 0
+            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
+            && solver.supports_independent_grid()
+        {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());
