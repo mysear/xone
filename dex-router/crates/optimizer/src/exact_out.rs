@@ -988,9 +988,9 @@ fn optimize_inner<'a>(
             }
         }
         grid_exhaustive = !seed_limited && !solver.exhausted;
-        if off_grid.len() != 0 && !solver.exhausted {
-            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        }
+        // The grid's probe allowance can end before the request's allowance.
+        // Pending splits can still use any remaining evaluations and steps.
+        solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         Ok(())
     });
     let (refinement_deadline_hit, work_exhausted) = solver
