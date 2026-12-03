@@ -8,7 +8,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V3";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V4";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -409,31 +409,32 @@ fn replay_exact_out(
                     | xone_domain::slipstream_context::PROFILE
             )
         });
-    let mixed_v3_estimate = if let (None, Some(chain), [first, last]) = (funds, chain, edges) {
+    let launch_evm_estimate = funds.is_none() && chain.is_some_and(|chain| {
         use xone_protocol_math::aerodrome::{
             STABLE_PROFILE, VELODROME_STABLE_PROFILE, VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE,
         };
-        let (other, v3) = match first.protocol.as_str() {
-            "uniswap-v3" | "pancake-v3" => (&last.protocol, &first.protocol),
-            _ => (&first.protocol, &last.protocol),
-        };
-        matches!(
-            (chain, other.as_str(), v3.as_str()),
-            ("evm:1", "uniswap-v2", "uniswap-v3")
-                | ("evm:56", "pancake-v2", "pancake-v3")
-                | ("evm:137", "uniswap-v2", "uniswap-v3")
-                | ("evm:42161", "sushiswap-v2", "uniswap-v3")
-                | ("evm:8453", VOLATILE_PROFILE | STABLE_PROFILE, "uniswap-v3")
-                | (
-                    "evm:10",
-                    VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE,
-                    "uniswap-v3"
-                )
-                | ("evm:43114", xone_domain::lfj::PROFILE, "uniswap-v3")
-        )
-    } else {
-        false
-    };
+        // Wallet-free estimates replay each pool against the same snapshot.
+        // Funding-specific execution templates still enforce their own path rules.
+        edges.iter().all(|edge| {
+            matches!(
+                (chain, edge.protocol.as_str()),
+                ("evm:1", "uniswap-v2" | "uniswap-v2-complete" | "uniswap-v3")
+                    | ("evm:56", "pancake-v2" | "pancake-v3")
+                    | ("evm:137", "uniswap-v2" | "uniswap-v3")
+                    | ("evm:42161", "sushiswap-v2" | "uniswap-v3")
+                    | (
+                        "evm:8453",
+                        VOLATILE_PROFILE | STABLE_PROFILE | "uniswap-v3"
+                            | xone_domain::slipstream_context::PROFILE
+                    )
+                    | (
+                        "evm:10",
+                        VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE | "uniswap-v3"
+                    )
+                    | ("evm:43114", xone_domain::lfj::PROFILE | "uniswap-v3")
+            )
+        })
+    });
     let solana_concentrated = |protocol: &str| {
         xone_protocol_math::orca::supports_profile(protocol)
             || xone_protocol_math::raydium_clmm::supports_profile(protocol)
@@ -519,8 +520,10 @@ fn replay_exact_out(
             || xone_domain::raydium::adapter(&pool.protocol).is_some()
                 && !mixed_solana_estimate
                 && !atomic_solana
-            || pool.protocol == xone_domain::slipstream_context::PROFILE && !aerodrome_estimate
-            || pool.protocol == xone_domain::lfj::PROFILE && !mixed_v3_estimate)
+            || pool.protocol == xone_domain::slipstream_context::PROFILE
+                && !aerodrome_estimate
+                && !launch_evm_estimate
+            || pool.protocol == xone_domain::lfj::PROFILE && !launch_evm_estimate)
             && edges.len() != 1
         {
             return Err(err(if single_pool_evm {
@@ -560,7 +563,7 @@ fn replay_exact_out(
             }
         }
         if xone_protocol_math::v3::supports_exact_out(&pool.protocol)
-            && !mixed_v3_estimate
+            && !launch_evm_estimate
             && edges.iter().any(|e| e.protocol != pool.protocol)
         {
             return Err(err("EXACT_OUT_V3_PATH_FAMILY_UNSUPPORTED"));
@@ -629,7 +632,7 @@ fn replay_exact_out(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if factory.is_some_and(|f| f != current) {
-            if !aerodrome_estimate && !mixed_v3_estimate && !mixed_solana_estimate && !atomic_solana
+            if !aerodrome_estimate && !launch_evm_estimate && !mixed_solana_estimate && !atomic_solana
             {
                 return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
             }

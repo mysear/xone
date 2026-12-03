@@ -26,6 +26,8 @@ Raydium CPMM 已接入独立的 `raydium-cpmm-legacy` 报价配置，源码基�
 
 EVM 动态池联验与 Solana 同 Bank 联验报告新增逐块报价覆盖清单，记录实际参与报价的池、协议、兑换方向、ExactIn 或 ExactOut 和跳数，并关联到相应的原始报价。`quote_window_coverage.py` 可读入多个联验报告，按八条首发链及 16 个组合汇总观察结果。`launch_quote_windows.py` 串行运行七条 EVM 链的公开窗口和 Solana 同 Bank 联验，分别保存日志、证据及运行结果。新增链路及覆盖清单待统一运行验证。
 
+首批 EVM 协议的免地址 ExactOut 已接入按链限定的多跳组合。候选可超过两跳，继续遵循请求跳数上限、物理池唯一性、代币连续性及整数结算复算。显式结算地址的路径仍按相应执行配置准入。路由包已通过编译检查，多跳原始报价差分待统一运行。
+
 按[八条首发链配置](integration/config/chain-targets.json)中的 `planned_protocols` 统计，共 16 个链与协议组合。七条 EVM 链的 13 个组合各有代表性固定块样本，统一入口从九次区块归档回放验证 14 个池报价。Solana 的三个组合已有公开账户快照、原程序本地回放及限定解析和报价测试，真实历史 Bank 复验仍有 3 个组合待完成。[EVM 固定块复验](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [Solana 原生状态复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
 | 范围 | 已有证据 | 还差 |
