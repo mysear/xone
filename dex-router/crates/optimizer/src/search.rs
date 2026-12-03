@@ -840,8 +840,10 @@ fn optimize_inner<'a>(
         }
         Ok(())
     });
-    let refinement_deadline_hit = solver.execution.finish(refinement)?;
-    solver.exhausted |= refinement_deadline_hit;
+    let (refinement_deadline_hit, traversal_exhausted) = solver
+        .execution
+        .finish_allocation(refinement, solver.best.is_some())?;
+    solver.exhausted |= refinement_deadline_hit || traversal_exhausted;
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
