@@ -865,7 +865,7 @@ fn optimize_inner<'a>(
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,
-        paths.iter().any(is_fundable_full_probe),
+        paths.iter().filter(|path| is_fundable_full_probe(path)).count(),
     );
     let seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();

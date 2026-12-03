@@ -113,16 +113,34 @@ impl OptimizationLimits {
         self,
         path_count: usize,
         splits: usize,
-        has_full_probe: bool,
+        full_probes: usize,
     ) -> usize {
-        if splits > 1 && path_count > 1 && !has_full_probe {
-            // With only partial probes, leave room to price multiple legs and
-            // replay a split even if there is enough budget to seed every path.
-            path_count.min(self.max_evaluations / 2)
+        if splits > 1 && full_probes < path_count {
+            // Whole-order replays of partial routes can crowd out the splits
+            // they were discovered for. Keep a seed when a full probe exists.
+            path_count.min((self.max_evaluations / 2).max(usize::from(full_probes > 0)))
         } else {
             path_count
         }
     }
+}
+
+#[test]
+fn mixed_full_and_partial_candidates_leave_split_budget() {
+    let limits = OptimizationLimits {
+        parts: 4,
+        max_splits: 2,
+        max_evaluations: 5,
+    };
+    assert_eq!(limits.single_route_seed_limit(5, 2, 1), 2);
+    assert_eq!(limits.single_route_seed_limit(5, 2, 5), 5);
+
+    let one = OptimizationLimits {
+        max_evaluations: 1,
+        ..limits
+    };
+    assert_eq!(one.single_route_seed_limit(5, 2, 1), 1);
+    assert_eq!(one.single_route_seed_limit(5, 2, 0), 0);
 }
 
 pub(super) fn on_grid<'a>(
@@ -923,7 +941,7 @@ fn optimize_inner<'a>(
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,
-        paths.iter().any(|path| path.amount_in == *input),
+        paths.iter().filter(|path| path.amount_in == *input).count(),
     );
     let seed_limited = seed_limit < paths.len();
     let seeded = solver.seed_single_routes(seed_limit);
