@@ -542,6 +542,13 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                     and estimate.get('chainKey') == request.get('chainKey')
                     for estimate, request in zip(estimates, request_rows)),
             'historical-router-replay-estimates')
+    if 'quote_timeout_ms' in result:
+        timeout_ms = result['quote_timeout_ms']
+        require(type(timeout_ms) is int and timeout_ms > 0
+                and all(isinstance(estimate.get('quality'), dict)
+                        and estimate['quality'].get('quoteTimeoutMs') == timeout_ms
+                        for estimate in estimates),
+                'historical-router-replay-timeout-binding')
     return result
 
 
