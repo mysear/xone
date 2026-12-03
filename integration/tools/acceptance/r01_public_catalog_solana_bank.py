@@ -593,6 +593,17 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             label = 'historical-router-replay-route-amounts'
             require(isinstance(routes, list) and routes
                     and all(isinstance(route, dict) for route in routes), label)
+            for route in routes:
+                path = route.get('path') if exact_in else route
+                require(isinstance(path, dict), 'historical-router-replay-route-path')
+                tokens, edges = path.get('tokens'), path.get('edges')
+                require(isinstance(tokens, list) and isinstance(edges, list) and edges
+                        and len(tokens) == len(edges) + 1
+                        and tokens[0] == request.get('sellToken')
+                        and tokens[-1] == request.get('buyToken')
+                        and all(isinstance(edge, dict) and edge.get('to') == token
+                                for edge, token in zip(edges, tokens[1:])),
+                        'historical-router-replay-route-path')
             for route_field, total_field in (('amount_in', input_field),
                                              ('amount_out', 'grossBuyAmount')):
                 amounts = [route.get(route_field) for route in routes]
