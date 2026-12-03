@@ -428,6 +428,9 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 		if fixed != nil && block != *fixed {
 			return ingest.ErrFactoryStale
 		}
+		if old.Block.ChainKey == block.ChainKey && old.Block.Hash == block.Hash && old.Block != block {
+			return errors.New("BASELINE_BLOCK_METADATA_CONFLICT")
+		}
 		if beaconView != nil {
 			if err := beaconView.check(block); err != nil {
 				return err
@@ -463,6 +466,9 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 					}
 					if e = a.ConfirmBlock(ctx, anchor); e != nil {
 						return e
+					}
+					if anchor.Hash == previous.Block.Hash && anchor != previous.Block {
+						return errors.New("BASELINE_BLOCK_METADATA_CONFLICT")
 					}
 					fork = anchor.Hash != previous.Block.Hash
 				}
