@@ -774,16 +774,19 @@ fn optimize_inner<'a>(
         scorer,
     };
     let splits = limits.max_splits;
+    let is_fundable_full_probe = |path: &ExactOutPathQuote| {
+        path.output_target() == output && &path.amount_in <= max_input
+    };
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,
-        paths.iter().any(|path| path.output_target() == output),
+        paths.iter().any(is_fundable_full_probe),
     );
     let seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();
     seeds.sort_by(|a, b| {
-        (b.output_target() == output)
-            .cmp(&(a.output_target() == output))
+        is_fundable_full_probe(b)
+            .cmp(&is_fundable_full_probe(a))
             .then_with(|| compare_input_rates(a, b))
     });
     let seeded = (|| {
