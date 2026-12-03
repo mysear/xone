@@ -984,6 +984,14 @@ fn optimize_inner<'a>(
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())
+    }).and_then(|()| {
+        if seed_limited && splits > 1 && !solver.exhausted
+            && solver.execution.refinement_until.is_some() && solver.evaluations < limits.max_evaluations
+        {
+            off_grid = solver.off_grid_candidates()?.into_iter();
+            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        }
+        Ok(())
     });
     let (refinement_deadline_hit, work_exhausted) = solver
         .execution
