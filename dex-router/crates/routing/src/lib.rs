@@ -326,7 +326,7 @@ struct PathPrefix {
     edges: Vec<Edge>,
 }
 
-fn compare_output_rates(
+pub fn compare_output_rates(
     (out_a, in_a): (&Amount, &Amount),
     (out_b, in_b): (&Amount, &Amount),
 ) -> std::cmp::Ordering {

@@ -293,7 +293,9 @@ impl Solver<'_, '_, '_> {
     }
 
     fn seed_single_routes(&mut self) -> Result<()> {
-        if self.execution.refinement_until.is_none() {
+        if self.execution.refinement_until.is_none()
+            && self.limits.max_evaluations >= self.paths.len()
+        {
             return self.enumerate(&mut Vec::new(), self.limits.parts, 1, &BTreeSet::new());
         }
         let mut order = (0..self.paths.len()).collect::<Vec<_>>();
@@ -302,6 +304,13 @@ impl Solver<'_, '_, '_> {
             let right = &self.paths[right];
             (right.amount_in == *self.input)
                 .cmp(&(left.amount_in == *self.input))
+                .then_with(|| left.amount_in.0.is_zero().cmp(&right.amount_in.0.is_zero()))
+                .then_with(|| {
+                    xone_routing::compare_output_rates(
+                        (&left.amount_out, &left.amount_in),
+                        (&right.amount_out, &right.amount_in),
+                    )
+                })
                 .then_with(|| right.amount_out.cmp(&left.amount_out))
         });
         for path in order {
