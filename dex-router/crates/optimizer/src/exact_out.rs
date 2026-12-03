@@ -777,6 +777,7 @@ fn optimize_inner<'a>(
         (b.output_target() == output)
             .cmp(&(a.output_target() == output))
             .then_with(|| a.amount_in.0.cmp(&b.amount_in.0))
+            .then_with(|| b.amount_out.cmp(&a.amount_out))
     });
     let seeded = (|| {
         for path in seeds {

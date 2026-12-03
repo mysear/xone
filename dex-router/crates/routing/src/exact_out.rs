@@ -47,6 +47,7 @@ fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std::cmp
     (&a.amount_in.0 * &b.output_target().0)
         .cmp(&(&b.amount_in.0 * &a.output_target().0))
         .then_with(|| b.output_target().cmp(a.output_target()))
+        .then_with(|| b.amount_out.cmp(&a.amount_out))
         .then_with(|| a.edges.len().cmp(&b.edges.len()))
 }
 
@@ -859,7 +860,7 @@ fn search_candidates(
                     if let Some(q) = &full {
                         if fallback
                             .as_ref()
-                            .is_none_or(|best| q.amount_in.0 < best.amount_in.0)
+                            .is_none_or(|best| compare_input_rates(q, best).is_lt())
                         {
                             fallback = Some(q.clone());
                         }
@@ -875,7 +876,7 @@ fn search_candidates(
                     if let Some(full) = full {
                         if full_order_suffixes
                             .get(from)
-                            .is_none_or(|best| full.amount_in < best.amount_in)
+                            .is_none_or(|best| compare_input_rates(&full, best).is_lt())
                         {
                             full_order_suffixes.insert(from.clone(), full);
                         }
