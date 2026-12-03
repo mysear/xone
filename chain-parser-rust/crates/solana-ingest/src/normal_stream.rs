@@ -418,7 +418,9 @@ impl Parser {
                 ) => { result? }
             };
             let mut native_request = registration.ok_or_else(|| err("NATIVE_SOURCE_REQUEST_IO"))?;
-            let (from, first_available) = subscription.replay_window();
+            let (effective_from, first_available) = subscription.replay_window();
+            let replay_expired = from.is_some() && effective_from.is_none();
+            let from = effective_from;
             self.stream_update(&chain.key, |s| {
                 s.requested_from_slot = from;
                 s.replay_first_available_slot = first_available;
@@ -715,7 +717,12 @@ impl Parser {
                                     snapshot.history_gaps.push(Gap {
                                         from,
                                         to,
-                                        reason: "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN".into(),
+                                        reason: if replay_expired {
+                                            "HEAD_FIRST_YELLOWSTONE_REPLAY_EXPIRED"
+                                        } else {
+                                            "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"
+                                        }
+                                        .into(),
                                     });
                                 }
                             } else if snapshot.reference.block.number_or_slot > 1 {
