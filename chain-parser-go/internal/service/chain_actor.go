@@ -231,6 +231,7 @@ func (s *Service) resetStartupRun() {
 	s.historyRuntime = nil
 	s.historyScheduler = nil
 	s.historyInitErrors = nil
+	s.historyBoundScope = nil
 	s.historyMu.Unlock()
 	if m := s.rawMaintenance; m != nil {
 		m.mu.Lock()

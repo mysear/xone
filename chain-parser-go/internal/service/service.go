@@ -55,6 +55,7 @@ type Service struct {
 	historyContext    context.Context
 	historyCancel     context.CancelFunc
 	historyInitErrors map[string]string
+	historyBoundScope map[string]domain.SnapshotRef
 	closed            atomic.Bool
 	providerRuntime   map[string]*ProviderRuntime
 	catalogRuntime    map[string]*CatalogRuntime

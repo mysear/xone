@@ -16,21 +16,27 @@ func (s *Service) initHistoryLifecycle(ctx context.Context) {
 	s.historyContext, s.historyCancel = context.WithCancel(ctx)
 	s.historyRuntime = map[string]*HistoryRuntime{}
 	s.historyInitErrors = map[string]string{}
+	s.historyBoundScope = map[string]domain.SnapshotRef{}
 	// Give the first qualified scope and normal head collector priority before
 	// admitting historical I/O. This does not enter the online ready condition.
 	s.historyScheduler = &HistoryScheduler{next: time.Now().Add(time.Second)}
 }
 func (s *Service) recordHistoryBaseline(ctx context.Context, chain config.Chain, snapshot domain.Snapshot) {
+	s.registerHistoryBaseline(ctx, chain, snapshot, false)
+}
+
+func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chain, snapshot domain.Snapshot, retry bool) {
 	s.historyMu.Lock()
 	history := s.historyRuntime[chain.Key]
+	bound := s.historyBoundScope[chain.Key]
 	lifetime := s.historyContext
 	scheduler := s.historyScheduler
 	s.historyMu.Unlock()
 	if lifetime == nil || scheduler == nil {
 		return
 	}
-	scope := s.historyScopeForCommit(chain, snapshot)
 	if history == nil {
+		scope := s.historyScopeForCommit(chain, snapshot)
 		opened, e := s.NewChainHistoryRuntimeForScope(chain.Key, scheduler, scope, snapshot.Reference)
 		if e != nil {
 			s.setHistoryInitError(chain.Key, e)
@@ -40,10 +46,19 @@ func (s *Service) recordHistoryBaseline(ctx context.Context, chain config.Chain,
 		s.historyRuntime[chain.Key] = opened
 		s.historyMu.Unlock()
 		history = opened
-	} else if err := history.UpdateScope(ctx, scope, snapshot.Reference); err != nil {
-		s.setHistoryInitError(chain.Key, err)
-		return
+	} else if !retry || bound != snapshot.Reference {
+		scope := s.historyScopeForCommit(chain, snapshot)
+		if err := history.UpdateScope(ctx, scope, snapshot.Reference); err != nil {
+			s.historyMu.Lock()
+			delete(s.historyBoundScope, chain.Key)
+			s.historyMu.Unlock()
+			s.setHistoryInitError(chain.Key, err)
+			return
+		}
 	}
+	s.historyMu.Lock()
+	s.historyBoundScope[chain.Key] = snapshot.Reference
+	s.historyMu.Unlock()
 	if e := history.Start(lifetime); e != nil {
 		s.setHistoryInitError(chain.Key, e)
 		return
@@ -64,7 +79,7 @@ func (s *Service) retryHistoryBaseline(ctx context.Context, chain config.Chain) 
 	s.historyMu.Unlock()
 	if pending {
 		if snapshot, ready := s.stores[chain.Key].Current(); ready {
-			s.recordHistoryBaseline(ctx, chain, snapshot)
+			s.registerHistoryBaseline(ctx, chain, snapshot, true)
 		}
 	}
 }
