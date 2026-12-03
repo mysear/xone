@@ -3470,9 +3470,10 @@ impl HistoryRuntime {
             return Ok(false);
         }
         let reader = queue.clone();
-        let parallel_pages = window.limit;
         // Reserve capacity before leasing ranges so contending chains do not
         // consume lease time waiting for their share of the process budget.
+        // Wait for one permit, then use any spare permits to widen the turn.
+        // A large requested window must not hold up a smaller runnable turn.
         // Leave control changes pending on the turn's receivers. The caller
         // can retry after an archive reclaim within this same turn.
         let mut slot_stop = stop.clone();
@@ -3481,13 +3482,20 @@ impl HistoryRuntime {
             biased;
             _ = slot_stop.changed() => return Ok(false),
             _ = slot_changes.changed() => return Ok(false),
-            slots = self.replay_page_slots.acquire_many(u32::from(parallel_pages)) => {
+            slots = self.replay_page_slots.acquire() => {
                 slots.map_err(|_| err("HISTORY_WORKER_JOIN"))?
             }
         };
         if self.history_cancelled(stop, changes) || sources_cooling() {
             return Ok(false);
         }
+        for _ in 1..window.limit {
+            let Ok(extra) = self.replay_page_slots.try_acquire() else {
+                break;
+            };
+            slots.merge(extra);
+        }
+        let parallel_pages = slots.num_permits() as u8;
         let claims = HistoryTurnWork::elapsed(meter, async move {
             tokio::task::spawn_blocking(move || {
                 reader.claim_pages(xone_observability::now_ms(), parallel_pages)
