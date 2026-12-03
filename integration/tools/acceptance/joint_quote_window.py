@@ -23,7 +23,8 @@ STATE_REJECTIONS = {
     (503, "CHAIN_NOT_READY"), (503, "QUOTE_HEAD_UNAVAILABLE"), (503, "STATE_TOO_OLD"),
 }
 EXPECTED_REJECTIONS = STATE_REJECTIONS | {
-    (409, "SNAPSHOT_REORGED"), (422, "INDEPENDENT_SIMULATION_UNAVAILABLE"),
+    (409, "SNAPSHOT_REORGED"), (409, "QUOTE_STATE_CHANGED"),
+    (422, "INDEPENDENT_SIMULATION_UNAVAILABLE"),
     (429, "RATE_LIMITED"), (504, "BUDGET_EXHAUSTED"),
 }
 
@@ -127,6 +128,23 @@ def quantiles(values):
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def quote_capacity_counters(base, token, timeout):
+    request = urllib.request.Request(base.rstrip("/") + "/metrics",
+        headers={"Authorization": "Bearer " + token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            payload = response.read(RESPONSE_BYTES + 1)
+        if len(payload) > RESPONSE_BYTES:
+            return None
+        metrics = dict(line.split() for line in payload.decode().splitlines()
+                       if line.startswith("xone_quote_compute_capacity_rejected_total{"))
+        return {scope: int(metrics[f'xone_quote_compute_capacity_rejected_total{{scope="{scope}"}}'])
+                for scope in ("chain", "process")}
+    except (OSError, HTTPException, ValueError, KeyError):
         return None
 
 
@@ -510,12 +528,13 @@ def run_window(plan, token, samples_path):
             if waiting_for is not None:
                 require(waiting_for in identities, "fault process was never observed running: " + waiting_for)
             fault = None
+            base = plan["routers"][phase["router"]]
+            capacity_before = quote_capacity_counters(base, token, timeout)
             started = time.monotonic()
             scored_from = started
             duration = phase["duration_ms"] / 1000
             end = started + (phase["fault_wait_ms"] / 1000 if waiting_for is not None else duration)
             interval = phase["interval_ms"] / 1000
-            base = plan["routers"][phase["router"]]
             samples = {case_id: [] for case_id in plan["cases"]}
             resources = {process: [] for process in plan["pids"]}
             while time.monotonic() < end:
@@ -554,6 +573,13 @@ def run_window(plan, token, samples_path):
                     stream.write(json.dumps({"phase": phase["name"], "scored": scored, "quote": sample}) + "\n")
                 stream.flush()
                 time.sleep(max(0, min(round_start + interval, end) - time.monotonic()))
+            elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+            capacity_after = quote_capacity_counters(base, token, timeout)
+            capacity_delta = None
+            if capacity_before is not None and capacity_after is not None and all(
+                    capacity_after[scope] >= value for scope, value in capacity_before.items()):
+                capacity_delta = {scope: capacity_after[scope] - value
+                                  for scope, value in capacity_before.items()}
             cases = {case_id: measure_case(items, phase["rules"][case_id], previous_snapshots.get(case_id))
                      for case_id, items in samples.items()}
             previous_snapshots = {case_id: case["snapshotProgress"]["lastAccepted"] for case_id, case in cases.items()}
@@ -570,7 +596,8 @@ def run_window(plan, token, samples_path):
                     within_limits &= result["cpuPercent"] is not None and result["cpuPercent"]["p99"] <= limits["p99_cpu_percent"]
                 result["passed"] = within_limits
             phases.append({"name": phase["name"], "router": phase["router"], "faultObservation": fault,
-                "elapsedMs": round((time.monotonic() - started) * 1000, 3),
+                "elapsedMs": elapsed_ms,
+                "quoteComputeCapacityRejected": capacity_delta,
                 "passed": waiting_for is None and all(case["passed"] for case in cases.values())
                     and any(resources.values()) and all(result.get("passed", True) for result in resource_summary.values()),
                 "cases": cases, "resources": resource_summary})
