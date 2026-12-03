@@ -2752,13 +2752,13 @@ async fn finish_in_order<R, T, F>(
     reads: impl Stream<Item = R>,
     count: usize,
     mut finish: impl FnMut(T) -> F,
-) -> Result<bool>
+) -> Result<usize>
 where
     R: Future<Output = T>,
     F: Future<Output = Result<bool>>,
 {
     if count == 0 {
-        return Ok(false);
+        return Ok(0);
     }
     let (send, mut ready) = tokio::sync::mpsc::channel(count);
     let read = async move {
@@ -2771,11 +2771,11 @@ where
         }
     };
     let settle = async {
-        let mut result = Ok(false);
+        let mut result = Ok(0);
         while let Some(page) = ready.recv().await {
             let settled = finish(page).await;
             result = match (result, settled) {
-                (Ok(saved), Ok(next)) => Ok(saved || next),
+                (Ok(saved), Ok(next)) => Ok(saved + usize::from(next)),
                 (Err(previous), Err(next))
                     if source_budget_or_availability_error(&previous)
                         && !source_budget_or_availability_error(&next) =>
@@ -3635,7 +3635,7 @@ impl HistoryRuntime {
         if let Some((work, meter)) = work.zip(batch.meter) {
             meter.charge(work.elapsed()?);
         }
-        result
+        result.map(|archived| archived != 0)
     }
 
     fn history_cancelled(
@@ -3771,9 +3771,7 @@ impl HistoryRuntime {
         });
         let count = reads.len();
         let mut pressured = 0;
-        let mut pages = 0;
         let result = finish_in_order(stream::iter(reads), count, |(claim, outcome, slot)| {
-            pages += usize::from(matches!(&outcome, Ok(Some(PreparedHistoryRead::Page(_)))));
             pressured += usize::from(matches!(&outcome, Err(error) if matches!(
                 error.0.as_str(),
                 "HISTORY_SOURCE_DEADLINE" | "HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_RETRY_AFTER"
@@ -3800,10 +3798,10 @@ impl HistoryRuntime {
             window.observe(
                 count as u8,
                 pressured,
-                pages == count && matches!(result, Ok(true)),
+                result.as_ref().is_ok_and(|&committed| committed == count),
             );
         }
-        result
+        result.map(|committed| committed != 0)
     }
 
     async fn fetch_claim(
@@ -3951,22 +3949,23 @@ impl HistoryRuntime {
             Ok(None) => {
                 self.settle(queue, &claim, true, "HISTORY_CANCELLED")
                     .await?;
-                return Ok(true);
+                return Ok(false);
             }
             Err(e) => Err(e),
         };
         match result {
             Ok(page) => {
+                let committed = page.is_some();
                 if let Some((archive, page)) = archive.zip(page) {
                     // The ordinary scan can pick up any durable page beyond
                     // this turn's archive allowance.
                     let _ = archive.try_send(page);
                 }
-                Ok(true)
+                Ok(committed)
             }
             Err(e) if e.0 == "HISTORY_CANCELLED" => {
                 self.settle(queue, &claim, true, &e.0).await?;
-                Ok(true)
+                Ok(false)
             }
             Err(e) if e.0 == "HISTORY_STALE_CLAIM" => Ok(false),
             Err(e) => {
