@@ -505,10 +505,11 @@ fn prioritize_split_capacity<T>(
             .collect();
         affordable.sort_by_key(|(input, _)| *input);
         let mut ordered = affordable.into_iter().map(|(_, route)| route);
-        let cover = disjoint_cover(&mut ordered.clone(), false)?;
+        let cover = disjoint_cover(&mut ordered, false)?;
         let cover = match cover {
             Some(cover) => Some(cover),
-            None => disjoint_cover(&mut ordered, true)?,
+            None => disjoint_cover(&mut candidates.iter(), true)?
+                .or(disjoint_cover(&mut candidates.iter().skip(1), true)?),
         };
         if let Some(cover) = cover {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
