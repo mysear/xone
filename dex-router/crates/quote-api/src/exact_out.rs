@@ -261,7 +261,7 @@ impl Api {
                 let allocation_limits = xone_optimizer::OptimizationLimits {
                     parts: routing.split_parts,
                     max_splits: routing.max_splits,
-                    max_evaluations: routing.max_expansions,
+                    max_evaluations: routing.allocation_evaluation_limit(),
                 };
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
                     model.set_allocation_cutoff(
@@ -504,6 +504,7 @@ impl Api {
                     "probeParts": if self.config.config.routing.max_splits > 1 { self.config.config.routing.split_parts } else { 1 }
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,
+                    "maxEvaluations": self.config.config.routing.allocation_evaluation_limit(),
                     "refinementDeadlineHit": optimized.refinement_deadline_hit,
                     "strategy": if optimized.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                     "budgetExhausted": optimized.budget_exhausted},

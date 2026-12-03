@@ -131,7 +131,7 @@ impl Estimate {
         let limits = OptimizationLimits {
             parts: routing.split_parts,
             max_splits: routing.max_splits,
-            max_evaluations: routing.max_expansions,
+            max_evaluations: routing.allocation_evaluation_limit(),
         };
         Ok((budget, limits))
     }
@@ -277,6 +277,7 @@ fn calculate_inner(
                         "refinementDeadlineHit": candidates.refinement_deadline_hit
                     },
                     "allocationSearch": {
+                        "maxEvaluations": limits.max_evaluations,
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
@@ -371,6 +372,7 @@ fn calculate_inner(
                         "refinementDeadlineHit": candidates.refinement_deadline_hit
                     },
                     "allocationSearch": {
+                        "maxEvaluations": limits.max_evaluations,
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },

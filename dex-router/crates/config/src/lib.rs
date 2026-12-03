@@ -129,6 +129,15 @@ pub struct Routing {
     pub max_touched_ticks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pools_per_hop: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_allocation_evaluations: Option<usize>,
+}
+
+impl Routing {
+    pub fn allocation_evaluation_limit(&self) -> usize {
+        self.max_allocation_evaluations
+            .unwrap_or(self.max_expansions)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -608,6 +617,7 @@ impl Default for Routing {
         Self {
             max_touched_ticks: None,
             max_pools_per_hop: None,
+            max_allocation_evaluations: None,
             max_hops: 0,
             max_candidates: 0,
             max_expansions: 0,
@@ -1041,6 +1051,7 @@ impl Config {
             ) || !(1..=8).contains(&r.max_splits)
                 || r.max_touched_ticks == Some(0)
                 || r.max_pools_per_hop.is_some_and(|limit| limit == 0)
+                || !(1..=1_000_000).contains(&r.allocation_evaluation_limit())
                 || r.max_state_age_ms == 0
                 || r.quote_ttl_ms == 0
             {

@@ -645,7 +645,7 @@ impl Api {
                 let allocation_limits = xone_optimizer::OptimizationLimits {
                     parts: routing.split_parts,
                     max_splits: routing.max_splits,
-                    max_evaluations: routing.max_expansions,
+                    max_evaluations: routing.allocation_evaluation_limit(),
                 };
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
                     model.set_allocation_cutoff(
@@ -854,6 +854,8 @@ impl Api {
         let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"quoteId":quote_id,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":view.pools.iter().filter(|p|!view.graph.excluded_pools.contains_key(&p.pool_id)).map(|p|p.pool_id.clone()).collect::<Vec<_>>(),"excludedPools":view.graph.excluded_pools,"source":view.source,"historyIndependent":true,"historyGaps":view.history_gaps,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
         response["quality"]["candidateSearch"] = candidate_search;
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
+        response["quality"]["allocationSearch"]["maxEvaluations"] =
+            self.config.config.routing.allocation_evaluation_limit().into();
         response["quality"]["allocationSearch"]["refinementDeadlineHit"] =
             refinement_deadline_hit.into();
         response["quality"]["allocationSearch"]["strategy"] = if used_independent_grid {
@@ -2516,7 +2518,8 @@ async fn quote_options(
             "maxSplits": config.routing.max_splits,
             "maxCandidates": config.routing.max_candidates,
             "maxExpansions": config.routing.max_expansions,
-                    "maxPoolsPerHop": config.routing.max_pools_per_hop,
+            "maxPoolsPerHop": config.routing.max_pools_per_hop,
+            "maxAllocationEvaluations": config.routing.allocation_evaluation_limit(),
             "maxTouchedTicks": config.routing.max_touched_ticks,
             "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
             "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
