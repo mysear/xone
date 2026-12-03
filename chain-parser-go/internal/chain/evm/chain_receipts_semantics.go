@@ -94,7 +94,7 @@ func ResolveNativeSemantics(chainKey string, header ChainHeaderCommitment) (Nati
 			setHeight(label+"/pre-bedrock-not-admitted", 0)
 		}
 		out.ReceiptEncodingID = "op-deposit-regolith-nonce-uncommitted/eip2718/v1"
-		forks := []nativeTimeFork{{"canyon", 1704992401}, {"delta", 1708560000}, {"ecotone", 1710374401}, {"fjord", 1720627201}, {"granite", 1726070401}, {"holocene", 1736445601}, {"isthmus", 1746806401}, {"jovian", 1764691201}}
+		forks := []nativeTimeFork{{"canyon", 1704992401}, {"delta", 1708560000}, {"ecotone", opEcotoneTime}, {"fjord", opFjordTime}, {"granite", 1726070401}, {"holocene", opHoloceneTime}, {"isthmus", opIsthmusTime}, {"jovian", opJovianTime}}
 		if chainKey == "evm:10" {
 			forks = append(forks, nativeTimeFork{"karst", 1783526401})
 		}

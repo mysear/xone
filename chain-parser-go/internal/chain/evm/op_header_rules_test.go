@@ -11,6 +11,32 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+func TestOPFeeExtraDataForkBoundaries(t *testing.T) {
+	holocene := []byte{0, 0, 0, 0, 250, 0, 0, 0, 6}
+	jovian := append([]byte{1}, holocene[1:]...)
+	jovian = append(jovian, make([]byte, 8)...)
+	zeroElasticity := append([]byte(nil), jovian...)
+	zeroElasticity[8] = 0
+	for _, tc := range []struct {
+		time  uint64
+		extra []byte
+		valid bool
+	}{
+		{opHoloceneTime - 1, nil, true},
+		{opHoloceneTime - 1, holocene, false},
+		{opHoloceneTime, nil, false},
+		{opHoloceneTime, holocene, true},
+		{opJovianTime - 1, jovian, false},
+		{opJovianTime, holocene, false},
+		{opJovianTime, jovian, true},
+		{opJovianTime, zeroElasticity, false},
+	} {
+		if err := verifyOPFeeExtraData(tc.time, tc.extra); (err == nil) != tc.valid {
+			t.Errorf("timestamp %d, extraData %x: expected valid=%v, got %v", tc.time, tc.extra, tc.valid, err)
+		}
+	}
+}
+
 // Rehash each changed header and update transaction positions without changing
 // their signed bytes or trie root. These are semantically invalid OP payloads,
 // not corrupt hashes that would already fail the generic commitment check.
