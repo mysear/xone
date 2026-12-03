@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V29";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V30";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1052,6 +1052,7 @@ fn search_candidates_inner(
                     });
                     let mut small = interior_targets.first();
                     let mut balanced = balanced_targets.iter().copied();
+                    let mut resizable_probe = None;
                     while let Some(target) = if full_is_usable {
                         small.take()
                     } else {
@@ -1079,6 +1080,9 @@ fn search_candidates_inner(
                         {
                             // A valid quote can still exceed the order's funding cap.
                             // Keep looking for a smaller executable allocation.
+                            if resizable_probe.is_none() {
+                                resizable_probe = Some(partial);
+                            }
                             continue;
                         }
                         if !full_is_usable
@@ -1111,6 +1115,15 @@ fn search_candidates_inner(
                             }
                         }
                         break;
+                    }
+                    if from == sell && !full_is_usable
+                        && proposed.as_ref().is_none_or(|candidate| {
+                            refinement.is_some_and(|(_, max_input)| &candidate.amount_in > max_input)
+                        })
+                    {
+                        // A quote that only covers this smaller target can
+                        // still supply the final shard after exact repricing.
+                        proposed = resizable_probe.or(proposed);
                     }
                 }
                 if from == sell {
