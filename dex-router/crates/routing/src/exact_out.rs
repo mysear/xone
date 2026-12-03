@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V20";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V21";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -686,14 +686,19 @@ fn replay_exact_out(
         })
     };
     let mut first_quote = None;
+    let mut first_pair = None;
     let mut i = edges.len();
     while i > 0 {
         i -= 1;
         if i > 0 && edges[i - 1].orca_two_hop {
             let pair = native_pair(&pools, i - 1, &amounts[i + 1])?;
             amounts[i] = Amount(pair.intermediate_gross.into());
-            amounts[i - 1] = pair.first.consumed_in;
+            amounts[i - 1] = pair.first.consumed_in.clone();
             i -= 1;
+            if i == 0 {
+                // Both pools still have the state used for reverse pricing.
+                first_pair = Some(pair);
+            }
         } else {
             let p = &pools[&edges[i].pool_id];
             let quote = quote_edge(p, &edges[i], &amounts[i + 1], hop_funds(i))?;
@@ -724,7 +729,10 @@ fn replay_exact_out(
         let q = if let Some(second) = native_second.take() {
             second
         } else if edge.orca_two_hop {
-            let pair = native_pair(&candidate, i, &amounts[i + 2])?;
+            let pair = match first_pair.take() {
+                Some(pair) => pair,
+                None => native_pair(&candidate, i, &amounts[i + 2])?,
+            };
             native_second = Some(xone_protocol_math::ExactOutSwap {
                 amount_in: pair.second.consumed_in,
                 amount_out: pair.second.amount_out,
