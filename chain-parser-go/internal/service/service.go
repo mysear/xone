@@ -729,6 +729,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		}
 		// Recheck the latest committed block before treating the failed
 		// read as a transient source or catalog problem.
+		published := current.Reference.Block
 		anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", published.Number))
 		if check != nil {
 			return cause
@@ -772,7 +773,10 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if block.ParentHash != current.Reference.Block.Hash {
 			return s.recoverFork(ctx, ch, current, a)
 		}
-		if h == head.Number && (block.Hash != head.Hash || block.ParentHash != head.ParentHash) {
+		if !block.Extends(current.Reference.Block) {
+			return recoverRead(errors.New("INGEST_BLOCK_CONTINUITY"))
+		}
+		if h == head.Number && block != head {
 			return recoverRead(errObservedHeadChanged)
 		}
 		next := current

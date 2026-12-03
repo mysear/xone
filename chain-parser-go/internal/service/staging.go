@@ -119,12 +119,6 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				return bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
 			},
 			Commit: func(ctx context.Context, expected ingest.Cursor, block ingest.Block) error {
-				// A provider can change its view between head observation and
-				// height-based staging. Require the terminal block to match.
-				if observedHead != nil && block.Height == target &&
-					(block.Hash != observedHead.Hash || block.ParentHash != observedHead.ParentHash) {
-					return errObservedHeadChanged
-				}
 				actual, ok := s.stores[ch.Key].Current()
 				if !ok || actual.Reference != current.Reference || actual.Reference.Block.Number != expected.Height || actual.Reference.Block.Hash != expected.Hash {
 					return errors.New("STAGING_COMMIT_FENCED")
@@ -132,6 +126,12 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				var data stagedState
 				if json.Unmarshal(block.Decoded, &data) != nil {
 					return errors.New("STAGING_ENCODING")
+				}
+				if !data.Block.Extends(actual.Reference.Block) {
+					return errors.New("INGEST_BLOCK_CONTINUITY")
+				}
+				if observedHead != nil && block.Height == target && data.Block != *observedHead {
+					return errObservedHeadChanged
 				}
 				next := current
 				next.Reference.Block = data.Block
