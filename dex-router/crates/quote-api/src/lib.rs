@@ -750,6 +750,10 @@ impl Api {
                 let candidate_search = json!({
                     "strategy": search_strategy,
                     "retainedPaths": candidates.candidates.len(),
+                    "candidatePoolIds": candidates.candidates.iter()
+                        .flat_map(|path| &path.edges)
+                        .map(|edge| edge.pool_id.as_str())
+                        .collect::<std::collections::BTreeSet<_>>(),
                     "budgetExhausted": candidates.budget_exhausted,
                     "poolLimitHit": candidates.pool_limit_hit,
                     "traversalLimitHit": candidates.traversal_limit_hit,
