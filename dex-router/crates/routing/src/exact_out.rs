@@ -482,6 +482,10 @@ fn replay_exact_out(
             xone_domain::raydium::adapter(&edge.protocol).is_some()
                 || solana_concentrated(&edge.protocol)
         });
+    // Same-manager Bin estimates can replay the shared Vault balances in
+    // forward order. Funded requests still require a settlement template.
+    let bin_estimate = funds.is_none()
+        && edges.iter().all(|edge| edge.protocol == xone_domain::infinity_bin::PROFILE);
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -509,8 +513,7 @@ fn replay_exact_out(
         // physical pool. It cannot silently become a V2 or mixed multi-hop route.
         let single_pool_evm = matches!(
             pool.protocol.as_str(),
-            "pancake-infinity-bin"
-                | "uniswap-v4"
+            "uniswap-v4"
                 | "pancake-infinity-cl"
                 | "balancer-v2-stable2"
                 | "balancer-v2-weighted2-equal"
@@ -520,7 +523,8 @@ fn replay_exact_out(
                 | "balancer-v2-managed-fees"
                 | "balancer-v2-composable-regular"
                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
-        ) || curve_single_pool
+        ) || (pool.infinity_bin.is_some() && !bin_estimate)
+            || curve_single_pool
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
             || solana_concentrated(&pool.protocol) && !launch_solana_estimate && !atomic_solana
