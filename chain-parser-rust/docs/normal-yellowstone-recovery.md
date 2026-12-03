@@ -707,7 +707,8 @@ archived transaction. The digest includes the message version, recorded CPI
 stack heights, ordered native and token balances before and after execution,
 program logs, and optional return data.
 Token balances use raw integer amounts and decimals. The launch-chain batch
-enables this comparison for legacy and v0 transactions.
+enables this comparison for legacy, v0 and v1 transactions. The v1 digest also
+binds each optional inline transaction budget field.
 The Yellowstone parser checks that outer instructions reference static program
 accounts, CPI groups follow their outer instruction order, and CPI account
 indices refer to accounts actually loaded for execution.

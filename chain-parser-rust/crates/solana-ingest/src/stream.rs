@@ -2186,13 +2186,28 @@ pub(crate) fn transaction_projection_sha256(
     let message = fields(tx.bytes(2)?, limits)?;
     let status = fields(&update.meta, limits)?;
     let mut digest = Sha256::new();
-    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V4\0");
-    let version = if message.optional_bytes(7)?.is_some() {
+    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V5\0");
+    let config = message.optional_bytes(7)?;
+    let version = if config.is_some() {
         2u8
     } else {
         u8::from(message.boolean(5)?)
     };
     digest.update([version]);
+    if let Some(config) = config {
+        let config = fields(config, limits)?;
+        config.allowed(&[1, 2, 3, 4])?;
+        for field in [1, 2, 3, 4] {
+            let value = config.optional_number(field)?;
+            digest.update([u8::from(value.is_some())]);
+            if let Some(value) = value {
+                if field != 1 && value > u64::from(u32::MAX) {
+                    return Err(proto_error());
+                }
+                digest.update(value.to_le_bytes());
+            }
+        }
+    }
     for (owner, field) in [(&tx, 1), (&message, 2), (&status, 12), (&status, 13)] {
         let values = owner.repeated(field);
         digest.update((owner.repeated(field).count() as u64).to_le_bytes());

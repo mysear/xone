@@ -423,7 +423,7 @@ def archive_signature_params(slot, transaction_metadata=False):
 
 
 def rpc_transaction_projection_sha256(signed, meta, version):
-    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V4\0')
+    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V5\0')
     label = 'historical-bank-witness-transaction-projection'
 
     def integer(value):
@@ -464,9 +464,21 @@ def rpc_transaction_projection_sha256(signed, meta, version):
                 if height is not None:
                     integer(height)
 
-    require(version == 'legacy' or type(version) is int and version == 0, label)
-    checksum.update(bytes([version != 'legacy']))
+    require(version == 'legacy' or type(version) is int and version in (0, 1), label)
+    checksum.update(bytes([0 if version == 'legacy' else version + 1]))
     message = signed['message']
+    config = message.get('transactionConfig')
+    if version == 1:
+        fields = ('priorityFee', 'computeUnitLimit', 'loadedAccountsDataSizeLimit', 'heapSize')
+        require(isinstance(config, dict) and set(config).issubset(fields), label)
+        for index, name in enumerate(fields):
+            value = config.get(name)
+            checksum.update(bytes([value is not None]))
+            if value is not None:
+                require(index == 0 or type(value) is int and value < (1 << 32), label)
+                integer(value)
+    else:
+        require(config is None, label)
     loaded = meta.get('loadedAddresses')
     if loaded is None:
         loaded = {}
