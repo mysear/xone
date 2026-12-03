@@ -681,6 +681,18 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if head.Number == current.Reference.Block.Number {
 		return nil
 	}
+	recoverRead := func(cause error) error {
+		// Recheck the latest committed block before treating the failed
+		// read as a transient source or catalog problem.
+		anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
+		if check != nil {
+			return cause
+		}
+		if anchor.Hash != current.Reference.Block.Hash {
+			return s.recoverFork(ctx, ch, current, a)
+		}
+		return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, cause)
+	}
 	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
 	if settlement || s.rawSources[ch.Key] != nil {
 		if settlement {
@@ -696,40 +708,23 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			if strings.Contains(err.Error(), "INGEST_PARENT_HASH_MISMATCH") {
 				return s.recoverFork(ctx, ch, current, a)
 			}
-			anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
-			if check != nil {
-				return err
-			}
-			if anchor.Hash != current.Reference.Block.Hash {
-				return s.recoverFork(ctx, ch, current, a)
-			}
-			return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, err)
+			return recoverRead(err)
 		}
 		return nil
 	}
 	for h := current.Reference.Block.Number + 1; h <= head.Number; h++ {
 		block, pools, swaps, e := readCompleteWithLease(ctx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
 		if e != nil {
-			// A fork can occur while an EIP-1898 read is in flight. Confirm
-			// against the currently applied block before treating it as a
-			// transient source failure and reanchoring.
-			anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
-			if check != nil {
-				return e
-			}
-			if anchor.Hash != current.Reference.Block.Hash {
-				return s.recoverFork(ctx, ch, current, a)
-			}
-			return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, e)
+			return recoverRead(e)
 		}
 		if block.Number != h {
-			return errors.New("INGEST_BLOCK_HEIGHT_MISMATCH")
+			return recoverRead(errors.New("INGEST_BLOCK_HEIGHT_MISMATCH"))
 		}
 		if block.ParentHash != current.Reference.Block.Hash {
 			return s.recoverFork(ctx, ch, current, a)
 		}
 		if h == head.Number && (block.Hash != head.Hash || block.ParentHash != head.ParentHash) {
-			return errObservedHeadChanged
+			return recoverRead(errObservedHeadChanged)
 		}
 		next := current
 		next.Reference.Block = block
