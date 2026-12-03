@@ -562,7 +562,9 @@ source sessions; archive/checkpoint state cannot restore live scope by itself.
 The transaction projector checks the notification signature against the first
 signature in the nested signed transaction. It retains the original transaction
 and status bytes. Selected Bank evidence includes the parsed failure flag, fee
-in lamports, and compute units when present.
+in lamports, compute units when present, and counts of outer and inner
+instructions. The projector validates instruction account indexes against
+the static and address-table account footprint.
 Each session's first owner commit preserves its admitted catalog by digest in
 `NATIVE_CATALOGS`. The offline auditor uses the digest referenced by that
 session's manifest records, including when one sealed segment spans multiple
@@ -692,7 +694,7 @@ Use `verify-native-archive --live-quotes live-router-quotes.json
 --live-router-config live-router/config-test.yaml` with the recorded segment,
 slot, blockhash and quote replay arguments to repeat the comparison.
 `--witness-transaction-metadata` requests a bounded full finalized block from
-the witness RPC and compares the failure flag, lamport fee and compute units
+the witness RPC and compares status, fees, compute units and instruction counts
 for every archived transaction. The launch-chain batch enables this comparison.
 
 ```sh

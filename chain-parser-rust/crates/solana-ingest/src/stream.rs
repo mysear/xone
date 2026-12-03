@@ -83,6 +83,8 @@ pub struct TransactionUpdate {
     pub failed: bool,
     pub fee_lamports: u64,
     pub compute_units_consumed: Option<u64>,
+    pub instruction_count: u64,
+    pub inner_instruction_count: u64,
     /// Exact nested transaction protobuf bytes, preserving fields outside this projection.
     pub transaction: Vec<u8>,
     /// Exact nested TransactionStatusMeta protobuf bytes (failed transactions included).
@@ -2079,18 +2081,90 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     }
     let meta = f.bytes(4)?;
     let status = fields(meta, limits)?;
+    let failed = status.optional_bytes(1)?.is_some();
+    let (instruction_count, inner_instruction_count) =
+        project_transaction_instructions(&message, &status, static_keys, failed, limits)?;
     Ok(TransactionUpdate {
         bank,
         index: f.number(5)?,
         is_vote: f.boolean(2)?,
         signature,
-        failed: status.optional_bytes(1)?.is_some(),
+        failed,
         fee_lamports: status.number(2)?,
         compute_units_consumed: status.optional_number(16)?,
+        instruction_count,
+        inner_instruction_count,
         transaction: transaction.to_vec(),
         meta: meta.to_vec(),
     })
 }
+
+fn project_transaction_instructions(
+    message: &Fields<'_>,
+    status: &Fields<'_>,
+    static_keys: u64,
+    failed: bool,
+    limits: StreamLimits,
+) -> Result<(u64, u64)> {
+    let mut expected_loaded = [0u64; 2];
+    for lookup in message.repeated(6) {
+        let lookup = fields(lookup?, limits)?;
+        if lookup.bytes(1)?.len() != 32 {
+            return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
+        }
+        for (position, field) in [2, 3].into_iter().enumerate() {
+            expected_loaded[position] += lookup.optional_bytes(field)?.map_or(0, |v| v.len() as u64);
+        }
+    }
+    let keys = static_keys + expected_loaded[0] + expected_loaded[1];
+    if keys > 256 {
+        return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
+    }
+    let mut actual_loaded = [0u64; 2];
+    for (position, field) in [12, 13].into_iter().enumerate() {
+        for address in status.repeated(field) {
+            if address?.len() != 32 {
+                return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
+            }
+            actual_loaded[position] += 1;
+        }
+    }
+    // A fee-only failure can stop before lookup accounts are loaded.
+    if actual_loaded != expected_loaded && !(failed && actual_loaded == [0, 0]) {
+        return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
+    }
+    let check_instruction = |instruction| {
+        let instruction = fields(instruction, limits)?;
+        if instruction.number(1)? >= keys
+            || instruction.optional_bytes(2)?.is_some_and(|accounts| {
+                accounts.iter().any(|index| u64::from(*index) >= keys)
+            })
+        {
+            return Err(err("STREAM_TRANSACTION_INSTRUCTION_INDEX"));
+        }
+        Ok(())
+    };
+    let mut instructions = 0;
+    for instruction in message.repeated(4) {
+        check_instruction(instruction?)?;
+        instructions += 1;
+    }
+    let mut inner = 0;
+    let mut groups = BTreeSet::new();
+    for group in status.repeated(5) {
+        let group = fields(group?, limits)?;
+        let index = group.number(1)?;
+        if index >= instructions || !groups.insert(index) {
+            return Err(err("STREAM_TRANSACTION_INNER_GROUP"));
+        }
+        for instruction in group.repeated(2) {
+            check_instruction(instruction?)?;
+            inner += 1;
+        }
+    }
+    Ok((instructions, inner))
+}
+
 fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let f = fields(raw, limits)?;
     f.allowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;

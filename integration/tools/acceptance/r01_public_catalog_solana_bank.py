@@ -459,6 +459,17 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             require(isinstance(signed, dict) and isinstance(signed.get('signatures'), list)
                     and signed['signatures'] and isinstance(meta, dict) and 'err' in meta,
                     'historical-bank-witness-transaction-metadata')
+            message = signed.get('message')
+            inner = meta.get('innerInstructions')
+            if inner is None:
+                inner = []
+            require(isinstance(message, dict) and isinstance(message.get('instructions'), list)
+                    and isinstance(inner, list)
+                    and all(isinstance(group, dict) and isinstance(group.get('instructions'), list)
+                            for group in inner)
+                    and archived.get('instruction_count') == len(message['instructions'])
+                    and archived.get('inner_instruction_count') == sum(len(group['instructions']) for group in inner),
+                    'historical-bank-witness-instruction-count')
             units = meta.get('computeUnitsConsumed')
             require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)
                     and type(meta.get('fee')) is int and meta['fee'] >= 0
