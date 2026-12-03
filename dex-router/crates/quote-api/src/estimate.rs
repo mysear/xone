@@ -73,6 +73,7 @@ impl Api {
         self.check_view(&view)?;
         let routing = &self.config.config.routing;
         let (budget, limits) = request.limits(routing)?;
+        let traversal_limit = routing.max_touched_ticks;
         let permit = self
             .permits
             .clone()
@@ -84,7 +85,21 @@ impl Api {
         let policy = request.state_policy.take();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            calculate(request, &worker_view, budget, limits, &cancelled, deadline)
+            let calculate =
+                || calculate(request, &worker_view, budget, limits, &cancelled, deadline);
+            if let Some(limit) = traversal_limit {
+                let (result, usage) =
+                    xone_protocol_math::work_budget::with_traversal_budget(limit, calculate)?;
+                let mut response = result?;
+                response["quality"]["traversalBudget"] = serde_json::json!({
+                    "version": 1, "maxTouchedTicks": usage.limit,
+                    "consumedSteps": usage.consumed, "budgetExhausted": usage.exhausted,
+                    "counting": "TICK_AND_BIN_LOOP_VISITS_INCLUDING_FAILED_PROBES"
+                });
+                Ok(response)
+            } else {
+                calculate()
+            }
         });
         let mut response =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)

@@ -114,16 +114,21 @@ pub struct Api {
 fn api_zero_u16(value: &u16) -> bool {
     *value == 0
 }
-config_struct!(Routing {
-    max_hops: usize,
-    max_candidates: usize,
-    max_expansions: usize,
-    split_parts: usize,
-    max_splits: usize,
-    route_activation_cost: Amount,
-    max_state_age_ms: u64,
-    quote_ttl_ms: u64
-});
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routing {
+    pub max_hops: usize,
+    pub max_candidates: usize,
+    pub max_expansions: usize,
+    pub split_parts: usize,
+    pub max_splits: usize,
+    pub route_activation_cost: Amount,
+    pub max_state_age_ms: u64,
+    pub quote_ttl_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_touched_ticks: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
@@ -599,6 +604,7 @@ pub struct Config {
 impl Default for Routing {
     fn default() -> Self {
         Self {
+            max_touched_ticks: None,
             max_hops: 0,
             max_candidates: 0,
             max_expansions: 0,
@@ -1030,6 +1036,7 @@ impl Config {
                 r.max_expansions,
                 r.split_parts,
             ) || !(1..=8).contains(&r.max_splits)
+                || r.max_touched_ticks == Some(0)
                 || r.max_state_age_ms == 0
                 || r.quote_ttl_ms == 0
             {
