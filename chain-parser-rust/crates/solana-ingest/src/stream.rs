@@ -80,6 +80,9 @@ pub struct TransactionUpdate {
     pub index: u64,
     pub is_vote: bool,
     pub signature: [u8; 64],
+    pub failed: bool,
+    pub fee_lamports: u64,
+    pub compute_units_consumed: Option<u64>,
     /// Exact nested transaction protobuf bytes, preserving fields outside this projection.
     pub transaction: Vec<u8>,
     /// Exact nested TransactionStatusMeta protobuf bytes (failed transactions included).
@@ -2043,13 +2046,34 @@ fn project_account_info(
 fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<TransactionUpdate> {
     let f = fields(raw, limits)?;
     f.allowed(&[1, 2, 3, 4, 5])?;
+    let signature: [u8; 64] = f.bytes(1)?.try_into().map_err(|_| proto_error())?;
+    let transaction = f.bytes(3)?;
+    let signed = fields(transaction, limits)?;
+    signed.allowed(&[1, 2])?;
+    let mut signatures = signed.repeated(1);
+    if signatures.next().transpose()? != Some(signature.as_slice()) {
+        return Err(err("STREAM_TRANSACTION_SIGNATURE_MISMATCH"));
+    }
+    for signature in signatures {
+        if signature?.len() != 64 {
+            return Err(proto_error());
+        }
+    }
+    if signed.bytes(2)?.is_empty() {
+        return Err(proto_error());
+    }
+    let meta = f.bytes(4)?;
+    let status = fields(meta, limits)?;
     Ok(TransactionUpdate {
         bank,
         index: f.number(5)?,
         is_vote: f.boolean(2)?,
-        signature: f.bytes(1)?.try_into().map_err(|_| proto_error())?,
-        transaction: f.bytes(3)?.to_vec(),
-        meta: f.bytes(4)?.to_vec(),
+        signature,
+        failed: status.optional_bytes(1)?.is_some(),
+        fee_lamports: status.number(2)?,
+        compute_units_consumed: status.optional_number(16)?,
+        transaction: transaction.to_vec(),
+        meta: meta.to_vec(),
     })
 }
 fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {

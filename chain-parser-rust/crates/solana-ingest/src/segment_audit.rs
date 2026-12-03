@@ -125,6 +125,9 @@ struct ArchivedAccountVersion {
 struct ArchivedTransaction {
     index: u64,
     signature: String,
+    failed: bool,
+    fee_lamports: u64,
+    compute_units_consumed: Option<u64>,
     transaction_sha256: String,
     metadata_sha256: String,
 }
@@ -178,6 +181,9 @@ fn materialize_bank(
         .map(|(&index, transaction)| ArchivedTransaction {
             index,
             signature: bs58::encode(transaction.signature).into_string(),
+            failed: transaction.failed,
+            fee_lamports: transaction.fee_lamports,
+            compute_units_consumed: transaction.compute_units_consumed,
             transaction_sha256: hex::encode(Sha256::digest(&transaction.transaction)),
             metadata_sha256: hex::encode(Sha256::digest(&transaction.meta)),
         })

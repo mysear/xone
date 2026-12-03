@@ -63,11 +63,19 @@ fn tx_info() -> Vec<u8> {
     [
         bytes(1, &[4; 64]),
         scalar(2, 1),
-        bytes(3, b"transaction"),
-        bytes(4, b"meta"),
+        bytes(3, &signed_transaction(4)),
+        bytes(4, &tx_meta()),
         scalar(5, 0),
     ]
     .concat()
+}
+fn signed_transaction(signature_byte: u8) -> Vec<u8> {
+    let message = [bytes(1, &scalar(1, 1)), bytes(2, &[9; 32]), bytes(3, &[11; 32])].concat();
+    [bytes(1, &[signature_byte; 64]), bytes(2, &message)].concat()
+}
+
+fn tx_meta() -> Vec<u8> {
+    [bytes(1, &bytes(1, &[0, 0, 0, 0])), scalar(2, 5000), scalar(16, 42)].concat()
 }
 fn full_block() -> Vec<u8> {
     [
@@ -115,8 +123,23 @@ fn pinned_account_and_transaction_fields_preserve_native_identity_and_nested_byt
         panic!()
     };
     assert!(tx.is_vote);
-    assert_eq!(tx.transaction, b"transaction");
-    assert_eq!(tx.meta, b"meta");
+    assert_eq!(tx.transaction, signed_transaction(4));
+    assert_eq!(tx.meta, tx_meta());
+    assert!(tx.failed);
+    assert_eq!(tx.fee_lamports, 5000);
+    assert_eq!(tx.compute_units_consumed, Some(42));
+}
+
+#[test]
+fn rejects_a_primary_signature_outside_the_signed_transaction() {
+    let info = [
+        bytes(1, &[4; 64]),
+        bytes(3, &signed_transaction(5)),
+        bytes(4, &tx_meta()),
+    ].concat();
+    let raw = bytes(4, &[bytes(1, &info), scalar(2, 11), scalar(3, 123)].concat());
+    let error = project_yellowstone(&record(raw), limits()).unwrap_err();
+    assert_eq!(error.0, "STREAM_TRANSACTION_SIGNATURE_MISMATCH");
 }
 #[test]
 fn native_full_block_and_metadata_counts_project_without_making_a_scope_seal() {

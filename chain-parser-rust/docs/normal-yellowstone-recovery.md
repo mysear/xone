@@ -559,6 +559,10 @@ writer closes before the segment is verified and atomically renamed into an
 archive. Native observation manifests are copied, digest-checked and fsynced into the
 segment before releasing their active-segment references. New active segments use fresh
 source sessions; archive/checkpoint state cannot restore live scope by itself.
+The transaction projector checks the notification signature against the first
+signature in the nested signed transaction. It retains the original transaction
+and status bytes. Selected Bank evidence includes the parsed failure flag, fee
+in lamports, and compute units when present.
 Each session's first owner commit preserves its admitted catalog by digest in
 `NATIVE_CATALOGS`. The offline auditor uses the digest referenced by that
 session's manifest records, including when one sealed segment spans multiple

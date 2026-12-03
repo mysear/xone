@@ -52,6 +52,9 @@ fn tx(slot: u64) -> TransactionUpdate {
         index: 0,
         is_vote: false,
         signature: [3; 64],
+        failed: false,
+        fee_lamports: 0,
+        compute_units_consumed: None,
         transaction: vec![4],
         meta: vec![5],
     }
