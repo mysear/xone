@@ -380,6 +380,13 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 }
 
 func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockRef) ([]domain.Pool, error) {
+	observed, e := blockReference(a.Chain.Key, b)
+	if e != nil {
+		return nil, e
+	}
+	if observed != ref {
+		return nil, errors.New("POOL_STATE_BLOCK_BINDING")
+	}
 	stateReader, e := a.nativeStateReader(ctx, b)
 	if e != nil {
 		return nil, e

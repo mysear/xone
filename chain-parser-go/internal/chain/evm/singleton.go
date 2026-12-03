@@ -201,10 +201,7 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 		return fail("SINGLETON_FEE_CONFIG")
 	}
 	blockHash, ok := anchor["blockHash"].(string)
-	if !ok || !singletonHex(blockHash, 32) || anchor["requireCanonical"] != true {
-		return fail("SINGLETON_BLOCK_HASH_REQUIRED")
-	}
-	if _, exists := anchor["blockNumber"]; exists {
+	if !ok || len(anchor) != 2 || !singletonHex(blockHash, 32) || anchor["requireCanonical"] != true {
 		return fail("SINGLETON_BLOCK_HASH_REQUIRED")
 	}
 
