@@ -72,7 +72,7 @@ impl Api {
     ) -> Result<Value> {
         self.check_view(&view)?;
         let routing = self.config.config.routing.clone();
-        request.limits(&routing)?;
+        let limits = request.limits(&routing)?;
         let permit = self
             .permits
             .clone()
@@ -84,7 +84,14 @@ impl Api {
         let policy = request.state_policy.take();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            calculate(request, &worker_view, &routing, &cancelled, deadline)
+            calculate_with_limits(
+                request,
+                &worker_view,
+                &routing,
+                limits,
+                &cancelled,
+                deadline,
+            )
         });
         let mut response =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
@@ -133,7 +140,18 @@ pub(super) fn calculate(
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<Value> {
-    let (budget, limits) = request.limits(routing)?;
+    let limits = request.limits(routing)?;
+    calculate_with_limits(request, view, routing, limits, cancelled, deadline)
+}
+
+fn calculate_with_limits(
+    request: Estimate,
+    view: &QuoteView,
+    routing: &xone_config::Routing,
+    (budget, limits): (Budget, OptimizationLimits),
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<Value> {
     let run = || {
         calculate_inner(
             request,
