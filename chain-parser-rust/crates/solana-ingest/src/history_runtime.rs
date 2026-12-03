@@ -3192,57 +3192,61 @@ impl HistoryRuntime {
                 None,
             )],
         )]);
-        let downloads = stream::iter(receipts)
-            .map(|receipt| async move {
-                let bytes = remote.load_history_payload(&receipt).await?;
-                Ok((receipt, bytes))
-            })
-            .buffered(RESTORE_PARALLEL_READS);
-        tokio::pin!(downloads);
-        while let Some((receipt, bytes)) = downloads.try_next().await? {
+        // Keep downloads and blocking validation in the same bounded
+        // pipeline so a slow verifier does not pause unrelated downloads.
+        let verify = |receipt| {
             let limits = self.limits.clone();
             let expected_dataset = target.dataset.clone();
             let latest = target.head.slot;
-            let (page_head, restored) = tokio::task::spawn_blocking(move || {
-                let expired = || tokio::time::Instant::now() >= deadline;
-                if expired() {
-                    return Err(err("HISTORY_RESTORE_DEADLINE"));
-                }
-                let page: HistoryPage =
-                    serde_json::from_slice(&bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
-                let manifest = &receipt.manifest;
-                if page.dataset != expected_dataset
-                    || manifest.dataset != page.dataset
-                    || manifest.canonical_revision != page.canonical_revision
-                    || (manifest.from, manifest.to) != (page.from, page.to)
-                    || page.head.slot > latest
-                {
-                    return Err(err("HISTORY_ARCHIVE_IDENTITY"));
-                }
-                let (left, right, _) = validate_page_evidence_with_cancel(
-                    &page,
-                    &limits,
-                    xone_observability::now_ms(),
-                    &expired,
-                )
-                .map_err(|error| {
-                    if error.0 == "HISTORY_CANCELLED" {
-                        err("HISTORY_RESTORE_DEADLINE")
-                    } else {
-                        error
+            async move {
+                let bytes = remote.load_history_payload(&receipt).await?;
+                tokio::task::spawn_blocking(move || {
+                    let expired = || tokio::time::Instant::now() >= deadline;
+                    if expired() {
+                        return Err(err("HISTORY_RESTORE_DEADLINE"));
                     }
-                })?;
-                Ok((
-                    page.head,
-                    RestorePage {
-                        receipt,
-                        left,
-                        right,
-                    },
-                ))
-            })
-            .await
-            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+                    let page: HistoryPage =
+                        serde_json::from_slice(&bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
+                    let manifest = &receipt.manifest;
+                    if page.dataset != expected_dataset
+                        || manifest.dataset != page.dataset
+                        || manifest.canonical_revision != page.canonical_revision
+                        || (manifest.from, manifest.to) != (page.from, page.to)
+                        || page.head.slot > latest
+                    {
+                        return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+                    }
+                    let (left, right, _) = validate_page_evidence_with_cancel(
+                        &page,
+                        &limits,
+                        xone_observability::now_ms(),
+                        &expired,
+                    )
+                    .map_err(|error| {
+                        if error.0 == "HISTORY_CANCELLED" {
+                            err("HISTORY_RESTORE_DEADLINE")
+                        } else {
+                            error
+                        }
+                    })?;
+                    Ok((
+                        page.head,
+                        RestorePage {
+                            receipt,
+                            left,
+                            right,
+                        },
+                    ))
+                })
+                .await
+                .map_err(|_| err("HISTORY_WORKER_JOIN"))?
+            }
+        };
+        let verified = stream::iter(receipts)
+            .map(verify)
+            .buffered(RESTORE_PARALLEL_READS);
+        tokio::pin!(verified);
+        while let Some((page_head, restored)) = verified.try_next().await? {
             anchors.entry(page_head.slot).or_default().push((
                 page_head.hash,
                 None,
