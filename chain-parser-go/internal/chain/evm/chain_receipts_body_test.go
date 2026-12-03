@@ -24,7 +24,7 @@ func TestChainBodyCommitmentsPublicNative(t *testing.T) {
 	}
 }
 func testChainBodyCommitmentsPublic(t *testing.T, name string) {
-	for _, fault := range []string{"none", "coordinated-txhash", "raw-tamper", "drop-tail", "header-root", "raw-unsupported", "fingerprint", "budget", "aggregate-budget", "chain-id"} {
+	for _, fault := range []string{"none", "unavailable-source", "coordinated-txhash", "raw-tamper", "drop-tail", "header-root", "raw-unsupported", "fingerprint", "budget", "aggregate-budget", "chain-id"} {
 		t.Run(fault, func(t *testing.T) {
 			if name != "bsc" && fault == "aggregate-budget" {
 				t.Skip("aggregate exhaustion exercised by 79-transaction BSC vector")
@@ -140,9 +140,17 @@ func testChainBodyCommitmentsPublic(t *testing.T, name string) {
 			if fault == "aggregate-budget" {
 				budget = 50000
 			}
-			a := Adapter{Client: rpc.New([]string{server.URL}, 5*time.Second, budget), Chain: config.Chain{Key: v.ChainKey, Genesis: fingerprint, BlockIntegrity: ChainBodyCommitmentsV1}}
+			urls := []string{server.URL}
+			if fault == "unavailable-source" {
+				first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				}))
+				defer first.Close()
+				urls = []string{first.URL, server.URL}
+			}
+			a := Adapter{Client: rpc.New(urls, 5*time.Second, budget), Chain: config.Chain{Key: v.ChainKey, Genesis: fingerprint, BlockIntegrity: ChainBodyCommitmentsV1}}
 			block, err := a.ReadChainCommittedBlock(context.Background(), v.Block.Number)
-			if fault == "none" {
+			if fault == "none" || fault == "unavailable-source" {
 				if err != nil {
 					t.Fatal(err)
 				}

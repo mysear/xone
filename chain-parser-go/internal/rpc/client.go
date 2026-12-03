@@ -172,7 +172,9 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 			return errors.New("RPC_RESULT_INVALID")
 		}
 		requested := params.([]any)[0].(string)
-		if block.Number != requested {
+		// Identity probes can verify a configured genesis hash from a
+		// hash-only response. Full consumers still validate the block layout.
+		if block.Number != requested && !(requested == "0x0" && len(block.Number) == 0) {
 			return errors.New("BLOCK_HEIGHT_MISMATCH")
 		}
 	}

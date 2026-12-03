@@ -6,6 +6,16 @@ import (
 	"net/http"
 )
 
+func withProofBudget(client *http.Client, budget *receiptProofBudget) *http.Client {
+	bounded := *client
+	transport := bounded.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	bounded.Transport = nativeBudgetTransport{base: transport, budget: budget}
+	return &bounded
+}
+
 // Count each attempt's request before sending, and every response payload,
 // including empty errors and RPC-client retries. Logical call overhead is
 // charged separately; charging a request only once would let retries evade

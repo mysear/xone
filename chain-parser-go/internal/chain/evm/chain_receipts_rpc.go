@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -173,13 +172,7 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 
 func (r *nativeProofReader) bindProvider(provider *rpc.Client, verified *proofEndpointIdentity) error {
 	r.client = provider
-	httpClient := *r.client.HTTP
-	transport := httpClient.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	httpClient.Transport = nativeBudgetTransport{base: transport, budget: &r.budget}
-	r.client.HTTP = &httpClient
+	r.client.HTTP = withProofBudget(r.client.HTTP, &r.budget)
 	selected := proofEndpointIdentity{url: r.client.URLs[0], chainKey: r.chainKey, genesis: r.genesis}
 	r.numberedProof = false
 	if verified != nil && verified.url == selected.url && verified.chainKey == selected.chainKey && verified.genesis == selected.genesis {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -69,31 +70,65 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
-	// Hold one healthy endpoint for this entire bounded proof. ProviderClients
-	// preserves its recorder and policy while giving this call its own byte cap.
 	_, providers := a.Client.ProviderClients()
 	if len(providers) == 0 {
 		return empty, errors.New("NO_HEALTHY_PROVIDER")
 	}
-	provider := providers[0]
-	remaining := a.Client.MaxBytes
+	budget := receiptProofBudget{remaining: a.Client.MaxBytes}
+	deadline, _ := ctx.Deadline()
+	for i, provider := range providers {
+		if err := ctx.Err(); err != nil {
+			return empty, err
+		}
+		attempt, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(providers)-i))
+		provider.HTTP = withProofBudget(provider.HTTP, &budget)
+		block, readErr := a.readChainCommittedBlock(rpc.WithTransportFailureScope(attempt, ctx), provider, tag, genesis, &budget)
+		attemptErr := attempt.Err()
+		stop()
+		if readErr == nil {
+			if attemptErr == nil {
+				return block, nil
+			}
+			readErr = attemptErr
+		}
+		if ctx.Err() != nil {
+			return empty, ctx.Err()
+		}
+		err = readErr
+		switch rpc.Classify(err) {
+		case rpc.Unavailable, rpc.Transient, rpc.RateLimited:
+		case rpc.Deadline:
+			if !errors.Is(attemptErr, context.DeadlineExceeded) {
+				return empty, err
+			}
+		default:
+			return empty, err
+		}
+	}
+	return empty, err
+}
+
+func (a *Adapter) readChainCommittedBlock(ctx context.Context, provider *rpc.Client, tag, genesis string, budget *receiptProofBudget) (RawBlock, error) {
+	var empty RawBlock
 	charge := func(n int) error {
-		if n < 0 || n > remaining {
+		if err := budget.charge(n); err != nil {
 			return errors.New("BLOCK_INTEGRITY_BUDGET")
 		}
-		remaining -= n
 		return nil
 	}
 	call := func(method string, params []any) (json.RawMessage, error) {
-		if remaining <= 128 {
+		if err := charge(128); err != nil || budget.remaining == 0 {
 			return nil, errors.New("BLOCK_INTEGRITY_BUDGET")
 		}
-		provider.MaxBytes = remaining
+		provider.MaxBytes = budget.remaining
 		var raw json.RawMessage
 		if err := provider.Call(ctx, method, params, &raw); err != nil {
+			if budget.remaining == 0 {
+				return nil, errors.New("BLOCK_INTEGRITY_BUDGET")
+			}
 			return nil, err
 		}
-		if err := charge(len(raw) + 128); err != nil {
+		if err := charge(len(raw)); err != nil {
 			return nil, err
 		}
 		if err := rejectDuplicateReceiptKeys(raw); err != nil {
@@ -137,7 +172,7 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 	if err = validateBlockTransactions(block); err != nil {
 		return empty, err
 	}
-	if len(block.Transactions) > remaining/128 {
+	if len(block.Transactions) > budget.remaining/128 {
 		return empty, errors.New("BLOCK_INTEGRITY_BUDGET")
 	}
 	// Account for retained header/body/transaction-slice data as well as wire

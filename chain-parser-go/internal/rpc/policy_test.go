@@ -602,6 +602,7 @@ func TestVerifyEVMGenesisByHashAfterForbiddenHeight(t *testing.T) {
 		{"wrong height", genesis, "0x1", http.StatusForbidden, "", true, IdentityMismatch},
 		{"missing height", genesis, "", http.StatusForbidden, "", true, IdentityMismatch},
 		{"unauthorized", genesis, "0x0", http.StatusUnauthorized, "", false, AccessDenied},
+		{"numbered genesis hash only", genesis, "", http.StatusOK, "", false, ""},
 		{"numbered genesis mismatch", "0x" + strings.Repeat("b", 64), "0x0", http.StatusOK, "", false, IdentityMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
