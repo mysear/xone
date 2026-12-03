@@ -869,21 +869,31 @@ fn block_time_and_height(block: &Value) -> BlockTimeAndHeight {
 
 fn verify_block_parent(
     block: &HistoryBlock,
-    height: Option<u64>,
-    previous: Option<(&HistoryBlock, Option<u64>)>,
+    previous: Option<&HistoryBlock>,
     start: u64,
 ) -> Result<()> {
-    if let Some((parent, parent_height)) = previous {
+    if let Some(parent) = previous {
         if block.parent_slot != parent.slot || block.parent_hash != parent.hash {
             return Err(err("HISTORY_PARENT_CONFLICT"));
         }
-        if let (Some(parent_height), Some(height)) = (parent_height, height) {
-            if parent_height.checked_add(1) != Some(height) {
-                return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
-            }
-        }
     } else if block.slot != 0 && block.parent_slot >= start {
         return Err(err("HISTORY_ENUMERATION_PARENT_MISSING"));
+    }
+    Ok(())
+}
+
+fn verify_block_height(
+    last_known: &mut Option<(usize, u64)>,
+    produced_index: usize,
+    height: Option<u64>,
+) -> Result<()> {
+    if let Some(height) = height {
+        if last_known.is_some_and(|(index, previous)| {
+            previous.checked_add((produced_index - index) as u64) != Some(height)
+        }) {
+            return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
+        }
+        *last_known = Some((produced_index, height));
     }
     Ok(())
 }
@@ -1280,8 +1290,9 @@ fn validate_page_evidence_with_cancel(
             successor_height: head_time_and_height.and_then(|facts| facts.1),
         }
     };
-    let mut previous: Option<(&HistoryBlock, Option<u64>)> = None;
-    for (provided, slot) in p.produced.iter().zip(enumerated) {
+    let mut previous = None;
+    let mut last_height = None;
+    for (index, (provided, slot)) in p.produced.iter().zip(enumerated).enumerate() {
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
         }
@@ -1308,17 +1319,11 @@ fn validate_page_evidence_with_cancel(
         {
             return Err(err("HISTORY_FACT_MISMATCH"));
         }
-        verify_block_parent(b, block_time_and_height.1, previous, p.from)?;
-        previous = Some((b, block_time_and_height.1));
+        verify_block_parent(b, previous, p.from)?;
+        verify_block_height(&mut last_height, index, block_time_and_height.1)?;
+        previous = Some(b);
     }
-    if let Some((_, Some(parent_height))) = previous {
-        if right
-            .successor_height
-            .is_some_and(|height| parent_height.checked_add(1) != Some(height))
-        {
-            return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
-        }
-    }
+    verify_block_height(&mut last_height, p.produced.len(), right.successor_height)?;
     let left = p
         .produced
         .first()
@@ -2343,15 +2348,10 @@ impl PublicSource {
                     deferred_slot = None;
                     break 'waves;
                 }
-                verify_block_parent(
-                    &block,
-                    height,
-                    produced.last().map(|parent| (parent, last_height)),
-                    c.from,
-                )?;
+                verify_block_parent(&block, produced.last(), c.from)?;
+                verify_block_height(&mut last_height, produced.len(), height)?;
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
                 produced.push(block);
-                last_height = height;
                 block_evidence.extend(receipts);
             }
             let unread = slots.len() - produced.len();
