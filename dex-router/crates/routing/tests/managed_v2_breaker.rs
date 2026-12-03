@@ -114,6 +114,7 @@ fn candidate_search_keeps_currently_tripped_pool_for_recovering_amount() {
             max_expansions: 128,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(Funds {
                 sender: actor,

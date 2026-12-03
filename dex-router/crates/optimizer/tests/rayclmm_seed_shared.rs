@@ -254,6 +254,7 @@ fn isolated_rayclmm_pools_match_the_same_integer_grid_in_both_directions() {
             &output,
             budget,
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: None,
             },

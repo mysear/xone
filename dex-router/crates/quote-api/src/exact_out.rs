@@ -230,6 +230,7 @@ impl Api {
                     (&req.buy_amount, &req.max_sell_amount),
                     search_budget,
                     xone_routing::SearchExecution {
+                        max_pools_per_hop: routing.max_pools_per_hop,
                         control: Some(xone_routing::SearchControl {
                             cancel: &cancelled,
                             deadline,

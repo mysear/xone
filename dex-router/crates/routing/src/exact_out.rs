@@ -900,11 +900,13 @@ fn search_candidates_inner(
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut intermediate_probes = 0;
     let mut intermediate_budget_hit = false;
+    let mut pool_limit_hit = false;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         if !execution.can_continue()? {
             exhausted = true;
             break 'search;
         }
+        let mut hop_pools = BTreeSet::new();
         for (from, edge) in incoming.get(&token).into_iter().flatten() {
             if !execution.can_continue()? {
                 exhausted = true;
@@ -919,6 +921,13 @@ fn search_candidates_inner(
                 break;
             }
             expansions += 1;
+            if let Some(limit) = execution.max_pools_per_hop {
+                if !hop_pools.contains(edge.pool_id.as_str()) && hop_pools.len() >= limit {
+                    pool_limit_hit = true;
+                    continue;
+                }
+                hop_pools.insert(edge.pool_id.as_str());
+            }
             if tokens.contains(from) || edges.iter().any(|e| e.pool_id == edge.pool_id) {
                 continue;
             }
@@ -1087,7 +1096,7 @@ fn search_candidates_inner(
     Ok(ExactOutSearchResult {
         candidates,
         excluded_pools: excluded,
-        budget_exhausted: exhausted
+        budget_exhausted: exhausted || pool_limit_hit
             || intermediate_budget_hit
             || dropped_labels > 0
             || refinement_deadline_hit,

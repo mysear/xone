@@ -186,6 +186,7 @@ fn orca_native_pair_competes_with_sequential_swaps_in_both_candidate_searches() 
         &target,
         budget,
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },

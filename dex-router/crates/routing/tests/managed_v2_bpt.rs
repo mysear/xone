@@ -174,6 +174,7 @@ fn original_bpt_logical_edges_and_funded_execution_match_every_supported_swap() 
                 max_expansions: 128,
             },
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(funds),
             },

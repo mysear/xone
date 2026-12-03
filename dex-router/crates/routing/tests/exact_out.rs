@@ -241,6 +241,7 @@ fn reverse_candidate_search_keeps_direct_and_shared_prefix_paths_and_full_fallba
             max_expansions: 1000,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },
@@ -264,6 +265,7 @@ fn reverse_candidate_search_keeps_direct_and_shared_prefix_paths_and_full_fallba
             max_expansions: 1000,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },
@@ -301,6 +303,7 @@ fn reverse_candidate_search_keeps_direct_and_shared_prefix_paths_and_full_fallba
             max_expansions: 1000,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: Some(SearchControl {
                 cancel: &cancel,
                 deadline: Instant::now() + Duration::from_secs(1),
@@ -355,6 +358,7 @@ fn full_order_fallback_survives_an_infeasible_small_probe() {
                 max_expansions: 16,
             },
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(funds),
             },
@@ -402,6 +406,7 @@ fn full_order_fallback_survives_an_infeasible_small_probe() {
                 max_expansions: 32,
             },
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(funds),
             },

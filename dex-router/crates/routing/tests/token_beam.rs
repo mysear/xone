@@ -65,6 +65,7 @@ fn candidate_cutoff_retains_only_a_full_size_fallback_under_the_request_constrai
     let cutoff = Instant::now();
     let deadline = cutoff + Duration::from_secs(10);
     let execution = |deadline| SearchExecution {
+        max_pools_per_hop: None,
         control: Some(SearchControl {
             cancel: &cancelled,
             deadline,
@@ -176,6 +177,7 @@ fn exact_in_split_probes_preserve_the_best_full_order_prefix() {
             max_expansions: 100,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(FUNDS),
         },
@@ -237,6 +239,7 @@ fn exact_out_split_probes_preserve_a_full_order_suffix() {
             max_expansions: 100,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(FUNDS),
         },
@@ -294,6 +297,7 @@ fn exact_out_beam_retains_parallel_suffixes_and_prioritizes_best_within_budget()
                 max_expansions,
             },
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(FUNDS),
             },
@@ -358,6 +362,7 @@ fn exact_in_beam_prioritizes_the_best_full_order_prefix_after_parallel_pool_prun
             max_expansions: 20,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(FUNDS),
         },

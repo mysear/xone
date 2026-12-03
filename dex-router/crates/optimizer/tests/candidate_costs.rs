@@ -102,6 +102,7 @@ fn over_subdivided_atomic_orders_score_every_distinct_allocation_once() {
             max_expansions: 100,
         },
         xone_routing::SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: None,
         },
@@ -218,6 +219,7 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
             max_expansions: 16,
         },
         xone_routing::SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: None,
         },
@@ -688,6 +690,7 @@ fn exact_out_costs_match_all_original_router_grid_results_without_inverting_exac
             max_expansions: 10_000,
         },
         xone_routing::SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },

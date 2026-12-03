@@ -130,6 +130,7 @@ fn avalanche_lfj_and_v3_estimates_account_for_surplus_in_both_directions() {
             &target,
             budget,
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: None,
             },
@@ -241,6 +242,7 @@ fn lfj_target_search_keeps_funded_minimums_and_rejects_internal_or_repeated_path
             split_parts: 4,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },

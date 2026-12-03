@@ -766,6 +766,7 @@ pub struct SearchControl<'a> {
     pub deadline: Instant,
 }
 pub struct SearchExecution<'a> {
+    pub max_pools_per_hop: Option<usize>,
     pub control: Option<SearchControl<'a>>,
     pub funds: Option<Funds<'a>>,
 }
@@ -824,6 +825,7 @@ pub fn search_bounded(
         input,
         budget,
         SearchExecution {
+            max_pools_per_hop: None,
             control,
             funds: None,
         },
@@ -948,11 +950,13 @@ fn search_candidates_inner(
             probes.push(amount);
         }
     }
+    let mut pool_limit_hit = false;
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
         if !execution.can_continue()? {
             exhausted = true;
             break 'search;
         }
+        let mut hop_pools = BTreeSet::new();
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
         for e in graph
             .adjacency
@@ -973,6 +977,13 @@ fn search_candidates_inner(
                 break;
             }
             expansions += 1;
+            if let Some(limit) = execution.max_pools_per_hop {
+                if !hop_pools.contains(e.pool_id.as_str()) && hop_pools.len() >= limit {
+                    pool_limit_hit = true;
+                    continue;
+                }
+                hop_pools.insert(e.pool_id.as_str());
+            }
             let pool = base.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
             if exact_in_input_token(pool, e)? != source.as_str() {
                 return Err(err("EXACT_IN_GRAPH_TOKEN_BINDING"));
@@ -1225,7 +1236,7 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     Ok(SearchResult {
         candidates: found.into_iter().map(|p| p.0).collect(),
-        budget_exhausted: exhausted
+        budget_exhausted: exhausted || pool_limit_hit
             || prefix_budget_exhausted
             || dropped_labels > 0
             || refinement_deadline_hit,

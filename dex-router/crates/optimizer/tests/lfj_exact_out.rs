@@ -49,6 +49,7 @@ fn lfj_minimum_input_scores_actual_surplus_and_keeps_target_conservation() {
                 split_parts: 4,
             },
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(funds),
             },

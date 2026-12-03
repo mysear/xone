@@ -88,6 +88,7 @@ fn slipstream_exact_output_search_rejects_internal_funds_partial_targets_and_can
             &target,
             budget,
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(funds),
             },
@@ -138,6 +139,7 @@ fn slipstream_exact_output_search_rejects_internal_funds_partial_targets_and_can
                 &target,
                 budget,
                 SearchExecution {
+                    max_pools_per_hop: None,
                     control: Some(SearchControl {
                         cancel: &cancel,
                         deadline: Instant::now() + Duration::from_secs(1)
@@ -164,6 +166,7 @@ fn slipstream_exact_output_search_rejects_internal_funds_partial_targets_and_can
             split_parts: 1,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },

@@ -146,6 +146,7 @@ pub(super) fn calculate(
     deadline: Instant,
 ) -> Result<Value> {
     let search = SearchExecution {
+        max_pools_per_hop: None,
         control: Some(SearchControl {
             cancel: cancelled,
             deadline,

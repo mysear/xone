@@ -89,6 +89,7 @@ fn orca_exact_out_compares_native_and_sequential_instructions_for_the_same_pools
             max_expansions: 32,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },

@@ -88,6 +88,7 @@ fn bsc4_exact_output_search_rejects_internal_funds_partial_targets_and_cancellat
             &target,
             budget,
             SearchExecution {
+                max_pools_per_hop: None,
                 control: None,
                 funds: Some(funds),
             },
@@ -134,6 +135,7 @@ fn bsc4_exact_output_search_rejects_internal_funds_partial_targets_and_cancellat
                 &target,
                 budget,
                 SearchExecution {
+                    max_pools_per_hop: None,
                     control: Some(SearchControl {
                         cancel: &cancel,
                         deadline: Instant::now() + Duration::from_secs(1)
@@ -160,6 +162,7 @@ fn bsc4_exact_output_search_rejects_internal_funds_partial_targets_and_cancellat
             split_parts: 1,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },

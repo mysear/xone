@@ -153,6 +153,7 @@ fn meteora_exact_out_search_is_case_sensitive_and_rejects_internal_funds_and_mul
             max_expansions: 64,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             funds: Some(Funds {
                 sender: SENDER,
                 recipient: RECIPIENT,

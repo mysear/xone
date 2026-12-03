@@ -177,6 +177,7 @@ fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
             max_expansions: 16,
         },
         xone_routing::SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: None,
         },
@@ -260,6 +261,7 @@ fn margin_guided_integer_split_improves_both_grid_objectives() {
             max_expansions: 64,
         },
         xone_routing::SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: None,
         },

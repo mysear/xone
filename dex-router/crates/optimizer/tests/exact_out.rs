@@ -162,6 +162,7 @@ fn exact_out_compares_larger_shared_pool_splits_within_the_work_budget() {
             max_expansions: 1_000,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },
@@ -282,6 +283,7 @@ fn exact_out_solver_matches_exhaustive_original_grid_and_preserves_a_bounded_fal
             max_expansions: 1000,
         },
         SearchExecution {
+            max_pools_per_hop: None,
             control: None,
             funds: Some(funds),
         },
