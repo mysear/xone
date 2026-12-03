@@ -7,10 +7,11 @@ struct PoolAccounts<'a> {
     read_only: Vec<&'a str>,
     mint_decimals: [u32; 2],
     spl_token_digest: &'a str,
+    bank_clock: (u64, u64, u64),
 }
 
 fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
-    let (mut writable, mut read_only, mint_decimals, spl_token_digest) =
+    let (mut writable, mut read_only, mint_decimals, spl_token_digest, bank_clock) =
         if let Some(state) = &pool.raydium_cpmm {
             // The observation PDA is derived from this pool's key and is not
             // part of the CPMM quote state.
@@ -24,6 +25,7 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                 ],
                 [state.mint0_decimals, state.mint1_decimals],
                 state.token_program_code_sha256.as_str(),
+                (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp),
             )
         } else if let Some(state) = &pool.raydium_clmm {
             let mut writable = vec![state.vault0.as_str(), &state.vault1, &state.observation];
@@ -50,6 +52,7 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                 ],
                 [state.mint0_decimals, state.mint1_decimals],
                 state.token_program_code_sha256.as_str(),
+                (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp),
             )
         } else if let Some(state) = &pool.orca_whirlpool {
             let mut writable = vec![state.vault0.as_str(), &state.vault1, &state.oracle];
@@ -70,6 +73,7 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                 ],
                 [state.mint0_decimals, state.mint1_decimals],
                 state.token_program_code_sha256.as_str(),
+                (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp),
             )
         } else {
             return None;
@@ -87,6 +91,7 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
         read_only,
         mint_decimals,
         spl_token_digest,
+        bank_clock,
     })
 }
 
@@ -102,9 +107,15 @@ pub(crate) fn blocked_pools<'a>(
     let mut writers = BTreeMap::new();
     let mut mint_bindings = BTreeMap::new();
     let mut conflicting_mints = BTreeSet::new();
+    let mut bank_clocks = BTreeMap::new();
+    let mut conflicting_clocks = BTreeSet::new();
     let mut blocked = BTreeSet::new();
     for entry in &accounts {
         let id = entry.pool.pool_id.as_str();
+        let chain = entry.pool.chain_key.as_str();
+        if *bank_clocks.entry(chain).or_insert(entry.bank_clock) != entry.bank_clock {
+            conflicting_clocks.insert(chain);
+        }
         let token_2022 = entry
             .pool
             .orca_whirlpool
@@ -166,6 +177,11 @@ pub(crate) fn blocked_pools<'a>(
         .collect();
     for entry in &accounts {
         let pool = entry.pool;
+        if conflicting_clocks.contains(pool.chain_key.as_str()) {
+            blocked
+                .entry(pool.pool_id.clone())
+                .or_insert_with(|| "SOLANA_POOL_CLOCK_CONFLICT".into());
+        }
         if [&pool.token0, &pool.token1]
             .into_iter()
             .any(|mint| conflicting_mints.contains(&(pool.chain_key.as_str(), mint.as_str())))
