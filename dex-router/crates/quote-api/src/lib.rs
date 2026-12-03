@@ -744,6 +744,8 @@ impl Api {
             };
             let candidate_search = json!({
                 "strategy": search_strategy,
+                "retainedPaths": candidates.candidates.len(),
+                "budgetExhausted": candidates.budget_exhausted,
                 "refinementDeadlineHit": candidates.refinement_deadline_hit,
                 "maxHops": search_budget.max_hops,
                 "maxCandidates": search_budget.max_candidates,

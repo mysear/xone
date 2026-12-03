@@ -446,6 +446,8 @@ impl Api {
                 "pathPolicy": path_policy,
                 "candidateSearch": {
                     "strategy": search_strategy,
+                    "retainedPaths": candidates.candidates.len(),
+                    "budgetExhausted": candidates.budget_exhausted,
                     "refinementDeadlineHit": candidates.refinement_deadline_hit,
                     "maxHops": request.constraints.as_ref().map_or(self.config.config.routing.max_hops, |c| c.max_hops),
                     "maxCandidates": self.config.config.routing.max_candidates,

@@ -210,6 +210,8 @@ pub(super) fn calculate(
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
+                        "retainedPaths": candidates.candidates.len(),
+                        "budgetExhausted": candidates.budget_exhausted,
                         "maxHops": budget.max_hops,
                         "maxCandidates": budget.max_candidates,
                         "maxExpansions": budget.max_expansions,
@@ -293,6 +295,8 @@ pub(super) fn calculate(
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
+                        "retainedPaths": candidates.candidates.len(),
+                        "budgetExhausted": candidates.budget_exhausted,
                         "maxHops": budget.max_hops,
                         "maxCandidates": budget.max_candidates,
                         "maxExpansions": budget.max_expansions,
