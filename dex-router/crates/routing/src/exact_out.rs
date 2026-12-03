@@ -840,6 +840,15 @@ fn search_candidates(
         }
     }
     let probe = Amount((&output.0 / budget.split_parts).max(num_bigint::BigUint::one()));
+    let mut interior_targets = Vec::new();
+    let mut previous = probe.clone();
+    for part in 2..budget.split_parts {
+        let target = Amount(&output.0 * part / budget.split_parts);
+        if target > previous && &target < output {
+            previous = target.clone();
+            interior_targets.push(target);
+        }
+    }
     let chain = Some(graph.chain_key.as_str());
     let probe_path = |edges: &[Edge], amount: &Amount| {
         replay_exact_out(&state, chain, &excluded, edges, amount, funds)
@@ -919,12 +928,7 @@ fn search_candidates(
                 // A small target can round to zero while the complete order
                 // exceeds liquidity. Try distinct interior split targets.
                 if proposed.is_none() {
-                    let mut previous = probe.clone();
-                    for part in 2..budget.split_parts {
-                        let target = Amount(&output.0 * part / budget.split_parts);
-                        if target <= previous || &target >= output {
-                            continue;
-                        }
+                    for target in &interior_targets {
                         if intermediate_probes >= budget.max_expansions {
                             intermediate_budget_hit = true;
                             break;
@@ -936,11 +940,10 @@ fn search_candidates(
                         }
                         intermediate_probes += 1;
                         evaluations += 1;
-                        proposed = probe_path(&next_edges, &target);
+                        proposed = probe_path(&next_edges, target);
                         if proposed.is_some() {
                             break;
                         }
-                        previous = target;
                     }
                 }
                 if from == sell {
