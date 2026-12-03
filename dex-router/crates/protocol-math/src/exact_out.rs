@@ -43,6 +43,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
     matches!(
         protocol,
         v2_swap::PROFILE
+            | xone_domain::trident::PROFILE
             | "uniswap-v2"
             | "sushiswap-v2"
             | "pancake-v2"
@@ -97,6 +98,14 @@ pub fn quote_exact_out_for_origin(
 
 /// Quotes a fixed output using the pool's admitted pricing model.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
+    if pool.protocol == xone_domain::trident::PROFILE {
+        let quote = crate::trident_constant_product::quote_pool(pool, output, zero, true)?;
+        return Ok(ExactOutSwap {
+            amount_in: quote.consumed_in,
+            amount_out: quote.amount_out,
+            next_pool: quote.next_pool,
+        });
+    }
     if matches!(
         pool.protocol.as_str(),
         "uniswap-v2" | "sushiswap-v2" | "pancake-v2"

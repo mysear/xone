@@ -23,6 +23,7 @@ pub struct Profile {
 }
 /// Complete explicitly registered model names, independent of currently loaded pools.
 pub const NAMES: &[&str] = &[
+    crate::trident::PROFILE,
     crate::v2_swap::PROFILE,
     crate::raydium_clmm::LIMIT_ORDERS_PROFILE,
     crate::raydium_clmm::ADVANCED_PROFILE,
@@ -103,6 +104,7 @@ pub fn curve_exact_out(name: &str) -> bool {
 
 pub fn protocol(name: &str) -> Option<Profile> {
     let (family, adapter, n, d, bits, identity) = match name {
+        crate::trident::PROFILE => ("trident", crate::trident::ADAPTER, 0, 10_000, 0, true),
         crate::v2_swap::PROFILE => ("v2", crate::v2_swap::ADAPTER, 3, 1000, 0, true),
         crate::raydium_clmm::LIMIT_ORDERS_PROFILE => (
             "rayclmm",

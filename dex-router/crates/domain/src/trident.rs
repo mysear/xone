@@ -1,7 +1,7 @@
 use crate::{err, wire, Amount, Pool, Result};
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROFILE: &str = "sushiswap-trident-constant-product";
 pub const ADAPTER: &str = "sushiswap-trident/b4f1e3bd-constant-product-1";
@@ -39,6 +39,43 @@ pub struct TridentState {
     pub block_timestamp_last: u32,
     pub block_hash: String,
     pub timestamp_ms: u64,
+}
+
+pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
+    let mut vaults = BTreeMap::new();
+    let mut tokens = BTreeMap::new();
+    for pool in pools {
+        let Some(state) = &pool.trident_constant_product else {
+            continue;
+        };
+        let vault = (&pool.chain_key, &state.bento_box.address);
+        let identity = (
+            &state.bento_box.code_sha256,
+            &state.block_hash,
+            state.timestamp_ms,
+        );
+        if vaults
+            .insert(vault, identity)
+            .is_some_and(|old| old != identity)
+        {
+            return Err(err("TRIDENT_BENTO_DEPENDENCY"));
+        }
+        for (mint, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
+            let observation = (
+                &token.token_code_sha256,
+                &token.base,
+                &token.elastic,
+                &token.liquid_balance,
+            );
+            if tokens
+                .insert((vault, mint), observation)
+                .is_some_and(|old| old != observation)
+            {
+                return Err(err("TRIDENT_BENTO_TOKEN_DEPENDENCY"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn digest(value: &str) -> Result<Vec<u8>> {

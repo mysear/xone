@@ -27,7 +27,8 @@ pub fn validate_pool_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>)
     meteora::validate_dependencies(rows.iter().copied())?;
     pump::validate_dependencies(rows.iter().copied())?;
     raydium::validate_dependencies(rows.iter().copied())?;
-    infinity_bin::validate_dependencies(rows.iter().copied())
+    infinity_bin::validate_dependencies(rows.iter().copied())?;
+    trident::validate_dependencies(rows.iter().copied())
 }
 
 pub mod curve_crypto_state;

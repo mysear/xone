@@ -54,6 +54,9 @@ pub struct Swap {
 }
 /// Exact V2 contract semantics: multiply before dividing; intermediate products are widened.
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result<Swap> {
+    if pool.protocol == xone_domain::trident::PROFILE {
+        return trident_constant_product::quote_pool(pool, input, zero_for_one, false);
+    }
     let profile = xone_domain::protocols::protocol(&pool.protocol);
     if pool.protocol == xone_domain::v2_swap::PROFILE {
         return v2_complete::quote_exact_in(pool, input, zero_for_one);

@@ -7,6 +7,68 @@ const FEE_DENOMINATOR: u32 = 10_000;
 const MAX_RESERVE: u128 = (1 << 112) - 1;
 const MINIMUM_SHARE_BALANCE: u128 = 1_000;
 
+pub fn quote_pool(
+    pool: &xone_domain::Pool,
+    amount: &Amount,
+    zero_for_one: bool,
+    exact_out: bool,
+) -> Result<crate::Swap> {
+    pool.validate()?;
+    let source = pool
+        .trident_constant_product
+        .as_ref()
+        .ok_or_else(|| err("TRIDENT_STATE_REQUIRED"))?;
+    let narrow = |value: &Amount| u128::try_from(&value.0).map_err(|_| vault_width());
+    let [a, b] = &source.tokens;
+    let state = State {
+        reserves: [narrow(&a.reserve_shares)?, narrow(&b.reserve_shares)?],
+        balances: [narrow(&a.balance_shares)?, narrow(&b.balance_shares)?],
+        fee: source.fee,
+        block_timestamp_last: source.block_timestamp_last,
+        price_cumulative_last: [
+            a.price_cumulative_last.clone(),
+            b.price_cumulative_last.clone(),
+        ],
+    };
+    let vault = |token: &xone_domain::trident::BentoTokenState| -> Result<_> {
+        Ok(BentoToken {
+            elastic: narrow(&token.elastic)?,
+            base: narrow(&token.base)?,
+            liquid_balance: narrow(&token.liquid_balance)?,
+        })
+    };
+    let vaults = [vault(a)?, vault(b)?];
+    let amount = narrow(amount)?;
+    let timestamp = source.timestamp_ms / 1000;
+    let quote = if exact_out {
+        state.quote_asset_exact_out(vaults, amount, zero_for_one, timestamp)?
+    } else {
+        state.quote_asset_exact_in(vaults, amount, zero_for_one, timestamp)?
+    };
+    let mut next_pool = pool.clone();
+    let next = next_pool
+        .trident_constant_product
+        .as_mut()
+        .ok_or_else(|| err("TRIDENT_STATE_REQUIRED"))?;
+    let share_state = quote.shares.next_state;
+    for (i, (token, vault)) in next.tokens.iter_mut().zip(quote.next_vaults).enumerate() {
+        token.reserve_shares = Amount(share_state.reserves[i].into());
+        token.balance_shares = Amount(share_state.balances[i].into());
+        token.price_cumulative_last = share_state.price_cumulative_last[i].clone();
+        token.elastic = Amount(vault.elastic.into());
+        token.base = Amount(vault.base.into());
+        token.liquid_balance = Amount(vault.liquid_balance.into());
+    }
+    next.block_timestamp_last = share_state.block_timestamp_last;
+    next_pool.validate()?;
+    Ok(crate::Swap {
+        amount_out: Amount(quote.output.into()),
+        consumed_in: Amount(quote.input.into()),
+        remaining_in: Amount::zero(),
+        next_pool,
+    })
+}
+
 /// BentoBox 534471f9 vault accounting for one admitted standard token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BentoToken {

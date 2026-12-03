@@ -975,6 +975,9 @@ fn evaluate_path_in_place(
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        if funds.is_some() && pool.trident_constant_product.is_some() {
+            return Err(err("TRIDENT_ESTIMATE_ONLY"));
+        }
         let solana = pool.chain_key.starts_with("solana:");
         if solana && amount.0.bits() > 64 {
             return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
@@ -1652,6 +1655,9 @@ fn search_candidates_inner(
                                     "METEORA_BITMAP_EXTENSION_REQUIRED",
                                     "METEORA_REWARD_BIN_BUDGET",
                                     "METEORA_STEP_BUDGET",
+                                    "TRIDENT_BENTO_LIQUIDITY",
+                                    "TRIDENT_BENTO_TOTAL_WIDTH",
+                                    "TRIDENT_RESERVE_WIDTH",
                                     "INSUFFICIENT_OUTPUT",
                                 ]
                                 .contains(&e.0.as_str())

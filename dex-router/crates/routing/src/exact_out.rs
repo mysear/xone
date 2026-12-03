@@ -58,7 +58,7 @@ pub fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std:
 }
 
 pub fn estimate_only_protocol(protocol: &str) -> bool {
-    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream")
+    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream" | xone_domain::trident::PROFILE)
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
@@ -523,6 +523,9 @@ fn replay_exact_out(
         if funds.is_some() && estimate_only_protocol(&pool.protocol) {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
+        if pool.trident_constant_product.is_some() && edges.len() != 1 {
+            return Err(err("TRIDENT_EXACT_OUT_SINGLE_POOL_ONLY"));
+        }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
         let curve_single_pool = curve
             && (funds.is_some()
@@ -623,6 +626,8 @@ fn replay_exact_out(
         tokens.push(to.to_owned());
         let current: &str = if let Some(state) = &pool.v2 {
             &state.factory
+        } else if let Some(state) = &pool.trident_constant_product {
+            &state.factory.address
         } else if xone_protocol_math::aerodrome::supports_exact_out(&pool.protocol) {
             &pool
                 .stable
@@ -763,6 +768,7 @@ fn replay_exact_out(
             quote_edge(p, edge, &amounts[i + 1], hop_funds)?
         };
         let surplus_template = p.protocol == xone_domain::lfj::PROFILE
+            || p.protocol == xone_domain::trident::PROFILE
             || ((xone_domain::pump::supports_curve_profile(&p.protocol)
                 || xone_domain::pump_amm::supports_profile(&p.protocol))
                 && edge.zero_for_one

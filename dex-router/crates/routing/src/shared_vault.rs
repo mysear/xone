@@ -23,6 +23,30 @@ fn context(m: &BalancerManagedV2State) -> ManagedV2ExecutionContext {
 /// global wallets. Copy just changed token wallets, never registered balances.
 /// Validate every sibling replacement before installing any of them.
 pub(super) fn propagate(pools: &mut BTreeMap<String, Pool>, next: &Pool) -> Result<()> {
+    if let Some(updated) = &next.trident_constant_product {
+        for other in pools.values_mut() {
+            if other.chain_key != next.chain_key || other.pool_id == next.pool_id {
+                continue;
+            }
+            let Some(state) = &mut other.trident_constant_product else { continue };
+            if state.bento_box != updated.bento_box {
+                continue;
+            }
+            for (mint, token) in [&other.token0, &other.token1].into_iter().zip(&mut state.tokens) {
+                let observed = if mint == &next.token0 {
+                    &updated.tokens[0]
+                } else if mint == &next.token1 {
+                    &updated.tokens[1]
+                } else {
+                    continue;
+                };
+                token.base.clone_from(&observed.base);
+                token.elastic.clone_from(&observed.elastic);
+                token.liquid_balance.clone_from(&observed.liquid_balance);
+            }
+        }
+        return Ok(());
+    }
     let Some(nm) = managed(next) else {
         return Ok(());
     };
