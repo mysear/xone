@@ -3978,11 +3978,6 @@ impl HistoryRuntime {
                 "HISTORY_SOURCE_DEADLINE" | "HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_RETRY_AFTER"
             )));
             async move {
-                let outcome = if self.history_cancelled(stop, changes) {
-                    Ok(None)
-                } else {
-                    outcome
-                };
                 let result = HistoryTurnWork::elapsed(
                     meter,
                     self.finish_claim(queue, claim, outcome, archive, stop, changes),
@@ -4120,7 +4115,7 @@ impl HistoryRuntime {
         changes: &watch::Receiver<u64>,
     ) -> Result<bool> {
         let control_version = *changes.borrow();
-        let outcome = if self.closed.load(Ordering::SeqCst) {
+        let outcome = if self.history_cancelled(stop, changes) {
             Ok(None)
         } else {
             outcome
@@ -4181,6 +4176,11 @@ impl HistoryRuntime {
                 Ok(false)
             }
             Err(e) if e.0 == "HISTORY_STALE_CLAIM" => Ok(false),
+            Err(_) if self.history_cancelled(stop, changes) => {
+                self.settle(queue, &claim, true, "HISTORY_CANCELLED")
+                    .await?;
+                Ok(false)
+            }
             Err(e) => {
                 self.settle(queue, &claim, false, &e.0).await?;
                 Err(e)
