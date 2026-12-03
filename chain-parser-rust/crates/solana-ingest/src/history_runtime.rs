@@ -3461,7 +3461,7 @@ impl HistoryRuntime {
         let owner = queue.clone();
         self.archive_owner_operation(stop, changes, move || owner.finish_archive(&page, &receipt))
             .await
-            .map(|result| result.is_some())
+            .map(Option::unwrap_or_default)
     }
 
     async fn archive_pages(

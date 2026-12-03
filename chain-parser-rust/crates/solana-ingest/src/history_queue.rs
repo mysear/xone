@@ -1601,7 +1601,7 @@ impl HistoryQueue {
         &self,
         page: &HistoryArchivePage,
         receipt: &HistoryArchiveReceipt,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if receipt.manifest != page.manifest {
             return Err(err("HISTORY_ARCHIVE_IDENTITY"));
         }
@@ -1610,25 +1610,26 @@ impl HistoryQueue {
         let receipt_key = format!("{ARCHIVE_PREFIX}{}", page.suffix);
         let mut db = self.lock()?;
         let mut state = self.state(&db)?;
-        if state.paused || state.local_records() == 0 {
-            return Err(err("HISTORY_ARCHIVE_STALE"));
-        }
         {
             let local = db
                 .db
                 .get_pinned(key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?;
-            if local.as_deref() != Some(page.payload.as_ref()) {
+            let archived = db
+                .db
+                .get_pinned(receipt_key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?;
+            if let Some(archived) = archived {
+                if local.is_none() && archived.as_ref() == bytes.as_slice() {
+                    return Ok(false);
+                }
+                return Err(err("HISTORY_CORRUPT"));
+            }
+            if state.paused || state.local_records() == 0
+                || local.as_deref() != Some(page.payload.as_ref())
+            {
                 return Err(err("HISTORY_ARCHIVE_STALE"));
             }
-        }
-        if db
-            .db
-            .get_pinned(receipt_key.as_bytes())
-            .map_err(|_| err("HISTORY_READ"))?
-            .is_some()
-        {
-            return Err(err("HISTORY_CORRUPT"));
         }
 
         let mut batch = WriteBatch::default();
@@ -1674,7 +1675,8 @@ impl HistoryQueue {
         batch.delete(key);
         batch.put(receipt_key, bytes);
         batch.put(KEY, encode(&state, &self.registration.limits)?);
-        write(&mut db, batch)
+        write(&mut db, batch)?;
+        Ok(true)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
