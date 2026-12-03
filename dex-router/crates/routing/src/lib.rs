@@ -400,7 +400,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V18";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V19";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -1447,6 +1447,27 @@ fn search_candidates_inner(
                                 // using a split-size probe as well. Full-order
                                 // average prices alone discard useful small pools.
                                 if *amount != *input {
+                                    let can_probe_larger = evaluations + prefix_evaluations < budget.max_expansions
+                                        && !cutoff_reached(has_full_path);
+                                    if let Some(path) = candidate.as_mut().filter(|path| {
+                                        can_probe_larger && path.amount_in != *input
+                                    }) {
+                                        let partial = &probes[1..];
+                                        let index = partial.partition_point(|probe| probe <= amount);
+                                        if let Some(larger) = partial.get(index) {
+                                            execution.check_deadline()?;
+                                            evaluations += 1;
+                                            if let Ok(output) = probe_path(&next, larger, funds) {
+                                                if rate.as_ref().is_none_or(|(old_output, old_input)| {
+                                                    &output.0 * &old_input.0 > &old_output.0 * &larger.0
+                                                }) {
+                                                    rate = Some((output.clone(), larger.clone()));
+                                                }
+                                                path.amount_in = larger.clone();
+                                                path.amount_out = output;
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
                             }
