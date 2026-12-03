@@ -628,11 +628,16 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         and all(isinstance(edge, dict) and edge.get('to') == token
                                 for edge, token in zip(edges, tokens[1:])),
                         'historical-router-replay-route-path')
-                for edge in edges:
+                for index, edge in enumerate(edges):
                     pool_id = edge.get('pool_id')
                     pool = archived_pools.get(pool_id) if isinstance(pool_id, str) else None
                     require(pool is not None and edge.get('protocol') == pool['protocol'],
                             'historical-router-replay-route-pool')
+                    direction = edge.get('zero_for_one')
+                    require(type(direction) is bool, 'historical-router-replay-route-direction')
+                    token_in, token_out = ('token0', 'token1') if direction else ('token1', 'token0')
+                    require(tokens[index] == pool[token_in] and tokens[index + 1] == pool[token_out],
+                            'historical-router-replay-route-direction')
             for route_field, total_field in (('amount_in', input_field),
                                              ('amount_out', 'grossBuyAmount')):
                 amounts = [route.get(route_field) for route in routes]
