@@ -683,17 +683,24 @@ impl Parser {
                     let committed_wal=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.committed_wal()?;
                     writer.checkpoint_committed(committed_wal.clone()).await?;
                     published_in_session = true;
+                    let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
+                    let native_bytes=native_refs.iter().map(|r|r.bytes).sum::<u64>();
+                    let should_rotate = proofs.is_empty()
+                        && (record.cursor.sequence >= cfg.max_wal_records as u64
+                            || native_refs.len() >= cfg.max_stream_slots
+                            || native_bytes.saturating_add(retained_estimate).saturating_add(65536)
+                                >= cfg.max_wal_bytes as u64 / 2);
                     self.stream_update(&chain.key, |s| {
-                        s.phase = "LIVE".into();
+                        // Set the gate under the same chain actor that protects
+                        // the owner receipt so cached scope cannot supersede it.
+                        s.phase = if should_rotate { "DRAIN_AND_MARK_UNCERTAIN" } else { "LIVE" }.into();
                         s.session_committed = true;
                         s.replay_sufficient = replay_sufficient;
                         s.last_error.clear();
                         s.committed_cursor = record.cursor.sequence;
                         s.catalog_identity = identity.clone();
                     });
-                    let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
-                    let native_bytes=native_refs.iter().map(|r|r.bytes).sum::<u64>();
-                    if proofs.is_empty() && (record.cursor.sequence>=cfg.max_wal_records as u64 || native_refs.len()>=cfg.max_stream_slots || native_bytes.saturating_add(retained_estimate).saturating_add(65536)>=cfg.max_wal_bytes as u64/2) {
+                    if should_rotate {
                         rotation=Some(committed_wal);return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
                     }
                 }
