@@ -7,13 +7,14 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// These parent-independent Bedrock rules follow the pinned op-geth beacon
-// engine. OP Mainnet's transition is block-number based, including its migrated
-// genesis at opBedrockHeight. Legacy headers retain their existing handling.
-// Parent-dependent fees, timestamps and execution outputs are outside this check.
-func verifyOPMainnetHeaderRules(header *types.Header) error {
-	if header.Number.Uint64() < opBedrockHeight {
+// These parent-independent rules follow the pinned op-geth beacon engine.
+// Base starts at Bedrock, while OP Mainnet includes pre-Bedrock history.
+func verifyOPHeaderRules(chainKey string, header *types.Header) error {
+	if chainKey == "evm:10" && header.Number.Uint64() < opBedrockHeight {
 		return nil
+	}
+	if len(header.Extra) > int(params.MaximumExtraDataSize) {
+		return errors.New("OP_HEADER_EXTRA_DATA")
 	}
 	if header.Difficulty == nil || header.Difficulty.Sign() != 0 {
 		return errors.New("OP_HEADER_DIFFICULTY")
@@ -29,6 +30,20 @@ func verifyOPMainnetHeaderRules(header *types.Header) error {
 	}
 	if header.GasUsed > header.GasLimit {
 		return errors.New("OP_HEADER_GAS_USED")
+	}
+	if header.Time < opEcotoneTime {
+		if header.BlobGasUsed != nil || header.ExcessBlobGas != nil || header.ParentBeaconRoot != nil {
+			return errors.New("OP_HEADER_BLOB_FIELDS_BEFORE_ECOTONE")
+		}
+		return nil
+	}
+	if header.BlobGasUsed == nil || header.ExcessBlobGas == nil || header.ParentBeaconRoot == nil ||
+		*header.ExcessBlobGas != 0 {
+		return errors.New("OP_HEADER_ECOTONE_BLOB_FIELDS")
+	}
+	// Jovian reuses blobGasUsed for the data availability footprint.
+	if header.Time < opJovianTime && *header.BlobGasUsed != 0 {
+		return errors.New("OP_HEADER_BLOB_GAS_BEFORE_JOVIAN")
 	}
 	return nil
 }

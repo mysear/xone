@@ -139,11 +139,11 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 	}
 	if chainKey == "evm:10" {
 		out.opFeeRecipient = header.Coinbase
-		if err := verifyOPMainnetHeaderRules(&header); err != nil {
-			return out, err
-		}
 	}
 	if chainKey == "evm:10" || chainKey == "evm:8453" {
+		if err := verifyOPHeaderRules(chainKey, &header); err != nil {
+			return out, err
+		}
 		if err := verifyOPWithdrawalFields(&header, fields["withdrawals"]); err != nil {
 			return out, err
 		}
