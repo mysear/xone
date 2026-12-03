@@ -80,6 +80,9 @@ pub fn replay_with_authority(
     if !(1..=16).contains(&requests.len()) {
         return Err(err("HISTORICAL_QUOTE_REQUEST_LIMIT"));
     }
+    if requests.iter().any(|request| !request.is_object()) {
+        return Err(err("HISTORICAL_QUOTE_INVALID_REQUEST"));
+    }
     let report: BankReport = serde_json::from_value(report).map_err(|_| bad())?;
     if report.scope != "offline-native-wal-segment"
         || !report.evidence_only
