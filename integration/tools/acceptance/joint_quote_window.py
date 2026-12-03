@@ -100,21 +100,28 @@ def scope_binding(quote):
     order_amount = atoms(quote["buyAmount"] if quote["kind"] == "EXACT_OUT" else quote["sellAmount"])
     require(parts <= order_amount, "retained grid repeats atomic boundaries")
     integer(retained["maxSplits"], 1, min(parts, paths, 8))
-    integer(retained["maxEvaluations"], 1)
+    allocation_limit = integer(retained["maxEvaluations"], 1)
     search = quality["candidateSearch"]
     for name in ("maxHops", "maxCandidates", "maxExpansions", "probeParts"):
         integer(search[name], 1)
+    require(paths <= search["maxCandidates"], "retained path count exceeds candidate limit")
+    allocation = quality.get("allocationSearch", {})
+    if "evaluations" in allocation:
+        integer(allocation["evaluations"], 1, allocation_limit)
     ranking = quality.get("costRanking", {})
     scope = {"retainedAllocationScope": retained, "excludedPools": quality.get("excludedPools"),
             "candidateSearch": {key: search.get(key) for key in
                                 ("strategy", "maxHops", "maxCandidates", "maxExpansions", "probeParts")},
-            "allocationStrategy": quality.get("allocationSearch", {}).get("strategy"),
+            "allocationStrategy": allocation.get("strategy"),
             "economicPolicyHash": quote.get("economicPolicyHash"), "estimateOnly": quote.get("estimateOnly") is True,
             "priceBookHash": ranking.get("priceBookHash"), "publicationRevision": ranking.get("publicationRevision")}
     pool_state = quality.get("retainedAllocationV2PoolStateSha256")
     if pool_state is not None:
         require(sha256(pool_state), "invalid retained V2 pool state digest")
         scope["retainedAllocationV2PoolStateSha256"] = pool_state
+    if "searchPolicyHash" in quote:
+        require(sha256(quote["searchPolicyHash"]), "invalid quote search policy digest")
+        scope["searchPolicyHash"] = quote["searchPolicyHash"]
     if ranking.get("costAdjustmentApplied") is True:
         costs = quote["costs"]
         scope["executionFeeScope"] = {"scope": ranking["scope"], "authority": ranking["authority"],
