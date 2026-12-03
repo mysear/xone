@@ -545,6 +545,7 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             and result.get('request_sha256') == request_digest,
             'historical-router-replay-binding')
     estimates = result.get('estimates')
+    archived_pools = {pool['pool_id']: pool for pool in selected.get('pools', [])}
     live_fields = {'snapshotRef', 'quoteViewId', 'graphVersion', 'protocolViewIds', 'quoteId'}
     require(isinstance(estimates, list) and len(estimates) == len(request_rows)
             and all(isinstance(estimate, dict) and estimate.get('estimateOnly') is True
@@ -627,6 +628,11 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         and all(isinstance(edge, dict) and edge.get('to') == token
                                 for edge, token in zip(edges, tokens[1:])),
                         'historical-router-replay-route-path')
+                for edge in edges:
+                    pool_id = edge.get('pool_id')
+                    pool = archived_pools.get(pool_id) if isinstance(pool_id, str) else None
+                    require(pool is not None and edge.get('protocol') == pool['protocol'],
+                            'historical-router-replay-route-pool')
             for route_field, total_field in (('amount_in', input_field),
                                              ('amount_out', 'grossBuyAmount')):
                 amounts = [route.get(route_field) for route in routes]
