@@ -226,6 +226,7 @@ function renderQuote(q) {
     const reasons = [];
     if (search?.poolLimitHit) reasons.push('每跳候选池上限');
     if (search?.candidateLimitDropped > 0) reasons.push(`候选路线数量上限（截断 ${search.candidateLimitDropped} 条）`);
+    if (search?.searchWorkLimitHit) reasons.push('候选展开或评估上限');
     if (search?.traversalLimitHit || quality.traversalBudget?.budgetExhausted) {
       reasons.push('池状态遍历上限');
     }

@@ -501,6 +501,7 @@ impl Api {
                     "budgetExhausted": candidates.budget_exhausted,
                     "poolLimitHit": candidates.pool_limit_hit,
                     "candidateLimitDropped": candidates.candidate_limit_dropped,
+                    "searchWorkLimitHit": candidates.search_work_limit_hit,
                     "traversalLimitHit": candidates.traversal_limit_hit,
                     "traversalBudget": super::candidate_traversal_budget(candidates.traversal),
                     "refinementDeadlineHit": candidates.refinement_deadline_hit,

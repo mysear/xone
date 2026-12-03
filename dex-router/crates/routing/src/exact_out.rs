@@ -35,6 +35,7 @@ impl ExactOutPathQuote {
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
     pub candidate_limit_dropped: usize,
+    pub search_work_limit_hit: bool,
     pub pool_limit_hit: bool,
     pub traversal_limit_hit: bool,
     pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
@@ -1270,6 +1271,7 @@ fn search_candidates_inner(
         candidates.remove(rank);
     }
     let remaining = budget.max_candidates - usize::from(fallback.is_some());
+    let search_work_limit_hit = exhausted;
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
     if candidate_limit_dropped > 0 {
         exhausted = true;
@@ -1308,6 +1310,7 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
         candidate_limit_dropped,
+        search_work_limit_hit,
         pool_limit_hit,
         traversal_limit_hit: false,
         traversal: None,
