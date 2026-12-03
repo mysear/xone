@@ -2458,9 +2458,23 @@ async fn quote_options(
             "pools": pools,
         }));
     }
-    Ok(Json(
-        json!({"protocolCatalog":xone_protocol_math::capabilities::catalog(),"chains": chains, "engineVersion": "xone-router/0.1", "limits":{"maxHops":api.config.config.routing.max_hops,"maxSplits":api.config.config.routing.max_splits}}),
-    ))
+    let config = &api.config.config;
+    Ok(Json(json!({
+        "protocolCatalog": xone_protocol_math::capabilities::catalog(),
+        "chains": chains,
+        "engineVersion": "xone-router/0.1",
+        "economicPolicyHash": api.config.economic_hash,
+        "limits": {
+            "maxHops": config.routing.max_hops,
+            "maxSplits": config.routing.max_splits,
+            "maxCandidates": config.routing.max_candidates,
+            "maxExpansions": config.routing.max_expansions,
+            "splitParts": config.routing.split_parts,
+            "quoteTimeoutMs": config.api.quote_timeout_ms,
+            "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
+            "solanaCandidateCostMaxPlans": config.simulation.solana_candidate_cost_max_plans,
+        }
+    })))
 }
 
 async fn chain_status(
