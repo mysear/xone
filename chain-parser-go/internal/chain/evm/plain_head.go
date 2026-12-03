@@ -27,10 +27,10 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 		}
 		peer := *a
 		peer.Client = provider
-		block, _, err := peer.plainBlock(ctx, tag)
+		block, _, err := peer.plainBlock(ctx, tag, true)
 		if err != nil {
 			switch rpc.Classify(err) {
-			case rpc.Transient, rpc.Unavailable, rpc.RateLimited:
+			case rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.InvalidResponse:
 				continue
 			}
 			return RawBlock{}, err

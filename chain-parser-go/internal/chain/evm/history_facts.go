@@ -31,7 +31,7 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
-	b, e := a.Block(ctx, tag)
+	b, e := a.readBlock(ctx, tag, true)
 	if e != nil {
 		return empty, nil, e
 	}

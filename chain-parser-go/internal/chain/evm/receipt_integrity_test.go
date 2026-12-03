@@ -162,3 +162,26 @@ func TestPlainBlockRetriesInvalidTransactionLayout(t *testing.T) {
 		t.Fatalf("block = %+v, err = %v", block, err)
 	}
 }
+
+func TestPlainHeaderRetriesUnusableTimestamp(t *testing.T) {
+	server := func(hash, timestamp string) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": 1,
+				"result": map[string]any{
+					"number": "0x64", "hash": hash, "parentHash": "parent",
+					"timestamp": timestamp, "transactions": []string{},
+				},
+			})
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	first := server("bad", "0x2000000000000001")
+	second := server("good", "0x64")
+	adapter := Adapter{Client: rpc.New([]string{first.URL, second.URL}, time.Second, 1<<20)}
+	header, err := adapter.Header(context.Background(), "0x64")
+	if err != nil || header.Hash != "good" || header.TimestampMS != 100_000 {
+		t.Fatalf("header = %+v, err = %v", header, err)
+	}
+}

@@ -215,14 +215,18 @@ func validateReceiptsContext(ctx context.Context, b RawBlock, receipts []Receipt
 	return nil
 }
 func (a *Adapter) Block(ctx context.Context, tag string) (RawBlock, error) {
+	return a.readBlock(ctx, tag, false)
+}
+
+func (a *Adapter) readBlock(ctx context.Context, tag string, requireReference bool) (RawBlock, error) {
 	if !strings.HasPrefix(tag, "0x") {
-		return a.blockByNumber(ctx, tag)
+		return a.blockByNumber(ctx, tag, requireReference)
 	}
 	height, err := quantity(tag)
 	if err != nil {
 		return RawBlock{}, err
 	}
-	block, err := a.blockByNumber(ctx, tag)
+	block, err := a.blockByNumber(ctx, tag, requireReference)
 	if err != nil {
 		return block, err
 	}
@@ -233,7 +237,7 @@ func (a *Adapter) Block(ctx context.Context, tag string) (RawBlock, error) {
 	return block, nil
 }
 
-func (a *Adapter) blockByNumber(ctx context.Context, tag string) (RawBlock, error) {
+func (a *Adapter) blockByNumber(ctx context.Context, tag string, requireReference bool) (RawBlock, error) {
 	if a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		return a.nativeRuntimeBlock(ctx, tag)
 	}
@@ -245,8 +249,9 @@ func (a *Adapter) blockByNumber(ctx context.Context, tag string) (RawBlock, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
-	b, providerID, err := a.plainBlock(ctx, tag)
-	if err != nil || a.OnlineMaxAgeMS == 0 || !movingHeadTag(tag) {
+	checkFreshness := a.OnlineMaxAgeMS > 0 && movingHeadTag(tag)
+	b, providerID, err := a.plainBlock(ctx, tag, requireReference || checkFreshness)
+	if err != nil || !checkFreshness {
 		return b, err
 	}
 	ref, err := blockReference(a.Chain.Key, b)
@@ -260,11 +265,16 @@ func (a *Adapter) blockByNumber(ctx context.Context, tag string) (RawBlock, erro
 	return a.selectFreshPlainHead(ctx, tag, providerID, ref)
 }
 
-func (a *Adapter) plainBlock(ctx context.Context, tag string) (RawBlock, string, error) {
+func (a *Adapter) plainBlock(ctx context.Context, tag string, requireReference bool) (RawBlock, string, error) {
 	var b RawBlock
 	providerID, e := rpc.CallValidated(ctx, a.Client, "eth_getBlockByNumber", []any{tag, false}, &b, func(candidate *RawBlock) error {
 		if candidate.Hash == "" || candidate.ParentHash == "" {
 			return errors.New("BLOCK_IDENTITY")
+		}
+		if requireReference {
+			if _, err := blockReference(a.Chain.Key, *candidate); err != nil {
+				return err
+			}
 		}
 		for _, p := range a.Chain.Pools {
 			if p.Protocol == domain.ManagedV2Protocol || p.Protocol == domain.ManagedV2ScheduledProtocol || p.Protocol == domain.ManagedV2BptProtocol || p.Protocol == domain.ManagedV2BreakerProtocol {
@@ -298,7 +308,7 @@ func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef
 func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
-	b, e := a.Block(ctx, tag)
+	b, e := a.readBlock(ctx, tag, true)
 	if e != nil {
 		return domain.BlockRef{}, nil, nil, e
 	}
@@ -514,7 +524,7 @@ func (a *Adapter) Header(ctx context.Context, tag string) (domain.BlockRef, erro
 	if a.Chain.Key == "evm:43114" && a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 && tag == "finalized" {
 		return a.avalancheFinalizedHeader(ctx)
 	}
-	b, e := a.Block(ctx, tag)
+	b, e := a.readBlock(ctx, tag, true)
 	if e != nil {
 		return domain.BlockRef{}, e
 	}

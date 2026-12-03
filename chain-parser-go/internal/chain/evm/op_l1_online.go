@@ -118,7 +118,7 @@ func (r OPCurrentHeaderReader) Header(ctx context.Context, tag string) (domain.B
 	a := r.Adapter
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
-	b, err := a.Block(ctx, tag)
+	b, err := a.readBlock(ctx, tag, true)
 	if err != nil {
 		return domain.BlockRef{}, err
 	}
