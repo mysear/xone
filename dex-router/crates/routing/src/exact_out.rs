@@ -937,9 +937,7 @@ fn search_candidates_inner(
             if tokens.contains(from) || edges.iter().any(|e| e.pool_id == edge.pool_id) {
                 continue;
             }
-            let mut next_edges = vec![edge.clone()];
-            next_edges.extend(edges.iter().cloned());
-            if from != sell && next_edges.len() == budget.max_hops {
+            if from != sell && edges.len() + 1 == budget.max_hops {
                 continue;
             }
             if let Some(limit) = execution.max_pools_per_hop {
@@ -949,6 +947,9 @@ fn search_candidates_inner(
                 }
                 hop_pools.insert(edge.pool_id.as_str());
             }
+            let mut next_edges = Vec::with_capacity(edges.len() + 1);
+            next_edges.push(edge.clone());
+            next_edges.extend(edges.iter().cloned());
             let paired = edges
                 .first()
                 .filter(|next| crate::can_pair_orca(edge, next))
