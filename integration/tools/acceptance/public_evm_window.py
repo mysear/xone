@@ -1194,6 +1194,9 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         windows = online['quote_windows']
         require(isinstance(windows, list) and 2 <= len(windows) <= min(4, len(online['records'])),
                 'PUBLIC_WINDOW_CONSECUTIVE_QUOTE_COUNT')
+        require(all(windows[-1].get(key) == online.get(key)
+                    for key in ('quotes', 'quoter_observations', 'quoter_rpc_urls')),
+                'PUBLIC_WINDOW_TERMINAL_QUOTE_EVIDENCE')
         checks = []
         for record, window in zip(online['records'][-len(windows):], windows):
             require(window['snapshot_ref'] == record['reference'], 'PUBLIC_WINDOW_QUOTE_SNAPSHOT')
@@ -1423,16 +1426,16 @@ def main(argv=None):
         target = dict(target, public_pool_probe=alternative)
     quote_scope = target['chain_key'], target['public_pool_probe']['protocol']
     op_stack = OP_STACK_V2_PROBE_CHAINS.get(quote_scope[1]) == quote_scope[0]
-    if args.quote_blocks > 1 and (args.quote_binary is None or args.replay_directory is not None):
+    if args.quote_blocks > 1 and args.quote_binary is None and args.replay_directory is None:
         parser.error('--quote-blocks requires a live quote capture')
     if args.quote_binary is not None and (args.replay_directory is not None and not op_stack or
             quote_scope not in SWAP_WITNESSES and
             not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
         parser.error('--quote-binary requires a supported live window or a retained OP Stack V2 window')
     contract_quotes = quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS or op_stack
-    if args.require_dual_quoter and (not contract_quotes or args.quote_binary is None
-                                     or args.replay_directory is not None):
-        parser.error('--require-dual-quoter requires a live contract quote capture')
+    if args.require_dual_quoter and (not contract_quotes or
+                                     args.quote_binary is None and args.replay_directory is None):
+        parser.error('--require-dual-quoter requires a live or retained contract quote capture')
     if args.quoter_rpc_urls is not None and (not contract_quotes or args.quote_binary is None
                                              or args.replay_directory is not None
                                              or not valid_quoter_sources(args.quoter_rpc_urls)):
@@ -1460,6 +1463,12 @@ def main(argv=None):
             quote_binary = args.quote_binary.resolve() if args.quote_binary is not None else None
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
                                      target, args.commits, args.require_swaps, parlia=parlia, quote_binary=quote_binary)
+            batches = result.get('consecutive_quote_checks', [])
+            if args.quote_blocks > 1:
+                require(len(batches) >= args.quote_blocks, 'PUBLIC_WINDOW_CONSECUTIVE_QUOTE_COUNT')
+            if args.require_dual_quoter:
+                require(all(valid_quoter_sources(batch.get('quoter_rpc_urls', []))
+                            for batch in batches or [result]), 'PUBLIC_WINDOW_QUOTER_SOURCES')
             print(json.dumps(result), flush=True)
             return 0
         node_rpc_url = avalanche_node_rpc(args.avalanche_node) if args.avalanche_node is not None else None
