@@ -18,6 +18,7 @@ pub struct CostRanking {
     pub priced_candidates: usize,
     pub unavailable_candidates: usize,
     pub execution_rejected_candidates: usize,
+    pub interrupted_candidates: usize,
     pub cost_adjustment_applied: bool,
     /// Signed, full-width comparison value; negative output is never clamped.
     pub signed_objective_token_units: Option<String>,
@@ -126,6 +127,7 @@ pub(crate) struct Scorer<'a, A> {
     evaluated: usize,
     unavailable: usize,
     rejected: usize,
+    interrupted: usize,
 }
 impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn new(evaluator: &'a mut CostEvaluator<'a, A>) -> Self {
@@ -136,6 +138,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             evaluated: 0,
             unavailable: 0,
             rejected: 0,
+            interrupted: 0,
         }
     }
     pub(crate) fn execution_rejected(&self) -> bool {
@@ -144,7 +147,13 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
-        let result = (self.evaluator)(allocation)?;
+        let result = match (self.evaluator)(allocation) {
+            Ok(result) => result,
+            Err(error) => {
+                self.interrupted += 1;
+                return Err(error);
+            }
+        };
         self.evaluated += 1;
         let cost = match result {
             CandidateCost::Priced(cost) => cost,
@@ -193,6 +202,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             priced_candidates: priced,
             unavailable_candidates: self.unavailable,
             execution_rejected_candidates: self.rejected,
+            interrupted_candidates: self.interrupted,
             cost_adjustment_applied: applied,
             signed_objective_token_units: None,
             selected_cost_token_units: None,
