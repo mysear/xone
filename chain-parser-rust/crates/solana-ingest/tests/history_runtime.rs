@@ -811,6 +811,7 @@ async fn public_history_rpc(
                         "transaction": {
                             "signatures": [bs58::encode([9u8; 64]).into_string()],
                             "message": {"accountKeys":[], "instructions":[], "recentBlockhash":blockhash(0),
+                                        "header":{"numRequiredSignatures":1},
                                         "transactionConfig":{"computeUnitLimit":300000}}
                         },
                         "meta": {"fee":5000,"err":null}

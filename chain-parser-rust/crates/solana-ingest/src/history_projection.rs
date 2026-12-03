@@ -15,6 +15,7 @@ enum Fields {
     Wire,
     Meta,
     Message,
+    Header,
     Shape,
     Full,
     Complete,
@@ -75,6 +76,8 @@ impl Visitor<'_> for Key {
             (Meta, "err") => ("err", Discard),
             (Meta, "fee") => ("fee", Full),
             (Message, "transactionConfig") => ("transactionConfig", Shape),
+            (Message, "header") => ("header", Header),
+            (Header, "numRequiredSignatures") => ("numRequiredSignatures", Full),
             _ => return Ok(None),
         }))
     }

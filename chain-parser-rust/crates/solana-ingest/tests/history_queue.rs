@@ -457,7 +457,8 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     block.transactions = json!([{
         "version":"legacy",
         "meta":{"err":null,"fee":5000,"logMessages":["S".repeat(24 << 10)]},
-        "transaction":{"signatures":[bs58::encode([9; 64]).into_string()],"message":{}},
+        "transaction":{"signatures":[bs58::encode([9; 64]).into_string()],
+                       "message":{"header":{"numRequiredSignatures":1}}},
     }]);
     let mut successor = history_block(2, 2, 1, 1);
     successor.hash = claim.head.hash.clone();

@@ -171,7 +171,10 @@ mod transaction_version_tests {
         let tx = json!({
             "version": 1,
             "transaction": {
-                "message": {"transactionConfig": {"computeUnitLimit": 300000}},
+                "message": {
+                    "header": {"numRequiredSignatures": 1},
+                    "transactionConfig": {"computeUnitLimit": 300000},
+                },
                 "signatures": [signature],
             },
             "meta": {"err": null, "fee": 5000, "logMessages": ["keep the exact raw receipt"]},
@@ -186,6 +189,7 @@ mod transaction_version_tests {
             ),
             ("/transaction/signatures", json!([])),
             ("/transaction/signatures/0", json!("too short")),
+            ("/transaction/message/header/numRequiredSignatures", json!(2)),
             ("/meta", Value::Null),
             ("/meta/fee", json!("5000")),
         ] {
@@ -255,11 +259,13 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
                 || t["meta"]["fee"].as_u64().is_none()
                 || !t["transaction"]["message"].is_object()
                 || t["transaction"]["signatures"].as_array().is_none_or(|s| {
+                    let required = t["transaction"]["message"]["header"]["numRequiredSignatures"]
+                        .as_u64();
                     s.is_empty()
+                        || s.len() > u8::MAX as usize
+                        || required != Some(s.len() as u64)
                         || s.iter().any(|v| {
-                            v.as_str().is_none_or(|s| {
-                                !bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 64)
-                            })
+                            v.as_str().is_none_or(|s| !fixed_base58::<64>(s, 88))
                         })
                 })
         })
@@ -405,7 +411,14 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
 }
 
 fn hash32(s: &str) -> bool {
-    bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
+    fixed_base58::<32>(s, 44)
+}
+
+fn fixed_base58<const N: usize>(value: &str, max_len: usize) -> bool {
+    (N..=max_len).contains(&value.len())
+        && bs58::decode(value)
+            .onto(&mut [0u8; N][..])
+            .is_ok_and(|decoded| decoded == N)
 }
 fn validate_header_fields(
     slot: u64,
