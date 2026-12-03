@@ -153,28 +153,26 @@ pub(super) fn off_grid_proposals<'a>(
     if total.0 <= BigUint::from(limits.parts) || limits.max_splits < 2 {
         return Vec::new();
     }
-    // A concentrated or shared-pool candidate must not disable off-grid
-    // proposals for the independent reserve paths in the same search result.
-    let by_id: BTreeMap<_, _> = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
+    // Retain independent candidates with a usable reserve or linear model.
+    let Some(index) = constant_product_bound::PoolIndex::new(pools) else {
+        return Vec::new();
+    };
+    let by_id: BTreeMap<_, _> = pools
+        .iter()
+        .map(|pool| (pool.pool_id.as_str(), pool))
+        .collect();
     let mut used_pools = BTreeSet::new();
     let selected = paths
         .enumerate()
+        .take_while(|_| can_continue())
         .filter(|(_, edges)| {
             let mut physical = BTreeSet::new();
             if edges.is_empty()
                 || !edges.iter().all(|edge| {
-                    let reserve_curve = match edge.protocol.as_str() {
-                        "uniswap-v2" | "sushiswap-v2" | "pancake-v2" => true,
-                        xone_domain::v2_swap::PROFILE => by_id
-                            .get(edge.pool_id.as_str())
-                            .and_then(|pool| {
-                                let swap = pool.v2.as_ref()?.swap.as_ref()?;
-                                Some(swap.raw_balance0 == pool.reserve0 && swap.raw_balance1 == pool.reserve1)
-                            })
-                            .unwrap_or(false),
-                        _ => false,
-                    };
-                    reserve_curve
+                    by_id
+                        .get(edge.pool_id.as_str())
+                        .is_some_and(|pool| isolated_pool_accounting(pool))
+                        && index.supports_split_edge(edge, quantity)
                         && !used_pools.contains(edge.pool_id.as_str())
                         && physical.insert(edge.pool_id.as_str())
                 })
@@ -190,29 +188,29 @@ pub(super) fn off_grid_proposals<'a>(
     if selected.len() < 2 || !independent_paths(pools, eligible_paths()) {
         return Vec::new();
     }
-    constant_product_bound::reserve_split_proposals(
-        pools,
-        eligible_paths(),
-        total,
-        quantity,
-        limits.max_splits,
-        can_continue,
-    )
-    .into_iter()
-    .filter(|proposal| {
-        !on_grid(
+    index
+        .reserve_split_proposals(
+            eligible_paths(),
             total,
-            limits.parts,
-            proposal.iter().map(|(_, amount)| amount),
+            quantity,
+            limits.max_splits,
+            can_continue,
         )
-    })
-    .map(|proposal| {
-        proposal
-            .into_iter()
-            .map(|(index, amount)| (selected[index].0, amount))
-            .collect()
-    })
-    .collect()
+        .into_iter()
+        .filter(|proposal| {
+            !on_grid(
+                total,
+                limits.parts,
+                proposal.iter().map(|(_, amount)| amount),
+            )
+        })
+        .map(|proposal| {
+            proposal
+                .into_iter()
+                .map(|(index, amount)| (selected[index].0, amount))
+                .collect()
+        })
+        .collect()
 }
 
 pub struct OptimizationResult {

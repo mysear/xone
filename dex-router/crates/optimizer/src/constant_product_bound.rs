@@ -252,33 +252,40 @@ pub fn evaluate<'a>(
     index.evaluate(paths, objective)
 }
 
-pub(super) fn reserve_split_proposals<'a>(
-    pools: &[Pool],
-    paths: impl IntoIterator<Item = &'a [Edge]>,
-    amount: &Amount,
-    quantity: Quantity,
-    max_splits: usize,
-    can_continue: impl Fn() -> bool,
-) -> Vec<Vec<(usize, BigUint)>> {
-    let Some(index) = PoolIndex::new(pools) else {
-        return Vec::new();
-    };
-    let Some(rates) = max_path_rate(
-        &index.by_id,
-        paths,
-        matches!(quantity, Quantity::Output),
-        &can_continue,
-    ) else {
-        return Vec::new();
-    };
-    reserve_curve_bound::split_proposals(
-        &rates.curves,
-        (&rates.output, &rates.input),
-        &amount.0,
-        quantity,
-        max_splits,
-        can_continue,
-    )
+impl PoolIndex<'_> {
+    pub(super) fn supports_split_edge(&self, edge: &Edge, quantity: Quantity) -> bool {
+        self.by_id.get(edge.pool_id.as_str()).is_some_and(|pool| {
+            pool.protocol == edge.protocol
+                && pool.token_behavior == "standard"
+                && step_rate(pool, edge, matches!(quantity, Quantity::Output)).is_some()
+        })
+    }
+
+    pub(super) fn reserve_split_proposals<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a [Edge]>,
+        amount: &Amount,
+        quantity: Quantity,
+        max_splits: usize,
+        can_continue: impl Fn() -> bool,
+    ) -> Vec<Vec<(usize, BigUint)>> {
+        let Some(rates) = max_path_rate(
+            &self.by_id,
+            paths,
+            matches!(quantity, Quantity::Output),
+            &can_continue,
+        ) else {
+            return Vec::new();
+        };
+        reserve_curve_bound::split_proposals(
+            &rates.curves,
+            (&rates.output, &rates.input),
+            &amount.0,
+            quantity,
+            max_splits,
+            can_continue,
+        )
+    }
 }
 
 fn evaluate_index<'a>(
