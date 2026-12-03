@@ -3465,6 +3465,9 @@ impl HistoryRuntime {
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
+            if xone_observability::now_ms() >= claim.lease_until_ms {
+                return Ok(());
+            }
             let queue = q.clone();
             let job = claim.clone();
             let reason = reason.to_owned();
@@ -3478,6 +3481,10 @@ impl HistoryRuntime {
             })
             .await
             .map_err(|_| err("HISTORY_WORKER_JOIN"))?;
+            if result.as_ref().is_err_and(|error| error.0 == "HISTORY_STALE_CLAIM") {
+                // A control change or a later claim already retired this lease.
+                return Ok(());
+            }
             if result.as_ref().is_err_and(|e| e.0 == "HISTORY_OWNER_BUSY")
                 && tokio::time::Instant::now() < deadline
             {
@@ -3961,6 +3968,7 @@ impl HistoryRuntime {
                 self.settle(queue, &claim, true, &e.0).await?;
                 Ok(true)
             }
+            Err(e) if e.0 == "HISTORY_STALE_CLAIM" => Ok(false),
             Err(e) => {
                 self.settle(queue, &claim, false, &e.0).await?;
                 Err(e)
