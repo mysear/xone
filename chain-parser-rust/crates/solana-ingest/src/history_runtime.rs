@@ -605,6 +605,14 @@ fn valid_transaction_message(transaction: &Value) -> bool {
 }
 
 fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()> {
+    verify_block_signatures_with_cancel(transactions, witness, &|| false)
+}
+
+fn verify_block_signatures_with_cancel(
+    transactions: &[Value],
+    witness: &Value,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
     let mismatch = || err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH");
     let signatures = witness.as_array().ok_or_else(mismatch)?;
     if transactions.len() != signatures.len() {
@@ -612,6 +620,9 @@ fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()
     }
     let mut seen = BTreeSet::new();
     for (transaction, signature) in transactions.iter().zip(signatures) {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         let primary = signature.as_str().ok_or_else(mismatch)?;
         if transaction["transaction"]["signatures"][0] != *signature || !seen.insert(primary) {
             return Err(mismatch());
@@ -1212,6 +1223,9 @@ fn validate_page_evidence_with_cancel(
     };
     let mut previous: Option<(&HistoryBlock, Option<u64>)> = None;
     for (provided, slot) in p.produced.iter().zip(enumerated) {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         let (block_time_and_height, b) = &blocks[&slot];
         let (hash, parent_slot, parent_hash, witness_time_and_height, signatures) =
             &signature_witnesses[&slot];
@@ -1220,11 +1234,12 @@ fn validate_page_evidence_with_cancel(
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
-        verify_block_signatures(
+        verify_block_signatures_with_cancel(
             b.transactions
                 .as_array()
                 .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?,
             signatures,
+            cancelled,
         )?;
         if provided.slot != b.slot
             || provided.hash != b.hash
