@@ -835,6 +835,21 @@ fn prune_completed(s: &mut State, limits: &HistoryLimits) {
         s.jobs.remove(&id);
     }
 }
+fn merge_slot_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if from <= last.1.saturating_add(1) {
+                last.1 = last.1.max(to);
+                continue;
+            }
+        }
+        merged.push((from, to));
+    }
+    merged
+}
+
 fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()> {
     if gaps.len() as u64 > limits.max_records.saturating_add(limits.max_jobs as u64) {
         if let Some(from) = gaps
@@ -854,33 +869,20 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
         }
         ranges.push((gap.from, gap.to));
     }
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (from, to) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if from <= last.1.saturating_add(1) {
-                last.1 = last.1.max(to);
-                continue;
-            }
-        }
-        merged.push((from, to));
-    }
-    let mut existing: Vec<_> = s
-        .jobs
-        .values()
-        .map(|j| (j.from, j.to))
-        .chain(s.covered.iter().map(|r| (r.from, r.to)))
-        .collect();
-    existing.sort_unstable();
-    for (from, to) in merged {
+    let existing = merge_slot_ranges(
+        s.jobs
+            .values()
+            .map(|j| (j.from, j.to))
+            .chain(s.covered.iter().map(|r| (r.from, r.to)))
+            .collect(),
+    );
+    for (from, to) in merge_slot_ranges(ranges) {
         let mut todo = Vec::new();
         let mut cursor = from;
         // Sweep the union of queued and covered intervals in height order.
         // Partially completed jobs can overlap the separate coverage index.
-        for &(old_from, old_to) in &existing {
-            if old_to < cursor {
-                continue;
-            }
+        let start = existing.partition_point(|&(_, end)| end < from);
+        for &(old_from, old_to) in &existing[start..] {
             if old_from > to {
                 break;
             }
