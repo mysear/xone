@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"xone/chain-parser-go/internal/config"
@@ -169,7 +170,10 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if err = verifyHistoryProjection(batch, e.Facts, "HISTORY_NATIVE_FACT_PROJECTION_MISMATCH"); err != nil {
 		return empty, nil, err
 	}
-	if err = verifyHistoryProjection(candidates, e.Candidates, "HISTORY_NATIVE_FACTORY_PROJECTION_MISMATCH"); err != nil {
+	// Older archives retained factory events in provider receipt order.
+	recordedCandidates := slices.Clone(e.Candidates)
+	sortHistoryCandidates(recordedCandidates)
+	if err = verifyHistoryProjection(candidates, recordedCandidates, "HISTORY_NATIVE_FACTORY_PROJECTION_MISMATCH"); err != nil {
 		return empty, nil, err
 	}
 	return batch, candidates, ctx.Err()

@@ -122,8 +122,11 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			if !ingest.IsFactoryCreationTopic(topic) {
 				continue
 			}
-			tx, _ := canonicalIndex(log.TxIndex)
-			index, _ := canonicalIndex(log.Index)
+			tx, txErr := canonicalIndex(log.TxIndex)
+			index, logErr := canonicalIndex(log.Index)
+			if txErr != nil || logErr != nil {
+				return nil, errors.New("HISTORY_CATALOG_EVENT_POSITION")
+			}
 			c, e := ingest.DecodeFactoryEvent(
 				ingest.FactoryBlock{Chain: ref.ChainKey, Anchor: ingest.Cursor{Height: ref.Number, Hash: ref.Hash}},
 				ingest.FactorySource{Address: strings.ToLower(s.Address), Version: s.Version, ProvenanceID: s.ProvenanceID},
@@ -142,7 +145,14 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			out = append(out, c)
 		}
 	}
+	sortHistoryCandidates(out)
 	return out, nil
+}
+
+func sortHistoryCandidates(candidates []ingest.FactoryCandidate) {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].LogIndex < candidates[j].LogIndex
+	})
 }
 
 // HistoryDatasetID names the exact configured swap facts and factory candidate scope.
