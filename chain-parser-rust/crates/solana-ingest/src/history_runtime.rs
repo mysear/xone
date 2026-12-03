@@ -1298,11 +1298,14 @@ struct HistorySource {
 }
 
 impl HistorySource {
-    fn cooling(&self, now: tokio::time::Instant) -> bool {
-        self.retry_at
+    fn retry_deadline(&self) -> Option<tokio::time::Instant> {
+        *self.retry_at
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some_and(|until| until > now)
+    }
+
+    fn cooling(&self, now: tokio::time::Instant) -> bool {
+        self.retry_deadline().is_some_and(|until| until > now)
     }
 
     fn defer_until(&self, until: tokio::time::Instant) {
@@ -2916,7 +2919,18 @@ impl HistoryRuntime {
                 .enumerate()
                 .filter_map(|(index, source)| (!source.cooling(now)).then_some(index));
             let Some(index) = ready.next() else {
-                break;
+                let next = untried
+                    .iter()
+                    .filter_map(|source| source.retry_deadline())
+                    .min();
+                let Some(next) = next.filter(|until| *until < deadline) else {
+                    break;
+                };
+                // A short cooldown can end within this claim's deadline.
+                // Recheck readiness after waking in case another request
+                // extended the cooldown in the meantime.
+                tokio::time::sleep_until(next).await;
+                continue;
             };
             let end = provider_deadline(deadline, 1 + ready.count());
             let source = untried.remove(index);
