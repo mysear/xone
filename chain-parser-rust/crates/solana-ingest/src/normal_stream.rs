@@ -288,17 +288,25 @@ impl Parser {
                 max_records: cfg.max_wal_records,
             },
         )?;
-        let durable_commit = {
+        let (durable_commit, budget_reached) = {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            if store.active_manifest_refs()?.is_empty() {
-                None
+            let refs = store.active_manifest_refs()?;
+            if refs.is_empty() {
+                (None, wal.len() >= cfg.max_wal_records as u64)
             } else {
                 let proof = store.recover_committed_wal()?;
                 wal.commit_checkpoint(&proof)?;
-                Some(proof)
+                let budget_reached = crate::wal_segments::rotation_needed(
+                    cfg,
+                    wal.len(),
+                    &refs,
+                    wal.retained_bytes() as u64,
+                    crate::wal_segments::catalog_bytes(&path)?,
+                )?;
+                (Some(proof), budget_reached)
             }
         };
         let recovered = wal.recovery_cursor();
@@ -306,7 +314,7 @@ impl Parser {
             .join("NATIVE_MANIFESTS")
             .try_exists()
             .map_err(|_| err("WAL_SEGMENT_READ"))?;
-        if interrupted_rotation || wal.len() >= cfg.max_wal_records as u64 {
+        if interrupted_rotation || budget_reached {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let proof = durable_commit.ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
             if proof.cursor != recovered {
@@ -733,12 +741,10 @@ impl Parser {
                     writer.checkpoint_committed(committed_wal.clone()).await?;
                     published_in_session = true;
                     let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
-                    let native_bytes=native_refs.iter().map(|r|r.bytes).sum::<u64>();
                     let should_rotate = proofs.is_empty()
-                        && (record.cursor.sequence >= cfg.max_wal_records as u64
-                            || native_refs.len() >= cfg.max_stream_slots
-                            || native_bytes.saturating_add(catalog_bytes).saturating_add(retained_estimate).saturating_add(65536)
-                                >= cfg.max_wal_bytes as u64 / 2);
+                        && crate::wal_segments::rotation_needed(
+                            cfg, record.cursor.sequence, &native_refs, retained_estimate, catalog_bytes,
+                        )?;
                     self.stream_update(&chain.key, |s| {
                         // Set the gate under the same chain actor that protects
                         // the owner receipt so cached scope cannot supersede it.

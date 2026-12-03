@@ -6,6 +6,43 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io::Write, path::Path};
 use xone_domain::{err, Result};
 const MAX_OWNER_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn catalog_bytes(active: &Path) -> Result<u64> {
+    let catalogs = active.join("NATIVE_CATALOGS");
+    if catalogs.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        size(&catalogs)
+    } else {
+        Ok(0)
+    }
+}
+
+pub(crate) fn rotation_needed(
+    config: &xone_config::YellowstoneConfig,
+    records: u64,
+    native_refs: &[crate::owner_scope::NativeManifestRef],
+    wal_bytes: u64,
+    catalog_bytes: u64,
+) -> Result<bool> {
+    if records >= config.max_wal_records as u64 || native_refs.len() >= config.max_stream_slots {
+        return Ok(true);
+    }
+    let archive_limit = config
+        .archive_retention
+        .as_ref()
+        .map_or(config.max_wal_bytes as u64, |retention| retention.max_bytes);
+    let bytes = native_refs.iter().fold(
+        wal_bytes.saturating_add(catalog_bytes).saturating_add(65536),
+        |total, reference| total.saturating_add(reference.bytes),
+    );
+    if bytes >= archive_limit.min(config.max_wal_bytes as u64) / 2 {
+        return Ok(true);
+    }
+    // Leave space for the owner receipt and session inventory, which are
+    // written after the native reference list has been finalized.
+    let index = serde_json::to_vec(native_refs).map_err(|_| err("WAL_SEGMENT_ENCODING"))?;
+    Ok(index.len() as u64 >= archive_limit.min(MAX_OWNER_MANIFEST_BYTES) / 2)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
