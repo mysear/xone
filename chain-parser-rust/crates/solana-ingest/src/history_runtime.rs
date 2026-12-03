@@ -222,10 +222,18 @@ mod transaction_version_tests {
             assert!(serde_json::from_slice::<Value>(&reply).is_err());
             assert!(history_projection::block_reply(&reply).is_err());
         }
-        let duplicate = br#"{"jsonrpc":"2.0","id":1,"result":{"parentSlot":"bad","parentSlot":2}}"#;
-        let full = rpc_result(serde_json::from_slice(duplicate).unwrap()).unwrap();
-        let compact = rpc_result(history_projection::block_reply(duplicate).unwrap()).unwrap();
-        assert_eq!(compact["parentSlot"], full["parentSlot"]);
+    }
+
+    #[test]
+    fn block_projection_rejects_duplicate_evidence_fields() {
+        for reply in [
+            br#"{"jsonrpc":"2.0","id":1,"id":1,"result":{}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1,"result":{"parentSlot":"bad","parentSlot":2}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":{"signatures":[],"signatures":[]}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":{"transactions":[{"meta":{"err":{},"err":null}}]}}"#,
+        ] {
+            assert!(history_projection::block_reply(reply).is_err());
+        }
     }
 }
 
@@ -283,7 +291,14 @@ fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()
 }
 
 fn value(r: &RpcReceipt) -> Result<Value> {
+    if r.method == "getBlock" && r.params[1]["transactionDetails"] != "full" {
+        return projected_block_value(r);
+    }
     rpc_result(serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?)
+}
+
+fn projected_block_value(r: &RpcReceipt) -> Result<Value> {
+    rpc_result(history_projection::block_reply(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?)
 }
 
 fn rpc_result(mut v: Value) -> Result<Value> {
@@ -433,7 +448,7 @@ struct BlockHeaderReply {
 
 fn fetched_block_header(slot: u64, receipt: &RpcReceipt, now: u64) -> Result<HistoryBlock> {
     // Skip the transaction body until the blocking page verifier needs it.
-    // The general decoder preserves RPC error and compatibility semantics
+    // The projection preserves RPC error and compatibility semantics
     // when a reply cannot be read as the usual successful block shape.
     let (hash, parent_slot, parent_hash) =
         match serde_json::from_slice::<BlockHeaderReply>(&receipt.response) {
@@ -449,7 +464,7 @@ fn fetched_block_header(slot: u64, receipt: &RpcReceipt, now: u64) -> Result<His
                 )?;
                 (h.blockhash, h.parent_slot, h.previous_blockhash)
             }
-            _ => header(slot, &value(receipt)?, now)?,
+            _ => header(slot, &projected_block_value(receipt)?, now)?,
         };
     Ok(HistoryBlock {
         slot,
@@ -583,10 +598,7 @@ pub(crate) fn validate_page_evidence(
         }
         let mut v =
             if compact && r.method == "getBlock" && r.params[1]["transactionDetails"] == "full" {
-                rpc_result(
-                    history_projection::block_reply(&r.response)
-                        .map_err(|_| err("HISTORY_RPC_JSON"))?,
-                )?
+                projected_block_value(r)?
             } else {
                 value(r)?
             };

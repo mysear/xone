@@ -56,6 +56,7 @@ impl Visitor<'_> for Key {
             (Block, "previousBlockhash") => ("previousBlockhash", Full),
             (Block, "parentSlot") => ("parentSlot", Full),
             (Block, "blockTime") => ("blockTime", Full),
+            (Block, "signatures") => ("signatures", Full),
             (Block, "transactions") => ("transactions", Transactions),
             (Transaction, "version") => ("version", Full),
             (Transaction, "meta") => ("meta", Meta),
@@ -92,6 +93,9 @@ impl<'de> Visitor<'de> for Fields {
         let mut kept = Map::new();
         while let Some(field) = map.next_key_seed(Key(self))? {
             if let Some((name, projection)) = field {
+                if kept.contains_key(name) {
+                    return Err(serde::de::Error::duplicate_field(name));
+                }
                 kept.insert(name.into(), map.next_value_seed(projection)?);
             } else {
                 // Parse discarded values too. The normal JSON decoder still
