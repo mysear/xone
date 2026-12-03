@@ -46,7 +46,11 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	if json.Unmarshal(raw, &header) != nil || header.Number == nil || !header.Number.IsUint64() || json.Unmarshal(raw, &body) != nil {
 		return block, errors.New("BLOCK_INTEGRITY_HEADER")
 	}
-	block = RawBlock{Number: body.Number, Hash: body.Hash, ParentHash: body.ParentHash, Timestamp: body.Timestamp, ReceiptsRoot: body.ReceiptsRoot, Transactions: []string{}}
+	block = RawBlock{
+		Number: body.Number, Hash: body.Hash, ParentHash: body.ParentHash,
+		Timestamp: body.Timestamp, ReceiptsRoot: body.ReceiptsRoot, Transactions: []string{},
+		GasUsed: fmt.Sprintf("0x%x", header.GasUsed), LogsBloom: fmt.Sprintf("0x%x", header.Bloom[:]),
+	}
 	if !receiptHex(block.Hash, 32) || !strings.EqualFold(header.Hash().Hex(), block.Hash) {
 		return block, errors.New("BLOCK_INTEGRITY_HEADER_HASH")
 	}

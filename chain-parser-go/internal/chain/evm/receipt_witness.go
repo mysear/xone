@@ -135,6 +135,13 @@ func receiptDigest(ctx context.Context, block RawBlock, receipts []Receipt) (str
 }
 
 func sameReceiptAnchor(expected, actual RawBlock) bool {
+	// Archived anchors may omit the optional header projections.
+	if expected.GasUsed != "" && actual.GasUsed != "" && actual.GasUsed != expected.GasUsed {
+		return false
+	}
+	if expected.LogsBloom != "" && actual.LogsBloom != "" && !strings.EqualFold(actual.LogsBloom, expected.LogsBloom) {
+		return false
+	}
 	return canonicalReceiptIdentity(actual.ReceiptsRoot) == canonicalReceiptIdentity(expected.ReceiptsRoot) && actual.Number == expected.Number && canonicalReceiptIdentity(actual.Hash) == canonicalReceiptIdentity(expected.Hash) && canonicalReceiptIdentity(actual.ParentHash) == canonicalReceiptIdentity(expected.ParentHash) && actual.Timestamp == expected.Timestamp && slices.EqualFunc(actual.Transactions, expected.Transactions, func(a, b string) bool { return canonicalReceiptIdentity(a) == canonicalReceiptIdentity(b) })
 }
 
