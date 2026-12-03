@@ -635,9 +635,18 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                             'historical-router-replay-route-pool')
                     direction = edge.get('zero_for_one')
                     require(type(direction) is bool, 'historical-router-replay-route-direction')
-                    token_in, token_out = ('token0', 'token1') if direction else ('token1', 'token0')
-                    require(tokens[index] == pool[token_in] and tokens[index + 1] == pool[token_out],
-                            'historical-router-replay-route-direction')
+                    multi_asset = pool.get('multi_asset')
+                    if multi_asset is None:
+                        token_in, token_out = ('token0', 'token1') if direction else ('token1', 'token0')
+                        require(edge.get('from_token') is None and tokens[index] == pool[token_in]
+                                and tokens[index + 1] == pool[token_out],
+                                'historical-router-replay-route-direction')
+                    else:
+                        assets = {asset['token'] for asset in multi_asset['assets']}
+                        require(direction is False and edge.get('from_token') == tokens[index]
+                                and tokens[index] in assets and tokens[index + 1] in assets
+                                and tokens[index] != tokens[index + 1],
+                                'historical-router-replay-route-direction')
             for route_field, total_field in (('amount_in', input_field),
                                              ('amount_out', 'grossBuyAmount')):
                 amounts = [route.get(route_field) for route in routes]
