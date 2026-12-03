@@ -131,6 +131,29 @@ func (s RaydiumCPMMState) Validate(p Pool) error {
 	}
 	return nil
 }
+
+func validateRaydiumCPMMDependencies(pools []Pool) error {
+	type programIdentity struct {
+		protocol string
+		data     string
+		code     string
+		slot     uint64
+	}
+	programs := map[[2]string]programIdentity{}
+	for _, pool := range pools {
+		state := pool.RaydiumCPMM
+		if state == nil {
+			continue
+		}
+		key := [2]string{pool.ChainKey, state.ProgramID}
+		identity := programIdentity{pool.Protocol, state.Programdata, state.ProgramCodeSHA256, state.DeployedSlot}
+		if prior, ok := programs[key]; ok && prior != identity {
+			return errors.New("RAYDIUM_PROGRAM_VERSION_CONFLICT")
+		}
+		programs[key] = identity
+	}
+	return nil
+}
 func raydiumAmount(n uint64) Amount { return Amount(strconv.FormatUint(n, 10)) }
 
 func SolanaPubkeyOrder(a, b string) int {

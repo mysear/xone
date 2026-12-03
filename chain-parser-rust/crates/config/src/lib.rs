@@ -1274,6 +1274,7 @@ impl Config {
             {
                 return Err(fail());
             }
+            let mut raydium_program = None;
             for p in &c.pools {
                 let profile = xone_domain::protocols::protocol(&p.protocol);
                 if p.pump.is_some()
@@ -2128,6 +2129,15 @@ impl Config {
 
                 if profile.is_some_and(|x| x.family == "raydium") {
                     let v = p.raydium_cpmm.as_ref().ok_or_else(fail)?;
+                    let identity = (
+                        p.protocol.as_str(),
+                        v.expected_programdata.as_str(),
+                        v.expected_deployed_slot,
+                        v.expected_program_code_sha256.as_str(),
+                    );
+                    if raydium_program.replace(identity).is_some_and(|prior| prior != identity) {
+                        return Err(err("RAYDIUM_PROGRAM_VERSION_CONFLICT"));
+                    }
                     if v.expected_programdata != xone_domain::raydium::PROGRAM_DATA
                         || !c.key.starts_with("solana:")
                         || c.confirmation_tag != "finalized"

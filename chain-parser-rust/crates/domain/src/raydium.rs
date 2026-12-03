@@ -12,6 +12,26 @@ pub fn adapter(protocol: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+pub(super) fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
+    let mut programs = std::collections::BTreeMap::new();
+    for pool in pools {
+        let Some(state) = pool.raydium_cpmm.as_ref() else {
+            continue;
+        };
+        let key = (pool.chain_key.as_str(), state.program_id.as_str());
+        let identity = (
+            pool.protocol.as_str(),
+            state.programdata.as_str(),
+            state.deployed_slot,
+            state.program_code_sha256.as_str(),
+        );
+        if programs.insert(key, identity).is_some_and(|prior| prior != identity) {
+            return Err(err("RAYDIUM_PROGRAM_VERSION_CONFLICT"));
+        }
+    }
+    Ok(())
+}
 pub const PROGRAM_ID: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 pub const PROGRAM_DATA: &str = "DMawCQzbgNTmbzaESc7o6pvL1KAeetY8zA7jNpzntHhU";
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
