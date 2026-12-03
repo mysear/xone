@@ -893,6 +893,7 @@ fn optimize_inner<'a>(
     let single_route_baseline = solver.best.clone();
     let single_route_evaluations = solver.evaluations;
     let mut used_independent_grid = false;
+    let mut grid_exhaustive = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
     let mut off_grid_seed = None;
@@ -900,6 +901,7 @@ fn optimize_inner<'a>(
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
+            grid_exhaustive = !seed_limited && !solver.exhausted;
             return Ok(());
         }
         if seed_limited && solver.best.is_none() {
@@ -975,6 +977,7 @@ fn optimize_inner<'a>(
         {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
+                grid_exhaustive = !seed_limited && !solver.exhausted;
                 return Ok(());
             }
             used_independent_grid = false;
@@ -988,6 +991,7 @@ fn optimize_inner<'a>(
             }
             solver.enumerate(&mut Vec::new(), 0, depth, &completed)?;
         }
+        grid_exhaustive = !seed_limited && !solver.exhausted;
         if off_grid.len() != 0 && !solver.exhausted {
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
@@ -1037,7 +1041,9 @@ fn optimize_inner<'a>(
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
         refinement_deadline_hit,
-        grid_exhaustive: !solver.exhausted && attained_amount_bound.is_none(),
+        grid_exhaustive: grid_exhaustive
+            && !work_exhausted
+            && !solver.scorer.as_ref().is_some_and(|s| s.had_interruption()),
         used_independent_grid,
         attained_amount_bound,
         off_grid_evaluations: solver.off_grid_evaluations,
