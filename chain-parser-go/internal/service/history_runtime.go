@@ -77,6 +77,8 @@ type HistoryRuntimeStatus struct {
 	MaxShare                         float64
 	LastWork, Cooldown               time.Duration
 	LastError                        string
+	CompletedBlocks                  uint64
+	LastCompletedAt                  time.Time
 	Queue                            reducer.HistoryQueueStatus
 }
 type HistoryRuntime struct {
@@ -99,6 +101,8 @@ type HistoryRuntime struct {
 	lastWork, cooldown      time.Duration
 	lastError               string
 	rawRecoveryError        string
+	completedBlocks         uint64
+	lastCompletedAt         time.Time
 }
 
 func NewHistoryRuntime(o HistoryRuntimeOptions) (*HistoryRuntime, error) {
@@ -257,6 +261,10 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		e = ctx.Err()
 		if e == nil && !r.closed && !r.paused {
 			e = r.sink.Complete(ctx, claim, facts, candidates, rawGroups...)
+			if e == nil {
+				r.completedBlocks++
+				r.lastCompletedAt = time.Now()
+			}
 		} else if e == nil {
 			e = context.Canceled
 		}
@@ -342,6 +350,8 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 	r.mu.Lock()
 	pending := r.scopePending
 	st := HistoryRuntimeStatus{Enabled: r.options.Config.Enabled, Paused: r.paused || r.options.Config.MaxShare == 0, Running: r.stepCancel != nil, Closed: r.closed, MaxShare: r.options.Config.MaxShare, LastWork: r.lastWork, Cooldown: r.cooldown, LastError: r.lastError}
+	st.CompletedBlocks = r.completedBlocks
+	st.LastCompletedAt = r.lastCompletedAt
 	if st.LastError == "" {
 		st.LastError = r.rawRecoveryError
 	}
