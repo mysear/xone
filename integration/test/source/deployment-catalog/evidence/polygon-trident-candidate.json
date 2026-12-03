@@ -50,5 +50,6 @@
     }
   ],
   "evidence_scope": "Code digests matched on two RPC endpoints. Factory address derivation, MasterDeployer membership and pool getters observed on the primary endpoint. The token implementation getter and storage slot conflict at this block; fixture is ineligible until the conflicting state evidence is resolved.",
-  "code_digest_witness": "https://polygon.gateway.tenderly.co"
+  "code_digest_witness": "https://polygon.gateway.tenderly.co",
+  "follow_up_proof": "polygon-trident-usdce-proxy-proof-98424351.json"
 }
