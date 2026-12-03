@@ -2739,12 +2739,18 @@ impl HistoryRuntime {
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<Option<UploadedHistory>> {
+        if self.history_cancelled(stop, changes) {
+            return Ok(None);
+        }
         let reader = queue.clone();
         let page = tokio::task::spawn_blocking(move || {
             reader.prepare_archive(candidate, xone_observability::now_ms())
         })
         .await
         .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        if self.history_cancelled(stop, changes) {
+            return Ok(None);
+        }
         let receipt = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(None),
