@@ -760,6 +760,7 @@ impl Api {
                         .collect::<std::collections::BTreeSet<_>>(),
                     "budgetExhausted": candidates.budget_exhausted,
                     "poolLimitHit": candidates.pool_limit_hit,
+                    "candidateLimitDropped": candidates.candidate_limit_dropped,
                     "traversalLimitHit": candidates.traversal_limit_hit,
                     "traversalBudget": candidate_traversal_budget(candidates.traversal),
                     "refinementDeadlineHit": candidates.refinement_deadline_hit,

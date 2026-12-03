@@ -225,6 +225,7 @@ function renderQuote(q) {
     const ranking = quality.costRanking;
     const reasons = [];
     if (search?.poolLimitHit) reasons.push('每跳候选池上限');
+    if (search?.candidateLimitDropped > 0) reasons.push(`候选路线数量上限（截断 ${search.candidateLimitDropped} 条）`);
     if (search?.traversalLimitHit || quality.traversalBudget?.budgetExhausted) {
       reasons.push('池状态遍历上限');
     }

@@ -386,6 +386,7 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    pub candidate_limit_dropped: usize,
     pub pool_limit_hit: bool,
     pub traversal_limit_hit: bool,
     pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
@@ -1674,7 +1675,8 @@ fn search_candidates_inner(
         |candidate| &candidate.0.edges,
         |candidate| Some(&candidate.0.amount_in),
     );
-    if found.len() > budget.max_candidates {
+    let candidate_limit_dropped = found.len().saturating_sub(budget.max_candidates);
+    if candidate_limit_dropped > 0 {
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
         // proven full-order fallback solely because of those probe rates.
@@ -1720,6 +1722,7 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(SearchResult {
+        candidate_limit_dropped,
         pool_limit_hit,
         traversal_limit_hit: false,
         traversal: None,
