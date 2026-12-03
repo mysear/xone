@@ -720,12 +720,13 @@ async fn prepare_inner(
         expected_input: s.expected_input,
         expected_output: s.expected_output,
     };
-    xone_execution_preparation::prepare_solana_captured_from_sources(
+    xone_execution_preparation::prepare_solana_single_with_budget(
         &chain.rpc_urls,
         &chain.genesis_hash,
         &quote,
         request,
         deadline.into(),
+        api.config.config.routing.max_touched_ticks,
     )
     .await
 }

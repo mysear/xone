@@ -121,7 +121,7 @@ impl<'a> From<&'a SolanaQuote> for PreparationBinding<'a> {
 }
 
 enum PreparationTask<'a> {
-    Single(&'a SolanaQuote, SolanaRequest),
+    Single(&'a SolanaQuote, SolanaRequest, Option<&'a Pool>),
     AtomicRoute(&'a SolanaRouteQuote, Vec<raydium_route::AtomicLeg>),
 }
 #[derive(Clone, Debug)]
@@ -229,6 +229,17 @@ pub async fn prepare_solana_captured_from_sources(
     request: SolanaRequest,
     deadline: tokio::time::Instant,
 ) -> Result<SolanaPreparation> {
+    prepare_solana_single_with_budget(urls, genesis_hash, s, request, deadline, None).await
+}
+
+pub async fn prepare_solana_single_with_budget(
+    urls: &[String],
+    genesis_hash: &str,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    deadline: tokio::time::Instant,
+    max_touched_ticks: Option<u64>,
+) -> Result<SolanaPreparation> {
     s.pool.validate()?;
     if !m::supports_profile(&s.pool.protocol)
         && !xone_domain::orca::supports_swap_profile(&s.pool.protocol)
@@ -266,14 +277,63 @@ pub async fn prepare_solana_captured_from_sources(
     {
         return Err(err("PREPARATION_QUOTE_INVALID"));
     }
+    // Transfer-fee projections depend on the immutable quote snapshot.
+    // Compute them once so RPC failover cannot repeat the same math.
+    let next_pool = replay_for_preparation(deadline, max_touched_ticks, || {
+        let pool = &s.pool;
+        let orca_transfer_fees = pool
+            .orca_whirlpool
+            .as_ref()
+            .is_some_and(|state| state.token_2022.is_some());
+        let meteora_output_fee = !s.zero
+            && pool.meteora.as_ref().is_some_and(|state| state.token2022.is_some());
+        if !orca_transfer_fees && !meteora_output_fee {
+            return Ok(None);
+        }
+        let amount = Amount(s.amount.into());
+        let (input, output, next) = if s.exact {
+            let swap = xone_protocol_math::exact_out::quote_exact_out(pool, &amount, s.zero)?;
+            (swap.amount_in, swap.amount_out, swap.next_pool)
+        } else {
+            let swap = xone_protocol_math::quote_exact_in(pool, &amount, s.zero)?;
+            (swap.consumed_in, swap.amount_out, swap.next_pool)
+        };
+        if input != Amount(s.expected_input.into()) || output != Amount(s.expected_output.into()) {
+            return Err(err("PREPARATION_QUOTE_INVALID"));
+        }
+        Ok(Some(next))
+    })?;
     prepare_from_sources(
         urls,
         genesis_hash,
         s.into(),
-        PreparationTask::Single(s, request),
+        PreparationTask::Single(s, request, next_pool.as_ref()),
         deadline,
     )
     .await
+}
+
+fn replay_for_preparation<T>(
+    deadline: tokio::time::Instant,
+    limit: Option<u64>,
+    replay: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use xone_protocol_math::work_budget::{
+        traversal_usage, with_traversal_budget, with_traversal_deadline,
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
+    let calculate = || with_traversal_deadline(deadline.into_std(), replay);
+    // Candidate evaluation can already be running in the outer quote budget.
+    let result = match (traversal_usage(), limit) {
+        (None, Some(limit)) => with_traversal_budget(limit, calculate)?.0?,
+        _ => calculate()?,
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
+    Ok(result)
 }
 
 async fn prepare_from_sources(
@@ -309,7 +369,9 @@ async fn prepare_from_sources(
         let result = tokio::time::timeout_at(until, async {
             let rpc = Rpc::new(&config, &scope.context.chain_key, capture.clone())?;
             let mut result = match &task {
-                PreparationTask::Single(s, request) => resolve(&rpc, s, request.clone()).await?,
+                PreparationTask::Single(s, request, next_pool) => {
+                    resolve(&rpc, s, request.clone(), *next_pool).await?
+                }
                 PreparationTask::AtomicRoute(route, legs) => {
                     raydium_route::resolve(&rpc, route, legs).await?
                 }
@@ -796,7 +858,12 @@ fn withheld(a: &Account) -> Result<u64> {
         .map(|account| account.withheld)
         .map_err(|_| bad())
 }
-async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
+async fn resolve(
+    rpc: &Rpc,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    next_pool: Option<&Pool>,
+) -> Result<Value> {
     if s.pool.protocol == xone_domain::pump::PROFILE {
         return pump_curve::resolve(rpc, s, request).await;
     }
@@ -807,7 +874,7 @@ async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<V
         return rayclmm::resolve(rpc, s, request).await;
     }
     if xone_domain::orca::supports_swap_profile(&s.pool.protocol) {
-        return orca::resolve(rpc, s, request).await;
+        return orca::resolve(rpc, s, request, next_pool).await;
     }
     if s.pool.protocol == xone_domain::raydium::PROFILE {
         return raydium::resolve(rpc, s, request).await;
@@ -1143,14 +1210,9 @@ async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<V
         .transpose()?
         .unwrap_or(0);
     let destination_fee = if output_program == xone_domain::meteora_token2022::PROGRAM {
-        let next_pool = if s.exact {
-            xone_protocol_math::meteora::quote_exact_out(p, &Amount(s.amount.into()), s.zero)?
-                .next_pool
-        } else {
-            xone_protocol_math::meteora::quote_exact_in(p, &Amount(s.amount.into()), s.zero)?
-                .next_pool
-        };
-        let after = next_pool.meteora.as_ref().ok_or_else(bad)?;
+        let after = next_pool
+            .and_then(|pool| pool.meteora.as_ref())
+            .ok_or_else(bad)?;
         let gross = m.raw_vault0.checked_sub(after.raw_vault0).ok_or_else(bad)?;
         let fee = gross.checked_sub(s.expected_output).ok_or_else(bad)?;
         if m.token2022.as_ref().ok_or_else(bad)?.fee(gross)? != fee {

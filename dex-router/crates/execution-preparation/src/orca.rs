@@ -600,7 +600,12 @@ pub(super) fn compute_instruction() -> Instruction {
     }
 }
 
-pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
+pub(super) async fn resolve(
+    rpc: &Rpc,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    next_pool: Option<&Pool>,
+) -> Result<Value> {
     let p = &s.pool;
     let state = p.orca_whirlpool.as_ref().ok_or_else(bad)?;
     let using_funding = request.create_destination_ata
@@ -630,17 +635,9 @@ pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) 
     let mut funding =
         classic_funding::prepare(rpc, &bank, s, &request, addresses, required).await?;
     if state.token_2022.is_some() {
-        let q = if s.exact {
-            xone_protocol_math::orca::quote_exact_out(p, &Amount(s.amount.into()), s.zero)?
-        } else {
-            xone_protocol_math::orca::quote_exact_in(p, &Amount(s.amount.into()), s.zero)?
-        };
-        if q.amount_out != Amount(s.expected_output.into())
-            || q.consumed_in != Amount(s.expected_input.into())
-        {
-            return Err(err("PREPARATION_QUOTE_INVALID"));
-        }
-        let next = q.next_pool.orca_whirlpool.as_ref().ok_or_else(bad)?;
+        let next = next_pool
+            .and_then(|pool| pool.orca_whirlpool.as_ref())
+            .ok_or_else(bad)?;
         let (before, after) = if s.zero {
             (state.raw_vault1, next.raw_vault1)
         } else {
