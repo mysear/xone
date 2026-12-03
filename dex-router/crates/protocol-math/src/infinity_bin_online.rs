@@ -35,6 +35,11 @@ fn quote(pool: &Pool, amount: &Amount, left: bool, exact_out: bool) -> Result<Sw
         }
         Amount::checked(&amount.0 - fee)?
     };
+    // The manager's core amounts must fit positive int128, including any
+    // specified hook delta. Reject before building the full bin tree.
+    if core_amount.0.is_zero() || core_amount.0 >= signed_limit {
+        return Err(err("INFINITY_BIN_INPUT"));
+    }
     let native = MultiBinState {
         active_id: s.active_id,
         bin_step: s.bin_step as u16,
