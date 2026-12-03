@@ -558,7 +558,19 @@ fn balanced_split_probes<'a>(
 ) -> impl Iterator<Item = &'a Amount> {
     let half = &total.0 / 2u32;
     let pivot = partial.partition_point(|amount| amount.0 <= half);
-    partial[..pivot].iter().rev().chain(&partial[pivot..])
+    let mut below = partial[..pivot].iter().rev().peekable();
+    let mut above = partial[pivot..].iter().peekable();
+    std::iter::from_fn(move || match (below.peek(), above.peek()) {
+        (Some(lower), Some(upper)) => {
+            if &half - &lower.0 <= &upper.0 - &half {
+                below.next()
+            } else {
+                above.next()
+            }
+        }
+        (Some(_), None) => below.next(),
+        (None, _) => above.next(),
+    })
 }
 
 struct PathPrefix {
