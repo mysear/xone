@@ -516,6 +516,15 @@ def verify_native_archive(auditor, config, segment, checksum, chain, slot, block
     return {'verification': proof, 'owner_replay': report, 'rpc_witness': {'genesis': genesis, 'block': block}}
 
 
+def archived_quote_amount(amount, label):
+    require(isinstance(amount, str) and 0 < len(amount) <= 20
+            and amount.isascii() and amount.isdecimal()
+            and (amount == '0' or amount[0] != '0'), label)
+    value = int(amount)
+    require(value <= (1 << 64) - 1, label)
+    return value
+
+
 def replay_archived_quotes(binary, config, requests, verified, *, route_authority=None):
     proof = verified['verification']
     report = verified['owner_replay']
@@ -574,19 +583,15 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                     'historical-router-replay-exact-out-amount-binding')
             amounts = (estimate.get('grossBuyAmount'), estimate.get('outputSurplus'),
                        request['buyAmount'])
-            require(all(isinstance(amount, str) and 0 < len(amount) <= 78
-                        and amount.isascii() and amount.isdecimal() for amount in amounts),
-                    'historical-router-replay-output-surplus')
-            gross, surplus, target = map(int, amounts)
+            gross, surplus, target = (
+                archived_quote_amount(amount, 'historical-router-replay-output-surplus') for amount in amounts)
             require(target > 0 and gross == target + surplus,
                     'historical-router-replay-output-surplus')
         if estimate['kind'] == 'EXACT_OUT' and 'maxSellAmount' in request:
             amounts = (estimate.get('requiredSellAmount'), estimate.get('unusedInputBudget'),
                        request['maxSellAmount'])
-            require(all(isinstance(amount, str) and 0 < len(amount) <= 78
-                        and amount.isascii() and amount.isdecimal() for amount in amounts),
-                    'historical-router-replay-input-budget')
-            required, unused, maximum = map(int, amounts)
+            required, unused, maximum = (
+                archived_quote_amount(amount, 'historical-router-replay-input-budget') for amount in amounts)
             require(required > 0 and required + unused == maximum,
                     'historical-router-replay-input-budget')
         if 'routes' in estimate:
@@ -671,19 +676,15 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                                              ('amount_out', 'grossBuyAmount')):
                 amounts = [route.get(route_field) for route in routes]
                 total = estimate.get(total_field)
-                require(all(isinstance(amount, str) and 0 < len(amount) <= 78
-                            and amount.isascii() and amount.isdecimal()
-                            for amount in [*amounts, total]), label)
-                require(sum(map(int, amounts)) == int(total), label)
+                require(sum(archived_quote_amount(amount, label) for amount in amounts)
+                        == archived_quote_amount(total, label), label)
             if not exact_in:
                 targets = [route.get('target_output', route['amount_out']) for route in routes]
                 target = estimate.get('buyAmount')
-                require(all(isinstance(amount, str) and 0 < len(amount) <= 78
-                            and amount.isascii() and amount.isdecimal()
-                            for amount in [*targets, target]), label)
-                require(sum(map(int, targets)) == int(target)
-                        and all(0 < int(target) <= int(route['amount_out'])
-                                for target, route in zip(targets, routes)), label)
+                targets = [archived_quote_amount(amount, label) for amount in targets]
+                require(sum(targets) == archived_quote_amount(target, label)
+                        and all(0 < amount <= int(route['amount_out'])
+                                for amount, route in zip(targets, routes)), label)
         quality = estimate.get('quality')
         if not isinstance(quality, dict):
             continue
