@@ -1197,6 +1197,8 @@ pub struct HistoryQueue {
 }
 
 pub(crate) struct HistoryBacklog {
+    pub(crate) epoch: String,
+    pub(crate) repair_active: bool,
     pub(crate) jobs: usize,
     pub(crate) job_limit: usize,
     pub(crate) retained_bytes: u64,
@@ -1349,6 +1351,9 @@ impl HistoryQueue {
             }
         }
         Ok(Some(HistoryBacklog {
+            epoch: state.epoch,
+            repair_active: self.registration.enabled && state.enabled && !state.paused
+                && state.source_status != "QUOTA_PAUSED",
             jobs: state.jobs.len(),
             job_limit: self.registration.limits.max_jobs,
             retained_bytes: state.bytes,

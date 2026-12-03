@@ -2759,6 +2759,28 @@ struct LastHistoryTurn {
     last_replay_batch: Option<ReplayBatchStatus>,
     completed_slots: u64,
     last_completed_ms: Option<u64>,
+    last_completion_sample: Option<(String, Instant)>,
+    seconds_per_slot: Option<f64>,
+}
+
+const HISTORY_COMPLETION_SAMPLE_MAX_AGE: Duration = Duration::from_secs(60);
+
+impl LastHistoryTurn {
+    fn record_completion(&mut self, epoch: &str, slots: u64) {
+        let now = Instant::now();
+        let interval = self.last_completion_sample.as_ref().and_then(|(previous_epoch, previous)| {
+            let elapsed = now.duration_since(*previous);
+            (previous_epoch == epoch && elapsed > Duration::ZERO
+                && elapsed <= HISTORY_COMPLETION_SAMPLE_MAX_AGE)
+                .then_some(elapsed.as_secs_f64() / slots as f64)
+        });
+        self.seconds_per_slot = interval.map(|latest| {
+            self.seconds_per_slot.map_or(latest, |average| average + (latest - average) / 4.0)
+        });
+        self.last_completion_sample = Some((epoch.into(), now));
+        self.completed_slots = self.completed_slots.saturating_add(slots);
+        self.last_completed_ms = Some(xone_observability::now_ms());
+    }
 }
 
 struct HistoryWorker {
@@ -3088,6 +3110,24 @@ impl HistoryRuntime {
                     backlog.retained_bytes,
                     backlog.byte_limit,
                 );
+                if let Ok(status) = self.workers[chain].status.lock() {
+                    if backlog.repair_active && self.enabled && self.share > 0.0
+                        && !self.closed.load(Ordering::Relaxed) && status.error.is_empty()
+                    {
+                        let eta = if backlog.backlog_slots == 0 {
+                            Some(0.0)
+                        } else {
+                            status.last_completion_sample.as_ref()
+                                .filter(|(epoch, completed)| epoch == &backlog.epoch
+                                    && completed.elapsed() <= HISTORY_COMPLETION_SAMPLE_MAX_AGE)
+                                .and(status.seconds_per_slot)
+                                .map(|rate| rate * backlog.backlog_slots as f64)
+                        };
+                        if let Some(eta) = eta {
+                            let _ = writeln!(output, "xone_history_repair_eta_seconds{{chain={chain:?}}} {eta:.3}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -4109,8 +4149,7 @@ impl HistoryRuntime {
                 let committed = page.is_some();
                 if let Some(slots) = page.as_ref().and_then(HistoryArchiveCandidate::committed_slots) {
                     if let Ok(mut status) = self.workers[&claim.dataset.chain_key].status.lock() {
-                        status.completed_slots = status.completed_slots.saturating_add(slots);
-                        status.last_completed_ms = Some(xone_observability::now_ms());
+                        status.record_completion(&claim.epoch, slots);
                     }
                 }
                 if let Some((archive, page)) = archive.zip(page) {
