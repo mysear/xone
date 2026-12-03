@@ -280,6 +280,7 @@ pub struct StreamUsage {
 struct SlotBuffer {
     versions: BTreeMap<(Pubkey, u64), Arc<AccountUpdate>>,
     transactions: BTreeMap<u64, TransactionUpdate>,
+    transaction_signatures: BTreeSet<[u8; 64]>,
     metadata: Option<BlockMetadata>,
     completion: Option<AccountCompletion>,
     status: Option<SlotUpdate>,
@@ -854,15 +855,12 @@ impl StreamAssembler {
                 None => false,
             },
             YellowstoneEvent::Transaction(v) => {
-                if b.transactions
-                    .values()
-                    .any(|old| old.signature == v.signature && old.index != v.index)
-                {
-                    return Err(err("STREAM_TRANSACTION_CONFLICT"));
-                }
                 match b.transactions.get(&v.index) {
                     Some(old) if old != v => return Err(err("STREAM_TRANSACTION_CONFLICT")),
                     Some(_) => true,
+                    None if b.transaction_signatures.contains(&v.signature) => {
+                        return Err(err("STREAM_TRANSACTION_CONFLICT"));
+                    }
                     None => false,
                 }
             }
@@ -905,6 +903,7 @@ impl StreamAssembler {
                 b.versions.insert((v.pubkey, v.write_version), Arc::new(v));
             }
             YellowstoneEvent::Transaction(v) => {
+                b.transaction_signatures.insert(v.signature);
                 b.transactions.insert(v.index, v);
             }
             YellowstoneEvent::Metadata(v) => b.metadata = Some(v),
@@ -2054,12 +2053,28 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     if signatures.next().transpose()? != Some(signature.as_slice()) {
         return Err(err("STREAM_TRANSACTION_SIGNATURE_MISMATCH"));
     }
+    let mut signature_count = 1;
     for signature in signatures {
         if signature?.len() != 64 {
             return Err(proto_error());
         }
+        signature_count += 1;
     }
-    if signed.bytes(2)?.is_empty() {
+    let message = fields(signed.bytes(2)?, limits)?;
+    let header = fields(message.bytes(1)?, limits)?;
+    let required_signatures = header.number(1)?;
+    let static_keys = message.repeated(2).try_fold(0u64, |count, key| {
+        if key?.len() != 32 {
+            return Err(proto_error());
+        }
+        Ok(count + 1)
+    })?;
+    if signature_count != required_signatures
+        || required_signatures > static_keys
+        || header.number(2)? > required_signatures
+        || header.number(3)? > static_keys - required_signatures
+        || message.bytes(3)?.len() != 32
+    {
         return Err(proto_error());
     }
     let meta = f.bytes(4)?;
