@@ -1637,7 +1637,12 @@ fn search_candidates_inner(
                             result => result?,
                         };
                         prefix_budget_exhausted |= score.limited;
-                        if score.rate.is_none() && !score.limited {
+                        // The next edge can settle an Orca intermediate token
+                        // vault-to-vault even when the standalone prefix fails.
+                        let can_start_native_two_hop = e.from_token.is_none()
+                            && xone_domain::orca::supports_swap_profile(&e.protocol)
+                            && !next.len().checked_sub(2).is_some_and(|i| next[i].orca_two_hop);
+                        if score.rate.is_none() && !score.limited && !can_start_native_two_hop {
                             continue;
                         }
                         hop_pools.insert(e.pool_id.as_str());
