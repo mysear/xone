@@ -468,6 +468,7 @@ fn calculate_inner(
     }
     quality["historyIndependent"] = json!(true);
     quality["historyGaps"] = json!(view.history_gaps);
+    quality["source"] = json!(view.source);
     objective_bounds.publish(quality);
     response["chainKey"] = json!(view.reference.block.chain_key);
     response["snapshotRef"] = json!(view.reference);

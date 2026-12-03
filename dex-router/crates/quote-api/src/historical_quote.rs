@@ -238,7 +238,8 @@ fn route_replay(
     let amount = |field: &str| -> Result<Amount> {
         serde_json::from_value(estimate[field].clone()).map_err(|_| bad())
     };
-    if estimate["sellToken"].as_str() != Some(context.sell_token.as_str())
+    if estimate["quality"]["source"].as_str() != Some(view.source.as_str())
+        || estimate["sellToken"].as_str() != Some(context.sell_token.as_str())
         || estimate["buyToken"].as_str() != Some(context.buy_token.as_str())
     {
         return Err(bad());
