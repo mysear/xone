@@ -2100,6 +2100,18 @@ impl HistoryQueue {
         page: PreparedHistoryPage,
         now: u64,
     ) -> Result<HistoryArchiveCandidate> {
+        self.commit_prepared_page_with_cancel(page, now, &|| false)
+    }
+
+    pub(crate) fn commit_prepared_page_with_cancel(
+        &self,
+        page: PreparedHistoryPage,
+        now: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<HistoryArchiveCandidate> {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         let PreparedHistoryPage {
             claim,
             to,
@@ -2240,6 +2252,9 @@ impl HistoryQueue {
         }
         batch.put(key, &bytes);
         batch.put(KEY, metadata?);
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         if xone_observability::now_ms() >= c.lease_until_ms {
             return Err(err("HISTORY_STALE_CLAIM"));
         }

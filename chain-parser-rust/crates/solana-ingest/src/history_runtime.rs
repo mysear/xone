@@ -3752,7 +3752,7 @@ impl HistoryRuntime {
                 };
                 let result = HistoryTurnWork::elapsed(
                     meter,
-                    self.finish_claim(queue, claim, outcome, archive),
+                    self.finish_claim(queue, claim, outcome, archive, stop, changes),
                 )
                 .await;
                 // The page is durable or settled for retry. Return its
@@ -3861,6 +3861,8 @@ impl HistoryRuntime {
         claim: HistoryClaim,
         outcome: Result<Option<PreparedHistoryRead>>,
         archive: Option<&mpsc::Sender<HistoryArchiveCandidate>>,
+        stop: &watch::Receiver<bool>,
+        changes: &watch::Receiver<u64>,
     ) -> Result<bool> {
         let outcome = if self.closed.load(Ordering::SeqCst) {
             Ok(None)
@@ -3871,13 +3873,26 @@ impl HistoryRuntime {
             Ok(Some(read)) => {
                 let owner = queue.clone();
                 let job = claim.clone();
-                tokio::task::spawn_blocking(move || match read {
-                    PreparedHistoryRead::Page(page) => owner
-                        .commit_prepared_page(*page, xone_observability::now_ms())
-                        .map(Some),
-                    PreparedHistoryRead::RetentionFloor(floor) => owner
-                        .defer_retention(&job, floor, xone_observability::now_ms())
-                        .map(|_| None),
+                let stop = stop.clone();
+                let changes = changes.clone();
+                tokio::task::spawn_blocking(move || {
+                    let cancelled = || {
+                        *stop.borrow()
+                            || stop.has_changed().is_err()
+                            || changes.has_changed().unwrap_or(true)
+                    };
+                    if cancelled() {
+                        return Err(err("HISTORY_CANCELLED"));
+                    }
+                    let now = xone_observability::now_ms();
+                    match read {
+                        PreparedHistoryRead::Page(page) => owner
+                            .commit_prepared_page_with_cancel(*page, now, &cancelled)
+                            .map(Some),
+                        PreparedHistoryRead::RetentionFloor(floor) => owner
+                            .defer_retention(&job, floor, now)
+                            .map(|_| None),
+                    }
                 })
                 .await
                 .map_err(|_| err("HISTORY_WORKER_JOIN"))
@@ -3897,6 +3912,10 @@ impl HistoryRuntime {
                     // this turn's archive allowance.
                     let _ = archive.try_send(page);
                 }
+                Ok(true)
+            }
+            Err(e) if e.0 == "HISTORY_CANCELLED" => {
+                self.settle(queue, &claim, true, &e.0).await?;
                 Ok(true)
             }
             Err(e) => {
