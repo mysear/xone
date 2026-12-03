@@ -553,6 +553,10 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             and result.get('block') == selected['block'] and result.get('scope_hash') == proof['scope_hash']
             and result.get('request_sha256') == request_digest,
             'historical-router-replay-binding')
+    policy = result.get('search_policy_hash')
+    require(isinstance(policy, str) and len(policy) == 64
+            and all(char in '0123456789abcdef' for char in policy),
+            'historical-router-replay-policy')
     estimates = result.get('estimates')
     archived_pools = {pool['pool_id']: pool for pool in selected.get('pools', [])}
     live_fields = {'snapshotRef', 'quoteViewId', 'graphVersion', 'protocolViewIds', 'quoteId'}
@@ -570,6 +574,8 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         for estimate in estimates),
                 'historical-router-replay-timeout-binding')
     for estimate, request in zip(estimates, request_rows):
+        require((estimate.get('quality') or {}).get('historicalSettlement') == route_authority,
+                'historical-router-replay-settlement-binding')
         if 'quote_timeout_ms' in result:
             require('routes' in estimate, 'historical-router-replay-route-path')
         if estimate['kind'] == 'EXACT_IN' and 'sellAmount' in request:
@@ -912,7 +918,8 @@ def replay_archived_native_quotes(verified):
                         'kind': kind, 'input': str(amount), 'recipient_token_delta': str(gross), 'execution': execution})
     return {'scope': 'OWNER_ARCHIVED_ACCOUNT_SBF_SINGLE_SWAP_COMPARISON', 'evidence_only': True,
             'archive_checksum': quotes['archive_checksum'], 'bank_evidence_sha256': evidence_sha,
-            'request_sha256': quotes['request_sha256'], 'cases': results}
+            'request_sha256': quotes['request_sha256'], 'search_policy_hash': quotes['search_policy_hash'],
+            'cases': results}
 
 
 def route_authority():
@@ -1069,6 +1076,8 @@ def replay_archived_routes(verified, payer, recipient):
         expected_input = estimate['consumedIn'] if estimate['kind'] == 'EXACT_IN' else estimate['requiredSellAmount']
         recipe = row['recipe']
         require(row['estimate_sha256'] == canonical_json_digest(estimate) and recipe['evidenceOnly'] is True
+                and estimate['quality'].get('historicalSettlement') == {
+                    'payer': str(payer.pubkey()), 'recipient': recipient}
                 and recipe['inputAmount'] == expected_input and recipe['outputAmount'] == estimate['grossBuyAmount'],
                 'historical-native-route-estimate-binding')
         result = run_archived_route(recipe, quotes['block'], mapping, clock, pools, payer, recipient)
@@ -1076,7 +1085,8 @@ def replay_archived_routes(verified, payer, recipient):
                       'kind': estimate['kind'], 'execution': result})
     return {'scope': 'OWNER_ARCHIVED_ACCOUNT_SBF_ATOMIC_ROUTE_COMPARISON', 'evidence_only': True,
             'archive_checksum': quotes['archive_checksum'], 'bank_evidence_sha256': quotes['bank_evidence_sha256'],
-            'request_sha256': quotes['request_sha256'], 'cases': cases}
+            'request_sha256': quotes['request_sha256'], 'search_policy_hash': quotes['search_policy_hash'],
+            'cases': cases}
 
 
 def attach_quote_replays(result, binary, config, requests, *, native_route=False, native_single_pool=False):

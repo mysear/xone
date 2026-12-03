@@ -51,7 +51,7 @@ class NativeArchiveWitnessTests(unittest.TestCase):
         result = {'scope': 'OFFLINE_ARCHIVED_SOLANA_BANK_AMOUNT_ESTIMATES', 'evidence_only': True,
                   'confers_readiness': False, 'execution_supported': False, 'block': block,
                   'catalog_identity': report['catalog_identity'], 'request_sha256': bank.canonical_json_digest(rows),
-                  'quote_timeout_ms': 1000,
+                  'quote_timeout_ms': 1000, 'search_policy_hash': 'e' * 64,
                   'estimates': [dict(rows[0], estimateOnly=True, consumedIn='10', refund='0',
                                      grossBuyAmount='8', quality={'quoteTimeoutMs': 1000},
                                      routes=[{'amount_in': '10', 'amount_out': '8', 'path': {
