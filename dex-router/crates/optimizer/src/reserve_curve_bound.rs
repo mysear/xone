@@ -172,9 +172,27 @@ pub(super) fn split_proposals(
         .into_iter()
         .filter(|&slope| slope > 0)
         .map(|slope| (max_rate.0 * slope, denominator.clone(), None));
-    let linear_floor = best_linear(curves)
+    let mut linear = curves
+        .iter()
+        .enumerate()
+        .filter(|(_, curve)| curve.curvature.is_zero())
+        .collect::<Vec<_>>();
+    linear.sort_by(|(i, a), (j, b)| {
+        (&b.output * &a.input)
+            .cmp(&(&a.output * &b.input))
+            .then_with(|| i.cmp(j))
+    });
+    let mut linear_slopes = linear
+        .into_iter()
         .map(|(index, curve)| (curve.output.clone(), curve.input.clone(), Some(index)));
-    for (numerator, denominator, linear_index) in linear_floor.into_iter().chain(curved_slopes) {
+    // Keep the principal mixed and fully curved proposals first. The
+    // remaining linear slopes offer fallbacks if a path cannot fill.
+    let slopes = linear_slopes
+        .next()
+        .into_iter()
+        .chain(curved_slopes)
+        .chain(linear_slopes);
+    for (numerator, denominator, linear_index) in slopes {
         if !can_continue() {
             break;
         }
@@ -309,5 +327,36 @@ mod tests {
             );
             assert!(proposals.contains(&vec![(0, 100u32.into()), (1, 50u32.into())]));
         }
+    }
+
+    #[test]
+    fn mixed_split_proposes_an_alternative_linear_path() {
+        let curves = [
+            Curve {
+                output: 200u32.into(),
+                input: 100u32.into(),
+                curvature: 1u32.into(),
+            },
+            Curve {
+                output: 1u32.into(),
+                input: 2u32.into(),
+                curvature: 0u32.into(),
+            },
+            Curve {
+                output: 8u32.into(),
+                input: 25u32.into(),
+                curvature: 0u32.into(),
+            },
+        ];
+        let proposals = split_proposals(
+            &curves,
+            (&2u32.into(), &1u32.into()),
+            &200u32.into(),
+            Quantity::Input,
+            2,
+            || true,
+        );
+        assert!(proposals.contains(&vec![(0, 100u32.into()), (1, 100u32.into())]));
+        assert!(proposals.contains(&vec![(0, 150u32.into()), (2, 50u32.into())]));
     }
 }
