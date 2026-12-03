@@ -34,6 +34,8 @@ const HistoryBaselineFactsGap = "BASELINE_BLOCK_FACTS_NOT_COLLECTED"
 
 var historyPendingBaselineKey = []byte("history/pending-baseline")
 
+const maxHistoryJobRecords = 4096
+
 func (s *Store) pendingHistoryBaseline() (domain.SnapshotRef, error) {
 	var ref domain.SnapshotRef
 	raw, closer, err := s.db.Get(historyPendingBaselineKey)
@@ -187,7 +189,7 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 	if o.ClaimTTL == 0 {
 		o.ClaimTTL = 30 * time.Second
 	}
-	if o.MaxJobs < 1 || o.MaxJobs > 4096 || o.MaxBytes < 1 || o.MaxBlockBytes < 1 || o.MaxBlockBytes > 64<<20 || o.ClaimTTL <= 0 {
+	if o.MaxJobs < 1 || o.MaxJobs > maxHistoryJobRecords || o.MaxBytes < 1 || o.MaxBlockBytes < 1 || o.MaxBlockBytes > 64<<20 || o.ClaimTTL <= 0 {
 		return nil, errors.New("HISTORY_LIMITS")
 	}
 	epoch, e := historyToken()
@@ -257,7 +259,7 @@ func (q *HistoryQueue) load(fence bool) (historyQueueDisk, error) {
 	if len(b) > 4<<20 || json.Unmarshal(b, &d) != nil || (d.Version != 1 && d.Version != 2) || d.Chain != q.options.Chain || d.Owner != q.store.owner || d.Assignment > q.store.assignment || d.Bytes < 0 {
 		return d, errors.New("HISTORY_QUEUE_IDENTITY")
 	}
-	if e := validateHistoryDisk(d, q.options); e != nil {
+	if e := validateHistoryDisk(d); e != nil {
 		return d, e
 	}
 	if uint64(d.Bytes) > uint64(q.options.MaxBytes) {
@@ -269,8 +271,8 @@ func (q *HistoryQueue) load(fence bool) (historyQueueDisk, error) {
 	return d, nil
 }
 
-func validateHistoryDisk(d historyQueueDisk, options HistoryQueueOptions) error {
-	if len(d.Jobs) > options.MaxJobs {
+func validateHistoryDisk(d historyQueueDisk) error {
+	if len(d.Jobs) > maxHistoryJobRecords {
 		return ErrHistoryState
 	}
 	if d.Version == 2 && (!validHistoryID(d.DatasetID) || !validHistoryID(d.Revision)) {
@@ -565,6 +567,14 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		covered := false
 		added := make([]HistoryJob, 0, 1)
 		extensions := map[int]uint64{}
+		// Completed disjoint ranges retain coverage, but do not occupy an
+		// active slot. The disk still has a separate bound on total ranges.
+		active := 0
+		for _, job := range d.Jobs {
+			if !job.Done {
+				active++
+			}
+		}
 		appendRange := func(from, to uint64) error {
 			// Continue at the existing Next and retain the covered prefix.
 			// An unfinished job must keep the anchor of its in-flight work.
@@ -576,11 +586,17 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 				sameAnchor := baseline == nil ||
 					(job.Baseline == baseline.Block && job.CanonicalEpoch == baseline.CanonicalEpoch)
 				if job.Done || sameAnchor {
+					if job.Done {
+						if active >= q.options.MaxJobs {
+							return ErrHistoryCapacity
+						}
+						active++
+					}
 					extensions[i] = to
 					return nil
 				}
 			}
-			if len(d.Jobs)+len(added) >= q.options.MaxJobs {
+			if active >= q.options.MaxJobs || len(d.Jobs)+len(added) >= maxHistoryJobRecords {
 				return ErrHistoryCapacity
 			}
 			j := HistoryJob{From: from, To: to, Next: from, Reason: g.Reason}
@@ -589,6 +605,7 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 				j.CanonicalEpoch = baseline.CanonicalEpoch
 			}
 			added = append(added, j)
+			active++
 			return nil
 		}
 		for _, j := range d.Jobs {
