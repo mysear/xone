@@ -270,7 +270,7 @@ def main():
     parser.add_argument('--require-bidirectional-cross-protocol-coverage', action='store_true',
                         help='require both directions and modes across protocol families on multi-family launch chains')
     parser.add_argument('--require-solana-native-route-coverage', action='store_true',
-                        help='require matching live quotes and original-program replay in both modes and directions')
+                        help='require matching live quotes and original-program replay in both modes and directions on one pool and Bank per protocol')
     args = parser.parse_args()
     if not 1 <= args.solana_capture_timeout < args.case_timeout:
         parser.error('the case timeout must exceed the Solana capture timeout')

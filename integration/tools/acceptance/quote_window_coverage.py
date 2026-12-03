@@ -155,11 +155,19 @@ def summarize(targets, observations):
             if len(planned_families) > 1:
                 cross_protocol_combinations.append(rows[-1])
             if chain.startswith('solana:'):
+                native_rows = [row for row in rows_for_family if row.get('native_route_matches_live') is True]
+                by_pool = {}
+                for row in native_rows:
+                    by_pool.setdefault(row['pool_id'], []).append(row)
                 solana_native_routes.append({
                     'chain': chain,
                     'planned_protocol': family,
-                    'missing_directions': missing_directions(
-                        row for row in rows_for_family if row.get('native_route_matches_live') is True),
+                    'missing_directions': missing_directions(native_rows),
+                    'same_bank_bidirectional': [
+                        {'pool_id': pool_id, **snapshot}
+                        for pool_id, pool_rows in sorted(by_pool.items())
+                        for snapshot in complete_deployment_snapshots(pool_rows)
+                    ],
                 })
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'configured_deployments': deployments,
@@ -173,7 +181,7 @@ def summarize(targets, observations):
             and all(not row['missing_cross_protocol_directions'] for row in cross_protocol_combinations),
             'solana_native_routes': solana_native_routes,
             'solana_native_route_coverage_complete': bool(solana_native_routes)
-            and all(not row['missing_directions'] for row in solana_native_routes)}
+            and all(row['same_bank_bidirectional'] for row in solana_native_routes)}
 
 
 def main():
