@@ -392,7 +392,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V8";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V9";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1113,10 +1113,13 @@ fn search_candidates_inner(
     let balanced = balanced_split_probes(&probes[1..], input).collect::<Vec<_>>();
     let mut pool_limit_hit = false;
     let mut hop_group = 0;
+    let mut continuation_counts = BTreeMap::new();
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
         hop_group += 1;
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
+        let mut terminal_pools = BTreeSet::new();
+        let mut full_terminal = false;
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
         let neighbors = graph
             .adjacency
@@ -1153,15 +1156,17 @@ fn search_candidates_inner(
                 continue;
             }
             if let Some(limit) = execution.max_pools_per_hop {
-                if e.to != buy
-                    && (hop_pools.len() > limit
-                        || hop_pools.len() == limit && !hop_pools.contains(e.pool_id.as_str()))
-                {
-                    pool_limit_hit = true;
-                    continue;
-                }
                 if e.to != buy {
+                    // Preserve one continuation when terminal pools can only
+                    // fill shards. Charge it against the same physical-pool cap.
+                    let terminal_slots = if full_terminal { limit } else { limit - 1 };
+                    let used = terminal_pools.len().min(terminal_slots) + hop_pools.len();
+                    if used >= limit && !hop_pools.contains(e.pool_id.as_str()) {
+                        pool_limit_hit = true;
+                        continue;
+                    }
                     hop_pools.insert(e.pool_id.as_str());
+                    continuation_counts.insert(hop_group, hop_pools.len());
                 }
             }
             let mut next = edges.clone();
@@ -1282,8 +1287,9 @@ fn search_candidates_inner(
                     }
                     if let (Some(path), Some((probe_out, probe_in))) = (candidate, rate) {
                         if execution.max_pools_per_hop.is_some() {
-                            hop_pools.insert(e.pool_id.as_str());
+                            terminal_pools.insert(e.pool_id.as_str());
                         }
+                        full_terminal |= path.amount_in == *input;
                         found.push((path, probe_out, probe_in, hop_group, false));
                     }
                     if exhausted || refinement_deadline_hit {
@@ -1422,7 +1428,9 @@ fn search_candidates_inner(
                 retained.clear();
             }
             let pool_id = &candidate.0.edges.last().expect("complete path").pool_id;
-            if retained.len() < limit || retained.contains(pool_id) {
+            let terminal_limit =
+                limit - continuation_counts.get(&candidate.3).copied().unwrap_or(0);
+            if retained.len() < terminal_limit || retained.contains(pool_id) {
                 retained.insert(pool_id.clone());
                 true
             } else {

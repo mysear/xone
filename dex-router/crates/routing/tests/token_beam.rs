@@ -433,6 +433,41 @@ fn per_hop_limit_keeps_the_better_direct_pool_in_both_directions() {
 }
 
 #[test]
+fn per_hop_limit_leaves_a_continuation_when_direct_pools_only_fill_shards() {
+    let pools = [
+        pool(10, SELL, BUY, 750),
+        pool(11, SELL, MID, 1_000_000),
+        pool(12, MID, BUY, 1_000_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let output = "1000".parse().unwrap();
+    let max_input = "3000000".parse().unwrap();
+    let search = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&output, &max_input),
+        Budget {
+            split_parts: 2,
+            max_hops: 2,
+            max_candidates: 8,
+            max_expansions: 32,
+        },
+        SearchExecution {
+            max_pools_per_hop: Some(1),
+            control: None,
+            funds: Some(FUNDS),
+        },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(search.pool_limit_hit && search.budget_exhausted);
+    assert_eq!(search.candidates.len(), 1);
+    assert_eq!(search.candidates[0].tokens, [SELL, MID, BUY]);
+    assert_eq!(search.candidates[0].output_target(), &output);
+}
+
+#[test]
 fn per_hop_limit_keeps_a_small_pool_and_the_full_order_fallback() {
     let pools = [
         pool(10, SELL, BUY, 1_000_000),

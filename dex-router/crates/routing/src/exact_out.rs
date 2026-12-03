@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V10";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V11";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -918,11 +918,18 @@ fn search_candidates_inner(
     let mut pool_limit_hit = false;
     let mut full_quote_over_input_limit = false;
     let mut hop_group = 0;
+    let mut continuation_counts = BTreeMap::new();
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         hop_group += 1;
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
-        let neighbors = graph.incoming.get(&token).into_iter().flat_map(|edges| edges.iter());
+        let mut terminal_pools = BTreeSet::new();
+        let mut full_terminal = false;
+        let neighbors = graph
+            .incoming
+            .get(&token)
+            .into_iter()
+            .flat_map(|edges| edges.iter());
         let prioritize_terminal = execution.max_pools_per_hop.is_some();
         let terminal = neighbors
             .clone()
@@ -957,15 +964,17 @@ fn search_candidates_inner(
                 continue;
             }
             if let Some(limit) = execution.max_pools_per_hop {
-                if from != sell
-                    && (hop_pools.len() > limit
-                        || hop_pools.len() == limit && !hop_pools.contains(edge.pool_id.as_str()))
-                {
-                    pool_limit_hit = true;
-                    continue;
-                }
                 if from != sell {
+                    // Preserve one continuation when terminal pools can only
+                    // fill shards. Charge it against the same physical-pool cap.
+                    let terminal_slots = if full_terminal { limit } else { limit - 1 };
+                    let used = terminal_pools.len().min(terminal_slots) + hop_pools.len();
+                    if used >= limit && !hop_pools.contains(edge.pool_id.as_str()) {
+                        pool_limit_hit = true;
+                        continue;
+                    }
                     hop_pools.insert(edge.pool_id.as_str());
+                    continuation_counts.insert(hop_group, hop_pools.len());
                 }
             }
             let mut next_edges = Vec::with_capacity(edges.len() + 1);
@@ -1070,8 +1079,9 @@ fn search_candidates_inner(
                                 .is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
                     }) {
                         if execution.max_pools_per_hop.is_some() {
-                            hop_pools.insert(edge.pool_id.as_str());
+                            terminal_pools.insert(edge.pool_id.as_str());
                         }
+                        full_terminal |= fundable_full.is_some();
                         let whole = execution.max_pools_per_hop.and(fundable_full).cloned();
                         candidates.push((hop_group, candidate, whole, false));
                     }
@@ -1166,7 +1176,12 @@ fn search_candidates_inner(
                 retained.clear();
             }
             let pool_id = &candidate.edges[0].pool_id;
-            if retained.len() < limit || retained.contains(pool_id) {
+            let terminal_limit = limit
+                - continuation_counts
+                    .get(&*candidate_group)
+                    .copied()
+                    .unwrap_or(0);
+            if retained.len() < terminal_limit || retained.contains(pool_id) {
                 retained.insert(pool_id.clone());
                 true
             } else {
