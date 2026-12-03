@@ -218,6 +218,18 @@ function renderQuote(q) {
   if (candidates.length) {
     details.push(['候选池', candidates.map(([protocol, count]) => `${protocol}（${count} 个）`).join(' / ')]);
   }
+  const allocation = q.quality?.allocationSearch;
+  if (Number.isSafeInteger(allocation?.evaluations) && Number.isSafeInteger(allocation.maxEvaluations)) {
+    const counts = [
+      ['整单', allocation.singleRouteEvaluations],
+      ['网格内分片', allocation.gridRefinementEvaluations],
+      ['网格外分片', allocation.offGridEvaluations ?? 0],
+    ];
+    const breakdown = counts.every(([, count]) => Number.isSafeInteger(count))
+      ? `（${counts.map(([label, count]) => `${label} ${count}`).join('，')}）`
+      : '';
+    details.push(['分配评估次数', `${allocation.evaluations} / ${allocation.maxEvaluations}${breakdown}`]);
+  }
   if (!q.estimateOnly) details.push(['Quote ID',q.quoteId],['计划哈希',q.planHash],['最小到账',q.minBuyAmount],['验证',q.verification?.level],...quoteFundingRows(q));
   $('resultHeading').textContent=q.estimateOnly?'兑换量估算':'交易报价';
   $('result').className='';
