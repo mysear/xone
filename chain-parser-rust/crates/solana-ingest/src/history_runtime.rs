@@ -1941,6 +1941,14 @@ impl PublicSource {
         // A complete page can start with the adjacent slot, but only the
         // fresh lookup decides which header belongs in the proof.
         let candidate = expected.unwrap_or(to + 1);
+        if candidate == c.head.slot {
+            // Any earlier slot would disagree with the expected successor.
+            // The finalized head already has opening and closing receipts.
+            let (lookup, _) = self
+                .successor_lookup(to, c.head.slot, Some(candidate))
+                .await?;
+            return Ok((vec![lookup], head_parent));
+        }
         let ((lookup, slot), matched_header) = {
             let mut lookup = std::pin::pin!(self.successor_lookup(to, c.head.slot, expected));
             let mut candidate_read = std::pin::pin!(self.header_receipt(candidate));
@@ -2076,7 +2084,6 @@ impl PublicSource {
                 .checked_sub(metadata_reserve)
                 .filter(|end| *end > wave_started);
             if !produced.is_empty() && reserved_deadline.is_none() {
-                deferred_slot = Some(batch[0]);
                 break;
             }
             let block_deadline = if batch.len() > 1 || !produced.is_empty() {
@@ -2145,6 +2152,7 @@ impl PublicSource {
                     if produced.is_empty() {
                         return Err(err("HISTORY_PAGE_BUDGET"));
                     }
+                    deferred_slot = None;
                     break 'waves;
                 }
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
