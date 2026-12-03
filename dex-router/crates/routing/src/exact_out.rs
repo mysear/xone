@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V16";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V17";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1088,8 +1088,9 @@ fn search_candidates_inner(
                             fallback = Some(q.clone());
                         }
                     }
+                    // A single-path order cannot resize an unaffordable quote.
                     if let Some(candidate) = proposed.filter(|candidate| {
-                        execution.max_pools_per_hop.is_none()
+                        (execution.max_pools_per_hop.is_none() && split_parts > 1)
                             || refinement
                                 .is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
                     }) {
