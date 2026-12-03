@@ -142,7 +142,9 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 		if err := verifyOPMainnetHeaderRules(&header); err != nil {
 			return out, err
 		}
-		if err := verifyOPMainnetWithdrawalFields(&header, fields["withdrawals"]); err != nil {
+	}
+	if chainKey == "evm:10" || chainKey == "evm:8453" {
+		if err := verifyOPWithdrawalFields(&header, fields["withdrawals"]); err != nil {
 			return out, err
 		}
 		if header.Time >= opIsthmusTime {

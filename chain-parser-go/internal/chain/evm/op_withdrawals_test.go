@@ -28,7 +28,7 @@ func TestOPMainnetWithdrawalForks(t *testing.T) {
 		{opIsthmusTime, nil, &types.EmptyRequestsHash, "[]", false}, {opIsthmusTime, &other, nil, "[]", false},
 		{opIsthmusTime, &other, &types.EmptyRequestsHash, "null", false}, {opIsthmusTime, &other, &types.EmptyRequestsHash, "[{}]", false},
 	} {
-		err := verifyOPMainnetWithdrawalFields(&types.Header{Time: tc.ts, WithdrawalsHash: tc.root, RequestsHash: tc.requests}, json.RawMessage(tc.body))
+		err := verifyOPWithdrawalFields(&types.Header{Time: tc.ts, WithdrawalsHash: tc.root, RequestsHash: tc.requests}, json.RawMessage(tc.body))
 		if (err == nil) != tc.valid {
 			t.Fatalf("slot time %d body %q: %v", tc.ts, tc.body, err)
 		}

@@ -426,18 +426,19 @@ func (batch *accountProofBatch) read(address string, logicalKeys []string) (out 
 		if err = VerifyNativeBusinessCoverage(a.Chain, coverage); err != nil {
 			return out, err
 		}
-		batch.anchor, err = coverage.TargetStateAnchor()
+		anchor, err := coverage.TargetStateAnchor()
 		if err != nil {
 			return out, err
 		}
 		coverageCost = coverage.ProofBytesUsed
 		if coverage.opMessagePasserRoot != "" {
-			used, err := batch.verifyOPMessagePasserRoot(coverage.opMessagePasserRoot)
+			used, err := batch.verifyOPMessagePasserRoot(*anchor, coverage.opMessagePasserRoot)
 			if err != nil {
 				return out, err
 			}
 			coverageCost += used
 		}
+		batch.anchor = anchor
 	}
 	limits, err = s.available()
 	if err != nil {
