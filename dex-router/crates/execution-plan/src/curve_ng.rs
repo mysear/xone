@@ -81,6 +81,18 @@ pub fn bind(plan: &Plan, pools: &[Pool], executor: &str) -> Result<BoundSwap> {
     if context.recipient == executor || context.caller == executor {
         return Err(err("CURVE_NG_EXECUTION_ACCOUNT"));
     }
+    let replay = xone_optimizer::evaluate_allocation_with_funds(
+        pools,
+        std::slice::from_ref(route),
+        &Amount::zero(),
+        xone_routing::Funds {
+            sender: &context.caller,
+            recipient: &context.recipient,
+        },
+    )?;
+    if replay.gross_buy_amount != plan.allocation.gross_buy_amount {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+    }
     let index = |token| {
         state
             .assets

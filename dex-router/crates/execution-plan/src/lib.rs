@@ -122,11 +122,16 @@ pub fn build(
     }
     let mut minimum = minimum_output(&allocation.gross_buy_amount, context.slippage_bps)?;
     if let [route] = allocation.routes.as_slice() {
-        if v4_single::uses_signed_deltas(&route.path.edges) {
+        let signed_deltas = v4_single::uses_signed_deltas(&route.path.edges);
+        if signed_deltas {
             let cap = Amount::checked(v4_single::MAX_EXECUTION_AMOUNT.into())?;
             if allocation.sell_amount > cap || allocation.gross_buy_amount > cap {
                 return Err(err("V4_SINGLE_AMOUNT_RANGE"));
             }
+        }
+        if signed_deltas
+            || matches!(route.path.edges.as_slice(), [edge] if edge.protocol == curve_ng::PROFILE)
+        {
             // A zero minimum produced by rounding is invalid for this executor.
             minimum = minimum.max(Amount::checked(1u8.into())?);
         }

@@ -4,6 +4,69 @@ use xone_optimizer::*;
 use xone_routing::*;
 
 #[test]
+fn curve_ng_binding_replays_output_and_preserves_a_positive_minimum() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/contracts/curve-ng-service-state.json"))
+            .unwrap();
+    let case = &fixture["cases"][0];
+    let pool: Pool = serde_json::from_value(case["pool"].clone()).unwrap();
+    let ng = pool.multi_asset.as_ref().unwrap().curve_ng.as_ref().unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.reference.block.hash = ng.block_hash.clone();
+    snapshot.reference.block.number_or_slot = ng.block_number;
+    snapshot.reference.block.timestamp_ms = ng.timestamp * 1000;
+    snapshot.reference.adapter_set_hash = hash(&[&pool.adapter_version]).unwrap();
+    snapshot.pools = vec![pool];
+    snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
+    let pool = &snapshot.pools[0];
+    let context = Context {
+        chain_key: pool.chain_key.clone(),
+        caller: format!("0x{:040x}", 1),
+        recipient: format!("0x{:040x}", 2),
+        sell_token: pool.token0.clone(),
+        buy_token: pool.token1.clone(),
+        slippage_bps: 10000,
+        deadline_ms: snapshot.reference.block.timestamp_ms + 10_000,
+    };
+    let amount = case["original"]["input"].as_str().unwrap().parse().unwrap();
+    let paths = search(
+        &Graph::build(&snapshot.pools).unwrap(),
+        &snapshot.pools,
+        &context.sell_token,
+        &context.buy_token,
+        &amount,
+        Budget {
+            split_parts: 1,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 16,
+        },
+    )
+    .unwrap();
+    let mut allocation =
+        optimize(&snapshot.pools, &paths.candidates, &amount, 1, 1, &Amount::zero()).unwrap();
+    let executor = format!("0x{:040x}", 3);
+    let plan = build(&context, &allocation, &snapshot.reference, "policy").unwrap();
+    let bound = curve_ng::bind(&plan, &snapshot.pools, &executor).unwrap();
+    assert_eq!(bound.minimum_received.to_string(), "1");
+
+    let claimed = Amount::checked(&allocation.gross_buy_amount.0 + 1u8).unwrap();
+    allocation.gross_buy_amount = claimed.clone();
+    allocation.net_buy_amount = claimed.clone();
+    allocation.routes[0].amount_out = claimed.clone();
+    allocation.routes[0].path.amount_out = claimed;
+    let forged = build(&context, &allocation, &snapshot.reference, "policy").unwrap();
+    assert_eq!(
+        curve_ng::bind(&forged, &snapshot.pools, &executor)
+            .err()
+            .unwrap()
+            .0,
+        "EXECUTION_ALLOCATION_MISMATCH"
+    );
+}
+
+#[test]
 fn singleton_plans_commit_executable_signed_delta_limits() {
     use xone_optimizer::exact_out::ExactOutAllocation;
     use xone_routing::exact_out::ExactOutPathQuote;
