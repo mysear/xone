@@ -1011,7 +1011,8 @@ fn search_candidates_inner(
                         }
                         if cutoff_reached(fallback.as_ref(), &probed_output) {
                             refinement_deadline_hit = true;
-                            break 'search;
+                            // Record the full-order result before stopping refinement.
+                            break;
                         }
                         evaluations += 1;
                         if let Some(partial) = probe_path(&next_edges, target) {
@@ -1077,7 +1078,7 @@ fn search_candidates_inner(
                         dropped_labels += 1;
                     }
                 }
-                if exhausted {
+                if exhausted || refinement_deadline_hit {
                     break 'search;
                 }
             }
