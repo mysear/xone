@@ -380,3 +380,54 @@ fn exact_in_beam_prioritizes_the_best_full_order_prefix_after_parallel_pool_prun
         assert_eq!(path.amount_out, output);
     }
 }
+
+#[test]
+fn per_hop_limit_prioritizes_direct_pools_in_both_directions() {
+    let pools = [
+        pool(10, SELL, MID, 1_000_000),
+        pool(11, MID, BUY, 1_000_000),
+        pool(12, SELL, BUY, 1_000_000),
+        pool(13, SELL, BUY, 1_000_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        split_parts: 1,
+        max_hops: 2,
+        max_candidates: 8,
+        max_expansions: 32,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: Some(1),
+        control: None,
+        funds: Some(FUNDS),
+    };
+    let amount: Amount = "1000".parse().unwrap();
+    let max_input: Amount = "2000".parse().unwrap();
+    let exact_in = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &amount,
+        budget,
+        execution(),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(exact_in.pool_limit_hit && exact_in.budget_exhausted);
+    assert_eq!(exact_in.candidates.len(), 1);
+    assert_eq!(exact_in.candidates[0].edges[0].pool_id, pools[2].pool_id);
+
+    let exact_out = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&amount, &max_input),
+        budget,
+        execution(),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(exact_out.pool_limit_hit && exact_out.budget_exhausted);
+    assert_eq!(exact_out.candidates.len(), 1);
+    assert_eq!(exact_out.candidates[0].edges[0].pool_id, pools[2].pool_id);
+}
