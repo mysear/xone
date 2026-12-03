@@ -356,9 +356,13 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 		} else if p.Protocol == domain.PancakeLmProtocol {
 			pool, e = stateReader.readPancakeLm(ctx, p, anchor, ref)
 		} else if p.Protocol == domain.SlipstreamContextProtocol {
-			pool, e = stateReader.readSlipstreamContext(ctx, p, anchor, ref)
-			if e == nil && a.Chain.SlipstreamStateProof {
-				e = a.verifyNativeSlipstreamState(ctx, stateReader, b, pool)
+			var proof *slipstreamStateProof
+			if a.Chain.SlipstreamStateProof {
+				proof = &slipstreamStateProof{accountProofBatch: accountProofBatch{adapter: a, block: b, ctx: ctx}}
+			}
+			pool, e = stateReader.readSlipstreamContext(ctx, p, anchor, ref, proof)
+			if e == nil && proof != nil {
+				e = a.verifyNativeSlipstreamState(ctx, stateReader, b, pool, proof)
 			}
 		} else if p.Protocol == domain.LfjProtocol && a.Chain.LFJV21StateProof {
 			pool, e = a.readNativeLfjState(ctx, stateReader, b, ref, p)
@@ -392,7 +396,7 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 				e = a.verifyNativePancakeLmChange(ctx, stateReader, b, p.ID, p.V3.ExpectedCodeSHA256, e)
 			}
 			if e == nil && a.Chain.SlipstreamStateProof && p.Protocol == "aerodrome-slipstream" {
-				e = a.verifyNativeSlipstreamState(ctx, stateReader, b, pool)
+				e = a.verifyNativeSlipstreamState(ctx, stateReader, b, pool, nil)
 			}
 		} else if p.Protocol == domain.V2CompleteProtocol {
 			pool, e = stateReader.readV2Complete(ctx, p, anchor, ref)

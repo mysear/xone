@@ -14,7 +14,7 @@ import (
 
 const slipstreamMulticallBatchSize = 128
 
-func (a *Adapter) readSlipstreamContext(ctx context.Context, p config.PoolConfig, anchor map[string]any, block domain.BlockRef) (domain.Pool, error) {
+func (a *Adapter) readSlipstreamContext(ctx context.Context, p config.PoolConfig, anchor map[string]any, block domain.BlockRef, proof *slipstreamStateProof) (domain.Pool, error) {
 	fail := func(code string) (domain.Pool, error) { return domain.Pool{}, errors.New(code) }
 	c := p.SlipstreamContext
 	if c == nil || p.Protocol != domain.SlipstreamContextProtocol || c.TokenPolicy != "standard" || c.MaxObservations == 0 || c.MaxObservations > 4096 || len(c.Origins) > 16 {
@@ -40,7 +40,16 @@ func (a *Adapter) readSlipstreamContext(ctx context.Context, p config.PoolConfig
 	if c.SwapFeeModule.Kind == "dynamic" && len(c.Origins) == 0 {
 		return fail("SLIPSTREAM_ORIGIN_SCOPE_CONFIG")
 	}
+	pinnedPoolGetters := map[string][]byte{}
 	callFrom := func(to, signature, args string, words int, from string) ([]byte, error) {
+		if to == p.ID && args == "" && from == origin {
+			if data, ok := pinnedPoolGetters[signature]; ok {
+				if len(data) != words*32 {
+					return nil, errors.New("SLIPSTREAM_ABI_SIZE")
+				}
+				return data, nil
+			}
+		}
 		var value string
 		if e := a.Client.Call(ctx, "eth_call", []any{map[string]string{"to": to, "data": singletonSelector(signature) + args, "from": from}, anchor}, &value); e != nil {
 			return nil, e
@@ -258,6 +267,31 @@ func (a *Adapter) readSlipstreamContext(ctx context.Context, p config.PoolConfig
 		return fail("SLIPSTREAM_OBSERVATION_SCOPE")
 	}
 	state := &domain.SlipstreamState{Core: thin.V3, ImplementationTemplateSHA256: implTemplate, FactoryTemplateSHA256: factoryTemplate, Token0CodeSHA256: c.ExpectedToken0CodeSHA256, Token1CodeSHA256: c.ExpectedToken1CodeSHA256, FactoryVoter: voter, VoterCodeSHA256: c.ExpectedVoterCodeSHA256, SwapFeeModule: swap, UnstakedFeeModule: unstaked, FactoryRegistered: true, Origins: []domain.SlipstreamOrigin{}, ViewOrigin: origin, ViewSwapFee: uint32(thin.FeeNumerator), ObservationIndex: uint32(indices[0]), ObservationCardinality: uint32(indices[1]), ObservationCardinalityNext: uint32(indices[2]), Unlocked: true, Ticks: []domain.SlipstreamTick{}, Observations: []domain.SlipstreamObservation{}, BlockHash: block.Hash, BlockNumber: block.Number, Timestamp: block.TimestampMS / 1000, MaxObservations: c.MaxObservations}
+	var multicall *pinnedMulticallReader
+	if proof != nil && (len(thin.V3.Ticks) > v3MulticallTickLimit || state.ObservationCardinalityNext > v3MulticallTickLimit) {
+		address, digest := v3MulticallDeployment(a.Chain.Key)
+		if _, e = a.verifyCode(ctx, address, digest, anchor); e != nil {
+			return domain.Pool{}, fmt.Errorf("SLIPSTREAM_MULTICALL_CODE: %w", e)
+		}
+		multicall = &pinnedMulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: block.Number}
+		// These original pool getters read storage independently of the caller.
+		// The caller-sensitive fee and balance getters keep their explicit origin.
+		getters := []string{"gauge()", "nft()", "factoryRegistry()", "feeGrowthGlobal0X128()", "feeGrowthGlobal1X128()",
+			"rewardGrowthGlobalX128()", "rewardRate()", "rewardReserve()", "periodFinish()", "rollover()",
+			"stakedLiquidity()", "maxLiquidityPerTick()", "lastUpdated()", "gaugeFees()"}
+		calls := make([]multicallView, len(getters))
+		for i, signature := range getters {
+			calls[i] = multicallView{data: strings.TrimPrefix(singletonSelector(signature), "0x"), words: 1}
+		}
+		calls[len(calls)-1].words = 2
+		rows, err := multicall.read(ctx, calls, "SLIPSTREAM_LEDGER_MULTICALL")
+		if err != nil {
+			return domain.Pool{}, err
+		}
+		for i, row := range rows {
+			pinnedPoolGetters[getters[i]] = row
+		}
+	}
 	for _, target := range []struct {
 		address, digest string
 		amount          *domain.Amount
@@ -330,49 +364,28 @@ func (a *Adapter) readSlipstreamContext(ctx context.Context, p config.PoolConfig
 		}
 		*target = domain.Amount(n.String())
 	}
-	var multicall *pinnedMulticallReader
-	if a.Chain.SlipstreamStateProof && (len(thin.V3.Ticks) > v3MulticallTickLimit || state.ObservationCardinalityNext > v3MulticallTickLimit) {
-		address, digest := v3MulticallDeployment(a.Chain.Key)
-		if _, e = a.verifyCode(ctx, address, digest, anchor); e != nil {
-			return domain.Pool{}, fmt.Errorf("SLIPSTREAM_MULTICALL_CODE: %w", e)
-		}
-		multicall = &pinnedMulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: block.Number}
-	}
-	// These getters read public arrays and mappings on the pinned pool. The
-	// later native proof still checks every field against the state root.
-	readRows := func(signature string, arguments []string, words int) ([][]byte, error) {
-		rows := make([][]byte, 0, len(arguments))
-		if multicall == nil || len(arguments) <= v3MulticallTickLimit {
-			for _, arg := range arguments {
-				row, err := call(p.ID, signature, arg, words)
-				if err != nil {
-					return nil, err
-				}
-				rows = append(rows, row)
+	tickRows := make([][]byte, 0, len(thin.V3.Ticks))
+	if multicall != nil && len(thin.V3.Ticks) > v3MulticallTickLimit {
+		reader := v3MulticallReader(*multicall)
+		for ticks := range slices.Chunk(thin.V3.Ticks, slipstreamMulticallBatchSize) {
+			indices := make([]int32, len(ticks))
+			for i, tick := range ticks {
+				indices[i] = tick.Tick
 			}
-			return rows, nil
-		}
-		selector := strings.TrimPrefix(singletonSelector(signature), "0x")
-		for args := range slices.Chunk(arguments, slipstreamMulticallBatchSize) {
-			calls := make([]multicallView, len(args))
-			for i, arg := range args {
-				calls[i] = multicallView{data: selector + arg, words: words}
-			}
-			chunk, err := multicall.read(ctx, calls, "SLIPSTREAM_MULTICALL")
+			chunk, err := reader.readTicks(ctx, indices, 10)
 			if err != nil {
-				return nil, err
+				return domain.Pool{}, err
 			}
-			rows = append(rows, chunk...)
+			tickRows = append(tickRows, chunk...)
 		}
-		return rows, nil
-	}
-	tickArguments := make([]string, len(thin.V3.Ticks))
-	for i, tick := range thin.V3.Ticks {
-		tickArguments[i] = signedArg(tick.Tick)
-	}
-	tickRows, e := readRows("ticks(int24)", tickArguments, 10)
-	if e != nil {
-		return domain.Pool{}, e
+	} else {
+		for _, tick := range thin.V3.Ticks {
+			row, err := call(p.ID, "ticks(int24)", signedArg(tick.Tick), 10)
+			if err != nil {
+				return domain.Pool{}, err
+			}
+			tickRows = append(tickRows, row)
+		}
 	}
 	for index, data := range tickRows {
 		thinTick := thin.V3.Ticks[index]
@@ -395,32 +408,35 @@ func (a *Adapter) readSlipstreamContext(ctx context.Context, p config.PoolConfig
 		}
 		state.Ticks = append(state.Ticks, domain.SlipstreamTick{Tick: thinTick.Tick, LiquidityGross: domain.Amount(vals[0].String()), LiquidityNet: vals[1].String(), StakedLiquidityNet: vals[2].String(), FeeGrowthOutside0: domain.Amount(vals[3].String()), FeeGrowthOutside1: domain.Amount(vals[4].String()), RewardGrowthOutside: domain.Amount(vals[5].String()), TickCumulativeOutside: vals[6].String(), SecondsPerLiquidityOutsideX128: domain.Amount(vals[7].String()), SecondsOutside: uint32(vals[8].Uint64()), Initialized: vals[9].Sign() != 0})
 	}
-	observationArguments := make([]string, state.ObservationCardinalityNext)
-	for i := range observationArguments {
-		observationArguments[i] = word(uint64(i))
-	}
-	observationRows, e := readRows("observations(uint256)", observationArguments, 4)
-	if e != nil {
-		return domain.Pool{}, e
-	}
-	for _, data := range observationRows {
-		at, e := wordUint(data[:32], 32)
+	if proof != nil {
+		state.Observations, e = proof.readSlipstreamObservations(p.ID, thin.V3.Implementation, state.ObservationCardinalityNext)
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		tick, e := wordInt(data[32:64], 56)
-		if e != nil {
-			return domain.Pool{}, e
+	} else {
+		for i := uint32(0); i < state.ObservationCardinalityNext; i++ {
+			data, e := call(p.ID, "observations(uint256)", word(uint64(i)), 4)
+			if e != nil {
+				return domain.Pool{}, e
+			}
+			at, e := wordUint(data[:32], 32)
+			if e != nil {
+				return domain.Pool{}, e
+			}
+			tick, e := wordInt(data[32:64], 56)
+			if e != nil {
+				return domain.Pool{}, e
+			}
+			seconds, e := wordUint(data[64:96], 160)
+			if e != nil {
+				return domain.Pool{}, e
+			}
+			initialized, e := wordUint(data[96:], 1)
+			if e != nil {
+				return domain.Pool{}, e
+			}
+			state.Observations = append(state.Observations, domain.SlipstreamObservation{BlockTimestamp: uint32(at.Uint64()), TickCumulative: tick.String(), SecondsPerLiquidityCumulativeX128: domain.Amount(seconds.String()), Initialized: initialized.Sign() != 0})
 		}
-		seconds, e := wordUint(data[64:96], 160)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		initialized, e := wordUint(data[96:], 1)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		state.Observations = append(state.Observations, domain.SlipstreamObservation{BlockTimestamp: uint32(at.Uint64()), TickCumulative: tick.String(), SecondsPerLiquidityCumulativeX128: domain.Amount(seconds.String()), Initialized: initialized.Sign() != 0})
 	}
 	viewUnstaked, e := scalar(p.ID, "unstakedFee()", "", 24)
 	if e != nil {

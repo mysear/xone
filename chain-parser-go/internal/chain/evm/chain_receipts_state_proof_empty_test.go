@@ -243,6 +243,34 @@ func TestNonemptyStorageProofStillVerifiesEachKey(t *testing.T) {
 	}
 }
 
+func TestStateProofChargesRepeatedNodesAsJSONButLoadsThemOnce(t *testing.T) {
+	anchor, proof := syntheticStateProof(t, "ethereum-account-rlp/v1", true, false)
+	baseline, err := verifySyntheticState(t, anchor, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := proof.StorageProof[0].Proof[0]
+	for i := 0; i < 64; i++ {
+		proof.StorageProof[0].Proof = append(proof.StorageProof[0].Proof, node)
+	}
+	repeated, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := baseline.proofBytesUsed + 2*(len(repeated)-len(original))
+	verified, err := VerifyExecutionAccountProof(context.Background(), anchor, repeated, limit)
+	if err != nil || verified.proofBytesUsed != limit || verified.StorageRoot != baseline.StorageRoot {
+		t.Fatalf("repeated nodes spent more than their original JSON: %v", err)
+	}
+	if _, err := VerifyExecutionAccountProof(context.Background(), anchor, repeated, limit-1); err == nil {
+		t.Fatal("repeated node JSON escaped the budget")
+	}
+}
+
 func TestVerifiedStorageValueDerivesOnlyAuthenticatedEmptyRoot(t *testing.T) {
 	for _, exists := range []bool{false, true} {
 		a, p := syntheticStateProof(t, "coreth-account-held-xchain-rlp/v1", exists, true)

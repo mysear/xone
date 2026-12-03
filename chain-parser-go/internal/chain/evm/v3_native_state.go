@@ -240,14 +240,18 @@ func (batch *accountProofBatch) verifyV3Slots(reader *Adapter, address, codeSHA,
 	if len(slots) == 0 {
 		return verifyChunk(nil)
 	}
-	batchSize := v3ProofBatchSize
-	if chain := batch.adapter.Chain; chain.ProofRPCURL != "" && chain.ProofRPCBatchSize > 0 {
-		batchSize = chain.ProofRPCBatchSize
-	}
-	for chunk := range slices.Chunk(slots, batchSize) {
+	for chunk := range slices.Chunk(slots, batch.storageProofBatchSize()) {
 		if err := verifyChunk(chunk); err != nil {
 			return err
 		}
 	}
 	return batch.ctx.Err()
+}
+
+func (batch *accountProofBatch) storageProofBatchSize() int {
+	chain := batch.adapter.Chain
+	if chain.ProofRPCURL != "" && chain.ProofRPCBatchSize > 0 {
+		return chain.ProofRPCBatchSize
+	}
+	return v3ProofBatchSize
 }

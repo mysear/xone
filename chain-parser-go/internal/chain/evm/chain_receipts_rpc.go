@@ -243,6 +243,11 @@ func (r *nativeProofReader) call(method string, params []any) (json.RawMessage, 
 		}
 		return nil, err
 	}
+	// The proof verifier accounts for the result buffer and its decoded JSON,
+	// and checks duplicate keys before using either. Transport was charged here.
+	if method == "eth_getProof" {
+		return raw, nil
+	}
 	if err := r.budget.charge(len(raw)); err != nil {
 		return nil, err
 	}

@@ -7263,6 +7263,12 @@ Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态
 
 较新窗口的两个公共来源已复核三块的固定哈希和父链接。按高度使用 dRPC 批量证明后，正常 Parser 仍在 60 秒预算内未完成 `65037272` 的启动，没有发布用于该轮报价对照的基线。此前独立验证的原始 Swap 回执继续保留，完整原生快照到报价验收仍待通过。
 
+对 `65037272` 的启动取证记录到 30 次 Multicall 累计 19.615 秒。预言机观测改为从已过 MPT 验证的原池存储直接解码，避免重复读取 3,010 项 getter。部分复验的 Multicall 降到 6 次、3.511 秒，启动失败推进到单块证明字节预算。账户证明的传输字节仍计入原预算，结果 JSON 由验证入口计入并拒绝重复键，解码与 trie 数据库装载只对同一回包的相同节点执行一次。定向回归覆盖带符号累积 tick、非法初始化标志、重复节点去重与原始 JSON 超预算拒绝。 [观测读取](chain-parser-go/internal/chain/evm/slipstream_native_state.go) · [证明验证](chain-parser-go/internal/chain/evm/chain_receipts_state_proof.go)
+
+证明去重后的主网复验越过此前的字节预算错误，完成观测和池主体等 17 组大批次证明读取，仍在发布基线前耗尽启动期限。随后合并 14 个与调用者无关的账本与奖励 getter，动态费用和余额读取继续带原调用者。 [同块读取](chain-parser-go/internal/chain/evm/slipstream_context.go)
+
+合批账本 getter 后，最新主网复验收到了 17 组大批次证明响应，共约 18.17 MB，包括 3,010 个预言机槽。Parser 在发布前仍因 `STATE_PROOF_BUDGET` 拒绝启动，单块 64 MiB 上限继续生效。Go 的 Slipstream、固定块证明、账户证明和批量读取定向回归通过。
+
 ## Arbitrum SushiSwap V2 的发现与报价状态证明（2026-12-03，开发中）
 
 Arbitrum 原版 Factory 的 `PairCreated` 已接入动态池目录。`sushiswap_v2_state_proof` 同时覆盖静态池与发现池，从同一 Nitro 执行状态根核对 Factory 槽 3 的双向登记，以及池代码、代币顺序、锁和打包储备。V2 池未注入流动性时仍留在目录，Router 从报价图去掉双向边，后续储备恢复时重新加回。验收入口覆盖 `259305679` 的空池发现、现有混合报价和连续块。Tenderly 对两个固定高度的 `eth_getProof` 返回超出证明窗口，固定历史联验可指定归档证明来源。功能回归与真实数据验收随批执行。 [状态证明](chain-parser-go/internal/chain/evm/v2_native_state.go) · [报价图](dex-router/crates/routing/src/lib.rs) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)

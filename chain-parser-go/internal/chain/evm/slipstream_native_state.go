@@ -2,8 +2,10 @@ package evm
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -14,7 +16,13 @@ import (
 
 const slipstreamProofPrefix = "SLIPSTREAM_STATE_PROOF"
 
-func (a *Adapter) verifyNativeSlipstreamState(ctx context.Context, reader *Adapter, block RawBlock, pool domain.Pool) (err error) {
+type slipstreamStateProof struct {
+	accountProofBatch
+	pool         string
+	observations []domain.SlipstreamObservation
+}
+
+func (a *Adapter) verifyNativeSlipstreamState(ctx context.Context, reader *Adapter, block RawBlock, pool domain.Pool, observationProof *slipstreamStateProof) (err error) {
 	if !a.Chain.HasSlipstreamProofDeployment() || block.nativeSession == nil || block.nativeSession.ctx != ctx || pool.ChainKey != a.Chain.Key {
 		return errors.New(slipstreamProofPrefix + "_CONTEXT")
 	}
@@ -41,7 +49,14 @@ func (a *Adapter) verifyNativeSlipstreamState(ctx context.Context, reader *Adapt
 	if state != nil && (state.FactoryVoter != config.SlipstreamProofVoter || state.BlockHash != block.Hash || state.BlockNumber != height) {
 		return errors.New(slipstreamProofPrefix + "_CONTEXT")
 	}
-	batch := accountProofBatch{adapter: a, block: block, ctx: ctx}
+	batch := &accountProofBatch{adapter: a, block: block, ctx: ctx}
+	if state != nil {
+		if observationProof == nil || observationProof.pool != pool.PoolID || observationProof.block.Hash != block.Hash ||
+			observationProof.adapter != a || observationProof.ctx != ctx || !slices.Equal(observationProof.observations, state.Observations) {
+			return errors.New(slipstreamProofPrefix + "_ORACLE_BINDING")
+		}
+		batch = &observationProof.accountProofBatch
+	}
 	implementation, err := batch.read(core.Implementation, nil)
 	if err != nil {
 		return err
@@ -90,6 +105,61 @@ func (a *Adapter) verifyNativeSlipstreamState(ctx context.Context, reader *Adapt
 		return err
 	}
 	return batch.verifyProvenTokenBalanceFrom(reader, pool.Token1, pool.PoolID, state.RawBalance1, state.Token1CodeSHA256, state.ViewOrigin, true)
+}
+
+func (batch *slipstreamStateProof) readSlipstreamObservations(pool, implementation string, count uint32) ([]domain.SlipstreamObservation, error) {
+	if count == 0 || count > 4096 {
+		return nil, errors.New("SLIPSTREAM_OBSERVATION_SCOPE")
+	}
+	if !batch.adapter.Chain.HasSlipstreamProofDeployment() || implementation != config.SlipstreamProofImplementation {
+		return nil, errors.New(slipstreamProofPrefix + "_DEPLOYMENT")
+	}
+	clone := common.FromHex("0x363d3d373d3d3d363d73" + implementation[2:] + "5af43d82803e903d91602b57fd5bf3")
+	codeHash := crypto.Keccak256Hash(clone).Hex()
+	observations := make([]domain.SlipstreamObservation, 0, count)
+	size := uint32(batch.storageProofBatchSize())
+	for start := uint32(0); start < count; start += size {
+		keys := make([]string, min(size, count-start))
+		for i := range keys {
+			keys[i] = evmSlotWord(20 + uint64(start) + uint64(i)).Hex()
+		}
+		proof, err := batch.read(pool, keys)
+		if err != nil {
+			return nil, err
+		}
+		if !proof.Account.Exists || proof.Account.Address != pool || proof.Account.CodeHash != codeHash {
+			return nil, errors.New(slipstreamProofPrefix + "_ORACLE_CODE")
+		}
+		for _, key := range keys {
+			value, err := proof.StorageValue(key)
+			if err != nil {
+				return nil, err
+			}
+			observation, err := decodeSlipstreamObservationSlot(common.HexToHash(value))
+			if err != nil {
+				return nil, err
+			}
+			observations = append(observations, observation)
+		}
+	}
+	batch.pool, batch.observations = pool, observations
+	return slices.Clone(observations), nil
+}
+
+func decodeSlipstreamObservationSlot(word common.Hash) (domain.SlipstreamObservation, error) {
+	if word[0] > 1 {
+		return domain.SlipstreamObservation{}, errors.New(slipstreamProofPrefix + "_ORACLE_INITIALIZED")
+	}
+	tick := new(big.Int).SetBytes(word[21:28])
+	if word[21]&0x80 != 0 {
+		tick.Sub(tick, new(big.Int).Lsh(big.NewInt(1), 56))
+	}
+	return domain.SlipstreamObservation{
+		BlockTimestamp:                    binary.BigEndian.Uint32(word[28:]),
+		TickCumulative:                    tick.String(),
+		SecondsPerLiquidityCumulativeX128: domain.Amount(new(big.Int).SetBytes(word[1:21]).String()),
+		Initialized:                       word[0] == 1,
+	}, nil
 }
 
 func slipstreamFactoryProofSlots(pool domain.Pool, core *domain.V3State) []v3ProofSlot {
@@ -181,17 +251,6 @@ func slipstreamPoolProofSlots(pool domain.Pool, core *domain.V3State) []v3ProofS
 			continue
 		}
 		slots = appendSlipstreamTickProofSlots(slots, key, state.Ticks[i])
-	}
-	if state != nil {
-		for i, obs := range state.Observations {
-			var value common.Hash
-			tick, _ := domain.SlipstreamSigned56(obs.TickCumulative)
-			putPackedProofField(&value, 0, 4, new(big.Int).SetUint64(uint64(obs.BlockTimestamp)))
-			putPackedProofField(&value, 4, 7, tick)
-			putPackedProofField(&value, 11, 20, obs.SecondsPerLiquidityCumulativeX128.Big())
-			value[0] = proofBoolWord(obs.Initialized)[31]
-			slots = append(slots, v3ProofSlot{key: evmSlotWord(20 + uint64(i)), value: value})
-		}
 	}
 	return slots
 }

@@ -22,7 +22,6 @@ func TestSlipstreamNativeProofPackedQuoteState(t *testing.T) {
 		FeeGrowthGlobal0: "0", FeeGrowthGlobal1: "0", RewardGrowthGlobal: "0", RewardRate: "0", RewardReserve: "0", PeriodFinish: "0", Rollover: "0",
 		Ticks: []domain.SlipstreamTick{{Tick: -257, StakedLiquidityNet: "-8", FeeGrowthOutside0: "9", FeeGrowthOutside1: "10", RewardGrowthOutside: "11",
 			TickCumulativeOutside: "-2", SecondsPerLiquidityOutsideX128: "5", SecondsOutside: 7, Initialized: true}},
-		Observations: []domain.SlipstreamObservation{{BlockTimestamp: 3, TickCumulative: "-7", SecondsPerLiquidityCumulativeX128: "2", Initialized: true}},
 	}
 	pool := domain.Pool{SlipstreamContext: state}
 	key := crypto.Keccak256Hash(common.FromHex(strings.Repeat("ff", 30)+"feff"), common.HexToHash("0x11").Bytes())
@@ -32,7 +31,6 @@ func TestSlipstreamNativeProofPackedQuoteState(t *testing.T) {
 	expected := map[common.Hash]string{
 		common.HexToHash("0x06"): "0x000001000300020001fffeff" + strings.Repeat("00", 19) + "07",
 		common.HexToHash("0x10"): "0x" + strings.Repeat("00", 15) + "04" + strings.Repeat("00", 15) + "08",
-		common.HexToHash("0x14"): "0x01" + strings.Repeat("00", 19) + "02fffffffffffff900000003",
 		key:                      "0x" + strings.Repeat("ff", 15) + "fb" + strings.Repeat("00", 15) + "07",
 		keyAfter(1):              "0x" + strings.Repeat("00", 16) + strings.Repeat("ff", 15) + "f8",
 		keyAfter(5):              "0x0100000007" + strings.Repeat("00", 19) + "05fffffffffffffe",
@@ -47,6 +45,21 @@ func TestSlipstreamNativeProofPackedQuoteState(t *testing.T) {
 	}
 	if len(expected) != 0 {
 		t.Fatal("missing quote slots", expected)
+	}
+}
+
+func TestSlipstreamNativeObservationDecodesPackedSignedOracle(t *testing.T) {
+	const value = "0x01" + "ffffffffffffffffffffffffffffffffffffffff" + "80000000000000" + "ffffffff"
+	word := common.HexToHash(value)
+	got, err := decodeSlipstreamObservationSlot(word)
+	want := domain.SlipstreamObservation{BlockTimestamp: 4294967295, TickCumulative: "-36028797018963968",
+		SecondsPerLiquidityCumulativeX128: "1461501637330902918203684832716283019655932542975", Initialized: true}
+	if err != nil || got != want {
+		t.Fatalf("got %+v, want %+v: %v", got, want, err)
+	}
+	word[0] = 2
+	if _, err = decodeSlipstreamObservationSlot(word); err == nil {
+		t.Fatal("invalid initialized byte accepted")
 	}
 }
 

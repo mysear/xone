@@ -80,6 +80,7 @@ func VerifyExecutionAccountProof(ctx context.Context, anchor ExecutionStateAncho
 	}
 	db := memorydb.New()
 	defer db.Close()
+	loaded := make(map[string]struct{})
 	loadNodes := func(nodes []string) error {
 		if len(nodes) > 1024 {
 			return errors.New("STATE_PROOF_NODE_BUDGET")
@@ -88,10 +89,16 @@ func VerifyExecutionAccountProof(ctx context.Context, anchor ExecutionStateAncho
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			// EIP-1186 repeats common paths for adjacent storage keys. Their
+			// original JSON is bounded above, while decoding and hashing each
+			// exact node only once keeps the trie database work proportional.
+			if _, ok := loaded[node]; ok {
+				continue
+			}
 			if !receiptHex(node, -1) || len(node) <= 2 {
 				return errors.New("STATE_PROOF_NODE_INVALID")
 			}
-			if err := budget.charge(len(node) + (len(node)-2)/2 + 128); err != nil {
+			if err := budget.charge((len(node)-2)/2 + 192); err != nil {
 				return err
 			}
 			bytes, err := hex.DecodeString(node[2:])
@@ -101,6 +108,7 @@ func VerifyExecutionAccountProof(ctx context.Context, anchor ExecutionStateAncho
 			if err = db.Put(crypto.Keccak256(bytes), bytes); err != nil {
 				return err
 			}
+			loaded[node] = struct{}{}
 		}
 		return nil
 	}
