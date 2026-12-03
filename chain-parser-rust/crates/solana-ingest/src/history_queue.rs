@@ -1971,15 +1971,26 @@ impl HistoryQueue {
         let running = s
             .jobs
             .values()
-            .any(|job| job.phase == HistoryPhase::Running && job.lease_until_ms > now);
-        let concurrency = if running || deadline_retry.is_some() {
-            1
+            .filter(|job| job.phase == HistoryPhase::Running && job.lease_until_ms > now)
+            .count() as u64;
+        let record_slots = limits.max_records.saturating_sub(s.local_records());
+        let byte_slots = limits.max_history_bytes.saturating_sub(s.bytes) / page_reserve;
+        let concurrency = if deadline_retry.is_some() {
+            u64::from(running == 0)
         } else {
+            // A lone page may shrink to fit the remaining byte budget.
+            // Concurrent reads must account for the existing full reservations.
             u64::from(maximum)
-                .min(limits.max_records.saturating_sub(s.local_records()))
-                .min(limits.max_history_bytes.saturating_sub(s.bytes) / page_reserve)
-                .max(1) as usize
-        };
+                .min(record_slots)
+                .min(byte_slots.max(1))
+                .saturating_sub(running)
+        } as usize;
+        if concurrency == 0 {
+            if resume || session_changed {
+                save(&mut db, &s, limits)?;
+            }
+            return Ok(Vec::new());
+        }
         let mut claims = Vec::with_capacity(concurrency);
         claims.push(s.issue_claim(id, now, limits)?);
         let mut encoded = encode(&s, limits)?;
@@ -2723,9 +2734,15 @@ mod state_tests {
             assert_eq!(older.last_error, "HISTORY_SOURCE_RETENTION");
             let lookahead = queue.claim(now).unwrap();
             assert_eq!(
-                lookahead.map(|claim| (claim.from, claim.to)),
+                lookahead.as_ref().map(|claim| (claim.from, claim.to)),
                 (max_jobs == 2).then_some((2, 2))
             );
+            if let Some(claim) = lookahead {
+                assert!(queue.claim(older.due_ms).unwrap().is_none());
+                queue
+                    .retry(&claim, older.due_ms, "HISTORY_SOURCE_DEADLINE")
+                    .unwrap();
+            }
             let retried = queue.claim(older.due_ms).unwrap().unwrap();
             assert_eq!(
                 (retried.from, retried.to),
