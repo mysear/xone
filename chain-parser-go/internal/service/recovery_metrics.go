@@ -22,7 +22,11 @@ func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
 		if err != nil || status.Queue.ScopeStale {
 			continue
 		}
-		fmt.Fprintf(w, "xone_history_gap_range_count{chain=%q} %d\nxone_history_lag_blocks{chain=%q} %d\n", chain, len(status.Queue.Gaps), chain, status.Queue.LagBlocks)
+		pending := 0
+		if status.Queue.PendingBaseline != nil {
+			pending = 1
+		}
+		fmt.Fprintf(w, "xone_history_gap_range_count{chain=%q} %d\nxone_history_lag_blocks{chain=%q} %d\nxone_history_baseline_registration_pending{chain=%q} %d\n", chain, len(status.Queue.Gaps), chain, status.Queue.LagBlocks, chain, pending)
 	}
 }
 

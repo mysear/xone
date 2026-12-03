@@ -98,6 +98,7 @@ type HistoryQueueStatus struct {
 	Jobs                                                                                          []HistoryJob
 	Covered, Gaps                                                                                 []domain.Gap
 	LagBlocks                                                                                     uint64
+	PendingBaseline                                                                               *domain.Gap
 	FactBlocks                                                                                    uint64
 	Bytes                                                                                         int
 }
@@ -894,8 +895,29 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	if st.ScopeStale {
 		st.FactBlocks = 0
 	}
-	st.Declared = len(st.Jobs) > 0
-	st.Complete = st.Declared && !st.ScopeStale && len(st.Gaps) == 0
+	pending, e := q.store.pendingHistoryBaseline()
+	if e != nil {
+		return HistoryQueueStatus{}, e
+	}
+	head := q.store.durable
+	if pending.Block.ChainKey == d.Chain && pending.CanonicalEpoch == head.CanonicalEpoch &&
+		pending.Block.Number <= head.Block.Number {
+		st.PendingBaseline = &domain.Gap{From: pending.Block.Number, To: head.Block.Number, Reason: HistoryBaselineFactsGap}
+		firstUnqueued := pending.Block.Number
+		for _, job := range d.Jobs {
+			if job.From > firstUnqueued {
+				break
+			}
+			if job.To >= firstUnqueued {
+				firstUnqueued = job.To + 1
+			}
+		}
+		if firstUnqueued < head.Block.Number {
+			st.LagBlocks = max(st.LagBlocks, head.Block.Number-firstUnqueued)
+		}
+	}
+	st.Declared = len(st.Jobs) > 0 || st.PendingBaseline != nil
+	st.Complete = st.Declared && !st.ScopeStale && len(st.Gaps) == 0 && st.PendingBaseline == nil
 	return st, nil
 }
 func (q *HistoryQueue) readLocked(key []byte, out any) error {
