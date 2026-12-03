@@ -428,6 +428,9 @@ fn prioritize_split_capacity<T>(
             let Some((amount, input)) = probe(candidate) else {
                 continue;
             };
+            if selected.len() + 1 == cover_limit && &total + &amount.0 < target.0 {
+                continue;
+            }
             let route = edges(candidate);
             if route
                 .iter()
@@ -466,8 +469,14 @@ fn prioritize_split_capacity<T>(
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
     }
-    // Stable sorting preserves the rate ordering for equal capacities.
-    candidates.sort_by(|a, b| probe(b).map(|p| p.0).cmp(&probe(a).map(|p| p.0)));
+    // Prefer fully fundable capacity when no cover has been found yet.
+    // A larger, unaffordable probe can still compete as the final shard.
+    let funded_capacity = |candidate: &T| {
+        probe(candidate)
+            .filter(|(_, input)| max_input.is_none_or(|cap| *input <= cap))
+            .map(|(amount, _)| amount)
+    };
+    candidates.sort_by(|a, b| funded_capacity(b).cmp(&funded_capacity(a)));
     if let Some(cover) = disjoint_cover(&mut candidates.iter(), false)? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
@@ -610,6 +619,24 @@ fn capacity_truncation_checks_combined_exact_out_input() {
     .unwrap();
     assert_eq!(probes[0].2[0].pool_id, "second");
     assert_eq!(probes[1].2[0].pool_id, "third");
+
+    let mut probes = [
+        ("10".parse().unwrap(), "20".parse().unwrap(), vec![edge("small")]),
+        ("60".parse().unwrap(), "50".parse().unwrap(), vec![edge("prefix")]),
+        ("50".parse().unwrap(), "110".parse().unwrap(), vec![edge("final")]),
+    ];
+    prioritize_split_capacity(
+        &mut probes,
+        (2, 2),
+        &cap,
+        Some(&cap),
+        |probe| Some((&probe.0, &probe.1)),
+        |probe| &probe.2,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(probes[0].2[0].pool_id, "prefix");
+    assert_eq!(probes[1].2[0].pool_id, "final");
 }
 
 fn retain_unique_ranked_routes<T>(
