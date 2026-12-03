@@ -14,7 +14,7 @@ from current_v2_evidence import canonical, sha
 from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
 from quote_window_coverage import MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage, summarize
-from r01_public_catalog_solana_bank import compare_live_archived_quotes
+from r01_public_catalog_solana_bank import canonical_json_digest, compare_live_archived_quotes
 from r02_public_factory_process import CASES
 
 
@@ -52,6 +52,29 @@ def run_case(command, log_path, timeout):
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
 
 
+def verify_solana_native_cases(report, wallet_free):
+    funded = report['router_offline_quotes']
+    native = report['native_route']
+    estimates, recipes, cases = funded['estimates'], funded['offline_route_replays'], native['cases']
+    if (funded['block'] != wallet_free['block'] or funded['scope_hash'] != wallet_free['scope_hash']
+            or not len(estimates) == len(wallet_free['estimates']) == len(recipes) == len(cases)
+            or native['scope'] != 'OWNER_ARCHIVED_ACCOUNT_SBF_ATOMIC_ROUTE_COMPARISON'
+            or native['evidence_only'] is not True
+            or any(native[key] != funded[key] or funded[key] != wallet_free[key]
+                   for key in ('archive_checksum', 'bank_evidence_sha256', 'request_sha256', 'search_policy_hash'))):
+        raise ValueError('Solana native execution is not bound to the selected archive and request batch')
+    for estimate, replay, case in zip(estimates, recipes, cases):
+        kind = estimate['kind']
+        input_field = 'consumedIn' if kind == 'EXACT_IN' else 'requiredSellAmount'
+        if (case['kind'] != kind
+                or case['estimate_sha256'] != replay['estimate_sha256']
+                or case['estimate_sha256'] != canonical_json_digest(estimate)
+                or case['recipe_sha256'] != canonical_json_digest(replay['recipe'])
+                or case['execution']['input'] != estimate[input_field]
+                or case['execution']['recipient_token_delta'] != estimate['grossBuyAmount']):
+            raise ValueError('Solana native execution amounts or route evidence do not match the funded estimate')
+
+
 def window_coverage(report, chain):
     if chain.startswith('solana:'):
         block = report['owner_replay']['bank_evidence']['selected']['block']
@@ -66,9 +89,11 @@ def window_coverage(report, chain):
         quotes = bank['quotes']
         if not quotes or any(quote['snapshotRef'] != reference for quote in quotes):
             raise ValueError('live quotes do not match the selected Bank snapshot')
-        comparison = compare_live_archived_quotes(bank, report['archived_wallet_free_quotes'])
+        wallet_free = report['archived_wallet_free_quotes']
+        comparison = compare_live_archived_quotes(bank, wallet_free)
         if comparison != report['live_archived_comparison']:
             raise ValueError('archived comparison does not bind the selected live quotes')
+        verify_solana_native_cases(report, wallet_free)
         rows = observed_quote_coverage({'quotes': quotes})
         if not rows:
             raise ValueError('missing coverage for the selected Bank snapshot')
