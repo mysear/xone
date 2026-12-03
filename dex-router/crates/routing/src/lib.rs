@@ -823,20 +823,11 @@ fn search_candidates(
     let base = execution.index_pools(pools, &graph.chain_key)?;
     // Candidate probes always start from this snapshot. Allocation replay can
     // start from modified pools and validates those independently on each call.
-    let dependencies = xone_domain::validate_pool_dependencies(base.values());
-    let blocked = exact_in_unavailable(&base);
-    let managed = has_managed_v2(&base);
+    xone_domain::validate_pool_dependencies(base.values())?;
+    validate_exact_in_funds(has_managed_v2(&base), funds)?;
+    let blocked = xone_domain::unavailable_pool_reasons(base.values())?;
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
-        dependencies.as_ref().map_err(Clone::clone)?;
-        validate_exact_in_funds(managed, funds)?;
-        replay_exact_in(
-            &base,
-            blocked.as_ref().map_err(Clone::clone)?,
-            path,
-            amount,
-            funds,
-        )
-        .map(|(output, _)| output)
+        replay_exact_in(&base, &blocked, path, amount, funds).map(|(output, _)| output)
     };
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],
