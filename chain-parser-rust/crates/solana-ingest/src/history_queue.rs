@@ -1953,7 +1953,7 @@ impl HistoryQueue {
         state.last_error = job.last_error.clone();
         state.source_status = "UNKNOWN_OR_UNAVAILABLE".into();
 
-        if first_available <= last {
+        let metadata = if first_available <= last {
             let id = hash(&(
                 &state.dataset,
                 state.canonical_revision,
@@ -1968,15 +1968,24 @@ impl HistoryQueue {
             // The retained prefix and the readable suffix commit together.
             // A full queue retains the original job for a later retry.
             prune_completed(&mut state, limits);
-            if let Err(e) = encode(&state, limits) {
-                if e.0 != "HISTORY_QUEUE_BUDGET" {
-                    return Err(e);
+            match encode(&state, limits) {
+                Ok(metadata) => metadata,
+                Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => {
+                    state.jobs.remove(&id);
+                    state.jobs.get_mut(&c.id).unwrap().to = last;
+                    encode(&state, limits)?
                 }
-                state.jobs.remove(&id);
-                state.jobs.get_mut(&c.id).unwrap().to = last;
+                Err(error) => return Err(error),
             }
+        } else {
+            encode(&state, limits)?
+        };
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, metadata);
+        if xone_observability::now_ms() >= c.lease_until_ms {
+            return Err(err("HISTORY_STALE_CLAIM"));
         }
-        save(&mut db, &state, limits)
+        write(&mut db, batch)
     }
 
     pub fn cancel(&self, c: &HistoryClaim, now: u64) -> Result<()> {
