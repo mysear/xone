@@ -82,10 +82,7 @@ func Capture(ctx context.Context, request CaptureRequest, call Caller) (Evidence
 		return evidence, report, invalid("CAPTURE_BLOCK_NUMBER")
 	}
 	if proof := request.Finality; proof != nil {
-		if header.Hash() != proof.finality.ExecutionHash || header.Number.Uint64() != proof.finality.ExecutionNumber {
-			return evidence, report, invalid("BEACON_FINALIZED_EXECUTION_HASH")
-		}
-		if err := checkBeaconExecutionParent(&header, proof.finality.ParentRoot); err != nil {
+		if err := proof.CheckExecutionHeader(&header); err != nil {
 			return evidence, report, err
 		}
 	}

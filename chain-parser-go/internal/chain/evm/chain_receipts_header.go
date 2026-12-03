@@ -122,6 +122,13 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 		return out, errors.New("BLOCK_INTEGRITY_HEADER_HASH")
 	}
 	if chainKey == "evm:1" {
+		if proof, ok := ctx.Value(beaconExecutionProofKey{}).(*provenance.VerifiedExecutionFinality); ok && proof != nil {
+			if height, _ := proof.ExecutionBlock(); height == number {
+				if err := proof.CheckExecutionHeader(&header); err != nil {
+					return out, err
+				}
+			}
+		}
 		if err := provenance.VerifyMainnetWithdrawals(&header, fields["withdrawals"]); err != nil {
 			return out, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
 		}

@@ -6,7 +6,16 @@ import (
 	"errors"
 
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/provenance"
 )
+
+type beaconExecutionProofKey struct{}
+
+// WithBeaconExecutionFinality lets native header readers check the signed
+// execution head while continuing to verify ancestors by their hash links.
+func WithBeaconExecutionFinality(ctx context.Context, proof *provenance.VerifiedExecutionFinality) context.Context {
+	return context.WithValue(ctx, beaconExecutionProofKey{}, proof)
+}
 
 // BeaconAncestorReader verifies the execution headers linking a finalized head
 // to the owner cursor. State and receipt reads still use the normal adapter.

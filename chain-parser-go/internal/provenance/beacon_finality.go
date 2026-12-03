@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/beacon/params"
 	beacon "github.com/ethereum/go-ethereum/beacon/types"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type FinalityBinding struct {
@@ -78,6 +79,17 @@ func VerifyExecutionFinality(root string, bootstrap, raw, updates []byte) (*Veri
 func (p *VerifiedExecutionFinality) BlockTag() string {
 	return fmt.Sprintf("0x%x", p.finality.ExecutionNumber)
 }
+
+// CheckExecutionHeader binds a decoded execution header to the finalized
+// position and parent Beacon root authenticated by this proof.
+func (p *VerifiedExecutionFinality) CheckExecutionHeader(header *types.Header) error {
+	if header == nil || header.Number == nil || !header.Number.IsUint64() ||
+		header.Number.Uint64() != p.finality.ExecutionNumber || header.Hash() != p.finality.ExecutionHash {
+		return invalid("BEACON_FINALIZED_EXECUTION_HASH")
+	}
+	return checkBeaconExecutionParent(header, p.finality.ParentRoot)
+}
+
 func (p *VerifiedExecutionFinality) bind(report *Report) error {
 	if report.ChainID != "1" || report.BlockNumber != p.finality.ExecutionNumber || !strings.EqualFold(p.finality.ExecutionHash.Hex(), report.BlockHash) {
 		return invalid("BEACON_FINALIZED_EXECUTION_HASH")

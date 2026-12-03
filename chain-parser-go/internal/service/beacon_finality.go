@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/provenance"
@@ -42,6 +43,7 @@ func (s *Service) beaconContext(ctx context.Context, ch config.Chain) (context.C
 	if floor.ChainKey != "" && (floor.Number > height || floor.Number == height && !strings.EqualFold(hash, floor.Hash)) {
 		return ctx, nil, errors.New("BEACON_FINALITY_DURABLE_CONFLICT")
 	}
+	ctx = evm.WithBeaconExecutionFinality(ctx, proof)
 	return context.WithValue(ctx, beaconOwnerKey{}, view), view, ctx.Err()
 }
 func (v *beaconOwnerView) fresh() error {
