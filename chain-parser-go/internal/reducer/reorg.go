@@ -58,7 +58,7 @@ func (s *Store) readUndo(child domain.SnapshotRef, settlement bool) (domain.Snap
 		return parent, nil, e
 	}
 	p := parent.Reference
-	if p.Block.ChainKey != first.ChainKey || p.Block.Hash != first.ParentHash || p.Block.Number >= first.Number || first.Number-p.Block.Number != 1 || p.ScopeHash != child.ScopeHash || p.AdapterSetHash != child.AdapterSetHash {
+	if !first.Extends(p.Block) || p.ScopeHash != child.ScopeHash || p.AdapterSetHash != child.AdapterSetHash {
 		return domain.Snapshot{}, nil, errors.New("REORG_UNDO_IDENTITY")
 	}
 	slices.Reverse(blocks)
@@ -179,6 +179,20 @@ func (s *Store) stageReorg(branch []domain.Snapshot, facts *domain.FactBatch, ma
 			if !r.Block.Extends(p) {
 				return errors.New("REORG_STAGE_CONTINUITY")
 			}
+		}
+	}
+	if facts == nil {
+		ancestor := branch[0].Reference.Block
+		old := begin
+		for old.Block.Number > ancestor.Number {
+			parent, _, err := s.readUndo(old, false)
+			if err != nil {
+				return err
+			}
+			old = parent.Reference
+		}
+		if old.Block != ancestor {
+			return errors.New("REORG_STAGE_ANCESTOR")
 		}
 	}
 	b, e := json.Marshal(branch)
