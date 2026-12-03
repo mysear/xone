@@ -239,6 +239,7 @@ pub struct OptimizationResult {
     pub allocation: Allocation,
     /// Best feasible single route by gross output in this evaluated set.
     pub single_route_baseline: Option<Allocation>,
+    pub single_route_evaluations: usize,
     pub evaluations: usize,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
@@ -907,6 +908,7 @@ fn optimize_inner<'a>(
     let seed_limited = seed_limit < paths.len();
     let seeded = solver.seed_single_routes(seed_limit);
     let single_route_baseline = solver.best.clone();
+    let single_route_evaluations = solver.evaluations;
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
@@ -1011,6 +1013,7 @@ fn optimize_inner<'a>(
     Ok(OptimizationResult {
         allocation,
         single_route_baseline,
+        single_route_evaluations,
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
         refinement_deadline_hit,

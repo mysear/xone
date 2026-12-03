@@ -525,7 +525,12 @@ impl Api {
             .single_route_baseline
             .as_ref()
             .and_then(|baseline| {
-                objective_bounds::exact_out_baseline(baseline, &plan.allocation.required_input)
+                objective_bounds::exact_out_baseline(
+                    baseline,
+                    &plan.allocation.required_input,
+                    optimized.single_route_evaluations,
+                    candidates.candidates.len(),
+                )
             })
         {
             quality["singleRouteBaseline"] = baseline;

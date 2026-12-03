@@ -316,7 +316,12 @@ fn calculate_inner(
                     .single_route_baseline
                     .as_ref()
                     .and_then(|baseline| {
-                        objective_bounds::exact_in_baseline(baseline, &allocation.gross_buy_amount)
+                        objective_bounds::exact_in_baseline(
+                            baseline,
+                            &allocation.gross_buy_amount,
+                            result.single_route_evaluations,
+                            candidates.candidates.len(),
+                        )
                     }),
             )
         }
@@ -421,7 +426,12 @@ fn calculate_inner(
                     .single_route_baseline
                     .as_ref()
                     .and_then(|baseline| {
-                        objective_bounds::exact_out_baseline(baseline, &allocation.required_input)
+                        objective_bounds::exact_out_baseline(
+                            baseline,
+                            &allocation.required_input,
+                            result.single_route_evaluations,
+                            candidates.candidates.len(),
+                        )
                     }),
             )
         }

@@ -62,6 +62,7 @@ pub struct ExactOutOptimization {
     pub allocation: ExactOutAllocation,
     /// Best feasible single route by required input in this evaluated set.
     pub single_route_baseline: Option<ExactOutAllocation>,
+    pub single_route_evaluations: usize,
     pub evaluations: usize,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
@@ -860,6 +861,7 @@ fn optimize_inner<'a>(
         Ok(())
     })();
     let single_route_baseline = solver.best.clone();
+    let single_route_evaluations = solver.evaluations;
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
@@ -968,6 +970,7 @@ fn optimize_inner<'a>(
     Ok(ExactOutOptimization {
         allocation,
         single_route_baseline,
+        single_route_evaluations,
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
         refinement_deadline_hit,

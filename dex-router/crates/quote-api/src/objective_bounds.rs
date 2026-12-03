@@ -28,6 +28,8 @@ fn single_route_baseline(
     sell: &Amount,
     buy: &Amount,
     raw_improvement: String,
+    evaluations: usize,
+    retained_paths: usize,
 ) -> Value {
     json!({
         "scope": "EVALUATED_FEASIBLE_SINGLE_ROUTES_ON_QUOTE_SNAPSHOT",
@@ -36,10 +38,17 @@ fn single_route_baseline(
         "requiredSellAmount": sell,
         "grossBuyAmount": buy,
         "selectedRawImprovement": raw_improvement,
+        "evaluatedPaths": evaluations,
+        "retainedPaths": retained_paths,
     })
 }
 
-pub(super) fn exact_in_baseline(baseline: &Allocation, selected_output: &Amount) -> Option<Value> {
+pub(super) fn exact_in_baseline(
+    baseline: &Allocation,
+    selected_output: &Amount,
+    evaluations: usize,
+    retained_paths: usize,
+) -> Option<Value> {
     let [route] = baseline.routes.as_slice() else {
         return None;
     };
@@ -49,12 +58,16 @@ pub(super) fn exact_in_baseline(baseline: &Allocation, selected_output: &Amount)
         &baseline.sell_amount,
         &baseline.gross_buy_amount,
         signed_amount_difference(selected_output, &baseline.gross_buy_amount),
+        evaluations,
+        retained_paths,
     ))
 }
 
 pub(super) fn exact_out_baseline(
     baseline: &ExactOutAllocation,
     selected_input: &Amount,
+    evaluations: usize,
+    retained_paths: usize,
 ) -> Option<Value> {
     let [route] = baseline.routes.as_slice() else {
         return None;
@@ -65,6 +78,8 @@ pub(super) fn exact_out_baseline(
         &baseline.required_input,
         baseline.gross_output(),
         signed_amount_difference(&baseline.required_input, selected_input),
+        evaluations,
+        retained_paths,
     ))
 }
 

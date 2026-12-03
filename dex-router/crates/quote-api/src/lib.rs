@@ -776,6 +776,8 @@ impl Api {
                         objective_bounds::exact_in_baseline(
                             baseline,
                             &plan.allocation.gross_buy_amount,
+                            optimized.single_route_evaluations,
+                            candidates.candidates.len(),
                         )
                     });
                 let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
