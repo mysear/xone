@@ -1543,6 +1543,15 @@ def attach_live_archived_comparison(result, binary, config, requests, live_quote
     result['observed_quote_coverage'] = observed_quote_coverage({'live_router_quotes': exported['banks']})
 
 
+def require_independent_witness(source_endpoint, witness_endpoint):
+    def authority(url):
+        parsed = urllib.parse.urlsplit(url)
+        require(parsed.scheme in ('https', 'http') and parsed.hostname, 'native-capture-witness-address')
+        return parsed.hostname.rstrip('.').lower(), parsed.port or (443 if parsed.scheme == 'https' else 80)
+
+    require(authority(witness_endpoint) != authority(source_endpoint), 'native-capture-witness-address')
+
+
 def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
                            requests, directory, timeout, live_router=None, *, transaction_metadata=False):
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
@@ -1558,12 +1567,7 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
         from r01_public_catalog_solana_process import free_port
         port = free_port()
     config, archives, source, catalog = capture_owner_config(source_file, directory, port)
-    def authority(url):
-        parsed = urllib.parse.urlsplit(url)
-        require(parsed.scheme in ('https', 'http') and parsed.hostname, 'native-capture-witness-address')
-        return (parsed.hostname.rstrip('.').lower(), parsed.port or (443 if parsed.scheme == 'https' else 80))
-
-    require(authority(witness_endpoint) != authority(source['endpoint']), 'native-capture-witness-address')
+    require_independent_witness(source['endpoint'], witness_endpoint)
     chain = catalog['chain_key']
     require(all(row.get('chainKey') == chain for row in request_rows), 'native-capture-request-chain')
     request_file = directory / 'requests.json'
@@ -1612,13 +1616,18 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
 def replay_native_capture(directory, auditor, witness_endpoint, binary, router_config, output):
     directory = directory.resolve(strict=True)
     capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin')
+    config = directory / 'config-test.yaml'
+    owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
+    source = owner['yellowstone'][capture['chain']]['endpoint']
+    require(digest(source.encode()) == capture['source_fingerprint'], 'native-capture-source-binding')
+    require_independent_witness(source, witness_endpoint)
     segment = (directory / capture['segment']).resolve(strict=True)
     require(segment.is_relative_to(directory), 'native-capture-segment-path')
     requests = directory / 'requests.json'
     require(canonical_json_digest(archived_quote_requests(requests)) == capture['request_sha256'],
             'native-capture-request-binding')
     result = verify_native_archive(
-        auditor, directory / 'config-test.yaml', segment, capture['archive_checksum'], capture['chain'],
+        auditor, config, segment, capture['archive_checksum'], capture['chain'],
         capture['slot'], capture['blockhash'], witness_endpoint, transaction_metadata=True)
     attach_live_archived_comparison(
         result, binary, directory / 'live-router' / 'config-test.yaml', requests,
