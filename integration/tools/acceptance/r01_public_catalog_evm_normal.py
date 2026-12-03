@@ -15,6 +15,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from r01_public_catalog import ROOT,load_json,read_blob,require
 from r01_public_catalog_capture import reference,write_new
 from r01_public_catalog_evm_process import V2_FEES,normal_profile,words,call_key,captured_calls,FixedRPC,run as normal_run
+from public_rpc_smoke import rpc
 BASE=ROOT/'integration/test/source/deployment-catalog/evm-normal-v4'
 IDS={'ethereum-uniswap-v2','ethereum-uniswap-v3','base-uniswap-v3','base-aerodrome-v2','base-aerodrome-slipstream','optimism-uniswap-v3','polygon-uniswap-v3','arbitrum-uniswap-v3'}
 GETTER_IDS=IDS|{'ethereum-uniswap-v2-dai-weth','optimism-velodrome-v2','bsc-pancake-v2','bsc-pancake-v3','avalanche-uniswap-v3','avalanche-lfj-v21'}
@@ -142,8 +143,39 @@ class StageFixedRPC(FixedRPC):
         if method=='eth_getTransactionReceipt' and params[0] in self.extra_receipts:return self.extra_receipts[params[0]]
         return super().dispatch(method,params)
 
+def slipstream_exact_out_reference(endpoint, row, case, getter_calls):
+    pool, factory = row['pool'], row['factory']
+    height = hex(row['anchor']['height'])
+    expected_hash = row['anchor']['hash']
+    quoter = '0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0'
+    spacing, = words(getter_calls[call_key(pool, '0xd0c93a7c')])
+    require(0 < spacing < 2**23, 'NORMAL_SLIPSTREAM_TICK_SPACING')
+
+    def check_block():
+        header = rpc(endpoint, 'eth_getBlockByNumber', [height, False])
+        require(header['number'] == height and header['hash'] == expected_hash,
+                'NORMAL_SLIPSTREAM_QUOTER_BLOCK')
+
+    def call(address, data):
+        return rpc(endpoint, 'eth_call', [dict(to=address, data=data), height])
+
+    check_block()
+    require(call(quoter, '0xc45a0155') == '0x' + factory[2:].zfill(64),
+            'NORMAL_SLIPSTREAM_QUOTER_FACTORY')
+    tokens = case['token_in'][2:].zfill(64) + case['token_out'][2:].zfill(64)
+    require(call(factory, f'0x28af8d0b{tokens}{spacing:064x}') == '0x' + pool[2:].zfill(64),
+            'NORMAL_SLIPSTREAM_QUOTER_POOL')
+    target = int(case['actual_net_recipient'])
+    response = call(quoter, f'0xfa6af908{tokens}{target:064x}{spacing:064x}{0:064x}')
+    require(isinstance(response, str) and re.fullmatch(r'0x[0-9a-f]{256}', response)
+            and int(response[:66], 16) > 0, 'NORMAL_SLIPSTREAM_QUOTER_AMOUNT')
+    check_block()
+    return str(int(response[:66], 16))
+
+
 def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
-            *, reverse_expected_amount=None, getter_timeout_seconds=180, check_slipstream_exact_out=False):
+            *, reverse_expected_amount=None, getter_timeout_seconds=180,
+            check_slipstream_exact_out=False, slipstream_quoter_rpc_urls=()):
     require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 180,'NORMAL_PROCESS_TIMEOUT_BUDGET')
     require(type(getter_timeout_seconds) is int and 1 <= getter_timeout_seconds <= 600,
             'NORMAL_GETTER_TIMEOUT_BUDGET')
@@ -168,11 +200,22 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     if check_slipstream_exact_out:
         require(row['id'] == 'base-aerodrome-slipstream' and not permit_getter_rejection,
                 'NORMAL_SLIPSTREAM_EXACT_OUT_SCOPE')
+    quoter_input = None
+    if slipstream_quoter_rpc_urls:
+        require(check_slipstream_exact_out and len(set(slipstream_quoter_rpc_urls))
+                == len(slipstream_quoter_rpc_urls) == 2, 'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
+        getter_calls = {call_key(call['to'], call['data']): call['value']
+                        for call in actual['calls']}
+        first, second = (slipstream_exact_out_reference(url, row, case, getter_calls)
+                         for url in slipstream_quoter_rpc_urls)
+        require(first == second, 'NORMAL_SLIPSTREAM_QUOTER_DISAGREEMENT')
+        quoter_input = first
     result = normal_run(
         directory, output, timeout_seconds, parser_bin, router_bin,
         rpc_factory=lambda source, calls, refs: StageFixedRPC(source, calls, refs, directory, storage),
         freshness_ms=freshness, reverse_expected_amount=reverse_expected_amount,
         check_slipstream_exact_out=check_slipstream_exact_out,
+        slipstream_quoter_input=quoter_input,
     )
     q = result.get('quote', {}).get('body', {})
     gross=q.get('grossBuyAmount');quoted=result['normal_parser_router_quote_observed'];delta=int(case['recipient_after'])-int(case['recipient_before']);exact=not permit_getter_rejection and quoted and int(gross)==delta==int(case['actual_net_recipient'])
@@ -204,6 +247,8 @@ def main():
     parser.add_argument('--reverse-expected-amount', help='Expected reverse output in atomic units, for the forward output as input')
     parser.add_argument('--check-slipstream-exact-out', action='store_true',
                         help='Check the wallet-free quote against the sealed exact-input upper bound')
+    parser.add_argument('--slipstream-quoter-rpc-url', action='append', default=[],
+                        help='Supply two Base RPC URLs for the same-block QuoterV2 comparison')
     args = parser.parse_args()
     output = args.out.resolve()
     require(output.is_relative_to((ROOT/'integration/artifacts/local').resolve()) and output.name.startswith('r01-public-'),
@@ -211,7 +256,8 @@ def main():
     report = execute(args.case_directory.resolve(), args.probe.resolve(), output, args.parser_bin,
                      args.router_bin, args.record_getter_rejection, args.timeout_seconds,
                      reverse_expected_amount=args.reverse_expected_amount,
-                     check_slipstream_exact_out=args.check_slipstream_exact_out)
+                     check_slipstream_exact_out=args.check_slipstream_exact_out,
+                     slipstream_quoter_rpc_urls=args.slipstream_quoter_rpc_url)
     if (args.reverse_expected_amount is not None or args.check_slipstream_exact_out) and report['remaining']:
         raise SystemExit(1)
 if __name__=='__main__':main()
