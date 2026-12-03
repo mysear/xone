@@ -2401,6 +2401,9 @@ impl HistoryRuntime {
             if now >= deadline {
                 return Err(err("HISTORY_SOURCE_DEADLINE"));
             }
+            if remaining.load(Ordering::Relaxed) == 0 {
+                return Err(err("HISTORY_RESPONSE_BUDGET"));
+            }
             // Refresh readiness after each failure. Another endpoint may
             // have finished cooling down while this claim was in flight.
             let mut ready = untried
@@ -2410,9 +2413,6 @@ impl HistoryRuntime {
             let Some(index) = ready.next() else {
                 break;
             };
-            if remaining.load(Ordering::Relaxed) == 0 {
-                return Err(err("HISTORY_RESPONSE_BUDGET"));
-            }
             let end = provider_deadline(deadline, 1 + ready.count());
             let source = untried.remove(index);
             let reader = PublicSource {
