@@ -117,6 +117,8 @@ def main():
                         help='two Base RPC endpoints for fixed-block QuoterV2 evidence')
     parser.add_argument('--require-bidirectional-coverage', action='store_true',
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
+    parser.add_argument('--require-configured-deployment-coverage', action='store_true',
+                        help='require both directions and modes for every configured public probe pool')
     parser.add_argument('--require-bidirectional-multihop-coverage', action='store_true',
                         help='require both directions and modes on multi-hop quotes for every planned combination')
     args = parser.parse_args()
@@ -177,13 +179,16 @@ def main():
             index.write(json.dumps(row, separators=(',', ':')) + '\n')
     result['coverage_evidence_index'] = evidence_index.name
     result['bidirectional_coverage_required'] = args.require_bidirectional_coverage
+    result['configured_deployment_coverage_required'] = args.require_configured_deployment_coverage
     result['bidirectional_multihop_coverage_required'] = args.require_bidirectional_multihop_coverage
     (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     windows_passed = all(row['status'] == 'PASSED' for row in outcomes)
     coverage_passed = not args.require_bidirectional_coverage or result['bidirectional_coverage_complete']
+    deployments_passed = (not args.require_configured_deployment_coverage
+                          or result['configured_deployment_coverage_complete'])
     multihop_passed = (not args.require_bidirectional_multihop_coverage
                        or result['bidirectional_multihop_coverage_complete'])
-    return 0 if windows_passed and coverage_passed and multihop_passed else 1
+    return 0 if windows_passed and coverage_passed and deployments_passed and multihop_passed else 1
 
 
 if __name__ == '__main__':

@@ -82,11 +82,21 @@ def summarize(targets, observations):
                       if len({protocol_family(profile)
                               for profile in row.get('route_protocols', ())}) > 1]
     rows = []
+    deployments = []
     for target in targets.values():
         chain = target['chain_key']
         probes = [target.get('public_pool_probe', {}),
                   *target.get('additional_public_pool_probes', {}).values()]
         configured_profiles = {probe['protocol'] for probe in probes if 'protocol' in probe}
+        for protocol, pool_id in sorted({(probe['protocol'], probe['pool']) for probe in probes
+                                         if 'protocol' in probe and 'pool' in probe}):
+            pool_rows = [row for row in observations if row['chain'] == chain
+                         and row['protocol'] == protocol and row['pool_id'] == pool_id]
+            deployments.append({
+                'chain': chain, 'profile': protocol, 'pool_id': pool_id,
+                'distinct_blocks': len({(row['height'], row['blockhash']) for row in pool_rows}),
+                'missing_directions': missing_directions(pool_rows),
+            })
         for family in target['planned_protocols']:
             rows_for_family = [row for row in observations if row['chain'] == chain
                                and matches_profile(family, row['protocol'])]
@@ -121,6 +131,9 @@ def summarize(targets, observations):
                              cross_protocol_rows, minimum_hops=2),
                          'missing_multihop_directions': missing_directions(rows_for_family, minimum_hops=2)})
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
+            'configured_deployments': deployments,
+            'configured_deployment_coverage_complete': bool(deployments)
+            and all(not deployment['missing_directions'] for deployment in deployments),
             'bidirectional_coverage_complete': bool(rows)
             and all(not row['missing_directions'] for row in rows),
             'bidirectional_multihop_coverage_complete': bool(rows)
