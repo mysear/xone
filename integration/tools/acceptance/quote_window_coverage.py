@@ -96,6 +96,7 @@ def complete_deployment_snapshots(observations):
 def summarize(targets, observations):
     rows = []
     cross_protocol_combinations = []
+    solana_native_routes = []
     deployments = []
     for target in targets.values():
         chain = target['chain_key']
@@ -153,6 +154,13 @@ def summarize(targets, observations):
                          'missing_multihop_directions': missing_directions(rows_for_family, minimum_hops=2)})
             if len(planned_families) > 1:
                 cross_protocol_combinations.append(rows[-1])
+            if chain.startswith('solana:'):
+                solana_native_routes.append({
+                    'chain': chain,
+                    'planned_protocol': family,
+                    'missing_directions': missing_directions(
+                        row for row in rows_for_family if row.get('native_route_matches_live') is True),
+                })
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'configured_deployments': deployments,
             'configured_deployment_coverage_complete': bool(deployments)
@@ -162,7 +170,10 @@ def summarize(targets, observations):
             'bidirectional_multihop_coverage_complete': bool(rows)
             and all(not row['missing_multihop_directions'] for row in rows),
             'bidirectional_cross_protocol_coverage_complete': bool(cross_protocol_combinations)
-            and all(not row['missing_cross_protocol_directions'] for row in cross_protocol_combinations)}
+            and all(not row['missing_cross_protocol_directions'] for row in cross_protocol_combinations),
+            'solana_native_routes': solana_native_routes,
+            'solana_native_route_coverage_complete': bool(solana_native_routes)
+            and all(not row['missing_directions'] for row in solana_native_routes)}
 
 
 def main():

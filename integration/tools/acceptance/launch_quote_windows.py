@@ -253,6 +253,8 @@ def main():
                         help='require both directions and modes on multi-hop quotes for every planned combination')
     parser.add_argument('--require-bidirectional-cross-protocol-coverage', action='store_true',
                         help='require both directions and modes across protocol families on multi-family launch chains')
+    parser.add_argument('--require-solana-native-route-coverage', action='store_true',
+                        help='require matching live quotes and original-program replay in both modes and directions')
     args = parser.parse_args()
     if not 1 <= args.solana_capture_timeout < args.case_timeout:
         parser.error('the case timeout must exceed the Solana capture timeout')
@@ -349,6 +351,7 @@ def main():
     result['configured_deployment_coverage_required'] = args.require_configured_deployment_coverage
     result['bidirectional_multihop_coverage_required'] = args.require_bidirectional_multihop_coverage
     result['bidirectional_cross_protocol_coverage_required'] = args.require_bidirectional_cross_protocol_coverage
+    result['solana_native_route_coverage_required'] = args.require_solana_native_route_coverage
     (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     windows_passed = all(row['status'] == 'PASSED' for row in outcomes)
     coverage_passed = not args.require_bidirectional_coverage or result['bidirectional_coverage_complete']
@@ -358,8 +361,10 @@ def main():
                        or result['bidirectional_multihop_coverage_complete'])
     cross_protocol_passed = (not args.require_bidirectional_cross_protocol_coverage
                              or result['bidirectional_cross_protocol_coverage_complete'])
+    solana_native_passed = (not args.require_solana_native_route_coverage
+                            or result['solana_native_route_coverage_complete'])
     return 0 if all((windows_passed, coverage_passed, deployments_passed, multihop_passed,
-                     cross_protocol_passed)) else 1
+                     cross_protocol_passed, solana_native_passed)) else 1
 
 
 if __name__ == '__main__':
