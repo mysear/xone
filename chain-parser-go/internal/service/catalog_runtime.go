@@ -320,12 +320,8 @@ func (r *CatalogRuntime) begin(ctx context.Context, anchor ingest.CatalogAnchor,
 	if err = r.options.CheckFence(ctx, f); err != nil {
 		return err
 	}
-	clients := r.options.Providers.QualifiedClients(anchor)
-	if len(clients) == 0 {
-		return ErrProviderGate
-	}
-	client := clients[0]
-	if err = r.verifyAnchor(ctx, client, anchor); err != nil {
+	client, err := r.selectAnchorClient(ctx, anchor)
+	if err != nil {
 		return err
 	}
 	candidates := map[ingest.CatalogNamespace]map[string]ingest.FactoryCandidate{ingest.CatalogOnline: {}, ingest.CatalogHistory: {}}
@@ -822,6 +818,30 @@ func catalogCodeDigest(code string) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// Each attempt checks the complete anchor against one qualified provider.
+// Replay and admission then use only the selected provider.
+func (r *CatalogRuntime) selectAnchorClient(ctx context.Context, anchor ingest.CatalogAnchor) (*rpc.Client, error) {
+	clients := r.options.Providers.QualifiedClients(anchor)
+	deadline, _ := ctx.Deadline() // Catalog operations always supply a deadline.
+	last := error(ErrProviderGate)
+	for i, client := range clients {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(clients)-i))
+		err := r.verifyAnchor(attemptCtx, client, anchor)
+		cancel()
+		if err == nil {
+			return client, nil
+		}
+		if errors.Is(err, rpc.ErrRecordingFailed) {
+			return nil, err
+		}
+		last = err
+	}
+	return nil, last
 }
 
 // verifyAnchor checks exact HTTP header identity and method-specific selector
