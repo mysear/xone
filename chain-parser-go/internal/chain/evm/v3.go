@@ -119,6 +119,20 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 			return domain.Pool{}, err
 		}
 	}
+	if p.Protocol == "aerodrome-slipstream" && !options.allowKnownSlipstreamModules {
+		// The contextual reader validates its module dependencies before
+		// calling this core reader. The static reader must establish their
+		// absence before invoking the pool's fee getter.
+		for _, selector := range []string{selectorSwapFeeModule, selectorUnstakedFeeModule} {
+			module, e := a.stableCall(ctx, v.ExpectedFactory, selector, anchor, 1)
+			if e != nil {
+				return domain.Pool{}, e
+			}
+			if new(big.Int).SetBytes(module).Sign() != 0 {
+				return domain.Pool{}, errors.New("SLIPSTREAM_FEE_MODULE_UNSUPPORTED")
+			}
+		}
+	}
 	b, e := call(ctx, "0xddca3f43", 1)
 	if e != nil {
 		return domain.Pool{}, e
@@ -157,17 +171,6 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if p.Protocol == "aerodrome-slipstream" {
 		checks = []struct{ index, bits int }{{2, 16}, {3, 16}, {4, 16}, {5, 1}}
 		unlockedIndex = 5
-		module, e := a.stableCall(ctx, v.ExpectedFactory, selectorSwapFeeModule, anchor, 1)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		unstaked, e := a.stableCall(ctx, v.ExpectedFactory, selectorUnstakedFeeModule, anchor, 1)
-		if e != nil {
-			return domain.Pool{}, e
-		}
-		if !options.allowKnownSlipstreamModules && (new(big.Int).SetBytes(unstaked).Sign() != 0 || new(big.Int).SetBytes(module).Sign() != 0) {
-			return domain.Pool{}, errors.New("SLIPSTREAM_FEE_MODULE_UNSUPPORTED")
-		}
 	}
 	for _, x := range checks {
 		if _, e = wordUint(slot[x.index*32:(x.index+1)*32], x.bits); e != nil {
