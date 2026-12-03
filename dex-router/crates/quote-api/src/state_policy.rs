@@ -87,6 +87,10 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
         && quality["costRanking"]["simulationDeadlineHit"] != true
         && quality["costRanking"]["quoteCachePolicy"] != "RESIMULATE_MESSAGE_AT_CURRENT_BANK"
         && quality["costRanking"]["simulationRetryable"] != true
+        && quality["costRanking"]["optimizer"]["interrupted_candidates"]
+            .as_u64()
+            .unwrap_or_default()
+            == 0
         && quality["costRanking"]["preSignatureFeeReserves"]["attemptDeadlineHits"]
             .as_u64()
             .unwrap_or_default()
@@ -115,6 +119,16 @@ fn quote_cache_rechecks_amount_bound_mismatches() {
         response["quality"][field] = json!("MODEL_UNAVAILABLE");
         assert!(can_reuse_quote(&response));
     }
+}
+
+#[test]
+fn quote_cache_rechecks_interrupted_candidate_pricing() {
+    let mut quote = json!({"quality": {"costRanking": {"optimizer": {
+        "interrupted_candidates": 0
+    }}}});
+    assert!(can_reuse_quote(&quote));
+    quote["quality"]["costRanking"]["optimizer"]["interrupted_candidates"] = 1.into();
+    assert!(!can_reuse_quote(&quote));
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
