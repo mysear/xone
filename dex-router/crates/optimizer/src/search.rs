@@ -355,6 +355,7 @@ impl Solver<'_, '_, '_> {
         self.check_time()?;
         for proposal in candidates {
             if self.evaluations == self.limits.max_evaluations {
+                self.exhausted = true;
                 break;
             }
             self.check_time()?;
@@ -915,6 +916,9 @@ fn optimize_inner<'a>(
         }
         if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid(splits)?;
+            if solver.exhausted {
+                return Ok(());
+            }
         }
         if solver.supports_independent_grid() {
             used_independent_grid = true;

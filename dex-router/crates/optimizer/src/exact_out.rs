@@ -269,6 +269,7 @@ impl Solver<'_, '_, '_> {
         self.check()?;
         for candidate in candidates {
             if self.evaluations == self.limits.max_evaluations {
+                self.exhausted = true;
                 break;
             }
             let proposals = candidate
@@ -280,8 +281,10 @@ impl Solver<'_, '_, '_> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.evaluate(&proposals, self.output)?;
-            self.off_grid_evaluations += 1;
+            let before = self.evaluations;
+            let result = self.evaluate(&proposals, self.output);
+            self.off_grid_evaluations += self.evaluations - before;
+            result?;
         }
         Ok(())
     }
@@ -862,6 +865,9 @@ fn optimize_inner<'a>(
         }
         if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid()?;
+            if solver.exhausted {
+                return Ok(());
+            }
         }
         if solver.supports_independent_grid() {
             used_independent_grid = true;
