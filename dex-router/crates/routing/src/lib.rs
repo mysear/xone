@@ -994,14 +994,11 @@ fn search_candidates_inner(
     let mut expansions = 0;
     let mut exhausted = false;
     let mut has_full_path = false;
-    // Partial probes are a scheduling hint. The allocator must replay the
-    // complete split on shared pool state before returning an amount.
-    let mut probed_input = Amount::zero();
     let mut refinement_deadline_hit = false;
-    let cutoff_reached = |has_full_path, probed_input: &Amount| {
-        (has_full_path
-            || (budget.split_parts > 1 && budget.max_candidates > 1 && probed_input >= input))
-            && refine_until.is_some_and(|cutoff| Instant::now() >= cutoff)
+    // Split probes can share pool liquidity. Only a proven full order is
+    // sufficient to hand off early from search to allocation.
+    let cutoff_reached = |has_full_path| {
+        has_full_path && refine_until.is_some_and(|cutoff| Instant::now() >= cutoff)
     };
     let mut evaluations = 0;
     let mut probes = vec![input.clone()];
@@ -1035,7 +1032,7 @@ fn search_candidates_inner(
                 exhausted = true;
                 break 'search;
             }
-            if cutoff_reached(has_full_path, &probed_input) {
+            if cutoff_reached(has_full_path) {
                 refinement_deadline_hit = true;
                 break 'search;
             }
@@ -1098,7 +1095,7 @@ fn search_candidates_inner(
                             exhausted = true;
                             break;
                         }
-                        if cutoff_reached(has_full_path, &probed_input) {
+                        if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
                             break;
                         }
@@ -1177,9 +1174,6 @@ fn search_candidates_inner(
                         }
                     }
                     if let (Some(path), Some((probe_out, probe_in))) = (candidate, rate) {
-                        if probed_input < *input {
-                            probed_input.0 += &path.amount_in.0;
-                        }
                         found.push((path, probe_out, probe_in));
                     }
                     if exhausted || refinement_deadline_hit {
@@ -1208,7 +1202,7 @@ fn search_candidates_inner(
                     exhausted = true;
                     break 'search;
                 }
-                if cutoff_reached(has_full_path, &probed_input) {
+                if cutoff_reached(has_full_path) {
                     refinement_deadline_hit = true;
                     break 'search;
                 }
@@ -1230,7 +1224,7 @@ fn search_candidates_inner(
                             exhausted = true;
                             break 'search;
                         }
-                        if cutoff_reached(has_full_path, &probed_input) {
+                        if cutoff_reached(has_full_path) {
                             refinement_deadline_hit = true;
                             break 'search;
                         }

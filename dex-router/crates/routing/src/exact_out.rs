@@ -914,14 +914,13 @@ fn search_candidates_inner(
     let mut dropped_labels = 0;
     let label_limit = budget.max_candidates.max(4);
     let mut refinement_deadline_hit = false;
-    let cutoff_reached = |full: Option<&ExactOutPathQuote>, probed_output: &Amount| {
+    // Independently priced shards do not establish a jointly fundable allocation.
+    let cutoff_reached = |full: Option<&ExactOutPathQuote>| {
         refinement.is_some_and(|(cutoff, max_input)| {
-            (full.is_some_and(|path| &path.amount_in <= max_input)
-                || (budget.split_parts > 1 && budget.max_candidates > 1 && probed_output >= output))
+            full.is_some_and(|path| &path.amount_in <= max_input)
                 && Instant::now() >= cutoff
         })
     };
-    let mut probed_output = Amount::zero();
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
@@ -942,7 +941,7 @@ fn search_candidates_inner(
                 exhausted = true;
                 break 'search;
             }
-            if cutoff_reached(fallback.as_ref(), &probed_output) {
+            if cutoff_reached(fallback.as_ref()) {
                 refinement_deadline_hit = true;
                 break 'search;
             }
@@ -991,7 +990,7 @@ fn search_candidates_inner(
                 }
                 evaluations += 1;
                 let full = probe_path(&next_edges, output);
-                let stop_after_full = from == sell && cutoff_reached(full.as_ref(), &probed_output);
+                let stop_after_full = from == sell && cutoff_reached(full.as_ref());
                 let mut proposed = full.clone();
                 if !stop_after_full {
                     let full_is_usable = full.as_ref().is_some_and(|path| {
@@ -1009,7 +1008,7 @@ fn search_candidates_inner(
                             exhausted = true;
                             break;
                         }
-                        if cutoff_reached(fallback.as_ref(), &probed_output) {
+                        if cutoff_reached(fallback.as_ref()) {
                             refinement_deadline_hit = true;
                             // Record the full-order result before stopping refinement.
                             break;
@@ -1041,11 +1040,6 @@ fn search_candidates_inner(
                         }
                     }
                     if let Some(candidate) = proposed {
-                        if probed_output < *output
-                            && refinement.is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
-                        {
-                            probed_output.0 += &candidate.output_target().0;
-                        }
                         candidates.push(candidate);
                     }
                     if stop_after_full {
@@ -1092,7 +1086,7 @@ fn search_candidates_inner(
                     exhausted = true;
                     break 'search;
                 }
-                if cutoff_reached(fallback.as_ref(), &probed_output) {
+                if cutoff_reached(fallback.as_ref()) {
                     refinement_deadline_hit = true;
                     break 'search;
                 }
