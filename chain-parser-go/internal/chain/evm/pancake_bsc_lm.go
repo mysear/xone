@@ -24,11 +24,11 @@ func (a *Adapter) readPancakeBscLm(ctx context.Context, p config.PoolConfig, anc
 		}
 		return validatePancakeBscRuntime(role, raw, bindings)
 	}
-	pool, e := a.readPancakeLedger(ctx, projected, anchor, block, checkTemplate, false)
+	r := &pancakeRead{adapter: a, ctx: ctx, anchor: anchor}
+	pool, e := a.readPancakeLedger(r, projected, block, checkTemplate, false)
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	r := &pancakeRead{adapter: a, ctx: ctx, anchor: anchor}
 	ledger := pool.PancakeLm
 	state := &domain.PancakeBscLmState{Ledger: *ledger, Initialization: r.one(ledger.Lm.Address, "initialization()", "", 1).Uint64() == 1}
 	roles := []string{"firstLMPool()", "secondLMPool()", "thirdLMPool()"}
@@ -50,8 +50,15 @@ func (a *Adapter) readPancakeBscLm(ctx context.Context, p config.PoolConfig, anc
 	if _, e = validatePancakeBscRuntime("lm", raw, bindings); e != nil {
 		return domain.Pool{}, e
 	}
-	for _, t := range ledger.Lm.Ticks {
-		state.Flags = append(state.Flags, domain.PancakeBscLmFlag{Tick: t.Tick, Migrated: r.one(ledger.Lm.Address, "lmTicksFlag(int24)", signedArg(t.Tick), 1).Uint64() == 1})
+	ticks := ledger.Lm.Ticks
+	tickArg := func(index int) string { return signedArg(ticks[index].Tick) }
+	readFlags := func(target string, flags *[]domain.PancakeBscLmFlag) error {
+		return r.readIndexedViews(target, "lmTicksFlag(int24)", len(ticks), 1, tickArg, func(index int, value []byte) {
+			*flags = append(*flags, domain.PancakeBscLmFlag{Tick: ticks[index].Tick, Migrated: r.unsigned(value, 0, 1).Uint64() == 1})
+		})
+	}
+	if e = readFlags(ledger.Lm.Address, &state.Flags); e != nil {
+		return domain.Pool{}, e
 	}
 	for generation, source := range cfg.Predecessors {
 		row := domain.PancakeBscLmPredecessor{Address: source.Address, CodeSHA256: source.CodeSHA256, TemplateSHA256: domain.BscPredecessorTemplates[generation], Flags: []domain.PancakeBscLmFlag{}}
@@ -80,11 +87,19 @@ func (a *Adapter) readPancakeBscLm(ctx context.Context, p config.PoolConfig, anc
 		if _, e = validatePancakeBscRuntime(templateRole, raw, predecessorBindings); e != nil {
 			return domain.Pool{}, e
 		}
-		for _, t := range ledger.Lm.Ticks {
-			value := r.call(source.Address, "lmTicks(int24)", signedArg(t.Tick), 3)
-			row.Ticks = append(row.Ticks, domain.PancakeLmTick{Tick: t.Tick, LiquidityGross: domain.Amount(r.unsigned(value, 0, 128).String()), LiquidityNet: r.signed(value, 1, 128), RewardGrowthOutside: domain.Amount(r.unsigned(value, 2, 256).String())})
-			if generation != 0 {
-				row.Flags = append(row.Flags, domain.PancakeBscLmFlag{Tick: t.Tick, Migrated: r.one(source.Address, "lmTicksFlag(int24)", signedArg(t.Tick), 1).Uint64() == 1})
+		if e = r.readIndexedViews(source.Address, "lmTicks(int24)", len(ticks), 3, tickArg, func(index int, value []byte) {
+			row.Ticks = append(row.Ticks, domain.PancakeLmTick{
+				Tick:                ticks[index].Tick,
+				LiquidityGross:      domain.Amount(r.unsigned(value, 0, 128).String()),
+				LiquidityNet:        r.signed(value, 1, 128),
+				RewardGrowthOutside: domain.Amount(r.unsigned(value, 2, 256).String()),
+			})
+		}); e != nil {
+			return domain.Pool{}, e
+		}
+		if generation != 0 {
+			if e = readFlags(source.Address, &row.Flags); e != nil {
+				return domain.Pool{}, e
 			}
 		}
 		state.Predecessors = append(state.Predecessors, row)

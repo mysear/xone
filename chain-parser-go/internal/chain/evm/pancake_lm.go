@@ -12,10 +12,11 @@ import (
 )
 
 type pancakeRead struct {
-	adapter *Adapter
-	ctx     context.Context
-	anchor  map[string]any
-	err     error
+	adapter   *Adapter
+	ctx       context.Context
+	anchor    map[string]any
+	multicall *pinnedMulticallReader
+	err       error
 }
 
 type PancakeLmPointerError struct {
@@ -90,9 +91,11 @@ func (r *pancakeRead) address(raw []byte, index int) string {
 	return fmt.Sprintf("0x%040x", r.unsigned(raw, index, 160))
 }
 func (a *Adapter) readPancakeLm(ctx context.Context, p config.PoolConfig, anchor map[string]any, block domain.BlockRef) (domain.Pool, error) {
-	return a.readPancakeLedger(ctx, p, anchor, block, validatePancakeRuntime, true)
+	r := &pancakeRead{adapter: a, ctx: ctx, anchor: anchor}
+	return a.readPancakeLedger(r, p, block, validatePancakeRuntime, true)
 }
-func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, anchor map[string]any, block domain.BlockRef, template func(string, []byte, map[string]string) (string, error), validate bool) (domain.Pool, error) {
+func (a *Adapter) readPancakeLedger(r *pancakeRead, p config.PoolConfig, block domain.BlockRef, template func(string, []byte, map[string]string) (string, error), validate bool) (domain.Pool, error) {
+	ctx, anchor := r.ctx, r.anchor
 	fail := func(code string) (domain.Pool, error) { return domain.Pool{}, errors.New(code) }
 	c := p.PancakeLm
 	if c == nil || p.Protocol != domain.PancakeLmProtocol || c.TokenPolicy != "standard" || c.MaxObservations == 0 || c.MaxObservations > 4096 || len(anchor) != 2 || anchor["blockHash"] != block.Hash || anchor["requireCanonical"] != true || block.TimestampMS%1000 != 0 {
@@ -107,7 +110,6 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 		return domain.Pool{}, e
 	}
 	core := pool.V3
-	r := &pancakeRead{adapter: a, ctx: ctx, anchor: anchor}
 	slot := r.call(p.ID, "slot0()", "", 7)
 	if r.unsigned(slot, 0, 160).Cmp(core.SqrtPriceX96.Big()) != 0 || r.signed(slot, 1, 24) != fmt.Sprint(core.Tick) || uint32(r.unsigned(slot, 5, 32).Uint64()) != core.FeeProtocol {
 		if r.err != nil {
@@ -176,19 +178,18 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	if s.ObservationCardinalityNext == 0 || s.ObservationCardinalityNext > c.MaxObservations {
 		return fail("PANCAKE_LM_OBSERVATION_LIMIT")
 	}
-	var multicall *pinnedMulticallReader
 	if c.TickReadMulticall {
 		address, digest := v3MulticallDeployment(a.Chain.Key)
 		if _, e = a.verifyCode(ctx, address, digest, anchor); e != nil {
 			return domain.Pool{}, fmt.Errorf("PANCAKE_LM_MULTICALL_CODE: %w", e)
 		}
-		multicall = &pinnedMulticallReader{client: a.Client, address: address, anchor: anchor, height: block.Number}
+		r.multicall = &pinnedMulticallReader{client: a.Client, address: address, anchor: anchor, height: block.Number}
 	}
-	if e = r.readObservations(multicall, p.ID, s); e != nil {
+	if e = r.readObservations(p.ID, s); e != nil {
 		return domain.Pool{}, e
 	}
 	tickArg := func(index int) string { return signedArg(core.Ticks[index].Tick) }
-	if e = r.readIndexedViews(multicall, p.ID, "ticks(int24)", len(core.Ticks), 8, tickArg, func(index int, value []byte) {
+	if e = r.readIndexedViews(p.ID, "ticks(int24)", len(core.Ticks), 8, tickArg, func(index int, value []byte) {
 		s.Ticks = append(s.Ticks, domain.PancakeLedgerTick{
 			Tick:                           core.Ticks[index].Tick,
 			LiquidityGross:                 domain.Amount(r.unsigned(value, 0, 128).String()),
@@ -203,7 +204,7 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	}); e != nil {
 		return domain.Pool{}, e
 	}
-	if e = r.readIndexedViews(multicall, lmAddress, "lmTicks(int24)", len(core.Ticks), 3, tickArg, func(index int, value []byte) {
+	if e = r.readIndexedViews(lmAddress, "lmTicks(int24)", len(core.Ticks), 3, tickArg, func(index int, value []byte) {
 		lm.Ticks = append(lm.Ticks, domain.PancakeLmTick{
 			Tick:                core.Ticks[index].Tick,
 			LiquidityGross:      domain.Amount(r.unsigned(value, 0, 128).String()),
@@ -262,9 +263,9 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	return pool, nil
 }
 
-func (r *pancakeRead) readObservations(multicall *pinnedMulticallReader, pool string, state *domain.PancakeLmState) error {
+func (r *pancakeRead) readObservations(pool string, state *domain.PancakeLmState) error {
 	arg := func(index int) string { return fmt.Sprintf("%064x", index) }
-	return r.readIndexedViews(multicall, pool, "observations(uint256)", int(state.ObservationCardinalityNext), 4, arg, func(_ int, value []byte) {
+	return r.readIndexedViews(pool, "observations(uint256)", int(state.ObservationCardinalityNext), 4, arg, func(_ int, value []byte) {
 		state.Observations = append(state.Observations, domain.PancakeObservation{
 			BlockTimestamp:                    uint32(r.unsigned(value, 0, 32).Uint64()),
 			TickCumulative:                    r.signed(value, 1, 56),
@@ -274,17 +275,17 @@ func (r *pancakeRead) readObservations(multicall *pinnedMulticallReader, pool st
 	})
 }
 
-func (r *pancakeRead) readIndexedViews(multicall *pinnedMulticallReader, target, signature string, count, words int, arg func(int) string, consume func(int, []byte)) error {
+func (r *pancakeRead) readIndexedViews(target, signature string, count, words int, arg func(int) string, consume func(int, []byte)) error {
 	if r.err != nil {
 		return r.err
 	}
-	if multicall == nil {
+	if r.multicall == nil {
 		for index := 0; index < count && r.err == nil; index++ {
 			consume(index, r.call(target, signature, arg(index), words))
 		}
 		return r.err
 	}
-	reader := *multicall
+	reader := *r.multicall
 	reader.pool = target
 	selector := strings.TrimPrefix(singletonSelector(signature), "0x")
 	for start := 0; start < count; start += v3MulticallTickLimit {
