@@ -14,7 +14,7 @@ from current_v2_evidence import canonical, sha
 from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
 from quote_window_coverage import MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage, summarize
-from r01_public_catalog_solana_bank import canonical_json_digest, compare_live_archived_quotes
+from r01_public_catalog_solana_bank import canonical_json_digest, compare_live_archived_quotes, quote_route_commitment
 from r02_public_factory_process import CASES
 
 
@@ -94,10 +94,19 @@ def window_coverage(report, chain):
         if comparison != report['live_archived_comparison']:
             raise ValueError('archived comparison does not bind the selected live quotes')
         verify_solana_native_cases(report, wallet_free)
+        funded_estimates = report['router_offline_quotes']['estimates']
+        native_matches = [
+            live['kind'] == funded['kind']
+            and quote_route_commitment(live) == quote_route_commitment(funded)
+            for live, funded in zip(quotes, funded_estimates, strict=True)
+        ]
         rows = observed_quote_coverage({'quotes': quotes})
         if not rows:
             raise ValueError('missing coverage for the selected Bank snapshot')
         for row in rows:
+            quote_index = int(row['report_location'].split('/')[1])
+            row['native_route_matches_live'] = native_matches[quote_index]
+            row['native_report_location'] = f'native_route/cases/{quote_index}'
             row['report_location'] = f"live_router_quotes/{index}/{row['report_location']}"
         return rows
     elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:

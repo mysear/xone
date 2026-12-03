@@ -1481,6 +1481,16 @@ def find_archived_live_bank(auditor, config, archives, chain, observations):
     raise VerificationError('native-capture-live-bank-not-sealed')
 
 
+def quote_route_commitment(quote):
+    routes = quote.get('routes')
+    require(isinstance(routes, list) and routes, 'native-capture-live-offline-routes')
+    if quote['kind'] == 'EXACT_IN':
+        routes = [{'amount_in': route['amount_in'], 'amount_out': route['amount_out'],
+                   'tokens': route['path']['tokens'], 'edges': route['path']['edges']}
+                  for route in routes]
+    return canonical_json_digest(routes)
+
+
 def compare_live_archived_quotes(observation, offline):
     live_quotes = observation['quotes']
     require(observation['snapshot_ref']['block'] == offline['block']
@@ -1504,17 +1514,8 @@ def compare_live_archived_quotes(observation, offline):
                       'live_quote_sha256': canonical_json_digest(live),
                       'archived_estimate_sha256': canonical_json_digest(estimate)}
         if offline.get('estimate_request_binding_version') == 1:
-            def route_commitment(quote):
-                routes = quote.get('routes')
-                require(isinstance(routes, list) and routes, 'native-capture-live-offline-routes')
-                if quote['kind'] == 'EXACT_IN':
-                    routes = [{'amount_in': route['amount_in'], 'amount_out': route['amount_out'],
-                               'tokens': route['path']['tokens'], 'edges': route['path']['edges']}
-                              for route in routes]
-                return canonical_json_digest(routes)
-
-            live_routes = route_commitment(live)
-            archived_routes = route_commitment(estimate)
+            live_routes = quote_route_commitment(live)
+            archived_routes = quote_route_commitment(estimate)
             comparison.update(live_routes_sha256=live_routes, archived_routes_sha256=archived_routes,
                               routes_match=live_routes == archived_routes)
         comparisons.append(comparison)
