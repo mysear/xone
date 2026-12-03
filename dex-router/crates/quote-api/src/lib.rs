@@ -361,9 +361,15 @@ impl Api {
             return Err(err("SNAPSHOT_REORGED"));
         }
         let current = self.replica.view(&v.reference.block.chain_key)?;
-        if current.reference.online_generation != v.reference.online_generation
+        if !v.is_valid()
+            || current.reference.online_generation != v.reference.online_generation
             || current.reference.canonical_epoch != v.reference.canonical_epoch
             || current.reference.scope_hash != v.reference.scope_hash
+            || current.reference.writer_epoch != v.reference.writer_epoch
+            || current.reference.owner_service != v.reference.owner_service
+            || current.reference.owner_assignment_version != v.reference.owner_assignment_version
+            || current.reference.adapter_set_hash != v.reference.adapter_set_hash
+            || current.reference.schema_version != v.reference.schema_version
         {
             return Err(err("SNAPSHOT_REORGED"));
         }
