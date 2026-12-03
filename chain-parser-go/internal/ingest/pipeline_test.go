@@ -255,6 +255,36 @@ func TestBoundedRunCommitsPrefixBeforeFutureStageFailure(t *testing.T) {
 	}
 }
 
+func TestStageDeadlineDoesNotCancelCommit(t *testing.T) {
+	p, _ := fixture(t)
+	p.CommitPrefixOnStageFailure = true
+	p.StageDeadline = time.Now().Add(250 * time.Millisecond)
+	stageStopped := make(chan struct{})
+	fetch := p.Fetch
+	p.Fetch = func(ctx context.Context, height uint64, limit int64) (Fetched, error) {
+		if height == 2 {
+			<-ctx.Done()
+			close(stageStopped)
+			return Fetched{}, ctx.Err()
+		}
+		return fetch(ctx, height, limit)
+	}
+	p.Commit = func(ctx context.Context, _ Cursor, _ Block) error {
+		select {
+		case <-stageStopped:
+			return ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cursor, err := p.Run(ctx, Cursor{Hash: "0"}, 2)
+	if cursor != (Cursor{Height: 1, Hash: "1"}) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(cursor, err)
+	}
+}
+
 func TestDecodeFailurePreservesPoolScope(t *testing.T) {
 	p, a := fixture(t)
 	p.Decode = func(context.Context, Fetched) ([]byte, error) {

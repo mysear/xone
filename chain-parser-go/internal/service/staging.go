@@ -72,13 +72,12 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		source := ctx
-		cancel := func() {}
+		var stageDeadline time.Time
 		if writer := s.session(ch.Key); writer != nil {
 			if e := writer.heartbeat(ctx); e != nil {
 				return e
 			}
-			source, cancel = context.WithDeadline(ctx, writer.renewed.Add(time.Duration(writer.cfg.Config.Control.LeaseTTLMS-writer.cfg.Config.Control.MinCommitMS)*time.Millisecond))
+			stageDeadline = writer.renewed.Add(time.Duration(writer.cfg.Config.Control.LeaseTTLMS-writer.cfg.Config.Control.MinCommitMS) * time.Millisecond)
 		}
 		end := current.Reference.Block.Number + min(uint64(workers), target-current.Reference.Block.Number)
 		base := current
@@ -86,8 +85,9 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 		if s.rawMaintenance != nil {
 			windowReader = s.rawMaintenance.protectStagedReader(ch, base.Reference, reader)
 		}
-		_, bounded := source.Deadline()
-		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits, CommitPrefixOnStageFailure: bounded,
+		_, bounded := ctx.Deadline()
+		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits,
+			CommitPrefixOnStageFailure: bounded || !stageDeadline.IsZero(), StageDeadline: stageDeadline,
 			Fetch: func(source context.Context, height uint64, limit int64) (ingest.Fetched, error) {
 				block, pools, swaps, e := windowReader.ReadComplete(source, fmt.Sprintf("0x%x", height))
 				if e != nil {
@@ -146,8 +146,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				return nil
 			},
 		}
-		_, e := pipe.Run(source, ingest.Cursor{Height: current.Reference.Block.Number, Hash: current.Reference.Block.Hash}, end)
-		cancel()
+		_, e := pipe.Run(ctx, ingest.Cursor{Height: current.Reference.Block.Number, Hash: current.Reference.Block.Hash}, end)
 		if e != nil {
 			return e
 		}

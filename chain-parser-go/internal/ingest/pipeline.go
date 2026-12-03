@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
 
@@ -52,14 +53,16 @@ type Pipeline struct {
 	// CommitPrefixOnStageFailure lets a bounded run commit earlier heights
 	// before reporting an out-of-order staging failure.
 	CommitPrefixOnStageFailure bool
-	Chain                      string
-	Limits                     Limits
-	Archive                    *Archive
-	Fetch                      func(context.Context, uint64, int64) (Fetched, error)
-	Decode                     func(context.Context, Fetched) ([]byte, error)
-	Validate                   func(context.Context, Fetched, []byte) error
-	Commit                     func(context.Context, Cursor, Block) error
-	running                    atomic.Bool
+	// StageDeadline limits worker reads without cancelling the commit actor.
+	StageDeadline time.Time
+	Chain         string
+	Limits        Limits
+	Archive       *Archive
+	Fetch         func(context.Context, uint64, int64) (Fetched, error)
+	Decode        func(context.Context, Fetched) ([]byte, error)
+	Validate      func(context.Context, Fetched, []byte) error
+	Commit        func(context.Context, Cursor, Block) error
+	running       atomic.Bool
 }
 
 // DecodeError lets an adapter preserve protocol/pool identity in the durable
@@ -220,6 +223,12 @@ func (p *Pipeline) run(ctx context.Context, cursor Cursor, target uint64, check 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	stageCtx := ctx
+	if !p.StageDeadline.IsZero() {
+		var cancelStage context.CancelFunc
+		stageCtx, cancelStage = context.WithDeadline(ctx, p.StageDeadline)
+		defer cancelStage()
+	}
 	jobs := make(chan uint64, int(window))
 	results := make(chan staged, int(window))
 	var wg sync.WaitGroup
@@ -235,7 +244,7 @@ func (p *Pipeline) run(ctx context.Context, cursor Cursor, target uint64, check 
 					if !ok {
 						return
 					}
-					result := p.stage(ctx, height)
+					result := p.stage(stageCtx, height)
 					select {
 					case results <- result:
 					case <-ctx.Done():
