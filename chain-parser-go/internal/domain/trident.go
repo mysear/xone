@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"strings"
 
 	pb "xone/common/protoc/golang/dexpb"
@@ -38,6 +39,56 @@ type TridentState struct {
 	BlockTimestampLast uint32                    `json:"block_timestamp_last"`
 	BlockHash          string                    `json:"block_hash"`
 	TimestampMS        uint64                    `json:"timestamp_ms"`
+}
+
+func validateTridentDependencies(pools []Pool) error {
+	type vaultKey struct{ chain, address string }
+	type vaultIdentity struct {
+		code, block string
+		timestamp   uint64
+	}
+	type tokenKey struct {
+		vault vaultKey
+		mint  string
+	}
+	type tokenObservation struct {
+		code                  string
+		base, elastic, liquid Amount
+	}
+	vaults := map[vaultKey]vaultIdentity{}
+	tokens := map[tokenKey]tokenObservation{}
+	remaining := map[tokenKey]*big.Int{}
+	for _, pool := range pools {
+		state := pool.TridentConstantProduct
+		if state == nil {
+			continue
+		}
+		vault := vaultKey{pool.ChainKey, state.BentoBox.Address}
+		identity := vaultIdentity{state.BentoBox.CodeSHA256, state.BlockHash, state.TimestampMS}
+		if old, ok := vaults[vault]; ok && old != identity {
+			return errors.New("TRIDENT_BENTO_DEPENDENCY")
+		}
+		vaults[vault] = identity
+		for i, mint := range [2]string{pool.Token0, pool.Token1} {
+			token := state.Tokens[i]
+			key := tokenKey{vault, mint}
+			observation := tokenObservation{token.TokenCodeSHA256, token.Base, token.Elastic, token.LiquidBalance}
+			if old, ok := tokens[key]; ok && old != observation {
+				return errors.New("TRIDENT_BENTO_TOKEN_DEPENDENCY")
+			}
+			tokens[key] = observation
+			available := remaining[key]
+			if available == nil {
+				available = token.Base.Big()
+			}
+			balance := token.BalanceShares.Big()
+			if available == nil || balance == nil || balance.Sign() < 0 || available.Cmp(balance) < 0 {
+				return errors.New("TRIDENT_BENTO_SHARE_ACCOUNTING")
+			}
+			remaining[key] = available.Sub(available, balance)
+		}
+	}
+	return nil
 }
 
 func (s *TridentState) validate(p Pool) error {

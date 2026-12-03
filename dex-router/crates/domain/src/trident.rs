@@ -44,6 +44,7 @@ pub struct TridentState {
 pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
     let mut vaults = BTreeMap::new();
     let mut tokens = BTreeMap::new();
+    let mut remaining = BTreeMap::new();
     for pool in pools {
         let Some(state) = &pool.trident_constant_product else {
             continue;
@@ -73,6 +74,13 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
             {
                 return Err(err("TRIDENT_BENTO_TOKEN_DEPENDENCY"));
             }
+            let available = remaining
+                .entry((vault, mint))
+                .or_insert_with(|| token.base.0.clone());
+            if *available < token.balance_shares.0 {
+                return Err(err("TRIDENT_BENTO_SHARE_ACCOUNTING"));
+            }
+            *available -= &token.balance_shares.0;
         }
     }
     Ok(())
