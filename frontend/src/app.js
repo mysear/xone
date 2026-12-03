@@ -218,7 +218,24 @@ function renderQuote(q) {
   if (candidates.length) {
     details.push(['候选池', candidates.map(([protocol, count]) => `${protocol}（${count} 个）`).join(' / ')]);
   }
-  const allocation = q.quality?.allocationSearch;
+  const quality = q.quality;
+  const allocation = quality?.allocationSearch;
+  if (quality?.budgetExhausted === true) {
+    const search = quality.candidateSearch;
+    const ranking = quality.costRanking;
+    const reasons = [];
+    if (search?.poolLimitHit) reasons.push('每跳候选池上限');
+    if (search?.traversalLimitHit || quality.traversalBudget?.budgetExhausted) {
+      reasons.push('池状态遍历上限');
+    }
+    if (search?.refinementDeadlineHit || allocation?.refinementDeadlineHit) {
+      reasons.push('搜索时间上限');
+    }
+    if (search?.budgetExhausted && reasons.length === 0) reasons.push('候选搜索预算');
+    if (allocation?.budgetExhausted && !allocation.refinementDeadlineHit) reasons.push('路线分配预算');
+    if (ranking?.simulationBudgetExhausted) reasons.push('成本模拟预算');
+    details.push(['搜索截断', reasons.join(' / ') || '计算预算']);
+  }
   if (Number.isSafeInteger(allocation?.evaluations) && Number.isSafeInteger(allocation.maxEvaluations)) {
     const counts = [
       ['整单', allocation.singleRouteEvaluations],
