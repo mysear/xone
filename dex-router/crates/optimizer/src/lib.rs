@@ -185,8 +185,8 @@ impl AllocationExecution<'_> {
     }
 
     fn check_hard_budget(&self) -> Result<()> {
-        xone_protocol_math::work_budget::check_traversal_budget()?;
-        self.check_deadline()
+        self.check_deadline()?;
+        xone_protocol_math::work_budget::check_traversal_budget()
     }
 
     fn check_deadline(&self) -> Result<()> {

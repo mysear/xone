@@ -786,13 +786,12 @@ impl SearchExecution<'_> {
     }
 
     fn check_budget(&self) -> Result<()> {
-        xone_protocol_math::work_budget::check_traversal_budget()?;
         if self.control.as_ref().is_some_and(|control| {
             control.cancel.load(Ordering::Relaxed) || Instant::now() >= control.deadline
         }) {
             return Err(err("BUDGET_EXHAUSTED"));
         }
-        Ok(())
+        xone_protocol_math::work_budget::check_traversal_budget()
     }
 }
 pub fn search_bounded(
