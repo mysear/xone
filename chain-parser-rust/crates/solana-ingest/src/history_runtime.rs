@@ -1982,19 +1982,23 @@ impl PublicSource {
         .await
     }
 
-    async fn verify_restore_anchor(&self, slot: u64, expected: &RestoreAnchor) -> Result<()> {
+    async fn verify_restore_anchor(
+        &self,
+        slot: u64,
+        expected: &RestoreAnchor,
+    ) -> Result<(u64, BlockTimeAndHeight)> {
         let receipt = self.header_receipt(slot).await?;
         let block = value(&receipt)?;
         let (observed, parent, previous) = header(slot, &block, xone_observability::now_ms())?;
-        let (_, observed_height) = block_time_and_height(&block);
+        let facts = block_time_and_height(&block);
         if observed != expected.hash
             || previous != expected.parent_hash
             || expected.parent.is_some_and(|slot| slot != parent)
-            || expected.height.is_some_and(|height| observed_height != Some(height))
+            || expected.height.is_some_and(|height| facts.1 != Some(height))
         {
             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
         }
-        Ok(())
+        Ok((parent, facts))
     }
 
     async fn retention_floor(self, c: &HistoryClaim) -> Result<u64> {
@@ -3366,7 +3370,7 @@ impl HistoryRuntime {
                 let expected = anchors
                     .get(&current)
                     .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-                source.verify_restore_anchor(current, expected).await?;
+                let opening = source.verify_restore_anchor(current, expected).await?;
                 let mut checks = anchors
                     .iter()
                     .rev()
@@ -3397,7 +3401,17 @@ impl HistoryRuntime {
                         }
                     }
                 }
-                unavailable.map_or(Ok(()), Err)
+                if let Some(error) = unavailable {
+                    return Err(error);
+                }
+                // Recheck the source after collecting historical observations.
+                // A changing response cannot certify a complete restore batch.
+                if anchors.len() > 1
+                    && source.verify_restore_anchor(current, expected).await? != opening
+                {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+                Ok(())
             },
         )
         .await?;
