@@ -454,6 +454,11 @@ def validate_plan(plan):
         require(isinstance(load, dict) and set(load) <= set(plan["cases"]), "unknown load case")
         extra_requests = sum(integer(count, 1, 64) for count in load.values())
         require(extra_requests <= 256, "round load limit exceeded")
+        capacity_limits = phase.get("max_compute_capacity_rejections", {})
+        require(isinstance(capacity_limits, dict) and set(capacity_limits) <= {"chain", "process"},
+                "unknown quote compute capacity scope")
+        for limit in capacity_limits.values():
+            integer(limit)
         if "fault_process" in phase:
             require(phase["fault_process"] in plan["pids"], "unknown fault process")
             phase_rounds += math.ceil(integer(phase["fault_wait_ms"], 1, 3_600_000) / interval)
@@ -597,6 +602,10 @@ def run_window(plan, token, samples_path):
                     capacity_after[scope] >= value for scope, value in capacity_before.items()):
                 capacity_delta = {scope: capacity_after[scope] - value
                                   for scope, value in capacity_before.items()}
+            capacity_limits = phase.get("max_compute_capacity_rejections", {})
+            capacity_passed = not capacity_limits or (
+                capacity_delta is not None and all(capacity_delta[scope] <= limit
+                                                   for scope, limit in capacity_limits.items()))
             cases = {case_id: measure_case(items, phase["rules"][case_id], previous_snapshots.get(case_id))
                      for case_id, items in samples.items()}
             load_summary = {
@@ -622,8 +631,10 @@ def run_window(plan, token, samples_path):
             phases.append({"name": phase["name"], "router": phase["router"], "faultObservation": fault,
                 "elapsedMs": elapsed_ms,
                 "quoteComputeCapacityRejected": capacity_delta,
+                "quoteComputeCapacityPassed": capacity_passed,
                 "passed": waiting_for is None and all(case["passed"] for case in cases.values())
-                    and any(resources.values()) and all(result.get("passed", True) for result in resource_summary.values()),
+                    and capacity_passed and any(resources.values())
+                    and all(result.get("passed", True) for result in resource_summary.values()),
                 "cases": cases, "load": load_summary, "resources": resource_summary})
     return {"schemaVersion": 1, "planSha256": digest(plan), "scope": "OBSERVED_QUOTE_AND_PROCESS_WINDOWS",
             "productionReady": False, "passed": all(phase["passed"] for phase in phases), "phases": phases}
