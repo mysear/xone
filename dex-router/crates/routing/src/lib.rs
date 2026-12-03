@@ -510,6 +510,26 @@ fn replay_exact_in(
     let out = evaluate_path_in_place(&mut candidate, path, input, funds)?;
     Ok((out, candidate))
 }
+fn exact_in_input_token<'a>(pool: &'a Pool, edge: &'a Edge) -> Result<&'a str> {
+    if edge.protocol != pool.protocol {
+        return Err(err("PATH_PROTOCOL_MISMATCH"));
+    }
+    if pool.multi_asset.is_some() {
+        return edge
+            .from_token
+            .as_deref()
+            .ok_or_else(|| err("MULTI_ASSET_PATH_TOKEN_REQUIRED"));
+    }
+    if edge.from_token.is_some() {
+        return Err(err("LEGACY_PATH_TOKEN_UNEXPECTED"));
+    }
+    Ok(if edge.zero_for_one {
+        &pool.token0
+    } else {
+        &pool.token1
+    })
+}
+
 fn evaluate_path_in_place(
     pools: &mut BTreeMap<String, Pool>,
     path: &[Edge],
@@ -521,23 +541,7 @@ fn evaluate_path_in_place(
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
-        if e.protocol != pool.protocol {
-            return Err(err("PATH_PROTOCOL_MISMATCH"));
-        }
-        let token_in = if pool.multi_asset.is_some() {
-            e.from_token
-                .as_deref()
-                .ok_or_else(|| err("MULTI_ASSET_PATH_TOKEN_REQUIRED"))?
-        } else {
-            if e.from_token.is_some() {
-                return Err(err("LEGACY_PATH_TOKEN_UNEXPECTED"));
-            }
-            if e.zero_for_one {
-                &pool.token0
-            } else {
-                &pool.token1
-            }
-        };
+        let token_in = exact_in_input_token(pool, e)?;
         if previous_output.as_deref().is_some_and(|t| t != token_in) {
             return Err(err("PATH_TOKEN_CONTINUITY"));
         }
@@ -862,9 +866,10 @@ fn search_candidates(
     }
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
         execution.check_budget()?;
+        let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
         for e in graph
             .adjacency
-            .get(tokens.last().ok_or_else(|| err("INVALID_PATH"))?)
+            .get(source)
             .into_iter()
             .flat_map(|edges| edges.iter())
         {
@@ -878,6 +883,10 @@ fn search_candidates(
                 break;
             }
             expansions += 1;
+            let pool = base.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+            if exact_in_input_token(pool, e)? != source.as_str() {
+                return Err(err("EXACT_IN_GRAPH_TOKEN_BINDING"));
+            }
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
             }
