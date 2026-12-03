@@ -382,12 +382,12 @@ fn exact_in_beam_prioritizes_the_best_full_order_prefix_after_parallel_pool_prun
 }
 
 #[test]
-fn per_hop_limit_prioritizes_direct_pools_in_both_directions() {
+fn per_hop_limit_keeps_the_better_direct_pool_in_both_directions() {
     let pools = [
         pool(10, SELL, MID, 1_000_000),
         pool(11, MID, BUY, 1_000_000),
         pool(12, SELL, BUY, 1_000_000),
-        pool(13, SELL, BUY, 1_000_000),
+        pool(13, SELL, BUY, 1_500_000),
     ];
     let graph = Graph::build(&pools).unwrap();
     let budget = Budget {
@@ -415,7 +415,7 @@ fn per_hop_limit_prioritizes_direct_pools_in_both_directions() {
     .unwrap();
     assert!(exact_in.pool_limit_hit && exact_in.budget_exhausted);
     assert_eq!(exact_in.candidates.len(), 1);
-    assert_eq!(exact_in.candidates[0].edges[0].pool_id, pools[2].pool_id);
+    assert_eq!(exact_in.candidates[0].edges[0].pool_id, pools[3].pool_id);
 
     let exact_out = exact_out::search_with_refinement_cutoff(
         &graph,
@@ -429,5 +429,66 @@ fn per_hop_limit_prioritizes_direct_pools_in_both_directions() {
     .unwrap();
     assert!(exact_out.pool_limit_hit && exact_out.budget_exhausted);
     assert_eq!(exact_out.candidates.len(), 1);
-    assert_eq!(exact_out.candidates[0].edges[0].pool_id, pools[2].pool_id);
+    assert_eq!(exact_out.candidates[0].edges[0].pool_id, pools[3].pool_id);
+}
+
+#[test]
+fn per_hop_limit_keeps_a_small_pool_and_the_full_order_fallback() {
+    let pools = [
+        pool(10, SELL, BUY, 1_000_000),
+        pool(11, SELL, BUY, 800_000),
+        pool_with_reserves(12, SELL, BUY, 12_000, 40_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        split_parts: 4,
+        max_hops: 1,
+        max_candidates: 8,
+        max_expansions: 32,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: Some(2),
+        control: None,
+        funds: Some(FUNDS),
+    };
+    let amount: Amount = "100000".parse().unwrap();
+    let max_input: Amount = "250000".parse().unwrap();
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let exact_in = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &amount,
+        budget,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    let exact_out = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&amount, &max_input),
+        budget,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    let mut expected = [pools[0].pool_id.as_str(), pools[2].pool_id.as_str()];
+    expected.sort_unstable();
+    for mut selected in [
+        exact_in
+            .candidates
+            .iter()
+            .map(|path| path.edges[0].pool_id.as_str())
+            .collect::<Vec<_>>(),
+        exact_out
+            .candidates
+            .iter()
+            .map(|path| path.edges[0].pool_id.as_str())
+            .collect::<Vec<_>>(),
+    ] {
+        selected.sort_unstable();
+        assert_eq!(selected, expected);
+    }
 }
