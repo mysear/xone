@@ -15,12 +15,15 @@ import (
 // flags, and never infers successor authority from canonical receipts alone.
 func (p factoryHTTPProof) MarshalJSON() ([]byte, error) {
 	type wire factoryHTTPProof
-	copy := p
-	if copy.NativeEvidence == nil && copy.Header.NativeCoverage != nil {
-		copy.NativeEvidence = copy.Header.NativeCoverage.Evidence
-		copy.NativeSemanticsID = copy.Header.NativeCoverage.NativeSemanticsID
+	return json.Marshal(wire(p.withNativeCoverage()))
+}
+
+func (p factoryHTTPProof) withNativeCoverage() factoryHTTPProof {
+	if p.NativeEvidence == nil && p.Header.NativeCoverage != nil {
+		p.NativeEvidence = p.Header.NativeCoverage.Evidence
+		p.NativeSemanticsID = p.Header.NativeCoverage.NativeSemanticsID
 	}
-	return json.Marshal(wire(copy))
+	return p
 }
 func (r *CatalogRuntime) projectHTTPProof(p factoryHTTPProof) (ingest.FactoryBlock, error) {
 	if r.options.Chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 {
@@ -46,11 +49,8 @@ func (r *CatalogRuntime) verifyFactoryHTTPProof(ctx context.Context, p factoryHT
 	if chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 {
 		return evm.VerifyChainReceiptRoot(ctx, chain.Key, p.Header, p.Receipts)
 	}
+	p = p.withNativeCoverage()
 	evidence, id := p.NativeEvidence, p.NativeSemanticsID
-	if evidence == nil && p.Header.NativeCoverage != nil {
-		evidence = p.Header.NativeCoverage.Evidence
-		id = p.Header.NativeCoverage.NativeSemanticsID
-	}
 	if evidence == nil || id == "" {
 		return errors.New("FACTORY_NATIVE_EVIDENCE_REQUIRED")
 	}

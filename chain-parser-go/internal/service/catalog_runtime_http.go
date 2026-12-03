@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"xone/chain-parser-go/internal/chain/evm"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -20,15 +21,6 @@ type factoryHTTPProof struct {
 	Receipts          []evm.Receipt
 	NativeEvidence    *evm.NativeReceiptEvidence `json:",omitempty"`
 	NativeSemanticsID string                     `json:",omitempty"`
-}
-
-func newFactoryHTTPProof(header evm.RawBlock, receipts []evm.Receipt) factoryHTTPProof {
-	proof := factoryHTTPProof{Header: header, Receipts: receipts}
-	if coverage := header.NativeCoverage; coverage != nil {
-		proof.NativeEvidence = coverage.Evidence
-		proof.NativeSemanticsID = coverage.NativeSemanticsID
-	}
-	return proof
 }
 
 // DiscoverHeight is the normal-source entry point: one bounded HTTP block and
@@ -115,7 +107,7 @@ func (r *CatalogRuntime) DiscoverHeight(ctx context.Context, ns ingest.CatalogNa
 	if err != nil {
 		return nil, err
 	}
-	proof := newFactoryHTTPProof(header, receipts)
+	proof := factoryHTTPProof{Header: header, Receipts: receipts}
 	remaining := r.options.Config.MaxBytes
 	logs := 0
 	for _, receipt := range receipts {
@@ -274,24 +266,34 @@ func (r *CatalogRuntime) verifyHTTPBlock(ctx context.Context, client *rpc.Client
 	if err != nil {
 		return err
 	}
-	// Bind the archived receipts root and transaction order to today's canonical
-	// HTTP header at the creation height, including during restart/reorg replay.
-	// Older archives predate these header projections. Ignore their absence
-	// from the archived header, while comparing them on all new archives.
-	comparable := current
-	if proof.Header.GasUsed == "" {
-		comparable.GasUsed = ""
-	}
-	if proof.Header.LogsBloom == "" {
-		comparable.LogsBloom = ""
-	}
-	expected, _ := json.Marshal(proof.Header)
-	actual, _ := json.Marshal(comparable)
-	if string(expected) != string(actual) {
-		return ingest.ErrFactoryStale
+	if err = verifyFactoryCanonicalHeader(proof.Header, current); err != nil {
+		return err
 	}
 	if chain.BlockIntegrity == evm.ChainNativeCommitmentsV2 {
 		return adapter.RecheckNativeReceiptEvidence(ctx, current, *proof.NativeEvidence)
 	}
 	return ctx.Err()
+}
+
+func verifyFactoryCanonicalHeader(archived, current evm.RawBlock) error {
+	// Earlier archives omitted these two projections. Compare them whenever
+	// present, and bind every other archived field to the canonical header.
+	if archived.GasUsed == "" {
+		current.GasUsed = ""
+	}
+	if archived.LogsBloom == "" {
+		current.LogsBloom = ""
+	}
+	expected, err := domain.Hash(archived)
+	if err != nil {
+		return err
+	}
+	actual, err := domain.Hash(current)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return ingest.ErrFactoryStale
+	}
+	return nil
 }

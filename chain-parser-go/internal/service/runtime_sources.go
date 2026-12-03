@@ -1056,7 +1056,7 @@ func (s *Service) captureRuntimeComplete(ctx context.Context, ch config.Chain, b
 	}
 	observation := runtimeObservedBlock{Height: height, Hash: b.Hash, Source: runtimeFence(owner.Ref)}
 	if matches {
-		proof := newFactoryHTTPProof(b, receipts)
+		proof := factoryHTTPProof{Header: b, Receipts: receipts}
 		if _, err = c.projectHTTPProofContext(ctx, proof); err != nil {
 			return err
 		}
@@ -1411,16 +1411,8 @@ func (s *Service) verifyRuntimeFactoryProofObserved(ctx context.Context, ch conf
 	if err != nil {
 		return err
 	}
-	expected, err = domain.Hash(proof.Header)
-	if err != nil {
+	if err = verifyFactoryCanonicalHeader(proof.Header, header); err != nil {
 		return err
-	}
-	actual, err = domain.Hash(header)
-	if err != nil {
-		return err
-	}
-	if actual != expected {
-		return ingest.ErrFactoryStale
 	}
 	if ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 {
 		if proof.NativeEvidence == nil {

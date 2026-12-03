@@ -20,7 +20,7 @@ func (s *Service) repairRuntimeDiscoveryProof(ctx context.Context, ch config.Cha
 	adapter := s.adapters[ch.Key].CopyWithChain(chain)
 	var proof factoryHTTPProof
 	adapter.OnComplete = func(_ context.Context, header evm.RawBlock, receipts []evm.Receipt) error {
-		proof = newFactoryHTTPProof(header, receipts)
+		proof = (factoryHTTPProof{Header: header, Receipts: receipts}).withNativeCoverage()
 		return nil
 	}
 	block, _, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", committed.Number))
