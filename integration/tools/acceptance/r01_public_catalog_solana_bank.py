@@ -593,12 +593,22 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             label = 'historical-router-replay-route-amounts'
             require(isinstance(routes, list) and routes
                     and all(isinstance(route, dict) for route in routes), label)
+            quality = estimate.get('quality')
+            search = quality.get('candidateSearch') if isinstance(quality, dict) else None
+            constraints = request.get('constraints')
+            requested_hops = constraints.get('maxHops') if isinstance(constraints, dict) else None
+            max_hops = search.get('maxHops') if isinstance(search, dict) else requested_hops
+            require(max_hops is None or (type(max_hops) is int and 1 <= max_hops <= 4),
+                    'historical-router-replay-hop-limit')
+            require(requested_hops is None or max_hops == requested_hops,
+                    'historical-router-replay-hop-limit')
             for route in routes:
                 path = route.get('path') if exact_in else route
                 require(isinstance(path, dict), 'historical-router-replay-route-path')
                 tokens, edges = path.get('tokens'), path.get('edges')
                 require(isinstance(tokens, list) and isinstance(edges, list) and edges
                         and len(tokens) == len(edges) + 1
+                        and (max_hops is None or len(edges) <= max_hops)
                         and tokens[0] == request.get('sellToken')
                         and tokens[-1] == request.get('buyToken')
                         and all(isinstance(edge, dict) and edge.get('to') == token
