@@ -344,6 +344,16 @@ func TestHistoryQueueRecoversBaselineDeclarationWithoutStartupReplay(t *testing.
 }
 
 func TestHistoryQueueRecoversUnregisteredBaselineAfterHeadAdvance(t *testing.T) {
+	t.Run("same canonical epoch", func(t *testing.T) {
+		checkUnregisteredBaselineAfterHeadAdvance(t, false)
+	})
+	t.Run("replacement canonical epoch", func(t *testing.T) {
+		checkUnregisteredBaselineAfterHeadAdvance(t, true)
+	})
+}
+
+func checkUnregisteredBaselineAfterHeadAdvance(t *testing.T, replaceEpoch bool) {
+	t.Helper()
 	dir := t.TempDir()
 	s, err := Open(dir, "chain-parser-go", 1, 128)
 	if err != nil {
@@ -359,7 +369,14 @@ func TestHistoryQueueRecoversUnregisteredBaselineAfterHeadAdvance(t *testing.T) 
 	next.Reference.Block.Number++
 	next.Reference.Block.ParentHash = baseline.Reference.Block.Hash
 	next.Reference.Block.Hash = "0x" + strings.Repeat("cd", 32)
-	if err = s.Commit(next); err != nil {
+	if replaceEpoch {
+		next.Reference.CanonicalEpoch++
+		next.Reference.OnlineGeneration++
+		err = s.InstallBaseline(next)
+	} else {
+		err = s.Commit(next)
+	}
+	if err != nil {
 		s.Close()
 		t.Fatal(err)
 	}

@@ -52,8 +52,9 @@ func (s *Store) stageHistoryBaseline(batch *pebble.Batch, ref domain.SnapshotRef
 	if err != nil {
 		return err
 	}
-	if pending.Block.ChainKey == ref.Block.ChainKey && pending.CanonicalEpoch == ref.CanonicalEpoch &&
-		pending.Block.Number <= ref.Block.Number {
+	// The marker declares a height, so a reorg retains the outstanding
+	// range below the new head. The new queue binds it to the new branch.
+	if pending.Block.ChainKey == ref.Block.ChainKey && pending.Block.Number <= ref.Block.Number {
 		return nil
 	}
 	raw, err := json.Marshal(ref)
@@ -463,8 +464,7 @@ func (q *HistoryQueue) consumePendingBaseline(ctx context.Context, d *historyQue
 	if err != nil || pending.Block.ChainKey == "" {
 		return err
 	}
-	if pending.Block.ChainKey != ref.Block.ChainKey || pending.CanonicalEpoch != ref.CanonicalEpoch ||
-		pending.Block.Number > ref.Block.Number {
+	if pending.Block.ChainKey != ref.Block.ChainKey || pending.Block.Number > ref.Block.Number {
 		return ErrHistoryRevision
 	}
 	if pending.Block.Number < ref.Block.Number {
@@ -900,8 +900,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		return HistoryQueueStatus{}, e
 	}
 	head := q.store.durable
-	if pending.Block.ChainKey == d.Chain && pending.CanonicalEpoch == head.CanonicalEpoch &&
-		pending.Block.Number <= head.Block.Number {
+	if pending.Block.ChainKey == d.Chain && pending.Block.Number <= head.Block.Number {
 		st.PendingBaseline = &domain.Gap{From: pending.Block.Number, To: head.Block.Number, Reason: HistoryBaselineFactsGap}
 		firstUnqueued := pending.Block.Number
 		for _, job := range d.Jobs {
