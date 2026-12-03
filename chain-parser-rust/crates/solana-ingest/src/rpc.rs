@@ -720,6 +720,7 @@ impl BaselineReader<'_> {
         let mut meteora_ids = BTreeSet::new();
         let mut pump_ids = BTreeSet::new();
         let mut clmm_ids = BTreeSet::new();
+        let mut clmm_arrays = BTreeSet::new();
         let mut archived_ids = BTreeSet::new();
         let mut orca_ids = BTreeSet::new();
         let mut orca_oracles = BTreeSet::new();
@@ -749,7 +750,11 @@ impl BaselineReader<'_> {
                 | "raydium-clmm-dynamic"
                 | xone_domain::raydium_clmm::LIMIT_ORDERS_PROFILE
                 | xone_domain::raydium_clmm::ADVANCED_PROFILE => {
-                    clmm_ids.extend(crate::raydium_clmm::required_accounts(p)?);
+                    let required = crate::raydium_clmm::required_accounts(p)?;
+                    clmm_arrays.extend(
+                        crate::raydium_clmm::tick_array_ids(p, &required).iter().cloned(),
+                    );
+                    clmm_ids.extend(required);
                 }
                 "orca-whirlpools-static"
                 | "orca-whirlpools-rewards"
@@ -869,7 +874,14 @@ impl BaselineReader<'_> {
         }
         let clmm_accounts = clmm_ids
             .iter()
-            .map(|id| Ok((id.clone(), crate::raydium::RpcAccount::decode(&values[id])?)))
+            .map(|id| {
+                let value = &values[id];
+                let absent = clmm_arrays.contains(id) && value.is_null();
+                Ok((
+                    id.clone(),
+                    crate::raydium_clmm::decode_rpc_account(value, absent)?,
+                ))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let creator_accounts = creator_ids
             .iter()
@@ -1402,11 +1414,15 @@ fn decode_bank_scope(
             | "raydium-clmm-dynamic"
             | xone_domain::raydium_clmm::LIMIT_ORDERS_PROFILE
             | xone_domain::raydium_clmm::ADVANCED_PROFILE => {
-                let a = crate::raydium_clmm::required_accounts(p)?
-                    .into_iter()
+                let required = crate::raydium_clmm::required_accounts(p)?;
+                let arrays = crate::raydium_clmm::tick_array_ids(p, &required);
+                let a = required
+                    .iter()
                     .map(|k| {
-                        let decoded = crate::raydium::RpcAccount::decode(&values[&k])?;
-                        Ok((k, decoded))
+                        let value = &values[k];
+                        let absent = arrays.contains(k) && value["lamports"].as_u64() == Some(0);
+                        let decoded = crate::raydium_clmm::decode_rpc_account(value, absent)?;
+                        Ok((k.clone(), decoded))
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 crate::raydium_clmm::decode_raydium_clmm(ch, p, &a, bank.bank.slot)?

@@ -502,6 +502,10 @@ pub(super) fn verify_leg_bank(
         {
             return Err(bad());
         }
+        if a.recent_epoch == 0 && a.ticks.is_empty() && matches!(bank.get(&a.address), Some(None)) {
+            // The checked bitmap excludes this inactive PDA from swap_arrays.
+            continue;
+        }
         let observed = owned(bank, &a.address, r::PROGRAM_ID, 10240)?;
         raw(
             bank,

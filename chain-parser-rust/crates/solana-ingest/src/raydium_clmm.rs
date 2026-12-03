@@ -18,6 +18,7 @@ pub const PROGRAM_ID: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
 pub const PROGRAM_DATA: &str = "HzD2cCXXT3UQNjMMY6kDv9w6gZ9qquSdfoGXrLL3LXx";
 const UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 const SYSVAR_OWNER: &str = "Sysvar1111111111111111111111111111111111111";
+const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
 const NATIVE_MINT: &str = "So11111111111111111111111111111111111111112";
 const POOL_LEN: usize = 1544;
 const CONFIG_LEN: usize = 117;
@@ -133,6 +134,23 @@ pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
         }
     }
     Ok(ids)
+}
+
+pub(crate) fn tick_array_ids<'a>(p: &PoolConfig, ids: &'a [String]) -> &'a [String] {
+    let count = p.raydium_clmm.as_ref().map_or(0, |config| config.tick_array_starts.len());
+    &ids[11..11 + count]
+}
+
+pub(crate) fn decode_rpc_account(value: &serde_json::Value, absent: bool) -> Result<RpcAccount> {
+    if absent {
+        return Ok(RpcAccount {
+            owner: SYSTEM_PROGRAM.into(),
+            data: Vec::new(),
+            executable: false,
+            lamports: 0,
+        });
+    }
+    RpcAccount::decode(value)
 }
 
 pub(crate) fn refreshed_tick_window(
@@ -564,6 +582,22 @@ fn decode_array(
     rewards: bool,
     limit_orders: bool,
 ) -> Result<RaydiumCLMMArray> {
+    if accounts.get(address).is_some_and(|account| {
+        account.owner == SYSTEM_PROGRAM
+            && account.lamports == 0
+            && !account.executable
+            && account.data.is_empty()
+    }) {
+        if active {
+            return Err(err("RAYCLMM_BITMAP_PROOF"));
+        }
+        return Ok(RaydiumCLMMArray {
+            address: address.into(),
+            start_tick_index: start,
+            recent_epoch: 0,
+            ticks: Vec::new(),
+        });
+    }
     let d = owned_data(accounts, address, PROGRAM_ID, ARRAY_LEN)?;
     discriminator(d, [192, 155, 85, 205, 49, 249, 129, 42])?;
     if key_at(d, 8) != pool
