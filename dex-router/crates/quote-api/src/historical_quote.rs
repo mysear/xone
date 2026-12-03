@@ -170,6 +170,7 @@ pub fn replay_with_authority(
             &cancelled,
             deadline,
         )?;
+        value["quality"]["quoteTimeoutMs"] = config.config.api.quote_timeout_ms.into();
         let result = value.as_object_mut().ok_or_else(bad)?;
         for key in [
             "snapshotRef",
@@ -182,6 +183,9 @@ pub fn replay_with_authority(
         }
         if let Some(context) = context {
             route_replays.push(route_replay(&view, context, &value)?);
+        }
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
         }
         estimates.push(value);
     }
