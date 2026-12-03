@@ -2,6 +2,69 @@ use xone_domain::*;
 use xone_execution_plan::*;
 use xone_optimizer::*;
 use xone_routing::*;
+
+#[test]
+fn singleton_exact_out_commits_the_signed_delta_limit() {
+    use xone_optimizer::exact_out::ExactOutAllocation;
+    use xone_routing::exact_out::ExactOutPathQuote;
+
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let address = |n: u8| format!("0x{n:040x}");
+    let context = Context {
+        chain_key: snapshot.reference.block.chain_key.clone(),
+        caller: address(1),
+        recipient: address(2),
+        sell_token: address(3),
+        buy_token: address(4),
+        slippage_bps: 100,
+        deadline_ms: 2000,
+    };
+    let cap = Amount::checked((i128::MAX as u128).into()).unwrap();
+    let budget = Amount::checked(u128::MAX.into()).unwrap();
+    let output: Amount = "1".parse().unwrap();
+    let manager = address(5);
+    for protocol in [
+        "uniswap-v4-advanced",
+        v4_single::INFINITY_CL,
+        v4_single::INFINITY_BIN,
+    ] {
+        let allocation = ExactOutAllocation {
+            required_input: cap.clone(),
+            target_output: output.clone(),
+            gross_buy_amount: None,
+            input_budget: budget.clone(),
+            unused_input_budget: Amount::checked(&budget.0 - &cap.0).unwrap(),
+            routes: vec![ExactOutPathQuote {
+                tokens: vec![context.sell_token.clone(), context.buy_token.clone()],
+                edges: vec![Edge {
+                    pool_id: format!("{manager}/0x{:064x}", 1),
+                    protocol: protocol.into(),
+                    to: context.buy_token.clone(),
+                    from_token: None,
+                    zero_for_one: true,
+                    orca_two_hop: false,
+                }],
+                amounts: vec![cap.clone(), output.clone()],
+                amount_in: cap.clone(),
+                amount_out: output.clone(),
+                target_output: None,
+                intermediate_surplus: Default::default(),
+                factory: manager.clone(),
+            }],
+        };
+        let plan = xone_execution_plan::exact_out::build(
+            &context,
+            &allocation,
+            &snapshot.reference,
+            "policy",
+        )
+        .unwrap();
+        assert_eq!(plan.max_sell_amount, cap);
+        xone_execution_plan::exact_out::verify(&plan).unwrap();
+    }
+}
+
 #[test]
 fn economic_hash_includes_recipient_and_slippage() {
     let s: Snapshot =

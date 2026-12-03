@@ -26,6 +26,7 @@ pub struct BoundV4Swap {
 
 pub const INFINITY_CL: &str = "pancake-infinity-cl-advanced";
 pub const INFINITY_BIN: &str = "pancake-infinity-bin";
+pub(crate) const MAX_EXECUTION_AMOUNT: u128 = i128::MAX as u128;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundInfinityVault {
@@ -79,12 +80,6 @@ pub fn bind_exact_out(
     {
         return Err(err("V4_SINGLE_ALLOCATION"));
     }
-    // The executor and PoolManager return signed 128-bit deltas.
-    let execution_max = Amount::checked((i128::MAX as u128).into())?;
-    let input_limit = plan.max_sell_amount.clone().min(execution_max);
-    if plan.allocation.required_input > input_limit {
-        return Err(err("V4_SINGLE_AMOUNT_RANGE"));
-    }
     bind(
         &plan.context,
         &plan.snapshot,
@@ -93,7 +88,7 @@ pub fn bind_exact_out(
         &route.edges,
         executor,
         true,
-        &input_limit,
+        &plan.max_sell_amount,
         &plan.allocation.target_output,
     )
 }

@@ -461,11 +461,27 @@ pub fn build(
     }
     // Round upward, then cap by the user's hard budget. Wide intermediate math
     // permits an input close to uint256::MAX without overflowing before the cap.
-    let maximum = maximum_input(
+    let mut maximum = maximum_input(
         &allocation.required_input,
         &allocation.input_budget,
         context.slippage_bps,
     )?;
+    if let [route] = allocation.routes.as_slice() {
+        if let [edge] = route.edges.as_slice() {
+            if matches!(
+                edge.protocol.as_str(),
+                "uniswap-v4-advanced" | crate::v4_single::INFINITY_CL | crate::v4_single::INFINITY_BIN
+            ) {
+                // The executor and the pool manager settle signed 128-bit deltas.
+                // Commit the executable cap before publishing the quote.
+                let cap = Amount::checked(crate::v4_single::MAX_EXECUTION_AMOUNT.into())?;
+                if allocation.required_input > cap || allocation.target_output > cap {
+                    return Err(err("V4_SINGLE_AMOUNT_RANGE"));
+                }
+                maximum = maximum.min(cap);
+            }
+        }
+    }
     let minimum = allocation.target_output.clone();
     let commitment = hash(&serde_json::json!({"engine": ENGINE, "context": context,
         "snapshot": snapshot, "allocation": allocation, "min_buy_amount": minimum,
