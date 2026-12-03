@@ -2285,7 +2285,11 @@ impl PublicSource {
             .saturating_mul(2);
         let minimum_tail_wait = deadline.duration_since(start) / 4;
         let mut produced = Vec::with_capacity(slots.len());
-        let mut last_height = None;
+        // The listing has confirmed the hinted first slot. Seed the height
+        // check from its durable boundary even if the fresh RPC omits it.
+        let mut last_height = hint
+            .and_then(|(edge, _, _)| edge.successor_height)
+            .map(|height| (0, height));
         let mut block_evidence = Vec::with_capacity(2 * slots.len());
         let mut retained_bytes = opening.iter_mut().try_fold(0usize, |len, receipt| {
             receipt.encoded_len().map(|size| len + size + 1)
