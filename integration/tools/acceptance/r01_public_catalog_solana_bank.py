@@ -422,6 +422,82 @@ def archive_signature_params(slot, transaction_metadata=False):
                    'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
 
 
+def rpc_transaction_projection_sha256(signed, meta):
+    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V1\0')
+    label = 'historical-bank-witness-transaction-projection'
+
+    def integer(value):
+        require(type(value) is int and 0 <= value < (1 << 64), label)
+        checksum.update(value.to_bytes(8, 'little'))
+
+    def framed(data):
+        integer(len(data))
+        checksum.update(data)
+
+    def addresses(values, width):
+        require(isinstance(values, list), label)
+        integer(len(values))
+        for value in values:
+            require(isinstance(value, str), label)
+            raw = b58decode(value)
+            require(len(raw) == width, label)
+            framed(raw)
+
+    def indexes(values):
+        require(isinstance(values, list)
+                and all(type(index) is int and 0 <= index < 256 for index in values), label)
+        framed(bytes(values))
+
+    def instructions(values):
+        require(isinstance(values, list), label)
+        integer(len(values))
+        for instruction in values:
+            require(isinstance(instruction, dict), label)
+            integer(instruction.get('programIdIndex'))
+            accounts, data = instruction.get('accounts'), instruction.get('data')
+            require(isinstance(data, str), label)
+            indexes(accounts)
+            framed(b58decode(data) if data else b'')
+
+    message = signed['message']
+    loaded = meta.get('loadedAddresses')
+    if loaded is None:
+        loaded = {}
+    require(isinstance(loaded, dict), label)
+    addresses(signed['signatures'], 64)
+    addresses(message.get('accountKeys'), 32)
+    addresses(loaded.get('writable', []), 32)
+    addresses(loaded.get('readonly', []), 32)
+    blockhash = message.get('recentBlockhash')
+    require(isinstance(blockhash, str), label)
+    recent = b58decode(blockhash)
+    require(len(recent) == 32, label)
+    framed(recent)
+    header = message.get('header')
+    require(isinstance(header, dict), label)
+    for field in ('numRequiredSignatures', 'numReadonlySignedAccounts', 'numReadonlyUnsignedAccounts'):
+        integer(header.get(field))
+    lookups = message.get('addressTableLookups')
+    if lookups is None:
+        lookups = []
+    require(isinstance(lookups, list), label)
+    integer(len(lookups))
+    for lookup in lookups:
+        require(isinstance(lookup, dict) and isinstance(lookup.get('accountKey'), str), label)
+        table = b58decode(lookup['accountKey'])
+        require(len(table) == 32, label)
+        framed(table)
+        indexes(lookup.get('writableIndexes'))
+        indexes(lookup.get('readonlyIndexes'))
+    instructions(message['instructions'])
+    inner = meta.get('innerInstructions') or []
+    integer(len(inner))
+    for group in inner:
+        integer(group.get('index'))
+        instructions(group['instructions'])
+    return checksum.hexdigest()
+
+
 def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis_record, block_record,
                                  *, transaction_metadata=False):
     require(report.get('scope') == 'offline-native-wal-segment' and report.get('evidence_only') is True
@@ -470,6 +546,8 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                     and archived.get('instruction_count') == len(message['instructions'])
                     and archived.get('inner_instruction_count') == sum(len(group['instructions']) for group in inner),
                     'historical-bank-witness-instruction-count')
+            require(archived.get('projection_sha256') == rpc_transaction_projection_sha256(signed, meta),
+                    'historical-bank-witness-transaction-projection')
             units = meta.get('computeUnitsConsumed')
             require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)
                     and type(meta.get('fee')) is int and meta['fee'] >= 0

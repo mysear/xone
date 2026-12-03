@@ -2165,6 +2165,67 @@ fn project_transaction_instructions(
     Ok((instructions, inner))
 }
 
+/// Hash the portion of the archived transaction that a finalized JSON RPC
+/// witness can reconstruct without depending on the transport protobuf.
+pub(crate) fn transaction_projection_sha256(
+    update: &TransactionUpdate,
+    limits: StreamLimits,
+) -> Result<String> {
+    let tx = fields(&update.transaction, limits)?;
+    let message = fields(tx.bytes(2)?, limits)?;
+    let status = fields(&update.meta, limits)?;
+    let mut digest = Sha256::new();
+    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V1\0");
+    for (owner, field) in [(&tx, 1), (&message, 2), (&status, 12), (&status, 13)] {
+        let values = owner.repeated(field);
+        digest.update((owner.repeated(field).count() as u64).to_le_bytes());
+        for value in values {
+            hash_projection_bytes(&mut digest, value?);
+        }
+    }
+    hash_projection_bytes(&mut digest, message.bytes(3)?);
+    let header = fields(message.bytes(1)?, limits)?;
+    for field in [1, 2, 3] {
+        digest.update(header.number(field)?.to_le_bytes());
+    }
+    digest.update((message.repeated(6).count() as u64).to_le_bytes());
+    for lookup in message.repeated(6) {
+        let lookup = fields(lookup?, limits)?;
+        hash_projection_bytes(&mut digest, lookup.bytes(1)?);
+        hash_projection_bytes(&mut digest, lookup.optional_bytes(2)?.unwrap_or_default());
+        hash_projection_bytes(&mut digest, lookup.optional_bytes(3)?.unwrap_or_default());
+    }
+    hash_projection_instructions(&mut digest, &message, 4, limits)?;
+    digest.update((status.repeated(5).count() as u64).to_le_bytes());
+    for group in status.repeated(5) {
+        let group = fields(group?, limits)?;
+        digest.update(group.number(1)?.to_le_bytes());
+        hash_projection_instructions(&mut digest, &group, 2, limits)?;
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+fn hash_projection_bytes(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_le_bytes());
+    digest.update(bytes);
+}
+
+fn hash_projection_instructions(
+    digest: &mut Sha256,
+    owner: &Fields<'_>,
+    field: u32,
+    limits: StreamLimits,
+) -> Result<()> {
+    digest.update((owner.repeated(field).count() as u64).to_le_bytes());
+    for instruction in owner.repeated(field) {
+        let instruction = fields(instruction?, limits)?;
+        digest.update(instruction.number(1)?.to_le_bytes());
+        hash_projection_bytes(digest, instruction.optional_bytes(2)?.unwrap_or_default());
+        hash_projection_bytes(digest, instruction.optional_bytes(3)?.unwrap_or_default());
+    }
+    Ok(())
+}
+
 fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let f = fields(raw, limits)?;
     f.allowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;

@@ -132,6 +132,7 @@ struct ArchivedTransaction {
     inner_instruction_count: u64,
     transaction_sha256: String,
     metadata_sha256: String,
+    projection_sha256: String,
 }
 
 #[derive(Serialize)]
@@ -156,6 +157,7 @@ fn materialize_bank(
     bank: &CommittedBank,
     proof: &PendingBank,
     record: &CapturedFrame,
+    limits: StreamLimits,
 ) -> Result<ArchivedBankEvidence> {
     let snapshot = crate::rpc::snapshot_from_archived_bank(chain, bank, proof.timestamp_ms)?;
     let accounts = bank
@@ -180,7 +182,7 @@ fn materialize_bank(
     let transactions = bank
         .transactions
         .iter()
-        .map(|(&index, transaction)| ArchivedTransaction {
+        .map(|(&index, transaction)| Ok(ArchivedTransaction {
             index,
             signature: bs58::encode(transaction.signature).into_string(),
             failed: transaction.failed,
@@ -190,8 +192,9 @@ fn materialize_bank(
             inner_instruction_count: transaction.inner_instruction_count,
             transaction_sha256: hex::encode(Sha256::digest(&transaction.transaction)),
             metadata_sha256: hex::encode(Sha256::digest(&transaction.meta)),
-        })
-        .collect();
+            projection_sha256: crate::stream::transaction_projection_sha256(transaction, limits)?,
+        }))
+        .collect::<Result<Vec<_>>>()?;
     Ok(ArchivedBankEvidence {
         bank: bank.bank.clone(),
         block: snapshot.reference.block,
@@ -322,7 +325,7 @@ impl Replay<'_> {
                 let chain = archived_chain(catalog, self.chain, &proof.pool_ids)?;
                 self.selected_bank = Some((
                     catalog_identity.clone(),
-                    materialize_bank(&chain, &bank, &proof, &record)?,
+                    materialize_bank(&chain, &bank, &proof, &record, self.limits)?,
                 ));
             }
             self.remaining

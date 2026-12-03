@@ -694,8 +694,9 @@ Use `verify-native-archive --live-quotes live-router-quotes.json
 --live-router-config live-router/config-test.yaml` with the recorded segment,
 slot, blockhash and quote replay arguments to repeat the comparison.
 `--witness-transaction-metadata` requests a bounded full finalized block from
-the witness RPC and compares status, fees, compute units and instruction counts
-for every archived transaction. The launch-chain batch enables this comparison.
+the witness RPC and compares status, fees, compute units, instruction counts,
+and a digest of the transaction message and ordered instructions for every
+archived transaction. The launch-chain batch enables this comparison.
 
 ```sh
 python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \
