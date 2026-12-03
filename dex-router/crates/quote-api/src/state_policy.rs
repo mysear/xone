@@ -55,11 +55,23 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
     let quality = &response["quality"];
     quality["candidateSearch"]["refinementDeadlineHit"] != true
         && quality["allocationSearch"]["refinementDeadlineHit"] != true
+        && quality["optionalEvidenceDeadlineHit"] != true
         && quality["costRanking"]["simulationDeadlineHit"] != true
         && quality["costRanking"]["quoteCachePolicy"] != "RESIMULATE_MESSAGE_AT_CURRENT_BANK"
         && quality["costRanking"]["simulationRetryable"] != true
         && quality["costRanking"]["sharedSimulationDeadlineHit"] != true
         && quality["costRanking"]["sharedSimulationRetryable"] != true
+}
+
+#[test]
+fn quote_cache_skips_results_with_timed_out_optional_evidence() {
+    assert!(can_reuse_quote(&json!({"quality": {}})));
+    assert!(can_reuse_quote(&json!({
+        "quality": {"optionalEvidenceDeadlineHit": false}
+    })));
+    assert!(!can_reuse_quote(&json!({
+        "quality": {"optionalEvidenceDeadlineHit": true}
+    })));
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

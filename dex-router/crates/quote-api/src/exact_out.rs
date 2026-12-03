@@ -392,6 +392,7 @@ impl Api {
                     )?;
                     (shared_suffix, shared_prefix, shared_dag)
                 };
+                let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }
@@ -405,6 +406,7 @@ impl Api {
                     shared_suffix,
                     shared_prefix,
                     shared_dag,
+                    optional_evidence_deadline_hit,
                 ))
             };
             if let Some(limit) = traversal_limit {
@@ -426,6 +428,7 @@ impl Api {
                 shared_suffix,
                 shared_prefix,
                 shared_dag,
+                optional_evidence_deadline_hit,
             ),
             traversal_usage,
         ) = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
@@ -518,6 +521,7 @@ impl Api {
                     "budgetExhausted": optimized.budget_exhausted},
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
+        quality["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         quality["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         if let Some(usage) = traversal_usage {
             super::publish_traversal_budget(&mut quality, usage);
