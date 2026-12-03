@@ -778,6 +778,7 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
         if 'estimate_request_binding_version' in result:
             require(result['estimate_request_binding_version'] == 1
                     and estimate.get('requestSha256') == canonical_json_digest(request)
+                    and estimate.get('searchPolicyHash', policy) == policy
                     and all(estimate.get(token) == request.get(token) for token in ('sellToken', 'buyToken')),
                     'historical-router-replay-request-row-binding')
         require((estimate.get('quality') or {}).get('historicalSettlement') == route_authority,
@@ -1490,6 +1491,7 @@ def compare_live_archived_quotes(observation, offline):
         require(live.get('snapshotRef') == observation['snapshot_ref']
                 and live.get('estimateOnly') is True
                 and live.get('searchPolicyHash') == offline['search_policy_hash']
+                and estimate.get('searchPolicyHash', offline['search_policy_hash']) == offline['search_policy_hash']
                 and live['kind'] == estimate['kind'], 'native-capture-live-offline-policy-binding')
         fields = ('consumedIn', 'refund', 'grossBuyAmount') if live['kind'] == 'EXACT_IN' else (
             'requiredSellAmount', 'buyAmount', 'grossBuyAmount', 'outputSurplus')
