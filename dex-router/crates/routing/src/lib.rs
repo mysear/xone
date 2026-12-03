@@ -977,19 +977,19 @@ fn search_candidates_inner(
                 break;
             }
             expansions += 1;
-            if let Some(limit) = execution.max_pools_per_hop {
-                if !hop_pools.contains(e.pool_id.as_str()) && hop_pools.len() >= limit {
-                    pool_limit_hit = true;
-                    continue;
-                }
-                hop_pools.insert(e.pool_id.as_str());
-            }
             let pool = base.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
             if exact_in_input_token(pool, e)? != source.as_str() {
                 return Err(err("EXACT_IN_GRAPH_TOKEN_BINDING"));
             }
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
+            }
+            if let Some(limit) = execution.max_pools_per_hop {
+                if !hop_pools.contains(e.pool_id.as_str()) && hop_pools.len() >= limit {
+                    pool_limit_hit = true;
+                    continue;
+                }
+                hop_pools.insert(e.pool_id.as_str());
             }
             let mut next = edges.clone();
             next.push(e.clone());
