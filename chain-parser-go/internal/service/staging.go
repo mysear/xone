@@ -137,6 +137,10 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				next.Reference.Block = data.Block
 				next.Reference.JournalSeq++
 				next.Pools = data.Pools
+				// A validated block can wait for earlier blocks in this window.
+				if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+					return e
+				}
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
 					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{{Block: data.Block, Swaps: data.Swaps}}, nil)}
 				if s.rawMaintenance != nil {
