@@ -231,15 +231,13 @@ impl Parser {
             if *stop.borrow() {
                 break;
             }
-            // A rejected replay request falls back to HEAD_FIRST on the next
-            // connection. Source write versions never cross session boundaries.
-            try_replay = was_live
-                && !result.as_ref().is_err_and(|error| {
-                    matches!(
-                        error.0.as_str(),
-                        "STREAM_SCOPE_CHANGED" | "STREAM_ADMITTED_CATALOG_CHANGED"
-                    )
-                });
+            // A rotation retry can complete before any subscription is opened.
+            // Preserve a pending replay attempt until the source actually receives it.
+            try_replay = match result.as_ref().err().map(|error| error.0.as_str()) {
+                Some("STREAM_WAL_SEGMENT_ROTATED") => try_replay || was_live,
+                Some("STREAM_SCOPE_CHANGED" | "STREAM_ADMITTED_CATALOG_CHANGED") => false,
+                _ => was_live,
+            };
             tokio::select! { _=stop.changed()=>{}, _=tokio::time::sleep(Duration::from_millis(cfg.reconnect_delay_ms))=>{} }
         }
         self.stream_update(&chain.key, |s| s.phase = "STOPPED".into());
