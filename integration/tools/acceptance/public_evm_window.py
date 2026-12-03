@@ -516,6 +516,8 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
                         with_fee * reserve_out // (reserve_in * scale + with_fee))
             require(quote['consumedIn'] == str(amount) and quote['grossBuyAmount'] == str(expected)
                     and quote['refund'] == '0', 'PUBLIC_WINDOW_QUOTE_AMOUNT')
+            require(route['amount_in'] == str(amount) and route['amount_out'] == str(expected),
+                    'PUBLIC_WINDOW_QUOTE_ROUTE_AMOUNT')
         else:
             amount = int(request['buyAmount'])
             if quoter_amounts is None:
@@ -525,6 +527,14 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
                 expected = quoter_amounts[index]
             require(quote['buyAmount'] == str(amount) and quote['requiredSellAmount'] == str(expected)
                     and quote['grossBuyAmount'] == str(amount), 'PUBLIC_WINDOW_QUOTE_AMOUNT')
+            maximum = int(request['maxSellAmount'])
+            require(expected <= maximum and route['amount_in'] == str(expected)
+                    and route['amount_out'] == str(amount), 'PUBLIC_WINDOW_QUOTE_ROUTE_AMOUNT')
+            if 'inputBudget' in quote:
+                require(quote['inputBudget'] == request['maxSellAmount']
+                        and quote['maxSellAmount'] == request['maxSellAmount']
+                        and quote['unusedInputBudget'] == str(maximum - expected)
+                        and quote['refund'] == '0', 'PUBLIC_WINDOW_QUOTE_INPUT_BUDGET')
 
 
 def v3_quote_amounts(target, block, read, *, bind_pool=False, pin_hash=False):
