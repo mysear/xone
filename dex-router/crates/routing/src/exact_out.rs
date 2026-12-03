@@ -945,7 +945,7 @@ fn search_candidates_inner(
             .get(&token)
             .into_iter()
             .flat_map(|edges| edges.iter());
-        let terminal = neighbors.clone().filter(|(from, _)| from == sell);
+        let terminal = graph.edges_between_entries(sell, &token).iter();
         let continuation_limit = if edges.len() + 1 < budget.max_hops {
             usize::MAX
         } else {

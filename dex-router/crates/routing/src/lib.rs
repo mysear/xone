@@ -165,13 +165,19 @@ impl Graph {
 
     /// Direct edges from one token to another in the graph's pool order.
     pub fn edges_between(&self, from: &str, to: &str) -> impl Iterator<Item = &Edge> {
+        self.edges_between_entries(from, to)
+            .iter()
+            .map(|(_, edge)| edge)
+    }
+
+    fn edges_between_entries(&self, from: &str, to: &str) -> &[(String, Edge)] {
         let incoming = self
             .incoming
             .get(to)
             .map_or(&[][..], |edges| edges.as_slice());
         let start = incoming.partition_point(|(source, _)| source.as_str() < from);
         let end = incoming.partition_point(|(source, _)| source.as_str() <= from);
-        incoming[start..end].iter().map(|(_, edge)| edge)
+        &incoming[start..end]
     }
 
     /// Incoming edges ordered by source token, then pool order.
@@ -1332,7 +1338,7 @@ fn search_candidates_inner(
             .get(source)
             .into_iter()
             .flat_map(|edges| edges.iter());
-        let terminal = neighbors.clone().filter(|edge| edge.to == buy);
+        let terminal = graph.edges_between(source, buy);
         let continuation_limit = if edges.len() + 1 < budget.max_hops {
             usize::MAX
         } else {
