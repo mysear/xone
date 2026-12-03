@@ -505,6 +505,8 @@ fn replay_exact_out(
         && singleton_family(&edges[0].protocol).is_some_and(|family| {
             edges.iter().all(|edge| singleton_family(&edge.protocol) == Some(family))
         });
+    let meteora_estimate = funds.is_none()
+        && edges.iter().all(|edge| xone_domain::meteora::supports_profile(&edge.protocol));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -551,15 +553,10 @@ fn replay_exact_out(
                     pool.protocol.as_str(),
                     xone_domain::pancake_bsc_lm::PROFILE | xone_domain::pancake_lm::PROFILE
                 )
+            || (xone_domain::meteora::supports_profile(&pool.protocol) && !meteora_estimate)
             || matches!(
                 pool.protocol.as_str(),
-                xone_domain::meteora::PROFILE
-                    | xone_domain::meteora_token2022::PROFILE
-                    | xone_domain::meteora::REWARDS_PROFILE
-                    | xone_domain::meteora::BITMAP_PROFILE
-                    | xone_domain::meteora::ORDERS_PROFILE
-                    | xone_domain::meteora::ONLY_Y_PROFILE
-                    | xone_domain::pump::PROFILE
+                xone_domain::pump::PROFILE
                     | xone_domain::pump::MIGRATION_PROFILE
                     | xone_domain::pump_amm::PROFILE
                     | xone_domain::pump_amm::BOOST_PROFILE

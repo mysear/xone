@@ -601,6 +601,13 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
             let d = m.pair()?;
             mutable.extend([key(&d, 152), key(&d, 184), key(&d, 552)]);
             mutable.extend(m.bin_arrays.iter().map(|a| a.address.clone()));
+            if p.protocol == REWARDS_PROFILE {
+                for offset in [264, 408] {
+                    if d[offset..offset + 32].iter().any(|byte| *byte != 0) {
+                        mutable.push(key(&d, offset + 32));
+                    }
+                }
+            }
             let identity = (&m.token_program_code_sha256, m.deployed_slot);
             if token_identity.is_some_and(|old| old != identity) {
                 return Err(err("METEORA_SHARED_PROGRAM_VERSION"));
