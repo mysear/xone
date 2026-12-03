@@ -235,6 +235,7 @@ struct PathRates {
 enum Coverage {
     Retained,
     Graph,
+    Proposals,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -265,7 +266,7 @@ pub(super) fn reserve_split_proposals<'a>(
         &index.by_id,
         paths,
         matches!(quantity, Quantity::Output),
-        Coverage::Retained,
+        Coverage::Proposals,
         None,
     ) else {
         return Vec::new();
@@ -376,7 +377,7 @@ fn evaluate_index<'a>(
             "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
         }
         Coverage::Graph => "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH",
-        Coverage::Retained => match scope {
+        Coverage::Retained | Coverage::Proposals => match scope {
             Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
             Scope::WithReserveV2 => {
                 "RETAINED_SUPPORTED_UNISWAP_V2_AND_SUSHISWAP_V2_PATHS_AT_SNAPSHOT"
@@ -486,15 +487,22 @@ fn max_path_rate<'a>(
                 return None;
             }
             if effective_input_reserve.is_some() {
-                if matches!(*edge_scope, Scope::WithReserveV2 | Scope::WithPancakeV2) {
+                if matches!(*edge_scope, Scope::WithReserveV2 | Scope::WithPancakeV2)
+                    || (matches!(coverage, Coverage::Proposals)
+                        && *edge_scope == Scope::StandardUniswapV2)
+                {
                     // Coalescing same-direction fills at the starting reserves
                     // can only improve output: sequential fills keep fees in
                     // the input reserve and intermediate integer rounding
                     // reduces amounts passed to later hops.
                     // Composition of A*x/(B+C*x) with this hop gives
                     // (numerator*A)*x/(denominator*B+(denominator*C+fee_factor*A)*x).
-                    curvature = &*denominator * &curvature
-                        + &output_rate * (pool.fee_denominator - pool.fee_numerator);
+                    let fee_factor = if *edge_scope == Scope::StandardUniswapV2 {
+                        997
+                    } else {
+                        pool.fee_denominator - pool.fee_numerator
+                    };
+                    curvature = &*denominator * &curvature + &output_rate * fee_factor;
                 } else {
                     effective_input_reserve = None;
                     curves.clear();

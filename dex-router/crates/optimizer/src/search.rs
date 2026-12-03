@@ -154,6 +154,7 @@ pub(super) fn off_grid_proposals<'a>(
     }
     // A concentrated or shared-pool candidate must not disable off-grid
     // proposals for the independent reserve paths in the same search result.
+    let by_id: BTreeMap<_, _> = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
     let mut used_pools = BTreeSet::new();
     let selected = paths
         .enumerate()
@@ -161,7 +162,18 @@ pub(super) fn off_grid_proposals<'a>(
             let mut physical = BTreeSet::new();
             if edges.is_empty()
                 || !edges.iter().all(|edge| {
-                    matches!(edge.protocol.as_str(), "uniswap-v2" | "sushiswap-v2" | "pancake-v2")
+                    let reserve_curve = match edge.protocol.as_str() {
+                        "uniswap-v2" | "sushiswap-v2" | "pancake-v2" => true,
+                        xone_domain::v2_swap::PROFILE => by_id
+                            .get(edge.pool_id.as_str())
+                            .and_then(|pool| {
+                                let swap = pool.v2.as_ref()?.swap.as_ref()?;
+                                Some(swap.raw_balance0 == pool.reserve0 && swap.raw_balance1 == pool.reserve1)
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    reserve_curve
                         && !used_pools.contains(edge.pool_id.as_str())
                         && physical.insert(edge.pool_id.as_str())
                 })
