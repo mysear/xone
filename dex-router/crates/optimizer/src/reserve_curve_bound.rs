@@ -93,6 +93,18 @@ fn bracket_slopes(
     Some((denominator, [lower, upper]))
 }
 
+fn best_linear(curves: &[Curve]) -> Option<(usize, &Curve)> {
+    curves
+        .iter()
+        .enumerate()
+        .filter(|(_, curve)| curve.curvature.is_zero())
+        .max_by(|(i, a), (j, b)| {
+            (&a.output * &b.input)
+                .cmp(&(&b.output * &a.input))
+                .then_with(|| j.cmp(i))
+        })
+}
+
 fn envelopes(
     curves: &[Curve],
     max_rate: (&BigUint, &BigUint),
@@ -110,10 +122,7 @@ fn envelopes(
     };
     // A linear path contributes zero intercept only when the envelope's
     // slope is at least that path's rate.
-    let linear_floor = curves
-        .iter()
-        .filter(|curve| curve.curvature.is_zero())
-        .max_by(|a, b| (&a.output * &b.input).cmp(&(&b.output * &a.input)));
+    let linear_floor = best_linear(curves).map(|(_, curve)| curve);
     slopes
         .into_iter()
         .filter(|&slope| slope > 0)
@@ -149,7 +158,7 @@ pub(super) fn split_proposals(
 ) -> Vec<Vec<(usize, BigUint)>> {
     if !(2..=MAX_CURVES).contains(&curves.len())
         || max_splits < 2
-        || curves.iter().any(|curve| curve.curvature.is_zero())
+        || curves.iter().all(|curve| curve.curvature.is_zero())
     {
         return Vec::new();
     }
@@ -159,19 +168,31 @@ pub(super) fn split_proposals(
         return Vec::new();
     };
     let mut proposals = Vec::new();
-    for slope in slopes.into_iter().filter(|&slope| slope > 0) {
+    let curved_slopes = slopes
+        .into_iter()
+        .filter(|&slope| slope > 0)
+        .map(|slope| (max_rate.0 * slope, denominator.clone(), None));
+    let linear_floor = best_linear(curves)
+        .map(|(index, curve)| (curve.output.clone(), curve.input.clone(), Some(index)));
+    for (numerator, denominator, linear_index) in linear_floor.into_iter().chain(curved_slopes) {
         if !can_continue() {
             break;
         }
-        let numerator = max_rate.0 * slope;
         let mut weights = curves
             .iter()
-            .map(|curve| quantity.at_slope(curve, &numerator, &denominator))
             .enumerate()
+            .filter(|(_, curve)| !curve.curvature.is_zero())
+            .map(|(index, curve)| (index, quantity.at_slope(curve, &numerator, &denominator)))
             .filter(|(_, weight)| !weight.is_zero())
             .collect::<Vec<_>>();
         weights.sort_by(|(i, a), (j, b)| b.cmp(a).then_with(|| i.cmp(j)));
-        weights.truncate(max_splits);
+        weights.truncate(max_splits - usize::from(linear_index.is_some()));
+        if let Some(index) = linear_index {
+            let curved_total = weights.iter().map(|(_, weight)| weight).sum::<BigUint>();
+            if curved_total < *amount {
+                weights.push((index, amount - curved_total));
+            }
+        }
         if weights.len() < 2 {
             continue;
         }
@@ -257,4 +278,36 @@ pub(super) fn input_lower(
         )
     })
     .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_split_assigns_the_remainder_at_the_best_linear_rate() {
+        let curves = [
+            Curve {
+                output: 200u32.into(),
+                input: 100u32.into(),
+                curvature: 1u32.into(),
+            },
+            Curve {
+                output: 1u32.into(),
+                input: 2u32.into(),
+                curvature: 0u32.into(),
+            },
+        ];
+        for quantity in [Quantity::Input, Quantity::Output] {
+            let proposals = split_proposals(
+                &curves,
+                (&2u32.into(), &1u32.into()),
+                &150u32.into(),
+                quantity,
+                2,
+                || true,
+            );
+            assert!(proposals.contains(&vec![(0, 100u32.into()), (1, 50u32.into())]));
+        }
+    }
 }
