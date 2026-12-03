@@ -316,7 +316,8 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 	if e != nil {
 		return domain.BlockRef{}, nil, nil, e
 	}
-	if a.OnlineMaxAgeMS > 0 && movingHeadTag(tag) {
+	checkFreshness := a.OnlineMaxAgeMS > 0 && movingHeadTag(tag)
+	if checkFreshness {
 		if e := bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); e != nil {
 			return ref, nil, nil, e
 		}
@@ -359,6 +360,11 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 	}
 	if checkOriginAge != nil {
 		if e = checkOriginAge(); e != nil {
+			return ref, nil, nil, e
+		}
+	}
+	if checkFreshness {
+		if e = bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); e != nil {
 			return ref, nil, nil, e
 		}
 	}
