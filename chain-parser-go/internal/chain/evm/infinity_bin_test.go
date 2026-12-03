@@ -299,6 +299,8 @@ func TestBinDetachedActiveDustIsReadSeparatelyFromActualTree(t *testing.T) {
 	calls[ext+shareSlot[2:]] = "0x" + word(1000)
 	calls[getBin] = "0x" + word(1) + word(1) + word(1) + word(1000)
 	ids := []uint64{8323071, 8388351, 8388607, 8388609, 8388865, 8454145}
+	calls[singletonSelector("getNextNonEmptyBin(bytes32,bool,uint24)")+id+word(1)+word(active)] = "0x" + word(8388607)
+	calls[singletonSelector("getNextNonEmptyBin(bytes32,bool,uint24)")+id+word(0)+word(active)] = "0x" + word(8388609)
 	for i, bid := range ids {
 		left := uint64(0xffffff)
 		right := uint64(0)

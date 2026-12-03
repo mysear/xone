@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -188,6 +189,9 @@ func (a *Adapter) readInfinityBin(ctx context.Context, p config.PoolConfig, anch
 	}
 	mask := big.NewInt(0xffffff)
 	s.ActiveID = uint32(new(big.Int).And(packed, mask).Uint64())
+	if s.ActiveID == 0 || s.ActiveID == 0xffffff {
+		return fail("INFINITY_BIN_ACTIVE_ID")
+	}
 	protocol := new(big.Int).And(new(big.Int).Rsh(new(big.Int).Set(packed), 24), mask).Uint64()
 	s.ProtocolFee0 = uint32(protocol & 4095)
 	s.ProtocolFee1 = uint32(protocol >> 12)
@@ -290,42 +294,44 @@ func (a *Adapter) readInfinityBin(ctx context.Context, p config.PoolConfig, anch
 		}
 		return domain.InfinityBinEntry{ID: bid, Reserve0: domain.Amount(r0.String()), Reserve1: domain.Amount(r1.String()), TotalShares: domain.Amount(shares.String())}, nil
 	}
+	checkNeighbors := func(bid uint32, left, right int) error {
+		want := [2]uint32{0, 0xffffff}
+		if right < len(binIDs) {
+			want[0] = binIDs[right]
+		}
+		if left >= 0 {
+			want[1] = binIDs[left]
+		}
+		for direction := 1; direction >= 0; direction-- {
+			got, e := scalar(v.Manager, "getNextNonEmptyBin(bytes32,bool,uint24)", id+word(uint64(direction))+word(uint64(bid)), 24)
+			if e != nil {
+				return e
+			}
+			if got.Uint64() != uint64(want[direction]) {
+				return errors.New("INFINITY_BIN_TREE_GETTER_MISMATCH")
+			}
+		}
+		return nil
+	}
 	for i, bid := range binIDs {
 		bin, e := readBin(bid)
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		for _, left := range []bool{true, false} {
-			direction := uint64(0)
-			want := uint64(0)
-			if left {
-				direction = 1
-				want = 0xffffff
-				if i > 0 {
-					want = uint64(binIDs[i-1])
-				}
-			} else if i+1 < len(binIDs) {
-				want = uint64(binIDs[i+1])
-			}
-			got, e := scalar(v.Manager, "getNextNonEmptyBin(bytes32,bool,uint24)", id+word(direction)+word(uint64(bid)), 24)
-			if e != nil {
-				return domain.Pool{}, e
-			}
-			if got.Uint64() != want {
-				return fail("INFINITY_BIN_TREE_GETTER_MISMATCH")
-			}
+		if e := checkNeighbors(bid, i-1, i+1); e != nil {
+			return domain.Pool{}, e
 		}
 		s.Bins = append(s.Bins, bin)
 	}
 	// Native burn removes membership at the locked minimum share while leaving
 	// active ID and rounding dust. Read that first bin separately from the tree.
-	found := false
-	for _, bid := range binIDs {
-		found = found || bid == s.ActiveID
-	}
+	index, found := slices.BinarySearch(binIDs, s.ActiveID)
 	if !found {
 		bin, e := readBin(s.ActiveID)
 		if e != nil {
+			return domain.Pool{}, e
+		}
+		if e := checkNeighbors(s.ActiveID, index-1, index); e != nil {
 			return domain.Pool{}, e
 		}
 		if bin.TotalShares != "0" || bin.Reserve0 != "0" || bin.Reserve1 != "0" {
