@@ -18,10 +18,11 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::{mpsc, watch, OnceCell};
+use tokio::sync::{mpsc, watch, OnceCell, Semaphore};
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
+const HISTORY_PAGE_RPC_CONCURRENCY: usize = 4;
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
 const CLOSING_HEAD_COLLECTION_TIME: Duration = Duration::from_millis(5);
 const RESTORE_MAX_PAGES: usize = 8;
@@ -860,6 +861,7 @@ struct PublicSource {
     source: HistorySource,
     limits: HistoryLimits,
     remaining: Arc<AtomicUsize>,
+    rpc_permits: Semaphore,
 }
 
 type HeadEvidence = ([RpcReceipt; 3], u64);
@@ -1040,6 +1042,7 @@ async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
         },
         limits: HistoryLimits::default(),
         remaining: Arc::new(AtomicUsize::new(4096)),
+        rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
     };
     let (first, sibling, late) = (source(), source(), source());
     let shared = AtomicU64::default();
@@ -1096,6 +1099,7 @@ async fn service_unavailable_with_a_retry_date_defers_further_requests() {
         },
         limits: HistoryLimits::default(),
         remaining: Arc::new(AtomicUsize::new(1024)),
+        rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
     };
     assert_eq!(
         source
@@ -1135,6 +1139,11 @@ impl PublicSource {
     }
 
     async fn receipt(&self, method: &str, params: Value) -> Result<RpcReceipt> {
+        let _permit = self
+            .rpc_permits
+            .acquire()
+            .await
+            .map_err(|_| err("HISTORY_RPC_UNAVAILABLE"))?;
         if self.source.cooling(tokio::time::Instant::now()) {
             return Err(err("HISTORY_HTTP_RETRY_AFTER"));
         }
@@ -1422,7 +1431,8 @@ impl PublicSource {
             .sum::<usize>();
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
-        let mut singleton_successor = None;
+        let mut full_successor = None;
+        let mut pending_successor = None;
         let mut wave_limit = 2;
         // Read up to two slots together and retain RPC evidence in slot order.
         'waves: while produced.len() < slots.len() {
@@ -1443,23 +1453,45 @@ impl PublicSource {
                 // page. Prove it during the block read, then recheck the head.
                 let (block, successor) =
                     tokio::try_join!(first, self.successor_receipts(c, c.to, head_parent, None),)?;
-                singleton_successor = Some(successor);
+                full_successor = Some(Ok(successor));
                 Ok((block, None))
             } else {
-                tokio::try_join!(first, async {
-                    match batch.get(1) {
-                        Some(&slot) => {
-                            let read = self.block_evidence_before(slot, block_deadline).await;
-                            // Let the earlier slot finish even if the later
-                            // slot has already failed at the source.
-                            match read {
-                                Err(error) if source_read_unavailable(&error) => Ok(None),
-                                _ => read,
+                let mut reads = std::pin::pin!(async {
+                    tokio::try_join!(first, async {
+                        match batch.get(1) {
+                            Some(&slot) => {
+                                let read = self.block_evidence_before(slot, block_deadline).await;
+                                // Let the earlier slot finish even if the later
+                                // slot has already failed at the source.
+                                match read {
+                                    Err(error) if source_read_unavailable(&error) => Ok(None),
+                                    _ => read,
+                                }
                             }
+                            None => Ok(None),
                         }
-                        None => Ok(None),
+                    })
+                });
+                if batch.len() == tail.len() && head_parent > c.to {
+                    let successor = pending_successor.insert(Box::pin(self.successor_receipts(
+                        c,
+                        c.to,
+                        head_parent,
+                        None,
+                    )));
+                    tokio::select! {
+                        biased;
+                        // Start the block reads first. The successor can use
+                        // a permit as soon as one response finishes.
+                        result = &mut reads => result,
+                        proof = successor => {
+                            full_successor = Some(proof);
+                            reads.await
+                        }
                     }
-                })
+                } else {
+                    reads.await
+                }
             };
             let (first, second) = match reads {
                 Ok(receipts) => receipts,
@@ -1508,6 +1540,12 @@ impl PublicSource {
                 break;
             }
         }
+        // A shortened range needs its own successor. Cancel any full-range
+        // read before spending the remaining budget on that shorter proof.
+        if produced.len() != slots.len() {
+            drop(pending_successor.take());
+            full_successor = None;
+        }
         let mut initial_listing = Some(initial_listing);
         let mut page = HistoryPage {
             dataset: c.dataset.clone(),
@@ -1541,9 +1579,10 @@ impl PublicSource {
                     }
                     evidence
                 } else {
-                    let successor = match singleton_successor.take() {
-                        Some(proof) => proof,
-                        None => {
+                    let successor = match (full_successor.take(), pending_successor.take()) {
+                        (Some(proof), _) => proof?,
+                        (None, Some(read)) => read.await?,
+                        (None, None) => {
                             self.successor_receipts(c, page.to, head_parent, None)
                                 .await?
                         }
@@ -1621,6 +1660,7 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
             ..HistoryLimits::default()
         },
         remaining: Arc::new(AtomicUsize::new(1024)),
+        rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
     };
     let [full, signatures] = source.block_receipts(123).await.unwrap();
     assert_eq!(full.response, signatures.response);
@@ -2172,6 +2212,7 @@ impl HistoryRuntime {
                 source: source.clone(),
                 limits: self.limits.clone(),
                 remaining: remaining.clone(),
+                rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
             };
             match tokio::time::timeout_at(end, read(reader, end)).await {
                 Ok(Ok(result)) => return Ok(result),

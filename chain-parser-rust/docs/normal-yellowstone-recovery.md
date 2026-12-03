@@ -84,9 +84,11 @@ authority still depend on the configured source.
 
 The initial slot enumeration shares the opening head round. Its result is
 held until genesis, finalized height, and the pinned header all pass. The
-worker then reads the listed transactions and uses the retained range to
-select the successor. The closing head round follows collection of the
-range and transaction receipts.
+worker then reads the listed transactions. In the final read wave the worker
+starts proving the full range's successor when an RPC permit is available. If
+the reads yield a shorter prefix, it discards the full-range proof and proves
+the shorter boundary. The closing head round follows collection of the range
+and transaction receipts.
 
 History fetches the full and signatures-only views for up to two slots per
 page wave, with at most four concurrent RPC requests per page. These requests
