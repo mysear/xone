@@ -74,6 +74,7 @@ impl Api {
         let routing = &self.config.config.routing;
         let (budget, limits) = request.limits(routing)?;
         let traversal_limit = routing.max_touched_ticks;
+        let max_pools_per_hop = routing.max_pools_per_hop;
         let permit = self
             .permits
             .clone()
@@ -85,8 +86,17 @@ impl Api {
         let policy = request.state_policy.take();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let calculate =
-                || calculate(request, &worker_view, budget, limits, &cancelled, deadline);
+            let calculate = || {
+                calculate(
+                    request,
+                    &worker_view,
+                    budget,
+                    limits,
+                    max_pools_per_hop,
+                    &cancelled,
+                    deadline,
+                )
+            };
             if let Some(limit) = traversal_limit {
                 let (result, usage) =
                     xone_protocol_math::work_budget::with_traversal_budget(limit, calculate)?;
@@ -142,11 +152,12 @@ pub(super) fn calculate(
     view: &QuoteView,
     budget: Budget,
     limits: OptimizationLimits,
+    max_pools_per_hop: Option<usize>,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<Value> {
     let search = SearchExecution {
-        max_pools_per_hop: None,
+        max_pools_per_hop,
         control: Some(SearchControl {
             cancel: cancelled,
             deadline,
@@ -227,6 +238,7 @@ pub(super) fn calculate(
                         "maxHops": budget.max_hops,
                         "maxCandidates": budget.max_candidates,
                         "maxExpansions": budget.max_expansions,
+                        "maxPoolsPerHop": max_pools_per_hop,
                         "probeParts": budget.split_parts,
                         "expansions": candidates.expansions,
                         "pathEvaluations": candidates.evaluations,
@@ -318,6 +330,7 @@ pub(super) fn calculate(
                         "maxHops": budget.max_hops,
                         "maxCandidates": budget.max_candidates,
                         "maxExpansions": budget.max_expansions,
+                        "maxPoolsPerHop": max_pools_per_hop,
                         "probeParts": budget.split_parts,
                         "expansions": candidates.expansions,
                         "pathEvaluations": candidates.evaluations,

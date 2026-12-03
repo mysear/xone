@@ -164,8 +164,15 @@ pub fn replay_with_authority(
         let estimate = parse_request(request, &chain.key)?;
         let (budget, limits) = estimate.limits(&config.config.routing)?;
         let deadline = Instant::now() + Duration::from_millis(config.config.api.quote_timeout_ms);
-        let mut value =
-            crate::estimate::calculate(estimate, &view, budget, limits, &cancelled, deadline)?;
+        let mut value = crate::estimate::calculate(
+            estimate,
+            &view,
+            budget,
+            limits,
+            config.config.routing.max_pools_per_hop,
+            &cancelled,
+            deadline,
+        )?;
         let result = value.as_object_mut().ok_or_else(bad)?;
         for key in [
             "snapshotRef",
