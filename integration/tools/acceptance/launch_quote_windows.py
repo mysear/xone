@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the launch-chain quote windows and preserve each case's evidence."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -88,7 +89,11 @@ def execute_window(name, command, directory, report_name, timeout, *, chain):
     except (OSError, ValueError, KeyError, TypeError) as error:
         outcome.update(status='INVALID_REPORT', report_error=str(error))
         return outcome, []
-    outcome.update(report=str(report_path.relative_to(directory)), coverage_rows=len(rows))
+    report = str(report_path.relative_to(directory))
+    outcome.update(report=report, report_sha256=hashlib.sha256(data).hexdigest(),
+                   coverage_rows=len(rows))
+    for row in rows:
+        row.update(case=name, report=report)
     return outcome, rows
 
 
@@ -133,6 +138,11 @@ def main():
     targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
     result = summarize(targets, observations)
     result['windows'] = outcomes
+    evidence_index = directory / 'quote-coverage.jsonl'
+    with evidence_index.open('x', encoding='utf-8') as index:
+        for row in observations:
+            index.write(json.dumps(row, separators=(',', ':')) + '\n')
+    result['coverage_evidence_index'] = evidence_index.name
     result['bidirectional_coverage_required'] = args.require_bidirectional_coverage
     result['bidirectional_multihop_coverage_required'] = args.require_bidirectional_multihop_coverage
     (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
