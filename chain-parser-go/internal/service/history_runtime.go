@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,19 +43,44 @@ type HistoryRuntimeOptions struct {
 // After work w, idle >=w*(1/share-1); a window can overshoot by at most one step
 // plus timer/OS/fsync jitter. No hard realtime or physical I/O isolation claim.
 type HistoryScheduler struct {
-	mu   sync.Mutex
-	busy bool
-	next time.Time
+	mu      sync.Mutex
+	busy    bool
+	next    time.Time
+	waiters []historyWaiter
 }
 
-func (s *HistoryScheduler) enter(now time.Time) bool {
+type historyWaiter struct {
+	runtime *HistoryRuntime
+	until   time.Time
+}
+
+func (s *HistoryScheduler) enter(now time.Time, runtime *HistoryRuntime) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.busy || now.Before(s.next) {
+	s.waiters = slices.DeleteFunc(s.waiters, func(waiter historyWaiter) bool {
+		return !now.Before(waiter.until)
+	})
+	poll := runtime.options.PollInterval
+	until := now.Add(poll).Add(poll)
+	index := slices.IndexFunc(s.waiters, func(waiter historyWaiter) bool { return waiter.runtime == runtime })
+	if index < 0 {
+		s.waiters = append(s.waiters, historyWaiter{runtime: runtime, until: until})
+		index = len(s.waiters) - 1
+	} else {
+		s.waiters[index].until = until
+	}
+	if s.busy || now.Before(s.next) || index != 0 {
 		return false
 	}
+	s.waiters = slices.Delete(s.waiters, 0, 1)
 	s.busy = true
 	return true
+}
+
+func (s *HistoryScheduler) forget(runtime *HistoryRuntime) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waiters = slices.DeleteFunc(s.waiters, func(waiter historyWaiter) bool { return waiter.runtime == runtime })
 }
 func (s *HistoryScheduler) leave(work time.Duration, share float64) time.Duration {
 	idle := float64(work) * (1/share - 1)
@@ -199,7 +225,7 @@ func (r *HistoryRuntime) Tick(ctx context.Context) (bool, error) {
 		r.mu.Unlock()
 		return false, ErrHistoryBusy
 	}
-	if !r.scheduler.enter(time.Now()) {
+	if !r.scheduler.enter(time.Now(), r) {
 		r.mu.Unlock()
 		return false, nil
 	}
@@ -352,6 +378,9 @@ func (r *HistoryRuntime) Pause(paused bool) {
 		r.completionInterval = 0
 	}
 	r.paused = paused
+	if paused {
+		r.scheduler.forget(r)
+	}
 	if paused && r.stepCancel != nil {
 		r.stepCancel()
 	}
@@ -401,6 +430,7 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 func (r *HistoryRuntime) Close() {
 	r.mu.Lock()
 	r.closed = true
+	r.scheduler.forget(r)
 	if r.cancel != nil {
 		r.cancel()
 	}
@@ -453,6 +483,7 @@ func (r *HistoryRuntime) suspendScope() {
 
 func (r *HistoryRuntime) suspendScopeLocked() {
 	r.scopePending = true
+	r.scheduler.forget(r)
 	r.lastScopeCompletion = time.Time{}
 	r.completionInterval = 0
 	if r.stepCancel != nil {
