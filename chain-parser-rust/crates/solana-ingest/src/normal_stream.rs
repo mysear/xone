@@ -233,14 +233,16 @@ impl Parser {
             if *stop.borrow() {
                 break;
             }
-            // Rotation and transport errors before subscribing have not tested
-            // the replay window. Keep the pending attempt across those retries.
+            // Preserve replay when rotation or a transient subscription failure
+            // prevents the provider from establishing the stream.
             try_replay = match result.as_ref().err().map(|error| error.0.as_str()) {
                 Some(
                     "STREAM_WAL_SEGMENT_ROTATED"
                     | "YELLOWSTONE_CONNECT"
                     | "YELLOWSTONE_CONNECT_DEADLINE"
-                    | "YELLOWSTONE_NOT_READY",
+                    | "YELLOWSTONE_NOT_READY"
+                    | "YELLOWSTONE_SUBSCRIBE_UNAVAILABLE"
+                    | "YELLOWSTONE_SUBSCRIBE_DEADLINE",
                 ) => try_replay || was_live,
                 Some("STREAM_SCOPE_CHANGED" | "STREAM_ADMITTED_CATALOG_CHANGED") => false,
                 _ => was_live,

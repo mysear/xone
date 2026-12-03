@@ -309,7 +309,11 @@ impl Subscription {
         )
         .await
         .map_err(|_| err("YELLOWSTONE_SUBSCRIBE_DEADLINE"))?
-        .map_err(|_| err("YELLOWSTONE_SUBSCRIBE"))?;
+        .map_err(|status| match status.code() {
+            tonic::Code::Unavailable => err("YELLOWSTONE_SUBSCRIBE_UNAVAILABLE"),
+            tonic::Code::DeadlineExceeded => err("YELLOWSTONE_SUBSCRIBE_DEADLINE"),
+            _ => err("YELLOWSTONE_SUBSCRIBE"),
+        })?;
         Ok(Self {
             stream: response.into_inner(),
             requests: sender,
