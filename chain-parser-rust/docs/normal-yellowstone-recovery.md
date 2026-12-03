@@ -189,6 +189,9 @@ Both page verification modes validate the shape of optional program logs,
 return data, and compute and cost units. When the RPC includes the redundant
 transaction status, it must agree with the error field. Compact verification preserves log
 text in the raw receipt and checks its shape without retaining a second copy.
+For a failed v0 transaction with no loaded addresses, outer instruction indices
+still use the account layout declared by the signed message. CPI and balance
+metadata use the accounts actually present in the execution result.
 Expanded facts use the complete decoded transactions for comparison. New
 pages store the identities under
 `produced` and the transaction arrays and metadata in the Base64 `raw` receipt

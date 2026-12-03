@@ -337,14 +337,21 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
     {
         return Err(err("HISTORY_TRANSACTION_VERSION"));
     }
-    if tx.iter().any(|t| !valid_loaded_addresses(t)) {
-        return Err(err("HISTORY_TRANSACTION_ADDRESS_LOOKUPS"));
-    }
-    if tx.iter().any(|t| !valid_transaction_instructions(t)) {
-        return Err(err("HISTORY_TRANSACTION_INSTRUCTION"));
-    }
-    if tx.iter().any(|t| !valid_transaction_balances(t)) {
-        return Err(err("HISTORY_TRANSACTION_BALANCES"));
+    for transaction in tx {
+        let (static_accounts, declared_accounts, actual_accounts) =
+            transaction_account_layout(transaction)
+                .ok_or_else(|| err("HISTORY_TRANSACTION_ADDRESS_LOOKUPS"))?;
+        if !valid_transaction_instructions(
+            transaction,
+            static_accounts,
+            declared_accounts,
+            actual_accounts,
+        ) {
+            return Err(err("HISTORY_TRANSACTION_INSTRUCTION"));
+        }
+        if !valid_transaction_balances(transaction, actual_accounts) {
+            return Err(err("HISTORY_TRANSACTION_BALANCES"));
+        }
     }
     if tx.iter().any(|t| !valid_transaction_status(&t["meta"])) {
         return Err(err("HISTORY_TRANSACTION_STATUS"));
@@ -393,24 +400,18 @@ fn valid_execution_metadata(meta: &Value) -> bool {
                 })))
 }
 
-fn transaction_account_counts(transaction: &Value) -> (usize, usize) {
+fn valid_transaction_instructions(
+    transaction: &Value,
+    static_accounts: usize,
+    declared_accounts: usize,
+    actual_accounts: usize,
+) -> bool {
     let message = &transaction["transaction"]["message"];
-    let static_accounts = message["accountKeys"].as_array().map_or(0, Vec::len);
-    let loaded = &transaction["meta"]["loadedAddresses"];
-    let accounts = static_accounts
-        + loaded["writable"].as_array().map_or(0, Vec::len)
-        + loaded["readonly"].as_array().map_or(0, Vec::len);
-    (static_accounts, accounts)
-}
-
-fn valid_transaction_instructions(transaction: &Value) -> bool {
-    let message = &transaction["transaction"]["message"];
-    let (static_accounts, accounts) = transaction_account_counts(transaction);
     let Some(instructions) = message["instructions"].as_array() else {
         return false;
     };
     if !instructions.iter().all(|instruction| {
-        valid_compiled_instruction(instruction, 1..static_accounts, accounts)
+        valid_compiled_instruction(instruction, 1..static_accounts, declared_accounts)
     }) {
         return false;
     }
@@ -427,7 +428,7 @@ fn valid_transaction_instructions(transaction: &Value) -> bool {
             previous = Some(index);
             group["instructions"].as_array().is_some_and(|rows| {
                 rows.iter().all(|instruction| {
-                    valid_compiled_instruction(instruction, 0..accounts, accounts)
+                    valid_compiled_instruction(instruction, 0..actual_accounts, actual_accounts)
                         && (instruction["stackHeight"].is_null()
                             || instruction["stackHeight"]
                                 .as_u64()
@@ -457,8 +458,7 @@ fn valid_compiled_instruction(
     })
 }
 
-fn valid_transaction_balances(transaction: &Value) -> bool {
-    let (_, accounts) = transaction_account_counts(transaction);
+fn valid_transaction_balances(transaction: &Value, accounts: usize) -> bool {
     let meta = &transaction["meta"];
     ["preBalances", "postBalances"].iter().all(|field| {
         meta[*field].as_array().is_some_and(|balances| {
@@ -492,15 +492,15 @@ fn valid_transaction_balances(transaction: &Value) -> bool {
     })
 }
 
-fn valid_loaded_addresses(transaction: &Value) -> bool {
+fn transaction_account_layout(transaction: &Value) -> Option<(usize, usize, usize)> {
     let message = &transaction["transaction"]["message"];
     let lookups = match message.get("addressTableLookups").filter(|value| !value.is_null()) {
         Some(value) if transaction["version"].as_u64() == Some(0) => match value.as_array() {
             Some(lookups) => lookups.as_slice(),
-            None => return false,
+            None => return None,
         },
         None if transaction["version"].as_u64() != Some(0) => &[],
-        _ => return false,
+        _ => return None,
     };
     let mut counts = [0usize; 2];
     let partitions = [
@@ -509,11 +509,11 @@ fn valid_loaded_addresses(transaction: &Value) -> bool {
     ];
     for lookup in lookups {
         if !lookup["accountKey"].as_str().is_some_and(hash32) {
-            return false;
+            return None;
         }
         for (count, (index_field, _)) in counts.iter_mut().zip(partitions) {
             let Some(indexes) = lookup[index_field].as_array() else {
-                return false;
+                return None;
             };
             *count += indexes.len();
             if *count > 256
@@ -521,23 +521,32 @@ fn valid_loaded_addresses(transaction: &Value) -> bool {
                     index.as_u64().is_none_or(|index| index > u8::MAX as u64)
                 })
             {
-                return false;
+                return None;
             }
         }
     }
-    let static_count = message["accountKeys"].as_array().map_or(0, Vec::len);
-    if static_count + counts.iter().sum::<usize>() > 256 {
-        return false;
+    let static_count = message["accountKeys"].as_array()?.len();
+    let declared = static_count + counts.iter().sum::<usize>();
+    if declared > 256 {
+        return None;
     }
-    let Some(loaded) = transaction["meta"].get("loadedAddresses").filter(|value| !value.is_null())
-    else {
-        return counts == [0, 0];
-    };
-    counts.iter().zip(partitions).all(|(count, (_, field))| {
-        loaded[field].as_array().is_some_and(|keys| {
-            keys.len() == *count && keys.iter().all(|key| key.as_str().is_some_and(hash32))
-        })
-    })
+    let meta = &transaction["meta"];
+    let mut loaded_counts = [0; 2];
+    if !meta["loadedAddresses"].is_null() {
+        for (count, (_, field)) in loaded_counts.iter_mut().zip(partitions) {
+            let keys = meta["loadedAddresses"][field].as_array()?;
+            if !keys.iter().all(|key| key.as_str().is_some_and(hash32)) {
+                return None;
+            }
+            *count = keys.len();
+        }
+    }
+    // A fee-only failure can stop before any lookup addresses are loaded.
+    if loaded_counts != counts && (meta["err"].is_null() || loaded_counts != [0, 0]) {
+        return None;
+    }
+    let actual = static_count + loaded_counts.iter().sum::<usize>();
+    Some((static_count, declared, actual))
 }
 
 fn valid_transaction_message(transaction: &Value) -> bool {
