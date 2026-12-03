@@ -699,6 +699,9 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	if j.Baseline.Number > 0 && c.Height == j.Baseline.Number-1 && block.Hash != j.Baseline.ParentHash || j.Baseline.ChainKey != "" && c.Height == j.Baseline.Number && block != j.Baseline {
 		return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
 	}
+	if j.Baseline.Number > 0 && c.Height == j.Baseline.Number-1 && block.TimestampMS > j.Baseline.TimestampMS {
+		return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+	}
 	if e = q.checkNeighbors(d, block); e != nil {
 		return e
 	}
@@ -879,8 +882,18 @@ func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef)
 			return errors.New("HISTORY_FACT_CORRUPT")
 		}
 		neighbor := saved.Blocks[0].Block
-		if n < block.Number && block.ParentHash != neighbor.Hash || n > block.Number && neighbor.ParentHash != block.Hash {
+		if neighbor.Number != n || neighbor.ChainKey != block.ChainKey {
+			return errors.New("HISTORY_FACT_CORRUPT")
+		}
+		parent, child := block, neighbor
+		if n < block.Number {
+			parent, child = neighbor, block
+		}
+		if child.ParentHash != parent.Hash {
 			return errors.New("HISTORY_PARENT_DISCONTINUITY")
+		}
+		if child.TimestampMS < parent.TimestampMS {
+			return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
 		}
 	}
 	return nil

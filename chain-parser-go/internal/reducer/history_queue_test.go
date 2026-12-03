@@ -470,6 +470,44 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 		t.Fatal(e)
 	}
 }
+func TestHistoryQueueRejectsRegressingBlockTimeWithoutAdvancingCoverage(t *testing.T) {
+	s, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.InstallBaseline(historyBaseline(t)); err != nil {
+		t.Fatal(err)
+	}
+	q := historyQueue(t, s, 8)
+	ctx := context.Background()
+	if err = q.Enqueue(ctx, []domain.Gap{{From: 1, To: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := q.Claim(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := historyBatch(1)
+	parent.Blocks[0].Block.TimestampMS = 2000
+	if err = q.Complete(ctx, first, parent, nil); err != nil {
+		t.Fatal(err)
+	}
+	next, err := q.Claim(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := historyBatch(2)
+	err = q.Complete(ctx, next, child, nil)
+	if err == nil || err.Error() != "HISTORY_TIMESTAMP_DISCONTINUITY" {
+		t.Fatalf("time regression returned %v", err)
+	}
+	child.Blocks[0].Block.TimestampMS = 2000
+	if err = q.Complete(ctx, next, child, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHistoryQueueSuccessfulOldFactsDoNotChangeOnline(t *testing.T) {
 	s, e := Open(t.TempDir(), "chain-parser-go", 1, 128)
 	if e != nil {
