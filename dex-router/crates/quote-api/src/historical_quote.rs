@@ -185,6 +185,10 @@ pub fn replay_with_authority(
             limits,
             &cancelled,
             deadline,
+            context.as_ref().map(|context| xone_routing::Funds {
+                sender: &context.caller,
+                recipient: &context.recipient,
+            }),
         )?;
         value["quality"]["quoteTimeoutMs"] = config.config.api.quote_timeout_ms.into();
         let result = value.as_object_mut().ok_or_else(bad)?;
@@ -198,6 +202,10 @@ pub fn replay_with_authority(
             result.remove(key);
         }
         if let Some(context) = context {
+            value["quality"]["historicalSettlement"] = json!({
+                "payer": context.caller,
+                "recipient": context.recipient,
+            });
             route_replays.push(route_replay(&view, context, &value)?);
         }
         if Instant::now() >= deadline {

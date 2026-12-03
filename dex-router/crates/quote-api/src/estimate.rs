@@ -91,6 +91,7 @@ impl Api {
                 limits,
                 &cancelled,
                 deadline,
+                None,
             )
         });
         let mut response =
@@ -147,6 +148,7 @@ pub(super) fn calculate_with_limits(
     (budget, limits): (Budget, OptimizationLimits),
     cancelled: &AtomicBool,
     deadline: Instant,
+    funds: Option<xone_routing::Funds<'_>>,
 ) -> Result<Value> {
     if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return Err(err("BUDGET_EXHAUSTED"));
@@ -160,6 +162,7 @@ pub(super) fn calculate_with_limits(
             routing.max_pools_per_hop,
             cancelled,
             deadline,
+            funds,
         )
     };
     let response = if let Some(limit) = routing.max_touched_ticks {
@@ -184,6 +187,7 @@ fn calculate_inner(
     max_pools_per_hop: Option<usize>,
     cancelled: &AtomicBool,
     deadline: Instant,
+    funds: Option<xone_routing::Funds<'_>>,
 ) -> Result<Value> {
     let search = SearchExecution {
         max_pools_per_hop,
@@ -191,11 +195,11 @@ fn calculate_inner(
             cancel: cancelled,
             deadline,
         }),
-        funds: None,
+        funds,
     };
     let optimize = OptimizationExecution {
         budget: Some((cancelled, deadline)),
-        funds: None,
+        funds,
     };
     let graph_search = |truncated: bool| {
         objective_bounds::BoundSearch::new(
