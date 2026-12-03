@@ -67,11 +67,25 @@ pub struct GraphBoundScan {
     max_enumerated_paths: usize,
 }
 
+impl GraphBoundScan {
+    fn new(budget: Budget) -> Self {
+        let limit = budget.max_expansions.min(128);
+        Self {
+            max_hops: budget.max_hops,
+            examined_edges: 0,
+            max_examined_edges: limit,
+            enumerated_paths: 0,
+            max_enumerated_paths: limit,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum GraphBoundUnavailable {
     Interrupted,
     ScanLimit,
+    TraversalLimit,
     NoPath,
     ModelUnavailable,
 }
@@ -79,6 +93,12 @@ pub enum GraphBoundUnavailable {
 pub enum GraphBoundEvaluation {
     Available(GraphBound),
     Unavailable(GraphBoundUnavailable, GraphBoundScan),
+}
+
+impl GraphBoundEvaluation {
+    pub fn not_started(budget: Budget, reason: GraphBoundUnavailable) -> Self {
+        Self::Unavailable(reason, GraphBoundScan::new(budget))
+    }
 }
 
 pub struct PoolIndex<'a> {
@@ -143,28 +163,22 @@ impl<'a> PoolIndex<'a> {
     ) -> Result<GraphBoundEvaluation> {
         use GraphBoundEvaluation::{Available, Unavailable};
         use GraphBoundUnavailable::{Interrupted, ModelUnavailable, NoPath, ScanLimit};
-        let max_examined_edges = budget.max_expansions.min(128);
-        let max_enumerated_paths = max_examined_edges;
+        let mut usage = GraphBoundScan::new(budget);
         let (sell, buy) = endpoints;
         let mut scan = SimplePaths {
             graph,
             buy,
             examined_edges: 0,
-            max_examined_edges,
-            max_enumerated_paths,
+            max_examined_edges: usage.max_examined_edges,
+            max_enumerated_paths: usage.max_enumerated_paths,
             control,
             paths: Vec::new(),
         };
         let complete = sell == buy
             || budget.max_hops == 0
             || scan.visit(sell, budget.max_hops, &mut vec![sell], &mut Vec::new());
-        let usage = GraphBoundScan {
-            max_hops: budget.max_hops,
-            examined_edges: scan.examined_edges,
-            max_examined_edges,
-            enumerated_paths: scan.paths.len(),
-            max_enumerated_paths,
-        };
+        usage.examined_edges = scan.examined_edges;
+        usage.enumerated_paths = scan.paths.len();
         if scan.interrupted() {
             return Ok(Unavailable(Interrupted, usage));
         }

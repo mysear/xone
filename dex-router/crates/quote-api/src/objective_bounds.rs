@@ -5,7 +5,9 @@ use std::{
 };
 use xone_domain::{hash, Amount, Result};
 use xone_optimizer::{
-    constant_product_bound::{Bound, GraphBoundEvaluation, Objective, PoolIndex},
+    constant_product_bound::{
+        Bound, GraphBoundEvaluation, GraphBoundUnavailable, Objective, PoolIndex,
+    },
     exact_out::ExactOutAllocation,
     Allocation, OptimizationLimits,
 };
@@ -172,32 +174,46 @@ pub(super) fn evaluate<'a>(
         retained: allocation.attained,
         graph: None,
     };
-    if allocation.deadline_hit
-        || search.control.cancel.load(Ordering::Relaxed)
-        || Instant::now() >= search.control.deadline
-        || xone_protocol_math::work_budget::traversal_usage().is_some_and(|usage| usage.exhausted)
-    {
+    let budget_reason = || {
+        if allocation.deadline_hit
+            || search.control.cancel.load(Ordering::Relaxed)
+            || Instant::now() >= search.control.deadline
+        {
+            Some(GraphBoundUnavailable::Interrupted)
+        } else if xone_protocol_math::work_budget::check_traversal_budget().is_err() {
+            Some(GraphBoundUnavailable::TraversalLimit)
+        } else {
+            None
+        }
+    };
+    let skipped_graph = |reason| {
+        search
+            .graph_truncated
+            .then(|| GraphBoundEvaluation::not_started(search.budget, reason))
+    };
+    if let Some(reason) = budget_reason() {
+        bounds.graph = skipped_graph(reason);
         return Ok(bounds);
     }
     let Some(index) = PoolIndex::new(&view.pools) else {
+        bounds.graph = skipped_graph(GraphBoundUnavailable::ModelUnavailable);
         return Ok(bounds);
     };
     if bounds.retained.is_none() {
         bounds.retained = index.evaluate_controlled(paths, objective, &search.control)?;
     }
-    if search.graph_truncated
-        && super::state_policy::optional_evidence_budget_available(
-            search.control.cancel,
-            search.control.deadline,
-        )
-    {
-        bounds.graph = Some(index.evaluate_graph_with_status(
-            &view.graph,
-            endpoints,
-            search.budget,
-            search.control,
-            objective,
-        )?);
+    if search.graph_truncated {
+        bounds.graph = Some(if let Some(reason) = budget_reason() {
+            GraphBoundEvaluation::not_started(search.budget, reason)
+        } else {
+            index.evaluate_graph_with_status(
+                &view.graph,
+                endpoints,
+                search.budget,
+                search.control,
+                objective,
+            )?
+        });
     }
     Ok(bounds)
 }
