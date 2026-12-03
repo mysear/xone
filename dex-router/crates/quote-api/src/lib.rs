@@ -766,6 +766,7 @@ impl Api {
                     "budgetExhausted": candidates.budget_exhausted,
                     "poolLimitHit": candidates.pool_limit_hit,
                     "traversalLimitHit": candidates.traversal_limit_hit,
+                    "traversalBudget": candidate_traversal_budget(candidates.traversal),
                     "refinementDeadlineHit": candidates.refinement_deadline_hit,
                     "maxHops": search_budget.max_hops,
                     "maxCandidates": search_budget.max_candidates,
@@ -2554,6 +2555,18 @@ fn allocation_search_error(
         return err("BUDGET_EXHAUSTED");
     }
     error
+}
+
+fn candidate_traversal_budget(
+    usage: Option<xone_protocol_math::work_budget::TraversalUsage>,
+) -> Value {
+    usage.map_or(Value::Null, |usage| {
+        json!({
+            "maxTouchedTicks": usage.limit,
+            "consumedSteps": usage.consumed,
+            "budgetExhausted": usage.exhausted,
+        })
+    })
 }
 
 fn publish_traversal_budget(

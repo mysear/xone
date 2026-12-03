@@ -35,6 +35,7 @@ impl ExactOutPathQuote {
 pub struct ExactOutSearchResult {
     pub pool_limit_hit: bool,
     pub traversal_limit_hit: bool,
+    pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
     pub candidates: Vec<ExactOutPathQuote>,
     pub excluded_pools: BTreeMap<String, String>,
     pub budget_exhausted: bool,
@@ -787,7 +788,7 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refinement: Option<(Instant, &Amount)>,
 ) -> Result<ExactOutSearchResult> {
-    let (result, limit_hit) = crate::with_candidate_traversal_limit(|| {
+    let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
             graph,
             pools,
@@ -799,7 +800,8 @@ fn search_candidates(
         )
     });
     result.map(|mut result| {
-        result.traversal_limit_hit = limit_hit;
+        result.traversal_limit_hit = traversal.is_some_and(|phase| phase.exhausted);
+        result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
         result
     })
@@ -1122,6 +1124,7 @@ fn search_candidates_inner(
     Ok(ExactOutSearchResult {
         pool_limit_hit,
         traversal_limit_hit: false,
+        traversal: None,
         candidates,
         excluded_pools: excluded,
         budget_exhausted: exhausted

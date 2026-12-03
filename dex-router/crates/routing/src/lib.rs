@@ -312,6 +312,7 @@ impl Budget {
 pub struct SearchResult {
     pub pool_limit_hit: bool,
     pub traversal_limit_hit: bool,
+    pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
     pub candidates: Vec<PathQuote>,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
@@ -868,15 +869,22 @@ pub fn search_with_refinement_cutoff(
 
 pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_V1";
 
-fn with_candidate_traversal_limit<T>(search: impl FnOnce() -> T) -> (T, bool) {
-    use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase};
+fn with_candidate_traversal_limit<T>(
+    search: impl FnOnce() -> T,
+) -> (T, Option<xone_protocol_math::work_budget::TraversalUsage>) {
+    use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase, TraversalUsage};
 
     let Some(usage) = traversal_usage() else {
-        return (search(), false);
+        return (search(), None);
     };
     let remaining = usage.limit.saturating_sub(usage.consumed);
     let (result, phase) = with_traversal_phase(remaining / 2, search);
-    (result, phase.is_some_and(|usage| usage.exhausted))
+    let phase = phase.map(|phase| TraversalUsage {
+        limit: phase.limit.saturating_sub(usage.consumed),
+        consumed: phase.consumed.saturating_sub(usage.consumed),
+        exhausted: phase.exhausted,
+    });
+    (result, phase)
 }
 
 fn search_candidates(
@@ -888,7 +896,7 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refine_until: Option<Instant>,
 ) -> Result<SearchResult> {
-    let (result, limit_hit) = crate::with_candidate_traversal_limit(|| {
+    let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
             graph,
             pools,
@@ -900,7 +908,8 @@ fn search_candidates(
         )
     });
     result.map(|mut result| {
-        result.traversal_limit_hit = limit_hit;
+        result.traversal_limit_hit = traversal.is_some_and(|phase| phase.exhausted);
+        result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
         result
     })
@@ -1279,6 +1288,7 @@ fn search_candidates_inner(
     Ok(SearchResult {
         pool_limit_hit,
         traversal_limit_hit: false,
+        traversal: None,
         candidates: found.into_iter().map(|p| p.0).collect(),
         budget_exhausted: exhausted
             || pool_limit_hit
