@@ -580,6 +580,10 @@ fn evaluate_path_in_place(
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        let solana = pool.chain_key.starts_with("solana:");
+        if solana && amount.0.bits() > 64 {
+            return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
+        }
         let token_in = exact_in_input_token(pool, e)?;
         if previous_output.as_deref().is_some_and(|t| t != token_in) {
             return Err(err("PATH_TOKEN_CONTINUITY"));
@@ -684,6 +688,12 @@ fn evaluate_path_in_place(
         }
         if q.amount_out == Amount::zero() {
             return Err(err("INSUFFICIENT_OUTPUT"));
+        }
+        if solana && q.amount_out.0.bits() > 64 {
+            return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
+        }
+        if q.amount_out.0.bits() > 256 {
+            return Err(err("AMOUNT_OVERFLOW"));
         }
         shared_vault::propagate(pools, &q.next_pool)?;
         propagate_curve_meta_base(pools, &q.next_pool);
