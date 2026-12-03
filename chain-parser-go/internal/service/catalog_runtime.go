@@ -86,6 +86,7 @@ type catalogEnvelope struct {
 var ErrCatalogRebuildRequired = errors.New("CATALOG_REBUILD_REQUIRED")
 
 var catalogKey = []byte("runtime-catalog/v1")
+var catalogReleaseKey = []byte("runtime-catalog/releases/v1")
 
 // CatalogRuntime owns a bounded Pebble hint directory. Restart never publishes
 // saved numeric state: Begin replays archived proofs and Revalidate rereads H.
@@ -183,6 +184,10 @@ func OpenCatalogRuntime(o CatalogRuntimeOptions) (*CatalogRuntime, error) {
 	}
 	r.revision = r.disk.Revision
 	r.blocked = r.disk.RebuildRequired
+	if err = r.flushRevokedPinsLocked(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if !r.blocked {
 		for _, saved := range r.disk.Blocks {
 			if saved.Namespace != ingest.CatalogOnline && saved.Namespace != ingest.CatalogHistory {
@@ -615,6 +620,9 @@ func (r *CatalogRuntime) Revoke(ctx context.Context, hashes []string, f CatalogF
 	r.disk.Online = nil
 	r.disk.History = nil
 	r.emptySnapshotsLocked()
+	if err := r.flushRevokedPinsLocked(); err != nil {
+		return err
+	}
 	for _, h := range hashes {
 		if !r.revokedLocked(h) {
 			if len(r.disk.Revoked) >= r.options.Config.MaxCandidates {
@@ -633,15 +641,11 @@ func (r *CatalogRuntime) Revoke(ctx context.Context, hashes []string, f CatalogF
 		}
 	}
 	r.disk.Blocks = blocks
-	if err := r.saveLocked(); err != nil {
+	if err := r.saveRevokedPinsLocked(removed); err != nil {
+		r.disk.Blocks = append(blocks, removed...)
 		return errors.Join(err, r.persistRebuildBarrierLocked())
 	}
-	for _, saved := range removed {
-		if err := r.options.Archive.ReleaseRaw(saved.Block.Raw, r.pinReference(saved.Namespace, saved.Block.Anchor.Hash)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return r.flushRevokedPinsLocked()
 }
 
 // A compact durable barrier prevents restart from forgetting an overflowed
@@ -649,11 +653,76 @@ func (r *CatalogRuntime) Revoke(ctx context.Context, hashes []string, f CatalogF
 func (r *CatalogRuntime) persistRebuildBarrierLocked() error {
 	r.blocked = true
 	r.disk.RebuildRequired = true
+	removed := r.disk.Blocks
 	r.disk.Blocks = nil
 	r.disk.Online = nil
 	r.disk.History = nil
 	r.disk.Revoked = nil
-	return r.saveLocked()
+	if err := r.saveRevokedPinsLocked(removed); err != nil {
+		return err
+	}
+	return r.flushRevokedPinsLocked()
+}
+
+func (r *CatalogRuntime) saveRevokedPinsLocked(removed []catalogSavedBlock) error {
+	if len(removed) == 0 {
+		return r.saveLocked()
+	}
+	releases := make([]runtimeRawRelease, 0, len(removed))
+	for _, saved := range removed {
+		releases = append(releases, runtimeRawRelease{
+			Raw: saved.Block.Raw,
+			Pin: r.pinReference(saved.Namespace, saved.Block.Anchor.Hash),
+		})
+	}
+	pending, err := json.Marshal(releases)
+	if err != nil {
+		return err
+	}
+	raw, err := r.encodeLocked()
+	if err != nil {
+		return err
+	}
+	batch := r.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(catalogKey, raw, nil); err != nil {
+		return err
+	}
+	if err := batch.Set(catalogReleaseKey, pending, nil); err != nil {
+		return err
+	}
+	return batch.Commit(pebble.Sync)
+}
+
+func (r *CatalogRuntime) flushRevokedPinsLocked() error {
+	raw, closer, err := r.db.Get(catalogReleaseKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > r.options.Config.MaxBytes {
+		_ = closer.Close()
+		return ingest.ErrCorrupt
+	}
+	var releases []runtimeRawRelease
+	err = json.Unmarshal(raw, &releases)
+	_ = closer.Close()
+	if err != nil || len(releases) > r.options.Config.MaxCandidates {
+		return ingest.ErrCorrupt
+	}
+	for _, release := range releases {
+		if release.Raw.Owner.Chain != r.options.Chain.Key ||
+			(release.Pin != r.pinReference(ingest.CatalogOnline, release.Raw.Owner.Hash) &&
+				release.Pin != r.pinReference(ingest.CatalogHistory, release.Raw.Owner.Hash)) {
+			return ingest.ErrCorrupt
+		}
+		if err := r.options.Archive.ReleaseRaw(release.Raw, release.Pin); err != nil {
+			return err
+		}
+	}
+	return r.db.Delete(catalogReleaseKey, pebble.Sync)
 }
 func (r *CatalogRuntime) CatalogSnapshot(ns ingest.CatalogNamespace) RuntimeCatalogSnapshot {
 	r.mu.Lock()
