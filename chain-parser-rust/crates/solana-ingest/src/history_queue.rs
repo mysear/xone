@@ -876,6 +876,12 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
             .chain(s.covered.iter().map(|r| (r.from, r.to)))
             .collect(),
     );
+    let mut unclaimed_by_start = BTreeMap::new();
+    let mut unclaimed_by_end = BTreeMap::new();
+    for job in s.jobs.values().filter(|job| job.unclaimed()) {
+        unclaimed_by_start.insert(job.from, job.id.clone());
+        unclaimed_by_end.insert(job.to, job.id.clone());
+    }
     for (from, to) in merge_slot_ranges(ranges) {
         let mut todo = Vec::new();
         let mut cursor = from;
@@ -900,15 +906,9 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
         for (from, to) in todo {
             // Only untouched work can be rebound to the newer finalized head.
             // Keep the interval and anchor of any issued attempt intact.
-            let mut before = None;
-            let mut after = None;
-            for job in s.jobs.values().filter(|job| job.unclaimed()) {
-                if job.to + 1 == from {
-                    before = Some(job);
-                } else if to + 1 == job.from {
-                    after = Some(job);
-                }
-            }
+            let before = from.checked_sub(1).and_then(|slot| unclaimed_by_end.get(&slot))
+                .and_then(|id| s.jobs.get(id));
+            let after = unclaimed_by_start.get(&(to + 1)).and_then(|id| s.jobs.get(id));
             let from = before.map_or(from, |job| job.from);
             let to = after.map_or(to, |job| job.to);
             let neighbors = [before, after].map(|job| job.map(|job| job.id.clone()));
@@ -929,8 +929,13 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
             }
             let id = hash(&(&s.dataset, s.canonical_revision, from, to))?;
             for neighbor in neighbors.into_iter().flatten() {
-                s.jobs.remove(&neighbor);
+                if let Some(job) = s.jobs.remove(&neighbor) {
+                    unclaimed_by_start.remove(&job.from);
+                    unclaimed_by_end.remove(&job.to);
+                }
             }
+            unclaimed_by_start.insert(from, id.clone());
+            unclaimed_by_end.insert(to, id.clone());
             s.jobs.insert(
                 id.clone(),
                 HistoryJob::pending(id, from, to, s.head.clone()),
