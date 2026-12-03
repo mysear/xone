@@ -464,10 +464,10 @@ func checkUnregisteredBaselineAfterHeadAdvance(t *testing.T, replaceEpoch bool) 
 		t.Fatal(err)
 	}
 	defer s.Close()
-	q := historyQueue(t, s, 8)
+	q := historyQueue(t, s, 1)
 	status, err := q.Status(context.Background())
-	if err != nil || len(status.Gaps) != 2 || status.Gaps[0].From != baseline.Reference.Block.Number ||
-		status.Gaps[0].To != baseline.Reference.Block.Number || status.Gaps[1].To != next.Reference.Block.Number {
+	if err != nil || status.PendingBaseline != nil || len(status.Gaps) != 1 ||
+		status.Gaps[0].From != baseline.Reference.Block.Number || status.Gaps[0].To != next.Reference.Block.Number {
 		t.Fatalf("history declarations after restart: %+v, error: %v", status.Gaps, err)
 	}
 }

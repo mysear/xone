@@ -221,10 +221,7 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 		}
 		compactCompletedHistoryJobs(&d)
 		previousJobs := append([]HistoryJob(nil), d.Jobs...)
-		e = q.addBaseline(context.Background(), &d, saved, s.durableGaps)
-		if e == nil {
-			e = q.consumePendingBaseline(context.Background(), &d, saved, batch)
-		}
+		e = q.registerBaseline(context.Background(), &d, saved, s.durableGaps, batch)
 		if e != nil {
 			if !errors.Is(e, ErrHistoryCapacity) || len(previousJobs) == 0 {
 				return nil, e
@@ -442,7 +439,18 @@ func (q *HistoryQueue) save(ctx context.Context, d historyQueueDisk, b *pebble.B
 	// not poison owner state; an uncertain history write fences the entire owner.
 	return q.store.commitOwnerBatch(b)
 }
-func (q *HistoryQueue) addBaseline(ctx context.Context, d *historyQueueDisk, r domain.SnapshotRef, gaps []domain.Gap) error {
+func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk, r domain.SnapshotRef, gaps []domain.Gap, batch *pebble.Batch) error {
+	pending, err := q.store.pendingHistoryBaseline()
+	if err != nil {
+		return err
+	}
+	from := r.Block.Number
+	if pending.Block.ChainKey != "" {
+		if pending.Block.ChainKey != r.Block.ChainKey || pending.Block.Number > r.Block.Number {
+			return ErrHistoryRevision
+		}
+		from = pending.Block.Number
+	}
 	for _, g := range gaps {
 		if g.To >= r.Block.Number {
 			return errors.New("HISTORY_BASELINE_RANGE")
@@ -451,22 +459,11 @@ func (q *HistoryQueue) addBaseline(ctx context.Context, d *historyQueueDisk, r d
 	if e := q.addGaps(ctx, d, gaps, &r); e != nil {
 		return e
 	}
-	return q.addGaps(ctx, d, []domain.Gap{{From: r.Block.Number, To: r.Block.Number, Reason: HistoryBaselineFactsGap}}, &r)
-}
-
-func (q *HistoryQueue) consumePendingBaseline(ctx context.Context, d *historyQueueDisk, ref domain.SnapshotRef, batch *pebble.Batch) error {
-	pending, err := q.store.pendingHistoryBaseline()
-	if err != nil || pending.Block.ChainKey == "" {
+	if err := q.addGaps(ctx, d, []domain.Gap{{From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap}}, &r); err != nil {
 		return err
 	}
-	if pending.Block.ChainKey != ref.Block.ChainKey || pending.Block.Number > ref.Block.Number {
-		return ErrHistoryRevision
-	}
-	if pending.Block.Number < ref.Block.Number {
-		gap := domain.Gap{From: pending.Block.Number, To: ref.Block.Number - 1, Reason: HistoryBaselineFactsGap}
-		if err := q.addGaps(ctx, d, []domain.Gap{gap}, &ref); err != nil {
-			return err
-		}
+	if pending.Block.ChainKey == "" {
+		return nil
 	}
 	return batch.Delete(historyPendingBaselineKey, nil)
 }
@@ -492,10 +489,7 @@ func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) e
 	if e = q.bind(&d, d.DatasetID, b); e != nil {
 		return e
 	}
-	if e = q.addBaseline(ctx, &d, s.Reference, s.HistoryGaps); e != nil {
-		return e
-	}
-	if e = q.consumePendingBaseline(ctx, &d, s.Reference, b); e != nil {
+	if e = q.registerBaseline(ctx, &d, s.Reference, s.HistoryGaps, b); e != nil {
 		return e
 	}
 	return q.save(ctx, d, b)
@@ -672,10 +666,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	if pending.Block.ChainKey != "" {
 		ref := q.store.durable
 		previousJobs := append([]HistoryJob(nil), d.Jobs...)
-		e = q.addBaseline(ctx, &d, ref, q.store.durableGaps)
-		if e == nil {
-			e = q.consumePendingBaseline(ctx, &d, ref, b)
-		}
+		e = q.registerBaseline(ctx, &d, ref, q.store.durableGaps, b)
 		switch {
 		case e == nil:
 			registered = true
