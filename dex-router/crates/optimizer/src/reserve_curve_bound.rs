@@ -209,32 +209,39 @@ pub(super) fn split_proposals(
         weights.truncate(max_splits - usize::from(linear_index.is_some()));
         if let Some(index) = linear_index {
             let curved_total = weights.iter().map(|(_, weight)| weight).sum::<BigUint>();
-            if curved_total < *amount {
-                let remainder = amount - curved_total;
-                if !weights.is_empty() {
-                    let available = (max_splits - weights.len()).min(linear.len());
-                    for count in 2..=available {
-                        if !can_continue() {
-                            break;
-                        }
-                        let share = &remainder / count;
-                        if share.is_zero() {
-                            break;
-                        }
-                        let mut shared = weights.clone();
-                        shared.push((index, &remainder - &share * (count - 1)));
-                        shared.extend(
-                            linear
-                                .iter()
-                                .filter(|(other, _)| *other != index)
-                                .take(count - 1)
-                                .map(|(other, _)| (*other, share.clone())),
-                        );
-                        shared.sort_by_key(|(path, _)| *path);
-                        shared_remainders.push(shared);
-                    }
+            // Reserve slots for the remainder before choosing the curved
+            // prefix. A full curved prefix can otherwise hide mixed splits.
+            for count in 2..=linear.len().min(max_splits - 1) {
+                if !can_continue() {
+                    break;
                 }
-                weights.push((index, remainder));
+                let curved = &weights[..weights.len().min(max_splits - count)];
+                if curved.is_empty() {
+                    break;
+                }
+                let allocated = curved.iter().map(|(_, weight)| weight).sum::<BigUint>();
+                if allocated >= *amount {
+                    continue;
+                }
+                let remainder = amount - allocated;
+                let share = &remainder / count;
+                if share.is_zero() {
+                    continue;
+                }
+                let mut shared = curved.to_vec();
+                shared.push((index, &remainder - &share * (count - 1)));
+                shared.extend(
+                    linear
+                        .iter()
+                        .filter(|(other, _)| *other != index)
+                        .take(count - 1)
+                        .map(|(other, _)| (*other, share.clone())),
+                );
+                shared.sort_by_key(|(path, _)| *path);
+                shared_remainders.push(shared);
+            }
+            if curved_total < *amount {
+                weights.push((index, amount - curved_total));
             }
         }
         if weights.len() < 2 {
