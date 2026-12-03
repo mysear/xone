@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V19";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V20";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -685,6 +685,7 @@ fn replay_exact_out(
             },
         })
     };
+    let mut first_quote = None;
     let mut i = edges.len();
     while i > 0 {
         i -= 1;
@@ -695,7 +696,12 @@ fn replay_exact_out(
             i -= 1;
         } else {
             let p = &pools[&edges[i].pool_id];
-            amounts[i] = quote_edge(p, &edges[i], &amounts[i + 1], hop_funds(i))?.amount_in;
+            let quote = quote_edge(p, &edges[i], &amounts[i + 1], hop_funds(i))?;
+            amounts[i] = quote.amount_in.clone();
+            if i == 0 {
+                // Forward settlement has made no changes before the first hop.
+                first_quote = Some(quote);
+            }
         }
         if solana && amounts[i].0.bits() > 64 {
             return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
@@ -729,6 +735,8 @@ fn replay_exact_out(
                 amount_out: Amount(pair.intermediate_gross.into()),
                 next_pool: pair.first.next_pool,
             }
+        } else if let Some(first) = first_quote.take() {
+            first
         } else {
             quote_edge(p, edge, &amounts[i + 1], hop_funds)?
         };
