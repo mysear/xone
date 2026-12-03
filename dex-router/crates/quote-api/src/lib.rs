@@ -2505,7 +2505,7 @@ async fn quote_options(
         "chains": chains,
         "engineVersion": "xone-router/0.1",
         "economicPolicyHash": api.config.economic_hash,
-        "searchPolicyHash": api.search_policy_hash()?,
+        "searchPolicyHash": api.search_policy_hash().map_err(failure)?,
         "limits": {
             "maxHops": config.routing.max_hops,
             "maxSplits": config.routing.max_splits,

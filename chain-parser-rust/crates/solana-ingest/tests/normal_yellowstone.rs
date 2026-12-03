@@ -1465,7 +1465,7 @@ async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_the_durable_parent_when_a_higher_finalized_bank_waits() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
