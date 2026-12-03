@@ -38,6 +38,30 @@ fn zero_combined_input_fee_preserves_original_none_branch() {
     let q = quote_exact_in(&p, &"10".parse().unwrap(), false).unwrap();
     assert_eq!(q.amount_out.to_string(), "9");
 }
+
+#[test]
+fn legacy_cpmm_accepts_zero_trade_fee_for_both_quote_modes() {
+    use xone_domain::raydium::{LEGACY_ADAPTER, LEGACY_PROFILE};
+    use xone_protocol_math::exact_out::quote_exact_out;
+
+    let mut pool = pool();
+    pool.protocol = LEGACY_PROFILE.into();
+    pool.adapter_version = LEGACY_ADAPTER.into();
+    pool.fee_numerator = 0;
+    let state = pool.raydium_cpmm.as_mut().unwrap();
+    state.creator_fee_rate = 0;
+    state.creator_fee_share_rate = 0;
+    state.creator_fee_on = 0;
+    let input = "10".parse().unwrap();
+    let output = "9".parse().unwrap();
+    for direction in [true, false] {
+        let exact_in = quote_exact_in(&pool, &input, direction).unwrap();
+        let exact_out = quote_exact_out(&pool, &output, direction).unwrap();
+        assert_eq!(exact_in.amount_out, output);
+        assert_eq!(exact_out.amount_in, input);
+        assert_eq!(exact_out.next_pool, exact_in.next_pool);
+    }
+}
 #[test]
 fn spl_token_vault_overflow_cannot_report_a_full_swap() {
     let mut p = pool();

@@ -59,7 +59,9 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<Swap> {
     } else {
         0
     };
-    let (net_input, trade_fee, mut creator_fee) = if on_input {
+    let (net_input, trade_fee, mut creator_fee) = if on_input
+        && pool.protocol != xone_domain::raydium::LEGACY_PROFILE
+    {
         let sum = pool
             .fee_numerator
             .checked_add(creator_rate)
@@ -248,7 +250,12 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<crate
         .and_then(|n| n.checked_add(denominator - 1))
         .and_then(|n| n.checked_div(denominator))
         .ok_or_else(fail)?;
-    let (gross, trade_fee, creator_fee) = if on_input {
+    let (gross, trade_fee, creator_fee) = if pool.protocol == xone_domain::raydium::LEGACY_PROFILE {
+        // The original pre-creator calculator applies the trade fee directly,
+        // including the valid zero-rate case.
+        let gross = pre_fee(net_input, pool.fee_numerator)?;
+        (gross, ceil(gross, pool.fee_numerator)?, 0)
+    } else if on_input {
         let rate = pool
             .fee_numerator
             .checked_add(creator_rate)

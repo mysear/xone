@@ -761,7 +761,7 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
             // keep all their input. Use the undiscounted spot rate.
             (1, 1, Scope::WithVolatilePools)
         }
-        raydium::PROFILE => {
+        raydium::PROFILE | raydium::LEGACY_PROFILE => {
             pool.validate().ok()?;
             // The published reserves exclude accrued fees. Further swaps
             // increase the input reserve and reduce the output reserve.
