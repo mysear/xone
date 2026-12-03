@@ -112,13 +112,23 @@ def window_coverage(report, chain):
     elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:
         if 'consecutive_windows' in report:
             windows = report['consecutive_windows']
-            blocks = [window['snapshot_ref']['block'] for window in windows]
+            references = [window['snapshot_ref'] for window in windows]
+            blocks = [reference['block'] for reference in references]
             heights = [block['number_or_slot'] for block in blocks]
             if (not 2 <= len(heights) <= 4 or heights != list(range(heights[0], heights[0] + len(heights)))
                     or windows[-1]['snapshot_ref'] != report['snapshot_ref']
                     or windows[-1]['quotes'] != report['quotes']
                     or any(child['parent_hash'] != parent['hash'] for parent, child in zip(blocks, blocks[1:]))):
                 raise ValueError('pinned quotes do not cover consecutive verified blocks')
+            scope_fields = ('online_generation', 'canonical_epoch', 'scope_hash', 'adapter_set_hash',
+                            'owner_service', 'owner_assignment_version')
+            if any(
+                any(parent[field] != child[field] for field in scope_fields)
+                or child['journal_seq'] != parent['journal_seq'] + 1
+                or child['block']['timestamp_ms'] < parent['block']['timestamp_ms']
+                for parent, child in zip(references, references[1:])
+            ):
+                raise ValueError('pinned quotes cross an owner generation or journal discontinuity')
             rows = []
             for index, window in enumerate(windows):
                 checks = window['quote_checks']
