@@ -45,49 +45,48 @@ type Service struct {
 	checkpointErrors          atomic.Uint64
 	checkpointActive          atomic.Bool
 
-	rawMaintenance         *RawMaintenance
-	parliaProof            atomic.Pointer[parliaOwnerView]
-	constructedAt          time.Time
-	scopeTimings           map[string]*scopeRestoreStats
-	historyMu              sync.Mutex
-	historyRuntime         map[string]*HistoryRuntime
-	historyScheduler       *HistoryScheduler
-	historyContext         context.Context
-	historyCancel          context.CancelFunc
-	historyInitErrors      map[string]string
-	historyBoundScope      map[string]domain.SnapshotRef
-	historyPendingBaseline map[string]domain.SnapshotRef
-	closed                 atomic.Bool
-	providerRuntime        map[string]*ProviderRuntime
-	catalogRuntime         map[string]*CatalogRuntime
-	providerCancel         context.CancelFunc
-	providerWG             sync.WaitGroup
-	recoveries             map[string]*bootstrap.EmbeddedScopeStore
-	wsHTTPBudget           bool
-	wake                   chan struct{}
-	wsCancel               context.CancelFunc
-	wsWG                   sync.WaitGroup
-	rawSources             map[string]*rawRecorder
-	lifecycleMu            sync.Mutex
-	runContext             context.Context
-	runCancel              context.CancelFunc
-	activeContext          context.Context
-	operationWG            sync.WaitGroup
-	actorWG                sync.WaitGroup
-	actors                 map[string]*chainActor
-	startup                *startupAttempt
-	sessionsMu             sync.RWMutex
-	recoveryMu             sync.Mutex
-	source                 SnapshotSource
-	sourceMu               sync.Mutex
-	control                *control.Postgres
-	sessions               map[string]*writerSession
-	cfg                    *config.Snapshot
-	stores                 map[string]*reducer.Store
-	adapters               map[string]*evm.Adapter
-	log                    *observability.Logger
-	started                atomic.Bool
-	lastError              atomic.Uint64
+	rawMaintenance    *RawMaintenance
+	parliaProof       atomic.Pointer[parliaOwnerView]
+	constructedAt     time.Time
+	scopeTimings      map[string]*scopeRestoreStats
+	historyMu         sync.Mutex
+	historyRuntime    map[string]*HistoryRuntime
+	historyScheduler  *HistoryScheduler
+	historyContext    context.Context
+	historyCancel     context.CancelFunc
+	historyInitErrors map[string]string
+	historyBoundScope map[string]domain.SnapshotRef
+	closed            atomic.Bool
+	providerRuntime   map[string]*ProviderRuntime
+	catalogRuntime    map[string]*CatalogRuntime
+	providerCancel    context.CancelFunc
+	providerWG        sync.WaitGroup
+	recoveries        map[string]*bootstrap.EmbeddedScopeStore
+	wsHTTPBudget      bool
+	wake              chan struct{}
+	wsCancel          context.CancelFunc
+	wsWG              sync.WaitGroup
+	rawSources        map[string]*rawRecorder
+	lifecycleMu       sync.Mutex
+	runContext        context.Context
+	runCancel         context.CancelFunc
+	activeContext     context.Context
+	operationWG       sync.WaitGroup
+	actorWG           sync.WaitGroup
+	actors            map[string]*chainActor
+	startup           *startupAttempt
+	sessionsMu        sync.RWMutex
+	recoveryMu        sync.Mutex
+	source            SnapshotSource
+	sourceMu          sync.Mutex
+	control           *control.Postgres
+	sessions          map[string]*writerSession
+	cfg               *config.Snapshot
+	stores            map[string]*reducer.Store
+	adapters          map[string]*evm.Adapter
+	log               *observability.Logger
+	started           atomic.Bool
+	lastError         atomic.Uint64
 }
 
 func newChainRPC(chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.Client, error) {

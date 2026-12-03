@@ -5,7 +5,6 @@ import (
 	"time"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
-	"xone/chain-parser-go/internal/reducer"
 )
 
 func (s *Service) initHistoryLifecycle(ctx context.Context) {
@@ -18,7 +17,6 @@ func (s *Service) initHistoryLifecycle(ctx context.Context) {
 	s.historyRuntime = map[string]*HistoryRuntime{}
 	s.historyInitErrors = map[string]string{}
 	s.historyBoundScope = map[string]domain.SnapshotRef{}
-	s.historyPendingBaseline = map[string]domain.SnapshotRef{}
 	// Give the first qualified scope and normal head collector priority before
 	// admitting historical I/O. This does not enter the online ready condition.
 	s.historyScheduler = &HistoryScheduler{next: time.Now().Add(time.Second)}
@@ -33,13 +31,6 @@ func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chai
 	bound := s.historyBoundScope[chain.Key]
 	lifetime := s.historyContext
 	scheduler := s.historyScheduler
-	earliest := s.historyPendingBaseline[chain.Key]
-	if lifetime != nil && scheduler != nil &&
-		(earliest.Block.ChainKey != chain.Key || earliest.CanonicalEpoch != snapshot.Reference.CanonicalEpoch ||
-			earliest.Block.Number > snapshot.Reference.Block.Number) {
-		earliest = snapshot.Reference
-		s.historyPendingBaseline[chain.Key] = earliest
-	}
 	s.historyMu.Unlock()
 	if lifetime == nil || scheduler == nil {
 		return
@@ -74,20 +65,12 @@ func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chai
 	}
 	// This is a bounded local namespace write after the owner commit. A source or
 	// capacity failure belongs to history health and cannot revoke the snapshot.
-	if earliest.Block.Number < snapshot.Reference.Block.Number {
-		// A failed registration must not lose its baseline fact when the
-		// actor advances to a newer anchor in the same canonical epoch.
-		gap := domain.Gap{From: earliest.Block.Number, To: snapshot.Reference.Block.Number - 1,
-			Reason: reducer.HistoryBaselineFactsGap}
-		snapshot.HistoryGaps = append(append([]domain.Gap(nil), snapshot.HistoryGaps...), gap)
-	}
 	if e := history.EnqueueBaseline(ctx, snapshot); e != nil {
 		s.setHistoryInitError(chain.Key, e)
 		return
 	}
 	s.historyMu.Lock()
 	delete(s.historyInitErrors, chain.Key)
-	delete(s.historyPendingBaseline, chain.Key)
 	s.historyMu.Unlock()
 }
 func (s *Service) retryHistoryBaseline(ctx context.Context, chain config.Chain) {

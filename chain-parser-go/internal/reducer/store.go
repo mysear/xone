@@ -231,6 +231,11 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 	if e = batch.Set([]byte("online/current"), b, nil); e != nil {
 		return e
 	}
+	if kind == "ONLINE_BASELINE_COMMIT" || kind == "REORG_COMMIT" {
+		if e = s.stageHistoryBaseline(batch, snapshot.Reference); e != nil {
+			return e
+		}
+	}
 	if e = batch.Set([]byte(fmt.Sprintf("journal/%020d", snapshot.Reference.JournalSeq)), raw, nil); e != nil {
 		return e
 	}

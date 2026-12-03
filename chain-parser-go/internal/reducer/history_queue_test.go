@@ -342,6 +342,42 @@ func TestHistoryQueueRecoversBaselineDeclarationWithoutStartupReplay(t *testing.
 		t.Fatal("history open created online authority")
 	}
 }
+
+func TestHistoryQueueRecoversUnregisteredBaselineAfterHeadAdvance(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := historyBaseline(t)
+	if err = s.InstallBaseline(baseline); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	next := clone(baseline)
+	next.Reference.JournalSeq++
+	next.Reference.Block.Number++
+	next.Reference.Block.ParentHash = baseline.Reference.Block.Hash
+	next.Reference.Block.Hash = "0x" + strings.Repeat("cd", 32)
+	if err = s.Commit(next); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := historyQueue(t, s, 8)
+	status, err := q.Status(context.Background())
+	if err != nil || len(status.Gaps) != 2 || status.Gaps[0].From != baseline.Reference.Block.Number ||
+		status.Gaps[0].To != baseline.Reference.Block.Number || status.Gaps[1].To != next.Reference.Block.Number {
+		t.Fatalf("history declarations after restart: %+v, error: %v", status.Gaps, err)
+	}
+}
 func TestHistoryQueueProcessExitDurability(t *testing.T) {
 	if dir := os.Getenv("XONE_HISTORY_CRASH_TEST"); dir != "" {
 		s, e := Open(dir, "chain-parser-go", 1, 128)

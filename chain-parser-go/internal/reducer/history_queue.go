@@ -31,6 +31,38 @@ var historyQueueKey = []byte("history/jobs/v1")
 
 const HistoryBaselineFactsGap = "BASELINE_BLOCK_FACTS_NOT_COLLECTED"
 
+var historyPendingBaselineKey = []byte("history/pending-baseline")
+
+func (s *Store) pendingHistoryBaseline() (domain.SnapshotRef, error) {
+	var ref domain.SnapshotRef
+	raw, closer, err := s.db.Get(historyPendingBaselineKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return ref, nil
+	}
+	if err != nil {
+		return ref, err
+	}
+	defer closer.Close()
+	err = json.Unmarshal(raw, &ref)
+	return ref, err
+}
+
+func (s *Store) stageHistoryBaseline(batch *pebble.Batch, ref domain.SnapshotRef) error {
+	pending, err := s.pendingHistoryBaseline()
+	if err != nil {
+		return err
+	}
+	if pending.Block.ChainKey == ref.Block.ChainKey && pending.CanonicalEpoch == ref.CanonicalEpoch &&
+		pending.Block.Number <= ref.Block.Number {
+		return nil
+	}
+	raw, err := json.Marshal(ref)
+	if err != nil {
+		return err
+	}
+	return batch.Set(historyPendingBaselineKey, raw, nil)
+}
+
 type HistoryQueueOptions struct {
 	ExpectedOwner                    *domain.SnapshotRef
 	Chain, DatasetID, DecoderVersion string
@@ -191,6 +223,9 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 			return nil, errors.New("HISTORY_BASELINE_OWNER")
 		}
 		if e = q.addBaseline(context.Background(), &d, saved.Reference, saved.HistoryGaps); e != nil {
+			return nil, e
+		}
+		if e = q.consumePendingBaseline(context.Background(), &d, saved.Reference, batch); e != nil {
 			return nil, e
 		}
 	} else if !errors.Is(err, pebble.ErrNotFound) {
@@ -413,6 +448,25 @@ func (q *HistoryQueue) addBaseline(ctx context.Context, d *historyQueueDisk, r d
 	}
 	return q.addGaps(ctx, d, []domain.Gap{{From: r.Block.Number, To: r.Block.Number, Reason: HistoryBaselineFactsGap}}, &r)
 }
+
+func (q *HistoryQueue) consumePendingBaseline(ctx context.Context, d *historyQueueDisk, ref domain.SnapshotRef, batch *pebble.Batch) error {
+	pending, err := q.store.pendingHistoryBaseline()
+	if err != nil || pending.Block.ChainKey == "" {
+		return err
+	}
+	if pending.Block.ChainKey != ref.Block.ChainKey || pending.CanonicalEpoch != ref.CanonicalEpoch ||
+		pending.Block.Number > ref.Block.Number {
+		return ErrHistoryRevision
+	}
+	if pending.Block.Number < ref.Block.Number {
+		gap := domain.Gap{From: pending.Block.Number, To: ref.Block.Number - 1, Reason: HistoryBaselineFactsGap}
+		if err := q.addGaps(ctx, d, []domain.Gap{gap}, &ref); err != nil {
+			return err
+		}
+	}
+	return batch.Delete(historyPendingBaselineKey, nil)
+}
+
 func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) error {
 	if s.Reference.OwnerService != q.store.owner || s.Reference.OwnerAssignmentVersion != q.store.assignment || s.Reference.Block.ChainKey != q.options.Chain {
 		return errors.New("HISTORY_BASELINE_OWNER")
@@ -432,6 +486,9 @@ func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) e
 		return e
 	}
 	if e = q.addBaseline(ctx, &d, s.Reference, s.HistoryGaps); e != nil {
+		return e
+	}
+	if e = q.consumePendingBaseline(ctx, &d, s.Reference, b); e != nil {
 		return e
 	}
 	return q.save(ctx, d, b)
