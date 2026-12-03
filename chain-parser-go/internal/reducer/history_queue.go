@@ -222,11 +222,19 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 		if saved.Reference.Block.ChainKey != o.Chain || saved.Reference.OwnerService != s.owner || saved.Reference.OwnerAssignmentVersion > s.assignment {
 			return nil, errors.New("HISTORY_BASELINE_OWNER")
 		}
-		if e = q.addBaseline(context.Background(), &d, saved.Reference, saved.HistoryGaps); e != nil {
-			return nil, e
+		compactCompletedHistoryJobs(&d)
+		previousJobs := append([]HistoryJob(nil), d.Jobs...)
+		e = q.addBaseline(context.Background(), &d, saved.Reference, saved.HistoryGaps)
+		if e == nil {
+			e = q.consumePendingBaseline(context.Background(), &d, saved.Reference, batch)
 		}
-		if e = q.consumePendingBaseline(context.Background(), &d, saved.Reference, batch); e != nil {
-			return nil, e
+		if e != nil {
+			if !errors.Is(e, ErrHistoryCapacity) || len(previousJobs) == 0 {
+				return nil, e
+			}
+			// Keep the prior queue runnable. The owner can retry the baseline
+			// after nearby jobs finish without losing the durable marker.
+			d.Jobs = previousJobs
 		}
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return nil, err
@@ -578,6 +586,23 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 	return nil
 }
 
+func compactCompletedHistoryJobs(d *historyQueueDisk) {
+	jobs := d.Jobs[:0]
+	for _, job := range d.Jobs {
+		if len(jobs) > 0 {
+			last := &jobs[len(jobs)-1]
+			if last.Done && job.Done && last.To+1 == job.From {
+				// Keep the end block metadata from the right-hand range.
+				job.From = last.From
+				*last = job
+				continue
+			}
+		}
+		jobs = append(jobs, job)
+	}
+	d.Jobs = jobs
+}
+
 func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, error) {
 	if e := ctx.Err(); e != nil {
 		return HistoryClaim{}, e
@@ -802,6 +827,9 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	j.Next++
 	d.FactBlocks++
 	d.Bytes += addedBytes
+	if j.Done {
+		compactCompletedHistoryJobs(&d)
+	}
 	return q.save(ctx, d, b)
 }
 func (q *HistoryQueue) Retry(ctx context.Context, c HistoryClaim, at time.Time, code string) error {
