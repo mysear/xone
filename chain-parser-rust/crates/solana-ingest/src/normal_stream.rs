@@ -44,6 +44,8 @@ pub struct StreamEvidence {
     pub manifest_sha256: String,
     #[serde(default)]
     pub manifest_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) intermediate_manifests: Vec<crate::owner_scope::NativeManifestRef>,
     pub catalog_revision: u64,
     pub catalog_identity: String,
 }
@@ -354,6 +356,7 @@ impl Parser {
             let mut assembler: Option<StreamAssembler> = None;
             let mut assembly_scope = std::collections::BTreeSet::new();
             let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
+            let mut intermediate_manifests = Vec::<crate::owner_scope::NativeManifestRef>::new();
             let mut published_in_session = false;
             let mut replay_sufficient = false;
             let mut replay_parent = None;
@@ -419,7 +422,7 @@ impl Parser {
                         return Err(err("STREAM_REPLAY_WINDOW_INSUFFICIENT"));
                     }
                     if !proofs.contains_key(&bank) {
-                        if proofs.len() >= cfg.max_stream_slots {
+                        if proofs.len() + intermediate_manifests.len() >= cfg.max_stream_slots {
                             return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
                         }
                         let filename = format!(
@@ -514,7 +517,10 @@ impl Parser {
                         a.seal_native_versions(&record.frame.source,std::mem::take(&mut proof.native_writes))?;
                         a.seal_accounts(&record.frame.source, proof.completion.clone())?;
                         proofs.insert(bank, proof);
-                        *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|p|[p.manifest.bank.blockhash.clone(),p.manifest.parent.blockhash.clone()]).collect();
+                        *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values()
+                            .flat_map(|p|[p.manifest.bank.blockhash.clone(),p.manifest.parent.blockhash.clone()])
+                            .chain(intermediate_manifests.iter().map(|reference| reference.blockhash.clone()))
+                            .collect();
                     }
                 }
                 let Some(a) = assembler.as_mut() else {
@@ -531,7 +537,19 @@ impl Parser {
                         .ok_or_else(|| err("BANK_MANIFEST_REQUIRED"))?;
                     // A complete intermediate bank cannot reopen owner scope
                     // or reset its deadline while a higher boundary lacks evidence.
-                    if !a.ready() { continue; }
+                    if !a.ready() {
+                        intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
+                            filename: format!(
+                                "{}-{}-{}.json",
+                                record.frame.source.session_id, committed.bank.slot, committed.bank.bank_id
+                            ),
+                            blockhash: committed.blockhash,
+                            sha256: xone_domain::hash(&proof.manifest)?,
+                            bytes: proof.source_bytes as u64,
+                            pool_ids: target.pools.iter().map(|pool| pool.id.clone()).collect(),
+                        });
+                        continue;
+                    }
                     finalized_block_deadline = None;
                     let full=Arc::new(committed);
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
@@ -555,6 +573,7 @@ impl Parser {
                         wal_record_sha256: record.cursor.record_sha256.clone(),
                         manifest_sha256: xone_domain::hash(&proof.manifest)?,
                         manifest_bytes:proof.source_bytes as u64,
+                        intermediate_manifests: std::mem::take(&mut intermediate_manifests),
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),
                     };

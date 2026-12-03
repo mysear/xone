@@ -70,15 +70,7 @@ impl Ledger {
             "{}-{}-{}.json",
             source.session_id, block.number_or_slot, source.bank_id
         );
-        if let Some(existing) = self.manifests.get(&filename) {
-            if existing.sha256 != source.manifest_sha256 || existing.blockhash != block.hash {
-                return Err(ScopeError::StoreConflict);
-            }
-            // A later scope publication may reuse this Bank. Replay starts with its original scope.
-            return Ok(());
-        }
-        self.manifests.insert(
-            filename.clone(),
+        for reference in source.intermediate_manifests.into_iter().chain(std::iter::once(
             NativeManifestRef {
                 filename,
                 blockhash: block.hash.clone(),
@@ -90,7 +82,16 @@ impl Ledger {
                     .map(|pool| pool.pool_id.clone())
                     .collect(),
             },
-        );
+        )) {
+            if let Some(existing) = self.manifests.get(&reference.filename) {
+                if existing.sha256 != reference.sha256 || existing.blockhash != reference.blockhash {
+                    return Err(ScopeError::StoreConflict);
+                }
+                // Replay starts with the original scope even if a later publication reuses the Bank.
+                continue;
+            }
+            self.manifests.insert(reference.filename.clone(), reference);
+        }
         Ok(())
     }
 }
@@ -1244,7 +1245,7 @@ impl Store {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct NativeManifestRef {
     pub filename: String,
     pub blockhash: String,
