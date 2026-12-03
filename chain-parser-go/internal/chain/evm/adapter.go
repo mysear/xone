@@ -232,7 +232,7 @@ func (a *Adapter) readBlock(ctx context.Context, tag string, requireReference bo
 	}
 	observed, err := quantity(block.Number)
 	if err != nil || observed != height {
-		return RawBlock{}, errors.New("BLOCK_HEIGHT_MISMATCH")
+		return RawBlock{}, rpc.ErrBlockHeightMismatch
 	}
 	return block, nil
 }

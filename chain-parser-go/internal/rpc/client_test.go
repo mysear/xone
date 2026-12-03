@@ -30,12 +30,12 @@ func TestWrongChainQuarantinedAndResponseBounded(t *testing.T) {
 }
 
 func TestForkConfirmationRequiresDistinctAgreeingProviders(t *testing.T) {
-	server := func(hash string) *httptest.Server {
+	server := func(number, hash string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":%q,"parentHash":"parent"}}`, hash)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":%q,"hash":%q,"parentHash":"parent"}}`, number, hash)
 		}))
 	}
-	a, b, bad := server("fork"), server("fork"), server("other")
+	a, b, bad := server("0x64", "fork"), server("0x64", "fork"), server("0x64", "other")
 	defer a.Close()
 	defer b.Close()
 	defer bad.Close()
@@ -47,5 +47,11 @@ func TestForkConfirmationRequiresDistinctAgreeingProviders(t *testing.T) {
 	}
 	if e := New([]string{a.URL, b.URL}, time.Second, 1024).ConfirmEVMBlock(context.Background(), 100, "fork", "parent"); e != nil {
 		t.Fatal(e)
+	}
+	wrongHeight := server("0x65", "fork")
+	defer wrongHeight.Close()
+	e := New([]string{a.URL, b.URL, wrongHeight.URL}, time.Second, 1024).ConfirmEVMBlock(context.Background(), 100, "fork", "parent")
+	if e == nil || e.Error() != "FORK_PROVIDER_DISAGREEMENT" {
+		t.Fatalf("wrong height must report provider disagreement, got %v", e)
 	}
 }

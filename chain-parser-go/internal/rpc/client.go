@@ -175,7 +175,7 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		// Identity probes can verify a configured genesis hash from a
 		// hash-only response. Full consumers still validate the block layout.
 		if block.Number != requested && !(requested == "0x0" && len(block.Number) == 0) {
-			return errors.New("BLOCK_HEIGHT_MISMATCH")
+			return ErrBlockHeightMismatch
 		}
 	}
 	// Validate in isolation before touching the caller. Standard JSON type
@@ -482,6 +482,7 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 }
 
 var ErrWrongGenesis = errors.New("RPC_WRONG_GENESIS")
+var ErrBlockHeightMismatch = errors.New("BLOCK_HEIGHT_MISMATCH")
 
 // VerifyEVMGenesis checks the configured genesis on an already selected
 // endpoint. Some public gateways forbid height zero but serve the fixed hash.
@@ -530,6 +531,7 @@ func (c *Client) ConfirmEVMBlock(ctx context.Context, number uint64, hash, paren
 	defer cancel()
 	seen := map[string]bool{}
 	confirmed := 0
+	tag := fmt.Sprintf("0x%x", number)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -538,8 +540,7 @@ func (c *Client) ConfirmEVMBlock(ctx context.Context, number uint64, hash, paren
 			continue
 		}
 		seen[url] = true
-		skip := c.isQuarantined(url)
-		if skip {
+		if c.isQuarantined(url) {
 			continue
 		}
 		var b struct {
@@ -547,16 +548,19 @@ func (c *Client) ConfirmEVMBlock(ctx context.Context, number uint64, hash, paren
 			Hash   string `json:"hash"`
 			Parent string `json:"parentHash"`
 		}
-		if e := c.attempt(ctx, url, "eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", number), false}, &b); e != nil {
+		if e := c.attempt(ctx, url, "eth_getBlockByNumber", []any{tag, false}, &b); e != nil {
 			if errors.Is(e, ErrRecordingFailed) {
 				return e
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if errors.Is(e, ErrBlockHeightMismatch) {
+				return errors.New("FORK_PROVIDER_DISAGREEMENT")
+			}
 			return errors.New("FORK_CONFIRMATION_UNAVAILABLE")
 		}
-		if b.Number != fmt.Sprintf("0x%x", number) || !SameEVMHash(b.Hash, hash) || !SameEVMHash(b.Parent, parent) {
+		if b.Number != tag || !SameEVMHash(b.Hash, hash) || !SameEVMHash(b.Parent, parent) {
 			return errors.New("FORK_PROVIDER_DISAGREEMENT")
 		}
 		confirmed++

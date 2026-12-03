@@ -10,6 +10,8 @@ import (
 	"hash"
 	"slices"
 	"strings"
+
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // Normalize only actual 32-byte hexadecimal identities; legacy synthetic test
@@ -166,7 +168,7 @@ func (a *Adapter) verifyReceiptWitnesses(ctx context.Context, block RawBlock, re
 		witness := Adapter{Client: provider, Chain: a.Chain}
 		anchor, err := witness.Block(ctx, block.Number)
 		if err != nil {
-			return errors.New("RECEIPT_WITNESS_UNAVAILABLE")
+			return receiptWitnessReadError(err)
 		}
 		if !sameReceiptAnchor(block, anchor) {
 			return errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
@@ -177,7 +179,7 @@ func (a *Adapter) verifyReceiptWitnesses(ctx context.Context, block RawBlock, re
 			if errors.As(err, &invalid) {
 				return errors.New("RECEIPT_WITNESS_INVALID")
 			}
-			return errors.New("RECEIPT_WITNESS_UNAVAILABLE")
+			return receiptWitnessReadError(err)
 		}
 		digest, err := receiptDigest(ctx, anchor, observed)
 		if err != nil {
@@ -190,11 +192,23 @@ func (a *Adapter) verifyReceiptWitnesses(ctx context.Context, block RawBlock, re
 		// canonical block again after its last receipt, under the outer total budget.
 		after, err := witness.Block(ctx, block.Number)
 		if err != nil {
-			return errors.New("RECEIPT_WITNESS_UNAVAILABLE")
+			return receiptWitnessReadError(err)
 		}
 		if !sameReceiptAnchor(anchor, after) {
 			return errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
 		}
 	}
 	return nil
+}
+
+func receiptWitnessReadError(err error) error {
+	switch {
+	case errors.Is(err, rpc.ErrRecordingFailed),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
+	case errors.Is(err, rpc.ErrBlockHeightMismatch):
+		return errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
+	default:
+		return errors.New("RECEIPT_WITNESS_UNAVAILABLE")
+	}
 }

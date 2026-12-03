@@ -210,7 +210,10 @@ func nativeBusinessAddresses(chain config.Chain, block RawBlock) []string {
 }
 func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock, err error) {
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
-		return a.Block(ctx, block.Number)
+		// State and historical block references have a representable clock.
+		// Receipt-only callers can also recheck their raw timestamp unchanged.
+		_, timestampErr := checkedEVMTimestampMS(block.Timestamp)
+		return a.readBlock(ctx, block.Number, timestampErr == nil)
 	}
 	if block.nativeSession == nil || block.nativeSession.ctx != ctx {
 		return RawBlock{}, errors.New("NATIVE_NORMAL_BODY_PROOF_REQUIRED")
