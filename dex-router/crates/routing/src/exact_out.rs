@@ -321,27 +321,63 @@ pub fn evaluate_path_context(
     output: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<ExactOutPathQuote> {
-    xone_domain::validate_pool_dependencies(pools.values())?;
-    if let Some(funds) = funds {
-        validate_funds(pools, funds)?;
-    }
-    if edges.is_empty() || output.0.is_zero() {
-        return Err(err("EXACT_OUT_INVALID_PATH"));
-    }
-    let mut chain = None;
-    for (key, pool) in pools.iter() {
-        if key != &pool.pool_id {
-            return Err(err("PHYSICAL_POOL_MAP_KEY"));
-        }
-        if chain.is_some_and(|c| c != pool.chain_key.as_str()) {
-            return Err(err("CROSS_CHAIN_ROUTE"));
-        }
-        chain = Some(pool.chain_key.as_str());
-    }
-    let excluded = xone_domain::unavailable_pool_reasons(pools.values())?;
-    let (quote, next_pools) = replay_exact_out(pools, chain, &excluded, edges, output, funds)?;
+    let (quote, next_pools) = ExactOutSnapshot::new(pools, funds)?.replay(edges, output)?;
     *pools = next_pools;
     Ok(quote)
+}
+
+pub struct ExactOutSnapshot<'a> {
+    pools: &'a BTreeMap<String, Pool>,
+    chain: Option<&'a str>,
+    excluded: BTreeMap<String, String>,
+    funds: Option<Funds<'a>>,
+}
+
+impl<'a> ExactOutSnapshot<'a> {
+    pub fn new(pools: &'a BTreeMap<String, Pool>, funds: Option<Funds<'a>>) -> Result<Self> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
+        if let Some(funds) = funds {
+            validate_funds(pools, funds)?;
+        }
+        let mut chain = None;
+        for (key, pool) in pools {
+            if key != &pool.pool_id {
+                return Err(err("PHYSICAL_POOL_MAP_KEY"));
+            }
+            if chain.is_some_and(|c| c != pool.chain_key.as_str()) {
+                return Err(err("CROSS_CHAIN_ROUTE"));
+            }
+            chain = Some(pool.chain_key.as_str());
+        }
+        Ok(Self {
+            pools,
+            chain,
+            funds,
+            excluded: xone_domain::unavailable_pool_reasons(pools.values())?,
+        })
+    }
+
+    fn replay(
+        &self,
+        edges: &[Edge],
+        output: &Amount,
+    ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+        if edges.is_empty() || output.0.is_zero() {
+            return Err(err("EXACT_OUT_INVALID_PATH"));
+        }
+        replay_exact_out(
+            self.pools,
+            self.chain,
+            &self.excluded,
+            edges,
+            output,
+            self.funds,
+        )
+    }
+
+    pub fn quote(&self, edges: &[Edge], output: &Amount) -> Result<ExactOutPathQuote> {
+        self.replay(edges, output).map(|(quote, _)| quote)
+    }
 }
 
 fn replay_exact_out(

@@ -19,7 +19,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    exact_out::{compare_input_rates, evaluate_path_context, ExactOutPathQuote},
+    exact_out::{compare_input_rates, evaluate_path_context, ExactOutPathQuote, ExactOutSnapshot},
     Edge, Funds,
 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -300,6 +300,7 @@ impl Solver<'_, '_, '_> {
             .iter()
             .map(|pool| (pool.pool_id.clone(), pool.clone()))
             .collect();
+        let snapshot = ExactOutSnapshot::new(&base, self.funds)?;
         let parts = self.limits.parts;
         let boundaries = &self.boundaries;
         let width = parts + 1;
@@ -347,14 +348,10 @@ impl Solver<'_, '_, '_> {
                                     }
                                     self.evaluations += 1;
                                     let target = Amount::checked(target)?;
-                                    let quote = evaluate_path_context(
-                                        &mut base.clone(),
-                                        &path.edges,
-                                        &target,
-                                        self.funds,
-                                    )
-                                    .ok()
-                                    .filter(|quote| quote.amount_out == target);
+                                    let quote = snapshot
+                                        .quote(&path.edges, &target)
+                                        .ok()
+                                        .filter(|quote| quote.amount_out == target);
                                     entry.insert(quote.map(|quote| quote.amount_in))
                                 }
                             };
