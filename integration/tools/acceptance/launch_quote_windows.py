@@ -102,6 +102,8 @@ def main():
     parser.add_argument('--solana-capture-timeout', type=int, default=300)
     parser.add_argument('--require-bidirectional-coverage', action='store_true',
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
+    parser.add_argument('--require-bidirectional-multihop-coverage', action='store_true',
+                        help='require both directions and modes on multi-hop quotes for every planned combination')
     args = parser.parse_args()
     if not 1 <= args.solana_capture_timeout < args.case_timeout:
         parser.error('the case timeout must exceed the Solana capture timeout')
@@ -132,10 +134,13 @@ def main():
     result = summarize(targets, observations)
     result['windows'] = outcomes
     result['bidirectional_coverage_required'] = args.require_bidirectional_coverage
+    result['bidirectional_multihop_coverage_required'] = args.require_bidirectional_multihop_coverage
     (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     windows_passed = all(row['status'] == 'PASSED' for row in outcomes)
     coverage_passed = not args.require_bidirectional_coverage or result['bidirectional_coverage_complete']
-    return 0 if windows_passed and coverage_passed else 1
+    multihop_passed = (not args.require_bidirectional_multihop_coverage
+                       or result['bidirectional_multihop_coverage_complete'])
+    return 0 if windows_passed and coverage_passed and multihop_passed else 1
 
 
 if __name__ == '__main__':
