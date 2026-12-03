@@ -611,6 +611,7 @@ func (c *Client) confirmEVMBlock(ctx context.Context, number uint64, hash, paren
 	defer cancel()
 	seen := map[string]bool{}
 	confirmed := 0
+	deferred := false
 	tag := fmt.Sprintf("0x%x", number)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -639,6 +640,11 @@ func (c *Client) confirmEVMBlock(ctx context.Context, number uint64, hash, paren
 			if errors.Is(e, ErrBlockHeightMismatch) {
 				return errors.New("FORK_PROVIDER_DISAGREEMENT")
 			}
+			if errors.Is(e, errProviderCooling) ||
+				((e.Error() == "RPC_HTTP_429" || e.Error() == "RPC_HTTP_503") && c.state(url).budget.cooling(time.Now())) {
+				deferred = true
+				continue
+			}
 			return errors.New("FORK_CONFIRMATION_UNAVAILABLE")
 		}
 		if b.Number != tag || !SameEVMHash(b.Hash, hash) || !SameEVMHash(b.Parent, parent) ||
@@ -648,6 +654,9 @@ func (c *Client) confirmEVMBlock(ctx context.Context, number uint64, hash, paren
 		confirmed++
 	}
 	if confirmed < 2 {
+		if deferred {
+			return errors.New("FORK_CONFIRMATION_UNAVAILABLE")
+		}
 		// Legacy diagnostic retained for compatibility. This checks distinct
 		// endpoints only; provider independence requires external evidence.
 		return errors.New("FORK_INDEPENDENT_PROVIDER_REQUIRED")
