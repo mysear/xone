@@ -184,11 +184,6 @@ impl AllocationExecution<'_> {
         Ok(bound.filter(constant_product_bound::Bound::is_tight))
     }
 
-    fn check_hard_budget(&self) -> Result<()> {
-        self.check_deadline()?;
-        xone_protocol_math::work_budget::check_traversal_budget()
-    }
-
     fn check_deadline(&self) -> Result<()> {
         if self.runtime.budget.is_some_and(|(cancel, deadline)| {
             cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
@@ -199,7 +194,7 @@ impl AllocationExecution<'_> {
     }
 
     fn check(&self, has_complete_allocation: bool) -> Result<()> {
-        self.check_hard_budget()?;
+        self.check_deadline()?;
         if has_complete_allocation
             && self
                 .refinement_until
@@ -212,9 +207,9 @@ impl AllocationExecution<'_> {
 
     fn finish(&self, refinement: Result<()>) -> Result<bool> {
         match refinement {
-            Ok(()) => self.check_hard_budget().map(|()| false),
+            Ok(()) => self.check_deadline().map(|()| false),
             Err(error) if self.refinement_until.is_some() && error.0 == REFINEMENT_CUTOFF => {
-                self.check_hard_budget().map(|()| true)
+                self.check_deadline().map(|()| true)
             }
             Err(error) => Err(error),
         }
@@ -226,7 +221,15 @@ impl AllocationExecution<'_> {
                 self.check_deadline()?;
                 Ok((false, true))
             }
-            result => result.map(|deadline_hit| (deadline_hit, false)),
+            Ok(deadline_hit) => {
+                let exhausted = xone_protocol_math::work_budget::traversal_usage()
+                    .is_some_and(|usage| usage.exhausted);
+                if exhausted && !has_best {
+                    return Err(err("TRAVERSAL_BUDGET_EXHAUSTED"));
+                }
+                Ok((deadline_hit, exhausted))
+            }
+            Err(error) => Err(error),
         }
     }
 }

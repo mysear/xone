@@ -212,7 +212,7 @@ impl Solver<'_, '_, '_> {
                 }
                 if let Some(scorer) = &mut self.scorer {
                     let eligible = scorer.consider(&candidate)?;
-                    self.execution.check_hard_budget()?;
+                    self.execution.check_deadline()?;
                     if !eligible {
                         return Ok(None);
                     }
@@ -755,7 +755,7 @@ fn optimize_inner<'a>(
         parts,
         ..limits
     };
-    execution.check_hard_budget()?;
+    execution.check_deadline()?;
     let mut unique = BTreeSet::new();
     if paths
         .iter()

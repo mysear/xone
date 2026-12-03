@@ -255,7 +255,7 @@ impl Solver<'_, '_, '_> {
         if complete {
             if let Some(scorer) = &mut self.scorer {
                 let eligible = scorer.consider(&allocation)?;
-                self.execution.check_hard_budget()?;
+                self.execution.check_deadline()?;
                 if !eligible {
                     return Ok(None);
                 }
@@ -486,6 +486,7 @@ impl Solver<'_, '_, '_> {
             if !self.replay(&proposal)?.is_some_and(|allocation| {
                 allocation.gross_buy_amount.0 == expected && allocation.sell_amount == *self.input
             }) {
+                xone_protocol_math::work_budget::check_traversal_budget()?;
                 return Err(err("EXACT_IN_GRID_REPLAY_MISMATCH"));
             }
             completed.insert(proposal);
@@ -779,7 +780,7 @@ fn optimize_inner<'a>(
     {
         return Err(err("INVALID_OPTIMIZER_BUDGET"));
     }
-    execution.check_hard_budget()?;
+    execution.check_deadline()?;
     let mut unique = BTreeSet::new();
     if paths
         .iter()
