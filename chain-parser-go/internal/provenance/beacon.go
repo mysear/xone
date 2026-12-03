@@ -9,6 +9,8 @@ import (
 	beacon "github.com/ethereum/go-ethereum/beacon/types"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 const MaxBootstrapBytes = 128 << 10
@@ -21,6 +23,7 @@ type BeaconBinding struct {
 	Fork          string      `json:"fork"`
 	CommitteeRoot common.Hash `json:"committee_root"`
 	ExecutionHash common.Hash `json:"execution_hash"`
+	ParentRoot    common.Hash `json:"parent_root"`
 }
 
 type lightHeader struct {
@@ -101,6 +104,9 @@ func VerifyWithBeaconCheckpoint(e Evidence, rootText string, raw []byte) (Report
 	if err != nil {
 		return Report{}, err
 	}
+	if err := verifyBeaconExecutionParent(e.Block, binding.ParentRoot); err != nil {
+		return Report{}, err
+	}
 	report.BeaconCheckpoint = binding
 	return report, nil
 }
@@ -138,5 +144,21 @@ func verifyCheckpoint(rootText string, raw []byte) (*BeaconBinding, *beacon.Seri
 	if err := bootstrap.Validate(); err != nil {
 		return nil, nil, invalid("BEACON_COMMITTEE_BRANCH")
 	}
-	return &BeaconBinding{Root: root, Slot: h.Beacon.Slot, Fork: response.Version, CommitteeRoot: bootstrap.CommitteeRoot, ExecutionHash: payload.BlockHash()}, committee, nil
+	return &BeaconBinding{Root: root, Slot: h.Beacon.Slot, Fork: response.Version, CommitteeRoot: bootstrap.CommitteeRoot, ExecutionHash: payload.BlockHash(), ParentRoot: h.Beacon.ParentRoot}, committee, nil
+}
+
+func verifyBeaconExecutionParent(raw json.RawMessage, parent common.Hash) error {
+	var header types.Header
+	if json.Unmarshal(raw, &header) != nil || header.Number == nil {
+		return invalid("BEACON_EXECUTION_HEADER_ENCODING")
+	}
+	return checkBeaconExecutionParent(&header, parent)
+}
+
+func checkBeaconExecutionParent(header *types.Header, parent common.Hash) error {
+	if params.MainnetChainConfig.IsCancun(header.Number, header.Time) &&
+		(header.ParentBeaconRoot == nil || *header.ParentBeaconRoot != parent) {
+		return invalid("BEACON_EXECUTION_PARENT_ROOT")
+	}
+	return nil
 }

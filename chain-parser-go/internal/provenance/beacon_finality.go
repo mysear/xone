@@ -22,6 +22,7 @@ type FinalityBinding struct {
 	SignatureSlot   uint64      `json:"signature_slot"`
 	Signers         int         `json:"signers"`
 	ExecutionHash   common.Hash `json:"execution_hash"`
+	ParentRoot      common.Hash `json:"parent_root"`
 }
 
 // VerifyWithBeaconFinality checks a same-period finality update against the
@@ -44,6 +45,9 @@ func verifyBeaconFinality(e Evidence, root string, bootstrap, raw []byte, transi
 	}
 	report, err := Verify(e)
 	if err != nil {
+		return Report{}, err
+	}
+	if err := verifyBeaconExecutionParent(e.Block, proof.finality.ParentRoot); err != nil {
 		return Report{}, err
 	}
 	if err := proof.bind(&report); err != nil {
@@ -144,7 +148,7 @@ func verifyExecutionFinality(root string, bootstrap, raw []byte, transitions []c
 	if err != nil {
 		return nil, invalid("BEACON_PAYLOAD_ENCODING")
 	}
-	return &VerifiedExecutionFinality{checkpoint: pin, transitions: history, finality: FinalityBinding{ExecutionNumber: number, FinalizedRoot: finalizedRoot, FinalizedSlot: finalized.Slot, AttestedRoot: attested.Hash(), AttestedSlot: attested.Slot, SignatureSlot: u.SignatureSlot, Signers: u.Signature.SignerCount(), ExecutionHash: payload.BlockHash()}}, nil
+	return &VerifiedExecutionFinality{checkpoint: pin, transitions: history, finality: FinalityBinding{ExecutionNumber: number, FinalizedRoot: finalizedRoot, FinalizedSlot: finalized.Slot, AttestedRoot: attested.Hash(), AttestedSlot: attested.Slot, SignatureSlot: u.SignatureSlot, Signers: u.Signature.SignerCount(), ExecutionHash: payload.BlockHash(), ParentRoot: finalized.ParentRoot}}, nil
 }
 
 type committeeUpdate struct {
