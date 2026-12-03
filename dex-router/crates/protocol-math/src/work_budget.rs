@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use xone_domain::{err, Result};
 
+pub const COUNTING_RULE: &str = "TICK_BIN_AND_BITMAP_LOOP_VISITS_INCLUDING_FAILED_PROBES";
+
 #[derive(Clone, Copy, Debug)]
 pub struct TraversalUsage {
     pub limit: u64,

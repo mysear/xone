@@ -94,7 +94,7 @@ impl Api {
                 response["quality"]["traversalBudget"] = serde_json::json!({
                     "version": 1, "maxTouchedTicks": usage.limit,
                     "consumedSteps": usage.consumed, "budgetExhausted": usage.exhausted,
-                    "counting": "TICK_AND_BIN_LOOP_VISITS_INCLUDING_FAILED_PROBES"
+                    "counting": xone_protocol_math::work_budget::COUNTING_RULE
                 });
                 Ok(response)
             } else {
