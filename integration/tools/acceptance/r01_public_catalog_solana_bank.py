@@ -1498,9 +1498,24 @@ def compare_live_archived_quotes(observation, offline):
             if live['kind'] == 'EXACT_OUT':
                 fields += ('inputBudget', 'maxSellAmount', 'unusedInputBudget', 'refund')
         require(all(live[field] == estimate[field] for field in fields), 'native-capture-live-offline-amounts')
-        comparisons.append({'kind': live['kind'], 'amounts': {field: live[field] for field in fields},
-                            'live_quote_sha256': canonical_json_digest(live),
-                            'archived_estimate_sha256': canonical_json_digest(estimate)})
+        comparison = {'kind': live['kind'], 'amounts': {field: live[field] for field in fields},
+                      'live_quote_sha256': canonical_json_digest(live),
+                      'archived_estimate_sha256': canonical_json_digest(estimate)}
+        if offline.get('estimate_request_binding_version') == 1:
+            def route_commitment(quote):
+                routes = quote.get('routes')
+                require(isinstance(routes, list) and routes, 'native-capture-live-offline-routes')
+                if quote['kind'] == 'EXACT_IN':
+                    routes = [{'amount_in': route['amount_in'], 'amount_out': route['amount_out'],
+                               'tokens': route['path']['tokens'], 'edges': route['path']['edges']}
+                              for route in routes]
+                return canonical_json_digest(routes)
+
+            live_routes = route_commitment(live)
+            archived_routes = route_commitment(estimate)
+            comparison.update(live_routes_sha256=live_routes, archived_routes_sha256=archived_routes,
+                              routes_match=live_routes == archived_routes)
+        comparisons.append(comparison)
     return {'block': offline['block'], 'scope_hash': offline['scope_hash'],
             'request_sha256': offline['request_sha256'], 'search_policy_hash': offline['search_policy_hash'],
             'cases': comparisons}
