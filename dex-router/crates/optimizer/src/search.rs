@@ -1063,7 +1063,7 @@ fn optimize_inner<'a>(
             grid_exhaustive = !seed_limited && !solver.exhausted;
             return Ok(());
         }
-        if seed_limited && solver.best.is_none() {
+        if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
             let seeds = capacity_seeds(input, splits, None, paths.iter().enumerate().map(|(index, path)| {
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
@@ -1109,7 +1109,8 @@ fn optimize_inner<'a>(
                 solver.evaluations + (limits.max_evaluations - solver.evaluations) / 2
             } else if count <= limits.max_evaluations {
                 // Leave room for every unvisited grid plan when the grid fits.
-                limits.max_evaluations - count.saturating_sub(solver.evaluations)
+                let grid_evaluations = solver.evaluations - solver.off_grid_evaluations;
+                limits.max_evaluations - count.saturating_sub(grid_evaluations)
             } else {
                 limits.max_evaluations
             };
