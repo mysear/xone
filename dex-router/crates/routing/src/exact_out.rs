@@ -903,7 +903,7 @@ fn search_candidates_inner(
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
-        let neighbors = graph.incoming.get(&token).into_iter().flatten();
+        let neighbors = graph.incoming.get(&token).into_iter().flat_map(|edges| edges.iter());
         let prioritize_terminal = execution.max_pools_per_hop.is_some();
         let terminal = neighbors
             .clone()

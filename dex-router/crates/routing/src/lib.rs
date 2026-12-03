@@ -55,7 +55,7 @@ pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub adjacency: BTreeMap<String, Arc<Vec<Edge>>>,
-    incoming: Arc<BTreeMap<String, Vec<(String, Edge)>>>,
+    incoming: BTreeMap<String, Arc<Vec<(String, Edge)>>>,
     pub chain_key: String,
     /// Canonical pools retained in the source view but unavailable to this engine.
     pub excluded_pools: BTreeMap<String, String>,
@@ -217,6 +217,7 @@ impl Graph {
             .collect();
         let mut next = Self {
             adjacency: self.adjacency.clone(),
+            incoming: self.incoming.clone(),
             pool_sources: self.pool_sources.clone(),
             ..Self::default()
         };
@@ -258,6 +259,7 @@ impl Graph {
             .enumerate()
             .map(|(i, id)| (id.as_str(), i))
             .collect();
+        let mut changed_sources = BTreeSet::new();
         for from in affected {
             let mut edges: Vec<Edge> = self
                 .adjacency
@@ -270,31 +272,65 @@ impl Graph {
             edges.extend(additions.remove(&from).unwrap_or_default());
             edges.sort_by_key(|edge| rank[edge.pool_id.as_str()]);
             if edges.is_empty() {
-                next.adjacency.remove(&from);
+                if next.adjacency.remove(&from).is_some() {
+                    changed_sources.insert(from);
+                }
             } else if self
                 .adjacency
                 .get(&from)
                 .is_none_or(|old| old.as_ref() != &edges)
             {
-                next.adjacency.insert(from, Arc::new(edges));
+                next.adjacency.insert(from.clone(), Arc::new(edges));
+                changed_sources.insert(from);
+            }
+        }
+        let mut incoming_changes = BTreeMap::<String, Vec<(String, Edge)>>::new();
+        for source in &changed_sources {
+            if let Some(edges) = self.adjacency.get(source) {
+                for edge in edges.iter() {
+                    incoming_changes.entry(edge.to.clone()).or_default();
+                }
+            }
+            if let Some(edges) = next.adjacency.get(source) {
+                for edge in edges.iter() {
+                    incoming_changes
+                        .entry(edge.to.clone())
+                        .or_default()
+                        .push((source.clone(), edge.clone()));
+                }
+            }
+        }
+        for (target, mut edges) in incoming_changes {
+            if let Some(previous) = self.incoming.get(&target) {
+                edges.extend(
+                    previous
+                        .iter()
+                        .filter(|(source, _)| !changed_sources.contains(source))
+                        .cloned(),
+                );
+            }
+            if edges.is_empty() {
+                next.incoming.remove(&target);
+            } else {
+                // Match a full transpose: source token order, then pool order.
+                edges.sort_by(|(a, a_edge), (b, b_edge)| {
+                    a.cmp(b).then_with(|| {
+                        rank[a_edge.pool_id.as_str()].cmp(&rank[b_edge.pool_id.as_str()])
+                    })
+                });
+                if self
+                    .incoming
+                    .get(&target)
+                    .is_none_or(|old| old.as_ref() != &edges)
+                {
+                    next.incoming.insert(target, Arc::new(edges));
+                }
             }
         }
         next.chain_key = chain_key;
         next.excluded_pools = excluded_pools;
         next.topologies = topologies;
         next.pool_order = pool_order;
-        // Preserve the order of the forward buckets when transposing the graph.
-        // Requests filter direction-specific ExactOut availability as needed.
-        let mut incoming = BTreeMap::<String, Vec<(String, Edge)>>::new();
-        for (source, edges) in &next.adjacency {
-            for edge in edges.iter() {
-                incoming
-                    .entry(edge.to.clone())
-                    .or_default()
-                    .push((source.clone(), edge.clone()));
-            }
-        }
-        next.incoming = Arc::new(incoming);
         Ok(Some(next))
     }
 }
