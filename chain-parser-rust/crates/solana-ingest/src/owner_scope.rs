@@ -70,19 +70,21 @@ impl Ledger {
             "{}-{}-{}.json",
             source.session_id, block.number_or_slot, source.bank_id
         );
+        let pool_ids: Vec<_> = snapshot.pools.iter().map(|pool| pool.pool_id.clone()).collect();
+        let load_pool_ids = if source.manifest_pool_ids == pool_ids {
+            Vec::new()
+        } else {
+            source.manifest_pool_ids
+        };
         for reference in source.intermediate_manifests.into_iter().chain(std::iter::once(
             NativeManifestRef {
                 filename,
                 blockhash: block.hash.clone(),
                 sha256: source.manifest_sha256,
                 bytes: source.manifest_bytes,
-                load_pool_ids: source.manifest_pool_ids,
+                load_pool_ids,
                 catalog_identity: source.catalog_identity,
-                pool_ids: snapshot
-                    .pools
-                    .iter()
-                    .map(|pool| pool.pool_id.clone())
-                    .collect(),
+                pool_ids,
             },
         )) {
             if let Some(existing) = self.manifests.get(&reference.filename) {

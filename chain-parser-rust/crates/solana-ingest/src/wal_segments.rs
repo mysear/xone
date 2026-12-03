@@ -5,6 +5,7 @@ use crate::owner_scope::CommittedWal;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io::Write, path::Path};
 use xone_domain::{err, Result};
+const MAX_OWNER_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
@@ -66,7 +67,7 @@ pub(crate) fn size(path: &Path) -> Result<u64> {
 pub(crate) fn read_manifest(path: &Path, max_bytes: u64) -> Result<Manifest> {
     let mut manifest: Manifest = crate::bank_manifest::read_bounded(
         &path.join("OWNER_SEGMENT.json"),
-        usize::try_from(max_bytes.min(4 * 1024 * 1024))
+        usize::try_from(max_bytes.min(MAX_OWNER_MANIFEST_BYTES))
             .map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
     )?;
     let checksum = std::mem::take(&mut manifest.checksum);
@@ -270,6 +271,9 @@ pub(crate) fn rotate(
     };
     manifest.checksum = xone_domain::hash(&manifest)?;
     let data = serde_json::to_vec(&manifest).map_err(|_| err("WAL_SEGMENT_ENCODING"))?;
+    if data.len() as u64 > max_bytes.min(MAX_OWNER_MANIFEST_BYTES) {
+        return Err(err("WAL_SEGMENT_MANIFEST_LIMIT"));
+    }
     let temp = active.join("OWNER_SEGMENT.tmp");
     let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_SEGMENT_WRITE"))?;
     file.write_all(&data)
