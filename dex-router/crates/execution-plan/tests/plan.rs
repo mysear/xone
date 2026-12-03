@@ -99,6 +99,7 @@ fn singleton_plans_commit_executable_signed_delta_limits() {
             input_budget: budget.clone(),
             unused_input_budget: Amount::checked(&budget.0 - &cap.0).unwrap(),
             routes: vec![ExactOutPathQuote {
+                amount_units: Vec::new(),
                 tokens: vec![context.sell_token.clone(), context.buy_token.clone()],
                 edges: vec![Edge {
                     pool_id: format!("{manager}/0x{:064x}", 1),

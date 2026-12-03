@@ -34,19 +34,16 @@ pub fn quote_exact_in_leg(
     quote_pool_with_settlement(pool, amount, zero_for_one, false, settlement)
 }
 
-fn quote_pool_with_settlement(
-    pool: &xone_domain::Pool,
-    amount: &Amount,
-    zero_for_one: bool,
-    exact_out: bool,
-    settlement: Settlement,
-) -> Result<crate::Swap> {
+fn narrow(value: &Amount) -> Result<u128> {
+    u128::try_from(&value.0).map_err(|_| vault_width())
+}
+
+fn pool_state(pool: &xone_domain::Pool) -> Result<(State, [BentoToken; 2], u64)> {
     pool.validate()?;
     let source = pool
         .trident_constant_product
         .as_ref()
         .ok_or_else(|| err("TRIDENT_STATE_REQUIRED"))?;
-    let narrow = |value: &Amount| u128::try_from(&value.0).map_err(|_| vault_width());
     let [a, b] = &source.tokens;
     let state = State {
         reserves: [narrow(&a.reserve_shares)?, narrow(&b.reserve_shares)?],
@@ -66,8 +63,39 @@ fn quote_pool_with_settlement(
         })
     };
     let vaults = [vault(a)?, vault(b)?];
+    Ok((state, vaults, source.timestamp_ms / 1000))
+}
+
+pub fn required_hop_input(
+    pool: &xone_domain::Pool,
+    target: &Amount,
+    zero_for_one: bool,
+    settlement: Settlement,
+) -> Result<Amount> {
+    let (state, vaults, _) = pool_state(pool)?;
+    let from = usize::from(!zero_for_one);
+    let target = narrow(target)?;
+    let target_shares = match settlement {
+        Settlement::Wallet | Settlement::Withdraw => vaults[1 - from].to_shares(target, true)?,
+        Settlement::Deposit | Settlement::ShareTransfer => target,
+    };
+    let shares = state.required_shares(target_shares, zero_for_one)?;
+    let input = match settlement {
+        Settlement::Wallet | Settlement::Deposit => vaults[from].to_amount(shares, true)?,
+        Settlement::Withdraw | Settlement::ShareTransfer => shares,
+    };
+    Ok(Amount(input.into()))
+}
+
+fn quote_pool_with_settlement(
+    pool: &xone_domain::Pool,
+    amount: &Amount,
+    zero_for_one: bool,
+    exact_out: bool,
+    settlement: Settlement,
+) -> Result<crate::Swap> {
+    let (state, vaults, timestamp) = pool_state(pool)?;
     let amount = narrow(amount)?;
-    let timestamp = source.timestamp_ms / 1000;
     let quote = if exact_out {
         state.quote_asset_exact_out(vaults, amount, zero_for_one, timestamp)?
     } else {
@@ -248,8 +276,8 @@ impl State {
     ) -> Result<AssetSwap> {
         let from = usize::from(!zero_for_one);
         let target_shares = vaults[1 - from].to_shares(target, true)?;
-        let required = self.quote_exact_out(target_shares, zero_for_one, timestamp)?;
-        let input = vaults[from].to_amount(required.input, true)?;
+        let shares = self.required_shares(target_shares, zero_for_one)?;
+        let input = vaults[from].to_amount(shares, true)?;
         let swap = self.quote_asset_exact_in(vaults, input, zero_for_one, timestamp)?;
         if swap.output < target {
             return Err(err("TRIDENT_ASSET_TARGET"));
@@ -333,6 +361,15 @@ impl State {
         zero_for_one: bool,
         timestamp: u64,
     ) -> Result<ShareSwap> {
+        let input = self.required_shares(target, zero_for_one)?;
+        let swap = self.quote_exact_in(input, zero_for_one, timestamp)?;
+        if swap.output < target {
+            return Err(err("TRIDENT_SHARE_TARGET"));
+        }
+        Ok(swap)
+    }
+
+    fn required_shares(&self, target: u128, zero_for_one: bool) -> Result<u128> {
         self.check()?;
         let from = usize::from(!zero_for_one);
         let to = 1 - from;
@@ -341,12 +378,7 @@ impl State {
         }
         let numerator = BigUint::from(self.reserves[from]) * target * FEE_DENOMINATOR;
         let denominator = BigUint::from(self.reserves[to] - target) * (FEE_DENOMINATOR - self.fee);
-        let input = u128::try_from(numerator / denominator + BigUint::one())
-            .map_err(|_| err("TRIDENT_RESERVE_WIDTH"))?;
-        let swap = self.quote_exact_in(input, zero_for_one, timestamp)?;
-        if swap.output < target {
-            return Err(err("TRIDENT_SHARE_TARGET"));
-        }
-        Ok(swap)
+        u128::try_from(numerator / denominator + BigUint::one())
+            .map_err(|_| err("TRIDENT_RESERVE_WIDTH"))
     }
 }

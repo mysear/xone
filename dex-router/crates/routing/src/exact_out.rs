@@ -17,6 +17,9 @@ pub struct ExactOutPathQuote {
     pub edges: Vec<Edge>,
     pub tokens: Vec<String>,
     pub amounts: Vec<Amount>,
+    /// Units for mixed asset/share traces. Empty means all token atomic units.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amount_units: Vec<String>,
     pub amount_in: Amount,
     pub amount_out: Amount,
     /// Minimum target when physical Pair delivery includes explicit surplus.
@@ -507,6 +510,12 @@ fn replay_exact_out(
         });
     let meteora_estimate = funds.is_none()
         && edges.iter().all(|edge| xone_domain::meteora::supports_profile(&edge.protocol));
+    let trident_estimate = funds.is_none() && edges.len() > 1
+        && pools.get(&edges[0].pool_id).and_then(|pool| pool.trident_constant_product.as_ref())
+            .is_some_and(|first| edges.iter().all(|edge| {
+                pools.get(&edge.pool_id).and_then(|pool| pool.trident_constant_product.as_ref())
+                    .is_some_and(|state| state.bento_box == first.bento_box)
+            }));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -523,7 +532,7 @@ fn replay_exact_out(
         if funds.is_some() && estimate_only_protocol(&pool.protocol) {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if pool.trident_constant_product.is_some() && edges.len() != 1 {
+        if pool.trident_constant_product.is_some() && edges.len() != 1 && !trident_estimate {
             return Err(err("TRIDENT_EXACT_OUT_SINGLE_POOL_ONLY"));
         }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
@@ -674,7 +683,7 @@ fn replay_exact_out(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if factory.is_some_and(|f| f != current) {
-            if !aerodrome_estimate && !launch_evm_estimate && !launch_solana_estimate && !atomic_solana
+            if !aerodrome_estimate && !launch_evm_estimate && !launch_solana_estimate && !atomic_solana && !trident_estimate
             {
                 return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
             }
@@ -682,6 +691,35 @@ fn replay_exact_out(
         } else {
             factory = Some(current);
         }
+    }
+    if trident_estimate {
+        use xone_protocol_math::trident_constant_product::{required_hop_input, Settlement};
+        let mut input = output.clone();
+        for (index, edge) in edges.iter().enumerate().rev() {
+            let settlement = if index == 0 {
+                Settlement::Deposit
+            } else if index + 1 == edges.len() {
+                Settlement::Withdraw
+            } else {
+                Settlement::ShareTransfer
+            };
+            input = required_hop_input(&pools[&edge.pool_id], &input, edge.zero_for_one, settlement)?;
+        }
+        let factory = factory.unwrap_or_default().to_owned();
+        let mut candidate = pools.into_owned();
+        let mut amounts = vec![input.clone()];
+        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, None, Some(&mut amounts))?;
+        if &delivered < output {
+            return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
+        }
+        let mut amount_units = vec!["bentobox-share".to_owned(); amounts.len()];
+        amount_units[0] = "token-atom".into();
+        amount_units[edges.len()] = "token-atom".into();
+        return Ok((ExactOutPathQuote {
+            edges: edges.to_vec(), tokens, amounts, amount_units, amount_in: input,
+            target_output: (&delivered != output).then(|| output.clone()), amount_out: delivered,
+            intermediate_surplus: BTreeMap::new(), factory,
+        }, candidate));
     }
     let mut amounts = vec![Amount::zero(); edges.len() + 1];
     amounts[edges.len()] = output.clone();
@@ -815,6 +853,7 @@ fn replay_exact_out(
         amount_out: amounts[edges.len()].clone(),
         target_output: (amounts[edges.len()] != *output).then(|| output.clone()),
         amounts,
+        amount_units: Vec::new(),
         intermediate_surplus,
         factory,
     };

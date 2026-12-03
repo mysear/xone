@@ -941,7 +941,7 @@ fn replay_exact_in(
         }
     }
     let mut candidate = pools.into_owned();
-    let out = evaluate_path_in_place(&mut candidate, path, input, funds)?;
+    let out = evaluate_path_in_place(&mut candidate, path, input, funds, None)?;
     Ok((out, candidate))
 }
 fn exact_in_input_token<'a>(pool: &'a Pool, edge: &'a Edge) -> Result<&'a str> {
@@ -969,6 +969,7 @@ fn evaluate_path_in_place(
     path: &[Edge],
     input: &Amount,
     funds: Option<Funds<'_>>,
+    mut amounts: Option<&mut Vec<Amount>>,
 ) -> Result<Amount> {
     let mut amount = input.clone();
     let mut previous_output: Option<String> = None;
@@ -1114,6 +1115,9 @@ fn evaluate_path_in_place(
         shared_vault::propagate(pools, &q.next_pool)?;
         propagate_curve_meta_base(pools, &q.next_pool);
         amount = q.amount_out;
+        if let Some(trace) = &mut amounts {
+            trace.push(amount.clone());
+        }
         propagate_bin_currency(pools, &q.next_pool);
         let hop_funds = funds.map(|f| Funds {
             sender: f.sender,
