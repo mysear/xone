@@ -56,7 +56,7 @@ mod transaction_version_tests {
         let slot = 476473874;
         let mut receipt = RpcReceipt {
             method: "getBlock".into(),
-            params: json!([slot, {"maxSupportedTransactionVersion": 1}]),
+            params: json!([slot, {"transactionDetails":"full","maxSupportedTransactionVersion":1}]),
             response: Vec::new(),
         };
         flate2::read::GzDecoder::new(&source[..])
@@ -233,6 +233,7 @@ mod transaction_version_tests {
             br#"{"jsonrpc":"2.0","id":1,"result":{"transactions":[{"meta":{"err":{},"err":null}}]}}"#,
         ] {
             assert!(history_projection::block_reply(reply).is_err());
+            assert!(history_projection::complete_block_reply(reply).is_err());
         }
     }
 }
@@ -291,8 +292,17 @@ fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()
 }
 
 fn value(r: &RpcReceipt) -> Result<Value> {
-    if r.method == "getBlock" && r.params[1]["transactionDetails"] != "full" {
-        return projected_block_value(r);
+    if r.method == "getBlock" {
+        if matches!(
+            r.params[1]["transactionDetails"].as_str(),
+            Some("none" | "signatures")
+        ) {
+            return projected_block_value(r);
+        }
+        return rpc_result(
+            history_projection::complete_block_reply(&r.response)
+                .map_err(|_| err("HISTORY_RPC_JSON"))?,
+        );
     }
     rpc_result(serde_json::from_slice(&r.response).map_err(|_| err("HISTORY_RPC_JSON"))?)
 }

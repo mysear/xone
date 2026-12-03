@@ -17,12 +17,21 @@ enum Fields {
     Message,
     Shape,
     Full,
+    Complete,
     Discard,
 }
 
 pub(super) fn block_reply(bytes: &[u8]) -> serde_json::Result<Value> {
+    decode_reply(bytes, Fields::Reply)
+}
+
+pub(super) fn complete_block_reply(bytes: &[u8]) -> serde_json::Result<Value> {
+    decode_reply(bytes, Fields::Complete)
+}
+
+fn decode_reply(bytes: &[u8], fields: Fields) -> serde_json::Result<Value> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let reply = Fields::Reply.deserialize(&mut decoder)?;
+    let reply = fields.deserialize(&mut decoder)?;
     decoder.end()?;
     Ok(reply)
 }
@@ -91,6 +100,15 @@ impl<'de> Visitor<'de> for Fields {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
         let mut kept = Map::new();
+        if matches!(self, Self::Complete) {
+            while let Some(name) = map.next_key::<String>()? {
+                if kept.contains_key(&name) {
+                    return Err(serde::de::Error::custom("duplicate block JSON field"));
+                }
+                kept.insert(name, map.next_value_seed(Self::Complete)?);
+            }
+            return Ok(Value::Object(kept));
+        }
         while let Some(field) = map.next_key_seed(Key(self))? {
             if let Some((name, projection)) = field {
                 if kept.contains_key(name) {
@@ -110,10 +128,14 @@ impl<'de> Visitor<'de> for Fields {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        if matches!(self, Self::Transactions) {
+        if matches!(self, Self::Transactions | Self::Complete) {
+            let element = match self {
+                Self::Complete => Self::Complete,
+                _ => Self::Transaction,
+            };
             let mut kept = Vec::new();
-            while let Some(tx) = seq.next_element_seed(Self::Transaction)? {
-                kept.push(tx);
+            while let Some(value) = seq.next_element_seed(element)? {
+                kept.push(value);
             }
             return Ok(Value::Array(kept));
         }
@@ -121,27 +143,40 @@ impl<'de> Visitor<'de> for Fields {
         self.visit_bool(false)
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Value, E> {
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
         // Only null and container shape matter at these positions.
         Ok(match self {
             Self::Discard => Value::Null,
+            Self::Complete => Value::Bool(value),
             _ => Value::Bool(false),
         })
     }
 
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Value, E> {
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
+        if matches!(self, Self::Complete) {
+            return Ok(value.into());
+        }
         self.visit_bool(false)
     }
 
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Value, E> {
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
+        if matches!(self, Self::Complete) {
+            return Ok(value.into());
+        }
         self.visit_bool(false)
     }
 
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Value, E> {
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+        if matches!(self, Self::Complete) {
+            return Ok(value.into());
+        }
         self.visit_bool(false)
     }
 
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Value, E> {
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        if matches!(self, Self::Complete) {
+            return Ok(value.into());
+        }
         self.visit_bool(false)
     }
 
