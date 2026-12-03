@@ -334,6 +334,10 @@ fn can_shorten_transaction_read(error: &xone_domain::Error) -> bool {
     source_read_unavailable(error) || error.0 == "HISTORY_RESPONSE_BUDGET"
 }
 
+fn source_budget_or_availability_error(error: &xone_domain::Error) -> bool {
+    can_shorten_transaction_read(error) || error.0 == "HISTORY_SOURCE_DEADLINE"
+}
+
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
     let mut missing = page
         .produced
@@ -2169,7 +2173,8 @@ where
             result = match (result, settled) {
                 (Ok(saved), Ok(next)) => Ok(saved || next),
                 (Err(previous), Err(next))
-                    if source_read_unavailable(&previous) && !source_read_unavailable(&next) =>
+                    if source_budget_or_availability_error(&previous)
+                        && !source_budget_or_availability_error(&next) =>
                 {
                     Err(next)
                 }
