@@ -2759,30 +2759,30 @@ struct LastHistoryTurn {
     last_replay_batch: Option<ReplayBatchStatus>,
     completed_slots: u64,
     last_completed_ms: Option<u64>,
-    last_completion_sample: Option<(String, Instant)>,
+    last_completion_sample: Option<(String, u64, Instant)>,
     seconds_per_slot: Option<f64>,
 }
 
 const HISTORY_COMPLETION_SAMPLE_MAX_AGE: Duration = Duration::from_secs(60);
 
 impl LastHistoryTurn {
-    fn record_completion(&mut self, epoch: &str, slots: u64) {
+    fn record_completion(&mut self, epoch: &str, control_version: u64, slots: u64) {
         let now = Instant::now();
-        let interval = self.last_completion_sample.as_ref().and_then(|(previous_epoch, previous)| {
+        let interval = self.last_completion_sample.as_ref().and_then(|(previous_epoch, previous_version, previous)| {
             let elapsed = now.duration_since(*previous);
-            (previous_epoch == epoch && elapsed > Duration::ZERO
+            (previous_epoch == epoch && *previous_version == control_version && elapsed > Duration::ZERO
                 && elapsed <= HISTORY_COMPLETION_SAMPLE_MAX_AGE)
                 .then_some(elapsed.as_secs_f64() / slots as f64)
         });
         self.seconds_per_slot = interval.map(|latest| {
             self.seconds_per_slot.map_or(latest, |average| average + (latest - average) / 4.0)
         });
-        self.last_completion_sample = Some((epoch.into(), now));
+        self.last_completion_sample = Some((epoch.into(), control_version, now));
         self.completed_slots = self.completed_slots.saturating_add(slots);
         self.last_completed_ms = Some(xone_observability::now_ms());
     }
 
-    fn repair_eta(&self, epoch: &str, backlog: u64) -> Option<f64> {
+    fn repair_eta(&self, epoch: &str, control_version: u64, backlog: u64) -> Option<f64> {
         if !self.error.is_empty() {
             return None;
         }
@@ -2790,7 +2790,8 @@ impl LastHistoryTurn {
             return Some(0.0);
         }
         self.last_completion_sample.as_ref()
-            .filter(|(sample_epoch, completed)| sample_epoch == epoch
+            .filter(|(sample_epoch, sample_version, completed)| sample_epoch == epoch
+                && *sample_version == control_version
                 && completed.elapsed() <= HISTORY_COMPLETION_SAMPLE_MAX_AGE)
             .and(self.seconds_per_slot)
             .map(|rate| rate * backlog as f64)
@@ -3064,7 +3065,7 @@ impl HistoryRuntime {
         let repair_eta_seconds = queue.as_ref().ok()
             .filter(|queue| self.enabled && self.share > 0.0 && !closed && queue.enabled
                 && !queue.paused && queue.source_status != "QUOTA_PAUSED")
-            .and_then(|queue| s.repair_eta(&queue.epoch, queue.backlog_slots?));
+            .and_then(|queue| s.repair_eta(&queue.epoch, *worker.control.borrow(), queue.backlog_slots?));
         Ok(HistoryRuntimeStatus {
             max_worker_share: self.share,
             chain_worker_share: worker.share,
@@ -3136,7 +3137,9 @@ impl HistoryRuntime {
                     if backlog.repair_active && self.enabled && self.share > 0.0
                         && !self.closed.load(Ordering::Relaxed)
                     {
-                        if let Some(eta) = status.repair_eta(&backlog.epoch, backlog.backlog_slots) {
+                        if let Some(eta) = status.repair_eta(
+                            &backlog.epoch, *self.workers[chain].control.borrow(), backlog.backlog_slots,
+                        ) {
                             let _ = writeln!(output, "xone_history_repair_eta_seconds{{chain={chain:?}}} {eta:.3}");
                         }
                     }
@@ -4116,6 +4119,7 @@ impl HistoryRuntime {
         stop: &watch::Receiver<bool>,
         changes: &watch::Receiver<u64>,
     ) -> Result<bool> {
+        let control_version = *changes.borrow();
         let outcome = if self.closed.load(Ordering::SeqCst) {
             Ok(None)
         } else {
@@ -4162,7 +4166,7 @@ impl HistoryRuntime {
                 let committed = page.is_some();
                 if let Some(slots) = page.as_ref().and_then(HistoryArchiveCandidate::committed_slots) {
                     if let Ok(mut status) = self.workers[&claim.dataset.chain_key].status.lock() {
-                        status.record_completion(&claim.epoch, slots);
+                        status.record_completion(&claim.epoch, control_version, slots);
                     }
                 }
                 if let Some((archive, page)) = archive.zip(page) {
