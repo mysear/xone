@@ -637,6 +637,13 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         and all(isinstance(edge, dict) and edge.get('to') == token
                                 for edge, token in zip(edges, tokens[1:])),
                         'historical-router-replay-route-path')
+                if not exact_in:
+                    amounts = path.get('amounts')
+                    require(isinstance(amounts, list) and len(amounts) == len(tokens)
+                            and amounts[0] == path.get('amount_in')
+                            and amounts[-1] == path.get('amount_out')
+                            and all(archived_quote_amount(amount, label) > 0 for amount in amounts),
+                            'historical-router-replay-hop-amounts')
                 used_pools = set()
                 previous_paired = False
                 for index, edge in enumerate(edges):
