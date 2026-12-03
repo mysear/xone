@@ -173,6 +173,7 @@ def witness_page(page, endpoint):
                 'live-history-witness-parent-chain')
     receipts = {}
     successor = None
+    boundary_headers = {}
     for receipt in page['raw']:
         if receipt['method'] == 'getBlocksWithLimit':
             params = [page['to'] + 1, 1, {'commitment': 'finalized'}]
@@ -188,6 +189,10 @@ def witness_page(page, endpoint):
             continue
         slot, options = receipt['params']
         details = options['transactionDetails']
+        if details == 'none' and page['to'] < slot < head['slot']:
+            require(slot not in boundary_headers and options['commitment'] == 'finalized',
+                    'live-history-witness-successor-header')
+            boundary_headers[slot] = rpc_result(json.loads(base64.b64decode(receipt['response'], validate=True)))
         if details not in ('full', 'signatures'):
             continue
         key = (slot, details)
@@ -209,11 +214,19 @@ def witness_page(page, endpoint):
         require(primary == signatures['signatures'] == witness['signatures']
                 and len(primary) == len(set(primary)), 'live-history-witness-signatures')
         evidence.append({'slot': slot, 'hash': entry['hash'], 'transactions': len(primary)})
-    if successor is not None and produced:
-        following = bound if successor == head['slot'] else read('getBlock', block_params(successor, 'none'))
-        last = produced[-1]
-        require((following['parentSlot'], following['previousBlockhash']) == (last['slot'], last['hash']),
-                'live-history-witness-successor-parent')
+    following = None
+    if successor is not None and successor != head['slot']:
+        require(set(boundary_headers) == {successor}, 'live-history-witness-successor-header')
+        following = read('getBlock', block_params(successor, 'none'))
+        archived = boundary_headers[successor]
+        require(identity(following) == identity(archived) and following['blockTime'] == archived['blockTime'],
+                'live-history-witness-successor-header')
+    elif successor is not None or bound['parentSlot'] <= page['to']:
+        following = bound
+    if following is not None:
+        parent = following['parentSlot']
+        require((parent, following['previousBlockhash']) == (produced[-1]['slot'], produced[-1]['hash'])
+                if produced else parent < page['from'], 'live-history-witness-successor-parent')
     return evidence
 
 
