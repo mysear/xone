@@ -421,11 +421,11 @@ impl MeteoraState {
         {
             return Err(err("METEORA_VAULT_ACCOUNTING"));
         }
-        // This first profile requires the active array and admits only in-bitmap arrays.
-        if !self
-            .bin_arrays
-            .iter()
-            .any(|a| a.index == i64::from(i32_at(&d, 76).div_euclid(70)))
+        // Swap skips an inactive array using the bitmap; only an initialized
+        // active array needs its own account to start traversal.
+        let active_index = i64::from(i32_at(&d, 76).div_euclid(70));
+        if self.array_initialized(&d, active_index)?
+            && !self.bin_arrays.iter().any(|a| a.index == active_index)
         {
             return Err(err("METEORA_ACTIVE_ARRAY_MISSING"));
         }

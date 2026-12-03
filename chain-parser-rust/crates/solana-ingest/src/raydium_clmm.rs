@@ -18,7 +18,6 @@ pub const PROGRAM_ID: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
 pub const PROGRAM_DATA: &str = "HzD2cCXXT3UQNjMMY6kDv9w6gZ9qquSdfoGXrLL3LXx";
 const UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 const SYSVAR_OWNER: &str = "Sysvar1111111111111111111111111111111111111";
-const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
 const NATIVE_MINT: &str = "So11111111111111111111111111111111111111112";
 const POOL_LEN: usize = 1544;
 const CONFIG_LEN: usize = 117;
@@ -143,12 +142,7 @@ pub(crate) fn tick_array_ids<'a>(p: &PoolConfig, ids: &'a [String]) -> &'a [Stri
 
 pub(crate) fn decode_rpc_account(value: &serde_json::Value, absent: bool) -> Result<RpcAccount> {
     if absent {
-        return Ok(RpcAccount {
-            owner: SYSTEM_PROGRAM.into(),
-            data: Vec::new(),
-            executable: false,
-            lamports: 0,
-        });
+        return Ok(RpcAccount::absent());
     }
     RpcAccount::decode(value)
 }
@@ -582,12 +576,7 @@ fn decode_array(
     rewards: bool,
     limit_orders: bool,
 ) -> Result<RaydiumCLMMArray> {
-    if accounts.get(address).is_some_and(|account| {
-        account.owner == SYSTEM_PROGRAM
-            && account.lamports == 0
-            && !account.executable
-            && account.data.is_empty()
-    }) {
+    if accounts.get(address).is_some_and(RpcAccount::is_absent) {
         if active {
             return Err(err("RAYCLMM_BITMAP_PROOF"));
         }

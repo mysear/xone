@@ -9,6 +9,11 @@ use xone_domain::{
     Amount, Pool, Result,
 };
 const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+pub(crate) fn array_ids(p: &PoolConfig) -> &[String] {
+    let count = p.meteora.as_ref().map_or(0, |config| config.bin_array_indices.len());
+    &p.accounts[6..6 + count]
+}
+
 pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
     let cfg = p
         .meteora
@@ -158,19 +163,7 @@ pub fn decode(
             return Err(err("METEORA_TOKEN_POLICY"));
         }
     }
-    let bin_arrays = cfg
-        .bin_array_indices
-        .iter()
-        .enumerate()
-        .map(|(i, index)| {
-            Ok(BinArray {
-                address: p.accounts[6 + i].clone(),
-                index: *index,
-                data: hex::encode(owned(accounts, &p.accounts[6 + i], PROGRAM, ARRAY_SIZE)?),
-            })
-        })
-        .collect::<Result<_>>()?;
-    let state = MeteoraState {
+    let mut state = MeteoraState {
         token2022: cfg
             .token2022_upgrade
             .as_ref()
@@ -218,12 +211,25 @@ pub fn decode(
         timestamp,
         pair_data: hex::encode(pair),
         oracle_data: hex::encode(&oracle.data),
-        bin_arrays,
+        bin_arrays: Vec::new(),
         raw_vault0: vaults[0],
         raw_vault1: vaults[1],
         max_steps: cfg.max_steps,
         derived: false,
     };
+    for (&index, address) in cfg.bin_array_indices.iter().zip(array_ids(p)) {
+        if get(accounts, address)?.is_absent() {
+            if state.array_initialized(pair, index)? {
+                return Err(err("METEORA_BITMAP_ACCOUNTING"));
+            }
+            continue;
+        }
+        state.bin_arrays.push(BinArray {
+            address: address.clone(),
+            index,
+            data: hex::encode(owned(accounts, address, PROGRAM, ARRAY_SIZE)?),
+        });
+    }
     // Deserialization initializes every unrelated model to None without coupling
     // this independent decoder to the representation of the other DEX families.
     let pool:Pool=serde_json::from_value(serde_json::json!({"chain_key":ch.key,"pool_id":p.id,"protocol":p.protocol,"adapter_version":meteora::adapter(&p.protocol)?,"token_behavior":"standard","token0":p.token0,"token1":p.token1,"reserve0":Amount(vaults[0].into()),"reserve1":Amount(vaults[1].into()),"fee_numerator":0,"fee_denominator":1_000_000_000u64,"meteora":state})).map_err(|_|err("METEORA_STATE_ENCODING"))?;

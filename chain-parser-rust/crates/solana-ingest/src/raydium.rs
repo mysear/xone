@@ -24,6 +24,22 @@ pub struct RpcAccount {
     pub lamports: u64,
 }
 impl RpcAccount {
+    pub(crate) fn absent() -> Self {
+        Self {
+            owner: "11111111111111111111111111111111".into(),
+            data: Vec::new(),
+            executable: false,
+            lamports: 0,
+        }
+    }
+
+    pub(crate) fn is_absent(&self) -> bool {
+        self.lamports == 0
+            && !self.executable
+            && self.data.is_empty()
+            && self.owner == "11111111111111111111111111111111"
+    }
+
     pub fn decode(v: &Value) -> Result<Self> {
         let owner = v["owner"].as_str().ok_or_else(|| err("ACCOUNT_MISSING"))?;
         pubkey(owner)?;

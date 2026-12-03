@@ -718,6 +718,7 @@ impl BaselineReader<'_> {
         let mut ids = BTreeSet::new();
         let mut creator_ids = BTreeSet::new();
         let mut meteora_ids = BTreeSet::new();
+        let mut meteora_arrays = BTreeSet::new();
         let mut pump_ids = BTreeSet::new();
         let mut clmm_ids = BTreeSet::new();
         let mut clmm_arrays = BTreeSet::new();
@@ -741,6 +742,7 @@ impl BaselineReader<'_> {
                 | xone_domain::meteora::BITMAP_PROFILE
                 | xone_domain::meteora::ONLY_Y_PROFILE => {
                     meteora_ids.extend(crate::meteora::required_accounts(p)?);
+                    meteora_arrays.extend(crate::meteora::array_ids(p).iter().cloned());
                 }
                 "raydium-clmm-static"
                 | "raydium-clmm-token-fee"
@@ -913,7 +915,15 @@ impl BaselineReader<'_> {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let meteora_accounts = meteora_ids
             .iter()
-            .map(|id| Ok((id.clone(), crate::raydium::RpcAccount::decode(&values[id])?)))
+            .map(|id| {
+                let value = &values[id];
+                let account = if meteora_arrays.contains(id) && value.is_null() {
+                    crate::raydium::RpcAccount::absent()
+                } else {
+                    crate::raydium::RpcAccount::decode(value)?
+                };
+                Ok((id.clone(), account))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let pinned_bank = sharded
             || !pump_ids.is_empty()
@@ -1402,7 +1412,17 @@ fn decode_bank_scope(
             | xone_domain::meteora::ONLY_Y_PROFILE => {
                 let a = crate::meteora::required_accounts(p)?
                     .into_iter()
-                    .map(|k| Ok((k.clone(), crate::raydium::RpcAccount::decode(&values[&k])?)))
+                    .map(|k| {
+                        let value = &values[&k];
+                        let account = if crate::meteora::array_ids(p).contains(&k)
+                            && value["lamports"].as_u64() == Some(0)
+                        {
+                            crate::raydium::RpcAccount::absent()
+                        } else {
+                            crate::raydium::RpcAccount::decode(value)?
+                        };
+                        Ok((k, account))
+                    })
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 crate::meteora::decode(ch, p, &a, bank.bank.slot)?
             }
