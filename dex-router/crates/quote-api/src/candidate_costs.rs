@@ -80,6 +80,14 @@ pub(super) fn solana_enabled(config: &ConfigSnapshot, chain: &str) -> bool {
     chain.starts_with("solana:") && config.config.simulation.solana_candidate_cost_max_plans > 0
 }
 
+pub(super) fn fee_attempt_timeout_ms(simulation: &xone_config::Simulation, solana: bool) -> u64 {
+    if solana {
+        simulation.timeout_ms
+    } else {
+        simulation.timeout_ms.min(60_000)
+    }
+}
+
 impl Model {
     pub(crate) fn new(
         api: &crate::Api,
@@ -142,15 +150,13 @@ impl Model {
     }
 
     fn next_fee_deadline(&self, attempts_before: usize) -> Instant {
-        let timeout = self.config.config.simulation.timeout_ms;
         fee_attempt_deadline(
             Instant::now(),
             self.fee_cutoff,
-            Duration::from_millis(if self.solana_api.is_some() {
-                timeout
-            } else {
-                timeout.min(60_000)
-            }),
+            Duration::from_millis(fee_attempt_timeout_ms(
+                &self.config.config.simulation,
+                self.solana_api.is_some(),
+            )),
             self.multiple_allocations && self.max_plans.saturating_sub(attempts_before) > 1,
         )
     }
@@ -902,7 +908,7 @@ async fn compare_shared(
     let execution_deadline = fee_attempt_deadline(
         Instant::now(),
         deadline,
-        Duration::from_millis(config.config.simulation.timeout_ms.min(60_000)),
+        Duration::from_millis(fee_attempt_timeout_ms(&config.config.simulation, false)),
         has_alternative && remaining_attempts > 1,
     );
     if Instant::now() >= deadline {

@@ -50,12 +50,14 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "quoteTimeoutMs": config.api.quote_timeout_ms,
         "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
         "solanaCandidateCostMaxPlans": config.simulation.solana_candidate_cost_max_plans,
+        "evmCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, false),
+        "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     })
 }
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/19",
+        "version": "quote-search-policy/20",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
