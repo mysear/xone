@@ -1868,14 +1868,27 @@ impl HistoryQueue {
                 batch.put(edge_key, encoded);
             }
         }
-        state.bytes = state
+        let retained_bytes = state
             .bytes
             .checked_sub(page.payload.len() as u64)
             .and_then(|n| n.checked_add(added_bytes))
             .filter(|n| *n <= self.registration.limits.max_history_bytes)
             .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
         state.archived_records += 1;
-        state.blocked_bytes_at = None;
+        // A receipt and its retained boundary evidence can use as much
+        // space as the raw page. Only a net byte reclaim reopens byte quota.
+        if retained_bytes < state.bytes {
+            state.blocked_bytes_at = None;
+        }
+        state.bytes = retained_bytes;
+        if !state.quota_blocked(&self.registration.limits) {
+            if state.last_error == "HISTORY_FACT_BUDGET" {
+                state.last_error.clear();
+            }
+            if state.source_status == "QUOTA_PAUSED" {
+                state.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
+            }
+        }
         batch.delete(key);
         batch.put(receipt_key, bytes);
         batch.put(KEY, encode(&state, &self.registration.limits)?);
