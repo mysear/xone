@@ -636,6 +636,7 @@ fn replay_exact_out(
             target,
         )
     };
+    let solana = chain.is_some_and(|key| key.starts_with("solana:"));
     let mut i = edges.len();
     while i > 0 {
         i -= 1;
@@ -648,13 +649,12 @@ fn replay_exact_out(
             let p = &pools[&edges[i].pool_id];
             amounts[i] = quote_edge(p, &edges[i], &amounts[i + 1], funds)?.amount_in;
         }
-    }
-    let solana = chain.is_some_and(|key| key.starts_with("solana:"));
-    if solana && amounts.iter().any(|amount| amount.0.bits() > 64) {
-        return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
-    }
-    if amounts.iter().any(|amount| amount.0.bits() > 256) {
-        return Err(err("AMOUNT_OVERFLOW"));
+        if solana && amounts[i].0.bits() > 64 {
+            return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+        }
+        if amounts[i].0.bits() > 256 {
+            return Err(err("AMOUNT_OVERFLOW"));
+        }
     }
     let mut candidate = pools.clone();
     let mut intermediate_surplus = BTreeMap::new();
