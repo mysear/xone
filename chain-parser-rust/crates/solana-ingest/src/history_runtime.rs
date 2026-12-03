@@ -2781,6 +2781,20 @@ impl LastHistoryTurn {
         self.completed_slots = self.completed_slots.saturating_add(slots);
         self.last_completed_ms = Some(xone_observability::now_ms());
     }
+
+    fn repair_eta(&self, epoch: &str, backlog: u64) -> Option<f64> {
+        if !self.error.is_empty() {
+            return None;
+        }
+        if backlog == 0 {
+            return Some(0.0);
+        }
+        self.last_completion_sample.as_ref()
+            .filter(|(sample_epoch, completed)| sample_epoch == epoch
+                && completed.elapsed() <= HISTORY_COMPLETION_SAMPLE_MAX_AGE)
+            .and(self.seconds_per_slot)
+            .map(|rate| rate * backlog as f64)
+    }
 }
 
 struct HistoryWorker {
@@ -2803,6 +2817,8 @@ pub struct HistoryRuntimeStatus {
     pub last_replay_batch: Option<ReplayBatchStatus>,
     pub completed_slots: u64,
     pub last_completed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_eta_seconds: Option<f64>,
     pub shared_closing_head_reads: u64,
     pub rpc_read_timeout_ms: u64,
     pub closed: bool,
@@ -3044,6 +3060,11 @@ impl HistoryRuntime {
             .status
             .lock()
             .map_err(|_| err("HISTORY_STATUS_LOCK"))?;
+        let closed = self.closed.load(Ordering::SeqCst);
+        let repair_eta_seconds = queue.as_ref().ok()
+            .filter(|queue| self.enabled && self.share > 0.0 && !closed && queue.enabled
+                && !queue.paused && queue.source_status != "QUOTA_PAUSED")
+            .and_then(|queue| s.repair_eta(&queue.epoch, queue.backlog_slots?));
         Ok(HistoryRuntimeStatus {
             max_worker_share: self.share,
             chain_worker_share: worker.share,
@@ -3055,9 +3076,10 @@ impl HistoryRuntime {
             last_replay_batch: s.last_replay_batch,
             completed_slots: s.completed_slots,
             last_completed_ms: s.last_completed_ms,
+            repair_eta_seconds,
             shared_closing_head_reads: worker.shared_closing_head_reads.load(Ordering::Relaxed),
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
-            closed: self.closed.load(Ordering::SeqCst),
+            closed,
             last_work_ms: s.work_ms,
             last_turn_elapsed_ms: s.elapsed_ms,
             cooldown_ms: s.cooldown_ms,
@@ -3112,18 +3134,9 @@ impl HistoryRuntime {
                 );
                 if let Ok(status) = self.workers[chain].status.lock() {
                     if backlog.repair_active && self.enabled && self.share > 0.0
-                        && !self.closed.load(Ordering::Relaxed) && status.error.is_empty()
+                        && !self.closed.load(Ordering::Relaxed)
                     {
-                        let eta = if backlog.backlog_slots == 0 {
-                            Some(0.0)
-                        } else {
-                            status.last_completion_sample.as_ref()
-                                .filter(|(epoch, completed)| epoch == &backlog.epoch
-                                    && completed.elapsed() <= HISTORY_COMPLETION_SAMPLE_MAX_AGE)
-                                .and(status.seconds_per_slot)
-                                .map(|rate| rate * backlog.backlog_slots as f64)
-                        };
-                        if let Some(eta) = eta {
+                        if let Some(eta) = status.repair_eta(&backlog.epoch, backlog.backlog_slots) {
                             let _ = writeln!(output, "xone_history_repair_eta_seconds{{chain={chain:?}}} {eta:.3}");
                         }
                     }

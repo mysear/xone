@@ -506,6 +506,7 @@ pub struct HistoryStatus {
     pub coverage_policy: String,
     pub next_tail_to_enqueue: u64,
     pub gap_sync_pending: bool,
+    pub backlog_slots: Option<u64>,
     pub records: u64,
     pub archived_records: u64,
     pub local_records: u64,
@@ -1299,6 +1300,8 @@ impl HistoryQueue {
             coverage_policy: "DECLARED_GAPS_AND_FINALIZED_TAIL".into(),
             next_tail_to_enqueue: s.as_ref().map_or(0, |s| s.tail_from),
             gap_sync_pending: s.as_ref().is_some_and(|s| s.gap_sync_pending),
+            backlog_slots: s.as_ref().filter(|state| !state.revoked)
+                .map(|state| self.backlog_for(state).backlog_slots),
             records: s.as_ref().map_or(0, |s| s.records),
             archived_records: s.as_ref().map_or(0, |s| s.archived_records),
             local_records: s.as_ref().map_or(0, State::local_records),
@@ -1321,6 +1324,10 @@ impl HistoryQueue {
         let Some(state) = read(&db)?.filter(|state| !state.revoked) else {
             return Ok(None);
         };
+        Ok(Some(self.backlog_for(&state)))
+    }
+
+    fn backlog_for(&self, state: &State) -> HistoryBacklog {
         let pending: Vec<_> = state.jobs.values().filter_map(|job| job.next.map(|next| (next, job.to))).collect();
         let gap_count = pending.len();
         let mut oldest = state.head.slot;
@@ -1350,8 +1357,8 @@ impl HistoryQueue {
                 unqueued_slots += state.head.slot - cursor;
             }
         }
-        Ok(Some(HistoryBacklog {
-            epoch: state.epoch,
+        HistoryBacklog {
+            epoch: state.epoch.clone(),
             repair_active: self.registration.enabled && state.enabled && !state.paused
                 && state.source_status != "QUOTA_PAUSED",
             jobs: state.jobs.len(),
@@ -1363,7 +1370,7 @@ impl HistoryQueue {
             unqueued: state.head.slot.saturating_sub(state.tail_from),
             backlog_slots: backlog_slots + unqueued_slots,
             unqueued_slots,
-        }))
+        }
     }
 
     pub fn pages(&self, limit: usize) -> Result<Vec<HistoryPage>> {
