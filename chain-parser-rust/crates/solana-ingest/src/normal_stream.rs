@@ -759,12 +759,22 @@ impl Parser {
                     };
                     let mut material=material;material.source=snapshot.source.clone();
                     self.commit_snapshot(&target,snapshot.clone(),false,Some(material.clone())).await?;
-                    self.certified.lock().map_err(|_|err("SCOPE_CACHE_LOCK"))?.insert(chain.key.clone(),material);
                     *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|p|[p.manifest.bank.blockhash.clone(),p.manifest.parent.blockhash.clone()]).collect();
                     // Checkpoint belongs to the committed owner state. Failed or
                     // ambiguous checkpoints force revocation and a new session.
                     let committed_wal=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.committed_wal()?;
+                    if committed_wal.wal_generation != record.wal_generation
+                        || committed_wal.session_id != record.frame.source.session_id
+                    {
+                        return Err(err("STREAM_WAL_COMMIT_SESSION_MISMATCH"));
+                    }
                     writer.checkpoint_committed(committed_wal.clone()).await?;
+                    if committed_wal.cursor == record.cursor {
+                        self.certified
+                            .lock()
+                            .map_err(|_| err("SCOPE_CACHE_LOCK"))?
+                            .insert(chain.key.clone(), material);
+                    }
                     published_in_session = true;
                     let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
                     let should_rotate = proofs.is_empty()
@@ -778,7 +788,7 @@ impl Parser {
                         s.session_committed = true;
                         s.replay_sufficient = replay_sufficient;
                         s.last_error.clear();
-                        s.committed_cursor = record.cursor.sequence;
+                        s.committed_cursor = committed_wal.cursor.sequence;
                         s.catalog_identity = identity.clone();
                     });
                     if should_rotate {
