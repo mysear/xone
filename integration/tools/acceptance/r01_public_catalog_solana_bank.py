@@ -775,6 +775,11 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         for estimate in estimates),
                 'historical-router-replay-timeout-binding')
     for estimate, request in zip(estimates, request_rows):
+        if 'estimate_request_binding_version' in result:
+            require(result['estimate_request_binding_version'] == 1
+                    and estimate.get('requestSha256') == canonical_json_digest(request)
+                    and all(estimate.get(token) == request.get(token) for token in ('sellToken', 'buyToken')),
+                    'historical-router-replay-request-row-binding')
         require((estimate.get('quality') or {}).get('historicalSettlement') == route_authority,
                 'historical-router-replay-settlement-binding')
         if 'quote_timeout_ms' in result:
@@ -1488,6 +1493,10 @@ def compare_live_archived_quotes(observation, offline):
                 and live['kind'] == estimate['kind'], 'native-capture-live-offline-policy-binding')
         fields = ('consumedIn', 'refund', 'grossBuyAmount') if live['kind'] == 'EXACT_IN' else (
             'requiredSellAmount', 'buyAmount', 'grossBuyAmount', 'outputSurplus')
+        if offline.get('estimate_request_binding_version') == 1:
+            fields += ('sellToken', 'buyToken')
+            if live['kind'] == 'EXACT_OUT':
+                fields += ('inputBudget', 'maxSellAmount', 'unusedInputBudget', 'refund')
         require(all(live[field] == estimate[field] for field in fields), 'native-capture-live-offline-amounts')
         comparisons.append({'kind': live['kind'], 'amounts': {field: live[field] for field in fields},
                             'live_quote_sha256': canonical_json_digest(live),
