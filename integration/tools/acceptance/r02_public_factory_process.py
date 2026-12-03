@@ -1285,6 +1285,18 @@ def check_exact_out(router, token, case, snapshot, checks):
                 and result['buyAmount'] == str(target) and result['requiredSellAmount'] == str(required),
                 f'FACTORY_EXACT_OUT_AMOUNT_OR_SNAPSHOT_MISMATCH: expected {amounts}, '
                 f'got {[route["amounts"] for route in result["routes"]]}')
+        route = result['routes'][0]
+        delivered = int(route['amount_out'])
+        require(route['tokens'][0] == sell and route['tokens'][-1] == buy
+                and route['amount_in'] == str(required)
+                and delivered >= int(target)
+                and result['grossBuyAmount'] == str(delivered)
+                and result['outputSurplus'] == str(delivered - int(target)),
+                'FACTORY_EXACT_OUT_ROUTE_CONSERVATION')
+        if 'inputBudget' in result:
+            require(result['inputBudget'] == result['maxSellAmount'] == body['maxSellAmount']
+                    and result['unusedInputBudget'] == str(int(body['maxSellAmount']) - int(required))
+                    and result['refund'] == '0', 'FACTORY_EXACT_OUT_INPUT_BUDGET')
         if len(path) > 1:
             one_hop = read_http(url, token, dict(body, constraints=dict(maxHops=1)))
             require(one_hop['status'] == 404 and one_hop['body']['error'] == 'NO_ROUTE',
