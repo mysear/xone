@@ -400,7 +400,8 @@ fn prioritize_split_capacity<T>(
     candidates: &mut [T],
     limit: usize,
     target: &Amount,
-    capacity: impl Fn(&T) -> Option<&Amount>,
+    max_input: Option<&Amount>,
+    probe: impl Fn(&T) -> Option<(&Amount, &Amount)>,
     edges: impl Fn(&T) -> &[Edge],
 ) {
     if limit <= 1 || candidates.len() <= limit {
@@ -409,9 +410,10 @@ fn prioritize_split_capacity<T>(
     let disjoint_cover = |probes: &[T]| {
         let mut pools = BTreeSet::new();
         let mut total = num_bigint::BigUint::default();
+        let mut used_input = num_bigint::BigUint::default();
         let mut selected = BTreeSet::new();
         for candidate in probes {
-            let Some(amount) = capacity(candidate) else {
+            let Some((amount, input)) = probe(candidate) else {
                 continue;
             };
             let route = edges(candidate);
@@ -420,6 +422,13 @@ fn prioritize_split_capacity<T>(
                 .any(|edge| pools.contains(edge.pool_id.as_str()))
             {
                 continue;
+            }
+            if let Some(cap) = max_input {
+                let next_input = &used_input + &input.0;
+                if next_input > cap.0 {
+                    continue;
+                }
+                used_input = next_input;
             }
             pools.extend(route.iter().map(|edge| edge.pool_id.as_str()));
             selected.insert(route.to_vec());
@@ -441,7 +450,7 @@ fn prioritize_split_capacity<T>(
         return;
     }
     // Stable sorting preserves the rate ordering for equal capacities.
-    candidates.sort_by(|a, b| capacity(b).cmp(&capacity(a)));
+    candidates.sort_by(|a, b| probe(b).map(|p| p.0).cmp(&probe(a).map(|p| p.0)));
     if let Some(cover) = disjoint_cover(candidates) {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
     }
@@ -467,11 +476,43 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         &mut probes,
         2,
         &"100".parse().unwrap(),
-        |probe| Some(&probe.0),
+        None,
+        |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
     );
     assert_eq!(probes[0].1[1].pool_id, "first");
     assert_eq!(probes[1].1[0].pool_id, "independent");
+}
+
+#[test]
+fn capacity_truncation_checks_combined_exact_out_input() {
+    let shard: Amount = "50".parse().unwrap();
+    let cap: Amount = "100".parse().unwrap();
+    let expensive: Amount = "60".parse().unwrap();
+    let cheap: Amount = "40".parse().unwrap();
+    let edge = |id: &str| Edge {
+        pool_id: id.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "buy".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let mut probes = [
+        (shard.clone(), expensive.clone(), vec![edge("first")]),
+        (shard.clone(), expensive, vec![edge("second")]),
+        (shard, cheap, vec![edge("third")]),
+    ];
+    prioritize_split_capacity(
+        &mut probes,
+        2,
+        &"100".parse().unwrap(),
+        Some(&cap),
+        |probe| Some((&probe.0, &probe.1)),
+        |probe| &probe.2,
+    );
+    assert_eq!(probes[0].2[0].pool_id, "first");
+    assert_eq!(probes[1].2[0].pool_id, "third");
 }
 
 fn retain_unique_ranked_routes<T>(
@@ -1529,7 +1570,8 @@ fn search_candidates_inner(
                 &mut found,
                 budget.max_candidates,
                 input,
-                |candidate| Some(&candidate.0.amount_in),
+                None,
+                |candidate| Some((&candidate.0.amount_in, &candidate.0.amount_in)),
                 |candidate| &candidate.0.edges,
             );
         }

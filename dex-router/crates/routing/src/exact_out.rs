@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V12";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V13";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1234,7 +1234,10 @@ fn search_candidates_inner(
                 &mut candidates,
                 budget.max_candidates,
                 output,
-                |candidate| fundable(candidate).then(|| candidate.output_target()),
+                refinement.map(|(_, max_input)| max_input),
+                |candidate| {
+                    fundable(candidate).then(|| (candidate.output_target(), &candidate.amount_in))
+                },
                 |candidate| &candidate.edges,
             );
         }
