@@ -1054,6 +1054,7 @@ fn optimize_inner<'a>(
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
+    let mut off_grid_seed = None;
     let mut completed = BTreeSet::new();
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -1074,7 +1075,8 @@ fn optimize_inner<'a>(
                     solver.evaluate(&plan)?;
                     completed.insert(plan);
                 } else {
-                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+                    solver.evaluate_off_grid(&mut vec![seed.clone()].into_iter(), limits.max_evaluations)?;
+                    off_grid_seed = Some(seed);
                 }
             }
         }
@@ -1146,7 +1148,9 @@ fn optimize_inner<'a>(
         if seed_limited && splits > 1 && !solver.exhausted
             && solver.execution.refinement_until.is_some() && solver.evaluations < limits.max_evaluations
         {
-            off_grid = solver.off_grid_candidates(splits)?.into_iter();
+            let mut proposals = solver.off_grid_candidates(splits)?;
+            proposals.retain(|proposal| Some(proposal) != off_grid_seed.as_ref());
+            off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())
