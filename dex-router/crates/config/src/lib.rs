@@ -1024,11 +1024,12 @@ impl Config {
         let r = &self.routing;
         let sim = &self.simulation;
         if expected == "dex-router" {
-            if !(1..=4).contains(&r.max_hops)
-                || !(1..=256).contains(&r.max_candidates)
-                || !(1..=100000).contains(&r.max_expansions)
-                || !(1..=100).contains(&r.split_parts)
-                || !(1..=8).contains(&r.max_splits)
+            if !xone_domain::valid_route_search_budget(
+                r.max_hops,
+                r.max_candidates,
+                r.max_expansions,
+                r.split_parts,
+            ) || !(1..=8).contains(&r.max_splits)
                 || r.max_state_age_ms == 0
                 || r.quote_ttl_ms == 0
             {

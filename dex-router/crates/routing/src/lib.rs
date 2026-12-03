@@ -299,6 +299,16 @@ pub struct Budget {
     pub max_candidates: usize,
     pub max_expansions: usize,
 }
+impl Budget {
+    fn valid(self) -> bool {
+        xone_domain::valid_route_search_budget(
+            self.max_hops,
+            self.max_candidates,
+            self.max_expansions,
+            self.split_parts,
+        )
+    }
+}
 pub struct SearchResult {
     pub candidates: Vec<PathQuote>,
     pub budget_exhausted: bool,
@@ -810,13 +820,7 @@ fn search_candidates(
     refine_until: Option<Instant>,
 ) -> Result<SearchResult> {
     let funds = execution.funds;
-    if sell == buy
-        || budget.max_hops == 0
-        || budget.max_candidates == 0
-        || budget.max_expansions == 0
-        || budget.split_parts == 0
-        || budget.split_parts > 100
-    {
+    if sell == buy || input == &Amount::zero() || !budget.valid() {
         return Err(err("INVALID_SEARCH"));
     }
     execution.check_budget()?;

@@ -4,6 +4,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
+pub fn valid_route_search_budget(
+    max_hops: usize,
+    max_candidates: usize,
+    max_expansions: usize,
+    split_parts: usize,
+) -> bool {
+    (1..=4).contains(&max_hops)
+        && (1..=256).contains(&max_candidates)
+        && (1..=100_000).contains(&max_expansions)
+        && (1..=100).contains(&split_parts)
+}
+
 /// Validate dependencies that can be mutated across physical pool identities.
 pub fn validate_pool_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
     let rows = pools.into_iter().collect::<Vec<_>>();

@@ -727,13 +727,7 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refinement: Option<(Instant, &Amount)>,
 ) -> Result<ExactOutSearchResult> {
-    if sell == buy
-        || output.0.is_zero()
-        || budget.max_hops == 0
-        || budget.max_candidates == 0
-        || budget.max_expansions == 0
-        || !(1..=100).contains(&budget.split_parts)
-    {
+    if sell == buy || output.0.is_zero() || !budget.valid() {
         return Err(err("EXACT_OUT_SEARCH_BUDGET"));
     }
     execution.check_budget()?;
