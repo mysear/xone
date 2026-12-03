@@ -3194,16 +3194,22 @@ impl HistoryRuntime {
         )]);
         // Keep downloads and blocking validation in the same bounded
         // pipeline so a slow verifier does not pause unrelated downloads.
+        // Dropping the sender also stops detached blocking verifiers on error.
+        let (_verification_lifetime, active) = watch::channel(());
         let verify = |receipt| {
             let limits = self.limits.clone();
             let expected_dataset = target.dataset.clone();
             let latest = target.head.slot;
+            let active = active.clone();
             async move {
                 let bytes = remote.load_history_payload(&receipt).await?;
                 tokio::task::spawn_blocking(move || {
                     let expired = || tokio::time::Instant::now() >= deadline;
                     if expired() {
                         return Err(err("HISTORY_RESTORE_DEADLINE"));
+                    }
+                    if active.has_changed().is_err() {
+                        return Err(err("HISTORY_CANCELLED"));
                     }
                     let page: HistoryPage =
                         serde_json::from_slice(&bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
@@ -3220,10 +3226,10 @@ impl HistoryRuntime {
                         &page,
                         &limits,
                         xone_observability::now_ms(),
-                        &expired,
+                        &|| expired() || active.has_changed().is_err(),
                     )
                     .map_err(|error| {
-                        if error.0 == "HISTORY_CANCELLED" {
+                        if error.0 == "HISTORY_CANCELLED" && expired() {
                             err("HISTORY_RESTORE_DEADLINE")
                         } else {
                             error
@@ -3244,7 +3250,7 @@ impl HistoryRuntime {
         };
         let verified = stream::iter(receipts)
             .map(verify)
-            .buffered(RESTORE_PARALLEL_READS);
+            .buffer_unordered(RESTORE_PARALLEL_READS);
         tokio::pin!(verified);
         while let Some((page_head, restored)) = verified.try_next().await? {
             anchors.entry(page_head.slot).or_default().push((
