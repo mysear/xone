@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,6 +150,10 @@ func projectOPPackedFeeInputs(ctx context.Context, coverage VerifiedReceiptCover
 		chainID = 8453
 	}
 	previous := uint64(0)
+	var daFootprint, daScalar uint64
+	if format == "Jovian" {
+		daScalar = uint64(binary.BigEndian.Uint16(data[len(data)-2:]))
+	}
 	for i, raw := range raws {
 		if err = ctx.Err(); err != nil {
 			return nil, err
@@ -181,6 +186,12 @@ func projectOPPackedFeeInputs(ctx context.Context, coverage VerifiedReceiptCover
 			return nil, errors.New("OP_PACKED_USER_TRANSACTION_SIGNATURE")
 		}
 		out.UserTransactions = append(out.UserTransactions, OPPackedUserInput{OPUserFeeInput: OPUserFeeInput{Index: uint64(i), Hash: header.Block.Transactions[i], EncodedTransaction: raw, Sender: sender.Hex()}, GasUsed: gas})
+		if daScalar != 0 {
+			daFootprint += opEstimatedDABytes(encoded) * daScalar
+		}
+	}
+	if header.opDAFootprint != nil && *header.opDAFootprint != daFootprint {
+		return nil, errors.New("OP_JOVIAN_DA_FOOTPRINT_MISMATCH")
 	}
 	return out, nil
 }

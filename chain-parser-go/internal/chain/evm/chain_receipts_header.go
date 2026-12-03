@@ -35,6 +35,7 @@ type ChainHeaderCommitment struct {
 	opFeeRecipient      common.Address // From the locally hash-verified OP header only.
 	ethExcessBlobGas    *uint64
 	ethBlobGasUsed      *uint64
+	opDAFootprint       *uint64
 	ethBaseFeeWei       string           // From the locally hash-verified Ethereum header.
 	opMessagePasserRoot string           // Derived only from the hash-verified OP header after Isthmus.
 	Nitro               *NitroHeaderInfo `json:"nitro,omitempty"`
@@ -149,6 +150,9 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 		}
 		if header.Time >= opIsthmusTime {
 			out.opMessagePasserRoot = header.WithdrawalsHash.Hex()
+		}
+		if header.Time >= opJovianTime {
+			out.opDAFootprint = header.BlobGasUsed
 		}
 	}
 	if err := ctx.Err(); err != nil {
