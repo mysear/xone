@@ -311,7 +311,7 @@ def oracle_gap(case, sample):
 def sample_quote(base, token, case_id, case, rule, timeout, phase_start):
     started = time.monotonic()
     sample = {"case": case_id, "verification": case["request"]["verification"],
-              "chain": case["request"]["chainKey"]}
+              "chain": case["request"]["chainKey"], "requestSha256": digest(case["request"])}
     try:
         status, quote = fetch_quote(base, token, case["request"], timeout)
         sample["status"] = status
