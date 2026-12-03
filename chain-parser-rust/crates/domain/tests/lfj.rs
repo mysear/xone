@@ -32,6 +32,7 @@ fn avalanche_lfj_settlement_preserves_ordered_bins_and_scope() {
                 block: tip.clone(),
                 swaps: (36..=38)
                     .map(|log_index| SwapFact {
+                        amount_unit: String::new(),
                         event_id: format!("{chain}/{}/8/{log_index}", tip.hash),
                         tx_hash: format!("0x{}", "17".repeat(32)),
                         tx_index: 8,

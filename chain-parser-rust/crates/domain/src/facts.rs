@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SwapFact {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub amount_unit: String,
     pub event_id: String,
     pub tx_hash: String,
     pub tx_index: u64,
@@ -218,6 +220,11 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
+                if (!s.amount_unit.is_empty() && s.amount_unit != "bentobox-share")
+                    || (s.amount_unit == "bentobox-share") != pool.trident_constant_product.is_some()
+                {
+                    return Err(err("FACT_AMOUNT_UNIT"));
+                }
                 for amount in [&s.amount0_in, &s.amount1_in, &s.amount0_out, &s.amount1_out] {
                     amount.to_be_bytes()?;
                 }
@@ -270,6 +277,7 @@ impl FactBatch {
                         .iter()
                         .map(|s| {
                             Ok(wire::SwapFact {
+                                amount_unit: s.amount_unit.clone(),
                                 event_id: s.event_id.clone(),
                                 tx_hash: hex::decode(s.tx_hash.trim_start_matches("0x"))
                                     .map_err(|_| err("FACT_TX_WIDTH"))?,
@@ -314,6 +322,7 @@ impl FactBatch {
                                 return Err(err("FACT_TX_WIDTH"));
                             }
                             Ok(SwapFact {
+                                amount_unit: s.amount_unit,
                                 event_id: s.event_id,
                                 tx_hash: format!("0x{}", hex::encode(s.tx_hash)),
                                 tx_index: s.tx_index,

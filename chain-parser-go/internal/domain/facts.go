@@ -89,6 +89,7 @@ func NativeArbitrumSushiFactPool(pool Pool) bool {
 }
 
 type SwapFact struct {
+	AmountUnit string `json:"amount_unit,omitempty"`
 	EventID    string `json:"event_id"`
 	TxHash     string `json:"tx_hash"`
 	TxIndex    uint64 `json:"tx_index"`
@@ -101,6 +102,9 @@ type SwapFact struct {
 	Amount0Out Amount `json:"amount0_out"`
 	Amount1Out Amount `json:"amount1_out"`
 }
+
+const BentoBoxShareAmountUnit = "bentobox-share"
+
 type FactBlock struct {
 	Block BlockRef   `json:"block"`
 	Swaps []SwapFact `json:"swaps"`
@@ -163,6 +167,9 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 				if s.LogIndex <= p.LogIndex || s.TxIndex < p.TxIndex {
 					return errors.New("FACT_EVENT_SEQUENCE")
 				}
+			}
+			if s.AmountUnit != "" && s.AmountUnit != BentoBoxShareAmountUnit {
+				return errors.New("FACT_AMOUNT_UNIT")
 			}
 			for _, amount := range []Amount{s.Amount0In, s.Amount1In, s.Amount0Out, s.Amount1Out} {
 				if _, e := ParseAmount(string(amount)); e != nil {

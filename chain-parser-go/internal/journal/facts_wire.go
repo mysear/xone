@@ -49,7 +49,7 @@ func factsToProto(f *domain.FactBatch) (*pb.FactBatch, error) {
 				}
 				amounts = append(amounts, &pb.Amount{Uint256Be: raw})
 			}
-			entry.Swaps = append(entry.Swaps, &pb.SwapFact{EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			entry.Swaps = append(entry.Swaps, &pb.SwapFact{AmountUnit: s.AmountUnit, EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
 		out.Blocks = append(out.Blocks, entry)
 	}
@@ -88,7 +88,7 @@ func factsFromProto(f *pb.FactBatch) (*domain.FactBatch, error) {
 				}
 				amounts = append(amounts, v)
 			}
-			entry.Swaps = append(entry.Swaps, domain.SwapFact{EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			entry.Swaps = append(entry.Swaps, domain.SwapFact{AmountUnit: s.AmountUnit, EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
 		out.Blocks = append(out.Blocks, entry)
 	}
@@ -139,6 +139,9 @@ func (u Unit) ValidateFacts() error {
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
+			if (f.AmountUnit == domain.BentoBoxShareAmountUnit) != (p.TridentConstantProduct != nil) {
+				return errors.New("FACT_AMOUNT_UNIT")
+			}
 			uniswapPool := (uniswapV3 || opStack || slipstream || sushi) && p.ChainKey == b.Block.ChainKey && (domain.NativeUniswapV3FactPool(p) ||
 				p.Protocol == domain.V2CompleteProtocol && p.V2 != nil && p.V2.Swap != nil)
 			if !ok || (p.Protocol != "uniswap-v2" && !((nativeBNB || pancakeV3) && p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil) &&

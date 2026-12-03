@@ -202,6 +202,10 @@ func (s *JournalState) apply(u journal.Unit, cursor journal.Cursor) error {
 func (s *JournalState) addBlocks(blocks []domain.FactBlock) error {
 	for _, b := range blocks {
 		for _, f := range b.Swaps {
+			if f.AmountUnit == domain.BentoBoxShareAmountUnit {
+				// These events carry vault shares and cannot set a token-atom price.
+				continue
+			}
 			identity, e := domain.Hash(f)
 			if e != nil {
 				return e

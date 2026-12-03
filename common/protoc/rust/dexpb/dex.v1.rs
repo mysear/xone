@@ -666,6 +666,8 @@ pub struct SwapFact {
     pub amount0_out: ::core::option::Option<Amount>,
     #[prost(message, optional, tag = "11")]
     pub amount1_out: ::core::option::Option<Amount>,
+    #[prost(string, tag = "12")]
+    pub amount_unit: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FactBlock {
