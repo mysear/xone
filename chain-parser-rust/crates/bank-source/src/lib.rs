@@ -146,6 +146,19 @@ pub struct FrozenAccount {
     pub rent_epoch: u64,
     pub data_base64: String,
 }
+impl FrozenAccount {
+    /// Canonical state for an address the frozen Bank lookup proved absent.
+    pub fn absent(pubkey: &str) -> Self {
+        Self {
+            pubkey: pubkey.to_owned(),
+            owner: "11111111111111111111111111111111".into(),
+            lamports: 0,
+            executable: false,
+            rent_epoch: 0,
+            data_base64: String::new(),
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
@@ -841,8 +854,15 @@ impl Observer {
     }
 }
 fn same_state(a: &ManifestAccount, b: &FrozenAccount) -> bool {
-    a.pubkey == b.pubkey
-        && a.owner == b.owner
+    if a.pubkey != b.pubkey {
+        return false;
+    }
+    // The frozen lookup hides drained accounts. Preserve the original
+    // notifier payload and version when it proves the same absence.
+    if b.lamports == 0 {
+        return a.lamports == 0;
+    }
+    a.owner == b.owner
         && a.lamports == b.lamports
         && a.executable == b.executable
         && a.rent_epoch == b.rent_epoch
