@@ -23,7 +23,9 @@ func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
 			continue
 		}
 		fmt.Fprintf(w, "xone_history_queue_jobs{chain=%q} %d\nxone_history_queue_job_limit{chain=%q} %d\nxone_history_retained_bytes{chain=%q} %d\nxone_history_retained_byte_limit{chain=%q} %d\n",
-			chain, len(status.Queue.Jobs), chain, status.Queue.MaxJobs, chain, status.Queue.Bytes, chain, status.Queue.MaxBytes)
+			chain, status.Queue.ActiveJobs, chain, status.Queue.MaxJobs, chain, status.Queue.Bytes, chain, status.Queue.MaxBytes)
+		fmt.Fprintf(w, "xone_history_retained_job_records{chain=%q} %d\nxone_history_retained_job_record_limit{chain=%q} %d\n",
+			chain, len(status.Queue.Jobs), chain, status.Queue.RetainedJobLimit)
 		fmt.Fprintf(w, "xone_history_completed_blocks_total{chain=%q} %d\n", chain, status.CompletedBlocks)
 		if !status.LastCompletedAt.IsZero() {
 			fmt.Fprintf(w, "xone_history_last_completed_timestamp_seconds{chain=%q} %d\n", chain, status.LastCompletedAt.Unix())

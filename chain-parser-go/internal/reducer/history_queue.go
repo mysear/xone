@@ -108,6 +108,7 @@ type HistoryQueueStatus struct {
 	FactBlocks                                                                                    uint64
 	Bytes                                                                                         int
 	MaxJobs, MaxBytes                                                                             int
+	ActiveJobs, RetainedJobLimit                                                                  int
 }
 type historyQueueDisk struct {
 	Version                                              int
@@ -975,7 +976,11 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	st.ScopeStale = q.store.reorg != nil || d.Revision != st.CurrentRevision || d.OwnerScope != q.store.durable.ScopeHash
 	st.MaxJobs = q.options.MaxJobs
 	st.MaxBytes = q.options.MaxBytes
+	st.RetainedJobLimit = maxHistoryJobRecords
 	for i, j := range d.Jobs {
+		if !j.Done {
+			st.ActiveJobs++
+		}
 		if st.ScopeStale {
 			j.Next = j.From
 			j.Done = false
