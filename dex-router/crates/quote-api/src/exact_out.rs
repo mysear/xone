@@ -491,11 +491,13 @@ impl Api {
                     "maxCandidates": search_budget.max_candidates,
                     "maxExpansions": search_budget.max_expansions,
                     "maxPathEvaluations": search_budget.max_expansions,
+                    "maxCandidateEvaluations": search_budget.max_expansions,
                     "maxPoolsPerHop": self.config.config.routing.max_pools_per_hop,
                     "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
                     "droppedLabels": candidates.dropped_labels,
                     "expansions": candidates.expansions,
                     "pathEvaluations": candidates.evaluations,
+                    "candidateEvaluations": candidates.evaluations,
                     "probeParts": search_budget.split_parts
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,

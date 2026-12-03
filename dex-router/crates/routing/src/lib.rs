@@ -372,7 +372,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V3";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V4";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1148,7 +1148,7 @@ fn search_candidates_inner(
                             refinement_deadline_hit = true;
                             break;
                         }
-                        if evaluations >= budget.max_expansions {
+                        if evaluations + prefix_evaluations >= budget.max_expansions {
                             exhausted = true;
                             break;
                         }
@@ -1271,7 +1271,11 @@ fn search_candidates_inner(
                             refinement_deadline_hit = true;
                             break 'search;
                         }
-                        if prefix_evaluations >= budget.max_expansions {
+                        // Prefix scoring shares the candidate quote budget, with
+                        // at least half of that budget available for complete paths.
+                        if prefix_evaluations >= budget.max_expansions / 2
+                            || evaluations + prefix_evaluations >= budget.max_expansions
+                        {
                             prefix_budget_exhausted = true;
                             break;
                         }

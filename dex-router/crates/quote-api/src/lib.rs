@@ -745,12 +745,14 @@ impl Api {
                     "maxCandidates": search_budget.max_candidates,
                     "maxExpansions": search_budget.max_expansions,
                     "maxPathEvaluations": search_budget.max_expansions,
+                    "maxCandidateEvaluations": search_budget.max_expansions,
                     "maxPoolsPerHop": routing.max_pools_per_hop,
                     "probeParts": search_budget.split_parts,
                     "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
                     "droppedLabels": candidates.dropped_labels,
                     "expansions": candidates.expansions,
                     "prefixEvaluations": candidates.prefix_evaluations,
+                    "candidateEvaluations": candidates.prefix_evaluations + candidates.evaluations,
                     "pathEvaluations": candidates.evaluations,
                 });
                 let single_route_baseline = optimized

@@ -281,6 +281,7 @@ fn calculate_inner(
                         "maxCandidates": budget.max_candidates,
                         "maxExpansions": budget.max_expansions,
                         "maxPathEvaluations": budget.max_expansions,
+                        "maxCandidateEvaluations": budget.max_expansions,
                         "maxPoolsPerHop": max_pools_per_hop,
                         "probeParts": budget.split_parts,
                         "expansions": candidates.expansions,
@@ -288,6 +289,7 @@ fn calculate_inner(
                         "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
                         "droppedLabels": candidates.dropped_labels,
                         "prefixEvaluations": candidates.prefix_evaluations,
+                        "candidateEvaluations": candidates.prefix_evaluations + candidates.evaluations,
                         "refinementDeadlineHit": candidates.refinement_deadline_hit
                     },
                     "allocationSearch": {
@@ -388,6 +390,8 @@ fn calculate_inner(
                         "probeParts": budget.split_parts,
                         "expansions": candidates.expansions,
                         "pathEvaluations": candidates.evaluations,
+                        "candidateEvaluations": candidates.evaluations,
+                        "maxCandidateEvaluations": budget.max_expansions,
                         "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
                         "droppedLabels": candidates.dropped_labels,
                         "refinementDeadlineHit": candidates.refinement_deadline_hit
