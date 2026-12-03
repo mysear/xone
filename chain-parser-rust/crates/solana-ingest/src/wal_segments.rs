@@ -1,5 +1,6 @@
 //! Whole-segment retention. Rotation is allowed only at a complete owner-committed
-//! boundary with no staged bank refs. The sole writer is CLOSED before rename.
+//! boundary. Later raw frames may be retained as an uncommitted suffix.
+//! The sole writer is CLOSED before rename.
 use crate::owner_scope::CommittedWal;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io::Write, path::Path};
@@ -14,6 +15,8 @@ pub(crate) struct Manifest {
     pub checksum: String,
     #[serde(default)]
     pub native_refs: Vec<crate::owner_scope::NativeManifestRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncommitted_end: Option<crate::stream::WalCursor>,
 }
 pub(crate) fn size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
@@ -171,6 +174,7 @@ pub(crate) fn rotate(
     }
     // The capture worker has closed its writer before inventorying the archive.
     let mut sessions = BTreeSet::new();
+    let uncommitted_end;
     {
         let wal = crate::stream::FrameWal::open_sealed(
             active,
@@ -190,9 +194,14 @@ pub(crate) fn rotate(
         {
             return Err(err("WAL_SEGMENT_OWNER_BINDING"));
         }
-        if wal.len() != proof.cursor.sequence || wal.recovery_cursor() != proof.cursor {
+        if wal.recovery_cursor() != proof.cursor {
             return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
         }
+        uncommitted_end = if wal.len() > proof.cursor.sequence {
+            Some(wal.read(wal.len())?.cursor)
+        } else {
+            None
+        };
         for sequence in 1..=wal.len() {
             sessions.insert(wal.read(sequence)?.frame.source.session_id);
         }
@@ -204,6 +213,7 @@ pub(crate) fn rotate(
         bytes,
         checksum: String::new(),
         native_refs: native_refs.to_vec(),
+        uncommitted_end,
     };
     manifest.checksum = xone_domain::hash(&manifest)?;
     let data = serde_json::to_vec(&manifest).map_err(|_| err("WAL_SEGMENT_ENCODING"))?;

@@ -470,7 +470,15 @@ fn replay_archived_segment(
             max_records: cfg.max_wal_records,
         },
     )?;
-    if wal.len() != commit.cursor.sequence || wal.recovery_cursor() != commit.cursor {
+    let uncommitted_end = if wal.len() > commit.cursor.sequence {
+        Some(wal.read(wal.len())?.cursor)
+    } else {
+        None
+    };
+    if wal.len() < commit.cursor.sequence
+        || wal.recovery_cursor() != commit.cursor
+        || manifest.uncommitted_end != uncommitted_end
+    {
         return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
     }
     let boundary = wal.read(commit.cursor.sequence)?;
@@ -505,7 +513,14 @@ fn replay_archived_segment(
         target_bank,
         selected_bank: None,
     };
-    wal.replay_from(&WalCursor::start(), |record| replay.admit(record))?;
+    wal.replay_from(&WalCursor::start(), |record| {
+        if record.cursor.sequence > commit.cursor.sequence {
+            replay.sessions.insert(record.frame.source.session_id);
+            replay.unassembled_frames += 1;
+            return Ok(());
+        }
+        replay.admit(record)
+    })?;
     if replay.sessions != manifest.sessions {
         return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
     }
@@ -533,6 +548,7 @@ fn replay_archived_segment(
         "commit_id":commit.commit_id,
         "catalog_identity":replay.catalog.identity()?,
         "verified_frames":wal.len(),
+        "uncommitted_tail_frames":wal.len() - commit.cursor.sequence,
         "frames_outside_assembled_ranges":replay.unassembled_frames,
         "banks":replay.banks,
     });

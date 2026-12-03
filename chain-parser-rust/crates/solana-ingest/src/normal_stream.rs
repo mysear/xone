@@ -299,7 +299,7 @@ impl Parser {
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?
                 .committed_wal()?;
-            if wal.len() != recovered.sequence || proof.cursor != recovered {
+            if proof.cursor != recovered {
                 return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
             }
             drop(wal);
