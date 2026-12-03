@@ -3502,7 +3502,6 @@ impl HistoryRuntime {
         if unused > 0 {
             drop(slots.split(unused));
         }
-        let _slots = slots;
         let Some(first) = claims.first() else {
             return Ok(false);
         };
@@ -3520,6 +3519,7 @@ impl HistoryRuntime {
             .then(|| BatchHeads::new(&self.workers[key].shared_closing_head_reads));
         let heads = heads.as_ref();
         let reads = claims.into_iter().map(|claim| {
+            let slot = slots.split(1).expect("one permit per admitted history page");
             if unassigned.is_empty() {
                 unassigned.clone_from(&sources);
             }
@@ -3557,13 +3557,13 @@ impl HistoryRuntime {
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),
                 };
-                (claim, outcome)
+                (claim, outcome, slot)
             }
         });
         let count = reads.len();
         let mut pressured = 0;
         let mut pages = 0;
-        let result = finish_in_order(stream::iter(reads), count, |(claim, outcome)| {
+        let result = finish_in_order(stream::iter(reads), count, |(claim, outcome, slot)| {
             pages += usize::from(matches!(&outcome, Ok(Some(PreparedHistoryRead::Page(_)))));
             pressured += usize::from(matches!(&outcome, Err(error) if matches!(
                 error.0.as_str(),
@@ -3575,8 +3575,15 @@ impl HistoryRuntime {
                 } else {
                     outcome
                 };
-                HistoryTurnWork::elapsed(meter, self.finish_claim(queue, claim, outcome, archive))
-                    .await
+                let result = HistoryTurnWork::elapsed(
+                    meter,
+                    self.finish_claim(queue, claim, outcome, archive),
+                )
+                .await;
+                // The page is durable or settled for retry. Return its
+                // capacity even if a later page in this turn is still reading.
+                drop(slot);
+                result
             }
         })
         .await;
