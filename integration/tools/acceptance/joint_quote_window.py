@@ -450,10 +450,14 @@ def validate_plan(plan):
         interval = integer(phase["interval_ms"], 10, duration)
         require(set(phase["rules"]) == set(plan["cases"]), "each phase needs rules for every case")
         phase_rounds = math.ceil(duration / interval)
+        load = phase.get("load_per_round", {})
+        require(isinstance(load, dict) and set(load) <= set(plan["cases"]), "unknown load case")
+        extra_requests = sum(integer(count, 1, 64) for count in load.values())
+        require(extra_requests <= 256, "round load limit exceeded")
         if "fault_process" in phase:
             require(phase["fault_process"] in plan["pids"], "unknown fault process")
             phase_rounds += math.ceil(integer(phase["fault_wait_ms"], 1, 3_600_000) / interval)
-        sample_limit += phase_rounds * len(plan["cases"])
+        sample_limit += phase_rounds * (len(plan["cases"]) + extra_requests)
         for name, limits in phase.get("resource_limits", {}).items():
             require(name in plan["pids"], "unknown resource process")
             integer(limits.get("min_samples", 1), 1)
@@ -536,6 +540,7 @@ def run_window(plan, token, samples_path):
             end = started + (phase["fault_wait_ms"] / 1000 if waiting_for is not None else duration)
             interval = phase["interval_ms"] / 1000
             samples = {case_id: [] for case_id in plan["cases"]}
+            load_samples = {case_id: [] for case_id in phase.get("load_per_round", {})}
             resources = {process: [] for process in plan["pids"]}
             while time.monotonic() < end:
                 round_start = time.monotonic()
@@ -551,6 +556,12 @@ def run_window(plan, token, samples_path):
                 futures = [workers.submit(sample_quote, base, token, case_id, case,
                             phase["rules"][case_id], timeout, scored_from)
                            for case_id, case in plan["cases"].items()]
+                load_futures = [
+                    workers.submit(sample_quote, base, token, case_id, plan["cases"][case_id],
+                                   phase["rules"][case_id], timeout, scored_from)
+                    for case_id, count in phase.get("load_per_round", {}).items()
+                    for _ in range(count)
+                ]
                 for name, resource in measured.items():
                     if resource is not None:
                         identity = identities.setdefault(name, resource["started"])
@@ -571,6 +582,12 @@ def run_window(plan, token, samples_path):
                     if scored:
                         samples[sample["case"]].append(sample)
                     stream.write(json.dumps({"phase": phase["name"], "scored": scored, "quote": sample}) + "\n")
+                for future in load_futures:
+                    sample = future.result()
+                    if scored:
+                        load_samples[sample["case"]].append(sample)
+                    stream.write(json.dumps({"phase": phase["name"], "scored": False,
+                                             "load": True, "quote": sample}) + "\n")
                 stream.flush()
                 time.sleep(max(0, min(round_start + interval, end) - time.monotonic()))
             elapsed_ms = round((time.monotonic() - started) * 1000, 3)
@@ -582,6 +599,13 @@ def run_window(plan, token, samples_path):
                                   for scope, value in capacity_before.items()}
             cases = {case_id: measure_case(items, phase["rules"][case_id], previous_snapshots.get(case_id))
                      for case_id, items in samples.items()}
+            load_summary = {
+                case_id: {"requests": len(items),
+                          "outcomes": {outcome: sum(item["outcome"] == outcome for item in items)
+                                       for outcome in ("served", "rejected", "failure")},
+                          "latencyMs": quantiles([item["latencyMs"] for item in items])}
+                for case_id, items in load_samples.items()
+            }
             previous_snapshots = {case_id: case["snapshotProgress"]["lastAccepted"] for case_id, case in cases.items()}
             resource_summary = {name: {"samples": len(items),
                     "rssKiB": quantiles([item["rssKiB"] for item in items]),
@@ -600,7 +624,7 @@ def run_window(plan, token, samples_path):
                 "quoteComputeCapacityRejected": capacity_delta,
                 "passed": waiting_for is None and all(case["passed"] for case in cases.values())
                     and any(resources.values()) and all(result.get("passed", True) for result in resource_summary.values()),
-                "cases": cases, "resources": resource_summary})
+                "cases": cases, "load": load_summary, "resources": resource_summary})
     return {"schemaVersion": 1, "planSha256": digest(plan), "scope": "OBSERVED_QUOTE_AND_PROCESS_WINDOWS",
             "productionReady": False, "passed": all(phase["passed"] for phase in phases), "phases": phases}
 
