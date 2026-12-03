@@ -440,14 +440,16 @@ fn replay_exact_out(
         edges.iter().all(|edge| {
             matches!(
                 (chain, edge.protocol.as_str()),
-                ("evm:1", "uniswap-v2" | "uniswap-v2-complete" | "uniswap-v3")
+                (
+                    "evm:1" | "evm:137",
+                    "uniswap-v2" | xone_domain::v2_swap::PROFILE | "uniswap-v3"
+                )
                     | (
                         "evm:56",
                         "pancake-v2" | "pancake-v3"
                             | xone_domain::pancake_bsc_lm::PROFILE
                             | xone_domain::pancake_lm::PROFILE
                     )
-                    | ("evm:137", "uniswap-v2" | "uniswap-v3")
                     | ("evm:42161", "sushiswap-v2" | "uniswap-v3")
                     | (
                         "evm:8453",
