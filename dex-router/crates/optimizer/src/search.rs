@@ -123,7 +123,12 @@ impl OptimizationLimits {
             // Whole-order replays of partial routes can crowd out the splits
             // they were discovered for. Even full routes should leave room
             // for splits when replaying every single route would use the budget.
-            path_count.min((self.max_evaluations / 2).max(usize::from(full_probes > 0)))
+            let budget = (self.max_evaluations / 2).max(usize::from(full_probes > 0));
+            if full_probes > 0 {
+                full_probes.min(budget)
+            } else {
+                path_count.min(budget)
+            }
         } else {
             path_count
         }
@@ -137,7 +142,7 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
         max_splits: 2,
         max_evaluations: 5,
     };
-    assert_eq!(limits.single_route_seed_limit(5, 2, 1), 2);
+    assert_eq!(limits.single_route_seed_limit(5, 2, 1), 1);
     assert_eq!(limits.single_route_seed_limit(5, 2, 5), 2);
     assert_eq!(limits.single_route_seed_limit(4, 2, 4), 4);
 
@@ -1072,6 +1077,9 @@ fn optimize_inner<'a>(
                     solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
                 }
             }
+        }
+        if solver.evaluations == limits.max_evaluations {
+            return Ok(());
         }
         // All single routes already competed. For a large gross-only grid,
         // a matching off-grid bound also proves no enumerated split can win.

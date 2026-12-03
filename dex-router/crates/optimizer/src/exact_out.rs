@@ -919,6 +919,9 @@ fn optimize_inner<'a>(
                 }
             }
         }
+        if solver.evaluations == limits.max_evaluations {
+            return Ok(());
+        }
         let can_prove = !seed_limited
             && solver.execution.refinement_until.is_some()
             && solver.scorer.is_none()
