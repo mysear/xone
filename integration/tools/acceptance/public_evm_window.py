@@ -525,10 +525,11 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
                     and quote['grossBuyAmount'] == str(amount), 'PUBLIC_WINDOW_QUOTE_AMOUNT')
 
 
-def v3_quote_amounts(target, block, read, *, bind_pool=False):
+def v3_quote_amounts(target, block, read, *, bind_pool=False, pin_hash=False):
     probe = target['public_pool_probe']
     quoter, _ = V3_QUOTERS[target['chain_key']]
     tag = hex(block['number_or_slot'])
+    anchor = dict(blockHash=block['hash'], requireCanonical=True) if pin_hash else tag
 
     def check_block():
         header = read('eth_getBlockByNumber', [tag, False])
@@ -537,12 +538,12 @@ def v3_quote_amounts(target, block, read, *, bind_pool=False):
                 and int(header['timestamp'], 16) * 1000 == block['timestamp_ms'], 'PUBLIC_WINDOW_QUOTER_BLOCK')
 
     check_block()
-    factory = read('eth_call', [dict(to=quoter, data='0xc45a0155'), tag])
+    factory = read('eth_call', [dict(to=quoter, data='0xc45a0155'), anchor])
     require(factory == '0x' + probe['factory'][2:].zfill(64), 'PUBLIC_WINDOW_QUOTER_FACTORY')
     if bind_pool or probe['protocol'] == 'pancake-v3':
         data = (f"0x1698ee82{probe['token0'][2:]:0>64}{probe['token1'][2:]:0>64}"
                 f"{probe['fee_numerator']:064x}")
-        pool = read('eth_call', [dict(to=probe['factory'], data=data), tag])
+        pool = read('eth_call', [dict(to=probe['factory'], data=data), anchor])
         require(pool == '0x' + probe['pool'][2:].zfill(64), 'PUBLIC_WINDOW_QUOTER_POOL')
     amounts = []
     for request in quote_requests(target):
@@ -551,7 +552,7 @@ def v3_quote_amounts(target, block, read, *, bind_pool=False):
         amount = int(request['sellAmount' if exact_in else 'buyAmount'])
         data = (selector + request['sellToken'][2:].zfill(64) + request['buyToken'][2:].zfill(64)
                 + f"{amount:064x}{probe['fee_numerator']:064x}{0:064x}")
-        response = read('eth_call', [dict(to=quoter, data=data), tag])
+        response = read('eth_call', [dict(to=quoter, data=data), anchor])
         require(isinstance(response, str) and re.fullmatch('0x[0-9a-f]{256}', response)
                 and int(response[:66], 16) > 0, 'PUBLIC_WINDOW_QUOTER_AMOUNT')
         amounts.append(int(response[:66], 16))
@@ -613,11 +614,12 @@ def replay_quote_observations(observations, count, verify):
     return verify(lambda method, params: rpc('', method, params, exchange=exchange))
 
 
-def capture_v3_quoter(target, block, endpoint, *, bind_pool=False):
-    return capture_quote_observations(endpoint, lambda read: v3_quote_amounts(target, block, read, bind_pool=bind_pool))
+def capture_v3_quoter(target, block, endpoint, *, bind_pool=False, pin_hash=False):
+    return capture_quote_observations(endpoint, lambda read: v3_quote_amounts(
+        target, block, read, bind_pool=bind_pool, pin_hash=pin_hash))
 
 
-def capture_window_quote_batch(target, reference, quotes, primary, sources):
+def capture_window_quote_batch(target, reference, quotes, primary, sources, *, pin_hash=False):
     protocol = target['public_pool_probe']['protocol']
     block = reference['block']
     evidence = dict(snapshot_ref=reference, quotes=quotes)
@@ -628,20 +630,22 @@ def capture_window_quote_batch(target, reference, quotes, primary, sources):
             if protocol in OP_STACK_V2_PROBE_CHAINS:
                 return capture_quote_observations(url, lambda read: op_stack_v2_quote_amounts(
                     target, block, quotes, read))
-            return capture_v3_quoter(target, block, url, bind_pool=True)
+            return capture_v3_quoter(target, block, url, bind_pool=True, pin_hash=pin_hash)
 
         with ThreadPoolExecutor(max_workers=2) as workers:
             evidence['quoter_observations'] = dict(zip(sources, workers.map(capture_quotes, sources)))
         evidence['quoter_rpc_urls'] = sources
+        if pin_hash and protocol in V3_PROBE_PROTOCOLS:
+            evidence['quoter_hash_pinned'] = True
     elif protocol in V3_PROBE_PROTOCOLS:
         evidence['quoter_observations'] = capture_v3_quoter(target, block, primary)
     return evidence
 
 
-def replay_v3_quoter(target, block, observations, *, bind_pool=False):
+def replay_v3_quoter(target, block, observations, *, bind_pool=False, pin_hash=False):
     count = 8 if bind_pool or target['public_pool_probe']['protocol'] == 'pancake-v3' else 7
     return replay_quote_observations(observations, count, lambda read: v3_quote_amounts(
-        target, block, read, bind_pool=bind_pool))
+        target, block, read, bind_pool=bind_pool, pin_hash=pin_hash))
 
 
 def valid_quoter_sources(urls):
@@ -1195,7 +1199,7 @@ def replay_report(binary, directory, config, chain, online, *, ancestry=None, pa
         require(isinstance(windows, list) and 2 <= len(windows) <= min(4, len(online['records'])),
                 'PUBLIC_WINDOW_CONSECUTIVE_QUOTE_COUNT')
         require(all(windows[-1].get(key) == online.get(key)
-                    for key in ('quotes', 'quoter_observations', 'quoter_rpc_urls')),
+                    for key in ('quotes', 'quoter_observations', 'quoter_rpc_urls', 'quoter_hash_pinned')),
                 'PUBLIC_WINDOW_TERMINAL_QUOTE_EVIDENCE')
         checks = []
         for record, window in zip(online['records'][-len(windows):], windows):
@@ -1227,15 +1231,21 @@ def verify_window_quotes(chain, online, result):
         if is_v3:
             block = last_record['reference']['block']
             observations = online['quoter_observations']
+            pin_hash = online.get('quoter_hash_pinned', False)
+            require(type(pin_hash) is bool and (not pin_hash or 'quoter_rpc_urls' in online),
+                    'PUBLIC_WINDOW_QUOTER_ANCHOR')
             if pool['protocol'] == 'pancake-v3' or 'quoter_rpc_urls' in online:
                 sources = online.get('quoter_rpc_urls', chain['rpc_urls'])
                 require(valid_quoter_sources(sources) and isinstance(observations, dict)
                         and set(observations) == set(sources), 'PUBLIC_WINDOW_QUOTER_SOURCES')
-                first_amounts, second_amounts = (replay_v3_quoter(target, block, observations[url], bind_pool=True)
+                first_amounts, second_amounts = (replay_v3_quoter(
+                    target, block, observations[url], bind_pool=True, pin_hash=pin_hash)
                                                 for url in sources)
                 require(first_amounts == second_amounts, 'PUBLIC_WINDOW_QUOTER_DISAGREEMENT')
                 quoter_amounts = first_amounts
                 result['quoter_rpc_urls'] = sources
+                if pin_hash:
+                    result['quoter_hash_pinned'] = True
             else:
                 quoter_amounts = replay_v3_quoter(target, block, observations)
         elif pool['protocol'] in OP_STACK_V2_PROBE_CHAINS:
@@ -1408,7 +1418,7 @@ def main(argv=None):
     parser.add_argument('--quoter-rpc-urls', nargs=2, metavar=('FIRST', 'SECOND'),
                         help='use two HTTPS sources for the selected pool\'s original contract quotes')
     parser.add_argument('--require-dual-quoter', action='store_true',
-                        help='check the original contract quotes on both configured RPC sources')
+                        help='check contract quotes pinned to the block hash on both configured RPC sources')
     parser.add_argument('--quote-blocks', type=int, choices=range(1, 5), default=1,
                         help='number of consecutive blocks with full Router quotes')
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
@@ -1469,6 +1479,9 @@ def main(argv=None):
             if args.require_dual_quoter:
                 require(all(valid_quoter_sources(batch.get('quoter_rpc_urls', []))
                             for batch in batches or [result]), 'PUBLIC_WINDOW_QUOTER_SOURCES')
+                if quote_scope[1] in V3_PROBE_PROTOCOLS:
+                    require(all(batch.get('quoter_hash_pinned') is True for batch in batches or [result]),
+                            'PUBLIC_WINDOW_QUOTER_ANCHOR')
             print(json.dumps(result), flush=True)
             return 0
         node_rpc_url = avalanche_node_rpc(args.avalanche_node) if args.avalanche_node is not None else None
@@ -1525,7 +1538,8 @@ def main(argv=None):
                     sources = args.quoter_rpc_urls or chain['rpc_urls']
                 batches = [quotes] if args.quote_blocks == 1 else quotes
                 evidence = [capture_window_quote_batch(
-                    target, record['reference'], batch, last_check['rpc'], sources)
+                    target, record['reference'], batch, last_check['rpc'], sources,
+                    pin_hash=args.require_dual_quoter)
                     for record, batch in zip(records[-len(batches):], batches)]
                 online.update({key: value for key, value in evidence[-1].items() if key != 'snapshot_ref'})
                 if args.quote_blocks > 1:
