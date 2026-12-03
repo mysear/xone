@@ -408,12 +408,22 @@ func TestHistoryQueueExtendsCompletedAdjacentRangeAtJobLimit(t *testing.T) {
 	if err != nil || claim.From != 1 || claim.Height != 2 {
 		t.Fatalf("extended claim: %+v, error: %v", claim, err)
 	}
+	if err = queue.Enqueue(ctx, []domain.Gap{{From: 3, To: 3}}); err != nil {
+		t.Fatal(err)
+	}
 	if err = queue.Complete(ctx, claim, historyBatch(2), nil); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim(ctx, time.Now())
+	if err != nil || claim.From != 1 || claim.Height != 3 {
+		t.Fatalf("claim after extending an active job: %+v, error: %v", claim, err)
+	}
+	if err = queue.Complete(ctx, claim, historyBatch(3), nil); err != nil {
 		t.Fatal(err)
 	}
 	status, err := queue.Status(ctx)
 	if err != nil || !status.Complete || len(status.Covered) != 1 ||
-		status.Covered[0].From != 1 || status.Covered[0].To != 2 {
+		status.Covered[0].From != 1 || status.Covered[0].To != 3 {
 		t.Fatalf("coverage after extending completed job: %+v, error: %v", status, err)
 	}
 }

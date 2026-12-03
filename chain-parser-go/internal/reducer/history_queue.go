@@ -546,14 +546,19 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		added := make([]HistoryJob, 0, 1)
 		extensions := map[int]uint64{}
 		appendRange := func(from, to uint64) error {
-			// A completed predecessor can continue at its existing Next.
-			// Keep the covered prefix and its last hash in the same job.
+			// Continue at the existing Next and retain the covered prefix.
+			// An unfinished job must keep the anchor of its in-flight work.
 			i := sort.Search(len(d.Jobs), func(i int) bool {
 				return d.Jobs[i].To+1 >= from
 			})
-			if i < len(d.Jobs) && d.Jobs[i].Done && d.Jobs[i].To+1 == from {
-				extensions[i] = to
-				return nil
+			if i < len(d.Jobs) && d.Jobs[i].To+1 == from {
+				job := d.Jobs[i]
+				sameAnchor := baseline == nil ||
+					(job.Baseline == baseline.Block && job.CanonicalEpoch == baseline.CanonicalEpoch)
+				if job.Done || sameAnchor {
+					extensions[i] = to
+					return nil
+				}
 			}
 			if len(d.Jobs)+len(added) >= q.options.MaxJobs {
 				return ErrHistoryCapacity
@@ -595,12 +600,14 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		for i, to := range extensions {
 			job := &d.Jobs[i]
 			job.To = to
-			job.Done = false
-			job.Reason = g.Reason
-			job.Attempts = 0
-			if baseline != nil {
-				job.Baseline = baseline.Block
-				job.CanonicalEpoch = baseline.CanonicalEpoch
+			if job.Done {
+				job.Done = false
+				job.Reason = g.Reason
+				job.Attempts = 0
+				if baseline != nil {
+					job.Baseline = baseline.Block
+					job.CanonicalEpoch = baseline.CanonicalEpoch
+				}
 			}
 		}
 		d.Jobs = append(d.Jobs, added...)
