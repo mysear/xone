@@ -398,7 +398,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V14";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V15";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.

@@ -737,7 +737,9 @@ fn max_path_rate<'a>(
 fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigUint, Scope)> {
     let zero_for_one = edge.zero_for_one;
     let concentrated = match pool.protocol.as_str() {
-        "uniswap-v3" | "pancake-v3" => Some((pool.v3.as_ref()?, Scope::WithConcentratedPools)),
+        "uniswap-v3" | "pancake-v3" | "aerodrome-slipstream" => {
+            Some((pool.v3.as_ref()?, Scope::WithConcentratedPools))
+        }
         pancake_lm::PROFILE => Some((&pool.pancake_lm.as_ref()?.core, Scope::WithPancakeLm)),
         pancake_bsc_lm::PROFILE => Some((
             &pool.pancake_bsc_lm.as_ref()?.ledger.core,
