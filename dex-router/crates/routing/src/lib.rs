@@ -1750,9 +1750,12 @@ fn search_candidates_inner(
             .map(|(index, _)| index);
         let fallback = fallback_rank.map(|index| (index, found.remove(index)));
         let remaining = budget.max_candidates - usize::from(fallback.is_some());
-        if split_parts > 1
-            && (fallback.is_none() || refinement.is_none_or(|limits| Instant::now() < limits.cutoff))
-        {
+        let capacity_cutoff_reached = || {
+            fallback.is_some() && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff)
+        };
+        if split_parts > 1 && remaining > 0 && capacity_cutoff_reached() {
+            refinement_deadline_hit = true;
+        } else if split_parts > 1 && remaining > 0 {
             let capacity = prioritize_split_capacity(
                 &mut found,
                 (
@@ -1765,7 +1768,7 @@ fn search_candidates_inner(
                 |candidate| &candidate.0.edges,
                 || {
                     execution.check_deadline()?;
-                    if fallback.is_some() && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff) {
+                    if capacity_cutoff_reached() {
                         return Err(err(CAPACITY_REFINEMENT_CUTOFF));
                     }
                     Ok(())

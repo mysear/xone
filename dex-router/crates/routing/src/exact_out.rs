@@ -1333,7 +1333,9 @@ fn search_candidates_inner(
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
     if candidate_limit_dropped > 0 {
         exhausted = true;
-        if split_parts > 1 && !cutoff_reached(fallback.as_ref()) {
+        if split_parts > 1 && remaining > 0 && cutoff_reached(fallback.as_ref()) {
+            refinement_deadline_hit = true;
+        } else if split_parts > 1 && remaining > 0 {
             let capacity = crate::prioritize_split_capacity(
                 &mut candidates,
                 (
