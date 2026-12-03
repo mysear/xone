@@ -126,8 +126,10 @@ impl Api {
         };
         let price_identity = cost_backend.as_ref().and_then(|b| b.price_identity());
         let search_strategy = xone_routing::exact_out::SEARCH_STRATEGY;
+        let search_policy_hash = self.search_policy_hash()?;
         let mut identity = json!({"request": request, "view_id": view.view_id,
-            "policy": self.config.economic_hash, "engine": ENGINE, "candidate_search": search_strategy});
+            "policy": self.config.economic_hash, "engine": ENGINE, "candidate_search": search_strategy,
+            "search_policy_hash": search_policy_hash});
         if let Some(price) = price_identity {
             identity["candidate_price_book"] = json!(price);
         }
@@ -549,6 +551,7 @@ impl Api {
             "ownerService": view.reference.owner_service, "onlineGeneration": view.reference.online_generation,
             "scopeHash": view.reference.scope_hash, "quoteViewId": view.view_id, "graphVersion": view.graph_version,
             "engineVersion": ENGINE, "economicPolicyHash": self.config.economic_hash,
+            "searchPolicyHash": search_policy_hash,
             "configRelease": self.config.release, "buyAmount": plan.allocation.target_output,
             "grossBuyAmount": plan.allocation.gross_output(), "minBuyAmount": plan.min_buy_amount,
             "outputSurplus": Amount(&plan.allocation.gross_output().0 - &plan.allocation.target_output.0),

@@ -100,6 +100,7 @@ impl Api {
                 .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
         response["economicPolicyHash"] = json!(self.config.economic_hash);
+        response["searchPolicyHash"] = json!(self.search_policy_hash()?);
         response["configRelease"] = json!(self.config.release);
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         self.apply_state_policy(&view, policy.as_ref(), deadline, &mut response)

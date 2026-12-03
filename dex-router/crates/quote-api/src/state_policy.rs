@@ -1,6 +1,22 @@
 use super::*;
 use xone_domain::{BlockRef, SnapshotRef};
 
+impl Api {
+    pub(super) fn search_policy_hash(&self) -> Result<String> {
+        // The economic hash binds routing, allocation and simulation limits.
+        // The request deadline is in API configuration and is bound here.
+        hash(&json!({
+            "version": "quote-search-policy/1",
+            "economicPolicyHash": self.config.economic_hash,
+            "quoteTimeoutMs": self.config.config.api.quote_timeout_ms,
+            "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
+            "exactOutStrategy": xone_routing::exact_out::SEARCH_STRATEGY,
+            "traversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
+            "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
+        }))
+    }
+}
+
 pub(super) fn candidate_refinement_cutoff(request_deadline: Instant) -> Instant {
     let remaining = request_deadline.saturating_duration_since(Instant::now());
     request_deadline - remaining / 2

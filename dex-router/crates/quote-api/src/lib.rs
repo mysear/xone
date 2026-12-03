@@ -511,8 +511,10 @@ impl Api {
         };
         let price_identity = cost_backend.as_ref().and_then(|b| b.price_identity());
         let search_strategy = xone_routing::EXACT_IN_SEARCH_STRATEGY;
+        let search_policy_hash = self.search_policy_hash()?;
         let mut identity = json!({"request":request,"view_id":view.view_id,"policy":self.config.economic_hash,
-            "engine":"xone-router/0.1","candidate_search":search_strategy});
+            "engine":"xone-router/0.1","candidate_search":search_strategy,
+            "search_policy_hash":search_policy_hash});
         if let Some(price) = price_identity {
             identity["candidate_price_book"] = json!(price);
         }
@@ -860,6 +862,7 @@ impl Api {
         )?;
         let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"quoteId":quote_id,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":view.pools.iter().filter(|p|!view.graph.excluded_pools.contains_key(&p.pool_id)).map(|p|p.pool_id.clone()).collect::<Vec<_>>(),"excludedPools":view.graph.excluded_pools,"source":view.source,"historyIndependent":true,"historyGaps":view.history_gaps,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
         response["quality"]["candidateSearch"] = candidate_search;
+        response["searchPolicyHash"] = json!(search_policy_hash);
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         response["quality"]["allocationSearch"]["maxEvaluations"] =
             self.config.config.routing.allocation_evaluation_limit().into();
@@ -2524,6 +2527,7 @@ async fn quote_options(
         "chains": chains,
         "engineVersion": "xone-router/0.1",
         "economicPolicyHash": api.config.economic_hash,
+        "searchPolicyHash": api.search_policy_hash()?,
         "limits": {
             "maxHops": config.routing.max_hops,
             "maxSplits": config.routing.max_splits,
