@@ -902,9 +902,14 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if seed_limited && solver.best.is_none() {
-            let seed = capacity_seed(output, splits, paths.iter().enumerate()
+            let probes = || paths.iter().enumerate()
                 .filter(|(_, path)| &path.amount_in <= max_input)
-                .map(|(index, path)| (index, path.output_target(), path.edges.as_slice())));
+                .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
+            // First try a combination already inside the total input cap.
+            // Repricing the last, smaller shard may also make a larger
+            // probe combination fit, so retain the unconstrained seed as fallback.
+            let seed = capacity_seed(output, splits, Some(max_input), probes())
+                .or_else(|| capacity_seed(output, splits, None, probes()));
             if let Some(seed) = seed {
                 solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
             }

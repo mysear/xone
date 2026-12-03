@@ -152,14 +152,23 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
 pub(super) fn capacity_seed<'a>(
     target: &Amount,
     max_splits: usize,
-    probes: impl Iterator<Item = (usize, &'a Amount, &'a [Edge])>,
+    input_limit: Option<&Amount>,
+    probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
 ) -> Option<Vec<(usize, BigUint)>> {
     let mut used_pools = BTreeSet::new();
     let mut remaining = target.0.clone();
+    let mut used_input = BigUint::zero();
     let mut proposal = Vec::new();
-    for (index, capacity, edges) in probes {
+    for (index, capacity, input, edges) in probes {
         if capacity.0.is_zero() || edges.iter().any(|edge| used_pools.contains(edge.pool_id.as_str())) {
             continue;
+        }
+        if let Some(limit) = input_limit {
+            let next_input = &used_input + &input.0;
+            if next_input > limit.0 {
+                continue;
+            }
+            used_input = next_input;
         }
         let quantity = capacity.0.clone().min(remaining.clone());
         remaining -= &quantity;
@@ -987,8 +996,8 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if seed_limited && solver.best.is_none() {
-            let seed = capacity_seed(input, splits, paths.iter().enumerate().map(|(index, path)| {
-                (index, &path.amount_in, path.edges.as_slice())
+            let seed = capacity_seed(input, splits, None, paths.iter().enumerate().map(|(index, path)| {
+                (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
             if let Some(seed) = seed {
                 solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
