@@ -1056,7 +1056,7 @@ func (s *Service) captureRuntimeComplete(ctx context.Context, ch config.Chain, b
 	}
 	observation := runtimeObservedBlock{Height: height, Hash: b.Hash, Source: runtimeFence(owner.Ref)}
 	if matches {
-		proof := factoryHTTPProof{Header: b, Receipts: receipts}
+		proof := newFactoryHTTPProof(b, receipts)
 		if _, err = c.projectHTTPProofContext(ctx, proof); err != nil {
 			return err
 		}
@@ -1204,15 +1204,15 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 				}
 			}
 			if observed.Raw.ID != "" {
+				if observed.Raw.Bytes < 0 || observed.Raw.Bytes > ch.DynamicCatalog.MaxBytes {
+					return ingest.ErrBudget
+				}
 				if err = s.ensureRuntimeCatalogAnchor(ctx, ch, owner); err != nil {
 					return err
 				}
 				raw, err := c.options.Archive.Read(observed.Raw)
 				if err != nil {
 					return err
-				}
-				if int64(len(raw)) > ch.DynamicCatalog.MaxBytes {
-					return ingest.ErrBudget
 				}
 				var proof factoryHTTPProof
 				if err = json.Unmarshal(raw, &proof); err != nil {
@@ -1367,12 +1367,12 @@ func (s *Service) verifyRuntimeFactoryProofObserved(ctx context.Context, ch conf
 	if c == nil || b.Chain != ch.Key {
 		return ingest.ErrFactorySource
 	}
+	if b.Raw.Bytes < 0 || b.Raw.Bytes > c.options.Config.MaxBytes {
+		return ingest.ErrBudget
+	}
 	raw, err := c.options.Archive.Read(b.Raw)
 	if err != nil {
 		return err
-	}
-	if int64(len(raw)) > c.options.Config.MaxBytes {
-		return ingest.ErrBudget
 	}
 	var proof factoryHTTPProof
 	if err = json.Unmarshal(raw, &proof); err != nil {
@@ -1393,9 +1393,6 @@ func (s *Service) verifyRuntimeFactoryProofObserved(ctx context.Context, ch conf
 	}
 	if actual != expected {
 		return ingest.ErrFactoryEvent
-	}
-	if err = c.verifyFactoryHTTPProof(ctx, proof); err != nil {
-		return err
 	}
 	chain := ch
 	chain.Pools = nil

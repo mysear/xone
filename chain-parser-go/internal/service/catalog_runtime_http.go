@@ -22,6 +22,15 @@ type factoryHTTPProof struct {
 	NativeSemanticsID string                     `json:",omitempty"`
 }
 
+func newFactoryHTTPProof(header evm.RawBlock, receipts []evm.Receipt) factoryHTTPProof {
+	proof := factoryHTTPProof{Header: header, Receipts: receipts}
+	if coverage := header.NativeCoverage; coverage != nil {
+		proof.NativeEvidence = coverage.Evidence
+		proof.NativeSemanticsID = coverage.NativeSemanticsID
+	}
+	return proof
+}
+
 // DiscoverHeight is the normal-source entry point: one bounded HTTP block and
 // all of its receipts, verified before candidate decoding. Callers choose recent
 // heights within their live budget; history work calls this in CatalogHistory.
@@ -106,7 +115,7 @@ func (r *CatalogRuntime) DiscoverHeight(ctx context.Context, ns ingest.CatalogNa
 	if err != nil {
 		return nil, err
 	}
-	proof := factoryHTTPProof{Header: header, Receipts: receipts}
+	proof := newFactoryHTTPProof(header, receipts)
 	remaining := r.options.Config.MaxBytes
 	logs := 0
 	for _, receipt := range receipts {
@@ -231,12 +240,12 @@ func (r *CatalogRuntime) projectHTTPProofUnchecked(p factoryHTTPProof) (ingest.F
 	return block, nil
 }
 func (r *CatalogRuntime) verifyHTTPBlock(ctx context.Context, client *rpc.Client, block ingest.FactoryBlock) error {
+	if block.Raw.Bytes < 0 || block.Raw.Bytes > r.options.Config.MaxBytes {
+		return ingest.ErrBudget
+	}
 	raw, err := r.options.Archive.Read(block.Raw)
 	if err != nil {
 		return err
-	}
-	if int64(len(raw)) > r.options.Config.MaxBytes {
-		return ingest.ErrBudget
 	}
 	var proof factoryHTTPProof
 	if err = json.Unmarshal(raw, &proof); err != nil {
