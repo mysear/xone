@@ -119,6 +119,9 @@ def main():
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
     parser.add_argument('--require-configured-deployment-coverage', action='store_true',
                         help='require both directions and modes for every configured public probe pool')
+    parser.add_argument('--evm-window-replay', type=Path,
+                        default=ROOT / 'chain-parser-go/bin/replay-beacon-window',
+                        help='offline EVM window verifier used for configured deployment coverage')
     parser.add_argument('--require-bidirectional-multihop-coverage', action='store_true',
                         help='require both directions and modes on multi-hop quotes for every planned combination')
     args = parser.parse_args()
@@ -135,6 +138,7 @@ def main():
         if not directory.is_relative_to((ROOT / 'integration/artifacts/local').resolve()):
             parser.error('static Slipstream requires output under integration/artifacts/local')
     directory.mkdir(mode=0o700)
+    targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
     outcomes, observations = [], []
     for case in EVM_CASES:
         command = [sys.executable, str(TOOLS / 'r02_public_factory_process.py'),
@@ -145,6 +149,25 @@ def main():
                                        chain=CASES[case].chain)
         outcomes.append(outcome)
         observations.extend(rows)
+    if args.require_configured_deployment_coverage:
+        for name, target in targets.items():
+            if target['family'] != 'evm' or 'public_pool_probe' not in target:
+                continue
+            probes = (target['public_pool_probe'], *target.get('additional_public_pool_probes', {}).values())
+            for protocol in sorted({probe['protocol'] for probe in probes}):
+                case = f'pinned-{name}-{protocol}'
+                command = [sys.executable, str(TOOLS / 'public_evm_window.py'),
+                           '--chain', name, '--pool-protocol', protocol,
+                           '--go-binary', str(args.evm_parser.resolve()),
+                           '--replay-binary', str(args.evm_window_replay.resolve()),
+                           '--quote-binary', str(args.router.resolve()),
+                           '--capture-directory', str(directory / case)]
+                outcome, rows = execute_window(
+                    case, command, directory, 'online-window.json', args.case_timeout,
+                    chain=target['chain_key'], required_profile=protocol,
+                )
+                outcomes.append(outcome)
+                observations.extend(rows)
     if static_slipstream:
         case = 'r01-public-base-slipstream-static'
         command = [sys.executable, str(TOOLS / 'r01_public_catalog_evm_normal.py'),
@@ -170,7 +193,6 @@ def main():
                                    chain='solana:mainnet-beta')
     outcomes.append(outcome)
     observations.extend(rows)
-    targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
     result = summarize(targets, observations)
     result['windows'] = outcomes
     evidence_index = directory / 'quote-coverage.jsonl'
