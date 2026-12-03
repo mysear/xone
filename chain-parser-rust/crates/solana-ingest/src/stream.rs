@@ -2073,7 +2073,7 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     })?;
     if signature_count != required_signatures
         || required_signatures > static_keys
-        || header.number(2)? > required_signatures
+        || header.number(2)? >= required_signatures
         || header.number(3)? > static_keys - required_signatures
         || message.bytes(3)?.len() != 32
     {
@@ -2106,10 +2106,12 @@ fn project_transaction_instructions(
     failed: bool,
     limits: StreamLimits,
 ) -> Result<(u64, u64)> {
+    let versioned = message.boolean(5)?;
+    let has_config = message.optional_bytes(7)?.is_some();
     let mut expected_loaded = [0u64; 2];
     for lookup in message.repeated(6) {
         let lookup = fields(lookup?, limits)?;
-        if lookup.bytes(1)?.len() != 32 {
+        if !versioned || has_config || lookup.bytes(1)?.len() != 32 {
             return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
         }
         for (position, field) in [2, 3].into_iter().enumerate() {
@@ -2133,32 +2135,41 @@ fn project_transaction_instructions(
     if actual_loaded != expected_loaded && !(failed && actual_loaded == [0, 0]) {
         return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
     }
-    let check_instruction = |instruction| {
+    let check_instruction = |instruction, programs: std::ops::Range<u64>, accounts_limit, inner| {
         let instruction = fields(instruction, limits)?;
-        if instruction.number(1)? >= keys
+        if !programs.contains(&instruction.number(1)?)
             || instruction.optional_bytes(2)?.is_some_and(|accounts| {
-                accounts.iter().any(|index| u64::from(*index) >= keys)
+                accounts.iter().any(|index| u64::from(*index) >= accounts_limit)
             })
         {
             return Err(err("STREAM_TRANSACTION_INSTRUCTION_INDEX"));
+        }
+        if inner
+            && instruction
+                .optional_number(4)?
+                .is_some_and(|height| !(2..=u64::from(u32::MAX)).contains(&height))
+        {
+            return Err(err("STREAM_TRANSACTION_INNER_STACK_HEIGHT"));
         }
         Ok(())
     };
     let mut instructions = 0;
     for instruction in message.repeated(4) {
-        check_instruction(instruction?)?;
+        check_instruction(instruction?, 1..static_keys, keys, false)?;
         instructions += 1;
     }
     let mut inner = 0;
-    let mut groups = BTreeSet::new();
+    let actual_keys = static_keys + actual_loaded[0] + actual_loaded[1];
+    let mut previous_group = None;
     for group in status.repeated(5) {
         let group = fields(group?, limits)?;
         let index = group.number(1)?;
-        if index >= instructions || !groups.insert(index) {
+        if index >= instructions || previous_group.is_some_and(|previous| index <= previous) {
             return Err(err("STREAM_TRANSACTION_INNER_GROUP"));
         }
+        previous_group = Some(index);
         for instruction in group.repeated(2) {
-            check_instruction(instruction?)?;
+            check_instruction(instruction?, 0..actual_keys, actual_keys, true)?;
             inner += 1;
         }
     }
