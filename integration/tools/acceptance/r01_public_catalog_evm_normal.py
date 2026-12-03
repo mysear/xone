@@ -15,6 +15,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from r01_public_catalog import ROOT,load_json,read_blob,require
 from r01_public_catalog_capture import reference,write_new
 from r01_public_catalog_evm_process import V2_FEES,normal_profile,words,call_key,captured_calls,FixedRPC,run as normal_run
+from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import rpc
 BASE=ROOT/'integration/test/source/deployment-catalog/evm-normal-v4'
 IDS={'ethereum-uniswap-v2','ethereum-uniswap-v3','base-uniswap-v3','base-aerodrome-v2','base-aerodrome-slipstream','optimism-uniswap-v3','polygon-uniswap-v3','arbitrum-uniswap-v3'}
@@ -159,6 +160,9 @@ def slipstream_exact_out_reference(endpoint, row, case, getter_calls):
     def call(address, data):
         return rpc(endpoint, 'eth_call', [dict(to=address, data=data), height])
 
+    require(rpc(endpoint, 'eth_chainId', []) == hex(row['chain_id'])
+            and rpc(endpoint, 'eth_getBlockByNumber', ['0x0', False])['hash'] == row['genesis_hash'],
+            'NORMAL_SLIPSTREAM_QUOTER_CHAIN')
     check_block()
     require(call(quoter, '0xc45a0155') == '0x' + factory[2:].zfill(64),
             'NORMAL_SLIPSTREAM_QUOTER_FACTORY')
@@ -210,8 +214,8 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     quoter_input = None
     quoter_reverse_input = None
     if slipstream_quoter_rpc_urls:
-        require(check_slipstream_exact_out and len(set(slipstream_quoter_rpc_urls))
-                == len(slipstream_quoter_rpc_urls) == 2, 'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
+        require(check_slipstream_exact_out and valid_quoter_sources(list(slipstream_quoter_rpc_urls)),
+                'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
         getter_calls = {call_key(call['to'], call['data']): call['value']
                         for call in actual['calls']}
         first, second = (slipstream_exact_out_reference(url, row, case, getter_calls)

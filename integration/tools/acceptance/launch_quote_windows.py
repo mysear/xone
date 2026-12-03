@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from configuration import ROOT
+from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
 from quote_window_coverage import MAX_REPORT_BYTES, missing_directions, observed_quote_coverage, summarize
 from r02_public_factory_process import CASES
@@ -163,9 +164,8 @@ def main():
                              or args.slipstream_quoter_rpc_url)
     if static_slipstream:
         if (args.slipstream_static_case is None or args.slipstream_static_getters is None
-                or len(args.slipstream_quoter_rpc_url) != 2
-                or len(set(args.slipstream_quoter_rpc_url)) != 2):
-            parser.error('static Slipstream requires the capture, getter evidence and two distinct RPC URLs')
+                or not valid_quoter_sources(args.slipstream_quoter_rpc_url)):
+            parser.error('static Slipstream requires the capture, getter evidence and two distinct HTTPS RPC hosts')
         if not directory.is_relative_to((ROOT / 'integration/artifacts/local').resolve()):
             parser.error('static Slipstream requires output under integration/artifacts/local')
     directory.mkdir(mode=0o700)
