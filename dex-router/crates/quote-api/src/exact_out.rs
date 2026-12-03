@@ -426,6 +426,9 @@ impl Api {
             .map_err(|_| err("BUDGET_EXHAUSTED"))?
             .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
+            if Instant::now() >= deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
         let mut identity =
             json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
