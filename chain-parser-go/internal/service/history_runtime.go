@@ -259,14 +259,16 @@ func (r *HistoryRuntime) work(ctx context.Context) (bool, error) {
 		r.mu.Unlock()
 	}
 	if e == nil && len(rawGroups) > 0 {
+		// The owner receipt is durable before archive pin cleanup. Publish its
+		// identity dependency even if cleanup has to resume on a later tick.
+		if r.afterCommit != nil {
+			r.afterCommit(rawGroups[0].ID)
+		}
 		e = r.releaseRawGroup(ctx, rawGroups[0].ID)
 		if e != nil {
 			r.setError("HISTORY_RAW_RELEASE_RETRY")
 			return true, e
 		}
-	}
-	if e == nil && len(rawGroups) > 0 && r.afterCommit != nil {
-		r.afterCommit(rawGroups[0].ID)
 	}
 	if e == nil {
 		r.setError("")

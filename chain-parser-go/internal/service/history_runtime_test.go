@@ -499,6 +499,48 @@ func TestHistoryReviewCompletedStepReleasesOnlyItsPins(t *testing.T) {
 	}
 }
 
+func TestHistoryCommitEvidenceSurvivesInterruptedPinCleanup(t *testing.T) {
+	q := runtimeHistoryQueue(t)
+	archive := historyArchive(t)
+	recorder := newRawRecorder("evm:31337", archive)
+	runtime, err := NewHistoryRuntime(HistoryRuntimeOptions{
+		Queue: q, RawArchive: archive, Config: config.History{Enabled: true, Namespace: "history", MaxShare: .15},
+		ReadFacts: func(ctx context.Context, n uint64) (domain.FactBatch, []reducer.HistoryCandidate, error) {
+			err := recorder.capture(ctx, "history-provider", "eth_getBlockByNumber", json.RawMessage(`[]`), []byte(`{"result":"block"}`))
+			return runtimeHistoryBatch(n), nil, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var group string
+	runtime.afterCommit = func(id string) {
+		group = id
+		cancel()
+	}
+	if worked, err := runtime.Tick(ctx); !worked || !errors.Is(err, context.Canceled) {
+		t.Fatalf("worked = %t, err = %v", worked, err)
+	}
+	if receipt, err := q.RawReceipt(context.Background(), group); err != nil || receipt.Block.Number != 1 {
+		t.Fatalf("committed receipt = %+v, err = %v", receipt, err)
+	}
+	if _, err := runtime.RecoverRawPins(context.Background(), 16); err != nil {
+		t.Fatal(err)
+	}
+	records, err := archive.RawRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.ActiveReferences != 0 {
+			t.Fatal("recovery did not release the committed pin")
+		}
+	}
+}
+
 func TestHistoryReview32RecordNormalSourceSixStepsHaveNoActivePins(t *testing.T) {
 	cfg, e := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if e != nil {
