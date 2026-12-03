@@ -210,12 +210,17 @@ func (r *HistoryRuntime) Tick(ctx context.Context) (bool, error) {
 	}()
 	return r.work(step)
 }
-func (r *HistoryRuntime) work(ctx context.Context) (bool, error) {
+func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	// Progress the maintenance cursor without making each block wait for a
-	// full scan of all earlier receipts.
-	if _, e := r.RecoverRawPins(ctx, 16); e != nil {
-		r.setError("HISTORY_RAW_RECOVERY_RETRY")
-		return false, e
+	// full scan of earlier receipts or recovery of a different block's pins.
+	_, recoveryErr := r.RecoverRawPins(ctx, 16)
+	if recoveryErr != nil {
+		defer func() {
+			if err == nil {
+				r.setError("HISTORY_RAW_RECOVERY_RETRY")
+			}
+			err = errors.Join(err, recoveryErr)
+		}()
 	}
 	claim, e := r.sink.Claim(ctx, time.Now())
 	if errors.Is(e, reducer.ErrHistoryIdle) {
@@ -428,11 +433,15 @@ func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (bool, e
 	if e != nil {
 		return false, e
 	}
+	var releaseErr error
 	for _, p := range pending {
+		if e = ctx.Err(); e != nil {
+			return false, errors.Join(releaseErr, e)
+		}
 		if e = r.releaseRawReceipt(ctx, p); e != nil {
-			return false, e
+			releaseErr = errors.Join(releaseErr, e)
 		}
 	}
 	r.recoveryCursor = next
-	return next != "", nil
+	return next != "", releaseErr
 }
