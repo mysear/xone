@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V17";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V18";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -945,11 +945,8 @@ fn search_candidates_inner(
             .get(&token)
             .into_iter()
             .flat_map(|edges| edges.iter());
-        let prioritize_terminal = execution.max_pools_per_hop.is_some();
-        let terminal = neighbors
-            .clone()
-            .filter(|(from, _)| prioritize_terminal && from == sell);
-        let remaining = neighbors.filter(|(from, _)| !prioritize_terminal || from != sell);
+        let terminal = neighbors.clone().filter(|(from, _)| from == sell);
+        let remaining = neighbors.filter(|(from, _)| from != sell);
         for (from, edge) in terminal.chain(remaining) {
             execution.check_deadline()?;
             if cutoff_reached(fallback.as_ref()) {

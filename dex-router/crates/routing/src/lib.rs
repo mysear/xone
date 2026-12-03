@@ -392,7 +392,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V12";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V13";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
@@ -1332,11 +1332,8 @@ fn search_candidates_inner(
             .get(source)
             .into_iter()
             .flat_map(|edges| edges.iter());
-        let prioritize_terminal = execution.max_pools_per_hop.is_some();
-        let terminal = neighbors
-            .clone()
-            .filter(|edge| prioritize_terminal && edge.to == buy);
-        let remaining = neighbors.filter(|edge| !prioritize_terminal || edge.to != buy);
+        let terminal = neighbors.clone().filter(|edge| edge.to == buy);
+        let remaining = neighbors.filter(|edge| edge.to != buy);
         for e in terminal.chain(remaining) {
             execution.check_deadline()?;
             if cutoff_reached(has_full_path) {
