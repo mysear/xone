@@ -826,6 +826,38 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
 
 type BlockTimeAndHeight = (Option<u64>, Option<u64>);
 
+struct RestoreAnchor {
+    hash: String,
+    parent: Option<u64>,
+    parent_hash: String,
+    height: Option<u64>,
+}
+
+fn add_restore_anchor(
+    anchors: &mut BTreeMap<u64, RestoreAnchor>,
+    slot: u64,
+    observed: RestoreAnchor,
+) -> Result<()> {
+    match anchors.entry(slot) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(observed);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let stored = entry.get_mut();
+            if stored.hash != observed.hash
+                || stored.parent_hash != observed.parent_hash
+                || matches!((stored.parent, observed.parent), (Some(a), Some(b)) if a != b)
+                || matches!((stored.height, observed.height), (Some(a), Some(b)) if a != b)
+            {
+                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+            }
+            stored.parent = stored.parent.or(observed.parent);
+            stored.height = stored.height.or(observed.height);
+        }
+    }
+    Ok(())
+}
+
 fn block_time_and_height(block: &Value) -> BlockTimeAndHeight {
     (block["blockTime"].as_u64(), block["blockHeight"].as_u64())
 }
@@ -3185,12 +3217,12 @@ impl HistoryRuntime {
         let mut pages = Vec::with_capacity(pins.len());
         let mut anchors = BTreeMap::from([(
             target.head.slot,
-            vec![(
-                target.head.hash.clone(),
-                None,
-                target.head.parent_hash.clone(),
-                None,
-            )],
+            RestoreAnchor {
+                hash: target.head.hash.clone(),
+                parent: None,
+                parent_hash: target.head.parent_hash.clone(),
+                height: None,
+            },
         )]);
         // Keep downloads and blocking validation in the same bounded
         // pipeline so a slow verifier does not pause unrelated downloads.
@@ -3253,24 +3285,32 @@ impl HistoryRuntime {
             .buffer_unordered(RESTORE_PARALLEL_READS);
         tokio::pin!(verified);
         while let Some((page_head, restored)) = verified.try_next().await? {
-            anchors.entry(page_head.slot).or_default().push((
-                page_head.hash,
-                None,
-                page_head.parent_hash,
-                None,
-            ));
+            add_restore_anchor(
+                &mut anchors,
+                page_head.slot,
+                RestoreAnchor {
+                    hash: page_head.hash,
+                    parent: None,
+                    parent_hash: page_head.parent_hash,
+                    height: None,
+                },
+            )?;
             let (slot, block) = restored
                 .right
                 .successor
                 .as_ref()
                 .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
             let (parent, parent_hash) = &restored.right.predecessor;
-            anchors.entry(*slot).or_default().push((
-                block.clone(),
-                Some(*parent),
-                parent_hash.clone(),
-                restored.right.successor_height,
-            ));
+            add_restore_anchor(
+                &mut anchors,
+                *slot,
+                RestoreAnchor {
+                    hash: block.clone(),
+                    parent: Some(*parent),
+                    parent_hash: parent_hash.clone(),
+                    height: restored.right.successor_height,
+                },
+            )?;
             pages.push(restored);
         }
         let anchors = &anchors;
@@ -3305,14 +3345,11 @@ impl HistoryRuntime {
                         let (observed, parent, previous) =
                             header(slot, &block, xone_observability::now_ms())?;
                         let (_, observed_height) = block_time_and_height(&block);
-                        if expected.iter().any(
-                            |(hash, parent_slot, parent_hash, height)| {
-                                observed != *hash
-                                    || previous != *parent_hash
-                                    || parent_slot.is_some_and(|slot| slot != parent)
-                                    || height.is_some_and(|height| observed_height != Some(height))
-                            },
-                        ) {
+                        if observed != expected.hash
+                            || previous != expected.parent_hash
+                            || expected.parent.is_some_and(|slot| slot != parent)
+                            || expected.height.is_some_and(|height| observed_height != Some(height))
+                        {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                         }
                         Ok(())
