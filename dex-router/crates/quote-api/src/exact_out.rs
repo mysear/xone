@@ -284,7 +284,10 @@ impl Api {
                                 &policy,
                             )?)
                         },
-                    )?;
+                    )
+                    .map_err(|error| {
+                        super::allocation_search_error(error, candidates.budget_exhausted)
+                    })?;
                     let selected = plan::build(
                         &context,
                         &scored.optimization.allocation,
@@ -305,7 +308,10 @@ impl Api {
                             funds: Some(funds),
                         },
                         refine_until,
-                    )?;
+                    )
+                    .map_err(|error| {
+                        super::allocation_search_error(error, candidates.budget_exhausted)
+                    })?;
                     (optimized, None)
                 };
                 let commitment = plan::build(

@@ -218,7 +218,8 @@ fn calculate_inner(
                 limits,
                 optimize,
                 super::state_policy::allocation_refinement_cutoff(deadline),
-            )?;
+            )
+            .map_err(|error| super::allocation_search_error(error, candidates.budget_exhausted))?;
             let allocation = result.allocation;
             let bounds = objective_bounds::evaluate(
                 view,
@@ -309,7 +310,8 @@ fn calculate_inner(
                 limits,
                 optimize,
                 super::state_policy::allocation_refinement_cutoff(deadline),
-            )?;
+            )
+            .map_err(|error| super::allocation_search_error(error, candidates.budget_exhausted))?;
             let allocation = result.allocation;
             let bounds = objective_bounds::evaluate(
                 view,

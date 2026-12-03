@@ -670,7 +670,8 @@ impl Api {
                                 &policy,
                             )?)
                         },
-                    )?;
+                    )
+                    .map_err(|error| allocation_search_error(error, candidates.budget_exhausted))?;
                     let selected = xone_execution_plan::build(
                         &context,
                         &scored.optimization.allocation,
@@ -691,7 +692,8 @@ impl Api {
                             funds: Some(funds),
                         },
                         refine_until,
-                    )?;
+                    )
+                    .map_err(|error| allocation_search_error(error, candidates.budget_exhausted))?;
                     (optimized, None)
                 };
                 let plan = xone_execution_plan::build(
@@ -2510,6 +2512,21 @@ async fn quote_options(
             "solanaCandidateCostMaxPlans": config.simulation.solana_candidate_cost_max_plans,
         }
     })))
+}
+
+fn allocation_search_error(
+    error: xone_domain::Error,
+    search_truncated: bool,
+) -> xone_domain::Error {
+    if search_truncated
+        && matches!(
+            error.0.as_str(),
+            "NO_ROUTE" | "NO_EXECUTABLE_ALLOCATION" | "EXACT_OUT_MAX_INPUT"
+        )
+    {
+        return err("BUDGET_EXHAUSTED");
+    }
+    error
 }
 
 fn traversal_budget_report(usage: xone_protocol_math::work_budget::TraversalUsage) -> Value {
