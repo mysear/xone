@@ -18,9 +18,12 @@ type nativeHistoryArchive = evm.NativeHistoryArchive
 // sink. The artifact has its own kind, so no derived proof is presented as an
 // actual JSON-RPC response.
 func (h *historyPublicSource) installNativeHistoryEvidence() {
-	h.adapter.OnHistoryEvidence = h.captureNativeHistoryEvidence
+	chain := h.adapter.Chain
+	h.adapter.OnHistoryEvidence = func(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+		return h.captureNativeHistoryEvidence(ctx, chain, evidence)
+	}
 }
-func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, chain config.Chain, evidence evm.NativeHistoryEvidence) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -28,9 +31,6 @@ func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, 
 	if group == nil || h.recorder == nil || h.recorder.archive == nil {
 		return errors.New("HISTORY_NATIVE_CAPTURE_RESPONSIBILITY_REQUIRED")
 	}
-	h.mu.RLock()
-	chain := h.adapter.Chain
-	h.mu.RUnlock()
 	limits, err := evm.NativeRuntimeLimits(chain)
 	if err != nil {
 		return err

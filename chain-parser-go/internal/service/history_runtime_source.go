@@ -376,6 +376,7 @@ func historyScopeUpdater(queue *reducer.HistoryQueue, source *historyPublicSourc
 		if source != nil {
 			source.mu.Lock()
 			source.adapter.Chain = frozen
+			source.installNativeHistoryEvidence()
 			source.mu.Unlock()
 		}
 		return nil

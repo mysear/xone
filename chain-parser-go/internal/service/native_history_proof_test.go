@@ -66,7 +66,7 @@ func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
 	misbound.Facts.Blocks[0].Block.Number++
 	rejectedGroup := &rawCapture{ID: "misbound-facts", Chain: f.chain.Key, Max: 2, Kind: "history"}
 	rejectedContext := context.WithValue(context.Background(), rawCaptureKey{}, rejectedGroup)
-	if err = h.captureNativeHistoryEvidence(rejectedContext, misbound); err == nil || len(rejectedGroup.Pins) != 0 {
+	if err = h.adapter.OnHistoryEvidence(rejectedContext, misbound); err == nil || len(rejectedGroup.Pins) != 0 {
 		t.Fatalf("misbound facts reached the archive: %v", err)
 	}
 	duplicate := append([]byte(`{"source_kind":"native-history-proof/v2",`), raw[1:]...)
@@ -85,7 +85,7 @@ func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
 			rejected = context.WithValue(rejected, rawCaptureKey{}, g)
 		}
 		h.remaining = h.maxBytes
-		if err = h.captureNativeHistoryEvidence(rejected, envelope.Evidence); err == nil {
+		if err = h.adapter.OnHistoryEvidence(rejected, envelope.Evidence); err == nil {
 			t.Fatal("unowned native history artifact accepted")
 		}
 	}
