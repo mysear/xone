@@ -1648,6 +1648,9 @@ fn search_candidates_inner(
                                     "RAYCLMM_PARTIAL_FILL",
                                     "RAYCLMM_STEP_BUDGET",
                                     "METEORA_LIQUIDITY_EXHAUSTED",
+                                    "METEORA_ARRAY_COVERAGE",
+                                    "METEORA_BITMAP_EXTENSION_REQUIRED",
+                                    "METEORA_REWARD_BIN_BUDGET",
                                     "METEORA_STEP_BUDGET",
                                     "INSUFFICIENT_OUTPUT",
                                 ]

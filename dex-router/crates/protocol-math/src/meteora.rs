@@ -31,6 +31,41 @@ fn put128(d: &mut [u8], o: usize, n: u128) {
 /// integer reciprocal. Floating point and generic rational exponentiation differ.
 pub use xone_domain::meteora::bin_price as price;
 
+fn active_bin_in_initialized_array(state: &MeteoraState, pair: &[u8], active: i32, zero: bool) -> Result<i32> {
+    let min_bin = i32_at(pair, 24);
+    let max_bin = i32_at(pair, 28);
+    if !(min_bin..=max_bin).contains(&active) {
+        return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
+    }
+    let bitmap_range = if state.bitmap_extension.is_some() {
+        -6656..=6655
+    } else {
+        -512..=511
+    };
+    let mut index = i64::from(active.div_euclid(70));
+    if !bitmap_range.contains(&index) {
+        return Err(err("METEORA_BITMAP_EXTENSION_REQUIRED"));
+    }
+    if state.array_initialized(pair, index)? {
+        return Ok(active);
+    }
+    let min_index = (*bitmap_range.start()).max(i64::from(min_bin.div_euclid(70)));
+    let max_index = (*bitmap_range.end()).min(i64::from(max_bin.div_euclid(70)));
+    let direction = if zero { -1 } else { 1 };
+    index += direction;
+    while (min_index..=max_index).contains(&index) {
+        if state.array_initialized(pair, index)? {
+            let bin = (index * 70 + if zero { 69 } else { 0 }) as i32;
+            if (min_bin..=max_bin).contains(&bin) {
+                return Ok(bin);
+            }
+            break;
+        }
+        index += direction;
+    }
+    Err(err("METEORA_LIQUIDITY_EXHAUSTED"))
+}
+
 fn rate(d: &[u8]) -> Result<u128> {
     let base = u128::from(u16_at(d, 8))
         .checked_mul(u128::from(u16_at(d, 80)))
@@ -170,36 +205,8 @@ fn quote(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swa
         }
         crate::work_budget::charge_traversal()?;
         steps += 1;
-        if active < i32_at(&d, 24) || active > i32_at(&d, 28) {
-            return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
-        }
-        let mut array_index = i64::from(active.div_euclid(70));
-        let (min_array, max_array) = if state.bitmap_extension.is_some() {
-            (-6656, 6655)
-        } else {
-            (-512, 511)
-        };
-        if !(min_array..=max_array).contains(&array_index) {
-            return Err(err("METEORA_BITMAP_EXTENSION_REQUIRED"));
-        }
-        if !state.array_initialized(&d, array_index)? {
-            let mut next = if zero {
-                array_index - 1
-            } else {
-                array_index + 1
-            };
-            while (min_array..=max_array).contains(&next) && !state.array_initialized(&d, next)? {
-                next += if zero { -1 } else { 1 };
-            }
-            if !(min_array..=max_array).contains(&next) {
-                return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
-            }
-            array_index = next;
-            active = (array_index * 70 + if zero { 69 } else { 0 }) as i32;
-            if active < i32_at(&d, 24) || active > i32_at(&d, 28) {
-                return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
-            }
-        }
+        active = active_bin_in_initialized_array(state, &d, active, zero)?;
+        let array_index = i64::from(active.div_euclid(70));
         let Some(i) = state.bin_arrays.iter().position(|a| a.index == array_index) else {
             return Err(err("METEORA_ARRAY_COVERAGE"));
         };
@@ -418,24 +425,8 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
         }
         crate::work_budget::charge_traversal()?;
         steps += 1;
-        if active < i32_at(&d, 24) || active > i32_at(&d, 28) {
-            return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
-        }
-        let mut index = i64::from(active.div_euclid(70));
-        if !(-512..=511).contains(&index) {
-            return Err(err("METEORA_BITMAP_EXTENSION_REQUIRED"));
-        }
-        if !state.array_initialized(&d, index)? {
-            let mut next = if zero { index - 1 } else { index + 1 };
-            while (-512..=511).contains(&next) && !state.array_initialized(&d, next)? {
-                next += if zero { -1 } else { 1 };
-            }
-            if !(-512..=511).contains(&next) {
-                return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
-            }
-            index = next;
-            active = (index * 70 + if zero { 69 } else { 0 }) as i32;
-        }
+        active = active_bin_in_initialized_array(state, &d, active, zero)?;
+        let index = i64::from(active.div_euclid(70));
         let i = state
             .bin_arrays
             .iter()
