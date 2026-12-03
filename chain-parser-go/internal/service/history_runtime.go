@@ -316,20 +316,12 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	retry := r.options.RetryMin
-	status, statusErr := r.sink.Status(cleanup)
-	if statusErr == nil {
-		for _, j := range status.Jobs {
-			if j.From == claim.From {
-				for n := uint64(0); n < j.Attempts && retry < r.options.RetryMax; n++ {
-					if retry > r.options.RetryMax/2 {
-						retry = r.options.RetryMax
-						break
-					}
-					retry *= 2
-				}
-				break
-			}
+	for n := uint64(0); n < claim.Attempts && retry < r.options.RetryMax; n++ {
+		if retry > r.options.RetryMax/2 {
+			retry = r.options.RetryMax
+			break
 		}
+		retry *= 2
 	}
 	if retry > r.options.RetryMax {
 		retry = r.options.RetryMax

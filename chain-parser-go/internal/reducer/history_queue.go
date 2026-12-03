@@ -90,6 +90,7 @@ type HistoryJob struct {
 }
 type HistoryClaim struct {
 	Height, From                                  uint64
+	Attempts                                      uint64
 	Epoch, Token, DatasetID, Revision, OwnerScope string
 }
 type HistoryQueueStatus struct {
@@ -692,7 +693,11 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		}
 		j.Token = token
 		j.Until = now.Add(q.options.ClaimTTL)
-		c := HistoryClaim{Height: j.Next, From: j.From, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
+		if j.LastError == "" && j.RetryAt.IsZero() {
+			// Older queues retained the preceding block's retry count.
+			j.Attempts = 0
+		}
+		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: j.Attempts, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
 		return c, q.save(ctx, d, b)
 	}
 	if switched || registered {
@@ -872,6 +877,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	j.Until = time.Time{}
 	j.RetryAt = time.Time{}
 	j.LastError = ""
+	j.Attempts = 0
 	j.Done = j.Next == j.To
 	j.Next++
 	d.FactBlocks++
