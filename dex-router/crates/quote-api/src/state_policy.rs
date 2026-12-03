@@ -250,7 +250,10 @@ impl Api {
             if result.is_ok() && Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
-            if !refresh_retried && matches!(&result, Err(error) if error.0 == "SNAPSHOT_REORGED") {
+            if !refresh_retried
+                && matches!(&result, Err(error)
+                    if matches!(error.0.as_str(), "SNAPSHOT_REORGED" | "QUOTE_STATE_CHANGED"))
+            {
                 if let Ok(current) = self.replica.view(chain) {
                     if is_forward_refresh(&view.reference, &current.reference)
                         && Instant::now() < deadline
