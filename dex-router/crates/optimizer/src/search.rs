@@ -117,9 +117,12 @@ impl OptimizationLimits {
         splits: usize,
         full_probes: usize,
     ) -> usize {
-        if splits > 1 && full_probes < path_count {
+        if splits > 1 && path_count > 1
+            && (full_probes < path_count || self.max_evaluations <= path_count)
+        {
             // Whole-order replays of partial routes can crowd out the splits
-            // they were discovered for. Keep a seed when a full probe exists.
+            // they were discovered for. Even full routes should leave room
+            // for splits when replaying every single route would use the budget.
             path_count.min((self.max_evaluations / 2).max(usize::from(full_probes > 0)))
         } else {
             path_count
@@ -135,7 +138,8 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
         max_evaluations: 5,
     };
     assert_eq!(limits.single_route_seed_limit(5, 2, 1), 2);
-    assert_eq!(limits.single_route_seed_limit(5, 2, 5), 5);
+    assert_eq!(limits.single_route_seed_limit(5, 2, 5), 2);
+    assert_eq!(limits.single_route_seed_limit(4, 2, 4), 4);
 
     let one = OptimizationLimits {
         max_evaluations: 1,
