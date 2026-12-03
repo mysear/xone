@@ -1720,6 +1720,10 @@ impl HistoryQueue {
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.set_paused_and_notify(paused, || {})
+    }
+
+    pub(crate) fn set_paused_and_notify(&self, paused: bool, notify: impl FnOnce()) -> Result<()> {
         let mut db = self.lock()?;
         let mut s = self.state(&db)?;
         s.paused = paused;
@@ -1730,7 +1734,10 @@ impl HistoryQueue {
                 j.claim_head = None;
             }
         }
-        save(&mut db, &s, &self.registration.limits)
+        save(&mut db, &s, &self.registration.limits)?;
+        // Publish the control change before releasing the owner lock.
+        notify();
+        Ok(())
     }
     pub fn claim(&self, now: u64) -> Result<Option<HistoryClaim>> {
         Ok(self.claim_pages(now, 1)?.pop())

@@ -3441,13 +3441,12 @@ impl HistoryRuntime {
             .get(key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?
             .clone();
-        tokio::task::spawn_blocking(move || q.set_paused(paused))
-            .await
-            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
-        self.workers[key]
-            .control
-            .send_modify(|v| *v = v.wrapping_add(1));
-        Ok(())
+        let control = self.workers[key].control.clone();
+        tokio::task::spawn_blocking(move || {
+            q.set_paused_and_notify(paused, || control.send_modify(|v| *v = v.wrapping_add(1)))
+        })
+        .await
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))?
     }
     async fn settle(
         &self,
