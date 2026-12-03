@@ -144,10 +144,11 @@ class StageFixedRPC(FixedRPC):
         if method=='eth_getTransactionReceipt' and params[0] in self.extra_receipts:return self.extra_receipts[params[0]]
         return super().dispatch(method,params)
 
-def slipstream_exact_out_reference(row, case, getter_calls, read):
+def slipstream_exact_out_reference(row, case, getter_calls, read, *, pin_hash):
     pool, factory = row['pool'], row['factory']
     height = hex(row['anchor']['height'])
     expected_hash = row['anchor']['hash']
+    anchor = dict(blockHash=expected_hash, requireCanonical=True) if pin_hash else height
     quoter = '0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0'
     spacing, = words(getter_calls[call_key(pool, '0xd0c93a7c')])
     require(0 < spacing < 2**23, 'NORMAL_SLIPSTREAM_TICK_SPACING')
@@ -158,7 +159,7 @@ def slipstream_exact_out_reference(row, case, getter_calls, read):
                 'NORMAL_SLIPSTREAM_QUOTER_BLOCK')
 
     def call(address, data):
-        return read('eth_call', [dict(to=address, data=data), height])
+        return read('eth_call', [dict(to=address, data=data), anchor])
 
     require(read('eth_chainId', []) == hex(row['chain_id'])
             and read('eth_getBlockByNumber', ['0x0', False])['hash'] == row['genesis_hash'],
@@ -220,19 +221,24 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
                 'NORMAL_SLIPSTREAM_QUOTER_SCOPE')
         getter_calls = {call_key(call['to'], call['data']): call['value']
                         for call in actual['calls']}
+        pin_hash = True
+
         def verify_quoter(read):
-            return slipstream_exact_out_reference(row, case, getter_calls, read)
+            return slipstream_exact_out_reference(row, case, getter_calls, read, pin_hash=pin_hash)
 
         if slipstream_quoter_report is not None:
             retained = load_json(slipstream_quoter_report)
             require(retained['id'] == row['id'] and retained['anchor'] == row['anchor'],
                     'NORMAL_SLIPSTREAM_QUOTER_REPORT_ANCHOR')
             quoter_evidence = json_blob(ROOT, retained['slipstream_quoter_observations'])
+            pin_hash = quoter_evidence.get('hash_pinned', False)
+            require(type(pin_hash) is bool, 'NORMAL_SLIPSTREAM_QUOTER_ANCHOR')
         else:
             require(valid_quoter_sources(list(slipstream_quoter_rpc_urls)),
                     'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
             quoter_evidence = {
                 'anchor': row['anchor'],
+                'hash_pinned': pin_hash,
                 'sources': [
                     dict(host=urlsplit(url).hostname, observations=capture_quote_observations(url, verify_quoter))
                     for url in slipstream_quoter_rpc_urls
@@ -277,6 +283,7 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
         path = output / 'slipstream-quoter-observations.json'
         write_new(path, (json.dumps(quoter_evidence, indent=2) + '\n').encode())
         bound['slipstream_quoter_observations'] = reference(path)
+        bound['slipstream_quoter_hash_pinned'] = pin_hash
     write_new(output/'bound-report.json',(json.dumps(bound,indent=2)+'\n').encode());print(json.dumps(bound,indent=2));return bound
 
 def main():
