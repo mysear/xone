@@ -1,0 +1,159 @@
+package evm
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+	"xone/chain-parser-go/internal/domain"
+)
+
+// TridentConstantProductRead binds the b4f1e3bd pool, its factory and the
+// BentoBox deployment to explicitly configured runtime digests.
+type TridentConstantProductRead struct {
+	Pool, Factory, MasterDeployer, BentoBox                 string
+	PoolCode, FactoryCode, MasterDeployerCode, BentoBoxCode string
+	Tokens, TokenCode                                       [2]string
+	Fee                                                     uint32
+	TWAP                                                    bool
+}
+
+type TridentBentoTokenState struct {
+	Elastic, Base, LiquidBalance domain.Amount
+}
+
+type TridentConstantProductState struct {
+	Reserves, Balances, PriceCumulativeLast [2]domain.Amount
+	Vaults                                  [2]TridentBentoTokenState
+	BlockTimestampLast                      uint32
+}
+
+// ReadTridentConstantProduct collects the share ledger and exit liquidity at
+// the canonical block. All code bindings and reads use the same hash selector.
+func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request TridentConstantProductRead, block domain.BlockRef) (TridentConstantProductState, error) {
+	var state TridentConstantProductState
+	if block.ChainKey != a.Chain.Key || !singletonHex(block.Hash, 32) || request.Fee > 10_000 || request.Tokens[0] >= request.Tokens[1] {
+		return state, errors.New("TRIDENT_BLOCK_OR_CONFIG")
+	}
+	anchor := map[string]any{"blockHash": block.Hash, "requireCanonical": true}
+	seen := make(map[string]bool)
+	for _, contract := range []struct{ address, digest string }{
+		{request.Pool, request.PoolCode}, {request.Factory, request.FactoryCode},
+		{request.MasterDeployer, request.MasterDeployerCode}, {request.BentoBox, request.BentoBoxCode},
+		{request.Tokens[0], request.TokenCode[0]}, {request.Tokens[1], request.TokenCode[1]},
+	} {
+		if domain.ValidateEVMIdentity(contract.address, contract.digest) != nil || contract.address == domain.SingletonZeroAddress || seen[contract.address] {
+			return state, errors.New("TRIDENT_CONTRACT_IDENTITY")
+		}
+		seen[contract.address] = true
+		code, err := a.verifyCode(ctx, contract.address, contract.digest, anchor)
+		if err != nil {
+			return state, err
+		}
+		if isStandardClone(code) {
+			return state, errors.New("TRIDENT_CONTRACT_PROXY")
+		}
+	}
+	call := func(to, signature, args string, words int) ([]byte, error) {
+		return a.stableCall(ctx, to, singletonSelector(signature)+args, anchor, words)
+	}
+	scalar := func(to, signature, args string, bits int) (*big.Int, error) {
+		raw, err := call(to, signature, args, 1)
+		if err != nil {
+			return nil, err
+		}
+		return wordUint(raw, bits)
+	}
+	addressArg := func(address string) string { return strings.Repeat("0", 24) + address[2:] }
+	word := func(value uint32) string { return fmt.Sprintf("%064x", value) }
+	twap := uint32(0)
+	if request.TWAP {
+		twap = 1
+	}
+	deployedArgs := addressArg(request.Tokens[0]) + addressArg(request.Tokens[1]) + word(request.Fee) + word(twap)
+	for _, read := range []struct{ contract, signature, args, expected string }{
+		{request.Pool, "token0()", "", request.Tokens[0]}, {request.Pool, "token1()", "", request.Tokens[1]},
+		{request.Pool, "bento()", "", request.BentoBox}, {request.Pool, "masterDeployer()", "", request.MasterDeployer},
+		{request.MasterDeployer, "bento()", "", request.BentoBox},
+		{request.Factory, "calculatePoolAddress(address,address,uint256,bool)", deployedArgs, request.Pool},
+	} {
+		observed, err := scalar(read.contract, read.signature, read.args, 160)
+		if err != nil {
+			return state, err
+		}
+		if fmt.Sprintf("0x%040x", observed) != read.expected {
+			return state, errors.New("TRIDENT_POOL_BINDING")
+		}
+	}
+	registered, err := scalar(request.MasterDeployer, "pools(address)", addressArg(request.Pool), 1)
+	if err != nil {
+		return state, err
+	}
+	if registered.Sign() == 0 {
+		return state, errors.New("TRIDENT_POOL_UNREGISTERED")
+	}
+	identifier, err := call(request.Pool, "poolIdentifier()", "", 1)
+	if err != nil {
+		return state, err
+	}
+	if !bytes.Equal(bytes.TrimRight(identifier, "\x00"), []byte("Trident:ConstantProduct")) {
+		return state, errors.New("TRIDENT_POOL_IDENTIFIER")
+	}
+	fee, err := scalar(request.Pool, "swapFee()", "", 16)
+	if err != nil {
+		return state, err
+	}
+	if fee.Uint64() != uint64(request.Fee) {
+		return state, errors.New("TRIDENT_POOL_FEE")
+	}
+	reserves, err := call(request.Pool, "getReserves()", "", 3)
+	if err != nil {
+		return state, err
+	}
+	last, err := wordUint(reserves[64:96], 32)
+	if err != nil {
+		return state, err
+	}
+	state.BlockTimestampLast = uint32(last.Uint64())
+	for i, token := range request.Tokens {
+		reserve, err := wordUint(reserves[i*32:(i+1)*32], 112)
+		if err != nil {
+			return state, err
+		}
+		cumulative, err := scalar(request.Pool, fmt.Sprintf("price%dCumulativeLast()", i), "", 256)
+		if err != nil {
+			return state, err
+		}
+		share, err := scalar(request.BentoBox, "balanceOf(address,address)", addressArg(token)+addressArg(request.Pool), 128)
+		if err != nil {
+			return state, err
+		}
+		totals, err := call(request.BentoBox, "totals(address)", addressArg(token), 2)
+		if err != nil {
+			return state, err
+		}
+		elastic, err := wordUint(totals[:32], 128)
+		if err != nil {
+			return state, err
+		}
+		base, err := wordUint(totals[32:], 128)
+		if err != nil {
+			return state, err
+		}
+		liquid, err := scalar(token, "balanceOf(address)", addressArg(request.BentoBox), 128)
+		if err != nil {
+			return state, err
+		}
+		if reserve.Sign() == 0 || reserve.Cmp(share) > 0 || share.Cmp(base) > 0 || elastic.Sign() == 0 ||
+			(!request.TWAP && (state.BlockTimestampLast != 0 || cumulative.Sign() != 0)) {
+			return state, errors.New("TRIDENT_SHARE_STATE")
+		}
+		state.Reserves[i] = domain.Amount(reserve.String())
+		state.Balances[i] = domain.Amount(share.String())
+		state.PriceCumulativeLast[i] = domain.Amount(cumulative.String())
+		state.Vaults[i] = TridentBentoTokenState{domain.Amount(elastic.String()), domain.Amount(base.String()), domain.Amount(liquid.String())}
+	}
+	return state, nil
+}
