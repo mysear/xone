@@ -458,19 +458,24 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 			return errors.New("HISTORY_BASELINE_RANGE")
 		}
 	}
+	declarations := append(slices.Clone(gaps), domain.Gap{
+		From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap,
+	})
+	// Scheduling from low to high lets adjacent ranges extend their
+	// predecessor even when the input declaration order differs.
+	sort.SliceStable(declarations, func(i, j int) bool {
+		return declarations[i].From < declarations[j].From
+	})
 	// Each declaration is atomic within the queue. A gap that needs a new
 	// job must not block later gaps that can extend existing jobs.
 	blocked := false
-	for i := range gaps {
-		switch e := q.addGaps(ctx, d, gaps[i:i+1], &r); {
+	for i := range declarations {
+		switch e := q.addGaps(ctx, d, declarations[i:i+1], &r); {
 		case errors.Is(e, ErrHistoryCapacity):
 			blocked = true
 		case e != nil:
 			return e
 		}
-	}
-	if err := q.addGaps(ctx, d, []domain.Gap{{From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap}}, &r); err != nil {
-		return err
 	}
 	if blocked {
 		return ErrHistoryCapacity
