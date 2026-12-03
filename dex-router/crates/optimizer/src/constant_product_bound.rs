@@ -223,6 +223,15 @@ enum Scope {
     WithManagedV2Bpt,
 }
 
+impl Scope {
+    fn has_reserve_curve(self) -> bool {
+        matches!(
+            self,
+            Self::StandardUniswapV2 | Self::WithReserveV2 | Self::WithPancakeV2
+        )
+    }
+}
+
 struct PathRates {
     output: BigUint,
     input: BigUint,
@@ -253,12 +262,16 @@ pub fn evaluate<'a>(
 }
 
 impl PoolIndex<'_> {
-    pub(super) fn supports_split_edge(&self, edge: &Edge, quantity: Quantity) -> bool {
-        self.by_id.get(edge.pool_id.as_str()).is_some_and(|pool| {
-            pool.protocol == edge.protocol
-                && pool.token_behavior == "standard"
-                && step_rate(pool, edge, matches!(quantity, Quantity::Output)).is_some()
-        })
+    pub(super) fn split_edge_uses_reserves(&self, edge: &Edge, quantity: Quantity) -> Option<bool> {
+        let pool = self.by_id.get(edge.pool_id.as_str())?;
+        if pool.protocol != edge.protocol || pool.token_behavior != "standard" {
+            return None;
+        }
+        Some(
+            step_rate(pool, edge, matches!(quantity, Quantity::Output))?
+                .2
+                .has_reserve_curve(),
+        )
     }
 
     pub(super) fn reserve_split_proposals<'a>(
@@ -497,10 +510,7 @@ fn max_path_rate<'a>(
             // finite reserve model. Linear hops preserve the curvature
             // already contributed by any preceding reserve hop.
             curvature *= &*denominator;
-            if matches!(
-                *edge_scope,
-                Scope::StandardUniswapV2 | Scope::WithReserveV2 | Scope::WithPancakeV2
-            ) {
+            if edge_scope.has_reserve_curve() {
                 // Coalescing same-direction fills at the starting reserves
                 // can only improve output: sequential fills keep fees in
                 // the input reserve and intermediate integer rounding

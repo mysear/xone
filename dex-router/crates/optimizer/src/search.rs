@@ -161,56 +161,78 @@ pub(super) fn off_grid_proposals<'a>(
         .iter()
         .map(|pool| (pool.pool_id.as_str(), pool))
         .collect();
-    let mut used_pools = BTreeSet::new();
-    let selected = paths
+    let candidates = paths
         .enumerate()
         .take_while(|_| can_continue())
-        .filter(|(_, edges)| {
-            let mut physical = BTreeSet::new();
-            if edges.is_empty()
-                || !edges.iter().all(|edge| {
-                    by_id
-                        .get(edge.pool_id.as_str())
-                        .is_some_and(|pool| isolated_pool_accounting(pool))
-                        && index.supports_split_edge(edge, quantity)
-                        && !used_pools.contains(edge.pool_id.as_str())
-                        && physical.insert(edge.pool_id.as_str())
-                })
-            {
-                return false;
+        .filter_map(|(position, edges)| {
+            if edges.is_empty() {
+                return None;
             }
-            used_pools.extend(physical);
-            true
+            let reserve_only = edges.iter().try_fold(true, |reserve_only, edge| {
+                let pool = by_id.get(edge.pool_id.as_str())?;
+                if !isolated_pool_accounting(pool) {
+                    return None;
+                }
+                let reserve = index.split_edge_uses_reserves(edge, quantity)?;
+                Some(reserve_only && reserve)
+            })?;
+            Some((position, edges, reserve_only))
         })
-        .take(MAX_CURVES)
         .collect::<Vec<_>>();
-    let eligible_paths = || selected.iter().map(|(_, edges)| *edges);
-    if selected.len() < 2 || !independent_paths(pools, eligible_paths()) {
-        return Vec::new();
-    }
-    index
-        .reserve_split_proposals(
-            eligible_paths(),
+    let mut proposals = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Keep the existing reserve-only search even when a mixed path shares
+    // one of its pools. Each pass forms its own independent subset.
+    for reserve_only in [true, false] {
+        let mut used_pools = BTreeSet::new();
+        let selected = candidates
+            .iter()
+            .copied()
+            .filter(|(_, _, uses_only_reserves)| !reserve_only || *uses_only_reserves)
+            .filter(|(_, edges, _)| {
+                let physical = edges
+                    .iter()
+                    .map(|edge| edge.pool_id.as_str())
+                    .collect::<BTreeSet<_>>();
+                if physical.len() != edges.len() || !physical.is_disjoint(&used_pools) {
+                    return false;
+                }
+                used_pools.extend(physical);
+                true
+            })
+            .take(MAX_CURVES)
+            .collect::<Vec<_>>();
+        let paths = || selected.iter().map(|(_, edges, _)| *edges);
+        if selected.len() < 2
+            || (!reserve_only && selected.iter().all(|(_, _, reserve)| *reserve))
+            || !independent_paths(pools, paths())
+        {
+            continue;
+        }
+        for proposal in index.reserve_split_proposals(
+            paths(),
             total,
             quantity,
             limits.max_splits,
-            can_continue,
-        )
-        .into_iter()
-        .filter(|proposal| {
-            !on_grid(
+            &can_continue,
+        ) {
+            if on_grid(
                 total,
                 limits.parts,
                 proposal.iter().map(|(_, amount)| amount),
-            )
-        })
-        .map(|proposal| {
-            proposal
+            ) {
+                continue;
+            }
+            let proposal = proposal
                 .into_iter()
-                .map(|(index, amount)| (selected[index].0, amount))
-                .collect()
-        })
-        .collect()
+                .map(|(i, amount)| (selected[i].0, amount))
+                .collect::<Vec<_>>();
+            if seen.insert(proposal.clone()) {
+                proposals.push(proposal);
+            }
+        }
+    }
+    proposals
 }
 
 pub struct OptimizationResult {
