@@ -277,7 +277,7 @@ pub struct Api {
     preparations: Arc<Mutex<BTreeMap<String, solana_simulation::Prepared>>>,
     evm_preparation_budget: Arc<Semaphore>,
     receipts: Option<Arc<Mutex<execution_receipts::Journal>>>,
-    flights: Arc<Vec<AsyncMutex<()>>>,
+    flights: Arc<BTreeMap<String, Vec<AsyncMutex<()>>>>,
     rate: Arc<Mutex<(u64, u64)>>,
     pub metrics: Arc<Metrics>,
 }
@@ -314,6 +314,15 @@ impl Api {
             .map(|c| (c.key.clone(), c.owner_service.clone(), c.assignment_version))
             .collect();
         let concurrency = config.config.api.quote_concurrency;
+        let flights = config
+            .config
+            .chains
+            .iter()
+            .map(|chain| {
+                let shards = (0..concurrency).map(|_| AsyncMutex::new(())).collect();
+                (chain.key.clone(), shards)
+            })
+            .collect();
         let chain_quote_permits = if config.config.chains.len() > 1 && concurrency > 1 {
             config
                 .config
@@ -341,10 +350,28 @@ impl Api {
             preparations: Arc::new(Mutex::new(BTreeMap::new())),
             evm_preparation_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             receipts,
-            flights: Arc::new((0..concurrency).map(|_| AsyncMutex::new(())).collect()),
+            flights: Arc::new(flights),
             rate: Arc::new(Mutex::new((0, 0))),
             metrics: Arc::new(Metrics::default()),
         })
+    }
+    async fn lock_quote_flight(
+        &self,
+        chain: &str,
+        request_hash: &str,
+        deadline: Instant,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let shards = self
+            .flights
+            .get(chain)
+            .ok_or_else(|| err("CHAIN_NOT_CONFIGURED"))?;
+        let prefix = request_hash.get(..16).ok_or_else(|| err("HASH_ENCODING"))?;
+        let shard = u64::from_str_radix(prefix, 16)
+            .map_err(|_| err("HASH_ENCODING"))? as usize
+            % shards.len();
+        tokio::time::timeout_at(deadline.into(), shards[shard].lock())
+            .await
+            .map_err(|_| err("BUDGET_EXHAUSTED"))
     }
     fn acquire_quote_capacity(
         &self,
@@ -554,12 +581,9 @@ impl Api {
             identity["candidate_price_book"] = json!(price);
         }
         let request_hash = hash(&identity)?;
-        let shard = u64::from_str_radix(&request_hash[..16], 16)
-            .map_err(|_| err("HASH_ENCODING"))? as usize
-            % self.flights.len();
-        let _flight = tokio::time::timeout_at(deadline.into(), self.flights[shard].lock())
-            .await
-            .map_err(|_| err("BUDGET_EXHAUSTED"))?;
+        let _flight = self
+            .lock_quote_flight(&request.chain_key, &request_hash, deadline)
+            .await?;
         let existing = {
             let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
             cache.retain(|_, c| c.expires > now_ms());

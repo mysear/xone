@@ -134,12 +134,9 @@ impl Api {
             identity["candidate_price_book"] = json!(price);
         }
         let request_hash = hash(&identity)?;
-        let shard = u64::from_str_radix(&request_hash[..16], 16)
-            .map_err(|_| err("HASH_ENCODING"))? as usize
-            % self.flights.len();
-        let _flight = tokio::time::timeout_at(deadline.into(), self.flights[shard].lock())
-            .await
-            .map_err(|_| err("BUDGET_EXHAUSTED"))?;
+        let _flight = self
+            .lock_quote_flight(&request.chain_key, &request_hash, deadline)
+            .await?;
         let existing = {
             let mut cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
             cache.retain(|_, c| c.expires > now_ms());
