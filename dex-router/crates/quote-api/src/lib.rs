@@ -283,6 +283,7 @@ type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Curs
 pub struct Api {
     constructed_at: Instant,
     readers: Arc<Mutex<BTreeMap<String, Reader>>>,
+    sync_locks: Arc<BTreeMap<String, AsyncMutex<()>>>,
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
     pub replica: Arc<Replica>,
@@ -333,6 +334,12 @@ impl Api {
             .map(|c| (c.key.clone(), c.owner_service.clone(), c.assignment_version))
             .collect();
         let concurrency = config.config.api.quote_concurrency;
+        let sync_locks = config
+            .config
+            .chains
+            .iter()
+            .map(|chain| (chain.key.clone(), AsyncMutex::new(())))
+            .collect();
         let flights = config
             .config
             .chains
@@ -356,6 +363,7 @@ impl Api {
         Ok(Self {
             constructed_at: Instant::now(),
             readers: Arc::new(Mutex::new(BTreeMap::new())),
+            sync_locks: Arc::new(sync_locks),
             applied_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             config: Arc::new(config),
             replica: Arc::new(Replica::new(owners)),
@@ -1151,11 +1159,19 @@ impl Api {
         Ok(())
     }
     pub async fn sync_sources(&self) {
-        for chain in &self.config.config.chains {
-            self.sync_chain(&chain.key).await;
-        }
+        stream::iter(self.config.config.chains.iter())
+            .map(|chain| self.sync_chain(&chain.key))
+            .buffer_unordered(8)
+            .for_each(|()| async {})
+            .await;
     }
     async fn sync_chain(&self, chain: &str) {
+        let Some(lock) = self.sync_locks.get(chain) else {
+            return;
+        };
+        let Ok(_sync) = lock.try_lock() else {
+            return;
+        };
         if self.config.config.journal.transport == "kafka" {
             self.sync_kafka(chain).await;
         } else {
