@@ -14,32 +14,15 @@ fn quote(parent: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<c
         .as_ref()
         .ok_or_else(|| err("BSC4_STATE_REQUIRED"))?;
     let arithmetic = before.arithmetic_pool(parent)?;
-    let mut curve = arithmetic.clone();
-    curve.protocol = "pancake-v3".into();
-    curve.adapter_version = "pancake-v3/core-1".into();
-    curve.v3 = Some(
-        arithmetic
-            .pancake_lm
-            .as_ref()
-            .ok_or_else(|| err("BSC4_ARITHMETIC_LEDGER"))?
-            .core
-            .clone(),
-    );
-    curve.pancake_lm = None;
-    let (_, traces) = if exact_out {
-        crate::v3::quote_exact_out_with_trace(&curve, input, zero)?
+    let (swap, traces) = if exact_out {
+        crate::pancake_lm::quote_exact_out_with_trace(&arithmetic, input, zero)?
     } else {
-        crate::v3::quote_exact_in_with_trace(&curve, input, zero)?
+        crate::pancake_lm::quote_exact_in_with_trace(&arithmetic, input, zero)?
     };
     let crossed = traces
         .into_iter()
         .filter_map(|t| t.crossed_tick)
         .collect::<BTreeSet<_>>();
-    let swap = if exact_out {
-        crate::pancake_lm::quote_exact_out(&arithmetic, input, zero)?
-    } else {
-        crate::pancake_lm::quote_exact_in(&arithmetic, input, zero)?
-    };
     let mut next = before.clone();
     next.ledger = swap
         .next_pool

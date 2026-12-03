@@ -98,6 +98,16 @@ pub fn quote_state(
     input: &Amount,
     zero: bool,
 ) -> Result<(PancakeLmState, Amount)> {
+    let (state, output, _) = quote_state_with_trace(parent, before, input, zero)?;
+    Ok((state, output))
+}
+
+fn quote_state_with_trace(
+    parent: &Pool,
+    before: &PancakeLmState,
+    input: &Amount,
+    zero: bool,
+) -> Result<(PancakeLmState, Amount, Vec<crate::v3::V3StepTrace>)> {
     parent.validate()?;
     if parent.pancake_lm.as_ref() != Some(before) {
         return Err(err("PANCAKE_LM_STATE_PARENT_MISMATCH"));
@@ -108,7 +118,8 @@ pub fn quote_state(
     thin.protocol = "pancake-v3".into();
     thin.adapter_version = "pancake-v3/core-1".into();
     let (q, traces) = crate::v3::quote_exact_in_with_trace(&thin, input, zero)?;
-    settle_state(parent, before, input, zero, q, traces)
+    let (state, output) = settle_state(parent, before, input, zero, q, &traces)?;
+    Ok((state, output, traces))
 }
 fn settle_state(
     parent: &Pool,
@@ -116,7 +127,7 @@ fn settle_state(
     input: &Amount,
     zero: bool,
     q: crate::Swap,
-    traces: Vec<crate::v3::V3StepTrace>,
+    traces: &[crate::v3::V3StepTrace],
 ) -> Result<(PancakeLmState, Amount)> {
     let mut next = before.clone();
     reward(&mut next)?;
@@ -158,7 +169,7 @@ fn settle_state(
         let delta = product / 10000u32;
         protocol = add(&protocol, &(&delta & mask(128)), 128);
         if !step.liquidity.is_zero() {
-            let growth = ((step.fee_amount - delta) << 128usize) / &step.liquidity;
+            let growth = ((&step.fee_amount - delta) << 128usize) / &step.liquidity;
             if growth.bits() > 256 {
                 return Err(err("PANCAKE_LM_FEE_GROWTH_WIDTH"));
             }
@@ -254,23 +265,42 @@ fn settle_state(
     Ok((next, q.amount_out))
 }
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<crate::Swap> {
+    Ok(quote_exact_in_with_trace(pool, input, zero)?.0)
+}
+
+pub(crate) fn quote_exact_in_with_trace(
+    pool: &Pool,
+    input: &Amount,
+    zero: bool,
+) -> Result<(crate::Swap, Vec<crate::v3::V3StepTrace>)> {
     let state = pool
         .pancake_lm
         .as_ref()
         .ok_or_else(|| err("PANCAKE_LM_CONTEXT_REQUIRED"))?;
-    let (next, amount_out) = quote_state(pool, state, input, zero)?;
+    let (next, amount_out, traces) = quote_state_with_trace(pool, state, input, zero)?;
     let mut next_pool = pool.clone();
     next_pool.pancake_lm = Some(next);
-    Ok(crate::Swap {
-        amount_out,
-        consumed_in: input.clone(),
-        remaining_in: Amount::zero(),
-        next_pool,
-    })
+    Ok((
+        crate::Swap {
+            amount_out,
+            consumed_in: input.clone(),
+            remaining_in: Amount::zero(),
+            next_pool,
+        },
+        traces,
+    ))
 }
 
 /// Independent negative-amount curve execution; shares only full ledger settlement.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<crate::Swap> {
+    Ok(quote_exact_out_with_trace(pool, output, zero)?.0)
+}
+
+pub(crate) fn quote_exact_out_with_trace(
+    pool: &Pool,
+    output: &Amount,
+    zero: bool,
+) -> Result<(crate::Swap, Vec<crate::v3::V3StepTrace>)> {
     pool.validate()?;
     let before = pool
         .pancake_lm
@@ -283,16 +313,19 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<crate
     thin.adapter_version = "pancake-v3/core-1".into();
     let (q, traces) = crate::v3::quote_exact_out_with_trace(&thin, output, zero)?;
     let input = q.consumed_in.clone();
-    let (next, received) = settle_state(pool, before, &input, zero, q, traces)?;
+    let (next, received) = settle_state(pool, before, &input, zero, q, &traces)?;
     if received != *output {
         return Err(err("EXACT_OUT_TARGET_NOT_CONSERVED"));
     }
     let mut next_pool = pool.clone();
     next_pool.pancake_lm = Some(next);
-    Ok(crate::Swap {
-        amount_out: received,
-        consumed_in: input,
-        remaining_in: Amount::zero(),
-        next_pool,
-    })
+    Ok((
+        crate::Swap {
+            amount_out: received,
+            consumed_in: input,
+            remaining_in: Amount::zero(),
+            next_pool,
+        },
+        traces,
+    ))
 }
