@@ -11,6 +11,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/trie"
+
+	"xone/chain-parser-go/internal/provenance"
 )
 
 type ReceiptProofLimits struct {
@@ -136,6 +138,9 @@ func verifyRawBodyCommitment(ctx context.Context, chainKey string, header ChainH
 	}
 	if types.DeriveSha(encoded, trie.NewStackTrie(nil)) != common.HexToHash(header.TransactionsRoot) {
 		return errors.New("BLOCK_INTEGRITY_TRANSACTIONS_ROOT")
+	}
+	if chainKey == "evm:1" {
+		return provenance.VerifyMainnetRawBlobGas(header.ethBlobGasUsed, encoded)
 	}
 	return nil
 }

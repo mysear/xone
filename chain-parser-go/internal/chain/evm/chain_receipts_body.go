@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/trie"
 
+	"xone/chain-parser-go/internal/provenance"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -178,6 +179,11 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 	}
 	if types.DeriveSha(encoded, trie.NewStackTrie(nil)) != common.HexToHash(headerProof.TransactionsRoot) {
 		return empty, errors.New("BLOCK_INTEGRITY_TRANSACTIONS_ROOT")
+	}
+	if a.Chain.Key == "evm:1" {
+		if err := provenance.VerifyMainnetRawBlobGas(headerProof.ethBlobGasUsed, encoded); err != nil {
+			return empty, err
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return empty, err

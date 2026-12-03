@@ -63,6 +63,9 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	if err := provenance.VerifyMainnetWithdrawals(&header, body.Withdrawals); err != nil {
 		return block, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
 	}
+	if err := provenance.VerifyMainnetBlobGasHeader(&header); err != nil {
+		return block, err
+	}
 	if body.Transactions == nil {
 		return block, errors.New("BLOCK_TRANSACTIONS_MISSING")
 	}
@@ -74,6 +77,7 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	}
 	txs := make(types.Transactions, 0, len(body.Transactions))
 	seen := map[string]bool{}
+	var blobGasUsed uint64
 	for i, encoded := range body.Transactions {
 		if err := ctx.Err(); err != nil {
 			return block, err
@@ -109,12 +113,16 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 		seen[strings.ToLower(position.Hash)] = true
 		block.Transactions = append(block.Transactions, position.Hash)
 		txs = append(txs, tx)
+		blobGasUsed += tx.BlobGas()
 	}
 	if err := ctx.Err(); err != nil {
 		return block, err
 	}
 	if types.DeriveSha(txs, trie.NewStackTrie(nil)) != header.TxHash {
 		return block, errors.New("BLOCK_INTEGRITY_TRANSACTIONS_ROOT")
+	}
+	if err := provenance.VerifyMainnetBlobGasUsed(header.BlobGasUsed, blobGasUsed); err != nil {
+		return block, err
 	}
 	if err := ctx.Err(); err != nil {
 		return block, err

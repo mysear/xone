@@ -155,12 +155,16 @@ func Verify(e Evidence) (Report, error) {
 		if err := VerifyMainnetWithdrawals(&h, body.Withdrawals); err != nil {
 			return zero, fmt.Errorf("PROVENANCE_%w", err)
 		}
+		if err := VerifyMainnetBlobGasHeader(&h); err != nil {
+			return zero, fmt.Errorf("PROVENANCE_%w", err)
+		}
 	}
 	if e.RawTransactions == nil || len(e.RawTransactions) > 100000 {
 		return zero, invalid("TRANSACTIONS_MISSING_OR_LIMIT")
 	}
 	txs := make(types.Transactions, len(e.RawTransactions))
 	seen := map[common.Hash]bool{}
+	var blobGasUsed uint64
 	for i, encoded := range e.RawTransactions {
 		b, err := data(encoded, -1)
 		if err != nil {
@@ -178,11 +182,15 @@ func Verify(e Evidence) (Report, error) {
 		}
 		seen[tx.Hash()] = true
 		txs[i] = tx
+		blobGasUsed += tx.BlobGas()
 	}
 	if types.DeriveSha(txs, trie.NewStackTrie(nil)) != h.TxHash {
 		return zero, invalid("TRANSACTIONS_ROOT")
 	}
 	if e.ChainID == "1" {
+		if err := VerifyMainnetBlobGasUsed(h.BlobGasUsed, blobGasUsed); err != nil {
+			return zero, fmt.Errorf("PROVENANCE_%w", err)
+		}
 		if err := verifyMainnetTransactionRows(&h, body.Transactions, txs); err != nil {
 			return zero, err
 		}

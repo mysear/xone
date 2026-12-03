@@ -34,6 +34,7 @@ type ChainHeaderCommitment struct {
 	parentBeaconRoot    string
 	opFeeRecipient      common.Address // From the locally hash-verified OP header only.
 	ethExcessBlobGas    *uint64
+	ethBlobGasUsed      *uint64
 	ethBaseFeeWei       string           // From the locally hash-verified Ethereum header.
 	opMessagePasserRoot string           // Derived only from the hash-verified OP header after Isthmus.
 	Nitro               *NitroHeaderInfo `json:"nitro,omitempty"`
@@ -121,6 +122,10 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 		if err := provenance.VerifyMainnetWithdrawals(&header, fields["withdrawals"]); err != nil {
 			return out, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
 		}
+		if err := provenance.VerifyMainnetBlobGasHeader(&header); err != nil {
+			return out, err
+		}
+		out.ethBlobGasUsed = header.BlobGasUsed
 	}
 	if chainKey == "evm:1" || chainKey == "evm:10" {
 		out.randomness = header.MixDigest.Hex()
