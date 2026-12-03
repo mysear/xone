@@ -394,9 +394,13 @@ impl Parser {
             let identity = catalog.identity()?;
             let admitted = self.validate_admitted_catalog(chain, &catalog)?;
             let target = self.scope_target(chain, &admitted)?;
-            let mut native_request = SourceRegistration::open(
-                self, &target, cfg, (&catalog, &identity), &session_id, from,
-            )?;
+            let mut registration = None;
+            let register = |effective_from_slot| {
+                registration = Some(SourceRegistration::open(
+                    self, &target, cfg, (&catalog, &identity), &session_id, effective_from_slot,
+                )?);
+                Ok(())
+            };
             let token = read_optional_token(self, cfg)?;
             let transport = TransportConfig {
                 endpoint: cfg.endpoint.clone(),
@@ -409,8 +413,11 @@ impl Parser {
             let mut subscription = tokio::select! {
                 biased;
                 _ = stop.changed() => { return Ok(()); }
-                result = Subscription::connect_finalized(transport, session_id, token.as_deref(), from) => { result? }
+                result = Subscription::connect_finalized_registered(
+                    transport, session_id.clone(), token.as_deref(), from, register,
+                ) => { result? }
             };
+            let mut native_request = registration.ok_or_else(|| err("NATIVE_SOURCE_REQUEST_IO"))?;
             let (from, first_available) = subscription.replay_window();
             self.stream_update(&chain.key, |s| {
                 s.requested_from_slot = from;

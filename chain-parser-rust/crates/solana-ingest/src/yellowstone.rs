@@ -169,7 +169,8 @@ impl Subscription {
         auth_token: Option<&str>,
         from_slot: Option<u64>,
     ) -> Result<Self> {
-        Self::connect_with_slot_filter(config, session_id, auth_token, from_slot, false).await
+        Self::connect_with_slot_filter(config, session_id, auth_token, from_slot, false, |_| Ok(()))
+            .await
     }
     /// The normal finalized owner needs only finalized slot barriers. Intermediate
     /// CreatedBank notifications cannot require a not-yet-complete bank manifest.
@@ -179,7 +180,18 @@ impl Subscription {
         auth_token: Option<&str>,
         from_slot: Option<u64>,
     ) -> Result<Self> {
-        Self::connect_with_slot_filter(config, session_id, auth_token, from_slot, true).await
+        Self::connect_finalized_registered(config, session_id, auth_token, from_slot, |_| Ok(()))
+            .await
+    }
+    pub(crate) async fn connect_finalized_registered(
+        config: TransportConfig,
+        session_id: String,
+        auth_token: Option<&str>,
+        from_slot: Option<u64>,
+        register: impl FnOnce(Option<u64>) -> Result<()>,
+    ) -> Result<Self> {
+        Self::connect_with_slot_filter(config, session_id, auth_token, from_slot, true, register)
+            .await
     }
     async fn connect_with_slot_filter(
         config: TransportConfig,
@@ -187,6 +199,7 @@ impl Subscription {
         auth_token: Option<&str>,
         from_slot: Option<u64>,
         finalized_only: bool,
+        register: impl FnOnce(Option<u64>) -> Result<()>,
     ) -> Result<Self> {
         config.validate()?;
         if session_id.is_empty() || session_id.len() > 128 {
@@ -224,6 +237,8 @@ impl Subscription {
         // Older providers can omit this advisory RPC. The stream still must
         // establish continuity independently of the advertised retention floor.
         let from_slot = from_slot.filter(|slot| first_available.is_none_or(|first| first <= *slot));
+        // Publish the same replay boundary to the Bank exporter before frames can arrive.
+        register(from_slot)?;
         let mut subscription = Self::subscribe(
             channel,
             config,
