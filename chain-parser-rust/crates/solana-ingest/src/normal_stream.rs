@@ -687,11 +687,11 @@ impl Parser {
                         let previous = store.previous();
                         if previous.as_ref().is_some_and(|r| {
                             let previous_slot = r.block.number_or_slot;
-                            let consecutive = snapshot.reference.block.number_or_slot
-                                .checked_sub(previous_slot) == Some(1);
-                            (consecutive && proof.manifest.parent.slot != previous_slot)
-                                || (proof.manifest.parent.slot == previous_slot
-                                    && proof.manifest.parent.blockhash != r.block.hash)
+                            let parent_slot = proof.manifest.parent.slot;
+                            snapshot.reference.block.number_or_slot > previous_slot
+                                && (parent_slot < previous_slot
+                                    || (parent_slot == previous_slot
+                                        && proof.manifest.parent.blockhash != r.block.hash))
                         }) {
                             return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
                         }
