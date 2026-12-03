@@ -82,6 +82,8 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
     quality["candidateSearch"]["refinementDeadlineHit"] != true
         && quality["allocationSearch"]["refinementDeadlineHit"] != true
         && quality["optionalEvidenceDeadlineHit"] != true
+        && quality["objectiveBoundUnavailable"] != "AMOUNT_MISMATCH"
+        && quality["graphObjectiveBoundUnavailable"] != "AMOUNT_MISMATCH"
         && quality["costRanking"]["simulationDeadlineHit"] != true
         && quality["costRanking"]["quoteCachePolicy"] != "RESIMULATE_MESSAGE_AT_CURRENT_BANK"
         && quality["costRanking"]["simulationRetryable"] != true
@@ -102,6 +104,17 @@ fn quote_cache_skips_results_with_timed_out_optional_evidence() {
     assert!(!can_reuse_quote(&json!({
         "quality": {"optionalEvidenceDeadlineHit": true}
     })));
+}
+
+#[test]
+fn quote_cache_rechecks_amount_bound_mismatches() {
+    for field in ["objectiveBoundUnavailable", "graphObjectiveBoundUnavailable"] {
+        let mut response = json!({"quality": {}});
+        response["quality"][field] = json!("AMOUNT_MISMATCH");
+        assert!(!can_reuse_quote(&response));
+        response["quality"][field] = json!("MODEL_UNAVAILABLE");
+        assert!(can_reuse_quote(&response));
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
