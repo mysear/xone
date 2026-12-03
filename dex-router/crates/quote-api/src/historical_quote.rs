@@ -193,7 +193,8 @@ pub fn replay_with_authority(
         "confers_readiness":false,"execution_supported":false,
         "archive_checksum":archive_checksum,"bank_evidence_sha256":bank_evidence_sha256,
         "catalog_identity":report.catalog_identity,"block":block,"scope_hash":view.reference.scope_hash,
-        "request_sha256":request_hash,"routing_policy_hash":hash(&config.config.routing)?,"estimates":estimates});
+        "request_sha256":request_hash,"routing_policy_hash":hash(&config.config.routing)?,
+        "quote_timeout_ms":config.config.api.quote_timeout_ms,"estimates":estimates});
     if authority.is_some() {
         report["offline_route_replays"] = json!(route_replays);
     }
