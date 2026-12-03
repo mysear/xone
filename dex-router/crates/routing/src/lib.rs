@@ -397,6 +397,30 @@ fn prioritize_split_capacity<T>(
     }
 }
 
+fn retain_unique_ranked_routes<T>(
+    candidates: &mut Vec<T>,
+    edges: impl Fn(&T) -> &[Edge],
+    fills_order: impl Fn(&T) -> bool,
+) {
+    let keep = {
+        let full_routes: BTreeSet<_> = candidates
+            .iter()
+            .filter(|candidate| fills_order(candidate))
+            .map(&edges)
+            .collect();
+        let mut seen = BTreeSet::new();
+        candidates
+            .iter()
+            .map(|candidate| {
+                let path = edges(candidate);
+                (fills_order(candidate) || !full_routes.contains(path)) && seen.insert(path)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut keep = keep.into_iter();
+    candidates.retain(|_| keep.next() == Some(true));
+}
+
 fn balanced_split_probes<'a>(
     partial: &'a [Amount],
     total: &Amount,
@@ -1394,16 +1418,11 @@ fn search_candidates_inner(
     found.sort_by(|a, b| {
         compare_output_rates((&a.1, &a.2), (&b.1, &b.2)).then_with(|| a.0.tokens.cmp(&b.0.tokens))
     });
-    let full_routes: BTreeSet<_> = found
-        .iter()
-        .filter(|candidate| candidate.0.amount_in == *input)
-        .map(|candidate| candidate.0.edges.clone())
-        .collect();
-    let mut seen_routes = BTreeSet::new();
-    found.retain(|candidate| {
-        (candidate.0.amount_in == *input || !full_routes.contains(&candidate.0.edges))
-            && seen_routes.insert(candidate.0.edges.clone())
-    });
+    retain_unique_ranked_routes(
+        &mut found,
+        |candidate| &candidate.0.edges,
+        |candidate| candidate.0.amount_in == *input,
+    );
     if found.len() > budget.max_candidates {
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
