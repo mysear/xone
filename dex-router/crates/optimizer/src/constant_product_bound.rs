@@ -73,7 +73,22 @@ impl<'a> PoolIndex<'a> {
         paths: impl IntoIterator<Item = &'path [Edge]>,
         objective: Objective<'_>,
     ) -> Result<Option<Bound>> {
-        evaluate_index(&self.by_id, paths, objective, Coverage::Retained)
+        evaluate_index(&self.by_id, paths, objective, Coverage::Retained, None)
+    }
+
+    pub fn evaluate_controlled<'path>(
+        &self,
+        paths: impl IntoIterator<Item = &'path [Edge]>,
+        objective: Objective<'_>,
+        control: &SearchControl<'_>,
+    ) -> Result<Option<Bound>> {
+        evaluate_index(
+            &self.by_id,
+            paths,
+            objective,
+            Coverage::Retained,
+            Some(control),
+        )
     }
 
     /// Enumerate simple paths independently of the amount-specific search. The
@@ -110,6 +125,7 @@ impl<'a> PoolIndex<'a> {
             scan.paths.iter().map(Vec::as_slice),
             objective,
             Coverage::Graph,
+            Some(&scan.control),
         )?;
         if scan.interrupted() {
             return Ok(None);
@@ -134,7 +150,7 @@ struct SimplePaths<'a> {
 
 impl<'a> SimplePaths<'a> {
     fn interrupted(&self) -> bool {
-        self.control.cancel.load(Ordering::Relaxed) || Instant::now() >= self.control.deadline
+        interrupted(&self.control)
     }
 
     fn visit(
@@ -175,6 +191,10 @@ impl<'a> SimplePaths<'a> {
         }
         true
     }
+}
+
+fn interrupted(control: &SearchControl<'_>) -> bool {
+    control.cancel.load(Ordering::Relaxed) || Instant::now() >= control.deadline
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,6 +266,7 @@ pub(super) fn reserve_split_proposals<'a>(
         paths,
         matches!(quantity, Quantity::Output),
         Coverage::Retained,
+        None,
     ) else {
         return Vec::new();
     };
@@ -263,6 +284,7 @@ fn evaluate_index<'a>(
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
     coverage: Coverage,
+    control: Option<&SearchControl<'_>>,
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
     let exact_out = matches!(&objective, Objective::ExactOut { .. });
@@ -271,6 +293,7 @@ fn evaluate_index<'a>(
         paths.into_iter().inspect(|_| candidate_paths += 1),
         exact_out,
         coverage,
+        control,
     ) else {
         return Ok(None);
     };
@@ -281,6 +304,9 @@ fn evaluate_index<'a>(
         effective_input_reserve,
         curves,
     } = rates;
+    if control.is_some_and(interrupted) {
+        return Ok(None);
+    }
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
@@ -335,6 +361,9 @@ fn evaluate_index<'a>(
             ("REQUIRED_INPUT_LOWER_BOUND", limit, gap)
         }
     };
+    if control.is_some_and(interrupted) {
+        return Ok(None);
+    }
     let strict_delivery = matches!(
         scope,
         Scope::StandardUniswapV2
@@ -401,6 +430,7 @@ fn max_path_rate<'a>(
     paths: impl IntoIterator<Item = &'a [Edge]>,
     exact_out: bool,
     coverage: Coverage,
+    control: Option<&SearchControl<'_>>,
 ) -> Option<PathRates> {
     let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
@@ -408,7 +438,7 @@ fn max_path_rate<'a>(
     let mut effective_input_reserve = Some(BigUint::zero());
     let mut curves = Vec::new();
     for path in paths {
-        if path.is_empty() {
+        if control.is_some_and(interrupted) || path.is_empty() {
             return None;
         }
         let mut used = BTreeSet::new();
@@ -1040,7 +1070,8 @@ mod tests {
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice(), reverse.as_slice()],
             false,
-            Coverage::Retained
+            Coverage::Retained,
+            None,
         )
         .is_none());
         pools[0]
@@ -1055,7 +1086,8 @@ mod tests {
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice()],
             false,
-            Coverage::Retained
+            Coverage::Retained,
+            None,
         )
         .is_none());
     }
@@ -1196,6 +1228,7 @@ mod tests {
                 path_slices,
                 false,
                 Coverage::Retained,
+                None,
             )
             .unwrap();
             let mut tighter_in = false;

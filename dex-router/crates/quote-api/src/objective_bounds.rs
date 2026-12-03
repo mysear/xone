@@ -1,4 +1,8 @@
 use serde_json::{json, Value};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 use xone_domain::{hash, Amount, Result};
 use xone_optimizer::{
     constant_product_bound::{Bound, GraphBound, Objective, PoolIndex},
@@ -78,6 +82,31 @@ pub(super) struct AllocationBounds {
     pub(super) selected_outside_grid: bool,
 }
 
+pub(super) struct BoundSearch<'a> {
+    budget: Budget,
+    control: SearchControl<'a>,
+    graph_truncated: bool,
+}
+
+impl<'a> BoundSearch<'a> {
+    pub(super) fn new(
+        budget: Budget,
+        cancel: &'a AtomicBool,
+        request_deadline: Instant,
+        graph_truncated: bool,
+    ) -> Self {
+        let remaining = request_deadline.saturating_duration_since(Instant::now());
+        Self {
+            budget,
+            control: SearchControl {
+                cancel,
+                deadline: request_deadline - remaining / 2,
+            },
+            graph_truncated,
+        }
+    }
+}
+
 impl QuoteBounds {
     pub(super) fn publish(self, quality: &mut Value) {
         for key in [
@@ -110,7 +139,7 @@ pub(super) fn evaluate<'a>(
     endpoints: (&str, &str),
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
-    truncated: Option<(Budget, SearchControl<'_>)>,
+    search: BoundSearch<'_>,
     allocation: AllocationBounds,
     limits: OptimizationLimits,
 ) -> Result<QuoteBounds> {
@@ -138,6 +167,8 @@ pub(super) fn evaluate<'a>(
         graph: None,
     };
     if allocation.deadline_hit
+        || search.control.cancel.load(Ordering::Relaxed)
+        || Instant::now() >= search.control.deadline
         || xone_protocol_math::work_budget::traversal_usage().is_some_and(|usage| usage.exhausted)
     {
         return Ok(bounds);
@@ -146,13 +177,16 @@ pub(super) fn evaluate<'a>(
         return Ok(bounds);
     };
     if bounds.retained.is_none() {
-        bounds.retained = index.evaluate(paths, objective)?;
+        bounds.retained = index.evaluate_controlled(paths, objective, &search.control)?;
     }
-    bounds.graph = match truncated {
-        Some((budget, control)) if bounds.retained.is_some() => {
-            index.evaluate_graph(&view.graph, endpoints, budget, control, objective)?
-        }
-        _ => None,
-    };
+    if search.graph_truncated && bounds.retained.is_some() {
+        bounds.graph = index.evaluate_graph(
+            &view.graph,
+            endpoints,
+            search.budget,
+            search.control,
+            objective,
+        )?;
+    }
     Ok(bounds)
 }

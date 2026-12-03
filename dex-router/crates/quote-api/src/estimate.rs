@@ -198,13 +198,7 @@ fn calculate_inner(
         funds: None,
     };
     let graph_search = |truncated: bool| {
-        truncated.then_some((
-            budget,
-            SearchControl {
-                cancel: cancelled,
-                deadline,
-            },
-        ))
+        objective_bounds::BoundSearch::new(budget, cancelled, deadline, truncated)
     };
     let endpoints = (request.sell_token.as_str(), request.buy_token.as_str());
     let (mut response, objective_bounds, single_route_baseline) = match request.amounts {

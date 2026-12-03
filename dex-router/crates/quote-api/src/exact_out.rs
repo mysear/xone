@@ -339,14 +339,11 @@ impl Api {
                         output: &req.buy_amount,
                         selected_input: &commitment.allocation.required_input,
                     },
-                    (candidates.budget_exhausted && !candidates.refinement_deadline_hit).then_some(
-                        (
-                            search_budget,
-                            xone_routing::SearchControl {
-                                cancel: &cancelled,
-                                deadline,
-                            },
-                        ),
+                    crate::objective_bounds::BoundSearch::new(
+                        search_budget,
+                        &cancelled,
+                        deadline,
+                        candidates.budget_exhausted && !candidates.refinement_deadline_hit,
                     ),
                     objective_bounds::AllocationBounds {
                         deadline_hit: optimized.refinement_deadline_hit,

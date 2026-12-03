@@ -718,14 +718,11 @@ impl Api {
                         input: &req.sell_amount,
                         selected_output: &plan.allocation.gross_buy_amount,
                     },
-                    (candidates.budget_exhausted && !candidates.refinement_deadline_hit).then_some(
-                        (
-                            search_budget,
-                            xone_routing::SearchControl {
-                                cancel: &cancelled,
-                                deadline,
-                            },
-                        ),
+                    objective_bounds::BoundSearch::new(
+                        search_budget,
+                        &cancelled,
+                        deadline,
+                        candidates.budget_exhausted && !candidates.refinement_deadline_hit,
                     ),
                     objective_bounds::AllocationBounds {
                         deadline_hit: optimized.refinement_deadline_hit,
