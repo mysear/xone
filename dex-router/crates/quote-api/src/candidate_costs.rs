@@ -633,16 +633,13 @@ pub(crate) async fn disclose_shared_comparisons(
         {
             additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
             if comparison["status"] == "SIMULATION_BUDGET_EXHAUSTED" {
-                response["quality"]["budgetExhausted"] = true.into();
                 response["quality"]["costRanking"]["sharedSimulationBudgetExhausted"] = true.into();
             }
             if comparison["status"] == "SIMULATION_DEADLINE_EXHAUSTED" {
-                response["quality"]["budgetExhausted"] = true.into();
                 response["quality"]["costRanking"]["sharedSimulationDeadlineHit"] = true.into();
             }
             if comparison["reason"] == "SIMULATION_ATTEMPT_DEADLINE" {
                 shared_attempt_deadline_hits += 1;
-                response["quality"]["budgetExhausted"] = true.into();
             }
             if comparison["reason"]
                 .as_str()
@@ -704,6 +701,14 @@ pub(crate) async fn disclose_shared_comparisons(
     if shared_attempt_deadline_hits > 0 {
         response["quality"]["costRanking"]["sharedSimulationAttemptDeadlineHits"] =
             shared_attempt_deadline_hits.into();
+    }
+    let ranking = &mut response["quality"]["costRanking"];
+    if shared_attempt_deadline_hits > 0
+        || ranking["sharedSimulationBudgetExhausted"] == true
+        || ranking["sharedSimulationDeadlineHit"] == true
+    {
+        ranking["simulationBudgetExhausted"] = true.into();
+        response["quality"]["budgetExhausted"] = true.into();
     }
     backend.check_current_prices()?;
     if let Some((_, choice)) = best {
@@ -814,6 +819,11 @@ async fn compare_shared(
     let status = |code: &str| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
     if ordered["verification"]["success"] != true {
         return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
+    }
+    if candidate["executionSupported"] == false {
+        return Ok(Some(status(&format!(
+            "{preferred_shared}_EXECUTOR_UNAVAILABLE"
+        ))));
     }
     if Instant::now() >= deadline {
         return Ok(Some(status("SIMULATION_DEADLINE_EXHAUSTED")));
