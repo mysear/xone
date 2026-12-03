@@ -735,7 +735,8 @@ fn optimize_costed(
         execution,
         Some(&mut scorer),
     )?;
-    let (allocation, ranking) = scorer.finish(optimized.allocation);
+    let (allocation, ranking) =
+        scorer.finish(optimized.allocation, optimized.off_grid_evaluations > 0);
     optimized.selected_outside_grid = optimized.off_grid_evaluations > 0
         && !on_grid(
             input,

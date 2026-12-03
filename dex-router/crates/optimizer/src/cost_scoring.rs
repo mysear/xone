@@ -31,6 +31,8 @@ pub struct SingleRouteCost {
     pub signed_objective_token_units: String,
     pub cost_token_units: Amount,
     pub pools: Vec<String>,
+    /// Improvement of the selected fee-adjusted objective in the same atoms.
+    pub selected_improvement_token_units: String,
 }
 
 /// Swap amounts retain their ordinary allocation semantics. Only `ranking`
@@ -169,12 +171,16 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         }
         Ok(true)
     }
-    pub(crate) fn finish(self, fallback: A) -> (A, CostRanking) {
+    pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
         let priced = self.evaluated - self.unavailable - self.rejected;
         let applied = priced > 0 && self.unavailable == 0;
         let mut ranking = CostRanking {
             model_version: "xone-candidate-cost-ranking/2",
-            scope: "EVALUATED_COMPLETE_ALLOCATIONS_WITHIN_ORDERED_GRID",
+            scope: if evaluated_off_grid {
+                "EVALUATED_COMPLETE_ALLOCATIONS_ON_AND_OFF_ORDERED_GRID"
+            } else {
+                "EVALUATED_COMPLETE_ALLOCATIONS_WITHIN_ORDERED_GRID"
+            },
             objective: if applied {
                 A::OBJECTIVE
             } else {
@@ -190,17 +196,20 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             best_single_route: None,
         };
         if applied {
-            ranking.best_single_route =
-                self.best_single_route
-                    .and_then(|(allocation, objective, cost)| {
-                        let edges = allocation.single_route()?;
-                        Some(SingleRouteCost {
-                            signed_objective_token_units: objective.to_string(),
-                            cost_token_units: cost,
-                            pools: edges.iter().map(|edge| edge.pool_id.clone()).collect(),
-                        })
-                    });
             if let Some((allocation, objective, cost)) = self.best {
+                ranking.best_single_route =
+                    self.best_single_route
+                        .and_then(|(single, baseline, single_cost)| {
+                            let edges = single.single_route()?;
+                            Some(SingleRouteCost {
+                                signed_objective_token_units: baseline.to_string(),
+                                cost_token_units: single_cost,
+                                pools: edges.iter().map(|edge| edge.pool_id.clone()).collect(),
+                                selected_improvement_token_units: (&objective - &baseline)
+                                    .magnitude()
+                                    .to_string(),
+                            })
+                        });
                 ranking.signed_objective_token_units = Some(objective.to_string());
                 ranking.selected_cost_token_units = Some(cost);
                 return (allocation, ranking);

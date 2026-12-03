@@ -32,6 +32,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 当本次搜索找到可行的整单单路径时，`quality.singleRouteBaseline.selectedRawImprovement` 返回选中方案相对该基线的带符号金额差，以最小单位的十进制字符串表示。ExactIn 减去基线毛输出，ExactOut 用基线所需输入减去选中方案的所需输入。正值表示原始金额改善，负值可出现在按执行费用排名的报价中。`quality.allocationSearch.configuredMaxSplits` 是配置上限，`maxSplits` 是由保留路径数量和有效分配粒度进一步约束的上限。
 
+当报价采用费用排序且找到可计价单路径时，`quality.costRanking.optimizer.best_single_route.selected_improvement_token_units` 给出选中方案相对于该费用基线的改善量。ExactIn 使用买入币最小单位，ExactOut 使用卖出币最小单位。
+
 新报价计算中若恰遇正常快照前进，Router 可在原请求期限内用新视图完整重算一次。重算需要相同的链、解析权威、writer epoch、canonical epoch、池范围和适配器版本，并核对区块和日志水位前进。相邻区块还须核对父哈希。回滚、下线及权威切换沿用原拒绝语义。`/metrics` 的 `xone_quote_refresh_retries_total` 统计触发的重算次数。
 
 VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}/build在先校验有效期/重组后拒绝缺少独立仿真的计划。GET /internal/quotes/{id}/evidence可查看计划与版本证据。不能将该接口用于真实资金可执行报价。
