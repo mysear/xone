@@ -912,7 +912,11 @@ fn search_candidates_inner(
     if input.0.bits() > 256 {
         return Err(err("AMOUNT_OVERFLOW"));
     }
-    if sell == buy || input == &Amount::zero() || !budget.valid() {
+    if sell == buy
+        || input == &Amount::zero()
+        || !budget.valid()
+        || execution.max_pools_per_hop == Some(0)
+    {
         return Err(err("INVALID_SEARCH"));
     }
     execution.check_budget()?;

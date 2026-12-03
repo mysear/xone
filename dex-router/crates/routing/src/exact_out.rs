@@ -823,7 +823,11 @@ fn search_candidates_inner(
     if amount_bits > 256 {
         return Err(err("AMOUNT_OVERFLOW"));
     }
-    if sell == buy || output.0.is_zero() || !budget.valid() {
+    if sell == buy
+        || output.0.is_zero()
+        || !budget.valid()
+        || execution.max_pools_per_hop == Some(0)
+    {
         return Err(err("EXACT_OUT_SEARCH_BUDGET"));
     }
     execution.check_budget()?;
