@@ -3303,13 +3303,13 @@ impl HistoryRuntime {
                         .err()
                         .map_or_else(String::new, |error| error.0.clone());
                 }
+                s.work_ms = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
+                s.elapsed_ms = finished
+                    .duration_since(started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+                s.cooldown_ms = scheduler.cooldown.as_millis().min(u64::MAX as u128) as u64;
                 if !matches!(replayed, Ok(false)) || matches!(archived, Ok(true)) {
-                    s.work_ms = scheduler.last_work.as_millis().min(u64::MAX as u128) as u64;
-                    s.elapsed_ms = finished
-                        .duration_since(started)
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64;
-                    s.cooldown_ms = scheduler.cooldown.as_millis().min(u64::MAX as u128) as u64;
                     s.error = replayed.err().map_or_else(String::new, |e| e.0);
                 }
             }
