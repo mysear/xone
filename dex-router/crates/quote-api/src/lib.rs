@@ -2411,6 +2411,13 @@ async fn quote_options(
                     .flat_map(|d| d["quoteModes"].as_array().into_iter().flatten())
                     .filter_map(Value::as_str)
                     .collect::<std::collections::BTreeSet<_>>();
+                let estimate_only_quote_modes = if quote_modes.contains("EXACT_OUT")
+                    && xone_routing::exact_out::estimate_only_protocol(&pool.protocol)
+                {
+                    &["EXACT_OUT"][..]
+                } else {
+                    &[][..]
+                };
                 let available = !directions.is_empty();
                 let reason = v
                     .graph
@@ -2475,6 +2482,7 @@ async fn quote_options(
                     "token0": pool.token0,
                     "token1": pool.token1,
                     "quoteModes": quote_modes,
+                    "estimateOnlyQuoteModes": estimate_only_quote_modes,
                     "directions": directions,
                     "available": available,
                     "unavailableReason": reason,

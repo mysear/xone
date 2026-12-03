@@ -48,7 +48,7 @@ export function routeView(route) {
   };
 }
 export function estimateCandidatePools(quote, chain) {
-  const ids = quote?.quality?.candidatePoolIds;
+  const ids = quote?.quality?.candidatePoolIds ?? quote?.quality?.candidateSearch?.candidatePoolIds;
   if (!Array.isArray(ids) || !ids.length) return [];
   const byId = new Map((chain?.pools || []).map(pool => [pool.poolId, pool.protocol]));
   const grouped = new Map();
@@ -58,6 +58,12 @@ export function estimateCandidatePools(quote, chain) {
     grouped.set(protocol, (grouped.get(protocol) || 0) + 1);
   }
   return [...grouped].sort(([a], [b]) => a.localeCompare(b));
+}
+export function poolQuoteModes(pool) {
+  const estimateOnly = pool.estimateOnlyQuoteModes || [];
+  return (pool.quoteModes || [])
+    .map(mode => estimateOnly.includes(mode) ? `${mode}（仅估算）` : mode)
+    .join(' / ') || '—';
 }
 export function snapshotView(q) {
   const b = q.snapshotRef?.block || {};

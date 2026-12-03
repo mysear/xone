@@ -55,7 +55,7 @@ pub fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std:
         .then_with(|| a.edges.len().cmp(&b.edges.len()))
 }
 
-fn estimate_only_protocol(protocol: &str) -> bool {
+pub fn estimate_only_protocol(protocol: &str) -> bool {
     matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream")
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
