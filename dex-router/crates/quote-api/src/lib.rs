@@ -1521,10 +1521,24 @@ impl Api {
                     .await?,
                 )
                 .map_err(|_| err("JOURNAL_SCHEMA"))?;
+                let target = snapshot.reference.journal_seq;
+                let mut checkpoint = Some(snapshot);
                 for record in records {
                     if record.reference.block.chain_key != chain {
                         return Err(err("STATE_SOURCE_WRONG_CHAIN"));
                     }
+                    if let Some(expected) = &checkpoint {
+                        if record.reference.journal_seq > target {
+                            return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                        }
+                        if record.reference.journal_seq == target
+                            && (record.reference != expected.reference || record.pools != expected.pools)
+                        {
+                            self.replica.suspend(chain);
+                            return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                        }
+                    }
+                    let at_checkpoint = record.reference.journal_seq == target;
                     let result = check_journal_quote_clock(&record.kind, record.reference.block.timestamp_ms)
                         .and_then(|()| self.replica.apply(record));
                     if let Err(e) = result {
@@ -1533,15 +1547,22 @@ impl Api {
                         // suspension. Replica still rejects checkpoints while
                         // a canonical reorg barrier is pending.
                         if e.0 == "REANCHOR_REQUIRED" {
-                            return self.replica.restore_owner_checkpoint(snapshot);
+                            if let Some(snapshot) = checkpoint {
+                                return self.replica.restore_owner_checkpoint(snapshot);
+                            }
                         }
                         return Err(e);
                     }
+                    if at_checkpoint {
+                        if let Some(snapshot) = checkpoint.take() {
+                            self.replica.restore_owner_checkpoint(snapshot)?;
+                        }
+                    }
                 }
-                if self.replica.last_reference(chain)?.as_ref() != Some(&snapshot.reference) {
+                if checkpoint.is_some() {
                     return Err(err("JOURNAL_INCOMPLETE_TAIL"));
                 }
-                self.replica.restore_owner_checkpoint(snapshot)
+                Ok(())
             }
         }
     }
