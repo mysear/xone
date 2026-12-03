@@ -59,6 +59,20 @@ pub struct GraphBound {
     max_enumerated_paths: usize,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GraphBoundUnavailable {
+    Interrupted,
+    ScanLimit,
+    NoPath,
+    ModelUnavailable,
+}
+
+pub enum GraphBoundEvaluation {
+    Available(GraphBound),
+    Unavailable(GraphBoundUnavailable),
+}
+
 pub struct PoolIndex<'a> {
     by_id: BTreeMap<&'a str, &'a Pool>,
 }
@@ -103,11 +117,29 @@ impl<'a> PoolIndex<'a> {
         control: SearchControl<'_>,
         objective: Objective<'_>,
     ) -> Result<Option<GraphBound>> {
+        Ok(
+            match self.evaluate_graph_with_status(graph, endpoints, budget, control, objective)? {
+                GraphBoundEvaluation::Available(bound) => Some(bound),
+                GraphBoundEvaluation::Unavailable(_) => None,
+            },
+        )
+    }
+
+    pub fn evaluate_graph_with_status(
+        &self,
+        graph: &Graph,
+        endpoints: (&str, &str),
+        budget: Budget,
+        control: SearchControl<'_>,
+        objective: Objective<'_>,
+    ) -> Result<GraphBoundEvaluation> {
+        use GraphBoundEvaluation::{Available, Unavailable};
+        use GraphBoundUnavailable::{Interrupted, ModelUnavailable, NoPath, ScanLimit};
         let max_examined_edges = budget.max_expansions.min(128);
         let max_enumerated_paths = max_examined_edges;
         let (sell, buy) = endpoints;
         if sell == buy || budget.max_hops == 0 {
-            return Ok(None);
+            return Ok(Unavailable(NoPath));
         }
         let mut scan = SimplePaths {
             graph,
@@ -118,10 +150,15 @@ impl<'a> PoolIndex<'a> {
             control,
             paths: Vec::new(),
         };
-        if !scan.visit(sell, budget.max_hops, &mut vec![sell], &mut Vec::new())
-            || scan.interrupted()
-        {
-            return Ok(None);
+        let complete = scan.visit(sell, budget.max_hops, &mut vec![sell], &mut Vec::new());
+        if scan.interrupted() {
+            return Ok(Unavailable(Interrupted));
+        }
+        if !complete {
+            return Ok(Unavailable(ScanLimit));
+        }
+        if scan.paths.is_empty() {
+            return Ok(Unavailable(NoPath));
         }
         let bound = evaluate_index(
             &self.by_id,
@@ -131,9 +168,12 @@ impl<'a> PoolIndex<'a> {
             Some(&scan.control),
         )?;
         if scan.interrupted() {
-            return Ok(None);
+            return Ok(Unavailable(Interrupted));
         }
-        Ok(bound.map(|bound| GraphBound {
+        let Some(bound) = bound else {
+            return Ok(Unavailable(ModelUnavailable));
+        };
+        Ok(Available(GraphBound {
             bound,
             max_hops: budget.max_hops,
             examined_edges: scan.examined_edges,

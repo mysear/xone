@@ -5,7 +5,7 @@ use std::{
 };
 use xone_domain::{hash, Amount, Result};
 use xone_optimizer::{
-    constant_product_bound::{Bound, GraphBound, Objective, PoolIndex},
+    constant_product_bound::{Bound, GraphBoundEvaluation, Objective, PoolIndex},
     exact_out::ExactOutAllocation,
     Allocation, OptimizationLimits,
 };
@@ -69,7 +69,7 @@ pub(super) fn exact_out_baseline(
 pub(super) struct QuoteBounds {
     allocation_scope: Value,
     retained: Option<Bound>,
-    graph: Option<GraphBound>,
+    graph: Option<GraphBoundEvaluation>,
     stopped_at_bound: bool,
     off_grid_evaluations: usize,
     selected_outside_grid: bool,
@@ -120,8 +120,14 @@ impl QuoteBounds {
         if let Some(bound) = self.retained {
             quality["objectiveBound"] = json!(bound);
         }
-        if let Some(bound) = self.graph {
-            quality["graphObjectiveBound"] = json!(bound);
+        match self.graph {
+            Some(GraphBoundEvaluation::Available(bound)) => {
+                quality["graphObjectiveBound"] = json!(bound);
+            }
+            Some(GraphBoundEvaluation::Unavailable(reason)) => {
+                quality["graphObjectiveBoundUnavailable"] = json!(reason);
+            }
+            None => {}
         }
         if self.stopped_at_bound {
             quality["allocationSearch"]["stoppedAtAmountBound"] = true.into();
@@ -184,13 +190,13 @@ pub(super) fn evaluate<'a>(
             search.control.deadline,
         )
     {
-        bounds.graph = index.evaluate_graph(
+        bounds.graph = Some(index.evaluate_graph_with_status(
             &view.graph,
             endpoints,
             search.budget,
             search.control,
             objective,
-        )?;
+        )?);
     }
     Ok(bounds)
 }
