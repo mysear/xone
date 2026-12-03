@@ -101,6 +101,44 @@ fn record(s: &Snapshot, kind: &str) -> Record {
 }
 
 #[test]
+fn journal_conflict_requires_a_newer_checkpoint() {
+    let baseline = snapshot();
+    let chain = baseline.reference.block.chain_key.clone();
+    let replica = Replica::new(vec![(chain.clone(), "chain-parser-go".into(), 1)]);
+    replica.install_baseline(baseline.clone()).unwrap();
+    let old = replica.view(&chain).unwrap();
+
+    let mut committed = baseline;
+    committed.reference.journal_seq += 1;
+    committed.reference.block.number_or_slot += 1;
+    committed.reference.block.parent_hash = committed.reference.block.hash.clone();
+    committed.reference.block.hash = "committed".into();
+    replica.apply(record(&committed, "BLOCK_COMMIT")).unwrap();
+    let handle = replica.view(&chain).unwrap();
+
+    let mut conflict = committed.clone();
+    conflict.pools[0].reserve0 = "1200000".parse().unwrap();
+    assert_eq!(
+        replica.apply(record(&conflict, "BLOCK_COMMIT")).unwrap_err().0,
+        "DUPLICATE_CONTENT_CONFLICT"
+    );
+    assert!(!old.is_valid());
+    assert!(!handle.is_valid());
+    assert_eq!(
+        replica.restore_owner_checkpoint(committed.clone()).unwrap_err().0,
+        "SNAPSHOT_CONTENT_CONFLICT"
+    );
+
+    committed.reference.journal_seq += 1;
+    committed.reference.block.number_or_slot += 1;
+    committed.reference.block.parent_hash = committed.reference.block.hash.clone();
+    committed.reference.block.hash = "recovered".into();
+    replica.restore_owner_checkpoint(committed).unwrap();
+    assert!(replica.view(&chain).unwrap().is_valid());
+    assert!(!handle.is_valid());
+}
+
+#[test]
 fn avalanche_settlement_preserves_every_parent_and_advances_once() {
     let chain = "evm:43114";
     let mut baseline = snapshot();
