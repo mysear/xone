@@ -55,3 +55,26 @@ func TestForkConfirmationRequiresDistinctAgreeingProviders(t *testing.T) {
 		t.Fatalf("wrong height must report provider disagreement, got %v", e)
 	}
 }
+
+func TestForkConfirmationChecksPricingTimestamp(t *testing.T) {
+	server := func(timestamp string) *httptest.Server {
+		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"fork","parentHash":"parent","timestamp":%q}}`, timestamp)
+		}))
+		t.Cleanup(endpoint.Close)
+		return endpoint
+	}
+	first := server("0x32")
+	matching := server("0x32")
+	conflicting := server("0x33")
+	ctx := context.Background()
+	if err := New([]string{first.URL, matching.URL}, time.Second, 1024).
+		ConfirmEVMBlockAtTime(ctx, 100, "fork", "parent", 50_000); err != nil {
+		t.Fatal(err)
+	}
+	err := New([]string{first.URL, conflicting.URL}, time.Second, 1024).
+		ConfirmEVMBlockAtTime(ctx, 100, "fork", "parent", 50_000)
+	if err == nil || err.Error() != "FORK_PROVIDER_DISAGREEMENT" {
+		t.Fatalf("wrong timestamp must report provider disagreement, got %v", err)
+	}
+}
