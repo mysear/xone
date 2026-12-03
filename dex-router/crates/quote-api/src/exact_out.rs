@@ -147,6 +147,7 @@ impl Api {
                 .values()
                 .find(|c| {
                     c.request_hash == request_hash
+                        && c.view.is_valid()
                         && crate::state_policy::can_reuse_quote(&c.response)
                 })
                 .map(|c| {
