@@ -13,6 +13,34 @@ pub fn quote_pool(
     zero_for_one: bool,
     exact_out: bool,
 ) -> Result<crate::Swap> {
+    quote_pool_with_settlement(pool, amount, zero_for_one, exact_out, Settlement::Wallet)
+}
+
+/// The input and output units of an ExactIn leg within a BentoBox route.
+#[derive(Clone, Copy)]
+pub enum Settlement {
+    Wallet,
+    Deposit,
+    ShareTransfer,
+    Withdraw,
+}
+
+pub fn quote_exact_in_leg(
+    pool: &xone_domain::Pool,
+    amount: &Amount,
+    zero_for_one: bool,
+    settlement: Settlement,
+) -> Result<crate::Swap> {
+    quote_pool_with_settlement(pool, amount, zero_for_one, false, settlement)
+}
+
+fn quote_pool_with_settlement(
+    pool: &xone_domain::Pool,
+    amount: &Amount,
+    zero_for_one: bool,
+    exact_out: bool,
+    settlement: Settlement,
+) -> Result<crate::Swap> {
     pool.validate()?;
     let source = pool
         .trident_constant_product
@@ -43,7 +71,7 @@ pub fn quote_pool(
     let quote = if exact_out {
         state.quote_asset_exact_out(vaults, amount, zero_for_one, timestamp)?
     } else {
-        state.quote_asset_exact_in(vaults, amount, zero_for_one, timestamp)?
+        state.quote_with_settlement(vaults, amount, zero_for_one, timestamp, settlement)?
     };
     let mut next_pool = pool.clone();
     let next = next_pool
@@ -166,10 +194,21 @@ impl State {
     /// Quotes a wallet deposit, pool swap, then withdrawal by shares.
     pub fn quote_asset_exact_in(
         &self,
+        vaults: [BentoToken; 2],
+        input: u128,
+        zero_for_one: bool,
+        timestamp: u64,
+    ) -> Result<AssetSwap> {
+        self.quote_with_settlement(vaults, input, zero_for_one, timestamp, Settlement::Wallet)
+    }
+
+    fn quote_with_settlement(
+        &self,
         mut vaults: [BentoToken; 2],
         input: u128,
         zero_for_one: bool,
         timestamp: u64,
+        settlement: Settlement,
     ) -> Result<AssetSwap> {
         for (vault, balance) in vaults.iter().zip(self.balances) {
             if vault.elastic == 0 || vault.base == 0 || balance > vault.base {
@@ -177,8 +216,17 @@ impl State {
             }
         }
         let from = usize::from(!zero_for_one);
-        let shares = self.quote_exact_in(vaults[from].deposit(input)?, zero_for_one, timestamp)?;
-        let output = vaults[1 - from].withdraw(shares.output)?;
+        let input_shares = match settlement {
+            Settlement::Wallet | Settlement::Deposit => vaults[from].deposit(input)?,
+            Settlement::ShareTransfer | Settlement::Withdraw => input,
+        };
+        let shares = self.quote_exact_in(input_shares, zero_for_one, timestamp)?;
+        let output = match settlement {
+            Settlement::Wallet | Settlement::Withdraw => {
+                vaults[1 - from].withdraw(shares.output)?
+            }
+            Settlement::Deposit | Settlement::ShareTransfer => shares.output,
+        };
         if output == 0 {
             return Err(err("INSUFFICIENT_OUTPUT"));
         }

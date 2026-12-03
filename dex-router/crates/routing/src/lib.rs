@@ -1032,6 +1032,24 @@ fn evaluate_path_in_place(
             native_second = Some(pair.second);
             pair.first.amount_out = Amount(pair.intermediate_gross.into());
             pair.first
+        } else if let Some(state) = &pool.trident_constant_product {
+            use xone_protocol_math::trident_constant_product::{quote_exact_in_leg, Settlement};
+            let shares_with = |neighbor: Option<&Edge>| {
+                neighbor.and_then(|edge| pools.get(&edge.pool_id)).is_some_and(|other| {
+                    other.chain_key == pool.chain_key && other.trident_constant_product.as_ref()
+                        .is_some_and(|other_state| other_state.bento_box == state.bento_box)
+                })
+            };
+            let settlement = match (
+                shares_with(hop.checked_sub(1).and_then(|previous| path.get(previous))),
+                shares_with(path.get(hop + 1)),
+            ) {
+                (false, false) => Settlement::Wallet,
+                (false, true) => Settlement::Deposit,
+                (true, true) => Settlement::ShareTransfer,
+                (true, false) => Settlement::Withdraw,
+            };
+            quote_exact_in_leg(pool, &amount, e.zero_for_one, settlement)?
         } else if pool.protocol == xone_domain::pancake_bsc_lm::PROFILE {
             xone_protocol_math::pancake_bsc_lm::quote_exact_in(pool, &amount, e.zero_for_one)?
         } else if pool.protocol == xone_domain::pancake_lm::PROFILE {
