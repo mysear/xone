@@ -111,6 +111,20 @@ mod transaction_version_tests {
                 .0,
             "HISTORY_TRANSACTION_INSTRUCTION"
         );
+        let mut invalid_inner = compact.clone();
+        let group = invalid_inner["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|tx| tx["meta"]["innerInstructions"].as_array_mut()?.first_mut())
+            .expect("the public block contains inner instructions");
+        group["index"] = json!(256);
+        assert_eq!(
+            block_transactions(&receipt.params[1], &invalid_inner)
+                .unwrap_err()
+                .0,
+            "HISTORY_TRANSACTION_INSTRUCTION"
+        );
         for (small, full) in compact_transactions.iter().zip(transactions) {
             assert_eq!(small["version"], full["version"]);
             assert_eq!(
@@ -338,23 +352,53 @@ fn transaction_account_counts(transaction: &Value) -> (usize, usize) {
 fn valid_transaction_instructions(transaction: &Value) -> bool {
     let message = &transaction["transaction"]["message"];
     let (static_accounts, accounts) = transaction_account_counts(transaction);
-    message["instructions"].as_array().is_some_and(|instructions| {
-        instructions.iter().all(|instruction| {
-            // The program must be a static key and cannot be the fee payer.
-            instruction["programIdIndex"]
-                .as_u64()
-                .is_some_and(|index| index > 0 && index < static_accounts as u64)
-                && instruction["accounts"].as_array().is_some_and(|indices| {
-                    indices.iter().all(|index| {
-                        index.as_u64().is_some_and(|index| index < accounts as u64)
-                    })
+    let Some(instructions) = message["instructions"].as_array() else {
+        return false;
+    };
+    if !instructions.iter().all(|instruction| {
+        valid_compiled_instruction(instruction, 1..static_accounts, accounts)
+    }) {
+        return false;
+    }
+    let inner = &transaction["meta"]["innerInstructions"];
+    // Older blocks can omit CPI recording.
+    inner.is_null() || inner.as_array().is_some_and(|groups| {
+        let mut previous = None;
+        groups.iter().all(|group| {
+            let Some(index) = group["index"].as_u64().filter(|index| {
+                *index < instructions.len() as u64 && previous.is_none_or(|last| *index > last)
+            }) else {
+                return false;
+            };
+            previous = Some(index);
+            group["instructions"].as_array().is_some_and(|rows| {
+                rows.iter().all(|instruction| {
+                    valid_compiled_instruction(instruction, 0..accounts, accounts)
+                        && (instruction["stackHeight"].is_null()
+                            || instruction["stackHeight"]
+                                .as_u64()
+                                .is_some_and(|height| (2..=u32::MAX as u64).contains(&height)))
                 })
-                && instruction["data"].as_str().is_some_and(|data| {
-                    data.bytes().all(|byte| {
-                        matches!(byte, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' |
-                            b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')
-                    })
-                })
+            })
+        })
+    })
+}
+
+fn valid_compiled_instruction(
+    instruction: &Value,
+    programs: std::ops::Range<usize>,
+    accounts: usize,
+) -> bool {
+    instruction["programIdIndex"].as_u64().is_some_and(|index| {
+        (programs.start as u64..programs.end as u64).contains(&index)
+    }) && instruction["accounts"].as_array().is_some_and(|indices| {
+        indices.iter().all(|index| {
+            index.as_u64().is_some_and(|index| index < accounts as u64)
+        })
+    }) && instruction["data"].as_str().is_some_and(|data| {
+        data.bytes().all(|byte| {
+            matches!(byte, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' |
+                b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')
         })
     })
 }
