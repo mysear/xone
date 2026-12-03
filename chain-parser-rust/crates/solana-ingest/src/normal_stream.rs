@@ -686,15 +686,19 @@ impl Parser {
                             .map_err(|_| err("STATE_LOCK_POISONED"))?;
                         let previous = store.previous();
                         if previous.as_ref().is_some_and(|r| {
-                            proof.manifest.parent.slot == r.block.number_or_slot
-                                && proof.manifest.parent.blockhash != r.block.hash
+                            let previous_slot = r.block.number_or_slot;
+                            let consecutive = snapshot.reference.block.number_or_slot
+                                .checked_sub(previous_slot) == Some(1);
+                            (consecutive && proof.manifest.parent.slot != previous_slot)
+                                || (proof.manifest.parent.slot == previous_slot
+                                    && proof.manifest.parent.blockhash != r.block.hash)
                         }) {
                             return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
                         }
                         if previous.as_ref().is_some_and(|r| {
                             r.block.number_or_slot > snapshot.reference.block.number_or_slot
                                 || (r.block.number_or_slot == snapshot.reference.block.number_or_slot
-                                    && r.block.hash != snapshot.reference.block.hash)
+                                    && r.block != snapshot.reference.block)
                         }) {
                             return Err(err("STREAM_FINALIZED_BANK_REGRESSION"));
                         }
