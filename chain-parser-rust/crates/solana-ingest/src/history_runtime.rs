@@ -2757,6 +2757,8 @@ struct LastHistoryTurn {
     archive_error: String,
     replay_parallel_pages: Option<u8>,
     last_replay_batch: Option<ReplayBatchStatus>,
+    completed_slots: u64,
+    last_completed_ms: Option<u64>,
 }
 
 struct HistoryWorker {
@@ -2777,6 +2779,8 @@ pub struct HistoryRuntimeStatus {
     pub available_process_pages: usize,
     pub replay_parallel_pages: u8,
     pub last_replay_batch: Option<ReplayBatchStatus>,
+    pub completed_slots: u64,
+    pub last_completed_ms: Option<u64>,
     pub shared_closing_head_reads: u64,
     pub rpc_read_timeout_ms: u64,
     pub closed: bool,
@@ -3027,6 +3031,8 @@ impl HistoryRuntime {
             available_process_pages: self.replay_page_slots.available_permits(),
             replay_parallel_pages: s.replay_parallel_pages.unwrap_or(worker.parallel_pages),
             last_replay_batch: s.last_replay_batch,
+            completed_slots: s.completed_slots,
+            last_completed_ms: s.last_completed_ms,
             shared_closing_head_reads: worker.shared_closing_head_reads.load(Ordering::Relaxed),
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
             closed: self.closed.load(Ordering::SeqCst),
@@ -3046,6 +3052,20 @@ impl HistoryRuntime {
         use std::fmt::Write;
 
         for (chain, queue) in &self.queues {
+            if let Ok(status) = self.workers[chain].status.lock() {
+                let _ = writeln!(
+                    output,
+                    "xone_history_completed_slots_total{{chain={chain:?}}} {}",
+                    status.completed_slots,
+                );
+                if let Some(completed_ms) = status.last_completed_ms {
+                    let _ = writeln!(
+                        output,
+                        "xone_history_last_completed_timestamp_seconds{{chain={chain:?}}} {}",
+                        completed_ms / 1000,
+                    );
+                }
+            }
             if let Ok(Some(backlog)) = queue.backlog() {
                 let _ = writeln!(
                     output,
@@ -4087,6 +4107,12 @@ impl HistoryRuntime {
         match result {
             Ok(page) => {
                 let committed = page.is_some();
+                if let Some(slots) = page.as_ref().and_then(HistoryArchiveCandidate::committed_slots) {
+                    if let Ok(mut status) = self.workers[&claim.dataset.chain_key].status.lock() {
+                        status.completed_slots = status.completed_slots.saturating_add(slots);
+                        status.last_completed_ms = Some(xone_observability::now_ms());
+                    }
+                }
                 if let Some((archive, page)) = archive.zip(page) {
                     // The ordinary scan can pick up any durable page beyond
                     // this turn's archive allowance.

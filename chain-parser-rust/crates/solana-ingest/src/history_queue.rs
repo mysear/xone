@@ -431,6 +431,12 @@ pub(crate) struct HistoryArchiveCandidate {
     committed: Option<CommittedArchiveEvidence>,
 }
 
+impl HistoryArchiveCandidate {
+    pub(crate) fn committed_slots(&self) -> Option<u64> {
+        self.committed.as_ref().map(|page| page.to - page.from + 1)
+    }
+}
+
 #[derive(Debug)]
 struct CommittedArchiveEvidence {
     dataset: HistoryDataset,
