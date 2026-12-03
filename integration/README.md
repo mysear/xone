@@ -394,3 +394,5 @@ Each oracle entry pins a reference artifact with `evidenceFile` and its byte-lev
 For quotes with up to 16 retained paths, Router includes `quality.retainedAllocationPaths`. The collector validates the path order digest and keeps the paths with the sample so the same candidate set can be fed into the independent oracle.
 
 `tools/acceptance/v2_small_quote_oracle.py` accepts a quote request, one joint sample, and an independently pinned Parser snapshot for standard Uniswap V2, SushiSwap V2, and Pancake V2 pools. It exhausts integer allocations over up to eight retained routes and 32 ordered atoms, including off-grid splits and ordered shared-pool depletion. Its output can be pinned as a raw oracle artifact for a later run at the same snapshot.
+
+Alternatively, a case can set `v2_oracle_snapshot` with `evidenceFile` and `evidenceSha256` for the independently pinned Parser snapshot. The collector runs the oracle when the unpriced quote matches that snapshot and the case has no matching precomputed evidence. Local oracle time is excluded from the measured request latency.

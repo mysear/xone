@@ -281,9 +281,16 @@ def oracle_gap(case, sample):
             if oracle["requestSha256"] == digest(case["request"])
             and oracle["snapshotRef"] == anchor and oracle["scopeSha256"] == sample["scopeSha256"]]
     require(len(hits) <= 1, "duplicate independent oracle evidence")
-    if not hits:
+    snapshot = case.get("v2OracleSnapshot")
+    if hits:
+        oracle = hits[0]
+    elif snapshot is not None and snapshot["reference"] == anchor and not sample["priced"]:
+        from v2_small_quote_oracle import prove
+
+        result = prove(case["request"], sample, snapshot)
+        oracle = {**result, "evidenceSha256": digest(result)}
+    else:
         return None
-    oracle = hits[0]
     scope = sample["scopeBinding"]["retainedAllocationScope"]
     require(len(oracle["retainedPaths"]) == scope["pathCount"]
             and retained_path_binding(oracle["retainedPaths"]) == scope["pathOrderSha256"],
@@ -310,10 +317,12 @@ def oracle_gap(case, sample):
 
 def sample_quote(base, token, case_id, case, rule, timeout, phase_start):
     started = time.monotonic()
+    finished = None
     sample = {"case": case_id, "verification": case["request"]["verification"],
               "chain": case["request"]["chainKey"], "requestSha256": digest(case["request"])}
     try:
         status, quote = fetch_quote(base, token, case["request"], timeout)
+        finished = time.monotonic()
         sample["status"] = status
         if status == 200:
             sample.update(quote_quality(case["request"], quote, rule, time.time_ns() // 1_000_000))
@@ -329,7 +338,8 @@ def sample_quote(base, token, case_id, case, rule, timeout, phase_start):
         sample.update(outcome="failure", error=type(error).__name__)
         if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str):
             sample["violation"] = error.args[0][:160]
-    finished = time.monotonic()
+    if finished is None:
+        finished = time.monotonic()
     sample["latencyMs"] = round((finished - started) * 1000, 3)
     sample["elapsedMs"] = round((finished - phase_start) * 1000, 3)
     return sample
@@ -519,6 +529,18 @@ def load_oracle_pins(plan, directory):
             require(isinstance(observation, dict), "invalid oracle evidence object")
             observations.append({**observation, "evidenceSha256": actual_hash})
         case["oracles"] = observations
+        pin = case.pop("v2_oracle_snapshot", None)
+        if pin is not None:
+            path = directory / pin["evidenceFile"]
+            with path.open("rb") as stream:
+                raw = stream.read(RESPONSE_BYTES + 1)
+            require(len(raw) <= min(RESPONSE_BYTES, remaining_bytes), "oracle snapshot exceeded the byte limit")
+            remaining_bytes -= len(raw)
+            require(hashlib.sha256(raw).hexdigest() == pin["evidenceSha256"], "oracle snapshot digest mismatch")
+            snapshot = json.loads(raw)
+            require(isinstance(snapshot, dict) and isinstance(snapshot.get("reference"), dict)
+                    and isinstance(snapshot.get("pools"), list), "invalid oracle snapshot")
+            case["v2OracleSnapshot"] = snapshot
 
 
 def observe_fault(process, pids, observed_identities, measured):
