@@ -2006,6 +2006,9 @@ impl HistoryQueue {
             block.transactions = serde_json::Value::Null;
         }
         let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         let limits = &self.registration.limits;
         let can_widen = matches!(
             origin,

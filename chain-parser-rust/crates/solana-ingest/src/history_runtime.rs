@@ -328,26 +328,23 @@ fn block_transactions_with_cancel<'a>(
         .map_or(Some(0), Value::as_u64)
         .filter(|n| *n <= MAX_HISTORY_TRANSACTION_VERSION)
         .ok_or_else(|| err("HISTORY_TRANSACTION_VERSION"))?;
-    if tx.len() > 4096
-        || tx.iter().any(|t| {
-            !t["meta"].is_object()
-                || !t["transaction"].is_object()
-                || t["meta"].get("err").is_none()
-                || t["meta"]["fee"].as_u64().is_none()
-                || !valid_transaction_message(&t["transaction"])
-        })
-    {
+    if tx.len() > 4096 {
         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
-    }
-    if tx
-        .iter()
-        .any(|t| !supported_transaction_version(t, advertised))
-    {
-        return Err(err("HISTORY_TRANSACTION_VERSION"));
     }
     for transaction in tx {
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
+        }
+        let meta = &transaction["meta"];
+        if !meta.is_object()
+            || meta.get("err").is_none()
+            || meta["fee"].as_u64().is_none()
+            || !valid_transaction_message(&transaction["transaction"])
+        {
+            return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
+        }
+        if !supported_transaction_version(transaction, advertised) {
+            return Err(err("HISTORY_TRANSACTION_VERSION"));
         }
         let (static_accounts, declared_accounts, actual_accounts) =
             transaction_account_layout(transaction)
@@ -363,12 +360,12 @@ fn block_transactions_with_cancel<'a>(
         if !valid_transaction_balances(transaction, actual_accounts) {
             return Err(err("HISTORY_TRANSACTION_BALANCES"));
         }
-    }
-    if tx.iter().any(|t| !valid_transaction_status(&t["meta"])) {
-        return Err(err("HISTORY_TRANSACTION_STATUS"));
-    }
-    if tx.iter().any(|t| !valid_execution_metadata(&t["meta"])) {
-        return Err(err("HISTORY_TRANSACTION_EXECUTION_METADATA"));
+        if !valid_transaction_status(meta) {
+            return Err(err("HISTORY_TRANSACTION_STATUS"));
+        }
+        if !valid_execution_metadata(meta) {
+            return Err(err("HISTORY_TRANSACTION_EXECUTION_METADATA"));
+        }
     }
     Ok(tx)
 }
