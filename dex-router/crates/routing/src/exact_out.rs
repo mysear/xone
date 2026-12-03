@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V24";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V25";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1272,7 +1272,7 @@ fn search_candidates_inner(
     if candidates.len() > remaining {
         exhausted = true;
         if split_parts > 1 && !cutoff_reached(fallback.as_ref()) {
-            crate::prioritize_split_capacity(
+            let capacity = crate::prioritize_split_capacity(
                 &mut candidates,
                 (
                     remaining,
@@ -1284,8 +1284,18 @@ fn search_candidates_inner(
                     fundable(candidate).then(|| (candidate.output_target(), &candidate.amount_in))
                 },
                 |candidate| &candidate.edges,
-                || execution.check_deadline(),
-            )?;
+                || {
+                    execution.check_deadline()?;
+                    if cutoff_reached(fallback.as_ref()) {
+                        return Err(err(crate::CAPACITY_REFINEMENT_CUTOFF));
+                    }
+                    Ok(())
+                },
+            );
+            match capacity {
+                Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
+                result => result?,
+            }
         }
     }
     candidates.truncate(remaining);

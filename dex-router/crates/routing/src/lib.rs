@@ -398,7 +398,8 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V17";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V18";
+const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
@@ -1688,7 +1689,7 @@ fn search_candidates_inner(
         if split_parts > 1
             && (fallback.is_none() || refinement.is_none_or(|limits| Instant::now() < limits.cutoff))
         {
-            prioritize_split_capacity(
+            let capacity = prioritize_split_capacity(
                 &mut found,
                 (
                     remaining,
@@ -1698,8 +1699,18 @@ fn search_candidates_inner(
                 None,
                 |candidate| Some((&candidate.0.amount_in, &candidate.0.amount_in)),
                 |candidate| &candidate.0.edges,
-                || execution.check_deadline(),
-            )?;
+                || {
+                    execution.check_deadline()?;
+                    if fallback.is_some() && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff) {
+                        return Err(err(CAPACITY_REFINEMENT_CUTOFF));
+                    }
+                    Ok(())
+                },
+            );
+            match capacity {
+                Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
+                result => result?,
+            }
         }
         found.truncate(remaining);
         if let Some((rank, path)) = fallback {
