@@ -78,6 +78,16 @@ pub(super) fn independent_paths<'a>(
             if !isolated_pool_accounting(pool) || !physical.insert(edge.pool_id.as_str()) {
                 return false;
             }
+            // A transfer through an ordinary pair can also update the BPT
+            // issuer's tracked wallets, even when no path swaps at the issuer.
+            if [&pool.token0, &pool.token1].into_iter().any(|token| {
+                by_id
+                    .get(token.as_str())
+                    .and_then(|issuer| issuer.multi_asset.as_ref())
+                    .is_some_and(|state| state.managed_v2.is_some())
+            }) {
+                return false;
+            }
         }
     }
     true
