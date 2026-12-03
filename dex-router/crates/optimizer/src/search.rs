@@ -189,6 +189,7 @@ fn greedy_capacity_seed<'a>(
     for (index, capacity, input, edges) in probes {
         if capacity.0.is_zero()
             || (proposal.is_empty() && capacity >= target)
+            || (proposal.len() + 1 == max_splits && capacity.0 < remaining)
             || edges.iter().any(|edge| used_pools.contains(edge.pool_id.as_str()))
         {
             continue;
@@ -233,6 +234,21 @@ fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
         |(index, path)| (index, &half, &half, path.as_slice()),
     )).next();
     assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
+}
+
+#[test]
+fn capacity_seed_keeps_the_last_slot_for_a_shard_that_can_finish() {
+    let paths = [vec![], vec![], vec![], vec![]];
+    let amounts: Vec<Amount> = ["4", "1", "2", "7"]
+        .into_iter()
+        .map(|amount| amount.parse().unwrap())
+        .collect();
+    let target: Amount = "10".parse().unwrap();
+    let probes = paths.iter().zip(&amounts).enumerate().map(|(index, (path, amount))| {
+        (index, amount, amount, path.as_slice())
+    });
+    let seed = capacity_seeds(&target, 2, None, false, probes).next();
+    assert_eq!(seed, Some(vec![(0, 4u32.into()), (3, 6u32.into())]));
 }
 
 pub(super) fn on_grid<'a>(
