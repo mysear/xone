@@ -392,29 +392,86 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V9";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V10";
 
-/// Keep price ordering when the leading probes have enough aggregate volume.
-/// Otherwise retain larger probes first so truncation leaves the allocator
-/// with as much observed capacity as the path limit permits.
+/// Keep price ordering when disjoint leading probes cover the target.
+/// Overlapping probes alone do not establish aggregate capacity.
 fn prioritize_split_capacity<T>(
     candidates: &mut [T],
     limit: usize,
     target: &Amount,
     capacity: impl Fn(&T) -> Option<&Amount>,
+    edges: impl Fn(&T) -> &[Edge],
 ) {
     if limit <= 1 || candidates.len() <= limit {
         return;
     }
-    let retained: num_bigint::BigUint = candidates[..limit]
-        .iter()
-        .filter_map(&capacity)
-        .map(|amount| &amount.0)
-        .sum();
-    if retained < target.0 {
-        // Stable sorting preserves the rate ordering for equal capacities.
-        candidates.sort_by(|a, b| capacity(b).cmp(&capacity(a)));
+    let disjoint_cover = |probes: &[T]| {
+        let mut pools = BTreeSet::new();
+        let mut total = num_bigint::BigUint::default();
+        let mut selected = BTreeSet::new();
+        for candidate in probes {
+            let Some(amount) = capacity(candidate) else {
+                continue;
+            };
+            let route = edges(candidate);
+            if route
+                .iter()
+                .any(|edge| pools.contains(edge.pool_id.as_str()))
+            {
+                continue;
+            }
+            pools.extend(route.iter().map(|edge| edge.pool_id.as_str()));
+            selected.insert(route.to_vec());
+            total += &amount.0;
+            if total >= target.0 {
+                return Some(selected);
+            }
+            if selected.len() == limit {
+                break;
+            }
+        }
+        None
+    };
+    if disjoint_cover(&candidates[..limit]).is_some() {
+        return;
     }
+    if let Some(cover) = disjoint_cover(candidates) {
+        candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+        return;
+    }
+    // Stable sorting preserves the rate ordering for equal capacities.
+    candidates.sort_by(|a, b| capacity(b).cmp(&capacity(a)));
+    if let Some(cover) = disjoint_cover(candidates) {
+        candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+    }
+}
+
+#[test]
+fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
+    let edge = |id: &str| Edge {
+        pool_id: id.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "buy".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let shard: Amount = "50".parse().unwrap();
+    let mut probes = [
+        (shard.clone(), vec![edge("shared"), edge("first")]),
+        (shard.clone(), vec![edge("shared"), edge("second")]),
+        (shard, vec![edge("independent")]),
+    ];
+    prioritize_split_capacity(
+        &mut probes,
+        2,
+        &"100".parse().unwrap(),
+        |probe| Some(&probe.0),
+        |probe| &probe.1,
+    );
+    assert_eq!(probes[0].1[1].pool_id, "first");
+    assert_eq!(probes[1].1[0].pool_id, "independent");
 }
 
 fn retain_unique_ranked_routes<T>(
@@ -1468,9 +1525,13 @@ fn search_candidates_inner(
             .max_by(|a, b| a.0.amount_out.cmp(&b.0.amount_out))
             .cloned();
         if fallback.is_none() && budget.split_parts > 1 {
-            prioritize_split_capacity(&mut found, budget.max_candidates, input, |candidate| {
-                Some(&candidate.0.amount_in)
-            });
+            prioritize_split_capacity(
+                &mut found,
+                budget.max_candidates,
+                input,
+                |candidate| Some(&candidate.0.amount_in),
+                |candidate| &candidate.0.edges,
+            );
         }
         found.truncate(budget.max_candidates);
         if let Some(path) = fallback {
