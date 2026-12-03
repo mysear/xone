@@ -561,6 +561,8 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         for estimate in estimates),
                 'historical-router-replay-timeout-binding')
     for estimate, request in zip(estimates, request_rows):
+        if 'quote_timeout_ms' in result:
+            require('routes' in estimate, 'historical-router-replay-route-path')
         if estimate['kind'] == 'EXACT_IN' and 'sellAmount' in request:
             require(estimate.get('sellAmount') == request['sellAmount']
                     and estimate.get('consumedIn') == request['sellAmount']
