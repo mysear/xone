@@ -697,7 +697,8 @@ slot, blockhash and quote replay arguments to repeat the comparison.
 the witness RPC and compares status, fees, compute units, instruction counts,
 and a digest of the transaction message and ordered instructions for every
 archived transaction. The digest includes the message version, recorded CPI
-stack heights, and ordered native and token balances before and after execution.
+stack heights, ordered native and token balances before and after execution,
+program logs, and optional return data.
 Token balances use raw integer amounts and decimals. The launch-chain batch
 enables this comparison for legacy and v0 transactions.
 

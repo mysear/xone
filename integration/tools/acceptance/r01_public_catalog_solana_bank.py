@@ -423,7 +423,7 @@ def archive_signature_params(slot, transaction_metadata=False):
 
 
 def rpc_transaction_projection_sha256(signed, meta, version):
-    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V3\0')
+    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V4\0')
     label = 'historical-bank-witness-transaction-projection'
 
     def integer(value):
@@ -532,6 +532,23 @@ def rpc_transaction_projection_sha256(signed, meta, version):
                     and raw.isascii() and raw.isdecimal() and str(int(raw)) == raw
                     and int(raw) < (1 << 64), label)
             framed(raw.encode('ascii'))
+    logs = meta.get('logMessages')
+    if logs is None:
+        logs = []
+    require(isinstance(logs, list) and all(isinstance(line, str) for line in logs), label)
+    integer(len(logs))
+    for line in logs:
+        framed(line.encode('utf-8'))
+    returned = meta.get('returnData')
+    checksum.update(bytes([returned is not None]))
+    if returned is not None:
+        require(isinstance(returned, dict) and isinstance(returned.get('programId'), str), label)
+        program = b58decode(returned['programId'])
+        data = returned.get('data')
+        require(len(program) == 32 and isinstance(data, list) and len(data) == 2
+                and isinstance(data[0], str) and data[1] == 'base64', label)
+        framed(program)
+        framed(base64.b64decode(data[0], validate=True))
     return checksum.hexdigest()
 
 

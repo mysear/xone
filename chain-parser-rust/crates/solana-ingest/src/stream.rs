@@ -2175,7 +2175,7 @@ pub(crate) fn transaction_projection_sha256(
     let message = fields(tx.bytes(2)?, limits)?;
     let status = fields(&update.meta, limits)?;
     let mut digest = Sha256::new();
-    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V3\0");
+    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V4\0");
     let version = if message.optional_bytes(7)?.is_some() {
         2u8
     } else {
@@ -2209,6 +2209,30 @@ pub(crate) fn transaction_projection_sha256(
         hash_projection_instructions(&mut digest, &group, 2, true, limits)?;
     }
     hash_projection_balances(&mut digest, &status, limits)?;
+    let log_count = status.repeated(6).count();
+    if status.boolean(11)? && log_count != 0 {
+        return Err(proto_error());
+    }
+    digest.update((log_count as u64).to_le_bytes());
+    for line in status.repeated(6) {
+        let line = line?;
+        std::str::from_utf8(line).map_err(|_| proto_error())?;
+        hash_projection_bytes(&mut digest, line);
+    }
+    let return_data = status.optional_bytes(14)?;
+    if status.boolean(15)? && return_data.is_some() {
+        return Err(proto_error());
+    }
+    digest.update([u8::from(return_data.is_some())]);
+    if let Some(data) = return_data {
+        let data = fields(data, limits)?;
+        let program = data.bytes(1)?;
+        if program.len() != 32 {
+            return Err(proto_error());
+        }
+        hash_projection_bytes(&mut digest, program);
+        hash_projection_bytes(&mut digest, data.optional_bytes(2)?.unwrap_or_default());
+    }
     Ok(hex::encode(digest.finalize()))
 }
 
