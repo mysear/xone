@@ -168,8 +168,22 @@ def witness_page(page, endpoint):
     listed = read('getBlocks', [page['from'], page['to'], {'commitment': 'finalized'}])
     produced = page['produced']
     require(listed == [entry['slot'] for entry in produced], 'live-history-witness-enumeration')
+    for previous, following in zip(produced, produced[1:]):
+        require((following['parent_slot'], following['parent_hash']) == (previous['slot'], previous['hash']),
+                'live-history-witness-parent-chain')
     receipts = {}
+    successor = None
     for receipt in page['raw']:
+        if receipt['method'] == 'getBlocksWithLimit':
+            params = [page['to'] + 1, 1, {'commitment': 'finalized'}]
+            require(successor is None and receipt['params'] == params, 'live-history-witness-successor-query')
+            archived = rpc_result(json.loads(base64.b64decode(receipt['response'], validate=True)))
+            require(isinstance(archived, list) and len(archived) == 1 and type(archived[0]) is int
+                    and page['to'] < archived[0] <= head['slot']
+                    and read('getBlocksWithLimit', params) == archived,
+                    'live-history-witness-successor-enumeration')
+            successor = archived[0]
+            continue
         if receipt['method'] != 'getBlock':
             continue
         slot, options = receipt['params']
@@ -195,6 +209,11 @@ def witness_page(page, endpoint):
         require(primary == signatures['signatures'] == witness['signatures']
                 and len(primary) == len(set(primary)), 'live-history-witness-signatures')
         evidence.append({'slot': slot, 'hash': entry['hash'], 'transactions': len(primary)})
+    if successor is not None and produced:
+        following = bound if successor == head['slot'] else read('getBlock', block_params(successor, 'none'))
+        last = produced[-1]
+        require((following['parentSlot'], following['previousBlockhash']) == (last['slot'], last['hash']),
+                'live-history-witness-successor-parent')
     return evidence
 
 
