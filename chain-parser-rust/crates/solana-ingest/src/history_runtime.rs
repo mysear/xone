@@ -2004,12 +2004,13 @@ impl PublicSource {
         to: u64,
         head_parent: u64,
         expected: Option<u64>,
-    ) -> Result<(Vec<RpcReceipt>, u64)> {
+    ) -> Result<(Vec<RpcReceipt>, (u64, String))> {
+        let anchored_parent = || (head_parent, c.head.parent_hash.clone());
         if head_parent <= to {
             if expected.is_some() {
                 return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
             }
-            return Ok((Vec::new(), head_parent));
+            return Ok((Vec::new(), anchored_parent()));
         }
         // A shortened page has an exact hint from its original listing.
         // A complete page can start with the adjacent slot, but only the
@@ -2021,7 +2022,7 @@ impl PublicSource {
             let (lookup, _) = self
                 .successor_lookup(to, c.head.slot, Some(candidate))
                 .await?;
-            return Ok((vec![lookup], head_parent));
+            return Ok((vec![lookup], anchored_parent()));
         }
         let ((lookup, slot), matched_header) = {
             let mut lookup = std::pin::pin!(self.successor_lookup(to, c.head.slot, expected));
@@ -2031,7 +2032,7 @@ impl PublicSource {
                 result = &mut candidate_read => (lookup.await?, Some(result)),
             };
             if found.1 == c.head.slot {
-                return Ok((vec![found.0], head_parent));
+                return Ok((vec![found.0], anchored_parent()));
             }
             let matched_header = if found.1 == candidate {
                 Some(match candidate_result {
@@ -2048,8 +2049,8 @@ impl PublicSource {
             Some(block) => block,
             None => self.header_receipt(slot).await?,
         };
-        let (_, parent, _) = header(slot, &value(&block)?, xone_observability::now_ms())?;
-        Ok((vec![lookup, block], parent))
+        let (_, parent, parent_hash) = header(slot, &value(&block)?, xone_observability::now_ms())?;
+        Ok((vec![lookup, block], (parent, parent_hash)))
     }
 
     async fn enumerate_range(&self, from: u64, to: u64) -> Result<RpcReceipt> {
@@ -2296,7 +2297,7 @@ impl PublicSource {
             let retained = &slots[..page.produced.len()];
             // The selected prefix determines the only successor that the
             // page must prove. An unread tail is outside that boundary.
-            let (mut enumeration, (mut successor, right_parent)) =
+            let (mut enumeration, (mut successor, (right_parent, right_parent_hash))) =
                 if let Some(&next) = slots.get(retained.len()) {
                     page.to = next - 1;
                     let evidence = tokio::try_join!(
@@ -2321,8 +2322,13 @@ impl PublicSource {
                         .ok_or_else(|| err("HISTORY_ENUMERATION_MISSING"))?;
                     (enumeration, successor)
                 };
-            if retained.is_empty() && right_parent >= c.from {
-                return Err(err("HISTORY_COVERAGE_UNKNOWN"));
+            match page.produced.last() {
+                Some(last) if last.slot == right_parent && last.hash == right_parent_hash => {}
+                None if right_parent < page.from => {}
+                _ if head_parent <= page.to => {
+                    return Err(err("HISTORY_ENUMERATION_HEAD_PARENT"));
+                }
+                _ => return Err(err("HISTORY_COVERAGE_UNKNOWN")),
             }
             page.skipped = skipped_ranges(c.from, page.to, retained);
             let closing = self.check_head(c, heads, HeadReadPhase::Closing).await?;
