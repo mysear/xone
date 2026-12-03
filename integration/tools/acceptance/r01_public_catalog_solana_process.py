@@ -43,8 +43,11 @@ FRESHNESS=315360000000
 MAX_HISTORY_PARALLEL_PAGES = 32
 BANK_DIRECTORY = BASE / 'solana-rebuild'
 SPECS={'cpmm':('cpmm-sourcebank-correct','raydium-cpmm-creator','raydium_cpmm'),
+       'cpmm-legacy':('cpmm-legacy-sourcebank','raydium-cpmm-legacy','raydium_cpmm'),
        'clmm':('clmm-sourcebank','raydium-clmm-rewards','raydium_clmm'),
        'orca':('orca-sourcebank','orca-whirlpools-rewards','orca_whirlpool')}
+DEFAULT_LABELS = ('cpmm', 'clmm', 'orca')
+CPMM_LABELS = ('cpmm', 'cpmm-legacy')
 
 @contextmanager
 def archived_live_bank_inputs():
@@ -73,7 +76,8 @@ def archived_live_bank_inputs():
         recapture = relative_base / 'solana-rebuild/recapture-2026-11-28'
         catalog = root / 'catalog.json'
         catalog.write_bytes(member_bytes(deployment, relative_base / 'recapture-2026-11-28.JK5g7GVQ/catalog.json'))
-        for folder, _, _ in SPECS.values():
+        for label in DEFAULT_LABELS:
+            folder, _, _ = SPECS[label]
             destination = root / folder / 'sourcebank.json'
             destination.parent.mkdir()
             destination.write_bytes(member_bytes(snapshots, recapture / folder / destination.name))
@@ -184,7 +188,7 @@ def tick_window_declaration(fixture):
         require(t['address'] in fixture.accounts and fixture.accounts[t['address']] is not None,'window-array-not-captured:'+t['address'])
         rows.append({'start':t['start'],'address':t['address'],'raw_account_sha256':digest(account_bytes(fixture.accounts[t['address']]))})
     selected=rows;span=None
-    if fixture.label!='cpmm':
+    if fixture.label not in CPMM_LABELS:
         span=(60 if fixture.label=='clmm' else 88)*pool['tick_spacing']
         require(span>0,'window-tick-spacing')
         require(all(t['start']%span==0 for t in rows),'window-array-alignment')
@@ -216,7 +220,7 @@ def observe_window_scope(fixture,baseline,quote=None):
     require(len(pools)==1 and pools[0]['pool_id']==declaration['pool'],'window-normal-pool-scope')
     expected=digest(json.dumps([declaration['pool']],separators=(',',':')).encode())
     scope=baseline['reference']['scope_hash'];require(scope==expected,'window-production-pool-scope-hash')
-    if fixture.label!='cpmm':
+    if fixture.label not in CPMM_LABELS:
         decoded=pools[0][SPECS[fixture.label][2]]['tick_arrays']
         actual=[{'start':t['start_tick_index'],'address':t['address']} for t in decoded]
         wanted=[{k:t[k] for k in ('start','address')} for t in declaration['declared_arrays']]
@@ -237,12 +241,16 @@ def pool_config(fixture):
     accounts=[p['pool'],p['vault_a'],p['vault_b'],p['config'],p['mint_a'],p['mint_b']]
     if label=='clmm':accounts.append(p['observation'])
     raw=account_bytes(fixture.accounts[p['pool']]);config=account_bytes(fixture.accounts[p['config']])
-    fee=int.from_bytes(config[12:20],'little') if label=='cpmm' else int.from_bytes(config[47:51],'little') if label=='clmm' else int.from_bytes(raw[45:47],'little')
+    if label == 'cpmm-legacy':
+        require(row['protocol'] == 'raydium-cpmm' and len(raw) == 637 and len(config) == 236
+                and not any(raw[389:]) and not any(config[108:]),
+                'legacy-cpmm-source-layout')
+    fee=int.from_bytes(config[12:20],'little') if label in CPMM_LABELS else int.from_bytes(config[47:51],'little') if label=='clmm' else int.from_bytes(raw[45:47],'little')
     token=fixture.token_identity()
     identity={'expected_programdata':row['upgrade']['programdata'],'expected_program_code_sha256':row['runtime']['sha256'],'expected_deployed_slot':row['upgrade']['slot'],'expected_token_program_code_sha256':token['payload_sha256']}
     if token['programdata'] is not None:
         identity['token_program_upgrade']={'programdata':token['programdata'],'deployed_slot':token['upgrade_slot']}
-    if label!='cpmm':
+    if label not in CPMM_LABELS:
         identity.update(tick_array_starts=tick_window_declaration(fixture)['declared_starts'],max_steps=8192)
     return {'id':p['pool'],'protocol':profile,'token0':p['mint_a'],'token1':p['mint_b'],'fee_numerator':fee,'fee_denominator':1000000,'program_id':row['address'],'accounts':accounts,key:identity}
 
@@ -456,7 +464,8 @@ def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-c
         result.update(last)
         if last.get('parser_baseline',{}).get('http_status')==200:
             result['window_scope_observation']=observe_window_scope(fixture,last['parser_baseline']['body'])
-        if quote_only:
+        if quote_only or label == 'cpmm-legacy':
+            result['quote_only'] = True
             result['address_free_quotes'] = address_free_quotes(router_url, token, fixture, native, catalog)
             result['address_free_exact_out_quotes'] = address_free_exact_out_quotes(router_url, token, fixture, catalog)
             result.update(normal_process_quote_observed=True, r01_pool_gross_verified=True)
@@ -1300,7 +1309,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                          if history_capacity_seconds is not None else None)
     outage_binaries = ({alias: capacity_binary(path) for alias, path in binaries.items()}
                        if offline_seconds else None)
-    labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else SPECS
+    labels = ('cpmm', cross_dex) if cross_dex in ('orca', 'clmm') else DEFAULT_LABELS
     fixtures = [FixedBankRPC(label, clmm_window='nearest-three', bank_directory=bank_directory,
                              catalog=catalog, reference_reader=reference_reader) for label in labels]
     pools = live_pool_configs(fixtures, endpoint, cross_dex=cross_dex, advanced_clmm=advanced_clmm)
@@ -1707,7 +1716,8 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
 def main():
     parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='command',required=True)
     prepare=subs.add_parser('prepare');prepare.add_argument('--output',type=Path,required=True)
-    run=subs.add_parser('run');run.add_argument('--output',type=Path,required=True);run.add_argument('--labels',nargs='+',choices=list(SPECS),default=list(SPECS));run.add_argument('--parser-bin',type=Path,default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust');run.add_argument('--router-bin',type=Path,default=ROOT/'dex-router/target/debug/dex-router');run.add_argument('--timeout',type=int,default=45)
+    prepare.add_argument('--labels', nargs='+', choices=tuple(SPECS), default=DEFAULT_LABELS)
+    run=subs.add_parser('run');run.add_argument('--output',type=Path,required=True);run.add_argument('--labels',nargs='+',choices=list(SPECS),default=DEFAULT_LABELS);run.add_argument('--parser-bin',type=Path,default=ROOT/'chain-parser-rust/target/debug/chain-parser-rust');run.add_argument('--router-bin',type=Path,default=ROOT/'dex-router/target/debug/dex-router');run.add_argument('--timeout',type=int,default=45)
     run.add_argument('--quote-only', action='store_true', help='verify address-free ExactIn and ExactOut against the native program in both directions')
     live = subs.add_parser('live-quote', help='verify the live three-pool Solana graph and address-free quotes')
     live.add_argument('--endpoint', default='https://api.mainnet-beta.solana.com')
@@ -1829,7 +1839,7 @@ def main():
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
     output=args.output.resolve();require(output.is_relative_to(ROOT/'integration/artifacts/local'),'process-output-cache-scope');output.mkdir(parents=True,exist_ok=True)
     if args.command=='prepare':
-        for label in SPECS:
+        for label in args.labels:
             fixture=FixedBankRPC(label,clmm_window=args.clmm_window,**bank_inputs);configs=make_configs(fixture,output/label,'http://127.0.0.1:19000',19001,19002,'r01-offline-process-fixture-local-token')
             (output/(label+'-inputs.json')).write_text(json.dumps({'tick_window':tick_window_declaration(fixture),'sourcebank':str(fixture.sourcebank),'fixed_slot':fixture.slot,'clock':fixture.clock,'block':fixture.block,'token_identity':fixture.token_identity(),'pool_config':pool_config(fixture),'normal_configs':configs},indent=2)+'\n')
         print('prepared fixed sourcebank configurations');return
@@ -1839,7 +1849,7 @@ def main():
         print(json.dumps({'case':label,'normal_quote_observed':r['normal_process_quote_observed'],'r01_pool_gross_verified':r['r01_pool_gross_verified'],'selected_plan_recipient_token_delta_verified':r['selected_plan_recipient_token_delta_verified'],'error':r.get('error')}),flush=True)
     summary={'schema_version':3,'clmm_window':args.clmm_window,'requested_labels':args.labels,'cases':[{k:r.get(k) for k in ['case','normal_process_quote_observed','r01_pool_gross_verified','selected_plan_recipient_token_delta_verified','production_router_instruction_execution_verified','error']} for r in results],'all_r01_pool_gross_verified':all(r['r01_pool_gross_verified'] for r in results),'all_selected_plan_recipient_token_deltas_verified':all(r['selected_plan_recipient_token_delta_verified'] for r in results),'after_chain_fees':{'quantity_basis':'after_chain_fees_unavailable','used_to_grant_R01_qualification':False},'production_router_solana_transaction_adapter_claimed':False,'historical_original_bank_verified':False,'source_rebuild_match_claimed':False}
     summary['same_normal_binary_freeze']=same_binary_freeze(results)
-    if args.quote_only:
+    if args.quote_only or all(label == 'cpmm-legacy' for label in args.labels):
         summary['quote_only'] = True
     if not summary['same_normal_binary_freeze']:summary.update(all_r01_pool_gross_verified=False,all_selected_plan_recipient_token_deltas_verified=False)
     (output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
