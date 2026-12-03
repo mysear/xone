@@ -262,29 +262,30 @@ func (a *Adapter) blockByNumber(ctx context.Context, tag string) (RawBlock, erro
 
 func (a *Adapter) plainBlock(ctx context.Context, tag string) (RawBlock, string, error) {
 	var b RawBlock
-	providerID, e := a.Client.CallWithProvider(ctx, "eth_getBlockByNumber", []any{tag, false}, &b)
-	if e == nil && (b.Hash == "" || b.ParentHash == "") {
-		e = errors.New("BLOCK_IDENTITY")
-	}
-	if e == nil {
+	providerID, e := rpc.CallValidated(ctx, a.Client, "eth_getBlockByNumber", []any{tag, false}, &b, func(candidate *RawBlock) error {
+		if candidate.Hash == "" || candidate.ParentHash == "" {
+			return errors.New("BLOCK_IDENTITY")
+		}
 		for _, p := range a.Chain.Pools {
 			if p.Protocol == domain.ManagedV2Protocol || p.Protocol == domain.ManagedV2ScheduledProtocol || p.Protocol == domain.ManagedV2BptProtocol || p.Protocol == domain.ManagedV2BreakerProtocol {
-				e = validateManagedV2Header(b)
+				if err := validateManagedV2Header(*candidate); err != nil {
+					return err
+				}
 				break
 			}
 			if p.Protocol == domain.V2CompleteProtocol {
-				e = validateV2CompleteHeader(b)
+				if err := validateV2CompleteHeader(*candidate); err != nil {
+					return err
+				}
 				break
 			}
 		}
-	}
-	if e == nil {
 		// Preserve absent/null transaction arrays for explicit layout rejection.
-		if b.Transactions != nil {
-			b = canonicalReceiptBlock(b)
+		if candidate.Transactions != nil {
+			*candidate = canonicalReceiptBlock(*candidate)
 		}
-		e = validateBlockTransactions(b)
-	}
+		return validateBlockTransactions(*candidate)
+	})
 	return b, providerID, e
 }
 func (a *Adapter) ReadState(ctx context.Context, tag string, complete bool) (domain.BlockRef, []domain.Pool, error) {

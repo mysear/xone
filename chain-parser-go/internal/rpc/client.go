@@ -56,7 +56,7 @@ type rpcResponse struct {
 	} `json:"error"`
 }
 
-func (c *Client) callURL(ctx context.Context, url, method string, params any, out any) error {
+func (c *Client) callURL(ctx context.Context, url, method string, params any, out any, validate func(any) error) error {
 	b, e := encodeRequest(method, params)
 	if e != nil {
 		return errors.New("RPC_REQUEST_ENCODING")
@@ -187,8 +187,17 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	if json.Unmarshal(response.Result, staged.Interface()) != nil {
 		return errors.New("RPC_RESULT_INVALID")
 	}
+	if validate != nil {
+		if err := validate(staged.Interface()); err != nil {
+			return err
+		}
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if validate != nil {
+		destination.Elem().Set(staged.Elem())
+		return nil
 	}
 	if json.Unmarshal(response.Result, out) != nil {
 		return errors.New("RPC_RESULT_INVALID")
@@ -225,6 +234,18 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 // CallWithProvider returns the endpoint ID that produced the result. Use this
 // ID in raw evidence ownership; IDs do not certify independent failure domains.
 func (c *Client) CallWithProvider(ctx context.Context, method string, params any, out any) (string, error) {
+	return c.callWithProvider(ctx, method, params, out, nil)
+}
+
+// CallValidated checks a decoded result before accepting a provider response.
+// The output is updated only after validation succeeds.
+func CallValidated[T any](ctx context.Context, c *Client, method string, params any, out *T, validate func(*T) error) (string, error) {
+	return c.callWithProvider(ctx, method, params, out, func(staged any) error {
+		return validate(staged.(*T))
+	})
+}
+
+func (c *Client) callWithProvider(ctx context.Context, method string, params any, out any, validate func(any) error) (string, error) {
 	ctx, cancel := callContext(ctx, c.HTTP.Timeout)
 	defer cancel()
 	if ctx.Err() != nil {
@@ -278,7 +299,7 @@ func (c *Client) CallWithProvider(ctx context.Context, method string, params any
 			}
 			attempts++
 			lastID = endpointID(url)
-			last = c.attempt(ctx, url, method, params, out)
+			last = c.attemptValidated(ctx, url, method, params, out, validate)
 			if last == nil {
 				if preferStatePeer {
 					c.mu.Lock()

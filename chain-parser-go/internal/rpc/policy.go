@@ -254,6 +254,10 @@ func (c *Client) Providers() []ProviderObservation {
 	return result
 }
 func (c *Client) attempt(ctx context.Context, url, method string, params, out any) error {
+	return c.attemptValidated(ctx, url, method, params, out, nil)
+}
+
+func (c *Client) attemptValidated(ctx context.Context, url, method string, params, out any, validate func(any) error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -282,7 +286,7 @@ func (c *Client) attempt(ctx context.Context, url, method string, params, out an
 		attemptCtx, cancel = context.WithTimeout(ctx, p.AttemptTimeout)
 		defer cancel()
 	}
-	err := c.callURL(attemptCtx, url, method, params, out)
+	err := c.callURL(attemptCtx, url, method, params, out, validate)
 	if p.AttemptTimeout > 0 && err == context.DeadlineExceeded && ctx.Err() == nil && attemptCtx.Err() == context.DeadlineExceeded {
 		err = ErrAttemptTimeout
 	}

@@ -144,3 +144,21 @@ func TestRPCBlockRequiresExplicitTransactionArray(t *testing.T) {
 		})
 	}
 }
+
+func TestPlainBlockRetriesInvalidTransactionLayout(t *testing.T) {
+	server := func(block string) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + block + `}`))
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	first := server(`{"number":"0x64","hash":"bad","parentHash":"parent","transactions":["dup","dup"]}`)
+	second := server(`{"number":"0x64","hash":"good","parentHash":"parent","transactions":[]}`)
+	client := rpc.New([]string{first.URL, second.URL}, time.Second, 1<<20)
+	adapter := Adapter{Client: client}
+	block, err := adapter.Block(context.Background(), "0x64")
+	if err != nil || block.Hash != "good" || block.Transactions == nil || len(block.Transactions) != 0 {
+		t.Fatalf("block = %+v, err = %v", block, err)
+	}
+}
