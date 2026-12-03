@@ -289,6 +289,23 @@ impl Parser {
             },
         )?;
         let recovered = wal.recovery_cursor();
+        let interrupted_rotation = path
+            .join("NATIVE_MANIFESTS")
+            .try_exists()
+            .map_err(|_| err("WAL_SEGMENT_READ"))?;
+        if interrupted_rotation || wal.len() >= cfg.max_wal_records as u64 {
+            let _actor = self.chain_actors[&chain.key].lock().await;
+            let proof = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?
+                .committed_wal()?;
+            if wal.len() != recovered.sequence || proof.cursor != recovered {
+                return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
+            }
+            drop(wal);
+            self.rotate_stream_wal(chain, cfg, &path, proof).await?;
+            return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
+        }
         let pending = wal.len().saturating_sub(recovered.sequence);
         let mut replay_records = 0;
         // No old receipt is admitted as LIVE. Without durable parent/manifest
@@ -727,44 +744,53 @@ impl Parser {
             .clear();
         if let Some(proof) = rotation {
             let _actor = self.chain_actors[&chain.key].lock().await;
-            let protected = self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?
-                .protected_wal_sessions()?;
-            let native_refs = self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?
-                .active_manifest_refs()?;
-            let completed_refs = native_refs.clone();
-            let native_directory = self.config.resolve(&cfg.manifest_directory);
-            let archive_path = path.clone();
-            let max_segments = cfg
-                .archive_retention
-                .as_ref()
-                .map_or(cfg.max_stream_slots, |a| a.max_segments);
-            let max_bytes = cfg
-                .archive_retention
-                .as_ref()
-                .map_or(cfg.max_wal_bytes as u64, |a| a.max_bytes);
-            tokio::task::spawn_blocking(move || {
-                crate::wal_segments::rotate(
-                    &archive_path,
-                    proof,
-                    &protected,
-                    max_segments,
-                    max_bytes,
-                    &native_directory,
-                    &native_refs,
-                )
-            })
-            .await
-            .map_err(|_| err("WAL_SEGMENT_WORKER"))??;
-            self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?
-                .release_manifest_refs(&completed_refs)?;
+            self.rotate_stream_wal(chain, cfg, &path, proof).await?;
         }
         result
+    }
+
+    // The caller holds the chain actor and has closed the WAL writer.
+    async fn rotate_stream_wal(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
+        path: &std::path::Path,
+        proof: crate::owner_scope::CommittedWal,
+    ) -> Result<()> {
+        let (protected, native_refs) = {
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            (store.protected_wal_sessions()?, store.active_manifest_refs()?)
+        };
+        let completed_refs = native_refs.clone();
+        let native_directory = self.config.resolve(&cfg.manifest_directory);
+        let archive_path = path.to_path_buf();
+        let max_segments = cfg
+            .archive_retention
+            .as_ref()
+            .map_or(cfg.max_stream_slots, |a| a.max_segments);
+        let max_bytes = cfg
+            .archive_retention
+            .as_ref()
+            .map_or(cfg.max_wal_bytes as u64, |a| a.max_bytes);
+        tokio::task::spawn_blocking(move || {
+            crate::wal_segments::rotate(
+                &archive_path,
+                proof,
+                &protected,
+                max_segments,
+                max_bytes,
+                &native_directory,
+                &native_refs,
+            )
+        })
+        .await
+        .map_err(|_| err("WAL_SEGMENT_WORKER"))??;
+        self.stores[&chain.key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .release_manifest_refs(&completed_refs)
     }
 }
 fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
