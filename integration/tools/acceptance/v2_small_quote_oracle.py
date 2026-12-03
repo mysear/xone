@@ -126,6 +126,8 @@ def prove(request, sample, snapshot, *, grid=False):
     exact_out = request["kind"] == "EXACT_OUT"
     total = atoms(request["buyAmount" if exact_out else "sellAmount"])
     max_input = atoms(request["maxSellAmount"]) if exact_out else None
+    require(exact_out or atoms(sample["inputAtoms"]) == total,
+            "raw ExactIn oracle requires a quote for the full input")
     splits = integer(retained["maxSplits"], 1, len(paths))
     require(total > 0 and (grid or splits == 1 or total <= 32), "oracle multi-route atomic amount limit exceeded")
     parts = integer(retained["gridParts"], 1, min(100, total))

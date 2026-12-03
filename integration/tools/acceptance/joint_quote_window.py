@@ -279,6 +279,15 @@ def quote_quality(request, quote, rule, observed_ms):
                 == scope["retainedAllocationScope"]["pathOrderSha256"]
                 and len(retained_paths) == scope["retainedAllocationScope"]["pathCount"],
                 "quote retained paths do not match the allocation scope")
+        if "retainedAllocationV2PoolStateSha256" in scope:
+            admitted = {canonical(path) for path in retained_paths}
+            selected = [canonical((route if exact_out else route["path"])["edges"]) for route in routes]
+            require(len(admitted) == len(retained_paths) and len(set(selected)) == len(selected)
+                    and all(path in admitted for path in selected)
+                    and len(selected) <= scope["retainedAllocationScope"]["maxSplits"],
+                    "selected V2 allocation violates the retained path scope")
+            if not exact_out:
+                require(spent == request_input, "selected V2 allocation does not consume the full input")
     return {"snapshotRef": reference, "quoteViewId": quote["quoteViewId"], "ageMs": max(0, age),
             "inputAtoms": str(spent), "outputAtoms": str(gross), "netAtoms": None if net is None else str(atoms(net)),
             "priced": priced, "executionFeeObjectiveAtoms": fee_objective,
