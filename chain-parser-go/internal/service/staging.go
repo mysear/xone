@@ -86,7 +86,8 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 		if s.rawMaintenance != nil {
 			windowReader = s.rawMaintenance.protectStagedReader(ch, base.Reference, reader)
 		}
-		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits,
+		_, bounded := source.Deadline()
+		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits, CommitPrefixOnStageFailure: bounded,
 			Fetch: func(source context.Context, height uint64, limit int64) (ingest.Fetched, error) {
 				block, pools, swaps, e := windowReader.ReadComplete(source, fmt.Sprintf("0x%x", height))
 				if e != nil {

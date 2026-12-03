@@ -223,6 +223,38 @@ func TestFutureFailureCancelsBlockedEarlierFetch(t *testing.T) {
 	}
 }
 
+func TestBoundedRunCommitsPrefixBeforeFutureStageFailure(t *testing.T) {
+	p, _ := fixture(t)
+	p.CommitPrefixOnStageFailure = true
+	failed := make(chan struct{})
+	cause := errors.New("later shard missing")
+	fetch := p.Fetch
+	p.Fetch = func(ctx context.Context, h uint64, limit int64) (Fetched, error) {
+		if h == 2 {
+			close(failed)
+			return Fetched{}, cause
+		}
+		select {
+		case <-failed:
+			return fetch(ctx, h, limit)
+		case <-ctx.Done():
+			return Fetched{}, ctx.Err()
+		}
+	}
+	p.Commit = func(_ context.Context, _ Cursor, block Block) error {
+		if block.Height != 1 {
+			t.Errorf("committed height %d beyond the valid prefix", block.Height)
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	cursor, err := p.Run(ctx, Cursor{Hash: "0"}, 3)
+	if cursor != (Cursor{Height: 1, Hash: "1"}) || !errors.Is(err, cause) {
+		t.Fatal(cursor, err)
+	}
+}
+
 func TestDecodeFailurePreservesPoolScope(t *testing.T) {
 	p, a := fixture(t)
 	p.Decode = func(context.Context, Fetched) ([]byte, error) {

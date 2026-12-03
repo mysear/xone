@@ -49,14 +49,17 @@ type Limits struct {
 // the returned cursor records only acknowledged commits, never an inferred tip.
 // Success covers only the requested interval, not readiness/trust of the chain.
 type Pipeline struct {
-	Chain    string
-	Limits   Limits
-	Archive  *Archive
-	Fetch    func(context.Context, uint64, int64) (Fetched, error)
-	Decode   func(context.Context, Fetched) ([]byte, error)
-	Validate func(context.Context, Fetched, []byte) error
-	Commit   func(context.Context, Cursor, Block) error
-	running  atomic.Bool
+	// CommitPrefixOnStageFailure lets a bounded run commit earlier heights
+	// before reporting an out-of-order staging failure.
+	CommitPrefixOnStageFailure bool
+	Chain                      string
+	Limits                     Limits
+	Archive                    *Archive
+	Fetch                      func(context.Context, uint64, int64) (Fetched, error)
+	Decode                     func(context.Context, Fetched) ([]byte, error)
+	Validate                   func(context.Context, Fetched, []byte) error
+	Commit                     func(context.Context, Cursor, Block) error
+	running                    atomic.Bool
 }
 
 // DecodeError lets an adapter preserve protocol/pool identity in the durable
@@ -251,19 +254,26 @@ func (p *Pipeline) run(ctx context.Context, cursor Cursor, target uint64, check 
 		schedule()
 	}
 	pending := make(map[uint64]staged, int(window))
+	scheduleLimit := target
 	for cursor.Height < target {
 		select {
 		case <-ctx.Done():
 			return cursor, ctx.Err()
 		case result := <-results:
 			if result.err != nil {
-				return cursor, fmt.Errorf("INGEST_STAGE_HEIGHT_%d: %w", result.height, result.err)
+				if !p.CommitPrefixOnStageFailure {
+					return cursor, fmt.Errorf("INGEST_STAGE_HEIGHT_%d: %w", result.height, result.err)
+				}
+				scheduleLimit = min(scheduleLimit, result.height-1)
 			}
 			pending[result.height] = result
 			for {
 				next, ok := pending[cursor.Height+1]
 				if !ok {
 					break
+				}
+				if next.err != nil {
+					return cursor, fmt.Errorf("INGEST_STAGE_HEIGHT_%d: %w", next.height, next.err)
 				}
 				if ctx.Err() != nil {
 					return cursor, ctx.Err()
@@ -287,7 +297,7 @@ func (p *Pipeline) run(ctx context.Context, cursor Cursor, target uint64, check 
 				}
 				cursor = Cursor{Height: next.block.Height, Hash: next.block.Hash}
 				delete(pending, next.height)
-				if scheduled < target {
+				if scheduled < scheduleLimit {
 					schedule()
 				}
 			}
