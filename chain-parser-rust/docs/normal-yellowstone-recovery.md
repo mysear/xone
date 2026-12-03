@@ -122,6 +122,9 @@ requests and one decoded page budget per admitted lease in a history
 duty-cycle turn. Configurations above
 three concurrent pages need a larger local byte quota to reach the limit.
 
+The replay page limit is shared across chains in the process. A chain
+reserves capacity before it leases ranges and releases it when the batch
+finishes. When there are more chains than slots, chains take turns.
 Each chain starts replay at its configured share of the page limit. If at
 least half the claims in a replay batch, and at least two pages, reach the
 source deadline or report HTTP rate limiting, the next replay limit is half

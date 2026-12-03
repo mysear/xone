@@ -2100,6 +2100,7 @@ pub struct HistoryRuntimeStatus {
 }
 pub struct HistoryRuntime {
     queues: BTreeMap<String, HistoryQueue>,
+    replay_page_slots: Semaphore,
     workers: BTreeMap<String, HistoryWorker>,
     sources: BTreeMap<String, Vec<HistorySource>>,
     http: reqwest::Client,
@@ -2247,7 +2248,7 @@ impl HistoryRuntime {
             sources.insert(chain.key.clone(), configured);
         }
         let chains = queues.len().max(1);
-        let page_budget = usize::from(h.solana_parallel_pages.unwrap_or(1)).max(chains);
+        let page_budget = usize::from(h.solana_parallel_pages.unwrap_or(1));
         let workers = queues
             .keys()
             .enumerate()
@@ -2257,7 +2258,7 @@ impl HistoryRuntime {
                     key.clone(),
                     HistoryWorker {
                         share: scheduler.share / chains as f64,
-                        parallel_pages: pages as u8,
+                        parallel_pages: pages.max(1) as u8,
                         status: Mutex::default(),
                         shared_closing_head_reads: AtomicU64::default(),
                         control: watch::channel(0).0,
@@ -2267,6 +2268,7 @@ impl HistoryRuntime {
             .collect();
         Ok(Arc::new(Self {
             queues,
+            replay_page_slots: Semaphore::new(page_budget),
             workers,
             sources,
             http,
@@ -2878,6 +2880,16 @@ impl HistoryRuntime {
         }
         let reader = queue.clone();
         let parallel_pages = window.limit;
+        // Reserve capacity before leasing ranges so contending chains do not
+        // consume lease time waiting for their share of the process budget.
+        let _slots = tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(false),
+            _ = changes.changed() => return Ok(false),
+            slots = self.replay_page_slots.acquire_many(u32::from(parallel_pages)) => {
+                slots.map_err(|_| err("HISTORY_WORKER_JOIN"))?
+            }
+        };
         let claims = HistoryTurnWork::elapsed(meter, async move {
             tokio::task::spawn_blocking(move || {
                 reader.claim_pages(xone_observability::now_ms(), parallel_pages)
