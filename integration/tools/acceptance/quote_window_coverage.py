@@ -8,7 +8,7 @@ from configuration import ROOT
 
 
 FIELDS = ('chain', 'height', 'blockhash', 'pool_id', 'protocol', 'quote_kind',
-          'zero_for_one', 'route_hops', 'report_location')
+          'zero_for_one', 'route_hops', 'report_location', 'route_protocols')
 MAX_REPORT_BYTES = 128 << 20
 QUOTE_DIRECTIONS = tuple((kind, direction) for kind in ('EXACT_IN', 'EXACT_OUT')
                          for direction in (True, False))
@@ -45,10 +45,11 @@ def observed_quote_coverage(report):
             block = snapshot['block']
             for route in value['routes']:
                 path = route['path'] if kind == 'EXACT_IN' else route
+                protocols = tuple(sorted({edge['protocol'] for edge in path['edges']}))
                 for edge in path['edges']:
                     coverage.add((block['chain_key'], block['number_or_slot'], block['hash'],
                                   edge['pool_id'], edge['protocol'], kind, edge['zero_for_one'],
-                                  len(path['edges']), '/'.join(location)))
+                                  len(path['edges']), '/'.join(location), protocols))
             return
         for name, item in value.items():
             visit(item, (*location, name))
@@ -75,6 +76,11 @@ def summarize(targets, observations):
             missing = [{'kind': kind, 'zero_for_one': direction}
                        for kind, direction in QUOTE_DIRECTIONS
                        if (kind, direction) not in observed]
+            multihop = {(row['quote_kind'], row['zero_for_one']) for row in rows_for_family
+                        if row['route_hops'] > 1}
+            missing_multihop = [{'kind': kind, 'zero_for_one': direction}
+                                for kind, direction in QUOTE_DIRECTIONS
+                                if (kind, direction) not in multihop]
             profiles = []
             for profile in sorted({row['protocol'] for row in rows_for_family}):
                 profile_rows = [row for row in rows_for_family if row['protocol'] == profile]
@@ -89,10 +95,13 @@ def summarize(targets, observations):
                     ],
                 })
             rows.append({'chain': chain, 'planned_protocol': family, 'profiles': profiles,
-                         'missing_directions': missing})
+                         'missing_directions': missing,
+                         'missing_multihop_directions': missing_multihop})
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'bidirectional_coverage_complete': bool(rows)
-            and all(not row['missing_directions'] for row in rows)}
+            and all(not row['missing_directions'] for row in rows),
+            'bidirectional_multihop_coverage_complete': bool(rows)
+            and all(not row['missing_multihop_directions'] for row in rows)}
 
 
 def main():
