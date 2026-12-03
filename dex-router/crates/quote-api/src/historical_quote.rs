@@ -162,15 +162,11 @@ pub fn replay_with_authority(
                 deadline_ms: block.timestamp_ms,
             });
         let estimate = parse_request(request, &chain.key)?;
-        let (budget, limits) = estimate.limits(&config.config.routing)?;
         let deadline = Instant::now() + Duration::from_millis(config.config.api.quote_timeout_ms);
         let mut value = crate::estimate::calculate(
             estimate,
             &view,
-            budget,
-            limits,
-            config.config.routing.max_pools_per_hop,
-            config.config.routing.max_touched_ticks,
+            &config.config.routing,
             &cancelled,
             deadline,
         )?;

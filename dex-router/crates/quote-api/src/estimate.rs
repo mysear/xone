@@ -71,10 +71,7 @@ impl Api {
         deadline: Instant,
     ) -> Result<Value> {
         self.check_view(&view)?;
-        let routing = &self.config.config.routing;
-        let (budget, limits) = request.limits(routing)?;
-        let traversal_limit = routing.max_touched_ticks;
-        let max_pools_per_hop = routing.max_pools_per_hop;
+        let routing = self.config.config.routing.clone();
         let permit = self
             .permits
             .clone()
@@ -86,16 +83,7 @@ impl Api {
         let policy = request.state_policy.take();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            calculate(
-                request,
-                &worker_view,
-                budget,
-                limits,
-                max_pools_per_hop,
-                traversal_limit,
-                &cancelled,
-                deadline,
-            )
+            calculate(request, &worker_view, &routing, &cancelled, deadline)
         });
         let mut response =
             tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
@@ -140,25 +128,23 @@ impl Estimate {
 pub(super) fn calculate(
     request: Estimate,
     view: &QuoteView,
-    budget: Budget,
-    limits: OptimizationLimits,
-    max_pools_per_hop: Option<usize>,
-    traversal_limit: Option<u64>,
+    routing: &xone_config::Routing,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<Value> {
+    let (budget, limits) = request.limits(routing)?;
     let run = || {
         calculate_inner(
             request,
             view,
             budget,
             limits,
-            max_pools_per_hop,
+            routing.max_pools_per_hop,
             cancelled,
             deadline,
         )
     };
-    if let Some(limit) = traversal_limit {
+    if let Some(limit) = routing.max_touched_ticks {
         let (result, usage) = xone_protocol_math::work_budget::with_traversal_budget(limit, run)?;
         let mut response = result?;
         super::publish_traversal_budget(&mut response["quality"], usage);
