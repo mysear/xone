@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V30";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V31";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1080,7 +1080,9 @@ fn search_candidates_inner(
                         {
                             // A valid quote can still exceed the order's funding cap.
                             // Keep looking for a smaller executable allocation.
-                            if resizable_probe.is_none() {
+                            if resizable_probe.as_ref().is_none_or(|old| {
+                                compare_input_rates(&partial, old).is_lt()
+                            }) {
                                 resizable_probe = Some(partial);
                             }
                             continue;
@@ -1104,11 +1106,11 @@ fn search_candidates_inner(
                                 evaluations += 1;
                                 if let Ok(quote) = probe_path(&next_edges, larger) {
                                     if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) {
-                                                        if proposed.as_ref().is_some_and(|smaller| {
-                                                            compare_input_rates(smaller, &quote).is_lt()
-                                                        }) {
-                                                            rate_probe = proposed.take();
-                                                        }
+                                        if proposed.as_ref().is_some_and(|smaller| {
+                                            compare_input_rates(smaller, &quote).is_lt()
+                                        }) {
+                                            rate_probe = proposed.take();
+                                        }
                                         proposed = Some(quote);
                                     }
                                 }
