@@ -1615,6 +1615,14 @@ fn search_candidates_inner(
                                     // for this allocation; every retry revalidates the pool.
                                     "CURVE_UINT256_OVERFLOW",
                                     "CURVE_NG_PACK128_OVERFLOW",
+                                    // A smaller shard can fit Orca's amount,
+                                    // vault, withholding, or traversal bounds.
+                                    "ORCA_U64_AMOUNT",
+                                    "ORCA_VAULT_OVERFLOW",
+                                    "ORCA_INSUFFICIENT_VAULT",
+                                    "TOKEN2022_WITHHELD_OVERFLOW",
+                                    "ORCA_STEP_BUDGET",
+                                    "ORCA_ADAPTIVE_SWAP_STEP_BUDGET",
                                     "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED",
                                     "ORCA_ADAPTIVE_PARTIAL_FILL_UNSUPPORTED",
                                     "ORCA_PARTIAL_FILL",
