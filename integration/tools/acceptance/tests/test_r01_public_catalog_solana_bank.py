@@ -58,6 +58,16 @@ class NativeArchiveWitnessTests(unittest.TestCase):
                                          'tokens': ['A', 'B'], 'edges': [
                                              {'pool_id': 'pool', 'protocol': 'raydium-cpmm',
                                               'to': 'B', 'zero_for_one': True}]}}])], **proof}
+        out_request = dict(rows[0], kind='EXACT_OUT', buyAmount='7', maxSellAmount='12')
+        del out_request['sellAmount']
+        rows.append(out_request)
+        out_route = dict(result['estimates'][0]['routes'][0]['path'], amount_in='10',
+                         amount_out='8', target_output='7', amounts=['10', '8'])
+        result['estimates'].append(dict(out_request, estimateOnly=True, requiredSellAmount='10',
+                                        minBuyAmount='7', grossBuyAmount='8', outputSurplus='1',
+                                        unusedInputBudget='2', quality={'quoteTimeoutMs': 1000},
+                                        routes=[out_route]))
+        result['request_sha256'] = bank.canonical_json_digest(rows)
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / 'requests.json'
             source.write_text(json.dumps(rows))
@@ -75,6 +85,10 @@ class NativeArchiveWitnessTests(unittest.TestCase):
                 with self.assertRaisesRegex(VerificationError, 'historical-router-replay-route-amounts'):
                     bank.replay_archived_quotes(*args)
                 result['estimates'][0]['routes'][0]['amount_out'] = '8'
+                out_route['amounts'][-1] = '7'
+                with self.assertRaisesRegex(VerificationError, 'historical-router-replay-hop-amounts'):
+                    bank.replay_archived_quotes(*args)
+                out_route['amounts'][-1] = '8'
                 result['request_sha256'] = '0' * 64
                 with self.assertRaisesRegex(VerificationError, 'historical-router-replay-binding'):
                     bank.replay_archived_quotes(*args)
