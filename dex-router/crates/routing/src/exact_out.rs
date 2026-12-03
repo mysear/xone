@@ -857,7 +857,11 @@ fn search_candidates(
                     probe_path(&next_edges, &probe)
                 };
                 if from == sell {
-                    if let Some(q) = &full {
+                    // Reserve a candidate slot only for a full order the caller
+                    // can fund. Its split-size probe can still compete below.
+                    if let Some(q) = full.as_ref().filter(|q| {
+                        refinement.is_none_or(|(_, max_input)| &q.amount_in <= max_input)
+                    }) {
                         if fallback
                             .as_ref()
                             .is_none_or(|best| compare_input_rates(q, best).is_lt())
