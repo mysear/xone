@@ -284,6 +284,7 @@ type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Curs
 struct ChainSync {
     lock: AsyncMutex<()>,
     applying_barrier: AtomicBool,
+    observed_revocation_seq: AtomicU64,
 }
 
 struct JournalBatchFence<'a>(&'a AtomicBool);
@@ -484,7 +485,9 @@ impl Api {
             return Err(err("STATE_TOO_OLD"));
         }
         if self.chain_sync.get(&v.reference.block.chain_key).is_some_and(|state| {
+            let floor = state.observed_revocation_seq.load(Ordering::Acquire);
             state.applying_barrier.load(Ordering::Acquire)
+                || (floor != 0 && v.reference.journal_seq <= floor)
         }) {
             return Err(err("CHAIN_NOT_READY"));
         }
@@ -1545,6 +1548,14 @@ impl Api {
         if snapshot.reference.block.chain_key != chain {
             return Err(err("STATE_SOURCE_WRONG_CHAIN"));
         }
+        let sync = self.chain_sync.get(chain).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        let check_checkpoint_floor = |reference: &xone_domain::SnapshotRef| {
+            let floor = sync.observed_revocation_seq.load(Ordering::Acquire);
+            if floor != 0 && reference.journal_seq <= floor {
+                return Err(err("REANCHOR_REQUIRED"));
+            }
+            Ok(())
+        };
         if snapshot.reference.block.timestamp_ms > now_ms() + 30000
             || now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
                 > self.config.config.startup.max_baseline_age_ms
@@ -1552,9 +1563,13 @@ impl Api {
             return Err(err("BASELINE_TOO_OLD"));
         }
         match self.replica.last_reference(chain)? {
-            None => self.replica.install_baseline(snapshot),
+            None => {
+                check_checkpoint_floor(&snapshot.reference)?;
+                self.replica.install_baseline(snapshot)
+            }
             Some(reference) => {
                 if snapshot.reference.online_generation > reference.online_generation {
+                    check_checkpoint_floor(&snapshot.reference)?;
                     return self.replica.install_baseline(snapshot);
                 }
                 if snapshot.reference.online_generation < reference.online_generation
@@ -1563,6 +1578,7 @@ impl Api {
                     return Err(err("STALE_BASELINE"));
                 }
                 if snapshot.reference.journal_seq == reference.journal_seq {
+                    check_checkpoint_floor(&snapshot.reference)?;
                     return self.replica.restore_owner_checkpoint(snapshot);
                 }
                 let records: Vec<Record> = serde_json::from_value(
@@ -1578,6 +1594,22 @@ impl Api {
                 if records.iter().any(|record| record.reference.block.chain_key != chain) {
                     self.replica.suspend(chain);
                     return Err(err("STATE_SOURCE_WRONG_CHAIN"));
+                }
+                if fence.is_some() {
+                    let owner = self.config.config.chains.iter().find(|item| item.key == chain)
+                        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+                    for barrier in records.iter().filter(|record| matches!(
+                        record.kind.as_str(), "REORG_BEGIN" | "ONLINE_SCOPE_REVOKED"
+                    )) {
+                        barrier.validate_payload()?;
+                        Snapshot {
+                            reference: barrier.reference.clone(),
+                            pools: barrier.pools.clone(),
+                            source: String::new(),
+                            history_gaps: Vec::new(),
+                        }.validate(&owner.owner_service, owner.assignment_version)?;
+                        sync.observed_revocation_seq.fetch_max(barrier.reference.journal_seq, Ordering::AcqRel);
+                    }
                 }
                 let target = snapshot.reference.journal_seq;
                 let mut checkpoint = Some(snapshot);
@@ -1604,6 +1636,7 @@ impl Api {
                         // a canonical reorg barrier is pending.
                         if e.0 == "REANCHOR_REQUIRED" && fence.is_none() {
                             if let Some(snapshot) = checkpoint {
+                                check_checkpoint_floor(&snapshot.reference)?;
                                 return self.replica.restore_owner_checkpoint(snapshot);
                             }
                         }
@@ -1620,6 +1653,10 @@ impl Api {
                         self.replica.suspend(chain);
                     }
                     return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                }
+                let floor = sync.observed_revocation_seq.load(Ordering::Acquire);
+                if self.replica.last_reference(chain)?.is_none_or(|view| view.journal_seq < floor) {
+                    return Err(err("REANCHOR_REQUIRED"));
                 }
                 Ok(())
             }
