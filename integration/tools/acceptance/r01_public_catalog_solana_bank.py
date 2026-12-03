@@ -631,7 +631,13 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                                 for edge, token in zip(edges, tokens[1:])),
                         'historical-router-replay-route-path')
                 used_pools = set()
+                previous_paired = False
                 for index, edge in enumerate(edges):
+                    paired = edge.get('orca_two_hop', False)
+                    require(type(paired) is bool
+                            and (not paired or (not previous_paired and index + 1 < len(edges))),
+                            'historical-router-replay-orca-two-hop')
+                    previous_paired = paired
                     pool_id = edge.get('pool_id')
                     pool = archived_pools.get(pool_id) if isinstance(pool_id, str) else None
                     require(pool is not None and edge.get('protocol') == pool['protocol'],
