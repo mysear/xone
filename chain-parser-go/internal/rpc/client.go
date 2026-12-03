@@ -317,9 +317,18 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 			if attempts >= max {
 				break
 			}
+			attemptErr := c.attemptValidated(ctx, url, method, params, out, validate)
+			if errors.Is(attemptErr, errProviderCooling) {
+				// Local deferral does not consume a network attempt.
+				disabled[url] = true
+				if last == nil {
+					last, lastID = attemptErr, endpointID(url)
+				}
+				continue
+			}
 			attempts++
 			lastID = endpointID(url)
-			last = c.attemptValidated(ctx, url, method, params, out, validate)
+			last = attemptErr
 			if last == nil {
 				if preferStatePeer {
 					c.mu.Lock()

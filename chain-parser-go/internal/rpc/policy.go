@@ -23,6 +23,8 @@ var ErrAttemptTimeout = errors.New("RPC_ATTEMPT_TIMEOUT")
 // ErrResponseLimit reports a response larger than the client's configured limit.
 var ErrResponseLimit = errors.New("RPC_RESPONSE_LIMIT")
 
+var errProviderCooling = errors.New("RPC_HTTP_RETRY_AFTER")
+
 // ErrProofBlockStateUnavailable identifies an explicit missing-state reply to eth_getProof.
 var ErrProofBlockStateUnavailable = errors.New("RPC_PROOF_BLOCK_STATE_UNAVAILABLE")
 
@@ -283,7 +285,7 @@ func (c *Client) attemptValidated(ctx context.Context, url, method string, param
 	}
 	s := c.state(url)
 	if s.budget.cooling(time.Now()) {
-		return &CallError{ProviderID: endpointID(url), Class: RateLimited, Code: "RPC_HTTP_RETRY_AFTER"}
+		return &CallError{ProviderID: endpointID(url), Class: BudgetExceeded, Code: errProviderCooling.Error(), Cause: errProviderCooling}
 	}
 	p := c.getPolicy()
 	if p.RequestsPerSecond > 0 {
