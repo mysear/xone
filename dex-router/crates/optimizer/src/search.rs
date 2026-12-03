@@ -4,7 +4,7 @@ use super::{
 };
 use crate::constant_product_bound::{self, Bound, Objective};
 use crate::cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer};
-use crate::reserve_curve_bound::Quantity;
+use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
 use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 use std::{
@@ -144,20 +144,42 @@ pub(super) fn on_grid<'a>(
 
 pub(super) fn off_grid_proposals<'a>(
     pools: &[Pool],
-    paths: impl Iterator<Item = &'a [Edge]> + Clone,
+    paths: impl Iterator<Item = &'a [Edge]>,
     total: &Amount,
     limits: OptimizationLimits,
     quantity: Quantity,
 ) -> Vec<Vec<(usize, BigUint)>> {
-    if total.0 <= BigUint::from(limits.parts)
-        || !(2..=MAX_SPLITS).contains(&paths.clone().count())
-        || !independent_paths(pools, paths.clone())
-    {
+    if total.0 <= BigUint::from(limits.parts) || limits.max_splits < 2 {
+        return Vec::new();
+    }
+    // A concentrated or shared-pool candidate must not disable off-grid
+    // proposals for the independent reserve paths in the same search result.
+    let mut used_pools = BTreeSet::new();
+    let selected = paths
+        .enumerate()
+        .filter(|(_, edges)| {
+            let mut physical = BTreeSet::new();
+            if edges.is_empty()
+                || !edges.iter().all(|edge| {
+                    matches!(edge.protocol.as_str(), "uniswap-v2" | "sushiswap-v2" | "pancake-v2")
+                        && !used_pools.contains(edge.pool_id.as_str())
+                        && physical.insert(edge.pool_id.as_str())
+                })
+            {
+                return false;
+            }
+            used_pools.extend(physical);
+            true
+        })
+        .take(MAX_CURVES)
+        .collect::<Vec<_>>();
+    let eligible_paths = || selected.iter().map(|(_, edges)| *edges);
+    if selected.len() < 2 || !independent_paths(pools, eligible_paths()) {
         return Vec::new();
     }
     constant_product_bound::reserve_split_proposals(
         pools,
-        paths,
+        eligible_paths(),
         total,
         quantity,
         limits.max_splits,
@@ -169,6 +191,12 @@ pub(super) fn off_grid_proposals<'a>(
             limits.parts,
             proposal.iter().map(|(_, amount)| amount),
         )
+    })
+    .map(|proposal| {
+        proposal
+            .into_iter()
+            .map(|(index, amount)| (selected[index].0, amount))
+            .collect()
     })
     .collect()
 }

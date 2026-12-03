@@ -3,7 +3,7 @@ use num_traits::{One, Zero};
 
 const SLOPE_PARTS: u32 = 1 << 20;
 const PRECISION_BITS: usize = 64;
-const MAX_CURVES: usize = 32;
+pub(super) const MAX_CURVES: usize = 32;
 
 /// A path's continuous output before integer rounding is A*x/(B+C*x).
 pub(super) struct Curve {
