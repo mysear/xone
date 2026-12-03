@@ -5,19 +5,38 @@ impl Api {
     pub(super) fn search_policy_hash(&self) -> Result<String> {
         search_policy_hash(&self.config)
     }
+
+    pub(super) fn search_policy_limits(&self) -> Value {
+        search_policy_limits(&self.config)
+    }
+}
+
+pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Value {
+    let config = &config.config;
+    json!({
+        "maxHops": config.routing.max_hops,
+        "maxSplits": config.routing.max_splits,
+        "maxCandidates": config.routing.max_candidates,
+        "maxExpansions": config.routing.max_expansions,
+        "maxPoolsPerHop": config.routing.max_pools_per_hop,
+        "maxAllocationEvaluations": config.routing.allocation_evaluation_limit(),
+        "maxTouchedTicks": config.routing.max_touched_ticks,
+        "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
+        "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
+        "splitParts": config.routing.split_parts,
+        "quoteTimeoutMs": config.api.quote_timeout_ms,
+        "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
+        "solanaCandidateCostMaxPlans": config.simulation.solana_candidate_cost_max_plans,
+    })
 }
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
-    // The economic hash binds routing, allocation and simulation limits.
-    // The request deadline is in API configuration and is bound here.
     hash(&json!({
-        "version": "quote-search-policy/6",
+        "version": "quote-search-policy/7",
         "economicPolicyHash": config.economic_hash,
-        "quoteTimeoutMs": config.config.api.quote_timeout_ms,
+        "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
         "exactOutStrategy": xone_routing::exact_out::SEARCH_STRATEGY,
-        "traversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
-        "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
     }))
 }
 

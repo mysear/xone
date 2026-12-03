@@ -544,6 +544,7 @@ impl Api {
             "scopeHash": view.reference.scope_hash, "quoteViewId": view.view_id, "graphVersion": view.graph_version,
             "engineVersion": ENGINE, "economicPolicyHash": self.config.economic_hash,
             "searchPolicyHash": search_policy_hash,
+            "searchPolicyLimits": self.search_policy_limits(),
             "configRelease": self.config.release, "buyAmount": plan.allocation.target_output,
             "grossBuyAmount": plan.allocation.gross_output(), "minBuyAmount": plan.min_buy_amount,
             "outputSurplus": Amount(&plan.allocation.gross_output().0 - &plan.allocation.target_output.0),

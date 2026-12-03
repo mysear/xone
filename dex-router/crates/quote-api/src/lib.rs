@@ -841,6 +841,7 @@ impl Api {
         response["quality"]["candidateSearch"] = candidate_search;
         response["quality"]["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         response["searchPolicyHash"] = json!(search_policy_hash);
+        response["searchPolicyLimits"] = self.search_policy_limits();
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         response["quality"]["allocationSearch"]["maxEvaluations"] =
             self.config.config.routing.allocation_evaluation_limit().into();
@@ -2499,28 +2500,13 @@ async fn quote_options(
             "pools": pools,
         }));
     }
-    let config = &api.config.config;
     Ok(Json(json!({
         "protocolCatalog": xone_protocol_math::capabilities::catalog(),
         "chains": chains,
         "engineVersion": "xone-router/0.1",
         "economicPolicyHash": api.config.economic_hash,
         "searchPolicyHash": api.search_policy_hash().map_err(failure)?,
-        "limits": {
-            "maxHops": config.routing.max_hops,
-            "maxSplits": config.routing.max_splits,
-            "maxCandidates": config.routing.max_candidates,
-            "maxExpansions": config.routing.max_expansions,
-            "maxPoolsPerHop": config.routing.max_pools_per_hop,
-            "maxAllocationEvaluations": config.routing.allocation_evaluation_limit(),
-            "maxTouchedTicks": config.routing.max_touched_ticks,
-            "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
-            "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
-            "splitParts": config.routing.split_parts,
-            "quoteTimeoutMs": config.api.quote_timeout_ms,
-            "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
-            "solanaCandidateCostMaxPlans": config.simulation.solana_candidate_cost_max_plans,
-        }
+        "limits": api.search_policy_limits()
     })))
 }
 

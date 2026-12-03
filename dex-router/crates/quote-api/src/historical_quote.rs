@@ -219,6 +219,7 @@ pub fn replay_with_authority(
         "catalog_identity":report.catalog_identity,"block":block,"scope_hash":view.reference.scope_hash,
         "request_sha256":request_hash,"routing_policy_hash":hash(&config.config.routing)?,
         "search_policy_hash":crate::state_policy::search_policy_hash(config)?,
+        "search_policy_limits":crate::state_policy::search_policy_limits(config),
         "quote_timeout_ms":config.config.api.quote_timeout_ms,"estimates":estimates});
     if authority.is_some() {
         report["offline_route_replays"] = json!(route_replays);
