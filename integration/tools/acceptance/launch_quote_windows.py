@@ -13,6 +13,7 @@ from configuration import ROOT
 from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
 from quote_window_coverage import MAX_REPORT_BYTES, missing_directions, observed_quote_coverage, summarize
+from r01_public_catalog_solana_bank import compare_live_archived_quotes
 from r02_public_factory_process import CASES
 
 
@@ -64,6 +65,9 @@ def window_coverage(report, chain):
         quotes = bank['quotes']
         if not quotes or any(quote['snapshotRef'] != reference for quote in quotes):
             raise ValueError('live quotes do not match the selected Bank snapshot')
+        comparison = compare_live_archived_quotes(bank, report['archived_wallet_free_quotes'])
+        if comparison != report['live_archived_comparison']:
+            raise ValueError('archived comparison does not bind the selected live quotes')
         rows = observed_quote_coverage({'quotes': quotes})
         if not rows:
             raise ValueError('missing coverage for the selected Bank snapshot')
