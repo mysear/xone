@@ -1423,18 +1423,27 @@ fn history_attempt_deadline(
     deadline: tokio::time::Instant,
     sources: &[&HistorySource],
 ) -> tokio::time::Instant {
-    // Reserve a share for endpoints that can recover before their turn.
-    // Longer cooldowns do not reduce the current endpoint's read time.
-    let first_slot_end = provider_deadline(deadline, sources.len());
-    let eligible = sources
-        .iter()
-        .filter(|source| {
-            source
-                .retry_deadline()
-                .is_none_or(|until| until <= first_slot_end)
-        })
-        .count();
-    provider_deadline(deadline, eligible.max(1))
+    let now = tokio::time::Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    let mut eligible = 0u32;
+    let mut cooling = Vec::new();
+    for source in sources {
+        match source.retry_deadline() {
+            Some(until) if until > now => cooling.push(until),
+            _ => eligible += 1,
+        }
+    }
+    cooling.sort_unstable();
+    for until in cooling {
+        // With an additional endpoint, its turn starts after the other
+        // endpoints have each used one share of the remaining time.
+        let start = deadline - remaining / (eligible + 1);
+        if until > start {
+            break;
+        }
+        eligible += 1;
+    }
+    provider_deadline(deadline, eligible.max(1) as usize)
 }
 
 #[test]
