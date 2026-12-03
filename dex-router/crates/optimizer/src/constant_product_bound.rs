@@ -240,7 +240,7 @@ impl<'a> SimplePaths<'a> {
                 .graph
                 .adjacency
                 .get(from)
-                .is_some_and(|edges| edges.len() > self.max_examined_edges - self.examined_edges)
+                .is_some_and(|edges| self.graph.incoming_edges(self.buy).len() < edges.len())
         {
             return self.visit_two_hops_from_target(from, tokens, prefix);
         }
@@ -1142,6 +1142,11 @@ mod tests {
             pool.token0 = "a".into();
             pool.token1 = format!("dead-end-token-{n}");
             pools.push(pool);
+            if n == 2 {
+                let indexed = scan(&pools, 2, 5, deadline).unwrap();
+                assert_eq!(indexed.bound.candidate_paths, 2);
+                assert_eq!(indexed.examined_edges, 4);
+            }
         }
         let indexed = scan(&pools, 2, 4, deadline).unwrap();
         assert_eq!(indexed.bound.candidate_paths, 2);

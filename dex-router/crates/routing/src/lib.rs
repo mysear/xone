@@ -175,11 +175,11 @@ impl Graph {
     }
 
     /// Incoming edges ordered by source token, then pool order.
-    pub fn incoming_edges(&self, to: &str) -> impl Iterator<Item = (&str, &Edge)> {
+    pub fn incoming_edges(&self, to: &str) -> impl ExactSizeIterator<Item = (&str, &Edge)> {
         self.incoming
             .get(to)
-            .into_iter()
-            .flat_map(|edges| edges.iter())
+            .map_or(&[][..], |edges| edges.as_slice())
+            .iter()
             .map(|(source, edge)| (source.as_str(), edge))
     }
     /// Validate a complete bank, then copy only adjacency buckets touched by
