@@ -833,6 +833,11 @@ struct RestoreAnchor {
     height: Option<u64>,
 }
 
+struct VerifiedHistoryHead {
+    parent: u64,
+    height: Option<u64>,
+}
+
 fn add_restore_anchor(
     anchors: &mut BTreeMap<u64, RestoreAnchor>,
     slot: u64,
@@ -1026,6 +1031,7 @@ pub(crate) fn validate_page(
         return Err(err("HISTORY_FACT_MISMATCH"));
     }
     validate_page_evidence_with_cancel(p, l, now, cancelled)
+        .map(|(left, right, bytes, _)| (left, right, bytes))
 }
 
 fn validate_page_evidence_with_cancel(
@@ -1033,7 +1039,7 @@ fn validate_page_evidence_with_cancel(
     l: &HistoryLimits,
     now: u64,
     cancelled: &impl Fn() -> bool,
-) -> Result<(HistoryEdge, HistoryEdge, usize)> {
+) -> Result<(HistoryEdge, HistoryEdge, usize, VerifiedHistoryHead)> {
     if p.verification != PAGE_VERIFICATION
         || p.historical_accounts_complete
         || p.genesis_hash != p.dataset.genesis_hash
@@ -1323,7 +1329,11 @@ fn validate_page_evidence_with_cancel(
             edge
         })
         .unwrap_or_else(|| right.clone());
-    Ok((left, right, transferred))
+    let head = VerifiedHistoryHead {
+        parent,
+        height: head_time_and_height.and_then(|facts| facts.1),
+    };
+    Ok((left, right, transferred, head))
 }
 pub(crate) fn skipped_ranges(from: u64, to: u64, produced: &[u64]) -> Vec<xone_domain::Gap> {
     let mut ranges = Vec::new();
@@ -3376,7 +3386,7 @@ impl HistoryRuntime {
                     {
                         return Err(err("HISTORY_ARCHIVE_IDENTITY"));
                     }
-                    let (left, right, _) = validate_page_evidence_with_cancel(
+                    let (left, right, _, verified_head) = validate_page_evidence_with_cancel(
                         &page,
                         &limits,
                         xone_observability::now_ms(),
@@ -3390,7 +3400,7 @@ impl HistoryRuntime {
                         }
                     })?;
                     Ok((
-                        page.head,
+                        (page.head, verified_head),
                         RestorePage {
                             receipt,
                             left,
@@ -3406,15 +3416,15 @@ impl HistoryRuntime {
             .map(verify)
             .buffer_unordered(RESTORE_PARALLEL_READS);
         tokio::pin!(verified);
-        while let Some((page_head, restored)) = verified.try_next().await? {
+        while let Some(((head, verified_head), restored)) = verified.try_next().await? {
             add_restore_anchor(
                 &mut anchors,
-                page_head.slot,
+                head.slot,
                 RestoreAnchor {
-                    hash: page_head.hash,
-                    parent: None,
-                    parent_hash: page_head.parent_hash,
-                    height: None,
+                    hash: head.hash,
+                    parent: Some(verified_head.parent),
+                    parent_hash: head.parent_hash,
+                    height: verified_head.height,
                 },
             )?;
             let (slot, block) = restored
@@ -3486,7 +3496,9 @@ impl HistoryRuntime {
                     if let Err(error) = result {
                         // A conflicting reply must reject the import even if a
                         // sibling request has already reported unavailability.
-                        if !source_read_unavailable(&error) && error.0 != RPC_RESPONSE_LIMIT {
+                        if !source_read_unavailable(&error)
+                            && !matches!(error.0.as_str(), RPC_RESPONSE_LIMIT | "HISTORY_RESPONSE_BUDGET")
+                        {
                             return Err(error);
                         }
                         if unavailable.as_ref().is_none_or(|prior| {
