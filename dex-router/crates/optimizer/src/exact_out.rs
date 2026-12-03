@@ -908,11 +908,14 @@ fn optimize_inner<'a>(
             let probes = || paths.iter().enumerate()
                 .filter(|(_, path)| &path.amount_in <= max_input)
                 .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
+            let oversized_probes = paths.iter().enumerate()
+                .filter(|(_, path)| &path.amount_in > max_input)
+                .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
             // First try a combination already inside the total input cap.
-            // Repricing the last, smaller shard may also make a larger
-            // probe combination fit, so retain the unconstrained seed as fallback.
+            // An oversized probe may still fill the last, smaller shard.
+            // Full replay enforces the input cap on the actual shard sizes.
             let seeds = capacity_seeds(output, splits, Some(max_input), probes())
-                .chain(capacity_seeds(output, splits, None, probes()));
+                .chain(capacity_seeds(output, splits, None, probes().chain(oversized_probes)));
             for seed in seeds {
                 if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
                     break;
