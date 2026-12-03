@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from configuration import ROOT
-from quote_window_coverage import observed_quote_coverage, summarize
+from quote_window_coverage import MAX_REPORT_BYTES, observed_quote_coverage, summarize
 
 
 EVM_CASES = (
@@ -59,8 +59,8 @@ def execute_window(name, command, directory, report_name, timeout):
         return outcome, []
     try:
         with report_path.open('rb') as artifact:
-            data = artifact.read((64 << 20) + 1)
-        if len(data) > (64 << 20):
+            data = artifact.read(MAX_REPORT_BYTES + 1)
+        if len(data) > MAX_REPORT_BYTES:
             raise ValueError('report size limit')
         rows = observed_quote_coverage(json.loads(data))
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -97,6 +97,7 @@ def main():
                '--source', str(args.solana_source.resolve()), '--witness-endpoint', args.solana_witness,
                '--router-replay', str(args.router_replay.resolve()), '--router-config', str(args.router_config.resolve()),
                '--quote-requests', str(args.solana_requests.resolve()), '--live-router', str(args.router.resolve()),
+               '--witness-transaction-metadata',
                '--output', str(directory / 'solana'), '--timeout', str(args.solana_capture_timeout)]
     outcome, rows = execute_window('solana', command, directory, 'evidence.json', args.case_timeout)
     outcomes.append(outcome)

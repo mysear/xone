@@ -416,12 +416,14 @@ def verify_saved_execution(manifest,evidence,*,catalog=CATALOG):
     return {'verified':True,'authority':'fresh-offline-native-execution','controlled_net_recipient_verified':True,'historical_original_bank_verified':False,'evidence_sha256':digest(json.dumps(evidence,sort_keys=True,separators=(',',':')).encode())}
 
 
-def archive_signature_params(slot):
-    return [slot, {'encoding': 'json', 'transactionDetails': 'signatures', 'rewards': False,
+def archive_signature_params(slot, transaction_metadata=False):
+    details = 'full' if transaction_metadata else 'signatures'
+    return [slot, {'encoding': 'json', 'transactionDetails': details, 'rewards': False,
                    'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
 
 
-def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis_record, block_record):
+def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis_record, block_record,
+                                 *, transaction_metadata=False):
     require(report.get('scope') == 'offline-native-wal-segment' and report.get('evidence_only') is True
             and report.get('checksum') == checksum and report.get('chain') == chain, 'historical-bank-owner-segment')
     evidence = report['bank_evidence']
@@ -432,7 +434,7 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
     require((ref['chain_key'], ref['number_or_slot'], ref['hash']) == (chain, slot, blockhash)
             and selected['bank']['slot'] == slot and selected['pools'] and selected['accounts'], 'historical-bank-scope')
     for record, method, expected in [(genesis_record, 'getGenesisHash', []),
-                                     (block_record, 'getBlock', archive_signature_params(slot))]:
+                                     (block_record, 'getBlock', archive_signature_params(slot, transaction_metadata))]:
         verify_rpc_record(record)
         require(record['method'] == method and record['params'] == expected and record['http_status'] == 200
                 and record['response'].get('id') == 1 and record['response'].get('jsonrpc') == '2.0'
@@ -445,13 +447,39 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             and witness['blockTime'] == ref['timestamp_ms'] // 1000, 'historical-bank-witness-header')
     transactions = selected['transactions']
     signatures = [transaction['signature'] for transaction in transactions]
+    if transaction_metadata:
+        witness_transactions = witness.get('transactions')
+        require(isinstance(witness_transactions, list) and len(witness_transactions) == len(transactions),
+                'historical-bank-witness-transaction-count')
+        witness_signatures = []
+        for archived, observed in zip(transactions, witness_transactions):
+            require(isinstance(observed, dict), 'historical-bank-witness-transaction-metadata')
+            signed = observed.get('transaction')
+            meta = observed.get('meta')
+            require(isinstance(signed, dict) and isinstance(signed.get('signatures'), list)
+                    and signed['signatures'] and isinstance(meta, dict) and 'err' in meta,
+                    'historical-bank-witness-transaction-metadata')
+            units = meta.get('computeUnitsConsumed')
+            require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)
+                    and type(meta.get('fee')) is int and meta['fee'] >= 0
+                    and type(archived.get('fee_lamports')) is int
+                    and meta['fee'] == archived['fee_lamports']
+                    and 'compute_units_consumed' in archived
+                    and (units is None or type(units) is int and units >= 0)
+                    and type(units) is type(archived['compute_units_consumed'])
+                    and units == archived['compute_units_consumed'],
+                    'historical-bank-witness-transaction-metadata')
+            witness_signatures.append(signed['signatures'][0])
+    else:
+        witness_signatures = witness.get('signatures')
     require([transaction['index'] for transaction in transactions] == list(range(len(transactions)))
-            and witness['signatures'] == signatures and len(signatures) == len(set(signatures)), 'historical-bank-witness-transactions')
+            and witness_signatures == signatures and len(signatures) == len(set(signatures)), 'historical-bank-witness-transactions')
     return {'verified': True, 'scope': 'OWNER_ARCHIVED_BANK_WITH_FINALIZED_RPC_TRANSACTION_WITNESS',
             'bank_evidence_sha256': report['bank_evidence_sha256'], 'archive_checksum': checksum,
             'chain': chain, 'slot': slot, 'blockhash': blockhash, 'scope_hash': selected['scope_hash'],
             'pools': len(selected['pools']), 'scoped_accounts': len(selected['accounts']),
-            'ordered_primary_signatures': len(signatures), 'evidence_only': True}
+            'ordered_primary_signatures': len(signatures),
+            'transaction_metadata_verified': transaction_metadata, 'evidence_only': True}
 
 
 def read_replay_json(command, stage, maximum, timeout_seconds=45):
@@ -503,13 +531,15 @@ def archived_quote_requests(path):
     return requests
 
 
-def verify_native_archive(auditor, config, segment, checksum, chain, slot, blockhash, witness_endpoint):
+def verify_native_archive(auditor, config, segment, checksum, chain, slot, blockhash, witness_endpoint,
+                          *, transaction_metadata=False):
     command = [str(auditor.resolve()), '--verify-segment', '--config', str(config), '--chain', chain,
                '--segment', str(segment), '--checksum', checksum, '--bank', str(slot), '--blockhash', blockhash]
     report = read_replay_json(command, 'historical-bank-auditor', 32 << 20)
     genesis = rpc_read(witness_endpoint, 'getGenesisHash', [], timeout=15)
-    block = rpc_read(witness_endpoint, 'getBlock', archive_signature_params(slot), timeout=20)
-    proof = verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis, block)
+    block = rpc_read(witness_endpoint, 'getBlock', archive_signature_params(slot, transaction_metadata), timeout=20)
+    proof = verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis, block,
+                                         transaction_metadata=transaction_metadata)
     witness_fingerprint = digest(witness_endpoint.encode())
     for record in (genesis, block):
         record.pop('endpoint')
@@ -1317,7 +1347,7 @@ def attach_live_archived_comparison(result, binary, config, requests, live_quote
 
 
 def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
-                           requests, directory, timeout, live_router=None):
+                           requests, directory, timeout, live_router=None, *, transaction_metadata=False):
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
     for executable in (parser, auditor, binary, *([live_router] if live_router is not None else [])):
         require(executable.is_file() and os.access(executable, os.X_OK), 'native-capture-binary')
@@ -1362,13 +1392,14 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     capture = {'segment': str(segment.relative_to(directory)), 'chain': chain, 'slot': slot,
                'blockhash': blockhash, 'archive_checksum': receipt['checksum'],
                'terminal_slot': commit['bank']['slot'], 'terminal_blockhash': commit['blockhash'],
+               'witness_transaction_metadata': transaction_metadata,
                'source_fingerprint': digest(source['endpoint'].encode()),
                'request_sha256': canonical_json_digest(request_rows),
                'duration_ms': round((time.monotonic() - started) * 1000)}
     # Keep the seal pin even if an RPC witness or the native transaction fails.
     (directory / 'capture.json').write_text(json.dumps(capture, indent=2) + '\n', encoding='utf-8')
     result = verify_native_archive(auditor, config, segment, receipt['checksum'], chain,
-                                   slot, blockhash, witness_endpoint)
+                                   slot, blockhash, witness_endpoint, transaction_metadata=transaction_metadata)
     if observations is not None:
         attach_live_archived_comparison(result, binary, live_config, request_file, observation_path)
     attach_quote_replays(result, binary, router_config, request_file, native_route=True)
@@ -1376,7 +1407,7 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
             'native-capture-request-binding')
     result['capture'] = capture
     staging = directory / 'evidence.tmp'
-    staging.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    staging.write_text(json.dumps(result, separators=(',', ':')) + '\n', encoding='utf-8')
     staging.replace(directory / 'evidence.json')
     return result['verification']
 
@@ -1392,6 +1423,7 @@ def main():
     for flag in ('checksum', 'chain', 'blockhash', 'witness-endpoint'):
         archive.add_argument(f'--{flag}', required=True)
     archive.add_argument('--slot', type=int, required=True)
+    archive.add_argument('--witness-transaction-metadata', action='store_true')
     for flag in ('router-replay', 'router-config', 'quote-requests'):
         archive.add_argument(f'--{flag}', type=Path)
     archive.add_argument('--live-quotes', type=Path, help='previously captured live-router-quotes.json')
@@ -1408,6 +1440,7 @@ def main():
     window.add_argument('--witness-endpoint', required=True)
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for a sealed segment')
     window.add_argument('--live-router', type=Path, help='also verify normal Router quotes at two published banks')
+    window.add_argument('--witness-transaction-metadata', action='store_true')
     for command in (cap, run, verify):
         command.add_argument('--catalog', type=Path, default=CATALOG,
                              help='trusted catalog with the pinned deployment identity')
@@ -1415,7 +1448,8 @@ def main():
     if args.command == 'capture-native-archive':
         result = capture_native_archive(args.parser, args.auditor, args.source, args.witness_endpoint,
                                         args.router_replay, args.router_config, args.quote_requests,
-                                        args.output, args.timeout, args.live_router)
+                                        args.output, args.timeout, args.live_router,
+                                        transaction_metadata=args.witness_transaction_metadata)
         print(json.dumps(result, indent=2))
         return
     if args.command == 'verify-native-archive':
@@ -1426,7 +1460,8 @@ def main():
                 args.live_quotes and args.live_router_config and all(replay_args)):
             archive.error('--live-quotes and --live-router-config require the router replay arguments')
         result = verify_native_archive(args.auditor, args.config, args.segment, args.checksum, args.chain,
-                                       args.slot, args.blockhash, args.witness_endpoint)
+                                       args.slot, args.blockhash, args.witness_endpoint,
+                                       transaction_metadata=args.witness_transaction_metadata)
         if args.live_quotes:
             attach_live_archived_comparison(result, args.router_replay, args.live_router_config,
                                             args.quote_requests, args.live_quotes)

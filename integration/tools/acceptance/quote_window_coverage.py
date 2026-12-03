@@ -9,6 +9,7 @@ from configuration import ROOT
 
 FIELDS = ('chain', 'height', 'blockhash', 'pool_id', 'protocol', 'quote_kind',
           'zero_for_one', 'route_hops', 'report_location')
+MAX_REPORT_BYTES = 128 << 20
 PROFILE_FAMILIES = {
     'Uniswap V2': {'uniswap-v2', 'uniswap-v2-complete'},
     'Uniswap V3': {'uniswap-v3'},
@@ -93,8 +94,8 @@ def main():
     observations = []
     for path in args.reports:
         with path.open('rb') as report:
-            raw = report.read((64 << 20) + 1)
-        if len(raw) > (64 << 20):
+            raw = report.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
             parser.error(f'report exceeds size limit: {path}')
         observations.extend(observed_quote_coverage(json.loads(raw)))
     print(json.dumps(summarize(targets, observations), indent=2))
