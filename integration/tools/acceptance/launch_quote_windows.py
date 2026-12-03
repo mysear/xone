@@ -51,16 +51,25 @@ def run_case(command, log_path, timeout):
 
 
 def window_coverage(report, chain):
-    block = None
     if chain.startswith('solana:'):
         block = report['owner_replay']['bank_evidence']['selected']['block']
         if block['chain_key'] != chain:
             raise ValueError('archived Bank chain does not match the window')
-        banks = [bank for bank in report['live_router_quotes']
+        banks = [(index, bank) for index, bank in enumerate(report['live_router_quotes'])
                  if bank['snapshot_ref']['block'] == block]
         if len(banks) != 1:
             raise ValueError('expected one live quote bank matching the archived Bank')
-        report = {'live_router_quotes': report['live_router_quotes']}
+        index, bank = banks[0]
+        reference = bank['snapshot_ref']
+        quotes = bank['quotes']
+        if not quotes or any(quote['snapshotRef'] != reference for quote in quotes):
+            raise ValueError('live quotes do not match the selected Bank snapshot')
+        rows = observed_quote_coverage({'quotes': quotes})
+        if not rows:
+            raise ValueError('missing coverage for the selected Bank snapshot')
+        for row in rows:
+            row['report_location'] = f"live_router_quotes/{index}/{row['report_location']}"
+        return rows
     elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:
         if 'consecutive_windows' in report:
             windows = report['consecutive_windows']
@@ -88,9 +97,6 @@ def window_coverage(report, chain):
             raise ValueError('pinned quotes do not match the verified pool')
         return rows
     rows = observed_quote_coverage(report)
-    if block is not None:
-        rows = [row for row in rows if
-                (row['height'], row['blockhash']) == (block['number_or_slot'], block['hash'])]
     if not rows or any(row['chain'] != chain for row in rows):
         raise ValueError('missing quote coverage or quote chain does not match the window')
     return rows
