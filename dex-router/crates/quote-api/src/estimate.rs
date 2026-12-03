@@ -101,6 +101,9 @@ impl Api {
         self.check_view(&view)?;
         self.apply_state_policy(&view, policy.as_ref(), deadline, &mut response)
             .await?;
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
         Ok(response)
     }
 }
