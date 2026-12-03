@@ -450,7 +450,12 @@ func (q *HistoryQueue) Enqueue(ctx context.Context, gaps []domain.Gap) error {
 	if e = q.bind(&d, d.DatasetID, b); e != nil {
 		return e
 	}
-	if e = q.addGaps(ctx, &d, gaps, nil); e != nil {
+	var anchor *domain.SnapshotRef
+	if q.store.durable.Block.ChainKey == q.options.Chain {
+		current := q.store.durable
+		anchor = &current
+	}
+	if e = q.addGaps(ctx, &d, gaps, anchor); e != nil {
 		return e
 	}
 	return q.save(ctx, d, b)
@@ -696,11 +701,13 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	if j.LastHash != "" && block.ParentHash != j.LastHash {
 		return errors.New("HISTORY_PARENT_DISCONTINUITY")
 	}
-	if j.Baseline.Number > 0 && c.Height == j.Baseline.Number-1 && block.Hash != j.Baseline.ParentHash || j.Baseline.ChainKey != "" && c.Height == j.Baseline.Number && block != j.Baseline {
-		return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+	if e = checkHistoryAnchor(block, j.Baseline); e != nil {
+		return e
 	}
-	if j.Baseline.Number > 0 && c.Height == j.Baseline.Number-1 && block.TimestampMS > j.Baseline.TimestampMS {
-		return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+	if current := q.store.durable.Block; current != j.Baseline {
+		if e = checkHistoryAnchor(block, current); e != nil {
+			return e
+		}
 	}
 	if e = q.checkNeighbors(d, block); e != nil {
 		return e
@@ -939,6 +946,32 @@ func (q *HistoryQueue) RawReceipt(ctx context.Context, group string) (HistoryRaw
 		return HistoryRawReceipt{}, e
 	}
 	return q.rawReceiptLocked(group)
+}
+
+func checkHistoryAnchor(block, anchor domain.BlockRef) error {
+	if anchor.ChainKey == "" {
+		return nil
+	}
+	if block.Number == anchor.Number && block != anchor {
+		return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+	}
+	if anchor.Number > 0 && block.Number == anchor.Number-1 {
+		if block.Hash != anchor.ParentHash {
+			return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+		}
+		if block.TimestampMS > anchor.TimestampMS {
+			return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+		}
+	}
+	if block.Number > 0 && block.Number-1 == anchor.Number {
+		if block.ParentHash != anchor.Hash {
+			return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+		}
+		if block.TimestampMS < anchor.TimestampMS {
+			return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+		}
+	}
+	return nil
 }
 
 // RawReceiptPage scans at most limit immutable receipts, including acknowledged

@@ -470,6 +470,38 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 		t.Fatal(e)
 	}
 }
+func TestManualHistoryRangeUsesTheOnlineBlockAsAnAnchor(t *testing.T) {
+	s, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snap := historyBaseline(t)
+	if err = s.InstallBaseline(snap); err != nil {
+		t.Fatal(err)
+	}
+	q := historyQueue(t, s, 8)
+	ctx := context.Background()
+	height := snap.Reference.Block.Number
+	if err = q.Enqueue(ctx, []domain.Gap{{From: height, To: height}}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := q.Claim(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := historyBatch(height)
+	batch.Blocks[0].Block.Hash = "0x" + strings.Repeat("ad", 32)
+	err = q.Complete(ctx, claim, batch, nil)
+	if err == nil || err.Error() != "HISTORY_BASELINE_ANCHOR_MISMATCH" {
+		t.Fatalf("conflicting block returned %v", err)
+	}
+	batch.Blocks[0].Block = snap.Reference.Block
+	if err = q.Complete(ctx, claim, batch, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHistoryQueueRejectsRegressingBlockTimeWithoutAdvancingCoverage(t *testing.T) {
 	s, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
 	if err != nil {
