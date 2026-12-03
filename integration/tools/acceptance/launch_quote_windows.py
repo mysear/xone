@@ -121,7 +121,7 @@ def window_coverage(report, chain):
                     or any(child['parent_hash'] != parent['hash'] for parent, child in zip(blocks, blocks[1:]))):
                 raise ValueError('pinned quotes do not cover consecutive verified blocks')
             scope_fields = ('online_generation', 'canonical_epoch', 'scope_hash', 'adapter_set_hash',
-                            'owner_service', 'owner_assignment_version')
+                            'owner_service', 'owner_assignment_version', 'writer_epoch', 'schema_version')
             if any(
                 any(parent[field] != child[field] for field in scope_fields)
                 or child['journal_seq'] != parent['journal_seq'] + 1
@@ -261,7 +261,7 @@ def main():
     parser.add_argument('--require-bidirectional-coverage', action='store_true',
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
     parser.add_argument('--require-configured-deployment-coverage', action='store_true',
-                        help='require both directions and modes for every configured public probe pool')
+                        help='require both directions and modes at one snapshot for each configured public probe pool')
     parser.add_argument('--evm-window-replay', type=Path,
                         default=ROOT / 'chain-parser-go/bin/replay-beacon-window',
                         help='offline EVM window verifier used for configured deployment coverage')

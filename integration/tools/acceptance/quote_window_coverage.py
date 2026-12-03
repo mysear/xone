@@ -164,7 +164,7 @@ def summarize(targets, observations):
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'configured_deployments': deployments,
             'configured_deployment_coverage_complete': bool(deployments)
-            and all(not deployment['missing_directions'] for deployment in deployments),
+            and all(deployment['same_snapshot_bidirectional'] for deployment in deployments),
             'bidirectional_coverage_complete': bool(rows)
             and all(not row['missing_directions'] for row in rows),
             'bidirectional_multihop_coverage_complete': bool(rows)
