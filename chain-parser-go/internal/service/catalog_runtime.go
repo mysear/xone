@@ -211,19 +211,27 @@ func (r *CatalogRuntime) emptySnapshotsLocked() {
 	r.history.LastError = "CATALOG_REVALIDATION_REQUIRED"
 }
 func (r *CatalogRuntime) saveLocked() error {
-	data, err := json.Marshal(r.disk)
+	raw, err := r.encodeLocked()
 	if err != nil {
 		return err
+	}
+	return r.db.Set(catalogKey, raw, pebble.Sync)
+}
+
+func (r *CatalogRuntime) encodeLocked() ([]byte, error) {
+	data, err := json.Marshal(r.disk)
+	if err != nil {
+		return nil, err
 	}
 	sum := sha256.Sum256(data)
 	raw, err := json.Marshal(catalogEnvelope{hex.EncodeToString(sum[:]), data})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if int64(len(raw)) > r.options.Config.MaxBytes {
-		return ingest.ErrBudget
+		return nil, ingest.ErrBudget
 	}
-	return r.db.Set(catalogKey, raw, pebble.Sync)
+	return raw, nil
 }
 func (r *CatalogRuntime) revoked(hash string) bool {
 	r.mu.Lock()
@@ -438,14 +446,21 @@ func (r *CatalogRuntime) discover(ctx context.Context, namespace ingest.CatalogN
 		if len(oldBlocks) >= r.options.Config.MaxCandidates {
 			return nil, ingest.ErrBudget
 		}
-		if err = r.options.Archive.PinRaw(b.Raw, r.pinReference(namespace, b.Anchor.Hash)); err != nil {
+		r.disk.Blocks = append(append([]catalogSavedBlock(nil), oldBlocks...), catalogSavedBlock{namespace, detached})
+		raw, err := r.encodeLocked()
+		if err != nil {
+			r.disk.Blocks = oldBlocks
 			return nil, err
 		}
-		r.disk.Blocks = append(append([]catalogSavedBlock(nil), oldBlocks...), catalogSavedBlock{namespace, detached})
-	}
-	if err = r.saveLocked(); err != nil {
-		r.disk.Blocks = oldBlocks
-		return nil, err
+		if err = r.options.Archive.PinRaw(b.Raw, r.pinReference(namespace, b.Anchor.Hash)); err != nil {
+			r.disk.Blocks = oldBlocks
+			return nil, err
+		}
+		if err = r.db.Set(catalogKey, raw, pebble.Sync); err != nil {
+			// A failed sync may have written the entry. Keep its raw pin.
+			r.disk.Blocks = oldBlocks
+			return nil, err
+		}
 	}
 	for _, c := range candidates {
 		r.candidates[namespace][c.ID] = c
