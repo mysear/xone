@@ -1069,6 +1069,23 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             }
         }
     }
+    if revoked && !same {
+        if let Some(old) = &previous {
+            // A revocation cannot schedule work against the new identity.
+            // Retain the earliest affected slot so the next active anchor
+            // can declare the range again under its own canonical revision.
+            if let Some(from) = old
+                .covered
+                .iter()
+                .map(|range| range.from)
+                .chain(old.jobs.values().map(|job| job.from))
+                .min()
+            {
+                state.tail_from = state.tail_from.min(from);
+                state.gap_sync_pending = state.tail_from < state.head.slot;
+            }
+        }
+    }
     if !revoked {
         let mut ranges = snapshot.history_gaps.clone();
         if let Some(old) = &previous {
