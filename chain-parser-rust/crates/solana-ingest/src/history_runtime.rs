@@ -1775,11 +1775,18 @@ impl PublicSource {
         if !status.is_success() {
             return Err(err("HISTORY_HTTP_STATUS"));
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > maximum as u64)
-        {
-            return Err(err(RPC_RESPONSE_LIMIT));
+        if let Some(length) = response.content_length() {
+            if length > maximum as u64 {
+                return Err(err(RPC_RESPONSE_LIMIT));
+            }
+            let reserve = if transaction_view { self.proof_reserve } else { 0 };
+            let available = self
+                .remaining
+                .load(Ordering::Relaxed)
+                .saturating_sub(reserve);
+            if length > available as u64 {
+                return Err(err("HISTORY_RESPONSE_BUDGET"));
+            }
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
@@ -2456,13 +2463,24 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
     assert_eq!(full.response, signatures.response);
     assert!(full.response.len() + signatures.response.len() > 640);
     source.proof_reserve = 256;
+    source.remaining.store(512, Ordering::Relaxed);
+    let error = source
+        .receipt("getBlock", full.params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, "HISTORY_RESPONSE_BUDGET");
+    assert_eq!(
+        source.remaining.load(Ordering::Relaxed),
+        512 - request_bytes(&full.params).unwrap()
+    );
     source.remaining.store(640, Ordering::Relaxed);
     let budget_error = tokio::time::timeout(Duration::from_secs(2), source.block_receipts(123))
         .await
         .unwrap()
         .unwrap_err();
     assert_eq!(budget_error.0, "HISTORY_RESPONSE_BUDGET");
-    assert_eq!(source.remaining.load(Ordering::Relaxed), 256);
+    assert!(source.remaining.load(Ordering::Relaxed) >= 256);
+    source.remaining.store(256, Ordering::Relaxed);
     assert!(source.charge(128).is_ok());
     assert_eq!(source.charge(129).unwrap_err().0, "HISTORY_RESPONSE_BUDGET");
     assert_eq!(source.remaining.load(Ordering::Relaxed), 0);
@@ -3071,9 +3089,14 @@ impl HistoryRuntime {
             };
             let failure = match tokio::time::timeout_at(end, read(reader, end)).await {
                 Ok(Ok(result)) => return Ok(result),
-                // Another RPC may serialize the same finalized block more
-                // compactly. Retry within the original transfer budget.
-                Ok(Err(e)) if e.0 == RPC_RESPONSE_LIMIT => err("HISTORY_RESPONSE_BUDGET"),
+                // A response cap or transaction proof reserve can stop one
+                // source while bytes remain. A smaller response from another
+                // source may still fit the original transfer budget.
+                Ok(Err(e))
+                    if matches!(e.0.as_str(), RPC_RESPONSE_LIMIT | "HISTORY_RESPONSE_BUDGET") =>
+                {
+                    err("HISTORY_RESPONSE_BUDGET")
+                }
                 Ok(Err(e))
                     if source_read_unavailable(&e)
                         || matches!(
