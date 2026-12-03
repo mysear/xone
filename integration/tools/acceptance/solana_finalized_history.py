@@ -157,6 +157,13 @@ def witness_page(page, endpoint):
     def identity(block):
         return block['blockhash'], block['parentSlot'], block['previousBlockhash']
 
+    def check_header_observations(archived, witness):
+        for field in ('blockTime', 'blockHeight'):
+            expected = archived.get(field)
+            if expected is not None:
+                require(type(expected) is int and type(witness.get(field)) is int
+                        and witness[field] == expected, 'live-history-witness-block-metadata')
+
     def block_params(slot, details):
         return [slot, {'encoding': 'json', 'transactionDetails': details, 'rewards': False,
                        'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
@@ -210,6 +217,8 @@ def witness_page(page, endpoint):
         require(identity(full) == identity(signatures) == identity(witness)
                 == (entry['hash'], entry['parent_slot'], entry['parent_hash']),
                 'live-history-witness-block')
+        check_header_observations(full, signatures)
+        check_header_observations(full, witness)
         primary = [tx['transaction']['signatures'][0] for tx in full['transactions']]
         require(primary == signatures['signatures'] == witness['signatures']
                 and len(primary) == len(set(primary)), 'live-history-witness-signatures')
@@ -219,8 +228,8 @@ def witness_page(page, endpoint):
         require(set(boundary_headers) == {successor}, 'live-history-witness-successor-header')
         following = read('getBlock', block_params(successor, 'none'))
         archived = boundary_headers[successor]
-        require(identity(following) == identity(archived) and following['blockTime'] == archived['blockTime'],
-                'live-history-witness-successor-header')
+        require(identity(following) == identity(archived), 'live-history-witness-successor-header')
+        check_header_observations(archived, following)
     elif successor is not None or bound['parentSlot'] <= page['to']:
         following = bound
     if following is not None:
