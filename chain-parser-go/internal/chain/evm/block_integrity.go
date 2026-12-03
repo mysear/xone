@@ -30,6 +30,9 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	if err := a.Client.Call(ctx, "eth_getBlockByNumber", []any{tag, true}, &raw); err != nil {
 		return block, err
 	}
+	if err := rejectDuplicateReceiptKeys(raw); err != nil {
+		return block, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
+	}
 	var header types.Header
 	var body struct {
 		Number       string            `json:"number"`

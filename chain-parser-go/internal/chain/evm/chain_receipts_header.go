@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
+
+	"xone/chain-parser-go/internal/provenance"
 )
 
 // ChainHeaderCommitment records what the header actually commits. Under SAE,
@@ -113,6 +116,11 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 	}
 	if !receiptHex(out.Block.Hash, 32) || crypto.Keccak256Hash(encoded) != common.HexToHash(out.Block.Hash) {
 		return out, errors.New("BLOCK_INTEGRITY_HEADER_HASH")
+	}
+	if chainKey == "evm:1" {
+		if err := provenance.VerifyMainnetWithdrawals(&header, fields["withdrawals"]); err != nil {
+			return out, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
+		}
 	}
 	if chainKey == "evm:1" || chainKey == "evm:10" {
 		out.randomness = header.MixDigest.Hex()
