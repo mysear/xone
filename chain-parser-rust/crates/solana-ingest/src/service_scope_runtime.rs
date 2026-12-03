@@ -91,7 +91,12 @@ impl Parser {
             .cloned()
             .ok_or_else(|| err("POOL_SCOPE_STREAM_RECOVERY_PENDING"))?;
         let status = self.stream_status(&original.key)?;
-        if status.phase != "LIVE" || status.session_id != material.receipt.frame.source.session_id {
+        if status.phase != "LIVE"
+            || !status.session_committed
+            || status.session_id != material.receipt.frame.source.session_id
+            || status.wal_generation != material.receipt.wal_generation
+            || status.committed_cursor != material.receipt.cursor.sequence
+        {
             return Err(err("POOL_SCOPE_STREAM_RECOVERY_PENDING"));
         }
         let (admitted, identity) = self.admitted_chain(original)?;
@@ -115,13 +120,16 @@ impl Parser {
         }
         let bank = Self::bank_subset(&material, &target)?;
         let mut snapshot = crate::rpc::snapshot_from_bank(&target, &bank, material.timestamp_ms)?;
-        snapshot.source = material.source.clone();
-        snapshot.history_gaps = self.stores[&original.key]
+        let published = self.stores[&original.key]
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?
             .persisted_snapshot()?
-            .map(|s| s.history_gaps)
-            .unwrap_or_default();
+            .ok_or_else(|| err("POOL_SCOPE_STREAM_RECOVERY_PENDING"))?;
+        if published.reference.block != snapshot.reference.block || published.source != material.source {
+            return Err(err("POOL_SCOPE_STREAM_RECOVERY_PENDING"));
+        }
+        snapshot.source = material.source.clone();
+        snapshot.history_gaps = published.history_gaps;
         self.commit_snapshot(&target, snapshot, false, Some(material))
             .await
     }
