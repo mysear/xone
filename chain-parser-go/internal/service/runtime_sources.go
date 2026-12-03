@@ -1218,6 +1218,13 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 				if err = json.Unmarshal(raw, &proof); err != nil {
 					return err
 				}
+				if ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 &&
+					proof.NativeEvidence == nil && proof.NativeSemanticsID == "" {
+					proof, observed.Raw, err = s.repairRuntimeDiscoveryProof(ctx, ch, record.Reference.Block, *observed)
+					if err != nil {
+						return err
+					}
+				}
 				block, err := c.projectHTTPProofContext(ctx, proof)
 				if err != nil {
 					return err

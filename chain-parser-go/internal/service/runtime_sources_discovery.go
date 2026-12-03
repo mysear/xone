@@ -2,14 +2,59 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 )
+
+func (s *Service) repairRuntimeDiscoveryProof(ctx context.Context, ch config.Chain, committed domain.BlockRef, old runtimeObservedBlock) (factoryHTTPProof, ingest.RawRef, error) {
+	c := s.catalogRuntime[ch.Key]
+	chain := ch
+	chain.Pools = nil
+	adapter := s.adapters[ch.Key].CopyWithChain(chain)
+	var proof factoryHTTPProof
+	adapter.OnComplete = func(_ context.Context, header evm.RawBlock, receipts []evm.Receipt) error {
+		proof = newFactoryHTTPProof(header, receipts)
+		return nil
+	}
+	block, _, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", committed.Number))
+	if err != nil {
+		return proof, ingest.RawRef{}, err
+	}
+	if block != committed || proof.NativeEvidence == nil || proof.NativeSemanticsID == "" {
+		return proof, ingest.RawRef{}, ingest.ErrFactoryStale
+	}
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		return proof, ingest.RawRef{}, err
+	}
+	if int64(len(raw)) > c.options.Config.MaxBytes {
+		return proof, ingest.RawRef{}, ingest.ErrBudget
+	}
+	replacement := old
+	replacement.Raw, err = ingest.FactoryProofReference(old.Raw.Owner, raw)
+	if err != nil {
+		return proof, ingest.RawRef{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, err := loadRuntimeDiscoveryLocked(c)
+	if err != nil {
+		return proof, ingest.RawRef{}, err
+	}
+	intent := runtimeDiscoveryIntent{Version: 1, Observation: replacement, Proof: raw, Replaces: &old}
+	if err = prepareRuntimeDiscoveryIntentLocked(c, q, intent); err != nil {
+		return proof, ingest.RawRef{}, err
+	}
+	err = finishRuntimeDiscoveryIntentLocked(ctx, c, q, intent)
+	return proof, replacement.Raw, err
+}
 
 // Epochs fence writers; block ancestry determines whether committed events are
 // canonical. Missing/pruned undo is unknown and leaves the discovery cursor put.

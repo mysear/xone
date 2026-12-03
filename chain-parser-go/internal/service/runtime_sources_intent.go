@@ -23,6 +23,7 @@ type runtimeDiscoveryIntent struct {
 	Version     int
 	Observation runtimeObservedBlock
 	Proof       json.RawMessage
+	Replaces    *runtimeObservedBlock `json:",omitempty"`
 }
 
 func runtimeDiscoveryPin(c *CatalogRuntime, source CatalogFence, hash string) string {
@@ -76,6 +77,30 @@ func loadRuntimeDiscoveryIntentLocked(c *CatalogRuntime) (*runtimeDiscoveryInten
 	return &intent, nil
 }
 
+func applyRuntimeDiscoveryIntent(q runtimeDiscoveryQueue, intent runtimeDiscoveryIntent) (runtimeDiscoveryQueue, error) {
+	for index, old := range q.Observed {
+		if old.Height != intent.Observation.Height || !strings.EqualFold(old.Hash, intent.Observation.Hash) {
+			continue
+		}
+		if old == intent.Observation {
+			return q, nil
+		}
+		if intent.Replaces == nil || old != *intent.Replaces || old.Raw.ID == "" ||
+			old.Source != intent.Observation.Source || old.Pin != intent.Observation.Pin {
+			return q, ingest.ErrCorrupt
+		}
+		q.Observed = append([]runtimeObservedBlock(nil), q.Observed...)
+		q.Observed[index] = intent.Observation
+		q.Releases = append(append([]runtimeRawRelease(nil), q.Releases...), runtimeRawRelease{old.Raw, old.Pin})
+		return q, nil
+	}
+	if intent.Replaces != nil {
+		return q, ingest.ErrCorrupt
+	}
+	q.Observed = append(append([]runtimeObservedBlock(nil), q.Observed...), intent.Observation)
+	return q, nil
+}
+
 func prepareRuntimeDiscoveryIntentLocked(c *CatalogRuntime, q runtimeDiscoveryQueue, intent runtimeDiscoveryIntent) error {
 	if c.closed {
 		return ingest.ErrClosed
@@ -85,8 +110,10 @@ func prepareRuntimeDiscoveryIntentLocked(c *CatalogRuntime, q runtimeDiscoveryQu
 	} else if old != nil {
 		return ErrRuntimeDiscoveryPending
 	}
-	proposed := q
-	proposed.Observed = append(append([]runtimeObservedBlock(nil), q.Observed...), intent.Observation)
+	proposed, err := applyRuntimeDiscoveryIntent(q, intent)
+	if err != nil {
+		return err
+	}
 	queueRaw, err := runtimeDiscoveryEnvelope(proposed, c.options.Config.MaxBytes)
 	if err != nil {
 		return err
@@ -117,17 +144,9 @@ func finishRuntimeDiscoveryIntentLocked(ctx context.Context, c *CatalogRuntime, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	found := false
-	for _, entry := range q.Observed {
-		if entry.Height == intent.Observation.Height && strings.EqualFold(entry.Hash, intent.Observation.Hash) {
-			if entry != intent.Observation {
-				return ingest.ErrCorrupt
-			}
-			found = true
-		}
-	}
-	if !found {
-		q.Observed = append(q.Observed, intent.Observation)
+	q, err := applyRuntimeDiscoveryIntent(q, intent)
+	if err != nil {
+		return err
 	}
 	queueRaw, err := runtimeDiscoveryEnvelope(q, c.options.Config.MaxBytes)
 	if err != nil {
