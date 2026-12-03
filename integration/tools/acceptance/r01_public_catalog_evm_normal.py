@@ -11,12 +11,12 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from r01_public_catalog import ROOT,load_json,read_blob,require
 from r01_public_catalog_capture import reference,write_new
 from r01_public_catalog_evm_process import V2_FEES,normal_profile,words,call_key,captured_calls,FixedRPC,run as normal_run
-from public_evm_window import valid_quoter_sources
-from public_rpc_smoke import rpc
+from public_evm_window import capture_quote_observations, replay_quote_observations, valid_quoter_sources
 BASE=ROOT/'integration/test/source/deployment-catalog/evm-normal-v4'
 IDS={'ethereum-uniswap-v2','ethereum-uniswap-v3','base-uniswap-v3','base-aerodrome-v2','base-aerodrome-slipstream','optimism-uniswap-v3','polygon-uniswap-v3','arbitrum-uniswap-v3'}
 GETTER_IDS=IDS|{'ethereum-uniswap-v2-dai-weth','optimism-velodrome-v2','bsc-pancake-v2','bsc-pancake-v3','avalanche-uniswap-v3','avalanche-lfj-v21'}
@@ -144,7 +144,7 @@ class StageFixedRPC(FixedRPC):
         if method=='eth_getTransactionReceipt' and params[0] in self.extra_receipts:return self.extra_receipts[params[0]]
         return super().dispatch(method,params)
 
-def slipstream_exact_out_reference(endpoint, row, case, getter_calls):
+def slipstream_exact_out_reference(row, case, getter_calls, read):
     pool, factory = row['pool'], row['factory']
     height = hex(row['anchor']['height'])
     expected_hash = row['anchor']['hash']
@@ -153,15 +153,15 @@ def slipstream_exact_out_reference(endpoint, row, case, getter_calls):
     require(0 < spacing < 2**23, 'NORMAL_SLIPSTREAM_TICK_SPACING')
 
     def check_block():
-        header = rpc(endpoint, 'eth_getBlockByNumber', [height, False])
+        header = read('eth_getBlockByNumber', [height, False])
         require(header['number'] == height and header['hash'] == expected_hash,
                 'NORMAL_SLIPSTREAM_QUOTER_BLOCK')
 
     def call(address, data):
-        return rpc(endpoint, 'eth_call', [dict(to=address, data=data), height])
+        return read('eth_call', [dict(to=address, data=data), height])
 
-    require(rpc(endpoint, 'eth_chainId', []) == hex(row['chain_id'])
-            and rpc(endpoint, 'eth_getBlockByNumber', ['0x0', False])['hash'] == row['genesis_hash'],
+    require(read('eth_chainId', []) == hex(row['chain_id'])
+            and read('eth_getBlockByNumber', ['0x0', False])['hash'] == row['genesis_hash'],
             'NORMAL_SLIPSTREAM_QUOTER_CHAIN')
     check_block()
     require(call(quoter, '0xc45a0155') == '0x' + factory[2:].zfill(64),
@@ -213,13 +213,24 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
                 'NORMAL_SLIPSTREAM_EXACT_OUT_SCOPE')
     quoter_input = None
     quoter_reverse_input = None
+    quoter_evidence = None
     if slipstream_quoter_rpc_urls:
         require(check_slipstream_exact_out and valid_quoter_sources(list(slipstream_quoter_rpc_urls)),
                 'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
         getter_calls = {call_key(call['to'], call['data']): call['value']
                         for call in actual['calls']}
-        first, second = (slipstream_exact_out_reference(url, row, case, getter_calls)
-                         for url in slipstream_quoter_rpc_urls)
+        def verify_quoter(read):
+            return slipstream_exact_out_reference(row, case, getter_calls, read)
+
+        quoter_evidence = {
+            'anchor': row['anchor'],
+            'sources': [
+                dict(host=urlsplit(url).hostname, observations=capture_quote_observations(url, verify_quoter))
+                for url in slipstream_quoter_rpc_urls
+            ],
+        }
+        first, second = (replay_quote_observations(source['observations'], 9, verify_quoter)
+                         for source in quoter_evidence['sources'])
         require(first == second, 'NORMAL_SLIPSTREAM_QUOTER_DISAGREEMENT')
         quoter_input, quoter_reverse_output, quoter_reverse_input = first
         require(reverse_expected_amount in (None, quoter_reverse_output),
@@ -249,6 +260,10 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     elif not qualified:
         remaining.append(result.get('error') or 'NORMAL_PROCESS_REJECTED_OR_AMOUNT_MISMATCH')
     bound={'schema_version':4,'id':row['id'],'anchor':row['anchor'],'normal_process_report':reference(output/'report.json'),'test_process_startup_timeout_seconds':timeout_seconds,'getter_execution':reference(probe_path),'actual_getter_reexecution':reference(checked),'original_VM_reference':capture['original_execution'],'normal_quote_observed':quoted,'additional_getter_code_account_storage_MPT_bound':not permit_getter_rejection,'recorded_getter_rejection':probe['error'] if permit_getter_rejection else None,'gross_matches_original_VM_token_delta':bool(exact),'quantities':{'amount_in':case['amount_in'],'router_pool_gross':gross,'reference_recipient_token_delta':str(delta),'reference_token_out':case['token_out'],'after_chain_fees':{'available':False,'compared_with_token_delta':False,'router_estimate':q.get('netBuyAmountEstimate'),'reason':q.get('costs',{}).get('unavailableReason','native chain fees and production execution not established')}},'normal_parser_typed_baseline_injected':False,'normal_journal':'http-development','offline_freshness_policy':{'test_wall_clock_ms':wall_ms,'original_header_timestamp_ms':header_ms,'startup_and_router_max_age_ms':freshness,'age_slack_ms':120000,'original_header_timestamp_rewritten':False,'production_freshness_claimed':False},'public_writes':0,'normal_replay_public_network_requests':0,'production_Router_build_execution_verified':False,'native_SPEC3_claimed':False,'full_R01_qualified':False,'status':'QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' if qualified else 'NOT_QUALIFIED','remaining':remaining}
+    if quoter_evidence is not None:
+        path = output / 'slipstream-quoter-observations.json'
+        write_new(path, (json.dumps(quoter_evidence, indent=2) + '\n').encode())
+        bound['slipstream_quoter_observations'] = reference(path)
     write_new(output/'bound-report.json',(json.dumps(bound,indent=2)+'\n').encode());print(json.dumps(bound,indent=2));return bound
 
 def main():
