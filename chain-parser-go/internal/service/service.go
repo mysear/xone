@@ -648,6 +648,30 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
 			return e
 		}
+		if s.catalogRuntime[ch.Key] != nil {
+			published := current.Reference.Block
+			canonical, err := s.readObservedHeader(ctx, ch, reader, fmt.Sprintf("0x%x", published.Number))
+			if err != nil {
+				return err
+			}
+			if canonical.Number != published.Number || canonical.Hash == published.Hash && canonical != published {
+				return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
+			}
+			if canonical == published {
+				// Qualify the new catalog anchor while the current owner can
+				// still authorize it. Publish the replacement atomically.
+				owner := s.captureRuntimeOwner(ch)
+				if !owner.Valid || owner.Ref != current.Reference {
+					return ingest.ErrFactoryStale
+				}
+				ref := owner.Ref
+				ref.Block = head
+				if err = s.ensureRuntimeCatalogAnchor(ctx, ch, ref); err != nil {
+					return err
+				}
+				return s.reanchorScopeAt(ctx, ch, false, nil, &head)
+			}
+		}
 		// Revoke the old scope before admitting a new baseline. Reanchor
 		// distinguishes a canonical gap from a fork at the old anchor.
 		if e := s.revokeScope(ctx, ch, current); e != nil {
