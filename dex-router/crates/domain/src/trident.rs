@@ -1,0 +1,206 @@
+use crate::{err, wire, Amount, Pool, Result};
+use num_traits::Zero;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const PROFILE: &str = "sushiswap-trident-constant-product";
+pub const ADAPTER: &str = "sushiswap-trident/b4f1e3bd-constant-product-1";
+pub const FEE_DENOMINATOR: u32 = 10_000;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContractIdentity {
+    pub address: String,
+    pub code_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BentoTokenState {
+    pub token_code_sha256: String,
+    pub reserve_shares: Amount,
+    pub balance_shares: Amount,
+    pub elastic: Amount,
+    pub base: Amount,
+    pub liquid_balance: Amount,
+    pub price_cumulative_last: Amount,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TridentState {
+    pub pool_code_sha256: String,
+    pub factory: ContractIdentity,
+    pub master_deployer: ContractIdentity,
+    pub bento_box: ContractIdentity,
+    pub tokens: [BentoTokenState; 2],
+    pub fee: u32,
+    pub twap: bool,
+    pub block_timestamp_last: u32,
+    pub block_hash: String,
+    pub timestamp_ms: u64,
+}
+
+fn digest(value: &str) -> Result<Vec<u8>> {
+    if value.len() != 64 || value != value.to_ascii_lowercase() {
+        return Err(err("TRIDENT_CODE_IDENTITY"));
+    }
+    hex::decode(value).map_err(|_| err("TRIDENT_CODE_IDENTITY"))
+}
+
+impl TridentState {
+    pub fn validate(&self, pool: &Pool) -> Result<()> {
+        if !pool.chain_key.starts_with("evm:")
+            || pool.adapter_version != ADAPTER
+            || pool.token_behavior != "standard"
+            || pool.token0 >= pool.token1
+            || !pool.reserve0.0.is_zero()
+            || !pool.reserve1.0.is_zero()
+            || pool.fee_denominator != u64::from(FEE_DENOMINATOR)
+            || pool.fee_numerator != u64::from(self.fee)
+        {
+            return Err(err("TRIDENT_PROFILE"));
+        }
+        crate::validate_chain(&pool.chain_key)?;
+        let mut seen = BTreeSet::new();
+        for address in [
+            &pool.pool_id,
+            &pool.token0,
+            &pool.token1,
+            &self.factory.address,
+            &self.master_deployer.address,
+            &self.bento_box.address,
+        ] {
+            crate::protocols::validate_address(address)?;
+            if address == crate::singleton::ZERO_ADDRESS || !seen.insert(address) {
+                return Err(err("TRIDENT_CONTRACT_IDENTITY"));
+            }
+        }
+        if self.fee > FEE_DENOMINATOR
+            || self.timestamp_ms % 1000 != 0
+            || !self.twap && self.block_timestamp_last != 0
+        {
+            return Err(err("TRIDENT_STATE"));
+        }
+        digest(
+            self.block_hash
+                .strip_prefix("0x")
+                .ok_or_else(|| err("TRIDENT_STATE"))?,
+        )?;
+        for value in [
+            &self.pool_code_sha256,
+            &self.factory.code_sha256,
+            &self.master_deployer.code_sha256,
+            &self.bento_box.code_sha256,
+        ] {
+            digest(value)?;
+        }
+        for token in &self.tokens {
+            digest(&token.token_code_sha256)?;
+            if token.reserve_shares.0.is_zero()
+                || token.reserve_shares.0.bits() > 112
+                || token.reserve_shares > token.balance_shares
+                || token.balance_shares > token.base
+                || token.base.0.bits() > 128
+                || token.elastic.0.is_zero()
+                || token.elastic.0.bits() > 128
+                || token.liquid_balance.0.bits() > 128
+                || token.price_cumulative_last.0.bits() > 256
+                || !self.twap && !token.price_cumulative_last.0.is_zero()
+            {
+                return Err(err("TRIDENT_SHARE_STATE"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_proto(&self) -> Result<wire::TridentConstantProductState> {
+        let identity = |value: &ContractIdentity| -> Result<_> {
+            Ok(wire::TridentContractIdentity {
+                address: value.address.clone(),
+                code_sha256: digest(&value.code_sha256)?,
+            })
+        };
+        let amount = |value: &Amount| -> Result<_> {
+            Ok(Some(wire::Amount {
+                uint256_be: value.to_be_bytes()?.to_vec(),
+            }))
+        };
+        Ok(wire::TridentConstantProductState {
+            pool_code_sha256: digest(&self.pool_code_sha256)?,
+            factory: Some(identity(&self.factory)?),
+            master_deployer: Some(identity(&self.master_deployer)?),
+            bento_box: Some(identity(&self.bento_box)?),
+            tokens: self
+                .tokens
+                .iter()
+                .map(|token| {
+                    Ok(wire::TridentBentoTokenState {
+                        token_code_sha256: digest(&token.token_code_sha256)?,
+                        reserve_shares: amount(&token.reserve_shares)?,
+                        balance_shares: amount(&token.balance_shares)?,
+                        elastic: amount(&token.elastic)?,
+                        base: amount(&token.base)?,
+                        liquid_balance: amount(&token.liquid_balance)?,
+                        price_cumulative_last: amount(&token.price_cumulative_last)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            fee: Some(self.fee),
+            twap: Some(self.twap),
+            block_timestamp_last: Some(self.block_timestamp_last),
+            block_hash: digest(
+                self.block_hash
+                    .strip_prefix("0x")
+                    .ok_or_else(|| err("TRIDENT_STATE"))?,
+            )?,
+            timestamp_ms: Some(self.timestamp_ms),
+        })
+    }
+
+    pub fn from_proto(value: wire::TridentConstantProductState) -> Result<Self> {
+        let identity = |value: Option<wire::TridentContractIdentity>| -> Result<_> {
+            let value = value.ok_or_else(|| err("TRIDENT_WIRE_FIELDS"))?;
+            Ok(ContractIdentity {
+                address: value.address,
+                code_sha256: hex::encode(value.code_sha256),
+            })
+        };
+        let amount = |value: Option<wire::Amount>| -> Result<_> {
+            Amount::from_be_bytes(&value.ok_or_else(|| err("TRIDENT_WIRE_AMOUNT"))?.uint256_be)
+        };
+        let tokens = value
+            .tokens
+            .into_iter()
+            .map(|token| {
+                Ok(BentoTokenState {
+                    token_code_sha256: hex::encode(token.token_code_sha256),
+                    reserve_shares: amount(token.reserve_shares)?,
+                    balance_shares: amount(token.balance_shares)?,
+                    elastic: amount(token.elastic)?,
+                    base: amount(token.base)?,
+                    liquid_balance: amount(token.liquid_balance)?,
+                    price_cumulative_last: amount(token.price_cumulative_last)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| err("TRIDENT_WIRE_TOKEN"))?;
+        Ok(Self {
+            pool_code_sha256: hex::encode(value.pool_code_sha256),
+            factory: identity(value.factory)?,
+            master_deployer: identity(value.master_deployer)?,
+            bento_box: identity(value.bento_box)?,
+            tokens,
+            fee: value.fee.ok_or_else(|| err("TRIDENT_WIRE_FIELDS"))?,
+            twap: value.twap.ok_or_else(|| err("TRIDENT_WIRE_FIELDS"))?,
+            block_timestamp_last: value
+                .block_timestamp_last
+                .ok_or_else(|| err("TRIDENT_WIRE_FIELDS"))?,
+            block_hash: format!("0x{}", hex::encode(value.block_hash)),
+            timestamp_ms: value
+                .timestamp_ms
+                .ok_or_else(|| err("TRIDENT_WIRE_FIELDS"))?,
+        })
+    }
+}

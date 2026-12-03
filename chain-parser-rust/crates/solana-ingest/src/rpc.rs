@@ -1223,6 +1223,7 @@ pub fn decode_cpmm_at(
         )
         .ok_or_else(|| err("RESERVE_UNDERFLOW"))?;
     Ok(xone_domain::Pool {
+        trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
         slipstream_context: None,

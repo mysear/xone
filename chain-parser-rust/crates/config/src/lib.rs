@@ -1429,6 +1429,7 @@ impl Config {
                         block_hash: format!("0x{}", "1".repeat(64)),
                     };
                     let mut model = xone_domain::Pool {
+                        trident_constant_product: None,
                         pancake_bsc_lm: None,
                         pancake_lm: None,
                         slipstream_context: None,
@@ -1892,6 +1893,7 @@ impl Config {
                         admin_fee: if weighted { 0 } else { 5_000_000_000 },
                     };
                     let pool = xone_domain::Pool {
+                        trident_constant_product: None,
                         pancake_bsc_lm: None,
                         pancake_lm: None,
                         slipstream_context: None,
@@ -2233,6 +2235,7 @@ impl Config {
                         return Err(fail());
                     }
                     let model = xone_domain::Pool {
+                        trident_constant_product: None,
                         pancake_bsc_lm: None,
                         pancake_lm: None,
                         slipstream_context: None,

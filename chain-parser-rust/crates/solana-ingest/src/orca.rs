@@ -634,6 +634,7 @@ pub fn decode_orca_whirlpool(
         max_steps: cfg.max_steps,
     };
     let pool = Pool {
+        trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
         slipstream_context: None,

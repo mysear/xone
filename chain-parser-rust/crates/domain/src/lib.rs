@@ -23,6 +23,7 @@ pub mod curve_meta_state;
 pub mod curve_ng_state;
 pub mod facts;
 pub mod infinity_bin;
+pub mod trident;
 pub mod lfj;
 pub mod managed_fee_state;
 pub mod meteora;
@@ -226,6 +227,8 @@ pub struct SnapshotRef {
 #[serde(deny_unknown_fields)]
 pub struct Pool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trident_constant_product: Option<trident::TridentState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pancake_lm: Option<pancake_lm::PancakeLmState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pancake_bsc_lm: Option<pancake_bsc_lm::PancakeBscLmState>,
@@ -284,6 +287,7 @@ impl Pool {
             self.singleton_cl.is_some(),
             self.raydium_cpmm.is_some(),
             self.infinity_bin.is_some(),
+            self.trident_constant_product.is_some(),
             self.lfj.is_some(),
             self.meteora.is_some(),
             self.pump.is_some(),
@@ -383,6 +387,16 @@ impl Pool {
         }
         if self.weighted.is_some() {
             return Err(err("WEIGHTED_PROTOCOL_MISMATCH"));
+        }
+        if self.protocol == trident::PROFILE {
+            return self
+                .trident_constant_product
+                .as_ref()
+                .ok_or_else(|| err("TRIDENT_STATE_REQUIRED"))?
+                .validate(self);
+        }
+        if self.trident_constant_product.is_some() {
+            return Err(err("TRIDENT_PROTOCOL_MISMATCH"));
         }
         if self.protocol == infinity_bin::PROFILE {
             return self
@@ -673,6 +687,11 @@ impl Snapshot {
                     || l.timestamp.checked_mul(1000) != Some(r.block.timestamp_ms)
                 {
                     return Err(err("LFJ_SNAPSHOT_BANK"));
+                }
+            }
+            if let Some(trident) = &p.trident_constant_product {
+                if trident.block_hash != r.block.hash || trident.timestamp_ms != r.block.timestamp_ms {
+                    return Err(err("TRIDENT_SNAPSHOT_BANK"));
                 }
             }
             if let Some(b) = &p.infinity_bin {

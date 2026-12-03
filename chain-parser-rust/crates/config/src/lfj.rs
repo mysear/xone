@@ -46,6 +46,7 @@ impl LfjConfig {
         let pool = Pool {
             meteora: None,
             pump: None,
+            trident_constant_product: None,
             pancake_bsc_lm: None,
             pancake_lm: None,
             slipstream_context: None,

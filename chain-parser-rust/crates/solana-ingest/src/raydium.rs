@@ -389,6 +389,7 @@ pub fn decode_raydium_cpmm(
         return Err(err("POOL_EMPTY_RESERVES"));
     }
     let pool = Pool {
+        trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
         slipstream_context: None,

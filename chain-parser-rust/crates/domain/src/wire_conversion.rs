@@ -124,6 +124,11 @@ pub fn snapshot_to_proto(s: &Snapshot) -> Result<wire::OnlineSnapshot> {
         .iter()
         .map(|p| {
             Ok(wire::PoolState {
+                trident_constant_product: p
+                    .trident_constant_product
+                    .as_ref()
+                    .map(crate::trident::TridentState::to_proto)
+                    .transpose()?,
                 pancake_lm: p.pancake_lm.as_ref().map(|s| s.to_proto()).transpose()?,
                 pancake_bsc_lm: p
                     .pancake_bsc_lm
@@ -212,6 +217,10 @@ pub fn snapshot_from_proto(s: wire::OnlineSnapshot) -> Result<Snapshot> {
         .into_iter()
         .map(|p| {
             Ok(Pool {
+                trident_constant_product: p
+                    .trident_constant_product
+                    .map(crate::trident::TridentState::from_proto)
+                    .transpose()?,
                 pancake_bsc_lm: p
                     .pancake_bsc_lm
                     .map(crate::pancake_bsc_lm::PancakeBscLmState::from_proto)
