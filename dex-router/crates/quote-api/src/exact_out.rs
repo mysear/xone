@@ -190,6 +190,7 @@ impl Api {
         }
         let _quote_permit = Arc::new(self.acquire_quote_capacity(&request.chain_key)?);
         let worker_permit = _quote_permit.clone();
+        let traversal_consumed = state_policy::quote_traversal_counter();
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let routing = self.config.config.routing.clone();
@@ -399,16 +400,9 @@ impl Api {
                     optional_evidence_deadline_hit,
                 ))
             };
-            let calculate = || {
-                xone_protocol_math::work_budget::with_traversal_deadline(deadline, calculate)
-            };
-            if let Some(limit) = traversal_limit {
-                let (result, usage) =
-                    xone_protocol_math::work_budget::with_traversal_budget(limit, calculate)?;
-                result.map(|value| (value, Some(usage)))
-            } else {
-                calculate().map(|value| (value, None))
-            }
+            state_policy::calculate_quote_traversal(
+                traversal_limit, traversal_consumed.as_deref(), deadline, calculate,
+            )
         });
         let (
             (

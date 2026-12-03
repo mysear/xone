@@ -1,6 +1,34 @@
 use super::*;
 use xone_domain::{BlockRef, SnapshotRef};
-use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_deadline};
+use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_deadline, TraversalUsage};
+
+tokio::task_local! {
+    static QUOTE_TRAVERSAL: Arc<AtomicU64>;
+}
+
+pub(super) fn quote_traversal_counter() -> Option<Arc<AtomicU64>> {
+    QUOTE_TRAVERSAL.try_with(Arc::clone).ok()
+}
+
+pub(super) fn calculate_quote_traversal<T>(
+    limit: Option<u64>,
+    consumed: Option<&AtomicU64>,
+    deadline: Instant,
+    calculate: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<TraversalUsage>)> {
+    let calculate = || with_traversal_deadline(deadline, calculate);
+    let Some(limit) = limit else {
+        return calculate().map(|value| (value, None));
+    };
+    let previous = consumed.map_or(0, |counter| counter.load(Ordering::Relaxed));
+    let (result, mut usage) = with_traversal_budget(limit.saturating_sub(previous), calculate)?;
+    if let Some(counter) = consumed {
+        counter.fetch_add(usage.consumed, Ordering::Relaxed);
+    }
+    usage.limit = limit;
+    usage.consumed += previous;
+    result.map(|value| (value, Some(usage)))
+}
 
 impl Api {
     pub(super) fn search_policy_hash(&self) -> Result<String> {
@@ -58,7 +86,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/29",
+        "version": "quote-search-policy/30",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -245,8 +273,11 @@ impl Api {
             Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
         let mut view = self.replica.view(chain)?;
         let mut refresh_retried = false;
+        let traversal = Arc::new(AtomicU64::new(0));
         loop {
-            let result = quote(view.clone(), deadline).await;
+            let result = QUOTE_TRAVERSAL
+                .scope(traversal.clone(), quote(view.clone(), deadline))
+                .await;
             if result.is_ok() && Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
             }

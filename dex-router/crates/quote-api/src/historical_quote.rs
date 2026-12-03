@@ -190,6 +190,7 @@ pub fn replay_with_authority(
                 sender: &context.caller,
                 recipient: &context.recipient,
             }),
+            None,
         )?;
         value["requestSha256"] = json!(hash(&request)?);
         value["economicPolicyHash"] = json!(config.economic_hash);

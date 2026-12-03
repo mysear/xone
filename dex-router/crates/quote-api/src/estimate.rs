@@ -78,6 +78,7 @@ impl Api {
         let _cancel = CancelOnDrop(cancelled.clone());
         let worker_view = view.clone();
         let policy = request.state_policy.take();
+        let traversal_consumed = state_policy::quote_traversal_counter();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             calculate_with_limits(
@@ -88,6 +89,7 @@ impl Api {
                 &cancelled,
                 deadline,
                 None,
+                traversal_consumed.as_deref(),
             )
         });
         let mut response =
@@ -150,6 +152,7 @@ pub(super) fn calculate_with_limits(
     cancelled: &AtomicBool,
     deadline: Instant,
     funds: Option<xone_routing::Funds<'_>>,
+    traversal_consumed: Option<&AtomicU64>,
 ) -> Result<Value> {
     if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return Err(err("BUDGET_EXHAUSTED"));
@@ -166,15 +169,12 @@ pub(super) fn calculate_with_limits(
             funds,
         )
     };
-    let run = || xone_protocol_math::work_budget::with_traversal_deadline(deadline, run);
-    let response = if let Some(limit) = routing.max_touched_ticks {
-        let (result, usage) = xone_protocol_math::work_budget::with_traversal_budget(limit, run)?;
-        let mut response = result?;
+    let (mut response, usage) = state_policy::calculate_quote_traversal(
+        routing.max_touched_ticks, traversal_consumed, deadline, run,
+    )?;
+    if let Some(usage) = usage {
         super::publish_traversal_budget(&mut response["quality"], usage);
-        response
-    } else {
-        run()?
-    };
+    }
     if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return Err(err("BUDGET_EXHAUSTED"));
     }
