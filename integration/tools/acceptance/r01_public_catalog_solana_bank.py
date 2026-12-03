@@ -586,6 +586,21 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             required, unused, maximum = map(int, amounts)
             require(required > 0 and required + unused == maximum,
                     'historical-router-replay-input-budget')
+        if 'routes' in estimate:
+            routes = estimate['routes']
+            exact_in = estimate['kind'] == 'EXACT_IN'
+            input_field = 'consumedIn' if exact_in else 'requiredSellAmount'
+            label = 'historical-router-replay-route-amounts'
+            require(isinstance(routes, list) and routes
+                    and all(isinstance(route, dict) for route in routes), label)
+            for route_field, total_field in (('amount_in', input_field),
+                                             ('amount_out', 'grossBuyAmount')):
+                amounts = [route.get(route_field) for route in routes]
+                total = estimate.get(total_field)
+                require(all(isinstance(amount, str) and 0 < len(amount) <= 78
+                            and amount.isascii() and amount.isdecimal()
+                            for amount in [*amounts, total]), label)
+                require(sum(map(int, amounts)) == int(total), label)
         quality = estimate.get('quality')
         if not isinstance(quality, dict):
             continue
