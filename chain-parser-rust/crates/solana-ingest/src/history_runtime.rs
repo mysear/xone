@@ -1855,6 +1855,10 @@ impl PublicSource {
             }
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            // Share a short cooldown across pages when the provider gives
+            // no usable Retry-After header.
+            self.source
+                .defer_until(tokio::time::Instant::now() + Duration::from_secs(1));
             return Err(err("HISTORY_HTTP_RATE_LIMIT"));
         }
         if !status.is_success() {
