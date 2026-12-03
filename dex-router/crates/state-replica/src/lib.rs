@@ -20,6 +20,7 @@ pub struct QuoteView {
     pub history_gaps: Vec<Gap>,
     pub protocol_views: BTreeMap<String, ProtocolQuoteView>,
     valid: Arc<AtomicBool>,
+    applied_fact_digest: Option<String>,
 }
 impl QuoteView {
     pub fn is_valid(&self) -> bool {
@@ -215,6 +216,7 @@ impl Replica {
             source: s.source,
             history_gaps: s.history_gaps,
             valid,
+            applied_fact_digest: None,
         });
         if let Some(old) = previous {
             old.valid.store(false, Ordering::Release);
@@ -308,11 +310,15 @@ impl Replica {
                 && r.pools == old.pools
                 && (r.kind == "BLOCK_COMMIT" || r.kind == "REORG_COMMIT")
             {
-                return if old.is_valid() {
-                    Ok(())
-                } else {
-                    Err(err("REANCHOR_REQUIRED"))
-                };
+                if !old.is_valid() {
+                    return Err(err("REANCHOR_REQUIRED"));
+                }
+                if let Some(expected) = &old.applied_fact_digest {
+                    if hash(&(&r.kind, &r.normalized_facts))? != *expected {
+                        return Err(err("DUPLICATE_CONTENT_CONFLICT"));
+                    }
+                }
+                return Ok(());
             }
             if r.reference.journal_seq
                 != old
@@ -407,6 +413,7 @@ impl Replica {
             &view_id,
             valid.clone(),
         )?;
+        let applied_fact_digest = hash(&(&r.kind, &r.normalized_facts))?;
         if invalidate_old {
             old.valid.store(false, Ordering::Release);
         }
@@ -420,6 +427,7 @@ impl Replica {
             source: old.source.clone(),
             history_gaps: snapshot.history_gaps,
             valid,
+            applied_fact_digest: Some(applied_fact_digest),
         });
         reorgs.remove(&r.reference.block.chain_key);
         views.insert(r.reference.block.chain_key, next);
