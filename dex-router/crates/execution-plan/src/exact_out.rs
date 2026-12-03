@@ -81,6 +81,7 @@ pub fn build(
         && [
             &allocation.required_input,
             &allocation.target_output,
+            allocation.gross_output(),
             &allocation.input_budget,
             &allocation.unused_input_budget,
         ]
