@@ -188,6 +188,14 @@ impl HistoryJob {
         self.phase == HistoryPhase::Pending && self.attempt == 0 && self.next == Some(self.from)
     }
 
+    fn release_running_claim(&mut self) {
+        if self.phase == HistoryPhase::Running {
+            self.phase = HistoryPhase::Pending;
+            self.lease_until_ms = 0;
+            self.claim_head = None;
+        }
+    }
+
     fn start_backoff(&mut self, reason: &str) {
         self.phase = HistoryPhase::Backoff;
         self.lease_until_ms = 0;
@@ -1062,11 +1070,7 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
     };
     if epoch_changed {
         for j in state.jobs.values_mut() {
-            if j.phase == HistoryPhase::Running {
-                j.phase = HistoryPhase::Pending;
-                j.lease_until_ms = 0;
-                j.claim_head = None;
-            }
+            j.release_running_claim();
         }
     }
     if revoked && !same {
@@ -1141,12 +1145,24 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             if let Some(from) = state.jobs.values().filter_map(|j| j.next).min() {
                 state.tail_from = state.tail_from.min(from);
             }
-            state.jobs.clear();
             state.gap_sync_pending = true;
             state.last_error = "HISTORY_QUEUE_BUDGET".into();
+            // Replaying a new declaration can exceed the byte limit even
+            // when the old queue fit. Retain its progress and retry admission
+            // later. Changed revisions must discard the old job identities.
+            state.jobs = previous.filter(|_| same).map_or_else(BTreeMap::new, |old| old.jobs);
+            if epoch_changed {
+                for job in state.jobs.values_mut() {
+                    job.release_running_claim();
+                }
+            }
+            prune_completed(&mut state, &reg.limits);
             match encode(&state, &reg.limits) {
                 Ok(b) => b,
-                Err(_) => b"null".to_vec(),
+                Err(_) => {
+                    state.jobs.clear();
+                    encode(&state, &reg.limits).unwrap_or_else(|_| b"null".to_vec())
+                }
             }
         }
     };
@@ -1800,11 +1816,7 @@ impl HistoryQueue {
         let mut s = self.state(&db)?;
         s.paused = paused;
         for j in s.jobs.values_mut() {
-            if j.phase == HistoryPhase::Running {
-                j.phase = HistoryPhase::Pending;
-                j.lease_until_ms = 0;
-                j.claim_head = None;
-            }
+            j.release_running_claim();
         }
         save(&mut db, &s, &self.registration.limits)?;
         // Publish the control change before releasing the owner lock.
