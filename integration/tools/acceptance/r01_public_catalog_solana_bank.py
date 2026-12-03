@@ -758,7 +758,9 @@ def replay_archived_native_quotes(verified):
         else:
             amount = int(estimate['requiredSellAmount'])
             target = int(estimate['buyAmount'])
-            require(estimate['requiredSellAmount'] == route['amount_in'] and estimate['minBuyAmount'] == estimate['buyAmount'],
+            require(estimate['requiredSellAmount'] == route['amount_in']
+                    and estimate['minBuyAmount'] == estimate['buyAmount']
+                    and path.get('target_output', path['amount_out']) == estimate['buyAmount'],
                     'historical-native-exact-out-consumption')
         gross = int(estimate['grossBuyAmount'])
         require(gross == int(path['amount_out']), 'historical-native-quote-output')
