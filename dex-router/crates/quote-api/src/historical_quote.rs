@@ -68,6 +68,16 @@ pub fn replay(
     )
 }
 
+pub fn validate_request_batch(requests: &[Value]) -> Result<()> {
+    if !(1..=16).contains(&requests.len()) {
+        return Err(err("HISTORICAL_QUOTE_REQUEST_LIMIT"));
+    }
+    if requests.iter().any(|request| !request.is_object()) {
+        return Err(err("HISTORICAL_QUOTE_INVALID_REQUEST"));
+    }
+    Ok(())
+}
+
 pub fn replay_with_authority(
     config: &ConfigSnapshot,
     report: Value,
@@ -77,12 +87,7 @@ pub fn replay_with_authority(
     authority: Option<RouteAuthority>,
 ) -> Result<Value> {
     let bad = || err("HISTORICAL_QUOTE_BANK_BINDING");
-    if !(1..=16).contains(&requests.len()) {
-        return Err(err("HISTORICAL_QUOTE_REQUEST_LIMIT"));
-    }
-    if requests.iter().any(|request| !request.is_object()) {
-        return Err(err("HISTORICAL_QUOTE_INVALID_REQUEST"));
-    }
+    validate_request_batch(&requests)?;
     let report: BankReport = serde_json::from_value(report).map_err(|_| bad())?;
     if report.scope != "offline-native-wal-segment"
         || !report.evidence_only
