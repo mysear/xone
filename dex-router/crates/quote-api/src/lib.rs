@@ -730,30 +730,33 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
-                let (shared_suffix, shared_prefix, shared_dag) =
-                    if optimized.refinement_deadline_hit {
-                        (None, None, None)
-                    } else {
-                        let shared_suffix = xone_optimizer::shared_v2::quote_suffix(
-                            &worker_view.pools,
-                            &plan.allocation,
-                        )
-                        .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
-                        .transpose()?;
-                        let shared_prefix = xone_optimizer::shared_v2::quote_prefix(
-                            &worker_view.pools,
-                            &plan.allocation,
-                        )
-                        .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
-                        .transpose()?;
-                        let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_in(
-                            &worker_view.pools,
-                            &plan.allocation,
-                        )
-                        .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
-                        .transpose()?;
-                        (shared_suffix, shared_prefix, shared_dag)
-                    };
+                let (shared_suffix, shared_prefix, shared_dag) = if optimized
+                    .refinement_deadline_hit
+                    || xone_protocol_math::work_budget::traversal_usage()
+                        .is_some_and(|usage| usage.exhausted)
+                {
+                    (None, None, None)
+                } else {
+                    let shared_suffix = xone_optimizer::shared_v2::quote_suffix(
+                        &worker_view.pools,
+                        &plan.allocation,
+                    )
+                    .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
+                    .transpose()?;
+                    let shared_prefix = xone_optimizer::shared_v2::quote_prefix(
+                        &worker_view.pools,
+                        &plan.allocation,
+                    )
+                    .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
+                    .transpose()?;
+                    let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_in(
+                        &worker_view.pools,
+                        &plan.allocation,
+                    )
+                    .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
+                    .transpose()?;
+                    (shared_suffix, shared_prefix, shared_dag)
+                };
                 let candidate_search = json!({
                     "strategy": search_strategy,
                     "retainedPaths": candidates.candidates.len(),

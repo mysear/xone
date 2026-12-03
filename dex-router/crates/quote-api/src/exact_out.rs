@@ -350,6 +350,8 @@ impl Api {
                 )?;
                 let (shared_suffix, shared_prefix, shared_dag) = if optimized
                     .refinement_deadline_hit
+                    || xone_protocol_math::work_budget::traversal_usage()
+                        .is_some_and(|usage| usage.exhausted)
                 {
                     (None, None, None)
                 } else {
