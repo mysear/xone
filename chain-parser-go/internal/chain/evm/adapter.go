@@ -215,6 +215,25 @@ func validateReceiptsContext(ctx context.Context, b RawBlock, receipts []Receipt
 	return nil
 }
 func (a *Adapter) Block(ctx context.Context, tag string) (RawBlock, error) {
+	if !strings.HasPrefix(tag, "0x") {
+		return a.blockByNumber(ctx, tag)
+	}
+	height, err := quantity(tag)
+	if err != nil {
+		return RawBlock{}, err
+	}
+	block, err := a.blockByNumber(ctx, tag)
+	if err != nil {
+		return block, err
+	}
+	observed, err := quantity(block.Number)
+	if err != nil || observed != height {
+		return RawBlock{}, errors.New("BLOCK_HEIGHT_MISMATCH")
+	}
+	return block, nil
+}
+
+func (a *Adapter) blockByNumber(ctx context.Context, tag string) (RawBlock, error) {
 	if a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		return a.nativeRuntimeBlock(ctx, tag)
 	}
