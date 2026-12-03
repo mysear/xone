@@ -64,57 +64,57 @@ pub fn build(
         return Err(err("INVALID_EXECUTION_CONTEXT"));
     }
     let solana = context.chain_key.starts_with("solana:");
-    if solana {
-        let requested = &allocation.sell_amount.0 + &allocation.refund.0;
-        if requested.bits() > 64 || allocation.gross_buy_amount.0.bits() > 64 {
-            return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
-        }
-        let consumed: BigUint = allocation
-            .routes
-            .iter()
-            .map(|route| &route.amount_in.0)
-            .sum();
-        let delivered: BigUint = allocation
-            .routes
-            .iter()
-            .map(|route| &route.amount_out.0)
-            .sum();
-        if allocation.routes.is_empty()
-            || consumed != allocation.sell_amount.0
-            || delivered != allocation.gross_buy_amount.0
-            || allocation.net_buy_amount > allocation.gross_buy_amount
-            || allocation.routes.iter().any(|route| {
-                route.path.amount_in != route.amount_in || route.path.amount_out != route.amount_out
-            })
-        {
-            return Err(err("EXACT_IN_INVALID_ALLOCATION"));
-        }
+    let requested = &allocation.sell_amount.0 + &allocation.refund.0;
+    if solana && (requested.bits() > 64 || allocation.gross_buy_amount.0.bits() > 64) {
+        return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
+    }
+    if requested.bits() > 256 || allocation.gross_buy_amount.0.bits() > 256 {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
+    let consumed: BigUint = allocation
+        .routes
+        .iter()
+        .map(|route| &route.amount_in.0)
+        .sum();
+    let delivered: BigUint = allocation
+        .routes
+        .iter()
+        .map(|route| &route.amount_out.0)
+        .sum();
+    if allocation.routes.is_empty()
+        || consumed != allocation.sell_amount.0
+        || delivered != allocation.gross_buy_amount.0
+        || allocation.net_buy_amount > allocation.gross_buy_amount
+        || allocation.routes.iter().any(|route| {
+            route.path.amount_in != route.amount_in || route.path.amount_out != route.amount_out
+        })
+    {
+        return Err(err("EXACT_IN_INVALID_ALLOCATION"));
     }
     for route in &allocation.routes {
         let path = &route.path;
         xone_routing::validate_orca_two_hop_edges(&path.edges)?;
-        if solana {
-            let mut pools = BTreeSet::new();
-            let mut tokens = BTreeSet::new();
-            if path.edges.is_empty()
-                || path.tokens.len() != path.edges.len() + 1
-                || path.tokens.first() != Some(&context.sell_token)
-                || path.tokens.last() != Some(&context.buy_token)
-                || !path.tokens.iter().all(|token| tokens.insert(token))
-                || !path
-                    .edges
-                    .iter()
-                    .zip(path.tokens.windows(2))
-                    .all(|(edge, pair)| {
-                        pools.insert(&edge.pool_id)
-                            && edge.to == pair[1]
-                            && edge.from_token.as_ref().is_none_or(|from| from == &pair[0])
-                    })
-            {
-                return Err(err("EXACT_IN_INVALID_ALLOCATION_PATH"));
-            }
-        } else if path.edges.iter().any(|edge| edge.orca_two_hop) {
+        if !solana && path.edges.iter().any(|edge| edge.orca_two_hop) {
             return Err(err("ORCA_TWO_HOP_PATH"));
+        }
+        let mut pools = BTreeSet::new();
+        let mut tokens = BTreeSet::new();
+        if path.edges.is_empty()
+            || path.tokens.len() != path.edges.len() + 1
+            || path.tokens.first() != Some(&context.sell_token)
+            || path.tokens.last() != Some(&context.buy_token)
+            || !path.tokens.iter().all(|token| tokens.insert(token))
+            || !path
+                .edges
+                .iter()
+                .zip(path.tokens.windows(2))
+                .all(|(edge, pair)| {
+                    pools.insert(&edge.pool_id)
+                        && edge.to == pair[1]
+                        && edge.from_token.as_ref().is_none_or(|from| from == &pair[0])
+                })
+        {
+            return Err(err("EXACT_IN_INVALID_ALLOCATION_PATH"));
         }
     }
     let minimum = minimum_output(&allocation.gross_buy_amount, context.slippage_bps)?;
