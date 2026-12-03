@@ -1031,7 +1031,9 @@ fn search_candidates_inner(
                     exhausted = true;
                     break 'search;
                 }
-                if variant > 0 {
+                // A native-only suffix skipped the standalone evaluation, so
+                // the graph edge's expansion already covers its paired probe.
+                if variant > 0 && !requires_native_pair {
                     if expansions >= budget.max_expansions {
                         exhausted = true;
                         break;
