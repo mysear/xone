@@ -350,8 +350,30 @@ fn rehashed_invalid_route_shapes_amounts_and_contexts_fail_binding() {
             "zero_deadline" => changed.context.deadline_ms = 0,
             _ => unreachable!(),
         }
-        recommit(&mut changed);
-        assert!(bind(&changed, &pools).is_err(), "{case}");
+        let constructed = build(
+            &changed.context,
+            &changed.allocation,
+            &changed.snapshot,
+            &changed.economic_policy_hash,
+        );
+        match case {
+            "empty_tokens" | "extra_token" | "extra_hop" | "endpoint" | "to" => {
+                assert_eq!(
+                    constructed.unwrap_err().0,
+                    "EXACT_IN_INVALID_ALLOCATION_PATH",
+                    "{case}"
+                );
+            }
+            "empty_routes" | "split" | "path_in" | "path_out" | "route_in" | "route_out"
+            | "sell" | "zero_sell" | "gross" | "net" => {
+                assert_eq!(
+                    constructed.unwrap_err().0,
+                    "EXACT_IN_INVALID_ALLOCATION",
+                    "{case}"
+                );
+            }
+            _ => assert!(bind(&constructed.unwrap(), &pools).is_err(), "{case}"),
+        }
     }
 }
 

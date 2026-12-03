@@ -191,6 +191,20 @@ fn complete_binding_rebuild_rejects_state_calldata_scope_math_and_expiry() {
             "family" => ps[0].protocol = "sushiswap-v2".into(),
             _ => ps[0].v2.as_mut().unwrap().swap = None,
         }
+        if key == "math" {
+            assert_eq!(
+                build(
+                    &p.context,
+                    &p.allocation,
+                    &p.snapshot,
+                    &p.economic_policy_hash
+                )
+                .unwrap_err()
+                .0,
+                "EXACT_IN_INVALID_ALLOCATION",
+            );
+            continue;
+        }
         recommit(&mut p);
         assert!(bind_v2_execution(&p, &ps, &e, &allowed).is_err(), "{key}");
     }
