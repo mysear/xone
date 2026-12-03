@@ -407,7 +407,8 @@ impl Replica {
             return Err(err("REANCHOR_REQUIRED"));
         }
         let quote_capability_changed = graph.adjacency.is_empty() != old.graph.adjacency.is_empty();
-        let invalidate_old = is_reorg || admission_changed || quote_capability_changed;
+        let writer_changed = r.reference.writer_epoch != old.reference.writer_epoch;
+        let invalidate_old = is_reorg || writer_changed || admission_changed || quote_capability_changed;
         let valid = if invalidate_old {
             // A complete canonical unit still advances the reader when no
             // quote edges are admitted. view() keeps that bank non-ready;
