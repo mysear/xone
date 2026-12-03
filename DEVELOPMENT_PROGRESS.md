@@ -7255,6 +7255,10 @@ Base 稳定池混合用例在初始高度 `63467851` 观察到 dRPC 对哈希请
 
 Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态目录复用同块 Factory 注册证明和原部署身份，核对注册的 bin step、池地址和路由标记。两代经核对的 v2.1 池实现使用同一布局，报价直接读取经 Coreth 执行状态根证明的动态费参数、储备、协议费、三层 bin 索引、各 bin 储备与份额及预言机样本。池的实际代币余额由绑定字节码和存储的 `balanceOf` 核对，已核对的 Avalanche USDC 和 USDT 代理每块验证实现指针。固定结算窗口与工厂发现接入证明模式，功能、真实 RPC 预算及主网联验随批执行。 [状态读取](chain-parser-go/internal/chain/evm/lfj_native_state.go) · [代币证明](chain-parser-go/internal/chain/evm/avalanche_token_balance.go)
 
+固定结算块 `98608164` 的官方 RPC 返回 `eth_getProof` 不可用，PublicNode 读取超时。dRPC 对同一个 Factory 注册槽先返回无可用上游、后返回注册证明。`eth_getProof` 的这条明确上游错误现在由原 RPC 策略限次重试。LFJ 三层索引和 bin 数据读取使用专用证明源配置的每批槽数，默认保留每批 48 槽。dRPC 对该块的探测已返回一批 256 槽证明。Go 定向回归和 41 项 Python 验收用例通过。 [RPC 处理](chain-parser-go/internal/rpc/client.go) · [复验命令](integration/test/source/deployment-catalog/README.md)
+
+指定 dRPC 按高度读取、每批最多 256 槽后，`avalanche-lfj-settled-window` 在主网通过。Parser 用时 54.368 秒发布 `98608164` 基线并继续结算 `98608170`、`98608171`，验证 1,209 个活跃 bin 及末块的三个 Swap 日志。12 份双向 ExactIn、ExactOut 报价与 Avalanche 官方 RPC 和 Tenderly 的同块原合约结果一致。该次联验遇到归档来源临时错误后在原预算内恢复。报告 SHA-256 为 `8beb91e98487c1bfb8dcc2c6eb35a4c79f38f7dd796ef93db7ef05cab4a4f5dc`。动态发现与重启用例仍待主网复验。 [固定结算验收](integration/tools/acceptance/r02_public_factory_process.py)
+
 ## Base Aerodrome Slipstream 报价状态证明（2026-12-03，开发中）
 
 原版 Slipstream 可启用 `slipstream_state_proof`。两个报价 profile 共用 Factory 双向登记、克隆和实现代码、价格、流动性、bitmap 和 tick 证明。带费用上下文的池继续校验动态及自定义费用、调用方折扣、Voter、奖励字段和预言机观测。代币余额使用已证明的代码和存储，在所选调用方上下文中执行 `balanceOf`。Base USDC 代理每块核验已审阅的实现指针。固定块发现、重启和连续子块已接入证明模式，功能回归和真实数据联验随批执行。 [状态证明](chain-parser-go/internal/chain/evm/slipstream_native_state.go) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)

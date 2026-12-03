@@ -314,6 +314,8 @@ python3 -B integration/tools/acceptance/r01_getter_proofs.py \
 
 常规原生证明窗口使用 `r02_public_factory_process.py --case avalanche-lfj-settled-window --lfj-v21-state-proof`。动态池发现与恢复使用 `--case avalanche-lfj-follow --lfj-v21-state-proof --restart-owner`。Parser 从同块状态根获取报价状态，合约报价对照继续使用独立 RPC。
 
+可通过 `XONE_EVM_STATE_PROOF_RPC` 指定支持固定历史状态证明的专用来源。经验证支持按高度和大批量取证的来源可搭配 `--proof-rpc-block-number --proof-rpc-storage-batch-size 256`，较小的批次可使用 1 至 256 的对应值。所有返回的槽仍需通过已验证执行状态根的核对。
+
 ### BSC Pancake V3 LM 固定块报价
 
 从仓库根目录展开 `evidence/bsc-pancake-v3-136166651.tar.gz`，SHA-256 为 `167e36ec2217ef40498ac0c9e6cc78aeaebcd4fa897a9aa3dfae9943075cc5fe`。在块目录 `evm-continuation-v2/bsc-lm-proof.CnFonFFC` 复验原池和回执。调用状态承诺 CLI 时传入块目录、空输出路径和 `prestate-evidence-v2.json`，以同时核对三代前序 LM 账户。

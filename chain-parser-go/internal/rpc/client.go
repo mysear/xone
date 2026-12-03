@@ -132,6 +132,9 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 			response.Error.Message == "distance to target block exceeds maximum proof window" {
 			return &CallError{Class: Unavailable, Code: "RPC_PROOF_WINDOW_UNAVAILABLE"}
 		}
+		if method == "eth_getProof" && response.Error.Code == 1 && response.Error.Message == "no available upstreams to process a request" {
+			return &CallError{Class: Transient, Code: code}
+		}
 		if height, found := strings.CutPrefix(response.Error.Message, "no state found for block number "); method == "eth_getProof" && response.Error.Code == -32603 && found {
 			if number, parseErr := strconv.ParseUint(height, 10, 64); parseErr == nil && strconv.FormatUint(number, 10) == height {
 				return &CallError{Class: Unavailable, Code: ErrProofBlockStateUnavailable.Error(), Cause: ErrProofBlockStateUnavailable}

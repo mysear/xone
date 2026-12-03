@@ -117,7 +117,7 @@ func (batch *slipstreamStateProof) readSlipstreamObservations(pool, implementati
 	clone := common.FromHex("0x363d3d373d3d3d363d73" + implementation[2:] + "5af43d82803e903d91602b57fd5bf3")
 	codeHash := crypto.Keccak256Hash(clone).Hex()
 	observations := make([]domain.SlipstreamObservation, 0, count)
-	size := uint32(batch.storageProofBatchSize())
+	size := uint32(batch.storageProofBatchSize(v3ProofBatchSize))
 	for start := uint32(0); start < count; start += size {
 		keys := make([]string, min(size, count-start))
 		for i := range keys {

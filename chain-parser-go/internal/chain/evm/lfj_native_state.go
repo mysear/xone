@@ -146,9 +146,10 @@ func (batch *accountProofBatch) readLfjProvenBins(pool string, root common.Hash,
 	if err != nil {
 		return nil, err
 	}
+	batchSize := batch.storageProofBatchSize(lfjNativeProofKeys)
 	for _, slot := range []uint64{9, 10} {
 		var children []uint32
-		for chunk := range slices.Chunk(prefixes, lfjNativeProofKeys) {
+		for chunk := range slices.Chunk(prefixes, batchSize) {
 			keys := make([]string, 0, len(chunk))
 			for _, prefix := range chunk {
 				keys = append(keys, lfjTreeMappingKey(prefix, slot))
@@ -174,31 +175,38 @@ func (batch *accountProofBatch) readLfjProvenBins(pool string, root common.Hash,
 		}
 		prefixes = children
 	}
-	bins := make([]domain.LfjBin, 0, len(prefixes))
-	for chunk := range slices.Chunk(prefixes, lfjNativeProofKeys/2) {
-		keys := make([]string, 0, 2*len(chunk))
-		for _, id := range chunk {
-			keys = append(keys, lfjTreeMappingKey(id, 7), lfjTreeMappingKey(id, 1))
+	bins := make([]domain.LfjBin, len(prefixes))
+	for index, id := range prefixes {
+		bins[index].ID = id
+	}
+	// An odd proof batch size can split a bin's two words across requests.
+	// Both words are still proved against the same execution state root.
+	binSlots := [...]uint64{7, 1}
+	total := len(bins) * len(binSlots)
+	for start := 0; start < total; start += batchSize {
+		keys := make([]string, min(batchSize, total-start))
+		for i := range keys {
+			index := start + i
+			keys[i] = lfjTreeMappingKey(prefixes[index/len(binSlots)], binSlots[index%len(binSlots)])
 		}
 		proof, err := batch.read(pool, keys)
 		if err != nil {
 			return nil, err
 		}
-		for i, id := range chunk {
-			reserves, err := proof.StorageValue(keys[2*i])
+		for i, key := range keys {
+			value, err := proof.StorageValue(key)
 			if err != nil {
 				return nil, err
 			}
-			shares, err := proof.StorageValue(keys[2*i+1])
-			if err != nil {
-				return nil, err
+			index := start + i
+			bin := &bins[index/len(binSlots)]
+			word := common.HexToHash(value)
+			if index%len(binSlots) == 0 {
+				bin.Reserve0 = lfjWordAmount(common.BytesToHash(word[16:]))
+				bin.Reserve1 = lfjWordAmount(common.BytesToHash(word[:16]))
+			} else {
+				bin.TotalShares = lfjWordAmount(word)
 			}
-			word := common.HexToHash(reserves)
-			bins = append(bins, domain.LfjBin{ID: id,
-				Reserve0:    lfjWordAmount(common.BytesToHash(word[16:])),
-				Reserve1:    lfjWordAmount(common.BytesToHash(word[:16])),
-				TotalShares: lfjWordAmount(common.HexToHash(shares)),
-			})
 		}
 	}
 	return bins, nil

@@ -63,6 +63,46 @@ func TestFixedBlockUnavailableRetry(t *testing.T) {
 	}
 }
 
+func TestProofRetriesTemporaryUpstreamUnavailability(t *testing.T) {
+	const unavailable = "no available upstreams to process a request"
+	for _, tc := range []struct {
+		name, method, message string
+		attempts              int32
+	}{
+		{"proof upstream outage", "eth_getProof", unavailable, 2},
+		{"other proof error", "eth_getProof", "state unavailable", 1},
+		{"other method", "eth_getCode", unavailable, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":%q}}`, tc.message)
+					return
+				}
+				io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"ok"}`)
+			}))
+			defer server.Close()
+			client := New([]string{server.URL}, time.Second, 4096)
+			if err := client.SetPolicy(Policy{MaxAttempts: 2}); err != nil {
+				t.Fatal(err)
+			}
+			var result string
+			err := client.Call(context.Background(), tc.method, []any{}, &result)
+			if calls.Load() != tc.attempts {
+				t.Fatalf("attempts = %d, want %d", calls.Load(), tc.attempts)
+			}
+			if tc.attempts == 2 {
+				if err != nil || result != "ok" {
+					t.Fatalf("retry result = %q, err = %v", result, err)
+				}
+			} else if Classify(err) != Unavailable || result != "" {
+				t.Fatalf("result = %q, err = %v, want unavailable", result, err)
+			}
+		})
+	}
+}
+
 func TestRetryClassificationAndRateBudget(t *testing.T) {
 	for _, tc := range []struct {
 		wire  string
