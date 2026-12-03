@@ -689,6 +689,14 @@ fn balanced_split_probes<'a>(
 struct PathPrefix {
     tokens: Vec<String>,
     edges: Vec<Edge>,
+    score: Option<PrefixScore>,
+}
+
+#[derive(Default)]
+struct PrefixScore {
+    rate: Option<(Amount, Amount)>,
+    full_order_output: Option<Amount>,
+    limited: bool,
 }
 
 pub fn compare_output_rates(
@@ -1336,6 +1344,7 @@ fn search_candidates_inner(
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],
         edges: Vec::new(),
+        score: None,
     }]);
     let mut next_tokens_by_order = Vec::new();
     let mut prefixes = BTreeMap::<String, Vec<PathPrefix>>::new();
@@ -1367,10 +1376,51 @@ fn search_candidates_inner(
         }
     }
     let balanced = balanced_split_probes(&probes[1..], input).collect::<Vec<_>>();
+    let prefix_funds = funds.map(|funds| Funds {
+        sender: funds.sender,
+        recipient: funds.sender,
+    });
+    let probe_prefix = |edges: &[Edge], evaluations: usize, prefix_evaluations: &mut usize,
+                        has_full_path: bool| -> Result<PrefixScore> {
+        let mut score = PrefixScore::default();
+        for amount in &probes {
+            execution.check_deadline()?;
+            if cutoff_reached(has_full_path) {
+                return Err(err(CAPACITY_REFINEMENT_CUTOFF));
+            }
+            if *prefix_evaluations >= (budget.max_expansions / 2)
+                .min(budget.max_expansions.saturating_sub(evaluations))
+            {
+                score.limited = true;
+                break;
+            }
+            *prefix_evaluations += 1;
+            let output = match probe_path(edges, amount, prefix_funds) {
+                Ok(output) => output,
+                Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                    score.limited = true;
+                    break;
+                }
+                Err(_) => continue,
+            };
+            if amount == input {
+                score.full_order_output = Some(output.clone());
+            }
+            if score.rate.as_ref().is_none_or(|(out, input)| {
+                compare_output_rates((&output, amount), (out, input)).is_lt()
+            }) {
+                score.rate = Some((output, amount.clone()));
+            }
+            if amount != input {
+                break;
+            }
+        }
+        Ok(score)
+    };
     let mut pool_limit_hit = false;
     let mut hop_group = 0;
     let mut continuation_counts = BTreeMap::new();
-    'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
+    'search: while let Some(PathPrefix { tokens, edges, .. }) = queue.pop_front() {
         hop_group += 1;
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
@@ -1422,8 +1472,6 @@ fn search_candidates_inner(
                         pool_limit_hit = true;
                         continue;
                     }
-                    hop_pools.insert(e.pool_id.as_str());
-                    continuation_counts.insert(hop_group, hop_pools.len());
                 }
             }
             let mut next = edges.clone();
@@ -1580,6 +1628,24 @@ fn search_candidates_inner(
                         break 'search;
                     }
                 } else if next.len() < budget.max_hops {
+                    let score = if execution.max_pools_per_hop.is_some() {
+                        let score = match probe_prefix(&next, evaluations, &mut prefix_evaluations, has_full_path) {
+                            Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => {
+                                refinement_deadline_hit = true;
+                                break 'search;
+                            }
+                            result => result?,
+                        };
+                        prefix_budget_exhausted |= score.limited;
+                        if score.rate.is_none() && !score.limited {
+                            continue;
+                        }
+                        hop_pools.insert(e.pool_id.as_str());
+                        continuation_counts.insert(hop_group, hop_pools.len());
+                        Some(score)
+                    } else {
+                        None
+                    };
                     prefixes
                         .entry(e.to.clone())
                         .or_insert_with(|| {
@@ -1589,6 +1655,7 @@ fn search_candidates_inner(
                         .push(PathPrefix {
                             tokens: next_tokens.clone(),
                             edges: next,
+                            score,
                         });
                 }
             }
@@ -1608,47 +1675,19 @@ fn search_candidates_inner(
                     queue.extend(labels);
                     continue;
                 }
-                let prefix_funds = funds.map(|funds| Funds {
-                    sender: funds.sender,
-                    recipient: funds.sender,
-                });
                 let mut scored = Vec::with_capacity(labels.len());
-                for prefix in labels {
-                    let mut rate: Option<(Amount, &Amount)> = None;
-                    let mut full_order_output = None;
-                    for amount in &probes {
-                        execution.check_deadline()?;
-                        if cutoff_reached(has_full_path) {
+                for mut prefix in labels {
+                    let score = match prefix.score.take().map(Ok).unwrap_or_else(|| {
+                        probe_prefix(&prefix.edges, evaluations, &mut prefix_evaluations, has_full_path)
+                    }) {
+                        Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => {
                             refinement_deadline_hit = true;
                             break 'search;
                         }
-                        // Prefix scoring shares the candidate quote budget, with
-                        // at least half of that budget available for complete paths.
-                        if prefix_evaluations >= budget.max_expansions / 2
-                            || evaluations + prefix_evaluations >= budget.max_expansions
-                        {
-                            prefix_budget_exhausted = true;
-                            break;
-                        }
-                        prefix_evaluations += 1;
-                        let output = match probe_path(&prefix.edges, amount, prefix_funds) {
-                            Ok(output) => output,
-                            Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => break,
-                            Err(_) => continue,
-                        };
-                        if amount == input {
-                            full_order_output = Some(output.clone());
-                        }
-                        if rate.as_ref().is_none_or(|(out, input)| {
-                            compare_output_rates((&output, amount), (out, input)).is_lt()
-                        }) {
-                            rate = Some((output, amount));
-                        }
-                        if *amount != *input {
-                            break;
-                        }
-                    }
-                    scored.push((prefix, rate, full_order_output));
+                        result => result?,
+                    };
+                    prefix_budget_exhausted |= score.limited;
+                    scored.push((prefix, score.rate, score.full_order_output));
                 }
                 scored.sort_by(|a, b| match (&a.1, &b.1) {
                     (Some((out_a, in_a)), Some((out_b, in_b))) => {
