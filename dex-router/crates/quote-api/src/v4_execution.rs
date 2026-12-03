@@ -1,7 +1,9 @@
 use super::{err, json, now_ms, Api, Result, Value};
 use std::time::{Duration, Instant};
-use xone_domain::{hash, singleton::ZERO_ADDRESS};
+use xone_domain::{hash, singleton::ZERO_ADDRESS, Amount};
 use xone_execution_plan::v4_single::{self, Executor, INFINITY_BIN, INFINITY_CL};
+use xone_protocol_math::work_budget::with_traversal_deadline;
+use xone_routing::Funds;
 
 const PROFILE: &str = "uniswap-v4-advanced";
 
@@ -98,6 +100,20 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
             else {
                 return Ok(None);
             };
+            let replay = with_traversal_deadline(deadline, || {
+                xone_optimizer::evaluate_allocation_with_funds(
+                    &quote.view.pools,
+                    std::slice::from_ref(route),
+                    &Amount::zero(),
+                    Funds {
+                        sender: &quote.plan.context.caller,
+                        recipient: &quote.plan.context.recipient,
+                    },
+                )
+            })?;
+            if replay.gross_buy_amount != quote.plan.allocation.gross_buy_amount {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
             let bound = v4_single::bind_exact_in(&quote.plan, &quote.view.pools, executor)?;
             (
                 &quote.view,
@@ -126,6 +142,25 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
             else {
                 return Ok(None);
             };
+            let allocation = &quote.plan.allocation;
+            let replay = with_traversal_deadline(deadline, || {
+                xone_optimizer::exact_out::evaluate_allocation(
+                    &quote.view.pools,
+                    &[xone_optimizer::exact_out::ExactOutProposal {
+                        edges: route.edges.clone(),
+                        amount_out: route.output_target().clone(),
+                    }],
+                    &allocation.target_output,
+                    &allocation.input_budget,
+                    Funds {
+                        sender: &quote.plan.context.caller,
+                        recipient: &quote.plan.context.recipient,
+                    },
+                )
+            })?;
+            if hash(&replay)? != hash(allocation)? {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
             let bound = v4_single::bind_exact_out(&quote.plan, &quote.view.pools, executor)?;
             (
                 &quote.view,
@@ -169,15 +204,19 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
         .clone()
         .try_acquire_owned()
         .map_err(|_| err("RATE_LIMITED"))?;
-    xone_execution_preparation::evm_rpc::verify_singleton_executor(
-        url,
-        &chain.genesis_hash,
-        &view.reference,
-        context,
-        &bound,
-        token_digests,
+    tokio::time::timeout_at(
+        deadline.into(),
+        xone_execution_preparation::evm_rpc::verify_singleton_executor(
+            url,
+            &chain.genesis_hash,
+            &view.reference,
+            context,
+            &bound,
+            token_digests,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| err("EVM_RPC_TIMEOUT"))??;
     drop(_permit);
     if let Some(evidence) = evidence {
         if evidence["nodeSimulation"]["bindingHash"] != bound.binding_hash {
