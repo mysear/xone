@@ -183,7 +183,8 @@ pub(super) fn split_proposals(
             .then_with(|| i.cmp(j))
     });
     let mut linear_slopes = linear
-        .into_iter()
+        .iter()
+        .copied()
         .map(|(index, curve)| (curve.output.clone(), curve.input.clone(), Some(index)));
     // Keep the principal mixed and fully curved proposals first. The
     // remaining linear slopes offer fallbacks if a path cannot fill.
@@ -192,6 +193,7 @@ pub(super) fn split_proposals(
         .into_iter()
         .chain(curved_slopes)
         .chain(linear_slopes);
+    let mut shared_remainders = Vec::new();
     for (numerator, denominator, linear_index) in slopes {
         if !can_continue() {
             break;
@@ -208,7 +210,22 @@ pub(super) fn split_proposals(
         if let Some(index) = linear_index {
             let curved_total = weights.iter().map(|(_, weight)| weight).sum::<BigUint>();
             if curved_total < *amount {
-                weights.push((index, amount - curved_total));
+                let remainder = amount - curved_total;
+                if !weights.is_empty() && weights.len() + 2 <= max_splits {
+                    let half = &remainder / 2u8;
+                    if !half.is_zero() {
+                        if let Some(&(alternate, _)) =
+                            linear.iter().find(|(other, _)| *other != index)
+                        {
+                            let mut shared = weights.clone();
+                            shared.push((index, &remainder - &half));
+                            shared.push((alternate, half));
+                            shared.sort_by_key(|(path, _)| *path);
+                            shared_remainders.push(shared);
+                        }
+                    }
+                }
+                weights.push((index, remainder));
             }
         }
         if weights.len() < 2 {
@@ -228,6 +245,12 @@ pub(super) fn split_proposals(
             prior = end;
         }
         if proposal.len() > 1 && !proposals.contains(&proposal) {
+            proposals.push(proposal);
+        }
+    }
+    // Keep the existing single-remainder proposals ahead of these fallbacks.
+    for proposal in shared_remainders.into_iter().take_while(|_| can_continue()) {
+        if !proposals.contains(&proposal) {
             proposals.push(proposal);
         }
     }
@@ -358,5 +381,18 @@ mod tests {
         );
         assert!(proposals.contains(&vec![(0, 100u32.into()), (1, 100u32.into())]));
         assert!(proposals.contains(&vec![(0, 150u32.into()), (2, 50u32.into())]));
+        let proposals = split_proposals(
+            &curves,
+            (&2u32.into(), &1u32.into()),
+            &200u32.into(),
+            Quantity::Input,
+            3,
+            || true,
+        );
+        assert!(proposals.contains(&vec![
+            (0, 100u32.into()),
+            (1, 50u32.into()),
+            (2, 50u32.into())
+        ]));
     }
 }
