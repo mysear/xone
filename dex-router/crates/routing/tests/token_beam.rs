@@ -312,7 +312,8 @@ fn exact_out_beam_retains_parallel_suffixes_and_prioritizes_best_within_budget()
     assert!(truncated.budget_exhausted);
     assert_eq!(truncated.max_labels_per_token, 4);
     assert_eq!(truncated.dropped_labels, 2);
-    assert_eq!(truncated.expansions, 14);
+    // Six suffixes and four retained labels can each take a final edge.
+    assert_eq!(truncated.expansions, 10);
     assert_eq!(truncated.candidates.len(), 2);
     for (path, expected) in truncated.candidates.iter().zip(oracle) {
         assert_eq!(path.amount_in, expected.amount_in);
@@ -372,7 +373,8 @@ fn exact_in_beam_prioritizes_the_best_full_order_prefix_after_parallel_pool_prun
     assert_eq!(result.max_labels_per_token, 4);
     assert_eq!(result.dropped_labels, 2);
     assert_eq!(result.prefix_evaluations, 6);
-    assert_eq!(result.expansions, 20);
+    // Six prefixes and four retained labels can each take a final edge.
+    assert_eq!(result.expansions, 10);
     assert_eq!(result.candidates.len(), 2);
     for (path, (output, edges)) in result.candidates.iter().zip(oracle) {
         assert_eq!(path.edges, edges);
