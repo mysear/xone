@@ -164,6 +164,18 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	if len(response.Result) == 0 || string(response.Result) == "null" {
 		return errors.New("RPC_NULL_RESULT")
 	}
+	if method == "eth_getBlockByNumber" && fixedBlockRead(method, params) {
+		var block struct {
+			Number string `json:"number"`
+		}
+		if json.Unmarshal(response.Result, &block) != nil {
+			return errors.New("RPC_RESULT_INVALID")
+		}
+		requested := params.([]any)[0].(string)
+		if block.Number != requested {
+			return errors.New("BLOCK_HEIGHT_MISMATCH")
+		}
+	}
 	// Validate in isolation before touching the caller. Standard JSON type
 	// errors from a failed endpoint must not taint later failover results.
 	// The final decode preserves the existing successful JSON merge semantics.
@@ -311,7 +323,6 @@ func (c *Client) CallWithProvider(ctx context.Context, method string, params any
 
 // These requests name a fixed block. Providers can use -32000 for temporary
 // unavailability, so allow another attempt when a retry policy is configured.
-// This does not change the classification or the validation of a returned block.
 func fixedBlockRead(method string, params any) bool {
 	args, ok := params.([]any)
 	if !ok || len(args) == 0 {

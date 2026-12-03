@@ -30,7 +30,16 @@ func TestNativeProofScopedHTTPRetainsFailoverStatePolicyAndLiveRecorder(t *testi
 	defer first.Close()
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		passed.Add(1)
-		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+		var request struct{ Method string }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		var result any = "0x1"
+		if request.Method == "eth_getBlockByNumber" {
+			result = map[string]string{"number": "0x1"}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
 	}))
 	defer second.Close()
 	c := New([]string{first.URL, second.URL}, time.Second, 4096)
@@ -78,7 +87,8 @@ func TestNativeProofScopedHTTPRetainsFailoverStatePolicyAndLiveRecorder(t *testi
 	if failed.Load() != 1 || passed.Load() != 2 || recorded.Load() != 3 {
 		t.Fatal("scoped code read retried the failing endpoint")
 	}
-	if err := child.Call(ctx, "eth_getBlockByNumber", []any{"0x1", false}, &result); err != nil {
+	var block struct{ Number string }
+	if err := child.Call(ctx, "eth_getBlockByNumber", []any{"0x1", false}, &block); err != nil {
 		t.Fatal(err)
 	}
 	if failed.Load() != 2 || passed.Load() != 3 || recorded.Load() != 5 {

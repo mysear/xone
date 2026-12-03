@@ -35,7 +35,7 @@ func TestFixedBlockUnavailableRetry(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if calls.Add(1) > 1 && tc.succeed {
-					fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"ok"}`)
+					fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x2a"}}`)
 					return
 				}
 				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"error":{"code":%s}}`, tc.failure)
@@ -47,19 +47,36 @@ func TestFixedBlockUnavailableRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var out string
+			var out struct{ Number string }
 			err := client.Call(context.Background(), tc.method, tc.params, &out)
 			if int(calls.Load()) != tc.wantAttempts {
 				t.Fatalf("attempts = %d, want %d", calls.Load(), tc.wantAttempts)
 			}
 			if tc.succeed && tc.wantAttempts > 1 {
-				if err != nil || out != "ok" {
-					t.Fatalf("retry result = %q, err = %v", out, err)
+				if err != nil || out.Number != "0x2a" {
+					t.Fatalf("retry result = %q, err = %v", out.Number, err)
 				}
-			} else if Classify(err) != Unavailable || out != "" {
-				t.Fatalf("result = %q, err = %v, want unavailable", out, err)
+			} else if Classify(err) != Unavailable || out.Number != "" {
+				t.Fatalf("result = %q, err = %v, want unavailable", out.Number, err)
 			}
 		})
+	}
+}
+
+func TestNumberedBlockReadFallsBackAfterWrongHeight(t *testing.T) {
+	server := func(number string) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":%q}}`, number)
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	wrong, correct := server("0x29"), server("0x2a")
+	client := New([]string{wrong.URL, correct.URL}, time.Second, 1024)
+	var block struct{ Number string }
+	provider, err := client.CallWithProvider(context.Background(), "eth_getBlockByNumber", []any{"0x2a", false}, &block)
+	if err != nil || provider != endpointID(correct.URL) || block.Number != "0x2a" {
+		t.Fatalf("provider = %q, number = %q, err = %v", provider, block.Number, err)
 	}
 }
 
