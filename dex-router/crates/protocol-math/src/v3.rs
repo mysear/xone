@@ -65,11 +65,11 @@ fn next_tick(state: &V3State, tick: i32, zero: bool) -> Result<(i32, bool)> {
     let compressed = tick.div_euclid(state.tick_spacing) + i32::from(!zero);
     let pos = compressed.div_euclid(256);
     let bit = compressed.rem_euclid(256);
-    let w = state
+    let word_index = state
         .tick_words
-        .iter()
-        .find(|w| w.word_pos == pos)
-        .ok_or_else(|| err("V3_TICK_RANGE_INCOMPLETE"))?;
+        .binary_search_by_key(&pos, |word| word.word_pos)
+        .map_err(|_| err("V3_TICK_RANGE_INCOMPLETE"))?;
+    let w = &state.tick_words[word_index];
     let found = if zero {
         (0..=bit).rev().find(|b| w.bitmap.0.bit(*b as u64))
     } else {
