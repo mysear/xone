@@ -268,8 +268,19 @@ impl Replica {
             return Err(err("WRITER_FENCED"));
         }
         if let Some(begin) = reorgs.get(&r.reference.block.chain_key) {
-            if r.kind == begin.kind && r.reference == begin.reference && r.pools == begin.pools {
-                return Ok(());
+            if old.journal_conflict.load(Ordering::Acquire) {
+                return Err(err("REANCHOR_REQUIRED"));
+            }
+            if r.reference.journal_seq == begin.reference.journal_seq {
+                if r.kind == begin.kind
+                    && r.reference == begin.reference
+                    && r.pools == begin.pools
+                    && r.normalized_facts == begin.normalized_facts
+                {
+                    return Ok(());
+                }
+                old.fence_journal_conflict();
+                return Err(err("DUPLICATE_CONTENT_CONFLICT"));
             }
             if begin.kind == "ONLINE_SCOPE_REVOKED" {
                 if r.kind != "REORG_BEGIN"
