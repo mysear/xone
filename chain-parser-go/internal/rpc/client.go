@@ -82,6 +82,12 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_NETWORK")
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
+		now := time.Now()
+		if until := retryAfterDeadline(res.Header.Get("Retry-After"), now); until.After(now) {
+			c.state(url).budget.deferUntil(until)
+		}
+	}
 	requestBytes := b
 	b, e = io.ReadAll(io.LimitReader(res.Body, int64(c.MaxBytes)+1))
 	if e != nil {
@@ -205,6 +211,18 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_RESULT_INVALID")
 	}
 	return nil
+}
+
+func retryAfterDeadline(value string, now time.Time) time.Time {
+	const maxDelay = time.Minute
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return now.Add(time.Duration(min(seconds, uint64(maxDelay/time.Second))) * time.Second)
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return now.Add(min(date.Sub(now), maxDelay))
+	}
+	return time.Time{}
 }
 func missingRequestedBlockHash(method string, params any, message string) bool {
 	switch method {

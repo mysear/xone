@@ -140,9 +140,24 @@ type providerState struct {
 }
 
 type providerRateBudget struct {
-	mu      sync.Mutex
-	tokens  float64
-	updated time.Time
+	mu         sync.Mutex
+	tokens     float64
+	updated    time.Time
+	retryAfter time.Time
+}
+
+func (b *providerRateBudget) deferUntil(until time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until.After(b.retryAfter) {
+		b.retryAfter = until
+	}
+}
+
+func (b *providerRateBudget) cooling(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return now.Before(b.retryAfter)
 }
 
 func endpointID(url string) string {
@@ -267,6 +282,9 @@ func (c *Client) attemptValidated(ctx context.Context, url, method string, param
 		return ctx.Err()
 	}
 	s := c.state(url)
+	if s.budget.cooling(time.Now()) {
+		return &CallError{ProviderID: endpointID(url), Class: RateLimited, Code: "RPC_HTTP_RETRY_AFTER"}
+	}
 	p := c.getPolicy()
 	if p.RequestsPerSecond > 0 {
 		cost := 1.0
