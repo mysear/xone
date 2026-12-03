@@ -1207,6 +1207,8 @@ fn search_candidates_inner(
             .cmp(&fundable(a))
             .then_with(|| compare_input_rates(a, b))
     });
+    let mut seen_routes = BTreeSet::new();
+    candidates.retain(|candidate| seen_routes.insert(candidate.edges.clone()));
     if candidates.len() > budget.max_candidates {
         exhausted = true;
         if fallback.is_none() && budget.split_parts > 1 {

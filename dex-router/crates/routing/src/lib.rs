@@ -1394,6 +1394,16 @@ fn search_candidates_inner(
     found.sort_by(|a, b| {
         compare_output_rates((&a.1, &a.2), (&b.1, &b.2)).then_with(|| a.0.tokens.cmp(&b.0.tokens))
     });
+    let full_routes: BTreeSet<_> = found
+        .iter()
+        .filter(|candidate| candidate.0.amount_in == *input)
+        .map(|candidate| candidate.0.edges.clone())
+        .collect();
+    let mut seen_routes = BTreeSet::new();
+    found.retain(|candidate| {
+        (candidate.0.amount_in == *input || !full_routes.contains(&candidate.0.edges))
+            && seen_routes.insert(candidate.0.edges.clone())
+    });
     if found.len() > budget.max_candidates {
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
