@@ -1625,7 +1625,8 @@ impl HistoryQueue {
                 }
                 return Err(err("HISTORY_CORRUPT"));
             }
-            if state.paused || state.local_records() == 0
+            if state.paused
+                || state.local_records() == 0
                 || local.as_deref() != Some(page.payload.as_ref())
             {
                 return Err(err("HISTORY_ARCHIVE_STALE"));
@@ -1651,12 +1652,10 @@ impl HistoryQueue {
             {
                 let stored: history_runtime::HistoryEdge =
                     serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if stored.predecessor != edge.predecessor
-                    || (stored.successor.is_some()
-                        && edge.successor.is_some()
-                        && stored.successor != edge.successor)
-                {
-                    return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                if boundary_upgrade(&stored, edge)? {
+                    let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
+                    added_bytes += encoded.len().saturating_sub(row.len()) as u64;
+                    batch.put(edge_key, encoded);
                 }
             } else {
                 let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
