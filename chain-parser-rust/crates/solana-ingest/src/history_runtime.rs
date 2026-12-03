@@ -2945,7 +2945,7 @@ impl HistoryRuntime {
         for pin in pins {
             manifests.push(remote.load_history_manifest(pin, self.limits.max_batch_bytes));
         }
-        let receipts: Vec<_> = stream::iter(manifests)
+        let mut receipts: Vec<_> = stream::iter(manifests)
             .buffered(RESTORE_PARALLEL_READS)
             .try_collect()
             .await?;
@@ -2962,10 +2962,18 @@ impl HistoryRuntime {
                 .ok_or_else(|| err("HISTORY_ARCHIVE_MANIFEST"))?;
             if manifest.dataset != target.dataset
                 || manifest.canonical_revision != revision
+                || manifest.from > manifest.to
                 || manifest.to >= target.head.slot
             {
                 return Err(err("HISTORY_ARCHIVE_IDENTITY"));
             }
+        }
+        receipts.sort_unstable_by_key(|receipt| receipt.manifest.from);
+        if receipts
+            .windows(2)
+            .any(|pair| pair[0].manifest.to >= pair[1].manifest.from)
+        {
+            return Err(err("HISTORY_ARCHIVE_OVERLAP"));
         }
         let mut pages = Vec::with_capacity(pins.len());
         let mut anchors = BTreeMap::from([(
