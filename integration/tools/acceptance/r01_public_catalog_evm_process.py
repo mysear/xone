@@ -281,17 +281,20 @@ def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=
                     'slippageBps': 0,
                     'verification': 'FAST',
                 }
-                exact_out = read_http(router+'/v1/quote', token, exact_out_request)
+                exact_out = read_http(router+'/v1/quote-exact-out', token, exact_out_request)
                 result[field] = {'request': exact_out_request, 'reply': exact_out}
                 require(exact_out['status'] == 200, 'NORMAL_SLIPSTREAM_EXACT_OUT_REJECTED')
                 body = exact_out['body']
                 require(body['snapshotRef'] == q['snapshotRef'] and body['estimateOnly'] is True
                         and body['kind'] == 'EXACT_OUT', 'NORMAL_SLIPSTREAM_EXACT_OUT_BINDING')
                 route, = body['routes']
-                require([edge['pool_id'] for edge in route['edges']] == [row['pool']],
+                require(route['tokens'] == [sell, buy]
+                        and [(edge['pool_id'], edge['protocol']) for edge in route['edges']]
+                        == [(row['pool'], 'aerodrome-slipstream')],
                         'NORMAL_SLIPSTREAM_EXACT_OUT_POOL_SCOPE')
                 require(0 < int(body['requiredSellAmount']) <= int(max_input)
-                        and int(body['grossBuyAmount']) >= int(target_output),
+                        and body['buyAmount'] == body['grossBuyAmount'] == target_output
+                        and body['consumedIn'] == body['requiredSellAmount'] and body['refund'] == '0',
                         'NORMAL_SLIPSTREAM_EXACT_OUT_SEALED_INPUT_BOUND')
                 if reference_input is not None:
                     result[field]['quoter_required_sell_amount'] = reference_input

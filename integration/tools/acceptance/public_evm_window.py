@@ -503,7 +503,8 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
                 and quote['kind'] == kind and quote['estimateOnly'] is True, 'PUBLIC_WINDOW_QUOTE_SNAPSHOT')
         route, = quote['routes']
         edge, = route['path']['edges'] if kind == 'EXACT_IN' else route['edges']
-        require(edge['pool_id'] == probe['pool'] and edge['zero_for_one'] is (request['sellToken'] == probe['token0'])
+        require(edge['pool_id'] == probe['pool'] and edge['protocol'] == probe['protocol']
+                and edge['zero_for_one'] is (request['sellToken'] == probe['token0'])
                 and edge['to'] == request['buyToken'], 'PUBLIC_WINDOW_QUOTE_ROUTE')
         reserve_in, reserve_out = reserves[request['sellToken']], reserves[request['buyToken']]
         if kind == 'EXACT_IN':

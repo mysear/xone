@@ -392,7 +392,8 @@ class PublicWindow(unittest.TestCase):
         for forward, buy, sell in ((True, '1333333333333333333', '666666666666666667'),
                                    (False, '400000000000000000', '4000000000000000001')):
             base = dict(chainKey='evm:1', snapshotRef=ref, estimateOnly=True)
-            edges = [dict(pool_id='pool', zero_for_one=forward, to='b' if forward else 'a')]
+            edges = [dict(pool_id='pool', protocol=probe['protocol'],
+                          zero_for_one=forward, to='b' if forward else 'a')]
             quotes.append(dict(base, kind='EXACT_IN', routes=[dict(path=dict(edges=edges))],
                                consumedIn=str(10**18), grossBuyAmount=buy, refund='0'))
             quotes.append(dict(base, kind='EXACT_OUT', routes=[dict(edges=edges)], buyAmount=str(10**18),
