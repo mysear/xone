@@ -392,20 +392,21 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V11";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V12";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
 fn prioritize_split_capacity<T>(
     candidates: &mut [T],
-    limit: usize,
+    (limit, max_splits): (usize, usize),
     target: &Amount,
     max_input: Option<&Amount>,
     probe: impl Fn(&T) -> Option<(&Amount, &Amount)>,
     edges: impl Fn(&T) -> &[Edge],
     check_deadline: impl Fn() -> Result<()>,
 ) -> Result<()> {
-    if limit <= 1 || candidates.len() <= limit {
+    let cover_limit = limit.min(max_splits);
+    if cover_limit <= 1 || candidates.len() <= limit {
         return Ok(());
     }
     let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>| {
@@ -438,7 +439,7 @@ fn prioritize_split_capacity<T>(
             if total >= target.0 {
                 return Ok(Some(selected));
             }
-            if selected.len() == limit {
+            if selected.len() == cover_limit {
                 break;
             }
         }
@@ -504,7 +505,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     ];
     prioritize_split_capacity(
         &mut probes,
-        2,
+        (2, 2),
         &"100".parse().unwrap(),
         None,
         |probe| Some((&probe.0, &probe.0)),
@@ -525,7 +526,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     ];
     prioritize_split_capacity(
         &mut probes,
-        2,
+        (2, 2),
         &"100".parse().unwrap(),
         None,
         |probe| Some((&probe.0, &probe.0)),
@@ -535,6 +536,27 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     .unwrap();
     assert_eq!(probes[0].1, [edge("first")]);
     assert_eq!(probes[1].1, [edge("second")]);
+
+    let small: Amount = "40".parse().unwrap();
+    let large: Amount = "60".parse().unwrap();
+    let mut probes = [
+        (small.clone(), vec![edge("first")]),
+        (small.clone(), vec![edge("second")]),
+        (small, vec![edge("independent")]),
+        (large, vec![edge("first"), edge("second")]),
+    ];
+    prioritize_split_capacity(
+        &mut probes,
+        (3, 2),
+        &"100".parse().unwrap(),
+        None,
+        |probe| Some((&probe.0, &probe.0)),
+        |probe| &probe.1,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(probes[0].1, [edge("first"), edge("second")]);
+    assert_eq!(probes[1].1, [edge("independent")]);
 }
 
 #[test]
@@ -557,7 +579,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
     ];
     prioritize_split_capacity(
         &mut probes,
-        2,
+        (2, 2),
         &"100".parse().unwrap(),
         Some(&cap),
         |probe| Some((&probe.0, &probe.1)),
@@ -1142,6 +1164,21 @@ pub fn search_bounded_with_funds(
     search_candidates(graph, pools, (sell, buy), input, budget, execution, None)
 }
 
+#[derive(Clone, Copy)]
+pub struct SplitRefinement {
+    pub cutoff: Instant,
+    pub max_splits: usize,
+}
+
+impl From<Instant> for SplitRefinement {
+    fn from(cutoff: Instant) -> Self {
+        Self {
+            cutoff,
+            max_splits: usize::MAX,
+        }
+    }
+}
+
 /// Stop optional candidate expansion after a complete input path is available.
 pub fn search_with_refinement_cutoff(
     graph: &Graph,
@@ -1150,7 +1187,7 @@ pub fn search_with_refinement_cutoff(
     input: &Amount,
     budget: Budget,
     execution: SearchExecution<'_>,
-    refine_until: Instant,
+    refinement: impl Into<SplitRefinement>,
 ) -> Result<SearchResult> {
     search_candidates(
         graph,
@@ -1159,7 +1196,7 @@ pub fn search_with_refinement_cutoff(
         input,
         budget,
         execution,
-        Some(refine_until),
+        Some(refinement.into()),
     )
 }
 
@@ -1192,7 +1229,7 @@ fn search_candidates(
     input: &Amount,
     budget: Budget,
     execution: SearchExecution<'_>,
-    refine_until: Option<Instant>,
+    refinement: Option<SplitRefinement>,
 ) -> Result<SearchResult> {
     let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
@@ -1202,7 +1239,7 @@ fn search_candidates(
             input,
             budget,
             execution,
-            refine_until,
+            refinement,
         )
     });
     result.map(|mut result| {
@@ -1220,7 +1257,7 @@ fn search_candidates_inner(
     input: &Amount,
     budget: Budget,
     execution: SearchExecution<'_>,
-    refine_until: Option<Instant>,
+    refinement: Option<SplitRefinement>,
 ) -> Result<SearchResult> {
     let funds = execution.funds;
     if graph.chain_key.starts_with("solana:") && input.0.bits() > 64 {
@@ -1264,7 +1301,7 @@ fn search_candidates_inner(
     // Split probes can share pool liquidity. Only a proven full order is
     // sufficient to hand off early from search to allocation.
     let cutoff_reached = |has_full_path| {
-        has_full_path && refine_until.is_some_and(|cutoff| Instant::now() >= cutoff)
+        has_full_path && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff)
     };
     let mut evaluations = 0;
     let mut probes = vec![input.clone()];
@@ -1634,7 +1671,10 @@ fn search_candidates_inner(
         if fallback.is_none() && budget.split_parts > 1 {
             prioritize_split_capacity(
                 &mut found,
-                budget.max_candidates,
+                (
+                    budget.max_candidates,
+                    refinement.map_or(usize::MAX, |limits| limits.max_splits),
+                ),
                 input,
                 None,
                 |candidate| Some((&candidate.0.amount_in, &candidate.0.amount_in)),

@@ -225,7 +225,10 @@ fn calculate_inner(
                 &sell,
                 budget,
                 search,
-                super::state_policy::candidate_refinement_cutoff(deadline),
+                xone_routing::SplitRefinement {
+                    cutoff: super::state_policy::candidate_refinement_cutoff(deadline),
+                    max_splits: limits.max_splits,
+                },
             )?;
             let result = xone_optimizer::optimize_with_refinement_cutoff(
                 &view.pools,
@@ -333,7 +336,10 @@ fn calculate_inner(
                 (&buy, &max_sell),
                 budget,
                 search,
-                super::state_policy::candidate_refinement_cutoff(deadline),
+                xone_routing::SplitRefinement {
+                    cutoff: super::state_policy::candidate_refinement_cutoff(deadline),
+                    max_splits: limits.max_splits,
+                },
             )?;
             let result = xone_optimizer::exact_out::optimize_with_refinement_cutoff(
                 &view.pools,

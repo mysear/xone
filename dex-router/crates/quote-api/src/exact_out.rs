@@ -233,7 +233,10 @@ impl Api {
                         }),
                         funds: Some(funds),
                     },
-                    crate::state_policy::candidate_refinement_cutoff(deadline),
+                    xone_routing::SplitRefinement {
+                        cutoff: crate::state_policy::candidate_refinement_cutoff(deadline),
+                        max_splits: allocation_limits.max_splits,
+                    },
                 )?;
                 let expires = now_ms()
                     .checked_add(routing.quote_ttl_ms)

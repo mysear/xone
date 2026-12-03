@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V15";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V16";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -805,7 +805,7 @@ pub fn search_with_refinement_cutoff(
     (output, max_input): (&Amount, &Amount),
     budget: Budget,
     execution: SearchExecution<'_>,
-    refine_until: Instant,
+    refinement: impl Into<crate::SplitRefinement>,
 ) -> Result<ExactOutSearchResult> {
     search_candidates(
         graph,
@@ -814,7 +814,7 @@ pub fn search_with_refinement_cutoff(
         output,
         budget,
         execution,
-        Some((refine_until, max_input)),
+        Some((refinement.into(), max_input)),
     )
 }
 
@@ -825,7 +825,7 @@ fn search_candidates(
     output: &Amount,
     budget: Budget,
     execution: SearchExecution<'_>,
-    refinement: Option<(Instant, &Amount)>,
+    refinement: Option<(crate::SplitRefinement, &Amount)>,
 ) -> Result<ExactOutSearchResult> {
     let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
@@ -853,7 +853,7 @@ fn search_candidates_inner(
     output: &Amount,
     budget: Budget,
     execution: SearchExecution<'_>,
-    refinement: Option<(Instant, &Amount)>,
+    refinement: Option<(crate::SplitRefinement, &Amount)>,
 ) -> Result<ExactOutSearchResult> {
     let input_bits = refinement.map_or(0, |(_, max_input)| max_input.0.bits());
     let amount_bits = output.0.bits().max(input_bits);
@@ -918,9 +918,9 @@ fn search_candidates_inner(
     let mut refinement_deadline_hit = false;
     // Independently priced shards do not establish a jointly fundable allocation.
     let cutoff_reached = |full: Option<&ExactOutPathQuote>| {
-        refinement.is_some_and(|(cutoff, max_input)| {
+        refinement.is_some_and(|(limits, max_input)| {
             full.is_some_and(|path| &path.amount_in <= max_input)
-                && Instant::now() >= cutoff
+                && Instant::now() >= limits.cutoff
         })
     };
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
@@ -1242,7 +1242,10 @@ fn search_candidates_inner(
         if fallback.is_none() && budget.split_parts > 1 {
             crate::prioritize_split_capacity(
                 &mut candidates,
-                budget.max_candidates,
+                (
+                    budget.max_candidates,
+                    refinement.map_or(usize::MAX, |(limits, _)| limits.max_splits),
+                ),
                 output,
                 refinement.map(|(_, max_input)| max_input),
                 |candidate| {
