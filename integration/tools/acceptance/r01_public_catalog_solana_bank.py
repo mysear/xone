@@ -549,6 +549,20 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         and estimate['quality'].get('quoteTimeoutMs') == timeout_ms
                         for estimate in estimates),
                 'historical-router-replay-timeout-binding')
+    for estimate in estimates:
+        quality = estimate.get('quality')
+        if not isinstance(quality, dict):
+            continue
+        traversal = quality.get('traversalBudget')
+        if traversal is not None:
+            require(isinstance(traversal, dict)
+                    and type(traversal.get('maxTouchedTicks')) is int
+                    and traversal['maxTouchedTicks'] > 0
+                    and type(traversal.get('consumedSteps')) is int
+                    and 0 <= traversal['consumedSteps'] <= traversal['maxTouchedTicks']
+                    and type(traversal.get('budgetExhausted')) is bool
+                    and (not traversal['budgetExhausted'] or quality.get('budgetExhausted') is True),
+                    'historical-router-replay-traversal-budget')
     return result
 
 
