@@ -141,19 +141,6 @@ pub(crate) fn rotate(
             return Err(err("WAL_SEGMENT_COUNT_LIMIT"));
         }
     }
-    old.sort_by(|a, b| a.0.cmp(&b.0));
-    while old.len() >= max_segments || total.checked_add(bytes).is_none_or(|n| n > max_bytes) {
-        let index = old
-            .iter()
-            .position(|(_, m, _)| m.sessions.is_disjoint(protected))
-            .ok_or_else(|| err("WAL_SEGMENT_REFERENCES_PROTECTED"))?;
-        let (p, _, n) = old.remove(index);
-        std::fs::remove_dir_all(&p).map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
-        std::fs::File::open(&root)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
-        total -= n;
-    }
     // The capture worker has closed its writer before inventorying the archive.
     let mut sessions = BTreeSet::new();
     {
@@ -202,15 +189,40 @@ pub(crate) fn rotate(
     std::fs::File::open(active)
         .and_then(|f| f.sync_all())
         .map_err(|_| err("WAL_SEGMENT_WRITE"))?;
-    if size(active)?
-        .checked_add(total)
-        .is_none_or(|n| n > max_bytes)
-    {
+    // Account for the owner manifest itself before choosing any GC victims.
+    let sealed_bytes = size(active)?;
+    if sealed_bytes > max_bytes {
         return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
     }
     let destination = root.join(format!("{}-{}", proof.session_id, proof.cursor.sequence));
     if destination.exists() {
         return Err(err("WAL_SEGMENT_ALREADY_EXISTS"));
+    }
+    old.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut retained_count = old.len();
+    let mut evictions = Vec::new();
+    for (path, segment, stored) in old {
+        if retained_count < max_segments
+            && total.checked_add(sealed_bytes).is_some_and(|n| n <= max_bytes)
+        {
+            break;
+        }
+        if segment.sessions.is_disjoint(protected) {
+            evictions.push(path);
+            retained_count -= 1;
+            total -= stored;
+        }
+    }
+    if retained_count >= max_segments
+        || total.checked_add(sealed_bytes).is_none_or(|n| n > max_bytes)
+    {
+        return Err(err("WAL_SEGMENT_REFERENCES_PROTECTED"));
+    }
+    for path in evictions {
+        std::fs::remove_dir_all(&path).map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
+        std::fs::File::open(&root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
     }
     std::fs::rename(active, &destination).map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
     std::fs::File::open(&root)
