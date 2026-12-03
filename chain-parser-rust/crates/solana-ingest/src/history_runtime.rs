@@ -2794,6 +2794,9 @@ impl HistoryRuntime {
                         _ = changes.changed() => break,
                         _ = tokio::time::sleep_until((now + retry).min(deadline)) => {}
                     }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(e);
+                    }
                 }
                 result => return result.map(Some),
             }
