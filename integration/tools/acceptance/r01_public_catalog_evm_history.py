@@ -238,16 +238,21 @@ def capture_receipts(directory):
         require(header['hash'] == anchor['hash'] and header['number'] == hex(anchor['height']),
                 'RECEIPT_HEADER_ANCHOR')
         genesis_height = {10: 105235063, 8453: 0}.get(anchor['chain_id'])
+        parent_field = None
         if genesis_height is not None and anchor['height'] > genesis_height:
+            parent_field = 'op_fee_parent'
+        elif anchor['chain_id'] == 1 and anchor['height'] >= 12965000:
+            parent_field = 'ethereum_fee_parent'
+        if parent_field is not None:
             for endpoint in saved['endpoints']:
                 ref, parent = call(endpoint, 'eth_getBlockByHash',
-                                   [header['parentHash'], False], 'op-fee-parent')
+                                   [header['parentHash'], False], parent_field.replace('_', '-'))
                 if (isinstance(parent, dict)
                         and parent.get('hash') == header['parentHash']
                         and parent.get('number') == hex(anchor['height'] - 1)):
-                    result['op_fee_parent'] = ref
+                    result[parent_field] = ref
                     break
-            require('op_fee_parent' in result, 'FIXED_OP_FEE_PARENT_UNAVAILABLE')
+            require(parent_field in result, 'FIXED_FEE_PARENT_UNAVAILABLE')
         result['receipts'] = capture_block_receipts(saved['endpoints'], header, call)
     write_new(output, (json.dumps(result, indent=2) + '\n').encode())
     return result

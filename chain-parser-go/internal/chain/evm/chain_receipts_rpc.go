@@ -452,13 +452,20 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 	if !sameReceiptAnchor(target, header.Block) {
 		return empty, errors.New("NATIVE_PROOF_TARGET_IDENTITY")
 	}
-	var opFeeParent json.RawMessage
-	if header.needsOPFeeParent(r.chainKey) {
-		opFeeParent, err = r.call("eth_getBlockByHash", []any{header.Block.ParentHash, false})
+	var opFeeParent, ethereumFeeParent json.RawMessage
+	if header.needsOPFeeParent(r.chainKey) || header.needsEthereumFeeParent() {
+		parent, err := r.call("eth_getBlockByHash", []any{header.Block.ParentHash, false})
 		if err != nil {
 			return empty, err
 		}
-		if err = verifyOPFeeParent(r.ctx, r.chainKey, header, opFeeParent); err != nil {
+		if r.chainKey == "evm:1" {
+			err = verifyEthereumFeeParent(r.ctx, header, parent)
+			ethereumFeeParent = parent
+		} else {
+			err = verifyOPFeeParent(r.ctx, r.chainKey, header, parent)
+			opFeeParent = parent
+		}
+		if err != nil {
 			return empty, err
 		}
 	}
@@ -499,11 +506,12 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 	}
 	bodyCopy := body
 	version := uint64(1)
-	if len(opFeeParent) != 0 {
-		version = nativeReceiptEvidenceWithOPParent
-		coverage.OPParentBaseFeeProven = true
+	if len(opFeeParent) != 0 || len(ethereumFeeParent) != 0 {
+		version = nativeReceiptEvidenceWithFeeParent
 	}
-	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: version, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy, OPFeeParent: opFeeParent}
+	coverage.OPParentBaseFeeProven = len(opFeeParent) != 0
+	coverage.EthereumParentBaseFeeProven = len(ethereumFeeParent) != 0
+	coverage.Evidence = &NativeReceiptEvidence{SchemaVersion: version, ChainKey: r.chainKey, GenesisHash: r.genesis, NativeSemanticsID: coverage.NativeSemanticsID, Kind: "own-header-receipts", Block: &bodyCopy, OPFeeParent: opFeeParent, EthereumFeeParent: ethereumFeeParent}
 	coverage.ProofBytesUsed += r.limits.MaxBytes - r.budget.remaining
 	return coverage, nil
 }

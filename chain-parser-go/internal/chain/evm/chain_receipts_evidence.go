@@ -22,10 +22,11 @@ type NativeReceiptEvidence struct {
 	Bor                 *BorReceiptProof       `json:"bor,omitempty"`
 	Block               *ExecutionReceiptBlock `json:"block,omitempty"`
 	OPFeeParent         json.RawMessage        `json:"op_fee_parent,omitempty"`
+	EthereumFeeParent   json.RawMessage        `json:"ethereum_fee_parent,omitempty"`
 	BorObservedReceipts []Receipt              `json:"bor_observed_receipts,omitempty"`
 }
 
-const nativeReceiptEvidenceWithOPParent = 2
+const nativeReceiptEvidenceWithFeeParent = 2
 
 func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target RawBlock, evidence NativeReceiptEvidence, limits ReceiptProofLimits) (VerifiedReceiptCoverage, error) {
 	var out VerifiedReceiptCoverage
@@ -39,15 +40,22 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 	if err != nil {
 		return out, err
 	}
-	hasParent := len(evidence.OPFeeParent) != 0
-	if (evidence.SchemaVersion != 1 && evidence.SchemaVersion != nativeReceiptEvidenceWithOPParent) ||
+	hasOPParent := len(evidence.OPFeeParent) != 0
+	hasEthereumParent := len(evidence.EthereumFeeParent) != 0
+	hasParent := hasOPParent || hasEthereumParent
+	if (evidence.SchemaVersion != 1 && evidence.SchemaVersion != nativeReceiptEvidenceWithFeeParent) ||
 		evidence.ChainKey != chainKey || !strings.EqualFold(evidence.GenesisHash, genesis) || evidence.NativeSemanticsID == "" {
 		return out, errors.New("NATIVE_EVIDENCE_IDENTITY")
 	}
-	if evidence.SchemaVersion == nativeReceiptEvidenceWithOPParent && !hasParent {
+	if evidence.SchemaVersion == nativeReceiptEvidenceWithFeeParent && !hasParent {
+		if chainKey == "evm:1" {
+			return out, errors.New("ETH_HEADER_FEE_PARENT_MISSING")
+		}
 		return out, errors.New("OP_HEADER_FEE_PARENT_MISSING")
 	}
-	if hasParent && evidence.Kind != "own-header-receipts" {
+	if (hasParent && evidence.Kind != "own-header-receipts") ||
+		(hasOPParent && chainKey != "evm:10" && chainKey != "evm:8453") ||
+		(hasEthereumParent && chainKey != "evm:1") {
 		return out, errors.New("NATIVE_EVIDENCE_AUTHORITY_INVALID")
 	}
 	switch evidence.Kind {
@@ -78,11 +86,19 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 			return out, errors.New("NATIVE_EVIDENCE_TARGET_IDENTITY")
 		}
 		// Version 1 archives can predate parent retention.
-		if hasParent {
+		if hasOPParent {
 			if err = budget.charge(len(evidence.OPFeeParent)); err != nil {
 				return out, err
 			}
 			if err = verifyOPFeeParent(ctx, chainKey, header, evidence.OPFeeParent); err != nil {
+				return out, err
+			}
+		}
+		if hasEthereumParent {
+			if err = budget.charge(len(evidence.EthereumFeeParent)); err != nil {
+				return out, err
+			}
+			if err = verifyEthereumFeeParent(ctx, header, evidence.EthereumFeeParent); err != nil {
 				return out, err
 			}
 		}
@@ -126,7 +142,8 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 	if out.NativeSemanticsID != evidence.NativeSemanticsID {
 		return VerifiedReceiptCoverage{}, errors.New("NATIVE_EVIDENCE_SEMANTICS_MISMATCH")
 	}
-	out.OPParentBaseFeeProven = hasParent
+	out.OPParentBaseFeeProven = hasOPParent
+	out.EthereumParentBaseFeeProven = hasEthereumParent
 	copy := evidence
 	out.Evidence = &copy
 	return out, nil

@@ -13,7 +13,7 @@ func TestNativeEvidenceWithOPParentRequiresParentResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence := NativeReceiptEvidence{
-		SchemaVersion: nativeReceiptEvidenceWithOPParent, ChainKey: chain,
+		SchemaVersion: nativeReceiptEvidenceWithFeeParent, ChainKey: chain,
 		GenesisHash: genesis, NativeSemanticsID: "base", Kind: "own-header-receipts",
 	}
 	_, err = VerifyNativeReceiptEvidence(t.Context(), chain, RawBlock{}, evidence, nativeProofTestLimits())

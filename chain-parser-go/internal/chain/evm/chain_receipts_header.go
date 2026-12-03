@@ -35,6 +35,7 @@ type ChainHeaderCommitment struct {
 	opFeeRecipient      common.Address // From the locally hash-verified OP header only.
 	ethExcessBlobGas    *uint64
 	ethBlobGasUsed      *uint64
+	ethFeeHeader        *types.Header
 	opDAFootprint       *uint64
 	opFeeHeader         *types.Header
 	ethBaseFeeWei       string           // From the locally hash-verified Ethereum header.
@@ -128,6 +129,7 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 			return out, err
 		}
 		out.ethBlobGasUsed = header.BlobGasUsed
+		out.ethFeeHeader = &header
 	}
 	if chainKey == "evm:1" || chainKey == "evm:10" {
 		out.randomness = header.MixDigest.Hex()

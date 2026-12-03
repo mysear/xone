@@ -146,10 +146,11 @@ func TestPublicCatalogFixedReceiptRoot(t *testing.T) {
 		}
 		var fixture struct {
 			blockInput
-			ChainKey    string     `json:"chain_key"`
-			Header      reference  `json:"header"`
-			OPFeeParent *reference `json:"op_fee_parent"`
-			SAE         *struct {
+			ChainKey          string     `json:"chain_key"`
+			Header            reference  `json:"header"`
+			OPFeeParent       *reference `json:"op_fee_parent"`
+			EthereumFeeParent *reference `json:"ethereum_fee_parent"`
+			SAE               *struct {
 				GenesisHash     string       `json:"genesis_hash"`
 				SettlingHeaders []reference  `json:"settling_headers"`
 				Window          []blockInput `json:"window"`
@@ -165,9 +166,13 @@ func TestPublicCatalogFixedReceiptRoot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fixture.OPFeeParent != nil {
+			feeParent := fixture.OPFeeParent
+			if fixture.ChainKey == "evm:1" {
+				feeParent = fixture.EthereumFeeParent
+			}
+			if feeParent != nil {
 				var parent json.RawMessage
-				params := readRPC(t, *fixture.OPFeeParent, "eth_getBlockByHash", &parent)
+				params := readRPC(t, *feeParent, "eth_getBlockByHash", &parent)
 				var hash string
 				var full bool
 				if len(params) != 2 || json.Unmarshal(params[0], &hash) != nil ||
@@ -175,7 +180,12 @@ func TestPublicCatalogFixedReceiptRoot(t *testing.T) {
 					json.Unmarshal(params[1], &full) != nil || full {
 					t.Fatal("parent request does not point to the verified block's parent header")
 				}
-				if err := verifyOPFeeParent(t.Context(), fixture.ChainKey, commitment, parent); err != nil {
+				if fixture.ChainKey == "evm:1" {
+					err = verifyEthereumFeeParent(t.Context(), commitment, parent)
+				} else {
+					err = verifyOPFeeParent(t.Context(), fixture.ChainKey, commitment, parent)
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
