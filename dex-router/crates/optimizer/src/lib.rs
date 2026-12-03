@@ -222,6 +222,14 @@ impl AllocationExecution<'_> {
 
     fn finish_allocation(&self, refinement: Result<()>, has_best: bool) -> Result<(bool, bool)> {
         match self.finish(refinement) {
+            Err(error) if error.0 == cost_scoring::COST_BUDGET_EXHAUSTED => {
+                self.check_deadline()?;
+                if has_best {
+                    Ok((false, true))
+                } else {
+                    Err(err("BUDGET_EXHAUSTED"))
+                }
+            }
             Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" && has_best => {
                 self.check_deadline()?;
                 Ok((false, true))

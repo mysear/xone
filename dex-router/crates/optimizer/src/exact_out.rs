@@ -931,12 +931,12 @@ fn optimize_inner<'a>(
         }
         Ok(())
     });
-    let (refinement_deadline_hit, traversal_exhausted) = solver
+    let (refinement_deadline_hit, work_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.best.is_some())?;
     solver.exhausted |= seed_limited
         || refinement_deadline_hit
-        || traversal_exhausted
+        || work_exhausted
         || (off_grid.len() != 0 && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {

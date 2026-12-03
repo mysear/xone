@@ -123,6 +123,10 @@ impl Model {
         *self.unavailable.entry(reason.into()).or_default() += 1;
         Ok(CandidateCost::Unavailable)
     }
+    fn budget_exhausted(&mut self, reason: &str) -> Result<CandidateCost> {
+        *self.unavailable.entry(reason.into()).or_default() += 1;
+        Ok(CandidateCost::BudgetExhausted)
+    }
     pub(crate) fn set_allocation_cutoff(
         &mut self,
         until: Instant,
@@ -160,7 +164,7 @@ impl Model {
             "SIMULATION_TIMEOUT" | "SBF_SIMULATION_TIMEOUT" if Instant::now() >= cutoff => {
                 self.attempt_deadline_hits += 1;
                 if cutoff == self.fee_cutoff {
-                    self.missing("SIMULATION_DEADLINE_EXHAUSTED")
+                    self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED")
                 } else {
                     self.missing("SIMULATION_ATTEMPT_DEADLINE")
                 }
@@ -233,7 +237,7 @@ impl Model {
             return Ok(assessment.clone());
         }
         if Instant::now() >= self.fee_cutoff {
-            return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
+            return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
         if let Some(api) = self.solana_api.clone() {
             return self.evaluate_solana(api, selection, input, output, exact_out);
@@ -280,7 +284,7 @@ impl Model {
             }
             self.check_request()?;
             if Instant::now() >= self.fee_cutoff {
-                return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
+                return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
             }
             // The same allocation can be encountered in multiple search phases.
             // A failed template attempt must consume budget only once per plan.
@@ -294,11 +298,11 @@ impl Model {
             Err(e) => return Err(e),
         };
         if self.attempts >= self.max_plans {
-            return self.missing("MAX_SIMULATION_PLANS");
+            return self.budget_exhausted("MAX_SIMULATION_PLANS");
         }
         let execution_deadline = self.next_fee_deadline(self.attempts);
         if Instant::now() >= self.fee_cutoff {
-            return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
+            return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
         self.attempts += 1;
         let plan_hash = plan_hash.clone();
@@ -344,11 +348,11 @@ impl Model {
         let token = cost_token(&context, exact_out);
         let needs_price = !solana_fee_uses_native_units(token);
         if self.attempts >= self.max_plans {
-            return self.missing("MAX_SIMULATION_PLANS");
+            return self.budget_exhausted("MAX_SIMULATION_PLANS");
         }
         let until = self.next_fee_deadline(self.attempts);
         if Instant::now() >= self.fee_cutoff {
-            return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
+            return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
         self.attempts += 1;
         let plan_hash = match &selection {

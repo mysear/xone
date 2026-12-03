@@ -9,6 +9,8 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use xone_domain::{Amount, Result};
 
+pub(crate) const COST_BUDGET_EXHAUSTED: &str = "CANDIDATE_COST_BUDGET_EXHAUSTED";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CostRanking {
     pub model_version: &'static str,
@@ -49,6 +51,7 @@ pub enum CandidateCost {
     Priced(Amount),
     Unavailable,
     ExecutionRejected,
+    BudgetExhausted,
 }
 
 impl From<Option<Amount>> for CandidateCost {
@@ -147,7 +150,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
-        let result = match (self.evaluator)(allocation) {
+        let result = (self.evaluator)(allocation).and_then(|result| match result {
+            CandidateCost::BudgetExhausted => Err(xone_domain::err(COST_BUDGET_EXHAUSTED)),
+            result => Ok(result),
+        });
+        let result = match result {
             Ok(result) => result,
             Err(error) => {
                 self.interrupted += 1;
@@ -165,6 +172,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
                 self.rejected += 1;
                 return Ok(false);
             }
+            CandidateCost::BudgetExhausted => unreachable!("budget cutoffs return before scoring"),
         };
         cost.to_be_bytes()?;
         let objective = allocation.objective(&cost);
@@ -187,7 +195,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         let priced = self.evaluated - self.unavailable - self.rejected;
         let applied = priced > 0 && self.unavailable == 0;
         let mut ranking = CostRanking {
-            model_version: "xone-candidate-cost-ranking/2",
+            model_version: "xone-candidate-cost-ranking/3",
             scope: if evaluated_off_grid {
                 "EVALUATED_COMPLETE_ALLOCATIONS_ON_AND_OFF_ORDERED_GRID"
             } else {
