@@ -94,21 +94,26 @@ def complete_deployment_snapshots(observations):
 
 
 def summarize(targets, observations):
-    cross_protocol = [row for row in observations
-                      if len({protocol_family(profile)
-                              for profile in row.get('route_protocols', ())}) > 1]
     rows = []
     cross_protocol_combinations = []
     deployments = []
     for target in targets.values():
         chain = target['chain_key']
+        planned_families = set(target['planned_protocols'])
+        chain_rows = [row for row in observations if row['chain'] == chain]
+        cross_protocol = [
+            row for row in chain_rows if row['route_hops'] >= 2
+            and len(planned_families.intersection(
+                protocol_family(profile) for profile in row.get('route_protocols', ())
+            )) >= 2
+        ]
         probes = [target.get('public_pool_probe', {}),
                   *target.get('additional_public_pool_probes', {}).values()]
         configured_profiles = {probe['protocol'] for probe in probes if 'protocol' in probe}
         for protocol, pool_id in sorted({(probe['protocol'], probe['pool']) for probe in probes
                                          if 'protocol' in probe and 'pool' in probe}):
-            pool_rows = [row for row in observations if row['chain'] == chain
-                         and row['protocol'] == protocol and row['pool_id'] == pool_id]
+            pool_rows = [row for row in chain_rows
+                         if row['protocol'] == protocol and row['pool_id'] == pool_id]
             deployments.append({
                 'chain': chain, 'profile': protocol, 'pool_id': pool_id,
                 'distinct_blocks': len({(row['height'], row['blockhash']) for row in pool_rows}),
@@ -116,10 +121,8 @@ def summarize(targets, observations):
                 'same_snapshot_bidirectional': complete_deployment_snapshots(pool_rows),
             })
         for family in target['planned_protocols']:
-            rows_for_family = [row for row in observations if row['chain'] == chain
-                               and matches_profile(family, row['protocol'])]
-            cross_protocol_rows = [row for row in cross_protocol if row['chain'] == chain
-                                   and matches_profile(family, row['protocol'])]
+            rows_for_family = [row for row in chain_rows if matches_profile(family, row['protocol'])]
+            cross_protocol_rows = [row for row in cross_protocol if matches_profile(family, row['protocol'])]
             configured_for_family = {profile for profile in configured_profiles
                                      if matches_profile(family, profile)}
             observed_profiles = {row['protocol'] for row in rows_for_family}
@@ -148,7 +151,7 @@ def summarize(targets, observations):
                          'missing_cross_protocol_directions': missing_directions(
                              cross_protocol_rows, minimum_hops=2),
                          'missing_multihop_directions': missing_directions(rows_for_family, minimum_hops=2)})
-            if len(target['planned_protocols']) > 1:
+            if len(planned_families) > 1:
                 cross_protocol_combinations.append(rows[-1])
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'configured_deployments': deployments,
