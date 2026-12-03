@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V26";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V27";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1044,6 +1044,7 @@ fn search_candidates_inner(
                 };
                 let stop_after_full = from == sell && cutoff_reached(full.as_ref());
                 let mut proposed = full.clone();
+                let mut rate_probe = None;
                 if !stop_after_full {
                     let full_is_usable = full.as_ref().is_some_and(|path| {
                         from != sell
@@ -1099,6 +1100,11 @@ fn search_candidates_inner(
                                 evaluations += 1;
                                 if let Ok(quote) = probe_path(&next_edges, larger) {
                                     if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) {
+                                                        if proposed.as_ref().is_some_and(|smaller| {
+                                                            compare_input_rates(smaller, &quote).is_lt()
+                                                        }) {
+                                                            rate_probe = proposed.take();
+                                                        }
                                         proposed = Some(quote);
                                     }
                                 }
@@ -1135,7 +1141,7 @@ fn search_candidates_inner(
                         }
                         full_terminal |= fundable_full.is_some();
                         let whole = execution.max_pools_per_hop.and(fundable_full).cloned();
-                        candidates.push((hop_group, candidate, whole, false));
+                        candidates.push((hop_group, candidate, whole, false, rate_probe));
                     }
                     if stop_after_full {
                         refinement_deadline_hit = true;
@@ -1201,7 +1207,7 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     if let Some(limit) = execution.max_pools_per_hop {
         let mut full_by_group = BTreeMap::<usize, usize>::new();
-        for (index, (group, _, whole, _)) in candidates.iter().enumerate() {
+        for (index, (group, _, whole, _, _)) in candidates.iter().enumerate() {
             if let Some(whole) = whole {
                 if full_by_group.get(group).is_none_or(|&best| {
                     candidates[best].2.as_ref().is_some_and(|old| {
@@ -1218,11 +1224,11 @@ fn search_candidates_inner(
         candidates.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| compare_input_rates(&a.1, &b.1))
+                .then_with(|| compare_input_rates(a.4.as_ref().unwrap_or(&a.1), b.4.as_ref().unwrap_or(&b.1)))
         });
         let mut group = 0;
         let mut retained = BTreeSet::new();
-        candidates.retain(|(candidate_group, candidate, _, _)| {
+        candidates.retain(|(candidate_group, candidate, _, _, _)| {
             if group != *candidate_group {
                 group = *candidate_group;
                 retained.clear();
@@ -1243,13 +1249,19 @@ fn search_candidates_inner(
         });
         fallback = candidates
             .iter()
-            .filter_map(|(_, _, whole, _)| whole.as_ref())
+            .filter_map(|(_, _, whole, _, _)| whole.as_ref())
             .min_by(|a, b| compare_input_rates(a, b))
             .cloned();
     }
     let mut candidates: Vec<_> = candidates
         .into_iter()
-        .map(|(_, quote, whole, reserved)| if reserved { whole.unwrap_or(quote) } else { quote })
+        .map(|(_, quote, whole, reserved, rate)| {
+            if let (true, Some(full)) = (reserved, whole) {
+                (full, rate.or(Some(quote)))
+            } else {
+                (quote, rate)
+            }
+        })
         .collect();
     if candidates.is_empty() {
         execution.check_budget()?;
@@ -1269,11 +1281,12 @@ fn search_candidates_inner(
     };
     // Keep useful, fundable shards ahead of probes that would need a smaller
     // allocation to fit the user's input limit.
-    candidates.sort_by(|a, b| {
+    candidates.sort_by(|(a, a_rate), (b, b_rate)| {
         fundable(b)
             .cmp(&fundable(a))
-            .then_with(|| compare_input_rates(a, b))
+            .then_with(|| compare_input_rates(a_rate.as_ref().unwrap_or(a), b_rate.as_ref().unwrap_or(b)))
     });
+    let mut candidates: Vec<_> = candidates.into_iter().map(|(quote, _)| quote).collect();
     crate::retain_unique_ranked_routes(
         &mut candidates,
         |candidate| &candidate.edges,
