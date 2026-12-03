@@ -76,6 +76,7 @@ impl Ledger {
                 blockhash: block.hash.clone(),
                 sha256: source.manifest_sha256,
                 bytes: source.manifest_bytes,
+                load_pool_ids: source.manifest_pool_ids,
                 pool_ids: snapshot
                     .pools
                     .iter()
@@ -1253,6 +1254,8 @@ pub(crate) struct NativeManifestRef {
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub load_pool_ids: Vec<String>,
 }
 impl Store {
     pub(crate) fn active_manifest_refs(&self) -> xone_domain::Result<Vec<NativeManifestRef>> {

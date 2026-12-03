@@ -340,7 +340,12 @@ impl Replay<'_> {
         if source.source_id != self.cfg.source_id {
             return Err(err("WAL_SEGMENT_OWNER_BINDING"));
         }
-        let chain = archived_chain(&self.catalog, self.chain, &reference.pool_ids)?;
+        let load_pool_ids = if reference.load_pool_ids.is_empty() {
+            &reference.pool_ids
+        } else {
+            &reference.load_pool_ids
+        };
+        let chain = archived_chain(&self.catalog, self.chain, load_pool_ids)?;
         let proof = BankManifest::load(
             &self.directory.join(&reference.filename),
             self.cfg,

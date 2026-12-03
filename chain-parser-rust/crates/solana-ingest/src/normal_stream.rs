@@ -45,6 +45,8 @@ pub struct StreamEvidence {
     #[serde(default)]
     pub manifest_bytes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) manifest_pool_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) intermediate_manifests: Vec<crate::owner_scope::NativeManifestRef>,
     pub catalog_revision: u64,
     pub catalog_identity: String,
@@ -579,7 +581,8 @@ impl Parser {
                             blockhash: committed.blockhash,
                             sha256: xone_domain::hash(&proof.manifest)?,
                             bytes: proof.source_bytes as u64,
-                            pool_ids: target.pools.iter().map(|pool| pool.id.clone()).collect(),
+                            pool_ids: proof.pool_ids,
+                            load_pool_ids: Vec::new(),
                         });
                         continue;
                     }
@@ -606,6 +609,7 @@ impl Parser {
                         wal_record_sha256: record.cursor.record_sha256.clone(),
                         manifest_sha256: xone_domain::hash(&proof.manifest)?,
                         manifest_bytes:proof.source_bytes as u64,
+                        manifest_pool_ids: proof.pool_ids.clone(),
                         intermediate_manifests: std::mem::take(&mut intermediate_manifests),
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),

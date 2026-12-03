@@ -183,6 +183,7 @@ pub struct VerifiedManifest {
     pub parent_proof: AccountSnapshotManifest,
     pub completion: AccountCompletion,
     pub scope: BTreeSet<Pubkey>,
+    pub pool_ids: Vec<String>,
 }
 impl BankManifest {
     pub fn load(
@@ -367,6 +368,7 @@ impl BankManifest {
             parent_proof,
             completion,
             scope,
+            pool_ids: chain.pools.iter().map(|pool| pool.id.clone()).collect(),
         })
     }
 }
