@@ -663,6 +663,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		return HistoryClaim{}, e
 	}
 	registered := false
+	registrationBlocked := false
 	if pending.Block.ChainKey != "" {
 		ref := q.store.durable
 		previousJobs := append([]HistoryJob(nil), d.Jobs...)
@@ -673,6 +674,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		case errors.Is(e, ErrHistoryCapacity):
 			// Existing jobs can still progress and free room for a future claim.
 			d.Jobs = previousJobs
+			registrationBlocked = true
 		default:
 			return HistoryClaim{}, e
 		}
@@ -703,6 +705,9 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		if e = q.save(ctx, d, b); e != nil {
 			return HistoryClaim{}, e
 		}
+	}
+	if registrationBlocked {
+		return HistoryClaim{}, ErrHistoryCapacity
 	}
 	return HistoryClaim{}, ErrHistoryIdle
 }
@@ -930,7 +935,10 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		if st.ScopeStale {
 			j.Next = j.From
 			j.Done = false
+		}
+		if st.ScopeStale || d.OwnerGeneration != q.store.durable.OnlineGeneration {
 			j.Token = ""
+			j.Until = time.Time{}
 			st.Jobs[i] = j
 		}
 		if j.Next > j.From {

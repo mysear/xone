@@ -234,6 +234,10 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	if errors.Is(e, reducer.ErrHistoryIdle) {
 		return false, nil
 	}
+	if errors.Is(e, reducer.ErrHistoryCapacity) {
+		r.setError("HISTORY_CAPACITY_RETRY")
+		return false, e
+	}
 	if e != nil {
 		r.setError("HISTORY_QUEUE_RETRY")
 		return false, e
