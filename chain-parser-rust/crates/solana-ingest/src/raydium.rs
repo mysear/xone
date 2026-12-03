@@ -33,14 +33,7 @@ impl RpcAccount {
         let lamports = v["lamports"]
             .as_u64()
             .ok_or_else(|| err("ACCOUNT_LAMPORTS_MISSING"))?;
-        let encoded = v["data"]
-            .as_array()
-            .filter(|a| a.len() == 2 && a[1] == "base64")
-            .and_then(|a| a[0].as_str())
-            .ok_or_else(|| err("ACCOUNT_ENCODING"))?;
-        let data = STANDARD
-            .decode(encoded)
-            .map_err(|_| err("ACCOUNT_ENCODING"))?;
+        let data = decode_rpc_account_data(v)?;
         Ok(Self {
             owner: owner.into(),
             data,
@@ -49,13 +42,30 @@ impl RpcAccount {
         })
     }
 }
+
+pub(crate) fn decode_rpc_account_data(value: &Value) -> Result<Vec<u8>> {
+    let encoded = value["data"]
+        .as_array()
+        .filter(|fields| fields.len() == 2 && fields[1] == "base64")
+        .and_then(|fields| fields[0].as_str())
+        .ok_or_else(|| err("ACCOUNT_ENCODING"))?;
+    let space = value
+        .get("space")
+        .map(|size| size.as_u64().ok_or_else(|| err("ACCOUNT_DATA_LENGTH")))
+        .transpose()?;
+    let data = STANDARD.decode(encoded).map_err(|_| err("ACCOUNT_ENCODING"))?;
+    if space.is_some_and(|size| size != data.len() as u64) {
+        return Err(err("ACCOUNT_DATA_LENGTH"));
+    }
+    Ok(data)
+}
+
 pub(crate) fn pubkey(s: &str) -> Result<[u8; 32]> {
-    let bytes: [u8; 32] = bs58::decode(s)
-        .into_vec()
-        .map_err(|_| err("SOLANA_PUBKEY_IDENTITY"))?
-        .try_into()
-        .map_err(|_| err("SOLANA_PUBKEY_IDENTITY"))?;
-    if bs58::encode(bytes).into_string() != s || bytes == [0; 32] {
+    let mut bytes = [0; 32];
+    if !(32..=44).contains(&s.len())
+        || !bs58::decode(s).onto(&mut bytes[..]).is_ok_and(|size| size == 32)
+        || bytes == [0; 32]
+    {
         return Err(err("SOLANA_PUBKEY_IDENTITY"));
     }
     Ok(bytes)

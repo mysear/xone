@@ -163,15 +163,7 @@ pub fn decode_account(v: &serde_json::Value) -> Result<RpcAccount> {
     if v["owner"].as_str() != Some(SYSTEM) {
         return RpcAccount::decode(v);
     }
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let encoding = v["data"]
-        .as_array()
-        .filter(|a| a.len() == 2 && a[1] == "base64")
-        .and_then(|a| a[0].as_str())
-        .ok_or_else(|| err("ACCOUNT_ENCODING"))?;
-    let data = STANDARD
-        .decode(encoding)
-        .map_err(|_| err("ACCOUNT_ENCODING"))?;
+    let data = crate::raydium::decode_rpc_account_data(v)?;
     if !data.is_empty() || v["executable"].as_bool() != Some(false) {
         return Err(err("PUMP_FUND_ACCOUNT"));
     }

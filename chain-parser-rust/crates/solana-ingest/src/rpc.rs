@@ -1087,15 +1087,7 @@ impl Account {
         if v["executable"] != false {
             return Err(err("ACCOUNT_EXECUTABLE_UNEXPECTED"));
         }
-        let encoded = v["data"][0]
-            .as_str()
-            .ok_or_else(|| err("ACCOUNT_ENCODING"))?;
-        if v["data"][1] != "base64" {
-            return Err(err("ACCOUNT_ENCODING"));
-        }
-        let data = STANDARD
-            .decode(encoded)
-            .map_err(|_| err("ACCOUNT_ENCODING"))?;
+        let data = crate::raydium::decode_rpc_account_data(v)?;
         Ok(Self { owner, data })
     }
 }

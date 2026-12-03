@@ -7,7 +7,6 @@ use crate::raydium::{
     check_digest, digest, get, key_at, owned_data, pda, pubkey, tag_at, u64_at, RpcAccount, CLOCK,
 };
 use crate::rpc::TOKEN_PROGRAM;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,14 +67,7 @@ pub fn decode_rpc_account(id: &str, oracle: &str, v: &Value) -> Result<RpcAccoun
             lamports: 0,
         });
     }
-    let encoded = v["data"]
-        .as_array()
-        .filter(|a| a.len() == 2 && a[1] == "base64")
-        .and_then(|a| a[0].as_str())
-        .ok_or_else(|| err("ACCOUNT_ENCODING"))?;
-    let data = STANDARD
-        .decode(encoded)
-        .map_err(|_| err("ACCOUNT_ENCODING"))?;
+    let data = crate::raydium::decode_rpc_account_data(v)?;
     let lamports = v["lamports"]
         .as_u64()
         .ok_or_else(|| err("ACCOUNT_LAMPORTS_MISSING"))?;
