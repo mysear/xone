@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V14";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V15";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1249,7 +1249,8 @@ fn search_candidates_inner(
                     fundable(candidate).then(|| (candidate.output_target(), &candidate.amount_in))
                 },
                 |candidate| &candidate.edges,
-            );
+                || execution.check_deadline(),
+            )?;
         }
     }
     candidates.truncate(budget.max_candidates);

@@ -392,7 +392,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V10";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V11";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
@@ -403,9 +403,10 @@ fn prioritize_split_capacity<T>(
     max_input: Option<&Amount>,
     probe: impl Fn(&T) -> Option<(&Amount, &Amount)>,
     edges: impl Fn(&T) -> &[Edge],
-) {
+    check_deadline: impl Fn() -> Result<()>,
+) -> Result<()> {
     if limit <= 1 || candidates.len() <= limit {
-        return;
+        return Ok(());
     }
     let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>| {
         let mut pools = BTreeSet::new();
@@ -413,6 +414,7 @@ fn prioritize_split_capacity<T>(
         let mut used_input = num_bigint::BigUint::default();
         let mut selected = BTreeSet::new();
         for candidate in probes {
+            check_deadline()?;
             let Some((amount, input)) = probe(candidate) else {
                 continue;
             };
@@ -434,40 +436,39 @@ fn prioritize_split_capacity<T>(
             selected.insert(route.to_vec());
             total += &amount.0;
             if total >= target.0 {
-                return Some(selected);
+                return Ok(Some(selected));
             }
             if selected.len() == limit {
                 break;
             }
         }
-        None
+        Ok(None)
     };
-    if disjoint_cover(&mut candidates[..limit].iter()).is_some() {
-        return;
+    if disjoint_cover(&mut candidates[..limit].iter())?.is_some() {
+        return Ok(());
     }
-    if let Some(cover) = disjoint_cover(&mut candidates.iter()) {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter())? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-        return;
+        return Ok(());
     }
     // Stable sorting preserves the rate ordering for equal capacities.
     candidates.sort_by(|a, b| probe(b).map(|p| p.0).cmp(&probe(a).map(|p| p.0)));
-    if let Some(cover) = disjoint_cover(&mut candidates.iter()) {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter())? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-        return;
+        return Ok(());
     }
     // A large route can use pools from several otherwise disjoint shards.
     // Give the top few capacity probes a chance to sit out the greedy pass.
-    let alternate_cover = (0..limit.min(4)).find_map(|skip| {
-        disjoint_cover(
+    for skip in 0..limit.min(4) {
+        if let Some(cover) = disjoint_cover(
             &mut candidates
                 .iter()
                 .enumerate()
                 .filter_map(|(index, candidate)| (index != skip).then_some(candidate)),
-        )
-    });
-    if let Some(cover) = alternate_cover {
-        candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-        return;
+        )? {
+            candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+            return Ok(());
+        }
     }
     if max_input.is_some() {
         // A large or favorable-rate shard can spend too much of the input
@@ -478,10 +479,11 @@ fn prioritize_split_capacity<T>(
             .filter_map(|candidate| probe(candidate).map(|(_, input)| (input, candidate)))
             .collect();
         affordable.sort_by_key(|(input, _)| *input);
-        if let Some(cover) = disjoint_cover(&mut affordable.into_iter().map(|(_, route)| route)) {
+        if let Some(cover) = disjoint_cover(&mut affordable.into_iter().map(|(_, route)| route))? {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -507,7 +509,9 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         None,
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
-    );
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(probes[0].1[1].pool_id, "first");
     assert_eq!(probes[1].1[0].pool_id, "independent");
 
@@ -526,7 +530,9 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         None,
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
-    );
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(probes[0].1, [edge("first")]);
     assert_eq!(probes[1].1, [edge("second")]);
 }
@@ -556,7 +562,9 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         Some(&cap),
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
-    );
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(probes[0].2[0].pool_id, "second");
     assert_eq!(probes[1].2[0].pool_id, "third");
 }
@@ -1631,7 +1639,8 @@ fn search_candidates_inner(
                 None,
                 |candidate| Some((&candidate.0.amount_in, &candidate.0.amount_in)),
                 |candidate| &candidate.0.edges,
-            );
+                || execution.check_deadline(),
+            )?;
         }
         found.truncate(budget.max_candidates);
         if let Some(path) = fallback {
