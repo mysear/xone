@@ -2727,7 +2727,11 @@ impl HistoryRuntime {
             if result.as_ref().is_err_and(|e| e.0 == "HISTORY_OWNER_BUSY")
                 && tokio::time::Instant::now() < deadline
             {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                let retry = tokio::time::Instant::now() + Duration::from_millis(1);
+                tokio::time::sleep_until(retry.min(deadline)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return result;
+                }
                 continue;
             }
             return result;
