@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Summarize observed quote coverage against the launch-chain plan."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from configuration import ROOT
 
 
 FIELDS = ('chain', 'height', 'blockhash', 'pool_id', 'protocol', 'quote_kind',
-          'zero_for_one', 'route_hops', 'report_location', 'route_protocols')
+          'zero_for_one', 'route_hops', 'report_location', 'route_protocols', 'snapshot_ref_sha256')
 MAX_REPORT_BYTES = 128 << 20
 QUOTE_DIRECTIONS = tuple((kind, direction) for kind in ('EXACT_IN', 'EXACT_OUT')
                          for direction in (True, False))
@@ -43,13 +44,16 @@ def observed_quote_coverage(report):
         snapshot = value.get('snapshotRef')
         if kind in ('EXACT_IN', 'EXACT_OUT') and isinstance(snapshot, dict) and value.get('routes'):
             block = snapshot['block']
+            snapshot_digest = hashlib.sha256(
+                json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()
+            ).hexdigest()
             for route in value['routes']:
                 path = route['path'] if kind == 'EXACT_IN' else route
                 protocols = tuple(sorted({edge['protocol'] for edge in path['edges']}))
                 for edge in path['edges']:
                     coverage.add((block['chain_key'], block['number_or_slot'], block['hash'],
                                   edge['pool_id'], edge['protocol'], kind, edge['zero_for_one'],
-                                  len(path['edges']), '/'.join(location), protocols))
+                                  len(path['edges']), '/'.join(location), protocols, snapshot_digest))
             return
         for name, item in value.items():
             visit(item, (*location, name))
@@ -77,6 +81,18 @@ def protocol_family(profile):
                  if matches_profile(family, profile)), profile)
 
 
+def complete_deployment_snapshots(observations):
+    snapshots = {}
+    for row in observations:
+        digest = row.get('snapshot_ref_sha256')
+        if digest:
+            key = (row['height'], row['blockhash'], digest)
+            snapshots.setdefault(key, set()).add((row['quote_kind'], row['zero_for_one']))
+    return [{'height': height, 'blockhash': blockhash, 'snapshot_ref_sha256': digest}
+            for (height, blockhash, digest), directions in sorted(snapshots.items())
+            if all(direction in directions for direction in QUOTE_DIRECTIONS)]
+
+
 def summarize(targets, observations):
     cross_protocol = [row for row in observations
                       if len({protocol_family(profile)
@@ -96,6 +112,7 @@ def summarize(targets, observations):
                 'chain': chain, 'profile': protocol, 'pool_id': pool_id,
                 'distinct_blocks': len({(row['height'], row['blockhash']) for row in pool_rows}),
                 'missing_directions': missing_directions(pool_rows),
+                'same_snapshot_bidirectional': complete_deployment_snapshots(pool_rows),
             })
         for family in target['planned_protocols']:
             rows_for_family = [row for row in observations if row['chain'] == chain
