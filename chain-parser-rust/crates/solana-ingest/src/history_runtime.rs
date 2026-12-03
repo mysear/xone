@@ -1861,6 +1861,9 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
     assert_eq!(budget_error.0, "HISTORY_RESPONSE_BUDGET");
     assert_eq!(source.remaining.load(Ordering::Relaxed), 256);
     assert!(source.charge(128).is_ok());
+    assert_eq!(source.charge(129).unwrap_err().0, "HISTORY_RESPONSE_BUDGET");
+    assert_eq!(source.remaining.load(Ordering::Relaxed), 0);
+    assert_eq!(source.charge(1).unwrap_err().0, "HISTORY_RESPONSE_BUDGET");
     server.abort();
 }
 
