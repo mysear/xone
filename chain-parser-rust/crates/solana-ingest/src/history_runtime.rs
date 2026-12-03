@@ -830,6 +830,27 @@ fn block_time_and_height(block: &Value) -> BlockTimeAndHeight {
     (block["blockTime"].as_u64(), block["blockHeight"].as_u64())
 }
 
+fn verify_block_parent(
+    block: &HistoryBlock,
+    height: Option<u64>,
+    previous: Option<(&HistoryBlock, Option<u64>)>,
+    start: u64,
+) -> Result<()> {
+    if let Some((parent, parent_height)) = previous {
+        if block.parent_slot != parent.slot || block.parent_hash != parent.hash {
+            return Err(err("HISTORY_PARENT_CONFLICT"));
+        }
+        if let (Some(parent_height), Some(height)) = (parent_height, height) {
+            if parent_height.checked_add(1) != Some(height) {
+                return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
+            }
+        }
+    } else if block.slot != 0 && block.parent_slot >= start {
+        return Err(err("HISTORY_ENUMERATION_PARENT_MISSING"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BlockHeaderFields {
@@ -1249,18 +1270,7 @@ fn validate_page_evidence_with_cancel(
         {
             return Err(err("HISTORY_FACT_MISMATCH"));
         }
-        if let Some((parent, parent_height)) = previous {
-            if b.parent_slot != parent.slot || b.parent_hash != parent.hash {
-                return Err(err("HISTORY_PARENT_CONFLICT"));
-            }
-            if let (Some(parent_height), Some(height)) = (parent_height, block_time_and_height.1) {
-                if parent_height.checked_add(1) != Some(height) {
-                    return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
-                }
-            }
-        } else if b.slot != 0 && b.parent_slot >= p.from {
-            return Err(err("HISTORY_ENUMERATION_PARENT_MISSING"));
-        }
+        verify_block_parent(b, block_time_and_height.1, previous, p.from)?;
         previous = Some((b, block_time_and_height.1));
     }
     if let Some((_, Some(parent_height))) = previous {
@@ -1646,6 +1656,7 @@ async fn service_unavailable_with_a_retry_date_defers_further_requests() {
 
 struct BlockEvidence {
     block: HistoryBlock,
+    height: Option<u64>,
     receipts: [RpcReceipt; 2],
 }
 
@@ -1799,7 +1810,11 @@ impl PublicSource {
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
-        Ok(Some(BlockEvidence { block, receipts }))
+        Ok(Some(BlockEvidence {
+            block,
+            height: block_time_and_height.1,
+            receipts,
+        }))
     }
 
     async fn block_wave_before(
@@ -2125,6 +2140,7 @@ impl PublicSource {
             .saturating_mul(2);
         let minimum_tail_wait = deadline.duration_since(start) / 4;
         let mut produced = Vec::with_capacity(slots.len());
+        let mut last_height = None;
         let mut block_evidence = Vec::with_capacity(2 * slots.len());
         let mut retained_bytes = opening.iter_mut().try_fold(0usize, |len, receipt| {
             receipt.encoded_len().map(|size| len + size + 1)
@@ -2204,7 +2220,7 @@ impl PublicSource {
             }
             longest_wave = longest_wave.max(wave_started.elapsed());
             deferred_slot = batch.get(wave.len()).copied();
-            for BlockEvidence { block, mut receipts } in wave {
+            for BlockEvidence { block, height, mut receipts } in wave {
                 retained_bytes += receipts.iter_mut().try_fold(0usize, |len, receipt| {
                     receipt.encoded_len().map(|size| len + size + 1)
                 })?;
@@ -2218,8 +2234,15 @@ impl PublicSource {
                     deferred_slot = None;
                     break 'waves;
                 }
+                verify_block_parent(
+                    &block,
+                    height,
+                    produced.last().map(|parent| (parent, last_height)),
+                    c.from,
+                )?;
                 largest_block = largest_block.max(receipts.iter().map(|r| r.response.len()).sum());
                 produced.push(block);
+                last_height = height;
                 block_evidence.extend(receipts);
             }
             let unread = slots.len() - produced.len();
