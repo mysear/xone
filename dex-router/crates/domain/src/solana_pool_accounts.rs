@@ -89,9 +89,33 @@ pub(crate) fn blocked_pools<'a>(
         .filter_map(pool_accounts)
         .collect::<Vec<_>>();
     let mut writers = BTreeMap::new();
+    let mut mint_bindings = BTreeMap::new();
+    let mut conflicting_mints = BTreeSet::new();
     let mut blocked = BTreeSet::new();
     for entry in &accounts {
         let id = entry.pool.pool_id.as_str();
+        let token_2022 = entry
+            .pool
+            .orca_whirlpool
+            .as_ref()
+            .and_then(|state| state.token_2022.as_ref());
+        for (mint, first) in [(&entry.pool.token0, true), (&entry.pool.token1, false)] {
+            let binding = token_2022.and_then(|state| {
+                let asset = if first { &state.token0 } else { &state.token1 };
+                asset.as_ref().map(|asset| {
+                    (
+                        state.programdata.as_str(),
+                        state.deployed_slot,
+                        state.program_code_sha256.as_str(),
+                        asset.mint_data.as_str(),
+                    )
+                })
+            });
+            let key = (entry.pool.chain_key.as_str(), mint.as_str());
+            if *mint_bindings.entry(key).or_insert(binding) != binding {
+                conflicting_mints.insert(key);
+            }
+        }
         for &account in &entry.writable {
             let writer = *writers
                 .entry((entry.pool.chain_key.as_str(), account))
@@ -111,8 +135,20 @@ pub(crate) fn blocked_pools<'a>(
             }
         }
     }
-    blocked
+    let mut blocked: BTreeMap<_, _> = blocked
         .into_iter()
         .map(|id| (id.to_owned(), "SOLANA_POOL_ACCOUNT_CONFLICT".into()))
-        .collect()
+        .collect();
+    for entry in &accounts {
+        let pool = entry.pool;
+        if [&pool.token0, &pool.token1]
+            .into_iter()
+            .any(|mint| conflicting_mints.contains(&(pool.chain_key.as_str(), mint.as_str())))
+        {
+            blocked
+                .entry(pool.pool_id.clone())
+                .or_insert_with(|| "SOLANA_POOL_MINT_CONFLICT".into());
+        }
+    }
+    blocked
 }
