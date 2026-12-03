@@ -80,6 +80,40 @@ fn execution() -> OptimizationExecution<'static> {
 }
 
 #[test]
+fn exact_in_tries_other_route_orders_before_unbalanced_splits() {
+    let pools = [
+        bound_pool(1, 1_000, 3_000),
+        bound_pool(2, 1_000, 2_000),
+        bound_pool(3, 1_000, 1_000),
+    ];
+    let paths = paths_for_pair(&pools, SELL, BUY, 50, 4);
+    let result = xone_optimizer::optimize_with_candidate_checks(
+        &pools,
+        &paths,
+        &amount(100),
+        limits(4, 2, 5),
+        RefinementExecution {
+            execution: execution(),
+            refine_until: Instant::now() + Duration::from_secs(10),
+        },
+        &mut |allocation| {
+            let accepted = matches!(allocation.routes.as_slice(), [first, second]
+                if first.path.edges == paths[1].edges
+                    && second.path.edges == paths[0].edges
+                    && first.amount_in == amount(50));
+            Ok(if accepted {
+                CandidateCost::Priced(amount(0))
+            } else {
+                CandidateCost::ExecutionRejected
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(result.optimization.evaluations, 5);
+    assert_eq!(result.optimization.allocation.sell_amount, amount(100));
+}
+
+#[test]
 fn over_subdivided_atomic_orders_score_every_distinct_allocation_once() {
     let pools = [
         bound_pool(1, 10_000, 45_000),

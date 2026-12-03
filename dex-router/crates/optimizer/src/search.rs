@@ -623,32 +623,31 @@ impl Solver<'_, '_, '_> {
         completed: &BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<()> {
         self.check_time()?;
-        for index in 0..self.paths.len() {
-            if self.exhausted {
-                break;
-            }
-            if proposals.iter().any(|&(p, _)| p == index) {
-                continue;
-            }
-            if depth == 1 {
-                proposals.push((index, remaining));
-                if !completed.contains(proposals) {
+        let widths = if depth == 1 {
+            vec![remaining]
+        } else {
+            let target = remaining / depth;
+            let mut widths = (1..=remaining - depth + 1).collect::<Vec<_>>();
+            widths.sort_by_key(|width| width.abs_diff(target));
+            widths
+        };
+        // Try each route at the balanced width before spending work on
+        // variations of an earlier route that may have insufficient capacity.
+        for width in widths {
+            for index in 0..self.paths.len() {
+                if self.exhausted {
+                    return Ok(());
+                }
+                if proposals.iter().any(|&(p, _)| p == index) {
+                    continue;
+                }
+                proposals.push((index, width));
+                if depth > 1 {
+                    self.enumerate(proposals, remaining - width, depth - 1, completed)?;
+                } else if !completed.contains(proposals) {
                     self.evaluate(proposals)?;
                 }
                 proposals.pop();
-            } else {
-                // Balanced allocations first, then every positive composition.
-                let target = remaining / depth;
-                let mut units = (1..=remaining - depth + 1).collect::<Vec<_>>();
-                units.sort_by_key(|u| u.abs_diff(target));
-                for amount in units {
-                    proposals.push((index, amount));
-                    self.enumerate(proposals, remaining - amount, depth - 1, completed)?;
-                    proposals.pop();
-                    if self.exhausted {
-                        break;
-                    }
-                }
             }
         }
         Ok(())
