@@ -62,11 +62,36 @@ pub fn build(
     {
         return Err(err("INVALID_EXECUTION_CONTEXT"));
     }
+    let solana = context.chain_key.starts_with("solana:");
+    if solana {
+        let requested = &allocation.sell_amount.0 + &allocation.refund.0;
+        if requested.bits() > 64 || allocation.gross_buy_amount.0.bits() > 64 {
+            return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
+        }
+        let consumed: BigUint = allocation
+            .routes
+            .iter()
+            .map(|route| &route.amount_in.0)
+            .sum();
+        let delivered: BigUint = allocation
+            .routes
+            .iter()
+            .map(|route| &route.amount_out.0)
+            .sum();
+        if allocation.routes.is_empty()
+            || consumed != allocation.sell_amount.0
+            || delivered != allocation.gross_buy_amount.0
+            || allocation.net_buy_amount > allocation.gross_buy_amount
+            || allocation.routes.iter().any(|route| {
+                route.path.amount_in != route.amount_in || route.path.amount_out != route.amount_out
+            })
+        {
+            return Err(err("EXACT_IN_INVALID_ALLOCATION"));
+        }
+    }
     for route in &allocation.routes {
         xone_routing::validate_orca_two_hop_edges(&route.path.edges)?;
-        if !context.chain_key.starts_with("solana:")
-            && route.path.edges.iter().any(|edge| edge.orca_two_hop)
-        {
+        if !solana && route.path.edges.iter().any(|edge| edge.orca_two_hop) {
             return Err(err("ORCA_TWO_HOP_PATH"));
         }
     }
