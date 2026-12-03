@@ -37,6 +37,7 @@ pub mod orca_two_hop;
 pub mod raydium;
 pub mod raydium_clmm;
 pub mod singleton;
+pub mod trident_constant_product;
 pub mod v2_complete;
 pub mod v3;
 pub mod work_budget;
