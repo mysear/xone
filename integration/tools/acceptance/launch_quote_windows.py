@@ -13,7 +13,7 @@ from configuration import ROOT
 from current_v2_evidence import canonical, sha
 from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
-from quote_window_coverage import MAX_REPORT_BYTES, missing_directions, observed_quote_coverage, summarize
+from quote_window_coverage import MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage, summarize
 from r01_public_catalog_solana_bank import compare_live_archived_quotes
 from r02_public_factory_process import CASES
 
@@ -242,13 +242,21 @@ def main():
                                        chain=CASES[case].chain)
         outcomes.append(outcome)
         observations.extend(rows)
-    if args.require_configured_deployment_coverage:
+    if args.require_configured_deployment_coverage or args.require_bidirectional_coverage:
         for name, target in targets.items():
             if target['family'] != 'evm' or 'public_pool_probe' not in target:
                 continue
             probes = (target['public_pool_probe'], *target.get('additional_public_pool_probes', {}).values())
             for probe in sorted(probes, key=lambda probe: probe['protocol']):
                 protocol = probe['protocol']
+                if not args.require_configured_deployment_coverage and not any(
+                    matches_profile(family, protocol) and missing_directions(
+                        row for row in observations if row['chain'] == target['chain_key']
+                        and matches_profile(family, row['protocol'])
+                    )
+                    for family in target['planned_protocols']
+                ):
+                    continue
                 case = f'pinned-{name}-{protocol}'
                 command = [sys.executable, str(TOOLS / 'public_evm_window.py'),
                            '--chain', name, '--pool-protocol', protocol,
