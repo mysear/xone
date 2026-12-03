@@ -73,11 +73,7 @@ impl Api {
         self.check_view(&view)?;
         let routing = self.config.config.routing.clone();
         let limits = request.limits(&routing)?;
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| err("RATE_LIMITED"))?;
+        let permit = self.acquire_quote_capacity(&view.reference.block.chain_key)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let worker_view = view.clone();

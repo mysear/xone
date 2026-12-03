@@ -186,11 +186,7 @@ impl Api {
             self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| err("RATE_LIMITED"))?;
+        let permit = self.acquire_quote_capacity(&request.chain_key)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let routing = self.config.config.routing.clone();

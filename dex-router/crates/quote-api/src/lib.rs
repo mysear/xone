@@ -50,7 +50,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::CorsLayer;
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, hash, Amount, Record, Result, Snapshot};
@@ -271,6 +271,7 @@ pub struct Api {
     cache: Arc<Mutex<BTreeMap<String, Cached>>>,
     exact_out_cache: Arc<Mutex<BTreeMap<String, exact_out::ExactOutCached>>>,
     permits: Arc<Semaphore>,
+    chain_quote_permits: Arc<BTreeMap<String, Arc<Semaphore>>>,
     local_simulation: Option<Arc<local_simulation::LocalSimulation>>,
     solana_sbf: Option<Arc<xone_simulation::solana_sbf::Engine>>,
     preparations: Arc<Mutex<BTreeMap<String, solana_simulation::Prepared>>>,
@@ -313,6 +314,16 @@ impl Api {
             .map(|c| (c.key.clone(), c.owner_service.clone(), c.assignment_version))
             .collect();
         let concurrency = config.config.api.quote_concurrency;
+        let chain_quote_permits = if config.config.chains.len() > 1 && concurrency > 1 {
+            config
+                .config
+                .chains
+                .iter()
+                .map(|chain| (chain.key.clone(), Arc::new(Semaphore::new(concurrency - 1))))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let logger = Logger::new(&config);
         Ok(Self {
             constructed_at: Instant::now(),
@@ -324,6 +335,7 @@ impl Api {
             cache: Arc::new(Mutex::new(BTreeMap::new())),
             exact_out_cache: Arc::new(Mutex::new(BTreeMap::new())),
             permits: Arc::new(Semaphore::new(concurrency)),
+            chain_quote_permits: Arc::new(chain_quote_permits),
             local_simulation,
             solana_sbf,
             preparations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -333,6 +345,23 @@ impl Api {
             rate: Arc::new(Mutex::new((0, 0))),
             metrics: Arc::new(Metrics::default()),
         })
+    }
+    fn acquire_quote_capacity(
+        &self,
+        chain: &str,
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        let chain_permit = self
+            .chain_quote_permits
+            .get(chain)
+            .map(|permits| permits.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| err("RATE_LIMITED"))?;
+        let global_permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| err("RATE_LIMITED"))?;
+        Ok((global_permit, chain_permit))
     }
     fn authorize(&self, h: &HeaderMap) -> Result<()> {
         if !self.config.token.is_empty()
@@ -577,11 +606,7 @@ impl Api {
             self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| err("RATE_LIMITED"))?;
+        let permit = self.acquire_quote_capacity(&request.chain_key)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let routing = self.config.config.routing.clone();
