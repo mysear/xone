@@ -1007,8 +1007,6 @@ fn search_candidates_inner(
                         pool_limit_hit = true;
                         continue;
                     }
-                    hop_pools.insert(edge.pool_id.as_str());
-                    continuation_counts.insert(hop_group, hop_pools.len());
                 }
             }
             let mut next_edges = Vec::with_capacity(edges.len() + 1);
@@ -1178,6 +1176,12 @@ fn search_candidates_inner(
                         break 'search;
                     }
                 } else if let Some(label) = proposed {
+                    if execution.max_pools_per_hop.is_some() {
+                        // Failed reverse probes consume search work but do
+                        // not create a viable continuation.
+                        hop_pools.insert(edge.pool_id.as_str());
+                        continuation_counts.insert(hop_group, hop_pools.len());
+                    }
                     if let Some(full) = full {
                         if full_order_suffixes
                             .get(from)
