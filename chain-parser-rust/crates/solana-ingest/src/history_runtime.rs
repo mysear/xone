@@ -3060,6 +3060,7 @@ impl HistoryRuntime {
                 target.head.hash.clone(),
                 None,
                 target.head.parent_hash.clone(),
+                None,
             )],
         )]);
         let downloads = stream::iter(receipts)
@@ -3117,6 +3118,7 @@ impl HistoryRuntime {
                 page_head.hash,
                 None,
                 page_head.parent_hash,
+                None,
             ));
             let (slot, block) = restored
                 .right
@@ -3128,6 +3130,7 @@ impl HistoryRuntime {
                 block.clone(),
                 Some(*parent),
                 parent_hash.clone(),
+                restored.right.successor_height,
             ));
             pages.push(restored);
         }
@@ -3159,13 +3162,18 @@ impl HistoryRuntime {
                     let source = &source;
                     checks.push(async move {
                         let receipt = source.header_receipt(slot).await?;
+                        let block = value(&receipt)?;
                         let (observed, parent, previous) =
-                            header(slot, &value(&receipt)?, xone_observability::now_ms())?;
-                        if expected.iter().any(|(block, parent_slot, parent_hash)| {
-                            observed != *block
-                                || previous != *parent_hash
-                                || parent_slot.is_some_and(|slot| slot != parent)
-                        }) {
+                            header(slot, &block, xone_observability::now_ms())?;
+                        let (_, observed_height) = block_time_and_height(&block);
+                        if expected.iter().any(
+                            |(hash, parent_slot, parent_hash, height)| {
+                                observed != *hash
+                                    || previous != *parent_hash
+                                    || parent_slot.is_some_and(|slot| slot != parent)
+                                    || height.is_some_and(|height| observed_height != Some(height))
+                            },
+                        ) {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                         }
                         Ok(())
