@@ -268,6 +268,20 @@ fn rejects_unsupported_pool_bytes() {
     }
 }
 #[test]
+fn only_inactive_tick_arrays_can_have_an_absence_observation() {
+    let mut f = Fixture::new();
+    let mut absent = account("11111111111111111111111111111111", Vec::new(), false);
+    absent.lamports = 0;
+    f.accounts.insert(f.arrays[0].clone(), absent.clone());
+    let state = f.decode().unwrap().raydium_clmm.unwrap();
+    assert!(state.tick_arrays[0].ticks.is_empty());
+    assert_eq!(state.tick_arrays[0].recent_epoch, 0);
+
+    f.accounts.insert(f.arrays[1].clone(), absent);
+    assert_eq!(f.decode().unwrap_err().0, "RAYCLMM_BITMAP_PROOF");
+}
+
+#[test]
 fn rejects_tick_orders_rewards_padding_count_and_bitmap_mismatch() {
     for o in [
         44 + 68,

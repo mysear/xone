@@ -503,7 +503,16 @@ pub(super) fn verify_leg_bank(
             return Err(bad());
         }
         if a.recent_epoch == 0 && a.ticks.is_empty() && matches!(bank.get(&a.address), Some(None)) {
-            // The checked bitmap excludes this inactive PDA from swap_arrays.
+            let span = i32::try_from(state.tick_spacing)
+                .ok()
+                .and_then(|spacing| spacing.checked_mul(60))
+                .ok_or_else(bad)?;
+            let index = a.start_tick_index
+                .checked_div(span)
+                .ok_or_else(bad)?;
+            if state.array_initialized(index)? {
+                return Err(err("QUOTE_STATE_CHANGED"));
+            }
             continue;
         }
         let observed = owned(bank, &a.address, r::PROGRAM_ID, 10240)?;
