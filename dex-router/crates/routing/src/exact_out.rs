@@ -56,7 +56,7 @@ pub fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std:
 }
 
 fn estimate_only_protocol(protocol: &str) -> bool {
-    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2")
+    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream")
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
@@ -453,7 +453,7 @@ fn replay_exact_out(
                     | ("evm:42161", "sushiswap-v2" | "uniswap-v3")
                     | (
                         "evm:8453",
-                        VOLATILE_PROFILE | STABLE_PROFILE | "uniswap-v3"
+                        VOLATILE_PROFILE | STABLE_PROFILE | "uniswap-v3" | "aerodrome-slipstream"
                             | xone_domain::slipstream_context::PROFILE
                     )
                     | (

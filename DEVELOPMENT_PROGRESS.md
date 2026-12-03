@@ -32,6 +32,8 @@ ExactOut 在同一预算内比较终点物理池，按可出资的整单输入�
 
 ## 首批链的区块解析与兑换量计算（2026-11-30）
 
+Base 的静态 Slipstream 配置已接入免地址 ExactOut，可与首发 EVM 协议组合多跳报价。Go 解析仍要求两个外部费用模块为零。Rust 报价入口、路由及数学模块已通过编译检查，原池同块金额差分待统一验收。
+
 Raydium CPMM 已接入独立的 `raydium-cpmm-legacy` 报价配置，源码基准为 `e1b98ac0`。同一链的配置和池快照必须对 CPMM 程序使用一致的版本、部署 slot 和字节摘要。旧归档标签继续按只读布局处理。新配置的真实历史 Bank、ExactIn 和 ExactOut 差分仍待统一验收。
 
 EVM 动态池联验与 Solana 同 Bank 联验报告新增逐块报价覆盖清单，记录实际参与报价的池、协议、兑换方向、ExactIn 或 ExactOut 和跳数，并关联到相应的原始报价。`quote_window_coverage.py` 可读入多个联验报告，按八条首发链及 16 个组合汇总观察结果。`launch_quote_windows.py` 串行运行七条 EVM 链的公开窗口和 Solana 同 Bank 联验，分别保存日志、证据及运行结果。新增链路及覆盖清单待统一运行验证。
