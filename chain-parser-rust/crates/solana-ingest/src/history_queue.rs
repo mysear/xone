@@ -1169,6 +1169,13 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             }
         }
     };
+    if kind == "HISTORY_QUEUE_RESYNC"
+        && db.db.get_pinned(KEY).is_ok_and(|stored| {
+            stored.is_some_and(|stored| stored.as_ref() == bytes.as_slice())
+        })
+    {
+        return;
+    }
     batch.put(KEY, bytes);
 }
 #[derive(Clone)]
@@ -1858,8 +1865,10 @@ impl HistoryQueue {
             if let Some(snapshot) = db.persisted_snapshot()? {
                 let mut batch = WriteBatch::default();
                 stage_snapshot(&db, &snapshot, "HISTORY_QUEUE_RESYNC", &mut batch);
-                write(&mut db, batch)?;
-                s = self.state(&db)?;
+                if !batch.is_empty() {
+                    write(&mut db, batch)?;
+                    s = self.state(&db)?;
+                }
             }
         }
         let resume = s.last_error == "HISTORY_FACT_BUDGET"
