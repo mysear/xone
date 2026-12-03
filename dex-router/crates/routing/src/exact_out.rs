@@ -916,6 +916,7 @@ fn search_candidates_inner(
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
+    let mut full_quote_over_input_limit = false;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
@@ -1042,6 +1043,9 @@ fn search_candidates_inner(
                     }
                 }
                 if from == sell {
+                    full_quote_over_input_limit |= full.as_ref().is_some_and(|quote| {
+                        refinement.is_some_and(|(_, max_input)| &quote.amount_in > max_input)
+                    });
                     // Reserve a candidate slot only for a full order the caller
                     // can fund. Its split-size probe can still compete below.
                     if let Some(q) = full.as_ref().filter(|q| {
@@ -1134,6 +1138,9 @@ fn search_candidates_inner(
             || refinement_deadline_hit
         {
             return Err(err("BUDGET_EXHAUSTED"));
+        }
+        if full_quote_over_input_limit {
+            return Err(err("EXACT_OUT_MAX_INPUT"));
         }
     }
     let fundable = |candidate: &ExactOutPathQuote| {
