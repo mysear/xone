@@ -455,6 +455,20 @@ fn prioritize_split_capacity<T>(
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return;
     }
+    // A large route can use pools from several otherwise disjoint shards.
+    // Give the top few capacity probes a chance to sit out the greedy pass.
+    let alternate_cover = (0..limit.min(4)).find_map(|skip| {
+        disjoint_cover(
+            &mut candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| (index != skip).then_some(candidate)),
+        )
+    });
+    if let Some(cover) = alternate_cover {
+        candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+        return;
+    }
     if max_input.is_some() {
         // A large or favorable-rate shard can spend too much of the input
         // budget to complete the order. Try cheap shards without changing
@@ -496,6 +510,25 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     );
     assert_eq!(probes[0].1[1].pool_id, "first");
     assert_eq!(probes[1].1[0].pool_id, "independent");
+
+    let mut probes = [
+        (
+            "80".parse::<Amount>().unwrap(),
+            vec![edge("first"), edge("second")],
+        ),
+        ("50".parse().unwrap(), vec![edge("first")]),
+        ("50".parse().unwrap(), vec![edge("second")]),
+    ];
+    prioritize_split_capacity(
+        &mut probes,
+        2,
+        &"100".parse().unwrap(),
+        None,
+        |probe| Some((&probe.0, &probe.0)),
+        |probe| &probe.1,
+    );
+    assert_eq!(probes[0].1, [edge("first")]);
+    assert_eq!(probes[1].1, [edge("second")]);
 }
 
 #[test]
