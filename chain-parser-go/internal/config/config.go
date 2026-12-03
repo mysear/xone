@@ -99,14 +99,17 @@ type API struct {
 	QuoteConcurrency             int      `json:"quote_concurrency"`
 }
 type Routing struct {
-	MaxHops        int           `json:"max_hops"`
-	MaxCandidates  int           `json:"max_candidates"`
-	MaxExpansions  int           `json:"max_expansions"`
-	SplitParts     int           `json:"split_parts"`
-	MaxSplits      int           `json:"max_splits"`
-	ActivationCost domain.Amount `json:"route_activation_cost"`
-	MaxAge         uint64        `json:"max_state_age_ms"`
-	TTL            uint64        `json:"quote_ttl_ms"`
+	MaxTouchedTicks          *uint64       `json:"max_touched_ticks,omitempty"`
+	MaxPoolsPerHop           *uint         `json:"max_pools_per_hop,omitempty"`
+	MaxAllocationEvaluations *uint         `json:"max_allocation_evaluations,omitempty"`
+	MaxHops                  int           `json:"max_hops"`
+	MaxCandidates            int           `json:"max_candidates"`
+	MaxExpansions            int           `json:"max_expansions"`
+	SplitParts               int           `json:"split_parts"`
+	MaxSplits                int           `json:"max_splits"`
+	ActivationCost           domain.Amount `json:"route_activation_cost"`
+	MaxAge                   uint64        `json:"max_state_age_ms"`
+	TTL                      uint64        `json:"quote_ttl_ms"`
 }
 type Simulation struct {
 	CandidateCostMaxPlans       uint64                 `json:"candidate_cost_max_plans,omitempty"`
@@ -649,6 +652,15 @@ func (c Config) Validate(expected string) error {
 	}
 	if expected == "dex-router" && (c.Routing.MaxHops < 1 || c.Routing.MaxHops > 4 || c.Routing.MaxCandidates < 1 || c.Routing.MaxCandidates > 256 || c.Routing.MaxExpansions < 1 || c.Routing.MaxExpansions > 100000 || c.Routing.SplitParts < 1 || c.Routing.SplitParts > 100 || c.Routing.MaxSplits < 1 || c.Routing.MaxSplits > 8 || c.Routing.MaxAge == 0 || c.Routing.TTL == 0) {
 		return invalid()
+	}
+	if expected == "dex-router" {
+		routing := c.Routing
+		if routing.MaxTouchedTicks != nil && *routing.MaxTouchedTicks == 0 ||
+			routing.MaxPoolsPerHop != nil && *routing.MaxPoolsPerHop == 0 ||
+			routing.MaxAllocationEvaluations != nil &&
+				(*routing.MaxAllocationEvaluations == 0 || *routing.MaxAllocationEvaluations > 1_000_000) {
+			return invalid()
+		}
 	}
 	if expected == "dex-router" && c.Simulation.Backend != "disabled" && c.Simulation.Backend != "evm-rpc" && c.Simulation.Backend != "revm-fixture" {
 		return invalid()

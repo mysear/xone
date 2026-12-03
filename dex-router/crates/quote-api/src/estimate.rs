@@ -99,6 +99,8 @@ impl Api {
                 .map_err(|_| err("BUDGET_EXHAUSTED"))?
                 .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
+        response["economicPolicyHash"] = json!(self.config.economic_hash);
+        response["configRelease"] = json!(self.config.release);
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         self.apply_state_policy(&view, policy.as_ref(), deadline, &mut response)
             .await?;
@@ -278,6 +280,8 @@ fn calculate_inner(
                     },
                     "allocationSearch": {
                         "maxEvaluations": limits.max_evaluations,
+                        "maxSplits": limits.max_splits,
+                        "splitParts": limits.parts,
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
@@ -373,6 +377,8 @@ fn calculate_inner(
                     },
                     "allocationSearch": {
                         "maxEvaluations": limits.max_evaluations,
+                        "maxSplits": limits.max_splits,
+                        "splitParts": limits.parts,
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },

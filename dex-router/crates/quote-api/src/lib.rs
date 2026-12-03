@@ -856,6 +856,10 @@ impl Api {
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         response["quality"]["allocationSearch"]["maxEvaluations"] =
             self.config.config.routing.allocation_evaluation_limit().into();
+        response["quality"]["allocationSearch"]["maxSplits"] =
+            self.config.config.routing.max_splits.into();
+        response["quality"]["allocationSearch"]["splitParts"] =
+            self.config.config.routing.split_parts.into();
         response["quality"]["allocationSearch"]["refinementDeadlineHit"] =
             refinement_deadline_hit.into();
         response["quality"]["allocationSearch"]["strategy"] = if used_independent_grid {

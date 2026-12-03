@@ -505,6 +505,8 @@ impl Api {
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,
                     "maxEvaluations": self.config.config.routing.allocation_evaluation_limit(),
+                    "maxSplits": self.config.config.routing.max_splits,
+                    "splitParts": self.config.config.routing.split_parts,
                     "refinementDeadlineHit": optimized.refinement_deadline_hit,
                     "strategy": if optimized.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                     "budgetExhausted": optimized.budget_exhausted},
