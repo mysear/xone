@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Run the launch-chain quote windows and preserve each case's evidence."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+from configuration import ROOT
+from quote_window_coverage import observed_quote_coverage, summarize
+
+
+EVM_CASES = (
+    'ethereum', 'ethereum-v3-follow',
+    'base-follow', 'base-aerodrome-stable-uniswap', 'slipstream-swaps-follow',
+    'bsc-v3-follow', 'arbitrum-sushi-v2-follow',
+    'optimism-velodrome-uniswap-follow', 'optimism-velodrome-stable-uniswap',
+    'polygon-follow', 'avalanche-lfj-follow',
+)
+TOOLS = Path(__file__).resolve().parent
+
+
+def run_case(command, log_path, timeout):
+    with log_path.open('xb') as log:
+        child = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+        try:
+            return_code = child.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=15)
+            except ProcessLookupError:
+                child.wait()
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            return {'status': 'TIMED_OUT'}
+    return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
+
+
+def execute_window(name, command, directory, report_name, timeout):
+    evidence = directory / name
+    log = directory / (name + '.log')
+    try:
+        outcome = run_case(command, log, timeout)
+    except OSError as error:
+        return {'case': name, 'log': log.name, 'status': 'START_FAILED', 'error': str(error)}, []
+    report_path = evidence / report_name
+    outcome.update(case=name, log=log.name)
+    if outcome['status'] != 'PASSED':
+        return outcome, []
+    try:
+        with report_path.open('rb') as artifact:
+            data = artifact.read((64 << 20) + 1)
+        if len(data) > (64 << 20):
+            raise ValueError('report size limit')
+        rows = observed_quote_coverage(json.loads(data))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        outcome.update(status='INVALID_REPORT', report_error=str(error))
+        return outcome, []
+    outcome.update(report=str(report_path.relative_to(directory)), coverage_rows=len(rows))
+    return outcome, rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('output', 'evm-parser', 'router', 'solana-parser', 'solana-auditor',
+                 'solana-source', 'router-replay', 'router-config', 'solana-requests'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--solana-witness', required=True)
+    parser.add_argument('--case-timeout', type=int, default=1200)
+    parser.add_argument('--solana-capture-timeout', type=int, default=300)
+    args = parser.parse_args()
+    if not 1 <= args.solana_capture_timeout < args.case_timeout:
+        parser.error('the case timeout must exceed the Solana capture timeout')
+    directory = args.output.resolve()
+    directory.mkdir(mode=0o700)
+    outcomes, observations = [], []
+    for case in EVM_CASES:
+        command = [sys.executable, str(TOOLS / 'r02_public_factory_process.py'),
+                   '--case', case, '--parser-bin', str(args.evm_parser.resolve()),
+                   '--router-bin', str(args.router.resolve()), '--restart-owner',
+                   '--capture-directory', str(directory / case)]
+        outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout)
+        outcomes.append(outcome)
+        observations.extend(rows)
+    command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
+               '--parser', str(args.solana_parser.resolve()), '--auditor', str(args.solana_auditor.resolve()),
+               '--source', str(args.solana_source.resolve()), '--witness-endpoint', args.solana_witness,
+               '--router-replay', str(args.router_replay.resolve()), '--router-config', str(args.router_config.resolve()),
+               '--quote-requests', str(args.solana_requests.resolve()), '--live-router', str(args.router.resolve()),
+               '--output', str(directory / 'solana'), '--timeout', str(args.solana_capture_timeout)]
+    outcome, rows = execute_window('solana', command, directory, 'evidence.json', args.case_timeout)
+    outcomes.append(outcome)
+    observations.extend(rows)
+    targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
+    result = summarize(targets, observations)
+    result['windows'] = outcomes
+    (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    return 0 if all(row['status'] == 'PASSED' for row in outcomes) else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -24,7 +24,7 @@
 
 Raydium CPMM 已接入独立的 `raydium-cpmm-legacy` 报价配置，源码基准为 `e1b98ac0`。同一链的配置和池快照必须对 CPMM 程序使用一致的版本、部署 slot 和字节摘要。旧归档标签继续按只读布局处理。新配置的真实历史 Bank、ExactIn 和 ExactOut 差分仍待统一验收。
 
-EVM 动态池联验与 Solana 同 Bank 联验报告新增逐块报价覆盖清单，记录实际参与报价的池、协议、兑换方向、ExactIn 或 ExactOut 和跳数，并关联到相应的原始报价。`quote_window_coverage.py` 可读入多个联验报告，按八条首发链及 16 个组合汇总观察结果。新增链路及覆盖清单待统一运行验证。
+EVM 动态池联验与 Solana 同 Bank 联验报告新增逐块报价覆盖清单，记录实际参与报价的池、协议、兑换方向、ExactIn 或 ExactOut 和跳数，并关联到相应的原始报价。`quote_window_coverage.py` 可读入多个联验报告，按八条首发链及 16 个组合汇总观察结果。`launch_quote_windows.py` 串行运行七条 EVM 链的公开窗口和 Solana 同 Bank 联验，分别保存日志、证据及运行结果。新增链路及覆盖清单待统一运行验证。
 
 按[八条首发链配置](integration/config/chain-targets.json)中的 `planned_protocols` 统计，共 16 个链与协议组合。七条 EVM 链的 13 个组合各有代表性固定块样本，统一入口从九次区块归档回放验证 14 个池报价。Solana 的三个组合已有公开账户快照、原程序本地回放及限定解析和报价测试，真实历史 Bank 复验仍有 3 个组合待完成。[EVM 固定块复验](integration/test/source/deployment-catalog/README.md#从已入库的证据统一复验) · [Solana 原生状态复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
