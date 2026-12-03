@@ -261,6 +261,18 @@ def quote_quality(request, quote, rule, observed_ms):
             baseline_basis = "evaluated-execution-fee"
     net = quote.get("netSellAmountEstimate" if exact_out else "netBuyAmountEstimate")
     scope = scope_binding(quote)
+    allocation_on_grid = False
+    if scope is not None:
+        parts = scope["retainedAllocationScope"]["gridParts"]
+        total = target if exact_out else request_input
+        boundaries = {total * index // parts for index in range(1, parts + 1)}
+        cumulative = 0
+        allocation_on_grid = True
+        for route in routes:
+            amount = route.get("target_output", route["amount_out"]) if exact_out else route["amount_in"]
+            cumulative += atoms(amount)
+            allocation_on_grid &= cumulative in boundaries
+        allocation_on_grid &= cumulative == total
     retained_paths = quality.get("retainedAllocationPaths")
     if retained_paths is not None:
         require(scope is not None and retained_path_binding(retained_paths)
@@ -272,6 +284,7 @@ def quote_quality(request, quote, rule, observed_ms):
             "priced": priced, "executionFeeObjectiveAtoms": fee_objective,
             "scopeBinding": scope, "scopeSha256": None if scope is None else digest(scope),
             "retainedAllocationPaths": retained_paths,
+            "allocationOnGrid": allocation_on_grid,
             "budgetExhausted": quality["budgetExhausted"],
             "singleRouteBaselineBasis": baseline_basis,
             "singleRouteImprovementAtoms": None if improvement is None else str(improvement)}
@@ -291,7 +304,10 @@ def oracle_gap(case, sample):
     elif snapshot is not None and snapshot["reference"] == anchor and not sample["priced"]:
         from v2_small_quote_oracle import prove
 
-        result = prove(case["request"], sample, snapshot)
+        grid = case.get("v2OracleGrid", False)
+        if grid and not sample.get("allocationOnGrid", False):
+            return None
+        result = prove(case["request"], sample, snapshot, grid=grid)
         oracle = {**result, "evidenceSha256": digest(result)}
     else:
         return None
@@ -309,7 +325,8 @@ def oracle_gap(case, sample):
     elif basis == "net" and sample["netAtoms"] is not None:
         actual = atoms(sample["netAtoms"])
         optimum = atoms(oracle["bestAtoms"])
-    elif basis == "raw" and not sample["priced"]:
+    elif not sample["priced"] and (
+            basis == "raw" or (basis == "raw-grid" and sample.get("allocationOnGrid", False))):
         actual = atoms(sample["inputAtoms" if exact_out else "outputAtoms"])
         optimum = atoms(oracle["bestAtoms"])
     else:
@@ -469,7 +486,7 @@ def validate_plan(plan):
         require(request["verification"] in {"FAST", "VERIFIED"}, "invalid verification mode")
         require(request["kind"] in {"EXACT_IN", "EXACT_OUT"}, "invalid quote kind")
         for oracle in case.get("oracles", []):
-            require(oracle["basis"] in {"raw", "net", "evaluated-execution-fee"}, "invalid oracle basis")
+            require(oracle["basis"] in {"raw", "raw-grid", "net", "evaluated-execution-fee"}, "invalid oracle basis")
             for field in ("evidenceSha256", "requestSha256", "scopeSha256"):
                 require(sha256(oracle[field]), "invalid oracle digest")
             if oracle["basis"] == "evaluated-execution-fee":
@@ -560,6 +577,8 @@ def load_oracle_pins(plan, directory):
             require(isinstance(snapshot, dict) and isinstance(snapshot.get("reference"), dict)
                     and isinstance(snapshot.get("pools"), list), "invalid oracle snapshot")
             case["v2OracleSnapshot"] = snapshot
+            case["v2OracleGrid"] = pin.get("grid", False)
+            require(type(case["v2OracleGrid"]) is bool, "invalid oracle grid mode")
 
 
 def observe_fault(process, pids, observed_identities, measured):

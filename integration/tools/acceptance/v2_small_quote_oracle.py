@@ -93,7 +93,7 @@ def apply_path(path, amount, state, fees, exact_out):
     return amount, next_state
 
 
-def prove(request, sample, snapshot):
+def prove(request, sample, snapshot, *, grid=False):
     scope = sample["scopeBinding"]
     retained = scope["retainedAllocationScope"]
     paths = sample["retainedAllocationPaths"]
@@ -127,7 +127,9 @@ def prove(request, sample, snapshot):
     total = atoms(request["buyAmount" if exact_out else "sellAmount"])
     max_input = atoms(request["maxSellAmount"]) if exact_out else None
     splits = integer(retained["maxSplits"], 1, len(paths))
-    require(total > 0 and (splits == 1 or total <= 32), "oracle multi-route atomic amount limit exceeded")
+    require(total > 0 and (grid or splits == 1 or total <= 32), "oracle multi-route atomic amount limit exceeded")
+    parts = integer(retained["gridParts"], 1, min(100, total))
+    boundaries = tuple(total * index // parts for index in range(1, parts + 1)) if grid else ()
     best = None
     best_allocation = ()
     evaluations = 0
@@ -144,7 +146,11 @@ def prove(request, sample, snapshot):
         for index in available:
             next_paths = tuple(other for other in available if other != index)
             can_split = slots > 1 and bool(next_paths)
-            amounts = range(1, remaining + 1) if can_split else (remaining,)
+            if can_split and grid:
+                consumed = total - remaining
+                amounts = (boundary - consumed for boundary in boundaries if boundary > consumed)
+            else:
+                amounts = range(1, remaining + 1) if can_split else (remaining,)
             for amount in amounts:
                 evaluations += 1
                 require(evaluations <= MAX_EVALUATIONS, "oracle evaluation limit exceeded")
@@ -159,7 +165,7 @@ def prove(request, sample, snapshot):
 
     search(total, tuple(range(len(paths))), splits, state, 0, ())
     require(best is not None, "no complete allocation in the pinned V2 oracle scope")
-    return {"basis": "raw", "bestAtoms": str(best), "requestSha256": digest(request),
+    return {"basis": "raw-grid" if grid else "raw", "bestAtoms": str(best), "requestSha256": digest(request),
             "snapshotRef": snapshot["reference"], "scopeSha256": sample["scopeSha256"],
             "snapshotSha256": digest(snapshot), "retainedPaths": paths, "evaluations": evaluations,
             "bestAllocation": [{"pathIndex": index, "allocatedAtoms": str(amount)}
@@ -170,9 +176,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("request", "sample", "snapshot", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--grid", action="store_true", help="exhaust the advertised cumulative integer grid")
     args = parser.parse_args()
     sample = read_object(args.sample)
-    result = prove(read_object(args.request), sample.get("quote", sample), read_object(args.snapshot))
+    result = prove(read_object(args.request), sample.get("quote", sample), read_object(args.snapshot), grid=args.grid)
     with args.output.open("x") as stream:
         json.dump(result, stream, indent=2)
         stream.write("\n")
