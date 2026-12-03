@@ -168,28 +168,37 @@ pub(super) fn off_grid_proposals<'a>(
             if edges.is_empty() {
                 return None;
             }
-            let reserve_only = edges.iter().try_fold(true, |reserve_only, edge| {
+            let (reserve_only, has_reserve) = edges.iter().try_fold((true, false), |(reserve_only, has_reserve), edge| {
                 let pool = by_id.get(edge.pool_id.as_str())?;
                 if !isolated_pool_accounting(pool) {
                     return None;
                 }
                 let reserve = index.split_edge_uses_reserves(edge, quantity)?;
-                Some(reserve_only && reserve)
+                Some((reserve_only && reserve, has_reserve || reserve))
             })?;
-            Some((position, edges, reserve_only))
+            Some((position, edges, reserve_only, has_reserve))
         })
         .collect::<Vec<_>>();
+    let mut reserves_first = candidates.clone();
+    reserves_first.sort_by_key(|(_, _, _, has_reserve)| !has_reserve);
     let mut proposals = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut tried_subsets = BTreeSet::new();
     // Keep the existing reserve-only search even when a mixed path shares
     // one of its pools. Each pass forms its own independent subset.
-    for reserve_only in [true, false] {
+    // Try a second mixed subset with reserve paths first so a linear
+    // candidate cannot occupy every interchangeable physical pool.
+    for (ordered, reserve_only) in [
+        (&candidates, true),
+        (&candidates, false),
+        (&reserves_first, false),
+    ] {
         let mut used_pools = BTreeSet::new();
-        let selected = candidates
+        let mut selected = ordered
             .iter()
             .copied()
-            .filter(|(_, _, uses_only_reserves)| !reserve_only || *uses_only_reserves)
-            .filter(|(_, edges, _)| {
+            .filter(|(_, _, uses_only_reserves, _)| !reserve_only || *uses_only_reserves)
+            .filter(|(_, edges, _, _)| {
                 let physical = edges
                     .iter()
                     .map(|edge| edge.pool_id.as_str())
@@ -202,9 +211,13 @@ pub(super) fn off_grid_proposals<'a>(
             })
             .take(MAX_CURVES)
             .collect::<Vec<_>>();
-        let paths = || selected.iter().map(|(_, edges, _)| *edges);
+        selected.sort_by_key(|(position, _, _, _)| *position);
+        let paths = || selected.iter().map(|(_, edges, _, _)| *edges);
         if selected.len() < 2
-            || (!reserve_only && selected.iter().all(|(_, _, reserve)| *reserve))
+            || (!reserve_only && selected.iter().all(|(_, _, reserve, _)| *reserve))
+            || !tried_subsets.insert(
+                selected.iter().map(|(position, _, _, _)| *position).collect::<Vec<_>>(),
+            )
             || !independent_paths(pools, paths())
         {
             continue;
