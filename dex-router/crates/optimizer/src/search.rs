@@ -233,13 +233,31 @@ pub(super) fn on_grid<'a>(
     let mut after = BigUint::zero();
     for amount in amounts {
         after += amount;
-        // Smallest boundary whose cumulative floor could reach this amount.
-        let index = (&after * parts + &total.0 - BigUint::one()) / &total.0;
-        if &total.0 * index / parts != after {
+        if grid_boundary(total, parts, &after).is_none() {
             return false;
         }
     }
     after == total.0
+}
+
+fn grid_boundary(total: &Amount, parts: usize, after: &BigUint) -> Option<usize> {
+    // Smallest boundary whose cumulative floor could reach this amount.
+    let index = (after * parts + &total.0 - BigUint::one()) / &total.0;
+    (&total.0 * &index / parts == *after).then(|| index.to_usize()).flatten()
+}
+
+pub(super) fn capacity_grid_plan(
+    total: &Amount,
+    parts: usize,
+    seed: &[(usize, BigUint)],
+) -> Option<Vec<(usize, usize)>> {
+    let mut after = BigUint::zero();
+    seed.iter()
+        .map(|(path, amount)| {
+            after += amount;
+            grid_boundary(total, parts, &after).map(|index| (*path, index))
+        })
+        .collect()
 }
 
 pub(super) fn off_grid_proposals<'a>(
@@ -1041,7 +1059,18 @@ fn optimize_inner<'a>(
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
             if let Some(seed) = seed {
-                solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+                if let Some(mut plan) = capacity_grid_plan(input, limits.parts, &seed) {
+                    let mut start = 0;
+                    for (_, width) in &mut plan {
+                        let end = *width;
+                        *width = end - start;
+                        start = end;
+                    }
+                    solver.evaluate(&plan)?;
+                    completed.insert(plan);
+                } else {
+                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+                }
             }
         }
         // All single routes already competed. For a large gross-only grid,

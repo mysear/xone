@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        capacity_seed, independent_paths, off_grid_proposals, on_grid, proposal_count,
+        capacity_grid_plan, capacity_seed, independent_paths, off_grid_proposals, on_grid, proposal_count,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -911,7 +911,12 @@ fn optimize_inner<'a>(
             let seed = capacity_seed(output, splits, Some(max_input), probes())
                 .or_else(|| capacity_seed(output, splits, None, probes()));
             if let Some(seed) = seed {
-                solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+                if let Some(plan) = capacity_grid_plan(output, limits.parts, &seed) {
+                    solver.evaluate_grid_plan(&plan)?;
+                    completed.insert(plan);
+                } else {
+                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+                }
             }
         }
         let can_prove = !seed_limited
