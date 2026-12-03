@@ -2931,7 +2931,9 @@ impl HistoryRuntime {
         // The queue can admit fewer pages than requested under its local
         // quotas. Return unused capacity before reading the admitted pages.
         let unused = usize::from(parallel_pages) - claims.len();
-        drop(slots.split(unused));
+        if unused > 0 {
+            drop(slots.split(unused));
+        }
         let _slots = slots;
         let Some(first) = claims.first() else {
             return Ok(false);
