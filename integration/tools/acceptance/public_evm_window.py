@@ -502,8 +502,10 @@ def verify_quotes(target, record, quotes, *, exact_out=True, quoter_amounts=None
         require(quote['snapshotRef'] == record['reference'] and quote['chainKey'] == target['chain_key']
                 and quote['kind'] == kind and quote['estimateOnly'] is True, 'PUBLIC_WINDOW_QUOTE_SNAPSHOT')
         route, = quote['routes']
-        edge, = route['path']['edges'] if kind == 'EXACT_IN' else route['edges']
+        path = route['path'] if kind == 'EXACT_IN' else route
+        edge, = path['edges']
         require(edge['pool_id'] == probe['pool'] and edge['protocol'] == probe['protocol']
+                and path['tokens'] == [request['sellToken'], request['buyToken']]
                 and edge['zero_for_one'] is (request['sellToken'] == probe['token0'])
                 and edge['to'] == request['buyToken'], 'PUBLIC_WINDOW_QUOTE_ROUTE')
         reserve_in, reserve_out = reserves[request['sellToken']], reserves[request['buyToken']]
@@ -1264,6 +1266,7 @@ def verify_window_quotes(chain, online, result):
         result['quote_checks'] = [
             dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
                  sell_amount=quote.get('requiredSellAmount', quote.get('consumedIn')),
+                 quote_sha256=sha(canonical(quote).encode()),
                  sell_token=request['sellToken'], buy_token=request['buyToken'])
             for request, quote in zip(quote_requests(target, exact_out=exact_out), quotes)
         ]

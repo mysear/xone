@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from configuration import ROOT
+from current_v2_evidence import canonical, sha
 from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
 from quote_window_coverage import MAX_REPORT_BYTES, missing_directions, observed_quote_coverage, summarize
@@ -89,8 +90,9 @@ def window_coverage(report, chain):
                 checks = window['quote_checks']
                 if len(checks) != 4 or len(window['quotes']) != len(checks) or any(
                     (quote['kind'], quote['grossBuyAmount'],
-                     quote.get('requiredSellAmount', quote.get('consumedIn')))
-                    != (check['kind'], check['gross_buy_amount'], check['sell_amount'])
+                     quote.get('requiredSellAmount', quote.get('consumedIn')),
+                     sha(canonical(quote).encode()))
+                    != (check['kind'], check['gross_buy_amount'], check['sell_amount'], check['quote_sha256'])
                     for quote, check in zip(window['quotes'], checks)
                 ):
                     raise ValueError(f'pinned quote results differ from replay at block {heights[index]}')
