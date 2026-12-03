@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V9";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V10";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1064,9 +1064,6 @@ fn search_candidates_inner(
                             fallback = Some(q.clone());
                         }
                     }
-                    if execution.max_pools_per_hop.is_some() {
-                        proposed = fundable_full.cloned().or(proposed);
-                    }
                     if let Some(candidate) = proposed.filter(|candidate| {
                         execution.max_pools_per_hop.is_none()
                             || refinement
@@ -1075,7 +1072,8 @@ fn search_candidates_inner(
                         if execution.max_pools_per_hop.is_some() {
                             hop_pools.insert(edge.pool_id.as_str());
                         }
-                        candidates.push((hop_group, candidate));
+                        let whole = execution.max_pools_per_hop.and(fundable_full).cloned();
+                        candidates.push((hop_group, candidate, whole, false));
                     }
                     if stop_after_full {
                         refinement_deadline_hit = true;
@@ -1140,16 +1138,29 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     if let Some(limit) = execution.max_pools_per_hop {
-        candidates.sort_by(|(group_a, a), (group_b, b)| {
-            group_a.cmp(group_b).then_with(|| {
-                (b.output_target() == output)
-                    .cmp(&(a.output_target() == output))
-                    .then_with(|| compare_input_rates(a, b))
-            })
+        let mut full_by_group = BTreeMap::<usize, usize>::new();
+        for (index, (group, _, whole, _)) in candidates.iter().enumerate() {
+            if let Some(whole) = whole {
+                if full_by_group.get(group).is_none_or(|&best| {
+                    candidates[best].2.as_ref().is_some_and(|old| {
+                        compare_input_rates(whole, old).is_lt()
+                    })
+                }) {
+                    full_by_group.insert(*group, index);
+                }
+            }
+        }
+        for index in full_by_group.into_values() {
+            candidates[index].3 = true;
+        }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| compare_input_rates(&a.1, &b.1))
         });
         let mut group = 0;
         let mut retained = BTreeSet::new();
-        candidates.retain(|(candidate_group, candidate)| {
+        candidates.retain(|(candidate_group, candidate, _, _)| {
             if group != *candidate_group {
                 group = *candidate_group;
                 retained.clear();
@@ -1165,12 +1176,14 @@ fn search_candidates_inner(
         });
         fallback = candidates
             .iter()
-            .map(|(_, candidate)| candidate)
-            .filter(|candidate| candidate.output_target() == output)
+            .filter_map(|(_, _, whole, _)| whole.as_ref())
             .min_by(|a, b| compare_input_rates(a, b))
             .cloned();
     }
-    let mut candidates: Vec<_> = candidates.into_iter().map(|(_, quote)| quote).collect();
+    let mut candidates: Vec<_> = candidates
+        .into_iter()
+        .map(|(_, quote, whole, reserved)| if reserved { whole.unwrap_or(quote) } else { quote })
+        .collect();
     if candidates.is_empty() {
         execution.check_budget()?;
         if exhausted
