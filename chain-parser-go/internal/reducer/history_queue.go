@@ -458,16 +458,22 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 			return errors.New("HISTORY_BASELINE_RANGE")
 		}
 	}
-	// Each declaration is atomic within the queue. Keep earlier successful
-	// declarations if a later one reaches capacity, and leave the marker for
-	// retry so the complete set is reconciled after restart.
+	// Each declaration is atomic within the queue. A gap that needs a new
+	// job must not block later gaps that can extend existing jobs.
+	blocked := false
 	for i := range gaps {
-		if e := q.addGaps(ctx, d, gaps[i:i+1], &r); e != nil {
+		switch e := q.addGaps(ctx, d, gaps[i:i+1], &r); {
+		case errors.Is(e, ErrHistoryCapacity):
+			blocked = true
+		case e != nil:
 			return e
 		}
 	}
 	if err := q.addGaps(ctx, d, []domain.Gap{{From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap}}, &r); err != nil {
 		return err
+	}
+	if blocked {
+		return ErrHistoryCapacity
 	}
 	if pending.Block.ChainKey == "" {
 		return nil
