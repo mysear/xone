@@ -76,14 +76,21 @@ def summarize(targets, observations):
     rows = []
     for target in targets.values():
         chain = target['chain_key']
+        probes = [target.get('public_pool_probe', {}),
+                  *target.get('additional_public_pool_probes', {}).values()]
+        configured_profiles = {probe['protocol'] for probe in probes if 'protocol' in probe}
         for family in target['planned_protocols']:
             rows_for_family = [row for row in observations if row['chain'] == chain
                                and matches_profile(family, row['protocol'])]
+            configured_for_family = {profile for profile in configured_profiles
+                                     if matches_profile(family, profile)}
+            observed_profiles = {row['protocol'] for row in rows_for_family}
             profiles = []
-            for profile in sorted({row['protocol'] for row in rows_for_family}):
+            for profile in sorted(configured_for_family | observed_profiles):
                 profile_rows = [row for row in rows_for_family if row['protocol'] == profile]
                 profiles.append({
                     'profile': profile,
+                    'configured_public_probe': profile in configured_for_family,
                     'distinct_banks': len({(row['height'], row['blockhash']) for row in profile_rows}),
                     'missing_directions': missing_directions(profile_rows),
                     'missing_multihop_directions': missing_directions(profile_rows, minimum_hops=2),
@@ -95,6 +102,7 @@ def summarize(targets, observations):
                     ],
                 })
             rows.append({'chain': chain, 'planned_protocol': family, 'profiles': profiles,
+                         'unobserved_public_probe_profiles': sorted(configured_for_family - observed_profiles),
                          'missing_directions': missing_directions(rows_for_family),
                          'missing_multihop_directions': missing_directions(rows_for_family, minimum_hops=2)})
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
