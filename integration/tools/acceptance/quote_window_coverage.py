@@ -187,7 +187,28 @@ def main():
             raw = report.read(MAX_REPORT_BYTES + 1)
         if len(raw) > MAX_REPORT_BYTES:
             parser.error(f'report exceeds size limit: {path}')
-        observations.extend(observed_quote_coverage(json.loads(raw)))
+        try:
+            payload = json.loads(raw)
+            if isinstance(payload, dict) and 'live_router_quotes' in payload:
+                # Use the same report validator as the live launcher so
+                # unselected Banks cannot make offline coverage look complete.
+                from launch_quote_windows import window_coverage
+
+                block = payload['owner_replay']['bank_evidence']['selected']['block']
+                if not block['chain_key'].startswith('solana:'):
+                    raise ValueError('live Router Bank evidence must identify a Solana chain')
+                rows = window_coverage(payload, block['chain_key'])
+            elif isinstance(payload, dict) and 'consecutive_windows' in payload:
+                from launch_quote_windows import window_coverage
+
+                rows = window_coverage(payload, payload['snapshot_ref']['block']['chain_key'])
+            else:
+                rows = observed_quote_coverage(payload)
+        except (KeyError, TypeError, ValueError) as error:
+            parser.error(f'invalid quote evidence in {path}: {error}')
+        for row in rows:
+            row['report'] = str(path)
+        observations.extend(rows)
     print(json.dumps(summarize(targets, observations), indent=2))
 
 
