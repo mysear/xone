@@ -553,6 +553,14 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
         quality = estimate.get('quality')
         if not isinstance(quality, dict):
             continue
+        search = quality.get('candidateSearch')
+        if isinstance(search, dict):
+            for flag in ('poolLimitHit', 'traversalLimitHit'):
+                if flag in search:
+                    require(type(search[flag]) is bool
+                            and (not search[flag] or (search.get('budgetExhausted') is True
+                                                     and quality.get('budgetExhausted') is True)),
+                            'historical-router-replay-candidate-budget')
         traversal = quality.get('traversalBudget')
         if traversal is not None:
             require(isinstance(traversal, dict)
