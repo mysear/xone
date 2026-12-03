@@ -149,10 +149,18 @@ pub fn replay_with_authority(
     })?;
     let view = replica.view(&chain.key)?;
     let request_hash = hash(&requests)?;
+    let parsed = requests
+        .iter()
+        .map(|request| {
+            let estimate = parse_request(request.clone(), &chain.key)?;
+            estimate.limits(&config.config.routing)?;
+            Ok(estimate)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let cancelled = AtomicBool::new(false);
     let mut estimates = Vec::with_capacity(requests.len());
     let mut route_replays = Vec::new();
-    for request in requests {
+    for (request, estimate) in requests.into_iter().zip(parsed) {
         let context = authority
             .as_ref()
             .map(|authority| xone_execution_plan::Context {
@@ -164,7 +172,6 @@ pub fn replay_with_authority(
                 slippage_bps: 0,
                 deadline_ms: block.timestamp_ms,
             });
-        let estimate = parse_request(request, &chain.key)?;
         let deadline = Instant::now() + Duration::from_millis(config.config.api.quote_timeout_ms);
         let mut value = crate::estimate::calculate(
             estimate,
