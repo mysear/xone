@@ -392,7 +392,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V7";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V8";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1247,6 +1247,8 @@ fn search_candidates_inner(
                                     "V3_MAX_STEPS",
                                     "V3_PRICE_LIMIT_REACHED",
                                     "V3_INPUT_INT256_RANGE",
+                                    "SINGLETON_TICK_RANGE_INCOMPLETE",
+                                    "SINGLETON_MAX_STEPS",
                                     "V2_RESERVE_OVERFLOW",
                                     "BALANCER_MULTI_MAX_IN_RATIO",
                                     "MANAGED_V2_MAX_IN_RATIO",
@@ -1263,7 +1265,12 @@ fn search_candidates_inner(
                                     "CURVE_NG_PACK128_OVERFLOW",
                                     "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED",
                                     "ORCA_ADAPTIVE_PARTIAL_FILL_UNSUPPORTED",
+                                    "ORCA_PARTIAL_FILL",
                                     "ORCA_TWO_HOP_PARTIAL_FILL",
+                                    "RAYCLMM_INSUFFICIENT_LIQUIDITY",
+                                    "RAYCLMM_PARTIAL_FILL",
+                                    "METEORA_LIQUIDITY_EXHAUSTED",
+                                    "METEORA_STEP_BUDGET",
                                     "INSUFFICIENT_OUTPUT",
                                 ]
                                 .contains(&e.0.as_str())
