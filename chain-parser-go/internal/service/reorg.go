@@ -208,6 +208,20 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	facts := evm.SwapJournalFacts(selected, next.Pools, factBlocks, reverted)
 	if settlement != nil {
 		facts = &domain.FactBatch{SchemaVersion: 1, DecoderVersion: settlementDecoder, Blocks: factBlocks, RevertedBlocks: reverted}
+	}
+	unit := journal.Unit{Kind: "REORG_COMMIT", Snapshot: next, NormalizedFacts: facts}
+	if s.session(ch.Key) != nil {
+		// The wire unit contains both the final snapshot and all replacement
+		// facts. Check their combined size before persisting the staged branch.
+		encoded, err := journal.EncodeUnit(unit)
+		if err != nil {
+			return err
+		}
+		if len(encoded) > s.cfg.Config.Journal.MaxBytes {
+			return errors.New("REORG_STAGE_LIMIT")
+		}
+	}
+	if settlement != nil {
 		e = store.StageSettlementReorg(branch, facts, s.cfg.Config.Journal.MaxBytes)
 	} else {
 		e = store.StageReorg(branch, s.cfg.Config.Journal.MaxBytes)
@@ -215,7 +229,6 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e != nil {
 		return e
 	}
-	unit := journal.Unit{Kind: "REORG_COMMIT", Snapshot: next, NormalizedFacts: facts}
 	gate := s.runtimeScopeGate(ctx, selection, next)
 	var records map[string]json.RawMessage
 	if s.rawMaintenance != nil {
