@@ -1486,14 +1486,20 @@ fn search_candidates_inner(
                                 // using a split-size probe as well. Full-order
                                 // average prices alone discard useful small pools.
                                 if *amount != *input {
-                                    let can_probe_larger = evaluations + prefix_evaluations < budget.max_expansions
-                                        && !cutoff_reached(has_full_path);
-                                    if let Some(path) = candidate.as_mut().filter(|path| {
-                                        can_probe_larger && path.amount_in != *input
-                                    }) {
+                                    if let Some(path) =
+                                        candidate.as_mut().filter(|path| path.amount_in != *input)
+                                    {
                                         let partial = &probes[1..];
                                         let index = partial.partition_point(|probe| probe <= amount);
                                         if let Some(larger) = partial.get(index) {
+                                            if evaluations + prefix_evaluations >= budget.max_expansions {
+                                                exhausted = true;
+                                                break;
+                                            }
+                                            if cutoff_reached(has_full_path) {
+                                                refinement_deadline_hit = true;
+                                                break;
+                                            }
                                             execution.check_deadline()?;
                                             evaluations += 1;
                                             if let Ok(output) = probe_path(&next, larger, funds) {
