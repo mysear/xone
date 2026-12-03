@@ -397,6 +397,37 @@ func (c *Client) readIdentity(ctx context.Context, url, method string, params []
 }
 
 func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[string]bool, error) {
+	return c.verifyEVMEndpoints(ctx, chain, genesis, c.URLs)
+}
+
+// RefreshEVMQuarantined retries endpoints that lack a current identity due to
+// an operational failure. It leaves already qualified endpoints untouched.
+func (c *Client) RefreshEVMQuarantined(ctx context.Context, chain, genesis string) (bool, error) {
+	var urls []string
+	for _, url := range c.URLs {
+		if !c.isQuarantined(url) {
+			continue
+		}
+		state := c.state(url)
+		state.mu.Lock()
+		class := state.obs.LastClass
+		state.mu.Unlock()
+		if class != IdentityMismatch {
+			urls = append(urls, url)
+		}
+	}
+	if len(urls) == 0 {
+		return false, nil
+	}
+	verified, err := c.verifyEVMEndpoints(ctx, chain, genesis, urls)
+	var unavailable *CallError
+	if errors.As(err, &unavailable) && unavailable.Code == "RPC_IDENTITY_NO_HEALTHY_PROVIDER" {
+		return false, nil
+	}
+	return len(verified) > 0, err
+}
+
+func (c *Client) verifyEVMEndpoints(ctx context.Context, chain, genesis string, urls []string) (map[string]bool, error) {
 	ctx, cancel := callContext(ctx, c.HTTP.Timeout)
 	defer cancel()
 	if ctx.Err() != nil {
@@ -407,19 +438,19 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 	if !ok || !strings.HasPrefix(chain, "evm:") || expected.Sign() < 0 {
 		return nil, errors.New("INVALID_CHAIN_KEY")
 	}
-	verified := make(map[string]bool, len(c.URLs))
+	verified := make(map[string]bool, len(urls))
 	var lastIdentityError error
 	pending := map[string]bool{}
-	for _, url := range c.URLs {
+	for _, url := range urls {
 		pending[url] = true
 	}
 	deadline, _ := ctx.Deadline()
-	for _, url := range c.URLs {
+	for _, url := range urls {
 		if !pending[url] {
 			continue
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return verified, ctx.Err()
 		}
 		// Give each remaining endpoint time to establish its own identity.
 		endpointCtx, endpointCancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(pending)))
@@ -483,7 +514,7 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return verified, ctx.Err()
 	}
 	if len(verified) == 0 {
 		return nil, &CallError{Class: Classify(lastIdentityError), Code: "RPC_IDENTITY_NO_HEALTHY_PROVIDER", Cause: lastIdentityError}

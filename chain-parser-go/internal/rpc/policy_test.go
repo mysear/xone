@@ -450,6 +450,18 @@ func TestIdentityBudgetFencesEndpointsWithoutVerifiedGenesis(t *testing.T) {
 	if len(eligible) != 1 || eligible[0].URLs[0] != first.URL {
 		t.Fatalf("eligible providers after refresh = %d, want the previously verified endpoint", len(eligible))
 	}
+	before := client.Providers()[0].Attempts
+	if err := client.SetPolicy(Policy{}); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := client.RefreshEVMQuarantined(context.Background(), "evm:1", "genesis")
+	if err != nil || !recovered {
+		t.Fatalf("recovered = %t, err = %v", recovered, err)
+	}
+	_, eligible = client.ProviderClients()
+	if len(eligible) != 2 || client.Providers()[0].Attempts != before {
+		t.Fatal("recovery must qualify the second provider without reproving the first")
+	}
 }
 
 func TestProbeDoesNotCallIgnoredHashSelectorSupported(t *testing.T) {

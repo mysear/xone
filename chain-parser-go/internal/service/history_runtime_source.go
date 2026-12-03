@@ -281,19 +281,27 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	if evidence, ok := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); ok && identityReceipt != "" {
 		evidence.Parents = []string{identityReceipt}
 	}
-	refresh := pending || identityReceipt == ""
-	for _, provider := range adapter.Client.Providers() {
-		if provider.Quarantined && provider.LastClass != rpc.IdentityMismatch {
-			refresh = true
-			break
-		}
-	}
 	var err error
-	if refresh {
+	if pending || identityReceipt == "" {
 		h.mu.Lock()
 		h.identityPending = true
 		h.mu.Unlock()
 		err = adapter.Client.VerifyEVM(ctx, adapter.Chain.Key, adapter.Chain.Genesis)
+	} else if deadline, bounded := ctx.Deadline(); bounded {
+		// Recovery is optional when the current committed identity already
+		// qualifies a source. Leave most of the claim deadline for the block.
+		refresh, cancel := context.WithTimeout(ctx, time.Until(deadline)/4)
+		recovered, refreshErr := adapter.Client.RefreshEVMQuarantined(
+			rpc.WithTransportFailureScope(refresh, ctx), adapter.Chain.Key, adapter.Chain.Genesis,
+		)
+		cancel()
+		h.mu.Lock()
+		h.identityPending = recovered || errors.Is(refreshErr, rpc.ErrRecordingFailed)
+		h.mu.Unlock()
+		if errors.Is(refreshErr, context.DeadlineExceeded) && ctx.Err() == nil {
+			refreshErr = nil
+		}
+		err = refreshErr
 	}
 	var candidates []ingest.FactoryCandidate
 	if err == nil {
