@@ -200,7 +200,7 @@ impl Model {
             return Err(err("BUDGET_EXHAUSTED"));
         }
         if !self.view.is_valid() {
-            return Err(err("STALE_VIEW"));
+            return Err(err("QUOTE_STATE_CHANGED"));
         }
         Ok(())
     }
