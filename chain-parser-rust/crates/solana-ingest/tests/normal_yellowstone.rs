@@ -1223,7 +1223,7 @@ fn concrete_manifest_source_recovers_through_durable_scope_controller_without_on
         },
         blockhash: blockhash(100),
         block_height: None,
-        block_time: None,
+        block_time: Some((NOW / 1000) as i64),
         parent: BankAnchor {
             bank: BankId {
                 slot: 99,
@@ -1235,6 +1235,12 @@ fn concrete_manifest_source_recovers_through_durable_scope_controller_without_on
         account_versions: BTreeMap::new(),
         transactions: BTreeMap::new(),
     };
+    assert_eq!(
+        xone_solana_ingest::rpc::snapshot_from_bank(&chain, &bank, now + 1000)
+            .unwrap_err()
+            .0,
+        "BANK_BLOCK_TIME_MISMATCH"
+    );
     let wal = FrameWal::open(
         &directory.0.join("wal"),
         &chain.key,
