@@ -121,6 +121,10 @@ func SnapshotToProto(s Snapshot) (*pb.OnlineSnapshot, error) {
 		if e != nil {
 			return nil, e
 		}
+		trident, e := tridentToProto(p.TridentConstantProduct)
+		if e != nil {
+			return nil, e
+		}
 		bin, e := InfinityBinToProto(p.InfinityBin)
 		if e != nil {
 			return nil, e
@@ -181,7 +185,7 @@ func SnapshotToProto(s Snapshot) (*pb.OnlineSnapshot, error) {
 			}
 			v2 = &pb.V2State{Factory: p.V2.Factory, CodeSha256: code, Swap: swap}
 		}
-		out.Pools = append(out.Pools, &pb.PoolState{PancakeBscLm: bsc, PancakeLm: lm, SlipstreamContext: slip, Lfj: lfj, InfinityBin: bin, SingletonAdvanced: advanced, MultiAsset: multi, Weighted: weighted, RaydiumClmm: clmm, OrcaWhirlpool: orca, RaydiumCpmm: raydium, SingletonCl: singleton, Stable: stable, V2: v2, V3: v3, ChainKey: p.ChainKey, PoolId: p.PoolID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: &pb.Amount{Uint256Be: r0}, Reserve1: &pb.Amount{Uint256Be: r1}, FeeNumerator: p.FeeNumerator, FeeDenominator: p.FeeDenominator, AdapterVersion: p.AdapterVersion, TokenBehavior: p.TokenBehavior})
+		out.Pools = append(out.Pools, &pb.PoolState{TridentConstantProduct: trident, PancakeBscLm: bsc, PancakeLm: lm, SlipstreamContext: slip, Lfj: lfj, InfinityBin: bin, SingletonAdvanced: advanced, MultiAsset: multi, Weighted: weighted, RaydiumClmm: clmm, OrcaWhirlpool: orca, RaydiumCpmm: raydium, SingletonCl: singleton, Stable: stable, V2: v2, V3: v3, ChainKey: p.ChainKey, PoolId: p.PoolID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: &pb.Amount{Uint256Be: r0}, Reserve1: &pb.Amount{Uint256Be: r1}, FeeNumerator: p.FeeNumerator, FeeDenominator: p.FeeDenominator, AdapterVersion: p.AdapterVersion, TokenBehavior: p.TokenBehavior})
 	}
 	for _, g := range s.HistoryGaps {
 		out.HistoryGaps = append(out.HistoryGaps, &pb.HistoryGap{From: g.From, To: g.To, Reason: g.Reason})
@@ -220,6 +224,10 @@ func SnapshotFromProto(s *pb.OnlineSnapshot) (Snapshot, error) {
 			return Snapshot{}, e
 		}
 		lfj, e := LfjFromProto(p.Lfj)
+		if e != nil {
+			return Snapshot{}, e
+		}
+		trident, e := tridentFromProto(p.TridentConstantProduct)
 		if e != nil {
 			return Snapshot{}, e
 		}
@@ -282,7 +290,7 @@ func SnapshotFromProto(s *pb.OnlineSnapshot) (Snapshot, error) {
 			}
 			v2 = &V2State{Factory: p.V2.Factory, CodeSHA256: hex.EncodeToString(p.V2.CodeSha256), Swap: swap}
 		}
-		out.Pools = append(out.Pools, Pool{PancakeBscLm: bsc, PancakeLm: lm, SlipstreamContext: slip, Lfj: lfj, InfinityBin: bin, SingletonAdvanced: advanced, MultiAsset: multi, Weighted: weighted, RaydiumCLMM: clmm, OrcaWhirlpool: orca, RaydiumCPMM: raydium, SingletonCL: singleton, Stable: stable, V2: v2, V3: v3, ChainKey: p.ChainKey, PoolID: p.PoolId, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: a, Reserve1: b, FeeNumerator: p.FeeNumerator, FeeDenominator: p.FeeDenominator, AdapterVersion: p.AdapterVersion, TokenBehavior: p.TokenBehavior})
+		out.Pools = append(out.Pools, Pool{TridentConstantProduct: trident, PancakeBscLm: bsc, PancakeLm: lm, SlipstreamContext: slip, Lfj: lfj, InfinityBin: bin, SingletonAdvanced: advanced, MultiAsset: multi, Weighted: weighted, RaydiumCLMM: clmm, OrcaWhirlpool: orca, RaydiumCPMM: raydium, SingletonCL: singleton, Stable: stable, V2: v2, V3: v3, ChainKey: p.ChainKey, PoolID: p.PoolId, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: a, Reserve1: b, FeeNumerator: p.FeeNumerator, FeeDenominator: p.FeeDenominator, AdapterVersion: p.AdapterVersion, TokenBehavior: p.TokenBehavior})
 	}
 	for _, g := range s.HistoryGaps {
 		if g == nil {

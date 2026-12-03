@@ -20,20 +20,16 @@ type TridentConstantProductRead struct {
 	TWAP                                                    bool
 }
 
-type TridentBentoTokenState struct {
-	Elastic, Base, LiquidBalance domain.Amount
-}
-
-type TridentConstantProductState struct {
-	Reserves, Balances, PriceCumulativeLast [2]domain.Amount
-	Vaults                                  [2]TridentBentoTokenState
-	BlockTimestampLast                      uint32
-}
-
 // ReadTridentConstantProduct collects the share ledger and exit liquidity at
 // the canonical block. All code bindings and reads use the same hash selector.
-func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request TridentConstantProductRead, block domain.BlockRef) (TridentConstantProductState, error) {
-	var state TridentConstantProductState
+func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request TridentConstantProductRead, block domain.BlockRef) (domain.TridentState, error) {
+	state := domain.TridentState{
+		PoolCodeSHA256: request.PoolCode,
+		Factory:        domain.TridentContractIdentity{Address: request.Factory, CodeSHA256: request.FactoryCode},
+		MasterDeployer: domain.TridentContractIdentity{Address: request.MasterDeployer, CodeSHA256: request.MasterDeployerCode},
+		BentoBox:       domain.TridentContractIdentity{Address: request.BentoBox, CodeSHA256: request.BentoBoxCode},
+		Fee:            request.Fee, TWAP: request.TWAP, BlockHash: block.Hash, TimestampMS: block.TimestampMS,
+	}
 	if block.ChainKey != a.Chain.Key || !singletonHex(block.Hash, 32) || request.Fee > 10_000 || request.Tokens[0] >= request.Tokens[1] {
 		return state, errors.New("TRIDENT_BLOCK_OR_CONFIG")
 	}
@@ -150,10 +146,11 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 			(!request.TWAP && (state.BlockTimestampLast != 0 || cumulative.Sign() != 0)) {
 			return state, errors.New("TRIDENT_SHARE_STATE")
 		}
-		state.Reserves[i] = domain.Amount(reserve.String())
-		state.Balances[i] = domain.Amount(share.String())
-		state.PriceCumulativeLast[i] = domain.Amount(cumulative.String())
-		state.Vaults[i] = TridentBentoTokenState{domain.Amount(elastic.String()), domain.Amount(base.String()), domain.Amount(liquid.String())}
+		state.Tokens[i] = domain.TridentBentoTokenState{
+			TokenCodeSHA256: request.TokenCode[i], ReserveShares: domain.Amount(reserve.String()),
+			BalanceShares: domain.Amount(share.String()), PriceCumulativeLast: domain.Amount(cumulative.String()),
+			Elastic: domain.Amount(elastic.String()), Base: domain.Amount(base.String()), LiquidBalance: domain.Amount(liquid.String()),
+		}
 	}
 	return state, nil
 }

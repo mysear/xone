@@ -1,0 +1,153 @@
+package domain
+
+import (
+	"encoding/hex"
+	"errors"
+	"strings"
+
+	pb "xone/common/protoc/golang/dexpb"
+)
+
+const TridentProtocol = "sushiswap-trident-constant-product"
+const TridentAdapter = "sushiswap-trident/b4f1e3bd-constant-product-1"
+const TridentFeeDenominator = 10_000
+
+type TridentContractIdentity struct {
+	Address    string `json:"address"`
+	CodeSHA256 string `json:"code_sha256"`
+}
+
+type TridentBentoTokenState struct {
+	TokenCodeSHA256     string `json:"token_code_sha256"`
+	ReserveShares       Amount `json:"reserve_shares"`
+	BalanceShares       Amount `json:"balance_shares"`
+	Elastic             Amount `json:"elastic"`
+	Base                Amount `json:"base"`
+	LiquidBalance       Amount `json:"liquid_balance"`
+	PriceCumulativeLast Amount `json:"price_cumulative_last"`
+}
+
+type TridentState struct {
+	PoolCodeSHA256     string                    `json:"pool_code_sha256"`
+	Factory            TridentContractIdentity   `json:"factory"`
+	MasterDeployer     TridentContractIdentity   `json:"master_deployer"`
+	BentoBox           TridentContractIdentity   `json:"bento_box"`
+	Tokens             [2]TridentBentoTokenState `json:"tokens"`
+	Fee                uint32                    `json:"fee"`
+	TWAP               bool                      `json:"twap"`
+	BlockTimestampLast uint32                    `json:"block_timestamp_last"`
+	BlockHash          string                    `json:"block_hash"`
+	TimestampMS        uint64                    `json:"timestamp_ms"`
+}
+
+func (s *TridentState) validate(p Pool) error {
+	if s == nil || !strings.HasPrefix(p.ChainKey, "evm:") || ValidateChain(p.ChainKey) != nil ||
+		p.AdapterVersion != TridentAdapter || p.TokenBehavior != "standard" || p.Token0 >= p.Token1 ||
+		p.Reserve0 != "0" || p.Reserve1 != "0" || p.FeeDenominator != TridentFeeDenominator || p.FeeNumerator != uint64(s.Fee) {
+		return errors.New("TRIDENT_PROFILE")
+	}
+	seen := make(map[string]bool)
+	for _, identity := range []TridentContractIdentity{s.Factory, s.MasterDeployer, s.BentoBox,
+		{p.PoolID, s.PoolCodeSHA256}, {p.Token0, s.Tokens[0].TokenCodeSHA256}, {p.Token1, s.Tokens[1].TokenCodeSHA256}} {
+		if ValidateEVMIdentity(identity.Address, identity.CodeSHA256) != nil || identity.Address == SingletonZeroAddress || seen[identity.Address] {
+			return errors.New("TRIDENT_CONTRACT_IDENTITY")
+		}
+		seen[identity.Address] = true
+	}
+	return s.validateState()
+}
+
+func (s *TridentState) validateState() error {
+	hash := strings.TrimPrefix(s.BlockHash, "0x")
+	if len(s.BlockHash) != 66 || ValidateEVMIdentity(SingletonZeroAddress, hash) != nil || s.TimestampMS%1000 != 0 ||
+		s.Fee > TridentFeeDenominator || !s.TWAP && s.BlockTimestampLast != 0 {
+		return errors.New("TRIDENT_STATE")
+	}
+	for _, digest := range []string{s.PoolCodeSHA256, s.Factory.CodeSHA256, s.MasterDeployer.CodeSHA256, s.BentoBox.CodeSHA256,
+		s.Tokens[0].TokenCodeSHA256, s.Tokens[1].TokenCodeSHA256} {
+		if ValidateEVMIdentity(SingletonZeroAddress, digest) != nil {
+			return errors.New("TRIDENT_CODE_IDENTITY")
+		}
+	}
+	for _, token := range s.Tokens {
+		for _, value := range []struct {
+			amount Amount
+			width  int
+		}{
+			{token.ReserveShares, 112}, {token.BalanceShares, 128}, {token.Elastic, 128},
+			{token.Base, 128}, {token.LiquidBalance, 128}, {token.PriceCumulativeLast, 256},
+		} {
+			if _, err := value.amount.Bytes(); err != nil || value.amount.Big().BitLen() > value.width {
+				return errors.New("TRIDENT_AMOUNT_WIDTH")
+			}
+		}
+		if token.ReserveShares == "0" || token.Elastic == "0" || token.ReserveShares.Big().Cmp(token.BalanceShares.Big()) > 0 ||
+			token.BalanceShares.Big().Cmp(token.Base.Big()) > 0 || !s.TWAP && token.PriceCumulativeLast != "0" {
+			return errors.New("TRIDENT_SHARE_STATE")
+		}
+	}
+	return nil
+}
+
+func tridentToProto(s *TridentState) (*pb.TridentConstantProductState, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if err := s.validateState(); err != nil {
+		return nil, err
+	}
+	raw := func(value string) []byte { b, _ := hex.DecodeString(value); return b }
+	amount := func(value Amount) *pb.Amount { b, _ := value.Bytes(); return &pb.Amount{Uint256Be: b} }
+	identity := func(value TridentContractIdentity) *pb.TridentContractIdentity {
+		return &pb.TridentContractIdentity{Address: value.Address, CodeSha256: raw(value.CodeSHA256)}
+	}
+	out := &pb.TridentConstantProductState{PoolCodeSha256: raw(s.PoolCodeSHA256), Factory: identity(s.Factory),
+		MasterDeployer: identity(s.MasterDeployer), BentoBox: identity(s.BentoBox), Fee: &s.Fee, Twap: &s.TWAP,
+		BlockTimestampLast: &s.BlockTimestampLast, BlockHash: raw(s.BlockHash[2:]), TimestampMs: &s.TimestampMS}
+	for _, token := range s.Tokens {
+		out.Tokens = append(out.Tokens, &pb.TridentBentoTokenState{TokenCodeSha256: raw(token.TokenCodeSHA256),
+			ReserveShares: amount(token.ReserveShares), BalanceShares: amount(token.BalanceShares), Elastic: amount(token.Elastic),
+			Base: amount(token.Base), LiquidBalance: amount(token.LiquidBalance), PriceCumulativeLast: amount(token.PriceCumulativeLast)})
+	}
+	return out, nil
+}
+
+func tridentFromProto(s *pb.TridentConstantProductState) (*TridentState, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if s.Fee == nil || s.Twap == nil || s.BlockTimestampLast == nil || s.TimestampMs == nil || len(s.Tokens) != 2 ||
+		s.Factory == nil || s.MasterDeployer == nil || s.BentoBox == nil {
+		return nil, errors.New("TRIDENT_WIRE_FIELDS")
+	}
+	identity := func(value *pb.TridentContractIdentity) TridentContractIdentity {
+		return TridentContractIdentity{Address: value.Address, CodeSHA256: hex.EncodeToString(value.CodeSha256)}
+	}
+	out := &TridentState{PoolCodeSHA256: hex.EncodeToString(s.PoolCodeSha256), Factory: identity(s.Factory),
+		MasterDeployer: identity(s.MasterDeployer), BentoBox: identity(s.BentoBox), Fee: *s.Fee, TWAP: *s.Twap,
+		BlockTimestampLast: *s.BlockTimestampLast, BlockHash: "0x" + hex.EncodeToString(s.BlockHash), TimestampMS: *s.TimestampMs}
+	for i, token := range s.Tokens {
+		if token == nil {
+			return nil, errors.New("TRIDENT_WIRE_TOKEN")
+		}
+		target := &out.Tokens[i]
+		target.TokenCodeSHA256 = hex.EncodeToString(token.TokenCodeSha256)
+		for _, field := range []struct {
+			source *pb.Amount
+			target *Amount
+		}{
+			{token.ReserveShares, &target.ReserveShares}, {token.BalanceShares, &target.BalanceShares}, {token.Elastic, &target.Elastic},
+			{token.Base, &target.Base}, {token.LiquidBalance, &target.LiquidBalance}, {token.PriceCumulativeLast, &target.PriceCumulativeLast},
+		} {
+			if field.source == nil {
+				return nil, errors.New("TRIDENT_WIRE_AMOUNT")
+			}
+			value, err := AmountFromBytes(field.source.Uint256Be)
+			if err != nil {
+				return nil, err
+			}
+			*field.target = value
+		}
+	}
+	return out, out.validateState()
+}

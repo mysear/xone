@@ -116,32 +116,33 @@ type SnapshotRef struct {
 	OwnerAssignmentVersion uint64   `json:"owner_assignment_version"`
 }
 type Pool struct {
-	PancakeBscLm      *PancakeBscLmState      `json:"pancake_bsc_lm,omitempty"`
-	PancakeLm         *PancakeLmState         `json:"pancake_lm,omitempty"`
-	SlipstreamContext *SlipstreamState        `json:"slipstream_context,omitempty"`
-	Lfj               *LfjState               `json:"lfj,omitempty"`
-	InfinityBin       *InfinityBinState       `json:"infinity_bin,omitempty"`
-	SingletonAdvanced *SingletonAdvancedState `json:"singleton_advanced,omitempty"`
-	MultiAsset        *MultiAssetState        `json:"multi_asset,omitempty"`
-	Weighted          *WeightedState          `json:"weighted,omitempty"`
-	RaydiumCLMM       *RaydiumCLMMState       `json:"raydium_clmm,omitempty"`
-	OrcaWhirlpool     *OrcaWhirlpoolState     `json:"orca_whirlpool,omitempty"`
-	RaydiumCPMM       *RaydiumCPMMState       `json:"raydium_cpmm,omitempty"`
-	SingletonCL       *SingletonCLState       `json:"singleton_cl,omitempty"`
-	Stable            *StableState            `json:"stable,omitempty"`
-	V2                *V2State                `json:"v2,omitempty"`
-	V3                *V3State                `json:"v3,omitempty"`
-	ChainKey          string                  `json:"chain_key"`
-	PoolID            string                  `json:"pool_id"`
-	Protocol          string                  `json:"protocol"`
-	Token0            string                  `json:"token0"`
-	Token1            string                  `json:"token1"`
-	Reserve0          Amount                  `json:"reserve0"`
-	Reserve1          Amount                  `json:"reserve1"`
-	FeeNumerator      uint64                  `json:"fee_numerator"`
-	FeeDenominator    uint64                  `json:"fee_denominator"`
-	AdapterVersion    string                  `json:"adapter_version"`
-	TokenBehavior     string                  `json:"token_behavior"`
+	TridentConstantProduct *TridentState           `json:"trident_constant_product,omitempty"`
+	PancakeBscLm           *PancakeBscLmState      `json:"pancake_bsc_lm,omitempty"`
+	PancakeLm              *PancakeLmState         `json:"pancake_lm,omitempty"`
+	SlipstreamContext      *SlipstreamState        `json:"slipstream_context,omitempty"`
+	Lfj                    *LfjState               `json:"lfj,omitempty"`
+	InfinityBin            *InfinityBinState       `json:"infinity_bin,omitempty"`
+	SingletonAdvanced      *SingletonAdvancedState `json:"singleton_advanced,omitempty"`
+	MultiAsset             *MultiAssetState        `json:"multi_asset,omitempty"`
+	Weighted               *WeightedState          `json:"weighted,omitempty"`
+	RaydiumCLMM            *RaydiumCLMMState       `json:"raydium_clmm,omitempty"`
+	OrcaWhirlpool          *OrcaWhirlpoolState     `json:"orca_whirlpool,omitempty"`
+	RaydiumCPMM            *RaydiumCPMMState       `json:"raydium_cpmm,omitempty"`
+	SingletonCL            *SingletonCLState       `json:"singleton_cl,omitempty"`
+	Stable                 *StableState            `json:"stable,omitempty"`
+	V2                     *V2State                `json:"v2,omitempty"`
+	V3                     *V3State                `json:"v3,omitempty"`
+	ChainKey               string                  `json:"chain_key"`
+	PoolID                 string                  `json:"pool_id"`
+	Protocol               string                  `json:"protocol"`
+	Token0                 string                  `json:"token0"`
+	Token1                 string                  `json:"token1"`
+	Reserve0               Amount                  `json:"reserve0"`
+	Reserve1               Amount                  `json:"reserve1"`
+	FeeNumerator           uint64                  `json:"fee_numerator"`
+	FeeDenominator         uint64                  `json:"fee_denominator"`
+	AdapterVersion         string                  `json:"adapter_version"`
+	TokenBehavior          string                  `json:"token_behavior"`
 }
 
 func (p Pool) Validate() error {
@@ -149,13 +150,20 @@ func (p Pool) Validate() error {
 		return e
 	}
 	count := 0
-	for _, present := range []bool{p.PancakeBscLm != nil, p.PancakeLm != nil, p.SlipstreamContext != nil, p.Lfj != nil, p.InfinityBin != nil, p.SingletonAdvanced != nil, p.MultiAsset != nil, p.Weighted != nil, p.Stable != nil, p.V2 != nil, p.V3 != nil, p.SingletonCL != nil, p.RaydiumCPMM != nil, p.OrcaWhirlpool != nil, p.RaydiumCLMM != nil} {
+	for _, present := range []bool{p.TridentConstantProduct != nil, p.PancakeBscLm != nil, p.PancakeLm != nil, p.SlipstreamContext != nil, p.Lfj != nil, p.InfinityBin != nil, p.SingletonAdvanced != nil, p.MultiAsset != nil, p.Weighted != nil, p.Stable != nil, p.V2 != nil, p.V3 != nil, p.SingletonCL != nil, p.RaydiumCPMM != nil, p.OrcaWhirlpool != nil, p.RaydiumCLMM != nil} {
 		if present {
 			count++
 		}
 	}
 	if count > 1 {
 		return errors.New("POOL_MODEL_AMBIGUOUS")
+	}
+
+	if p.Protocol == TridentProtocol {
+		return p.TridentConstantProduct.validate(p)
+	}
+	if p.TridentConstantProduct != nil {
+		return errors.New("TRIDENT_PROTOCOL_MISMATCH")
 	}
 
 	if p.Protocol == PancakeBscLmProtocol {
@@ -450,6 +458,11 @@ func (s Snapshot) Validate(owner string, assignment uint64) error {
 				return errors.New("LFJ_SNAPSHOT_BANK")
 			}
 		}
+		if trident := p.TridentConstantProduct; trident != nil &&
+			(trident.BlockHash != r.Block.Hash || trident.TimestampMS != r.Block.TimestampMS) {
+			return errors.New("TRIDENT_SNAPSHOT_BANK")
+		}
+
 		if b := p.InfinityBin; b != nil {
 			if b.BlockNumber != r.Block.Number || b.BlockHash != r.Block.Hash || b.Timestamp > ^uint64(0)/1000 || b.Timestamp*1000 != r.Block.TimestampMS {
 				return errors.New("INFINITY_BIN_SNAPSHOT_BANK")
