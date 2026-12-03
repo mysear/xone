@@ -482,6 +482,16 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     let legacy = HistoryPage::decode(&legacy).unwrap();
     let mut invalid = page.clone();
     invalid.produced[0].transactions = serde_json::Value::Null;
+    let mut missing_witness = invalid.clone();
+    missing_witness
+        .raw
+        .retain(|receipt| receipt.params[1]["transactionDetails"] != "signatures");
+    assert_eq!(
+        HistoryPage::decode(&serde_json::to_vec(&missing_witness).unwrap())
+            .unwrap_err()
+            .0,
+        "HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"
+    );
     assert_eq!(
         q.complete(&claim, invalid, now).unwrap_err().0,
         "HISTORY_FACT_MISMATCH"

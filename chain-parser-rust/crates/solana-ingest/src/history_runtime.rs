@@ -370,24 +370,41 @@ fn source_budget_or_availability_error(error: &xone_domain::Error) -> bool {
 }
 
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
-    let mut missing = page
-        .produced
-        .iter_mut()
-        .filter(|block| block.transactions.is_null())
-        .map(|block| (block.slot, block))
-        .collect::<BTreeMap<_, _>>();
-    for receipt in page.raw.iter().filter(|receipt| {
-        receipt.method == "getBlock" && receipt.params[1]["transactionDetails"] == "full"
-    }) {
-        if missing.is_empty() {
-            break;
+    let mut missing = BTreeMap::new();
+    for block in &mut page.produced {
+        if block.transactions.is_null() && missing.insert(block.slot, block).is_some() {
+            return Err(err("HISTORY_DUPLICATE_BLOCK"));
         }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut full = BTreeMap::new();
+    let mut witnesses = BTreeMap::new();
+    for receipt in page
+        .raw
+        .iter()
+        .filter(|receipt| receipt.method == "getBlock")
+    {
+        let destination = match receipt.params[1]["transactionDetails"].as_str() {
+            Some("full") => &mut full,
+            Some("signatures") => &mut witnesses,
+            _ => continue,
+        };
         let slot = receipt.params[0]
             .as_u64()
             .ok_or_else(|| err("HISTORY_CORRUPT"))?;
-        let Some(block) = missing.remove(&slot) else {
-            continue;
-        };
+        if missing.contains_key(&slot) && destination.insert(slot, receipt).is_some() {
+            return Err(err("HISTORY_DUPLICATE_BLOCK"));
+        }
+    }
+    for (slot, block) in missing {
+        let receipt = full
+            .remove(&slot)
+            .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?;
+        let witness = witnesses
+            .remove(&slot)
+            .ok_or_else(|| err("HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"))?;
         let mut body = value(receipt)?;
         let (hash, parent_slot, parent_hash) = header(slot, &body, now)?;
         if hash != block.hash
@@ -396,16 +413,13 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
         {
             return Err(err("HISTORY_FACT_MISMATCH"));
         }
-        block_transactions(&receipt.params[1], &body)?;
+        let transactions = block_transactions(&receipt.params[1], &body)?;
+        let signatures = value(witness)?;
+        if header(slot, &signatures, now)? != (hash, parent_slot, parent_hash) {
+            return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
+        }
+        verify_block_signatures(transactions, &signatures["signatures"])?;
         block.transactions = body["transactions"].take();
-    }
-    if !missing.is_empty()
-        || page
-            .produced
-            .iter()
-            .any(|block| block.transactions.is_null())
-    {
-        return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
     }
     Ok(())
 }
