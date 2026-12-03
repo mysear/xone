@@ -161,7 +161,12 @@ impl Model {
         cutoff: Instant,
     ) -> Result<CandidateCost> {
         match failure.0.as_str() {
-            "SIMULATION_TIMEOUT" | "SBF_SIMULATION_TIMEOUT" if Instant::now() >= cutoff => {
+            "SIMULATION_TIMEOUT"
+            | "SBF_SIMULATION_TIMEOUT"
+            | "PREPARATION_RPC_TIMEOUT"
+            | "BUDGET_EXHAUSTED"
+                if Instant::now() >= cutoff =>
+            {
                 self.attempt_deadline_hits += 1;
                 if cutoff == self.fee_cutoff {
                     self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED")
@@ -383,6 +388,9 @@ impl Model {
         let mut evidence = match evidence {
             Ok(value) => value,
             Err(failure) => match failure.0.as_str() {
+                "PREPARATION_RPC_TIMEOUT" if Instant::now() >= until => {
+                    return self.worker_failure(failure, until);
+                }
                 "SOLANA_CANDIDATE_BANK_UNAVAILABLE"
                 | "SOLANA_CANDIDATE_PREPARATION_UNAVAILABLE"
                 | "SOLANA_CANDIDATE_FEE_BANK_MOVED"
@@ -423,6 +431,10 @@ impl Model {
                     token,
                     self.deadline,
                 ));
+                self.check_request()?;
+                if Instant::now() >= self.fee_cutoff {
+                    return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
+                }
             }
             if let Some(Err(error)) = self.solana_price.as_ref() {
                 let reason = error.0.clone();
