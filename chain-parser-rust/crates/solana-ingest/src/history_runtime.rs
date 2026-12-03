@@ -2948,6 +2948,7 @@ impl HistoryRuntime {
                     )
                     .await;
                 let outcome = match outcome {
+                    _ if self.history_cancelled(stop, changes) => Ok(None),
                     Ok(Some(fetched)) => Self::prepare_read(queue, &claim, fetched, meter)
                         .await
                         .map(Some),
@@ -2996,6 +2997,9 @@ impl HistoryRuntime {
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
     ) -> Result<Option<FetchedHistory>> {
+        if self.history_cancelled(stop, changes) {
+            return Ok(None);
+        }
         let source_started = tokio::time::Instant::now();
         let deadline = source_started + self.rpc_read_timeout;
         let preferred = preferred.or(claim.last_rpc_source_fingerprint.as_deref());
