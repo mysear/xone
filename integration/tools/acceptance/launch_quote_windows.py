@@ -103,7 +103,7 @@ def window_coverage(report, chain):
 
 
 def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None,
-                   consecutive_blocks=False, slipstream_bound=False):
+                   required_pool=None, consecutive_blocks=False, slipstream_bound=False):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
@@ -150,7 +150,13 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
                            quoter_hash_pinned=bound['slipstream_quoter_hash_pinned'])
         if consecutive_blocks and not report_data.get('consecutive_windows'):
             raise ValueError('missing consecutive pinned quote evidence')
+        if required_pool is not None and report_data.get('pool_id') != required_pool:
+            raise ValueError(f'pinned quote report does not match configured pool {required_pool}')
         rows = window_coverage(report_data, chain)
+        if required_profile is not None and required_pool is not None and any(
+            (row['protocol'], row['pool_id']) != (required_profile, required_pool) for row in rows
+        ):
+            raise ValueError('pinned quote routes do not match the configured deployment')
         if required_profile is not None and missing_directions(
             row for row in rows if row['protocol'] == required_profile
         ):
@@ -222,7 +228,8 @@ def main():
             if target['family'] != 'evm' or 'public_pool_probe' not in target:
                 continue
             probes = (target['public_pool_probe'], *target.get('additional_public_pool_probes', {}).values())
-            for protocol in sorted({probe['protocol'] for probe in probes}):
+            for probe in sorted(probes, key=lambda probe: probe['protocol']):
+                protocol = probe['protocol']
                 case = f'pinned-{name}-{protocol}'
                 command = [sys.executable, str(TOOLS / 'public_evm_window.py'),
                            '--chain', name, '--pool-protocol', protocol,
@@ -235,7 +242,8 @@ def main():
                     command.append('--require-dual-quoter')
                 outcome, rows = execute_window(
                     case, command, directory, 'verified-quotes.json', args.case_timeout,
-                    chain=target['chain_key'], required_profile=protocol, consecutive_blocks=True,
+                    chain=target['chain_key'], required_profile=protocol, required_pool=probe['pool'],
+                    consecutive_blocks=True,
                 )
                 outcomes.append(outcome)
                 observations.extend(rows)
