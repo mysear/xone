@@ -987,6 +987,12 @@ fn search_candidates_inner(
             if excluded.contains_key(&edge.pool_id) {
                 continue;
             }
+            let can_pair = edges
+                .first()
+                .is_some_and(|next| crate::can_pair_orca(edge, next));
+            if requires_native_pair && !can_pair {
+                continue;
+            }
             let pool = state.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
             if !xone_protocol_math::exact_out::supports_pair(pool, from, &edge.to) {
                 continue;
@@ -1013,14 +1019,11 @@ fn search_candidates_inner(
             let mut next_edges = Vec::with_capacity(edges.len() + 1);
             next_edges.push(edge.clone());
             next_edges.extend(edges.iter().cloned());
-            let paired = edges
-                .first()
-                .filter(|next| crate::can_pair_orca(edge, next))
-                .map(|_| {
-                    let mut paired = next_edges.clone();
-                    paired[0].orca_two_hop = true;
-                    paired
-                });
+            let paired = can_pair.then(|| {
+                let mut paired = next_edges.clone();
+                paired[0].orca_two_hop = true;
+                paired
+            });
             for (variant, next_edges) in
                 [Some(next_edges), paired].into_iter().flatten().enumerate()
             {
@@ -1212,6 +1215,8 @@ fn search_candidates_inner(
                         dropped_labels += 1;
                     }
                 } else if !requires_native_pair && edges.len() + 2 <= budget.max_hops
+                    && (edges.len() + 2 < budget.max_hops
+                        || !graph.edges_between_entries(sell, from).is_empty())
                     && next_edges.first().is_some_and(|first| {
                         !first.orca_two_hop && first.from_token.is_none()
                             && xone_domain::orca::supports_swap_profile(&first.protocol)
