@@ -1609,6 +1609,27 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     return result['verification']
 
 
+def replay_native_capture(directory, auditor, witness_endpoint, binary, router_config, output):
+    directory = directory.resolve(strict=True)
+    capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin')
+    segment = (directory / capture['segment']).resolve(strict=True)
+    require(segment.is_relative_to(directory), 'native-capture-segment-path')
+    requests = directory / 'requests.json'
+    require(canonical_json_digest(archived_quote_requests(requests)) == capture['request_sha256'],
+            'native-capture-request-binding')
+    result = verify_native_archive(
+        auditor, directory / 'config-test.yaml', segment, capture['archive_checksum'], capture['chain'],
+        capture['slot'], capture['blockhash'], witness_endpoint, transaction_metadata=True)
+    attach_live_archived_comparison(
+        result, binary, directory / 'live-router' / 'config-test.yaml', requests,
+        directory / 'live-router-quotes.json')
+    attach_quote_replays(result, binary, router_config, requests, native_route=True)
+    result['capture'] = capture
+    output.mkdir(mode=0o700)
+    (output / 'evidence.json').write_text(json.dumps(result, separators=(',', ':')) + '\n', encoding='utf-8')
+    return result['verification']
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='command',required=True)
     cap=subs.add_parser('capture');cap.add_argument('--protocol',required=True,choices=['raydium-cpmm','raydium-clmm','orca-whirlpools']);cap.add_argument('--pool',required=True);cap.add_argument('--output',type=Path,required=True);cap.add_argument('--endpoint',default='https://api.mainnet-beta.solana.com')
@@ -1638,10 +1659,19 @@ def main():
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for a sealed segment')
     window.add_argument('--live-router', type=Path, help='also verify normal Router quotes at two published banks')
     window.add_argument('--witness-transaction-metadata', action='store_true')
+    replay = subs.add_parser('replay-native-capture', help='reverify a previously sealed live quote window')
+    for flag in ('capture-directory', 'auditor', 'router-replay', 'router-config', 'output'):
+        replay.add_argument(f'--{flag}', type=Path, required=True)
+    replay.add_argument('--witness-endpoint', required=True)
     for command in (cap, run, verify):
         command.add_argument('--catalog', type=Path, default=CATALOG,
                              help='trusted catalog with the pinned deployment identity')
     args=parser.parse_args()
+    if args.command == 'replay-native-capture':
+        result = replay_native_capture(args.capture_directory, args.auditor, args.witness_endpoint,
+                                       args.router_replay, args.router_config, args.output)
+        print(json.dumps(result, indent=2))
+        return
     if args.command == 'capture-native-archive':
         result = capture_native_archive(args.parser, args.auditor, args.source, args.witness_endpoint,
                                         args.router_replay, args.router_config, args.quote_requests,

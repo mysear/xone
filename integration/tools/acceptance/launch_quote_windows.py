@@ -244,6 +244,9 @@ def main():
     parser.add_argument('--additional-solana-window', nargs=3, type=Path, action='append', default=[],
                         metavar=('SOURCE', 'ROUTER_CONFIG', 'REQUESTS'),
                         help='capture another Solana scope and merge its verified quote coverage')
+    parser.add_argument('--archived-solana-window', nargs=2, type=Path, action='append', default=[],
+                        metavar=('CAPTURE_DIRECTORY', 'ROUTER_CONFIG'),
+                        help='reverify a sealed live Solana window and merge its quote coverage')
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--solana-capture-timeout', type=int, default=300)
     parser.add_argument('--slipstream-static-case', type=Path,
@@ -353,6 +356,16 @@ def main():
                    '--quote-requests', str(requests.resolve()), '--live-router', str(args.router.resolve()),
                    '--witness-transaction-metadata',
                    '--output', str(directory / case), '--timeout', str(args.solana_capture_timeout)]
+        outcome, rows = execute_window(case, command, directory, 'evidence.json', args.case_timeout,
+                                       chain='solana:mainnet-beta')
+        outcomes.append(outcome)
+        observations.extend(rows)
+    for index, (capture, router_config) in enumerate(args.archived_solana_window, start=1):
+        case = f'solana-archive-{index}'
+        command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'replay-native-capture',
+                   '--capture-directory', str(capture.resolve()), '--auditor', str(args.solana_auditor.resolve()),
+                   '--witness-endpoint', args.solana_witness, '--router-replay', str(args.router_replay.resolve()),
+                   '--router-config', str(router_config.resolve()), '--output', str(directory / case)]
         outcome, rows = execute_window(case, command, directory, 'evidence.json', args.case_timeout,
                                        chain='solana:mainnet-beta')
         outcomes.append(outcome)

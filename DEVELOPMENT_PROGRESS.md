@@ -39,6 +39,8 @@ Solana 历史页按已产块数量校验高度，RPC 缺少中间块高度时保
 
 首批链联验支持重复传入 `--additional-solana-window SOURCE ROUTER_CONFIG REQUESTS`。每个窗口单独采集和校验同 Bank 报价与原程序复算，首批协议覆盖从验证通过的窗口汇总。
 
+可重复传入 `--archived-solana-window CAPTURE_DIRECTORY ROUTER_CONFIG` 合并已封存窗口的覆盖。联验会从原采集目录读取封存校验值、报价请求和实时观测，重新校验 RPC 见证并执行原程序路径复算。
+
 本批报价开发已接入整单回退与分片候选的预算预留、容量探测组合和网格评估去重。固定 EVM 池的验收入口可以采集相邻区块上的四种报价，并校验父哈希及同块金额。Base 静态 Slipstream 的固定块验收可以采集双源 QuoterV2 原始响应，也可以复用留存证据离线运行。统一回归、主网联验和性能验收尚未执行。
 
 <a id="chain-parsing-and-quotes-2026-11-30"></a>
