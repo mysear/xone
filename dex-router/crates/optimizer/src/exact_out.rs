@@ -735,25 +735,13 @@ fn optimize_inner<'a>(
         parts,
         ..limits
     };
+    execution.check_hard_budget()?;
     let mut unique = BTreeSet::new();
-    for path in paths {
-        let key = path
-            .edges
-            .iter()
-            .map(|e| {
-                (
-                    e.pool_id.as_str(),
-                    e.protocol.as_str(),
-                    e.from_token.as_deref(),
-                    e.zero_for_one,
-                    e.to.as_str(),
-                    e.orca_two_hop,
-                )
-            })
-            .collect::<Vec<_>>();
-        if !unique.insert(key) {
-            return Err(err("EXACT_OUT_DUPLICATE_CANDIDATE"));
-        }
+    if paths
+        .iter()
+        .any(|path| !unique.insert(path.edges.as_slice()))
+    {
+        return Err(err("EXACT_OUT_DUPLICATE_CANDIDATE"));
     }
     let mut solver = Solver {
         pools,

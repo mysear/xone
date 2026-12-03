@@ -753,6 +753,14 @@ fn optimize_inner<'a>(
     {
         return Err(err("INVALID_OPTIMIZER_BUDGET"));
     }
+    execution.check_hard_budget()?;
+    let mut unique = BTreeSet::new();
+    if paths
+        .iter()
+        .any(|path| !unique.insert(path.edges.as_slice()))
+    {
+        return Err(err("EXACT_IN_DUPLICATE_CANDIDATE"));
+    }
     let limits = OptimizationLimits {
         parts: limits.distinct_parts(input),
         ..limits

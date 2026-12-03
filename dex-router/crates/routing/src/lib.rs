@@ -12,7 +12,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_protocol_math::quote_exact_in;
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Edge {
     /// The original Whirlpool instruction settles this edge and the next
     /// in one vault-to-vault transaction step.
