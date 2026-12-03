@@ -718,7 +718,7 @@ impl Api {
                     allocation_limits,
                 )?;
                 let can_refine_shared = || {
-                    !cancelled.load(Ordering::Relaxed) && Instant::now() < evidence_cutoff
+                    state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
                 };
                 let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
                     (None, None, None)

@@ -61,17 +61,20 @@ pub(super) fn optional_evidence<T>(
     cutoff: Instant,
     calculate: impl FnOnce() -> Result<Option<T>>,
 ) -> Result<Option<T>> {
-    let expired = || cancelled.load(Ordering::Relaxed) || Instant::now() >= cutoff;
-    if expired()
-        || xone_protocol_math::work_budget::traversal_usage().is_some_and(|usage| usage.exhausted)
-    {
+    if !optional_evidence_budget_available(cancelled, cutoff) {
         return Ok(None);
     }
     let result = calculate();
-    if expired() {
+    if !optional_evidence_budget_available(cancelled, cutoff) {
         return Ok(None);
     }
     result
+}
+
+pub(super) fn optional_evidence_budget_available(cancelled: &AtomicBool, cutoff: Instant) -> bool {
+    !cancelled.load(Ordering::Relaxed)
+        && Instant::now() < cutoff
+        && xone_protocol_math::work_budget::check_traversal_budget().is_ok()
 }
 
 pub(super) fn can_reuse_quote(response: &Value) -> bool {
