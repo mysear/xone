@@ -191,6 +191,8 @@ impl Api {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let routing = self.config.config.routing.clone();
+        let (search_budget, allocation_limits) =
+            estimate::routing_limits(&routing, request.constraints.as_ref())?;
         let policy = self.config.economic_hash.clone();
         let worker_view = view.clone();
         let req = request.clone();
@@ -210,26 +212,9 @@ impl Api {
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }
-                let max_hops = req
-                    .constraints
-                    .as_ref()
-                    .map_or(routing.max_hops, |c| c.max_hops);
-                if max_hops == 0 || max_hops > routing.max_hops {
-                    return Err(err("INVALID_HOP_LIMIT"));
-                }
                 let funds = xone_routing::Funds {
                     sender: &req.caller,
                     recipient: &req.recipient,
-                };
-                let search_budget = xone_routing::Budget {
-                    split_parts: if routing.max_splits > 1 {
-                        routing.split_parts
-                    } else {
-                        1
-                    },
-                    max_hops,
-                    max_candidates: routing.max_candidates,
-                    max_expansions: routing.max_expansions,
                 };
                 let candidates = xone_routing::exact_out::search_with_refinement_cutoff(
                     &worker_view.graph,
@@ -260,11 +245,6 @@ impl Api {
                     deadline_ms: expires,
                 };
                 let refine_until = crate::state_policy::allocation_refinement_cutoff(deadline);
-                let allocation_limits = xone_optimizer::OptimizationLimits {
-                    parts: routing.split_parts,
-                    max_splits: routing.max_splits,
-                    max_evaluations: routing.allocation_evaluation_limit(),
-                };
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
                     model.set_allocation_cutoff(
                         refine_until,
@@ -502,21 +482,21 @@ impl Api {
                     "traversalLimitHit": candidates.traversal_limit_hit,
                     "traversalBudget": super::candidate_traversal_budget(candidates.traversal),
                     "refinementDeadlineHit": candidates.refinement_deadline_hit,
-                    "maxHops": request.constraints.as_ref().map_or(self.config.config.routing.max_hops, |c| c.max_hops),
-                    "maxCandidates": self.config.config.routing.max_candidates,
-                    "maxExpansions": self.config.config.routing.max_expansions,
-                    "maxPathEvaluations": self.config.config.routing.max_expansions,
+                    "maxHops": search_budget.max_hops,
+                    "maxCandidates": search_budget.max_candidates,
+                    "maxExpansions": search_budget.max_expansions,
+                    "maxPathEvaluations": search_budget.max_expansions,
                     "maxPoolsPerHop": self.config.config.routing.max_pools_per_hop,
                     "maxLabelsPerTokenPerHop": candidates.max_labels_per_token,
                     "droppedLabels": candidates.dropped_labels,
                     "expansions": candidates.expansions,
                     "pathEvaluations": candidates.evaluations,
-                    "probeParts": if self.config.config.routing.max_splits > 1 { self.config.config.routing.split_parts } else { 1 }
+                    "probeParts": search_budget.split_parts
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,
-                    "maxEvaluations": self.config.config.routing.allocation_evaluation_limit(),
-                    "configuredMaxSplits": self.config.config.routing.max_splits,
-                    "splitParts": self.config.config.routing.split_parts,
+                    "maxEvaluations": allocation_limits.max_evaluations,
+                    "configuredMaxSplits": allocation_limits.max_splits,
+                    "splitParts": allocation_limits.parts,
                     "refinementDeadlineHit": optimized.refinement_deadline_hit,
                     "strategy": if optimized.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                     "budgetExhausted": optimized.budget_exhausted},

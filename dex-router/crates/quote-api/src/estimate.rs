@@ -115,30 +115,34 @@ impl Api {
 
 impl Estimate {
     pub(super) fn limits(&self, routing: &Routing) -> Result<(Budget, OptimizationLimits)> {
-        let max_hops = self
-            .constraints
-            .as_ref()
-            .map_or(routing.max_hops, |c| c.max_hops);
-        if max_hops == 0 || max_hops > routing.max_hops {
-            return Err(err("INVALID_HOP_LIMIT"));
-        }
-        let budget = Budget {
-            split_parts: if routing.max_splits > 1 {
-                routing.split_parts
-            } else {
-                1
-            },
-            max_hops,
-            max_candidates: routing.max_candidates,
-            max_expansions: routing.max_expansions,
-        };
-        let limits = OptimizationLimits {
-            parts: routing.split_parts,
-            max_splits: routing.max_splits,
-            max_evaluations: routing.allocation_evaluation_limit(),
-        };
-        Ok((budget, limits))
+        routing_limits(routing, self.constraints.as_ref())
     }
+}
+
+pub(super) fn routing_limits(
+    routing: &Routing,
+    constraints: Option<&Constraints>,
+) -> Result<(Budget, OptimizationLimits)> {
+    let max_hops = constraints.map_or(routing.max_hops, |c| c.max_hops);
+    if max_hops == 0 || max_hops > routing.max_hops {
+        return Err(err("INVALID_HOP_LIMIT"));
+    }
+    let budget = Budget {
+        split_parts: if routing.max_splits > 1 {
+            routing.split_parts
+        } else {
+            1
+        },
+        max_hops,
+        max_candidates: routing.max_candidates,
+        max_expansions: routing.max_expansions,
+    };
+    let limits = OptimizationLimits {
+        parts: routing.split_parts,
+        max_splits: routing.max_splits,
+        max_evaluations: routing.allocation_evaluation_limit(),
+    };
+    Ok((budget, limits))
 }
 
 pub(super) fn calculate_with_limits(

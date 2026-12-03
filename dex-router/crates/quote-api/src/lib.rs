@@ -594,26 +594,11 @@ impl Api {
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }
-                let max_hops = req
-                    .constraints
-                    .as_ref()
-                    .map_or(routing.max_hops, |c| c.max_hops);
-                if max_hops == 0 || max_hops > routing.max_hops {
-                    return Err(err("INVALID_HOP_LIMIT"));
-                }
+                let (search_budget, allocation_limits) =
+                    estimate::routing_limits(&routing, req.constraints.as_ref())?;
                 let funds = xone_routing::Funds {
                     sender: &req.caller,
                     recipient: &req.recipient,
-                };
-                let search_budget = xone_routing::Budget {
-                    split_parts: if routing.max_splits > 1 {
-                        routing.split_parts
-                    } else {
-                        1
-                    },
-                    max_hops,
-                    max_candidates: routing.max_candidates,
-                    max_expansions: routing.max_expansions,
                 };
                 let candidates = xone_routing::search_with_refinement_cutoff(
                     &worker_view.graph,
@@ -644,11 +629,6 @@ impl Api {
                     deadline_ms: expires,
                 };
                 let refine_until = state_policy::allocation_refinement_cutoff(deadline);
-                let allocation_limits = xone_optimizer::OptimizationLimits {
-                    parts: routing.split_parts,
-                    max_splits: routing.max_splits,
-                    max_evaluations: routing.allocation_evaluation_limit(),
-                };
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
                     model.set_allocation_cutoff(
                         refine_until,
