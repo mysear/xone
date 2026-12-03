@@ -1172,30 +1172,24 @@ struct ReadHistoryPage {
 
 impl PublicSource {
     fn charge(&self, bytes: usize) -> Result<()> {
-        let previous = self
-            .remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                Some(remaining.saturating_sub(bytes))
-            })
-            .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))?;
-        if bytes > previous {
-            return Err(err("HISTORY_RESPONSE_BUDGET"));
-        }
-        Ok(())
+        self.charge_with_reserve(bytes, 0)
     }
 
     fn charge_transactions(&self, bytes: usize) -> Result<()> {
-        // Block bodies and their signature views share the transfer budget,
-        // while only boundary requests may spend the proof reserve. Count
-        // a final oversized chunk up to that reserve before dropping it.
+        // Block bodies and signatures share a budget. Boundary requests
+        // can still use the proof reserve after an oversized chunk.
+        self.charge_with_reserve(bytes, self.proof_reserve)
+    }
+
+    fn charge_with_reserve(&self, bytes: usize, reserve: usize) -> Result<()> {
         let previous = self
             .remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                let available = remaining.saturating_sub(self.proof_reserve);
+                let available = remaining.saturating_sub(reserve);
                 Some(remaining - bytes.min(available))
             })
             .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))?;
-        if bytes > previous.saturating_sub(self.proof_reserve) {
+        if bytes > previous.saturating_sub(reserve) {
             return Err(err("HISTORY_RESPONSE_BUDGET"));
         }
         Ok(())
