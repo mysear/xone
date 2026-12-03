@@ -9,6 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use xone_config::YellowstoneConfig;
+use xone_domain::SnapshotRef;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StreamStatus {
@@ -571,6 +572,16 @@ impl Parser {
                         }
                         require_fresh(self, proof.manifest.timestamp_ms)?;
                         if assembler.is_none() {
+                            if let Some(from) = from {
+                                let previous = self.stores[&chain.key]
+                                    .lock()
+                                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                                    .previous();
+                                if !replay_extends(previous.as_ref(), from, Some(&proof.parent.anchor)) {
+                                    return Err(err("STREAM_REPLAY_PARENT_UNPROVEN"));
+                                }
+                                replay_parent = Some(proof.parent.anchor.clone());
+                            }
                             let mut a = StreamAssembler::new(limits)?;
                             a.anchor_accounts(
                                 proof.parent.clone(),
@@ -579,9 +590,6 @@ impl Parser {
                                 proof.scope.clone(),
                                 record.wal_generation,
                             )?;
-                            if from.is_some() {
-                                replay_parent = Some(proof.parent.anchor.clone());
-                            }
                             assembly_scope = proof.scope.clone();
                             assembler = Some(a);
                         }
@@ -703,17 +711,10 @@ impl Parser {
                         }
                         if !published_in_session {
                             if let Some(from) = from {
-                                let extends_previous = previous.as_ref().is_some_and(|old| {
-                                    old.block.number_or_slot.checked_add(1) == Some(from)
-                                        && replay_parent.as_ref().is_some_and(|parent| {
-                                            parent.bank.slot == old.block.number_or_slot
-                                                && parent.blockhash == old.block.hash
-                                        })
-                                });
                                 // The assembler proved every link from the initial
                                 // replay anchor, including complete intermediate
                                 // banks that could not reopen quotes by themselves.
-                                if !extends_previous {
+                                if !replay_extends(previous.as_ref(), from, replay_parent.as_ref()) {
                                     return Err(err("STREAM_REPLAY_PARENT_UNPROVEN"));
                                 }
                                 replay_sufficient = true;
@@ -863,6 +864,14 @@ impl Parser {
             .release_manifest_refs(&completed_refs)
     }
 }
+fn replay_extends(previous: Option<&SnapshotRef>, from: u64, parent: Option<&BankAnchor>) -> bool {
+    previous.zip(parent).is_some_and(|(old, parent)| {
+        old.block.number_or_slot.checked_add(1) == Some(from)
+            && parent.bank.slot == old.block.number_or_slot
+            && parent.blockhash == old.block.hash
+    })
+}
+
 fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
     let now = now_ms();
     if timestamp > now.saturating_add(30000)
