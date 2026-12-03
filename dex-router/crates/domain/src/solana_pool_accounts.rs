@@ -64,13 +64,17 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                     .filter(|reward| reward.initialized())
                     .map(|reward| reward.vault.as_str()),
             );
+            let mut read_only = vec![
+                state.program_id.as_str(),
+                &state.programdata,
+                &state.whirlpools_config,
+            ];
+            if let Some(token_2022) = &state.token_2022 {
+                read_only.extend([crate::spl_token_2022::PROGRAM, &token_2022.programdata]);
+            }
             (
                 writable,
-                vec![
-                    state.program_id.as_str(),
-                    &state.programdata,
-                    &state.whirlpools_config,
-                ],
+                read_only,
                 [state.mint0_decimals, state.mint1_decimals],
                 state.token_program_code_sha256.as_str(),
                 (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp),
