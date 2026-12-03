@@ -557,6 +557,11 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             continue
         search = quality.get('candidateSearch')
         if isinstance(search, dict):
+            pool_limit = search.get('maxPoolsPerHop')
+            require(pool_limit is None or (type(pool_limit) is int and pool_limit > 0),
+                    'historical-router-replay-pool-limit')
+            require(search.get('poolLimitHit') is not True or pool_limit is not None,
+                    'historical-router-replay-pool-limit-binding')
             for flag in ('poolLimitHit', 'traversalLimitHit'):
                 if flag in search:
                     require(type(search[flag]) is bool
