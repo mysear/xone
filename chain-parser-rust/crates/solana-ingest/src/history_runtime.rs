@@ -3046,12 +3046,23 @@ impl HistoryRuntime {
         use std::fmt::Write;
 
         for (chain, queue) in &self.queues {
-            if let Ok(Some((gap_count, lag, unqueued))) = queue.backlog() {
+            if let Ok(Some(backlog)) = queue.backlog() {
                 let _ = writeln!(
                     output,
-                    "xone_history_gap_range_count{{chain={chain:?}}} {gap_count}\n\
-                     xone_history_lag_slots{{chain={chain:?}}} {lag}\n\
-                     xone_history_unqueued_tail_slots{{chain={chain:?}}} {unqueued}"
+                    "xone_history_gap_range_count{{chain={chain:?}}} {}\n\
+                     xone_history_lag_slots{{chain={chain:?}}} {}\n\
+                     xone_history_unqueued_tail_slots{{chain={chain:?}}} {}\n\
+                     xone_history_queue_jobs{{chain={chain:?}}} {}\n\
+                     xone_history_queue_job_limit{{chain={chain:?}}} {}\n\
+                     xone_history_retained_bytes{{chain={chain:?}}} {}\n\
+                     xone_history_retained_byte_limit{{chain={chain:?}}} {}",
+                    backlog.gap_count,
+                    backlog.lag,
+                    backlog.unqueued,
+                    backlog.jobs,
+                    backlog.job_limit,
+                    backlog.retained_bytes,
+                    backlog.byte_limit,
                 );
             }
         }

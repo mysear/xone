@@ -1140,6 +1140,16 @@ pub struct HistoryQueue {
     db: Arc<Mutex<Store>>,
     registration: HistoryRegistration,
 }
+
+pub(crate) struct HistoryBacklog {
+    pub(crate) jobs: usize,
+    pub(crate) job_limit: usize,
+    pub(crate) retained_bytes: u64,
+    pub(crate) byte_limit: u64,
+    pub(crate) gap_count: usize,
+    pub(crate) lag: u64,
+    pub(crate) unqueued: u64,
+}
 impl HistoryQueue {
     pub fn open(db: Arc<Mutex<Store>>, registration: HistoryRegistration) -> Result<Self> {
         registration.limits.validate()?;
@@ -1247,7 +1257,7 @@ impl HistoryQueue {
             limits: self.registration.limits.clone(),
         })
     }
-    pub(crate) fn backlog(&self) -> Result<Option<(usize, u64, u64)>> {
+    pub(crate) fn backlog(&self) -> Result<Option<HistoryBacklog>> {
         let db = self.lock()?;
         let Some(state) = read(&db)?.filter(|state| !state.revoked) else {
             return Ok(None);
@@ -1258,11 +1268,15 @@ impl HistoryQueue {
             oldest = oldest.min(next);
             gap_count += 1;
         }
-        Ok(Some((
+        Ok(Some(HistoryBacklog {
+            jobs: state.jobs.len(),
+            job_limit: self.registration.limits.max_jobs,
+            retained_bytes: state.bytes,
+            byte_limit: self.registration.limits.max_history_bytes,
             gap_count,
-            state.head.slot.saturating_sub(oldest),
-            state.head.slot.saturating_sub(state.tail_from),
-        )))
+            lag: state.head.slot.saturating_sub(oldest),
+            unqueued: state.head.slot.saturating_sub(state.tail_from),
+        }))
     }
 
     pub fn pages(&self, limit: usize) -> Result<Vec<HistoryPage>> {
