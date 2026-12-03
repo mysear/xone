@@ -40,15 +40,24 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             self.assertEqual((slot, segment.name, receipt['commit']['bank']['slot']), (110, 'a-new', 110))
 
     def test_router_replay_binds_the_exact_request_snapshot(self):
-        rows = [{'kind': 'EXACT_IN', 'chainKey': 'solana:localnet'}]
+        rows = [{'kind': 'EXACT_IN', 'chainKey': 'solana:localnet',
+                 'sellToken': 'A', 'buyToken': 'B', 'sellAmount': '10'}]
         proof = {'archive_checksum': 'a' * 64, 'bank_evidence_sha256': 'b' * 64, 'scope_hash': 'c' * 64}
         block = {'chain_key': 'solana:localnet', 'number_or_slot': 42}
-        report = {'catalog_identity': 'd' * 64, 'bank_evidence': {'selected': {'block': block}}}
+        pool = {'pool_id': 'pool', 'protocol': 'raydium-cpmm', 'token0': 'A', 'token1': 'B'}
+        report = {'catalog_identity': 'd' * 64,
+                  'bank_evidence': {'selected': {'block': block, 'pools': [pool]}}}
         verified = {'verification': proof, 'owner_replay': report}
         result = {'scope': 'OFFLINE_ARCHIVED_SOLANA_BANK_AMOUNT_ESTIMATES', 'evidence_only': True,
                   'confers_readiness': False, 'execution_supported': False, 'block': block,
                   'catalog_identity': report['catalog_identity'], 'request_sha256': bank.canonical_json_digest(rows),
-                  'estimates': [dict(rows[0], estimateOnly=True)], **proof}
+                  'quote_timeout_ms': 1000,
+                  'estimates': [dict(rows[0], estimateOnly=True, consumedIn='10', refund='0',
+                                     grossBuyAmount='8', quality={'quoteTimeoutMs': 1000},
+                                     routes=[{'amount_in': '10', 'amount_out': '8', 'path': {
+                                         'tokens': ['A', 'B'], 'edges': [
+                                             {'pool_id': 'pool', 'protocol': 'raydium-cpmm',
+                                              'to': 'B', 'zero_for_one': True}]}}])], **proof}
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / 'requests.json'
             source.write_text(json.dumps(rows))
@@ -62,6 +71,10 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             with patch.object(bank, 'read_replay_json', side_effect=child):
                 args = (Path('router'), Path('router-config.json'), source, verified)
                 self.assertEqual(bank.replay_archived_quotes(*args)['request_sha256'], result['request_sha256'])
+                result['estimates'][0]['routes'][0]['amount_out'] = '9'
+                with self.assertRaisesRegex(VerificationError, 'historical-router-replay-route-amounts'):
+                    bank.replay_archived_quotes(*args)
+                result['estimates'][0]['routes'][0]['amount_out'] = '8'
                 result['request_sha256'] = '0' * 64
                 with self.assertRaisesRegex(VerificationError, 'historical-router-replay-binding'):
                     bank.replay_archived_quotes(*args)
