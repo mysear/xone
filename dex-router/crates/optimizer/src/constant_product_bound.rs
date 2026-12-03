@@ -160,6 +160,19 @@ impl<'a> SimplePaths<'a> {
         tokens: &mut Vec<&'a str>,
         prefix: &mut Vec<&'a Edge>,
     ) -> bool {
+        if remaining_hops == 1 {
+            for edge in self.graph.edges_between(from, self.buy) {
+                if self.examined_edges == self.max_examined_edges || self.interrupted() {
+                    return false;
+                }
+                self.examined_edges += 1;
+                if prefix.iter().all(|prior| prior.pool_id != edge.pool_id) {
+                    self.paths
+                        .push(prefix.iter().copied().chain([edge]).cloned().collect());
+                }
+            }
+            return true;
+        }
         for edge in self
             .graph
             .adjacency
@@ -180,7 +193,7 @@ impl<'a> SimplePaths<'a> {
             if edge.to == self.buy {
                 self.paths
                     .push(prefix.iter().map(|&hop| hop.clone()).collect());
-            } else if remaining_hops > 1 {
+            } else {
                 tokens.push(&edge.to);
                 if !self.visit(&edge.to, remaining_hops - 1, tokens, prefix) {
                     return false;
@@ -1023,9 +1036,10 @@ mod tests {
         // At two hops, both paths reach the target through a separate middle token.
         let graph_bound = scan(&pools, 2, 8, deadline).unwrap();
         assert_eq!(graph_bound.bound.candidate_paths, 2);
-        assert_eq!(graph_bound.examined_edges, 8);
+        assert_eq!(graph_bound.examined_edges, 4);
         assert_eq!(graph_bound.max_examined_edges, 8);
-        assert!(scan(&pools, 2, 7, deadline).is_none());
+        assert!(scan(&pools, 2, 4, deadline).is_some());
+        assert!(scan(&pools, 2, 3, deadline).is_none());
         assert!(scan(&pools, 2, 8, Instant::now()).is_none());
         cancel.store(true, Ordering::Relaxed);
         assert!(scan(&pools, 2, 8, deadline).is_none());
@@ -1049,7 +1063,7 @@ mod tests {
             pool.token1 = "separate-1".into();
             pools.push(pool);
         }
-        assert_eq!(scan(&pools, 2, 8, deadline).unwrap().examined_edges, 8);
+        assert_eq!(scan(&pools, 2, 8, deadline).unwrap().examined_edges, 4);
     }
 
     #[test]

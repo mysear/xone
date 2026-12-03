@@ -162,6 +162,17 @@ impl Graph {
     pub fn build(pools: &[Pool]) -> Result<Self> {
         Ok(Self::default().update(pools)?.unwrap_or_default())
     }
+
+    /// Direct edges from one token to another in the graph's pool order.
+    pub fn edges_between(&self, from: &str, to: &str) -> impl Iterator<Item = &Edge> {
+        let incoming = self
+            .incoming
+            .get(to)
+            .map_or(&[][..], |edges| edges.as_slice());
+        let start = incoming.partition_point(|(source, _)| source.as_str() < from);
+        let end = incoming.partition_point(|(source, _)| source.as_str() <= from);
+        incoming[start..end].iter().map(|(_, edge)| edge)
+    }
     /// Validate a complete bank, then copy only adjacency buckets touched by
     /// changed physical pools. None means the existing graph can be reused.
     /// Admission is recomputed for the complete bank because a dependency or a
