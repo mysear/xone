@@ -61,6 +61,18 @@ func (r pinnedMulticallReader) read(ctx context.Context, calls []multicallView, 
 	}
 	var result string
 	if err := r.client.Call(ctx, "eth_call", []any{map[string]any{"to": r.address, "data": data.String()}, r.anchor}, &result); err != nil {
+		if errors.Is(err, rpc.ErrResponseLimit) && len(calls) > 1 {
+			middle := len(calls) / 2
+			first, err := r.read(ctx, calls[:middle], reason)
+			if err != nil {
+				return nil, err
+			}
+			second, err := r.read(ctx, calls[middle:], reason)
+			if err != nil {
+				return nil, err
+			}
+			return append(first, second...), nil
+		}
 		return nil, err
 	}
 	return decodePinnedMulticall(result, r.height, calls, reason)

@@ -20,6 +20,9 @@ type ErrorClass string
 // ErrAttemptTimeout reports an expired request attempt while its caller is still active.
 var ErrAttemptTimeout = errors.New("RPC_ATTEMPT_TIMEOUT")
 
+// ErrResponseLimit reports a response larger than the client's configured limit.
+var ErrResponseLimit = errors.New("RPC_RESPONSE_LIMIT")
+
 // ErrProofBlockStateUnavailable identifies an explicit missing-state reply to eth_getProof.
 var ErrProofBlockStateUnavailable = errors.New("RPC_PROOF_BLOCK_STATE_UNAVAILABLE")
 

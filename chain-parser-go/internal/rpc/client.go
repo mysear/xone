@@ -100,7 +100,7 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_NETWORK")
 	}
 	if len(b) > c.MaxBytes {
-		return errors.New("RPC_RESPONSE_LIMIT")
+		return ErrResponseLimit
 	}
 	if res.StatusCode != 200 {
 		if res.StatusCode == http.StatusBadRequest && method == "eth_getProof" {
