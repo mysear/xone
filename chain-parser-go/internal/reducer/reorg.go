@@ -155,7 +155,7 @@ func (s *Store) stageReorg(branch []domain.Snapshot, facts *domain.FactBatch, ma
 		if _, err := settlementBranchSpans(branch, facts, s.window); err != nil {
 			return err
 		}
-		if _, err := s.settlementReorgOldTips(begin, branch[0].Reference.Block, facts.RevertedBlocks); err != nil {
+		if _, err := s.reorgOldTips(begin, branch[0].Reference.Block, facts.RevertedBlocks, true); err != nil {
 			return err
 		}
 	}
@@ -258,22 +258,26 @@ func saveSettlementUndo(batch *pebble.Batch, blocks []domain.BlockRef) error {
 	return batch.Set(key, encoded, nil)
 }
 
-func (s *Store) settlementReorgOldTips(child domain.SnapshotRef, anchor domain.BlockRef, expected []domain.BlockRef) ([]string, error) {
+func (s *Store) reorgOldTips(child domain.SnapshotRef, anchor domain.BlockRef, expected []domain.BlockRef, settlement bool) ([]string, error) {
+	identityError := "REORG_UNDO_IDENTITY"
+	if settlement {
+		identityError = "REORG_UNDO_SETTLEMENT_IDENTITY"
+	}
 	var tips []string
 	for child.Block.Number > anchor.Number {
-		parent, blocks, err := s.readUndo(child, true)
+		parent, blocks, err := s.readUndo(child, settlement)
 		if err != nil {
 			return nil, err
 		}
 		if len(blocks) > len(expected) || !slices.Equal(blocks, expected[:len(blocks)]) {
-			return nil, errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+			return nil, errors.New(identityError)
 		}
 		tips = append(tips, child.Block.Hash)
 		expected = expected[len(blocks):]
 		child = parent.Reference
 	}
 	if child.Block != anchor || len(expected) != 0 {
-		return nil, errors.New("REORG_UNDO_SETTLEMENT_IDENTITY")
+		return nil, errors.New(identityError)
 	}
 	return tips, nil
 }

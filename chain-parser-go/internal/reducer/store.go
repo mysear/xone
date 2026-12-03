@@ -324,7 +324,7 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 				}
 			}
 			if settlement {
-				tips, err := s.settlementReorgOldTips(old.Reference, branch[0].Reference.Block, unit.NormalizedFacts.RevertedBlocks)
+				tips, err := s.reorgOldTips(old.Reference, branch[0].Reference.Block, unit.NormalizedFacts.RevertedBlocks, true)
 				if err != nil {
 					return err
 				}
@@ -573,17 +573,19 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 				if _, err = settlementBranchSpans(branch, u.NormalizedFacts, s.window); err != nil {
 					return err
 				}
-				if _, err = s.settlementReorgOldTips(s.reorg.Reference, branch[0].Reference.Block, u.NormalizedFacts.RevertedBlocks); err != nil {
-					return err
-				}
 			} else if facts := u.NormalizedFacts; facts != nil {
-				if len(facts.Blocks) != len(branch)-1 || !facts.RevertedBlocks[len(facts.RevertedBlocks)-1].Extends(branch[0].Reference.Block) {
+				if len(facts.Blocks) != len(branch)-1 {
 					return errors.New("REORG_STAGE_FACTS_CONFLICT")
 				}
 				for i, block := range facts.Blocks {
 					if block.Block != branch[i+1].Reference.Block {
 						return errors.New("REORG_STAGE_FACTS_CONFLICT")
 					}
+				}
+			}
+			if facts := u.NormalizedFacts; facts != nil {
+				if _, err = s.reorgOldTips(s.reorg.Reference, branch[0].Reference.Block, facts.RevertedBlocks, settlement); err != nil {
+					return err
 				}
 			}
 		} else if !errors.Is(err, pebble.ErrNotFound) {
