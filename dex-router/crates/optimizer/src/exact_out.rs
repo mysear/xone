@@ -164,14 +164,18 @@ fn evaluate_allocation_context(
     if input > max_input.0 {
         return Err(err("EXACT_OUT_MAX_INPUT"));
     }
-    Ok(ExactOutAllocation {
+    let allocation = ExactOutAllocation {
         required_input: Amount::checked(input.clone())?,
         target_output: output.clone(),
         gross_buy_amount: (delivered != output.0).then_some(Amount(delivered)),
         input_budget: max_input.clone(),
         unused_input_budget: Amount::checked(&max_input.0 - input)?,
         routes,
-    })
+    };
+    // A split can combine surplus from several routes in the same token.
+    // Validate the published total before the candidate can win the search.
+    allocation.intermediate_surplus()?;
+    Ok(allocation)
 }
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],

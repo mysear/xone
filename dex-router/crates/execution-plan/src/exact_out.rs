@@ -446,6 +446,7 @@ pub fn build(
         output += &route.amount_out.0;
     }
     let actual = allocation.gross_output();
+    allocation.intermediate_surplus()?;
     if allocation
         .gross_buy_amount
         .as_ref()
