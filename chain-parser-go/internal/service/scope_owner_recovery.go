@@ -410,12 +410,11 @@ func (s *Service) targetScopeChain(chain config.Chain, requested []string) (conf
 	if e != nil {
 		return chain, e
 	}
+	// Retain the previously published scope where the current catalog still
+	// admits it. The default seed limit applies only when there is no scope to restore.
 	for _, id := range previous {
 		if _, ok := known[id]; ok {
 			wanted[id] = true
-			if len(requested) == 0 && len(wanted) == 32 {
-				break
-			}
 		}
 	}
 	for _, id := range requested {
