@@ -8,7 +8,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V4";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V5";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -444,22 +444,13 @@ fn replay_exact_out(
         && edges.iter().all(|edge| {
             xone_domain::protocols::solana_atomic_swap_program(&edge.protocol).is_some()
         });
-    let legacy_cpmm_estimate = edges
-        .iter()
-        .any(|edge| edge.protocol == xone_domain::raydium::LEGACY_PROFILE)
+    let launch_solana_estimate = funds.is_none()
+        && chain.is_some_and(|key| key.starts_with("solana:"))
         && edges.len() <= 8
         && edges.iter().all(|edge| {
-            edge.protocol == xone_domain::raydium::LEGACY_PROFILE
-                || (edge.protocol != xone_domain::raydium::PROFILE
-                    && xone_domain::protocols::solana_atomic_swap_program(&edge.protocol).is_some())
+            xone_domain::raydium::adapter(&edge.protocol).is_some()
+                || solana_concentrated(&edge.protocol)
         });
-    let mixed_solana_estimate = funds.is_none()
-        && chain.is_some_and(|key| key.starts_with("solana:"))
-        && (legacy_cpmm_estimate || matches!(edges, [first, last] if
-            (first.protocol == xone_domain::raydium::PROFILE
-                && solana_concentrated(&last.protocol))
-            || (last.protocol == xone_domain::raydium::PROFILE
-                && solana_concentrated(&first.protocol))));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     for edge in edges {
@@ -501,7 +492,7 @@ fn replay_exact_out(
         ) || curve_single_pool
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
-            || solana_concentrated(&pool.protocol) && !mixed_solana_estimate && !atomic_solana
+            || solana_concentrated(&pool.protocol) && !launch_solana_estimate && !atomic_solana
             || matches!(
                 pool.protocol.as_str(),
                 xone_domain::pancake_bsc_lm::PROFILE
@@ -518,7 +509,7 @@ fn replay_exact_out(
                     | xone_domain::pump_amm::BOOST_PROFILE
             )
             || xone_domain::raydium::adapter(&pool.protocol).is_some()
-                && !mixed_solana_estimate
+                && !launch_solana_estimate
                 && !atomic_solana
             || pool.protocol == xone_domain::slipstream_context::PROFILE
                 && !aerodrome_estimate
@@ -632,7 +623,7 @@ fn replay_exact_out(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if factory.is_some_and(|f| f != current) {
-            if !aerodrome_estimate && !launch_evm_estimate && !mixed_solana_estimate && !atomic_solana
+            if !aerodrome_estimate && !launch_evm_estimate && !launch_solana_estimate && !atomic_solana
             {
                 return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
             }
