@@ -2497,6 +2497,8 @@ async fn quote_options(
             "maxSplits": config.routing.max_splits,
             "maxCandidates": config.routing.max_candidates,
             "maxExpansions": config.routing.max_expansions,
+            "maxTouchedTicks": config.routing.max_touched_ticks,
+            "traversalCounting": "TICK_AND_BIN_LOOP_VISITS_INCLUDING_FAILED_PROBES",
             "splitParts": config.routing.split_parts,
             "quoteTimeoutMs": config.api.quote_timeout_ms,
             "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
