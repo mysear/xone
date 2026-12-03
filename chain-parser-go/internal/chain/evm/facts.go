@@ -54,6 +54,19 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
+	return withTridentHistoryDecoder(chain, baseSwapDecoderVersion(chain))
+}
+
+func withTridentHistoryDecoder(chain config.Chain, version string) string {
+	for _, pool := range chain.Pools {
+		if pool.Protocol == domain.TridentProtocol && pool.TridentConstantProduct != nil {
+			return version + domain.TridentShareDecoderSuffix
+		}
+	}
+	return version
+}
+
+func baseSwapDecoderVersion(chain config.Chain) string {
 	if nativeArbitrumSushiSwapScope(chain) {
 		for _, p := range chain.Pools {
 			if sushiV2FactPool(chain.Key, p) {
@@ -100,12 +113,12 @@ func swapDecoderVersion(chain config.Chain) string {
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
 	if AvalancheSettlementSwapDecoder(chain) == domain.AvalancheLFJSettlementDecoder {
-		return domain.AvalancheLFJHistoryDecoder
+		return withTridentHistoryDecoder(chain, domain.AvalancheLFJHistoryDecoder)
 	}
 	if chain.Key == "evm:43114" && chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		for _, pool := range chain.Pools {
 			if uniswapV3FactPool(pool) {
-				return domain.NativeAvalancheV3HistoryDecoder
+				return withTridentHistoryDecoder(chain, domain.NativeAvalancheV3HistoryDecoder)
 			}
 		}
 	}
@@ -181,6 +194,10 @@ func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 }
 
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
+	version, trident := domain.SplitTridentSwapDecoder(version)
+	if pool.Protocol == domain.TridentProtocol {
+		return trident && pool.TridentConstantProduct != nil
+	}
 	return pool.Protocol == "uniswap-v2" || pool.Protocol == domain.V2CompleteProtocol && !domain.IsAvalancheSettlementDecoder(version) ||
 		(version == domain.NativeBNBV2SwapDecoder || version == domain.NativeBNBPancakeSwapDecoder) && pancakeV2FactPool(pool) ||
 		version == domain.NativeBNBPancakeSwapDecoder && pancakeV3FactPool(pool) ||
@@ -194,6 +211,19 @@ func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
 func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
+	version := baseSwapJournalDecoder(chain, pools)
+	for _, pool := range pools {
+		if pool.TridentConstantProduct != nil {
+			if version == "" {
+				version = domain.LegacyV2SwapDecoder
+			}
+			return version + domain.TridentShareDecoderSuffix
+		}
+	}
+	return version
+}
+
+func baseSwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 	if nativeArbitrumSushiSwapScope(chain) {
 		for _, p := range pools {
 			if domain.NativeArbitrumSushiFactPool(p) {
@@ -245,7 +275,8 @@ func SwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 
 func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
 	version := SwapJournalDecoder(chain, pools)
-	switch version {
+	base, _ := domain.SplitTridentSwapDecoder(version)
+	switch base {
 	case "":
 		return nil
 	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
@@ -282,7 +313,7 @@ func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if swapFactPool(block.ChainKey, p, version) {
+		if p.Protocol != domain.TridentProtocol && swapFactPool(block.ChainKey, p, version) {
 			scope[strings.ToLower(p.ID)] = p
 		}
 	}
@@ -335,6 +366,30 @@ func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts
 				return nil, e
 			}
 			facts = append(facts, domain.SwapFact{EventID: domain.SwapEventID(block, tx, index), TxHash: log.TxHash, TxIndex: tx, LogIndex: index, PoolID: p.ID, Token0: p.Token0, Token1: p.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+		}
+	}
+	if _, trident := domain.SplitTridentSwapDecoder(version); trident {
+		shares, err := DecodeTridentSwapFacts(ctx, block, receipts, pools)
+		if err != nil {
+			return nil, err
+		}
+		tridentPools := make(map[string]config.PoolConfig)
+		for _, pool := range pools {
+			if pool.Protocol == domain.TridentProtocol && pool.TridentConstantProduct != nil {
+				tridentPools[pool.ID] = pool
+			}
+		}
+		for _, share := range shares {
+			pool := tridentPools[share.PoolID]
+			fact := domain.SwapFact{AmountUnit: domain.BentoBoxShareAmountUnit, EventID: share.EventID, TxHash: share.TxHash,
+				TxIndex: share.TxIndex, LogIndex: share.LogIndex, PoolID: share.PoolID, Token0: pool.Token0, Token1: pool.Token1,
+				Amount0In: "0", Amount1In: "0", Amount0Out: "0", Amount1Out: "0"}
+			if share.TokenIn == pool.Token0 {
+				fact.Amount0In, fact.Amount1Out = share.InputShares, share.OutputShares
+			} else {
+				fact.Amount1In, fact.Amount0Out = share.InputShares, share.OutputShares
+			}
+			facts = append(facts, fact)
 		}
 	}
 	sort.Slice(facts, func(i, j int) bool { return facts[i].LogIndex < facts[j].LogIndex })

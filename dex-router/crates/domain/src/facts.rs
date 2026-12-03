@@ -57,25 +57,32 @@ impl FactBatch {
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
-        let native_bnb = self.decoder_version == "evm-v2-swap/2" && tip.chain_key == "evm:56";
-        let pancake_v3 = self.decoder_version == "bsc-pancake-swaps/1" && tip.chain_key == "evm:56";
+        let base = self.decoder_version.strip_suffix("+trident-shares/1");
+        let trident = base.is_some();
+        let version = base.unwrap_or(&self.decoder_version);
+        if trident && !pools.iter().any(|pool| pool.protocol == crate::trident::PROFILE
+            && pool.trident_constant_product.is_some()) {
+            return Err(err("FACT_POOL_SCOPE"));
+        }
+        let native_bnb = version == "evm-v2-swap/2" && tip.chain_key == "evm:56";
+        let pancake_v3 = version == "bsc-pancake-swaps/1" && tip.chain_key == "evm:56";
         let native_ethereum =
-            self.decoder_version == "ethereum-uniswap-v2-swap/1" && tip.chain_key == "evm:1";
-        let uniswap_v3 = self.decoder_version == "uniswap-v2-v3-swaps/1"
+            version == "ethereum-uniswap-v2-swap/1" && tip.chain_key == "evm:1";
+        let uniswap_v3 = version == "uniswap-v2-v3-swaps/1"
             && matches!(
                 tip.chain_key.as_str(),
                 "evm:1" | "evm:10" | "evm:137" | "evm:8453" | "evm:42161"
             );
-        let op_stack = self.decoder_version == "op-stack-v2-v3-swaps/1"
+        let op_stack = version == "op-stack-v2-v3-swaps/1"
             && matches!(tip.chain_key.as_str(), "evm:10" | "evm:8453");
         let slipstream =
-            self.decoder_version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
+            version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
         let sushi =
-            self.decoder_version == "arbitrum-sushiswap-v2-swaps/1" && tip.chain_key == "evm:42161";
+            version == "arbitrum-sushiswap-v2-swaps/1" && tip.chain_key == "evm:42161";
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
-        let lfj = self.decoder_version == "avalanche-lfj-v21-settled-swaps/1";
+        let lfj = version == "avalanche-lfj-v21-settled-swaps/1";
         if self.schema_version != 1
-            || (self.decoder_version != "uniswap-v2/1"
+            || (version != "uniswap-v2/1"
                 && !native_bnb
                 && !pancake_v3
                 && !native_ethereum
@@ -214,11 +221,12 @@ impl FactBatch {
                             || (pool.chain_key == tip.chain_key
                                 && pool.protocol == crate::v2_swap::PROFILE
                                 && pool.v2.as_ref().is_some_and(|state| state.swap.is_some()))))
-                    || settlement_pool;
+                    || settlement_pool
+                    || (trident && pool.protocol == crate::trident::PROFILE && pool.trident_constant_product.is_some());
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                if (!s.amount_unit.is_empty() && s.amount_unit != "bentobox-share")
+                if (!s.amount_unit.is_empty() && (s.amount_unit != "bentobox-share" || !trident))
                     || (s.amount_unit == "bentobox-share") != pool.trident_constant_product.is_some()
                 {
                     return Err(err("FACT_AMOUNT_UNIT"));

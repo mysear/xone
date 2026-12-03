@@ -105,14 +105,15 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	if u.NormalizedFacts.DecoderVersion == domain.NativeAvalancheV3HistoryDecoder || u.NormalizedFacts.DecoderVersion == domain.AvalancheLFJHistoryDecoder {
+	version, trident := domain.SplitTridentSwapDecoder(u.NormalizedFacts.DecoderVersion)
+	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	if e := u.NormalizedFacts.Validate(u.Kind, u.Snapshot.Reference.Block); e != nil {
 		return e
 	}
 	pools := map[string]domain.Pool{}
-	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope, opStackScope, slipstreamScope, lfjScope, sushiScope bool
+	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope, opStackScope, slipstreamScope, lfjScope, sushiScope, tridentScope bool
 	for _, p := range u.Snapshot.Pools {
 		pools[p.PoolID] = p
 		pancakeScope = pancakeScope || p.Protocol == "pancake-v2" && p.ChainKey == "evm:56" && p.V2 != nil
@@ -123,16 +124,20 @@ func (u Unit) ValidateFacts() error {
 		slipstreamScope = slipstreamScope || domain.NativeSlipstreamFactPool(p)
 		lfjScope = lfjScope || domain.NativeAvalancheLFJFactPool(p)
 		sushiScope = sushiScope || domain.NativeArbitrumSushiFactPool(p)
+		tridentScope = tridentScope || p.Protocol == domain.TridentProtocol && p.TridentConstantProduct != nil
 	}
-	nativeBNB := u.NormalizedFacts.DecoderVersion == domain.NativeBNBV2SwapDecoder
-	pancakeV3 := u.NormalizedFacts.DecoderVersion == domain.NativeBNBPancakeSwapDecoder
-	nativeEthereum := u.NormalizedFacts.DecoderVersion == domain.NativeEthereumV2SwapDecoder
-	uniswapV3 := u.NormalizedFacts.DecoderVersion == domain.NativeUniswapV3SwapDecoder
-	opStack := u.NormalizedFacts.DecoderVersion == domain.NativeOPStackSwapDecoder
-	slipstream := u.NormalizedFacts.DecoderVersion == domain.NativeSlipstreamSwapDecoder
-	sushi := u.NormalizedFacts.DecoderVersion == domain.NativeArbitrumSushiSwapDecoder
-	settlement := domain.IsAvalancheSettlementDecoder(u.NormalizedFacts.DecoderVersion)
-	lfj := u.NormalizedFacts.DecoderVersion == domain.AvalancheLFJSettlementDecoder
+	nativeBNB := version == domain.NativeBNBV2SwapDecoder
+	pancakeV3 := version == domain.NativeBNBPancakeSwapDecoder
+	nativeEthereum := version == domain.NativeEthereumV2SwapDecoder
+	uniswapV3 := version == domain.NativeUniswapV3SwapDecoder
+	opStack := version == domain.NativeOPStackSwapDecoder
+	slipstream := version == domain.NativeSlipstreamSwapDecoder
+	sushi := version == domain.NativeArbitrumSushiSwapDecoder
+	settlement := domain.IsAvalancheSettlementDecoder(version)
+	lfj := version == domain.AvalancheLFJSettlementDecoder
+	if trident && !tridentScope {
+		return errors.New("FACT_POOL_SCOPE")
+	}
 	if nativeBNB && !pancakeScope || pancakeV3 && !pancakeV3Scope || nativeEthereum && !ethereumScope || uniswapV3 && !uniswapV3Scope || opStack && !opStackScope || slipstream && !slipstreamScope || lfj && !lfjScope || sushi && !sushiScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
@@ -152,6 +157,7 @@ func (u Unit) ValidateFacts() error {
 				!(sushi && domain.NativeArbitrumSushiFactPool(p)) &&
 				!(lfj && domain.NativeAvalancheLFJFactPool(p)) &&
 				!uniswapPool &&
+				!(trident && p.Protocol == domain.TridentProtocol && p.TridentConstantProduct != nil) &&
 				!(settlement && p.Protocol == "uniswap-v3" && p.ChainKey == "evm:43114" && p.V3 != nil)) ||
 				p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")

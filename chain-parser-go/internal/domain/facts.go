@@ -104,6 +104,11 @@ type SwapFact struct {
 }
 
 const BentoBoxShareAmountUnit = "bentobox-share"
+const TridentShareDecoderSuffix = "+trident-shares/1"
+
+func SplitTridentSwapDecoder(version string) (string, bool) {
+	return strings.CutSuffix(version, TridentShareDecoderSuffix)
+}
 
 type FactBlock struct {
 	Block BlockRef   `json:"block"`
@@ -127,16 +132,17 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	nativeBNB := (f.DecoderVersion == NativeBNBV2SwapDecoder || f.DecoderVersion == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
-	nativeEthereum := f.DecoderVersion == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
-	nativeUniswapV3 := f.DecoderVersion == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
-	nativeOPStack := f.DecoderVersion == NativeOPStackSwapDecoder && NativeOPStackSwapChain(tip.ChainKey)
-	slipstream := f.DecoderVersion == NativeSlipstreamSwapDecoder && tip.ChainKey == "evm:8453"
-	sushi := f.DecoderVersion == NativeArbitrumSushiSwapDecoder && tip.ChainKey == "evm:42161"
-	nativeAvalanche := (f.DecoderVersion == NativeAvalancheV3HistoryDecoder || f.DecoderVersion == AvalancheLFJHistoryDecoder) &&
+	version, trident := SplitTridentSwapDecoder(f.DecoderVersion)
+	nativeBNB := (version == NativeBNBV2SwapDecoder || version == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
+	nativeEthereum := version == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
+	nativeUniswapV3 := version == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
+	nativeOPStack := version == NativeOPStackSwapDecoder && NativeOPStackSwapChain(tip.ChainKey)
+	slipstream := version == NativeSlipstreamSwapDecoder && tip.ChainKey == "evm:8453"
+	sushi := version == NativeArbitrumSushiSwapDecoder && tip.ChainKey == "evm:42161"
+	nativeAvalanche := (version == NativeAvalancheV3HistoryDecoder || version == AvalancheLFJHistoryDecoder) &&
 		tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
-	settlement := IsAvalancheSettlementDecoder(f.DecoderVersion) && tip.ChainKey == "evm:43114"
-	if f.SchemaVersion != 1 || (f.DecoderVersion != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !sushi && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
+	settlement := IsAvalancheSettlementDecoder(version) && tip.ChainKey == "evm:43114"
+	if f.SchemaVersion != 1 || (version != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !sushi && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if kind != "BLOCK_COMMIT" && kind != "REORG_COMMIT" {
@@ -168,7 +174,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 					return errors.New("FACT_EVENT_SEQUENCE")
 				}
 			}
-			if s.AmountUnit != "" && s.AmountUnit != BentoBoxShareAmountUnit {
+			if s.AmountUnit != "" && (s.AmountUnit != BentoBoxShareAmountUnit || !trident) {
 				return errors.New("FACT_AMOUNT_UNIT")
 			}
 			for _, amount := range []Amount{s.Amount0In, s.Amount1In, s.Amount0Out, s.Amount1Out} {

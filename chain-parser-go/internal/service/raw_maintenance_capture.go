@@ -160,8 +160,12 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		if version == "" {
 			continue
 		}
+		factDecoder := ""
+		if unit.NormalizedFacts != nil {
+			factDecoder, _ = domain.SplitTridentSwapDecoder(unit.NormalizedFacts.DecoderVersion)
+		}
 		if version == RawStagedDecoderVersion && unit.NormalizedFacts != nil {
-			switch unit.NormalizedFacts.DecoderVersion {
+			switch factDecoder {
 			case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
 				continue
 			}
@@ -186,11 +190,11 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		if version == rawStagedSwapDecoderVersion {
 			chain.BlockIntegrity = evm.ChainNativeCommitmentsV2
 			chain.V2CompleteJournal = chain.Key == "evm:1"
-			chain.PancakeV3Journal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeBNBPancakeSwapDecoder
-			chain.UniswapV3Journal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeUniswapV3SwapDecoder
-			chain.OPStackSwapJournal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeOPStackSwapDecoder
-			chain.SlipstreamJournal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeSlipstreamSwapDecoder
-			chain.SushiV2Journal = unit.NormalizedFacts != nil && unit.NormalizedFacts.DecoderVersion == domain.NativeArbitrumSushiSwapDecoder
+			chain.PancakeV3Journal = factDecoder == domain.NativeBNBPancakeSwapDecoder
+			chain.UniswapV3Journal = factDecoder == domain.NativeUniswapV3SwapDecoder
+			chain.OPStackSwapJournal = factDecoder == domain.NativeOPStackSwapDecoder
+			chain.SlipstreamJournal = factDecoder == domain.NativeSlipstreamSwapDecoder
+			chain.SushiV2Journal = factDecoder == domain.NativeArbitrumSushiSwapDecoder
 		}
 		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{{Block: staged.Block, Swaps: staged.Swaps}}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)
