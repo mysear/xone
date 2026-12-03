@@ -3771,7 +3771,12 @@ impl HistoryRuntime {
         });
         let count = reads.len();
         let mut pressured = 0;
+        let mut full_pages = 0;
         let result = finish_in_order(stream::iter(reads), count, |(claim, outcome, slot)| {
+            full_pages += usize::from(matches!(
+                &outcome,
+                Ok(Some(PreparedHistoryRead::Page(page))) if page.fills_claim()
+            ));
             pressured += usize::from(matches!(&outcome, Err(error) if matches!(
                 error.0.as_str(),
                 "HISTORY_SOURCE_DEADLINE" | "HISTORY_HTTP_RATE_LIMIT" | "HISTORY_HTTP_RETRY_AFTER"
@@ -3798,7 +3803,7 @@ impl HistoryRuntime {
             window.observe(
                 count as u8,
                 pressured,
-                result.as_ref().is_ok_and(|&committed| committed == count),
+                full_pages == count && result.as_ref().is_ok_and(|&committed| committed == count),
             );
         }
         result.map(|committed| committed != 0)

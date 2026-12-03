@@ -286,6 +286,12 @@ pub(crate) struct PreparedHistoryPage {
     defer_rpc_source: bool,
 }
 
+impl PreparedHistoryPage {
+    pub(crate) fn fills_claim(&self) -> bool {
+        self.to == self.claim.to
+    }
+}
+
 impl HistoryPage {
     fn can_add_observed_slot(
         &mut self,
