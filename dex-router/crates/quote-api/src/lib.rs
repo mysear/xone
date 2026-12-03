@@ -1200,7 +1200,7 @@ impl Api {
         let max = self.config.config.journal.kafka.max_tail_records;
         let timeout = Duration::from_millis(self.config.config.journal.request_timeout_ms);
         let poll = tokio::task::spawn_blocking(
-            move || -> Result<Option<Vec<(xone_kafka_transport::Unit, Cursor)>>> {
+            move || -> Result<Option<(Reader, Vec<(Unit, Cursor)>)>> {
                 let reader = readers.lock().map_err(|_| err("READER_LOCK"))?.remove(&key);
                 let Some(mut reader) = reader else {
                     return Ok(None);
@@ -1216,17 +1216,15 @@ impl Api {
                         cursor,
                     })
                 })?;
-                readers
-                    .lock()
-                    .map_err(|_| err("READER_LOCK"))?
-                    .insert(key, reader);
-                Ok(Some(units))
+                // Hand the advanced reader back with its unpublished units.
+                // A cancelled caller must never retain a cursor past them.
+                Ok(Some((reader, units)))
             },
         )
         .await;
         let mut restored = false;
         match poll {
-            Ok(Ok(Some(units))) => {
+            Ok(Ok(Some((reader, units)))) => {
                 let mut ok = true;
                 for (u, cursor) in units {
                     let reference = u.snapshot.reference.clone();
@@ -1247,12 +1245,14 @@ impl Api {
                     }
                 }
                 if ok {
-                    restored = true;
+                    if let Ok(mut readers) = self.readers.lock() {
+                        readers.insert(chain.to_owned(), reader);
+                        restored = true;
+                    } else {
+                        self.replica.suspend(chain);
+                    }
                 } else {
                     self.replica.suspend(chain);
-                    if let Ok(mut readers) = self.readers.lock() {
-                        readers.remove(chain);
-                    }
                     if let Ok(mut applied) = self.applied_cursors.lock() {
                         applied.remove(chain);
                     }
