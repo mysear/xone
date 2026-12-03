@@ -96,6 +96,7 @@ pub struct BlockMetadata {
     pub bank: BankId,
     pub parent: ParentBank,
     pub blockhash: String,
+    pub block_height: Option<u64>,
     /// Only meaningful for a complete unfiltered transaction subscription.
     pub executed_transaction_count: u64,
     /// Retained evidence; not an account-completion proof.
@@ -294,6 +295,7 @@ struct SlotBuffer {
 pub struct CommittedBank {
     pub bank: BankId,
     pub blockhash: String,
+    pub block_height: Option<u64>,
     pub parent: BankAnchor,
     pub accounts: BTreeMap<Pubkey, Arc<AccountUpdate>>,
     pub account_versions: BTreeMap<(Pubkey, u64), Arc<AccountUpdate>>,
@@ -1216,12 +1218,14 @@ impl StreamAssembler {
             return Err(err("STREAM_DEAD_FORK_DESCENDANT"));
         }
         let blockhash = metadata.blockhash.clone();
+        let block_height = metadata.block_height;
         let b = self.slots.remove(&bank).expect("candidate exists");
         self.parent_accounts = accounts.clone();
         self.parent_bytes = parent_bytes;
         let result = CommittedBank {
             bank: bank.clone(),
             blockhash: blockhash.clone(),
+            block_height,
             parent: tip.clone(),
             accounts,
             account_versions: b.versions,
@@ -2352,6 +2356,16 @@ fn hash_projection_instructions(
     Ok(())
 }
 
+fn project_block_height(block: &Fields<'_>, limits: StreamLimits) -> Result<Option<u64>> {
+    block.optional_bytes(5)?
+        .map(|raw| {
+            let height = fields(raw, limits)?;
+            height.allowed(&[1])?;
+            height.number(1)
+        })
+        .transpose()
+}
+
 fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let f = fields(raw, limits)?;
     f.allowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;
@@ -2371,6 +2385,7 @@ fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let metadata = BlockMetadata {
         bank: bank.clone(),
         blockhash: f.hash(2)?,
+        block_height: project_block_height(&f, limits)?,
         parent: ParentBank {
             slot: f.number(7)?,
             blockhash: f.hash(8)?,
@@ -2524,6 +2539,7 @@ pub fn project_yellowstone(
                     bank_id: m.bank_id(10)?,
                 },
                 blockhash: m.hash(2)?,
+                block_height: project_block_height(&m, limits)?,
                 parent: ParentBank {
                     slot: m.number(6)?,
                     blockhash: m.hash(7)?,

@@ -587,6 +587,10 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             and witness['blockhash'] == blockhash and witness['previousBlockhash'] == ref['parent_hash']
             and witness['parentSlot'] == selected['parent_bank']['slot']
             and witness['blockTime'] == ref['timestamp_ms'] // 1000, 'historical-bank-witness-header')
+    height = selected.get('block_height')
+    if height is not None:
+        require(type(witness.get('blockHeight')) is int and witness['blockHeight'] == height,
+                'historical-bank-witness-block-height')
     transactions = selected['transactions']
     signatures = [transaction['signature'] for transaction in transactions]
     if transaction_metadata:

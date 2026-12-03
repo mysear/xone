@@ -140,6 +140,7 @@ struct ArchivedTransaction {
 struct ArchivedBankEvidence {
     bank: BankId,
     block: xone_domain::BlockRef,
+    block_height: Option<u64>,
     parent_bank: BankId,
     manifest_sha256: String,
     cursor: WalCursor,
@@ -200,6 +201,7 @@ fn materialize_bank(
     Ok(ArchivedBankEvidence {
         bank: bank.bank.clone(),
         block: snapshot.reference.block,
+        block_height: bank.block_height,
         parent_bank: bank.parent.bank.clone(),
         manifest_sha256: proof.sha256.clone(),
         cursor: record.cursor.clone(),

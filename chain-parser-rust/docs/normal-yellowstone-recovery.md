@@ -709,6 +709,8 @@ program logs, and optional return data.
 Token balances use raw integer amounts and decimals. The launch-chain batch
 enables this comparison for legacy, v0 and v1 transactions. The v1 digest also
 binds each optional inline transaction budget field.
+If the retained Yellowstone block includes a block height, the witness must
+report the same height. The slot remains the key for selecting the Bank.
 The Yellowstone parser checks that outer instructions reference static program
 accounts, CPI groups follow their outer instruction order, and CPI account
 indices refer to accounts actually loaded for execution.

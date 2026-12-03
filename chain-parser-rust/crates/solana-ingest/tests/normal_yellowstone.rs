@@ -1222,6 +1222,7 @@ fn concrete_manifest_source_recovers_through_durable_scope_controller_without_on
             bank_id: 200,
         },
         blockhash: blockhash(100),
+        block_height: None,
         parent: BankAnchor {
             bank: BankId {
                 slot: 99,

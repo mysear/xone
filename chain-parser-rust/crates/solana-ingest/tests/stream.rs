@@ -68,6 +68,7 @@ fn meta(slot: u64) -> BlockMetadata {
         parent: parent(slot - 1),
         blockhash: format!("hash-{slot}"),
         executed_transaction_count: 1,
+        block_height: None,
         entry_count: 0,
     }
 }

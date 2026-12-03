@@ -65,6 +65,7 @@ impl Parser {
         Ok(CommittedBank {
             bank: bank.bank.clone(),
             blockhash: bank.blockhash.clone(),
+            block_height: bank.block_height,
             parent: bank.parent.clone(),
             accounts,
             account_versions: bank
