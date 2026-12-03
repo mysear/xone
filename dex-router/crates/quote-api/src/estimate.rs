@@ -280,7 +280,7 @@ fn calculate_inner(
                     },
                     "allocationSearch": {
                         "maxEvaluations": limits.max_evaluations,
-                        "maxSplits": limits.max_splits,
+                        "configuredMaxSplits": limits.max_splits,
                         "splitParts": limits.parts,
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
@@ -300,7 +300,9 @@ fn calculate_inner(
                 result
                     .single_route_baseline
                     .as_ref()
-                    .and_then(objective_bounds::exact_in_baseline),
+                    .and_then(|baseline| {
+                        objective_bounds::exact_in_baseline(baseline, &allocation.gross_buy_amount)
+                    }),
             )
         }
         Amounts::ExactOut { buy, max_sell } => {
@@ -377,7 +379,7 @@ fn calculate_inner(
                     },
                     "allocationSearch": {
                         "maxEvaluations": limits.max_evaluations,
-                        "maxSplits": limits.max_splits,
+                        "configuredMaxSplits": limits.max_splits,
                         "splitParts": limits.parts,
                         "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
                         "budgetExhausted": result.budget_exhausted,
@@ -397,7 +399,9 @@ fn calculate_inner(
                 result
                     .single_route_baseline
                     .as_ref()
-                    .and_then(objective_bounds::exact_out_baseline),
+                    .and_then(|baseline| {
+                        objective_bounds::exact_out_baseline(baseline, &allocation.required_input)
+                    }),
             )
         }
     };

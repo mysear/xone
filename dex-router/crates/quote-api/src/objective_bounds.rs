@@ -8,17 +8,32 @@ use xone_optimizer::{
 use xone_routing::{Budget, Edge, SearchControl};
 use xone_state_replica::QuoteView;
 
-fn single_route_baseline(objective: &str, edges: &[Edge], sell: &Amount, buy: &Amount) -> Value {
+fn signed_amount_difference(left: &Amount, right: &Amount) -> String {
+    if left.0 >= right.0 {
+        (&left.0 - &right.0).to_string()
+    } else {
+        format!("-{}", &right.0 - &left.0)
+    }
+}
+
+fn single_route_baseline(
+    objective: &str,
+    edges: &[Edge],
+    sell: &Amount,
+    buy: &Amount,
+    raw_improvement: String,
+) -> Value {
     json!({
         "scope": "EVALUATED_FEASIBLE_SINGLE_ROUTES_ON_QUOTE_SNAPSHOT",
         "objective": objective,
         "pools": edges.iter().map(|edge| &edge.pool_id).collect::<Vec<_>>(),
         "requiredSellAmount": sell,
         "grossBuyAmount": buy,
+        "selectedRawImprovement": raw_improvement,
     })
 }
 
-pub(super) fn exact_in_baseline(baseline: &Allocation) -> Option<Value> {
+pub(super) fn exact_in_baseline(baseline: &Allocation, selected_output: &Amount) -> Option<Value> {
     let [route] = baseline.routes.as_slice() else {
         return None;
     };
@@ -27,10 +42,14 @@ pub(super) fn exact_in_baseline(baseline: &Allocation) -> Option<Value> {
         &route.path.edges,
         &baseline.sell_amount,
         &baseline.gross_buy_amount,
+        signed_amount_difference(selected_output, &baseline.gross_buy_amount),
     ))
 }
 
-pub(super) fn exact_out_baseline(baseline: &ExactOutAllocation) -> Option<Value> {
+pub(super) fn exact_out_baseline(
+    baseline: &ExactOutAllocation,
+    selected_input: &Amount,
+) -> Option<Value> {
     let [route] = baseline.routes.as_slice() else {
         return None;
     };
@@ -39,6 +58,7 @@ pub(super) fn exact_out_baseline(baseline: &ExactOutAllocation) -> Option<Value>
         &route.edges,
         &baseline.required_input,
         baseline.gross_output(),
+        signed_amount_difference(&baseline.required_input, selected_input),
     ))
 }
 

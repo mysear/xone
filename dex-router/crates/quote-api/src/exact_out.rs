@@ -505,7 +505,7 @@ impl Api {
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,
                     "maxEvaluations": self.config.config.routing.allocation_evaluation_limit(),
-                    "maxSplits": self.config.config.routing.max_splits,
+                    "configuredMaxSplits": self.config.config.routing.max_splits,
                     "splitParts": self.config.config.routing.split_parts,
                     "refinementDeadlineHit": optimized.refinement_deadline_hit,
                     "strategy": if optimized.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
@@ -519,7 +519,9 @@ impl Api {
         if let Some(baseline) = optimized
             .single_route_baseline
             .as_ref()
-            .and_then(objective_bounds::exact_out_baseline)
+            .and_then(|baseline| {
+                objective_bounds::exact_out_baseline(baseline, &plan.allocation.required_input)
+            })
         {
             quality["singleRouteBaseline"] = baseline;
         }

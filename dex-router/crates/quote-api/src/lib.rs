@@ -781,7 +781,12 @@ impl Api {
                 let single_route_baseline = optimized
                     .single_route_baseline
                     .as_ref()
-                    .and_then(objective_bounds::exact_in_baseline);
+                    .and_then(|baseline| {
+                        objective_bounds::exact_in_baseline(
+                            baseline,
+                            &plan.allocation.gross_buy_amount,
+                        )
+                    });
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }
@@ -856,7 +861,7 @@ impl Api {
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         response["quality"]["allocationSearch"]["maxEvaluations"] =
             self.config.config.routing.allocation_evaluation_limit().into();
-        response["quality"]["allocationSearch"]["maxSplits"] =
+        response["quality"]["allocationSearch"]["configuredMaxSplits"] =
             self.config.config.routing.max_splits.into();
         response["quality"]["allocationSearch"]["splitParts"] =
             self.config.config.routing.split_parts.into();
