@@ -1117,7 +1117,16 @@ fn search_candidates_inner(
             return Err(err("BUDGET_EXHAUSTED"));
         }
     }
-    candidates.sort_by(compare_input_rates);
+    let fundable = |candidate: &ExactOutPathQuote| {
+        refinement.is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
+    };
+    // Keep useful, fundable shards ahead of probes that would need a smaller
+    // allocation to fit the user's input limit.
+    candidates.sort_by(|a, b| {
+        fundable(b)
+            .cmp(&fundable(a))
+            .then_with(|| compare_input_rates(a, b))
+    });
     if candidates.len() > budget.max_candidates {
         exhausted = true;
         if fallback.is_none() && budget.split_parts > 1 {
@@ -1125,11 +1134,7 @@ fn search_candidates_inner(
                 &mut candidates,
                 budget.max_candidates,
                 output,
-                |candidate| {
-                    refinement
-                        .is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
-                        .then(|| candidate.output_target())
-                },
+                |candidate| fundable(candidate).then(|| candidate.output_target()),
             );
         }
     }
