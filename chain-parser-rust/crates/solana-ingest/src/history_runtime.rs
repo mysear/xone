@@ -709,7 +709,7 @@ fn source_budget_or_availability_error(error: &xone_domain::Error) -> bool {
 
 fn source_retry_priority(error: &xone_domain::Error) -> u8 {
     match error.0.as_str() {
-        "HISTORY_RESPONSE_BUDGET" => 4,
+        "HISTORY_RESPONSE_BUDGET" | RPC_RESPONSE_LIMIT => 4,
         // These observations can trigger a retention-floor probe.
         "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN" => 3,
         "HISTORY_SOURCE_DEADLINE" => 2,
@@ -3364,9 +3364,10 @@ impl HistoryRuntime {
                         Ok(())
                     });
                 }
-                let reads = stream::iter(checks).buffer_unordered(RESTORE_PARALLEL_READS);
-                tokio::pin!(reads);
-                let mut unavailable = None;
+                let mut checks = checks.into_iter();
+                let mut reads = stream::FuturesUnordered::new();
+                reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
+                let mut unavailable: Option<xone_domain::Error> = None;
                 while let Some(result) = reads.next().await {
                     if let Err(error) = result {
                         // A conflicting reply must reject the import even if a
@@ -3374,7 +3375,19 @@ impl HistoryRuntime {
                         if !source_read_unavailable(&error) && error.0 != RPC_RESPONSE_LIMIT {
                             return Err(error);
                         }
-                        unavailable.get_or_insert(error);
+                        if unavailable.as_ref().is_none_or(|prior| {
+                            source_retry_priority(&error) > source_retry_priority(prior)
+                        }) {
+                            unavailable = Some(error);
+                        }
+                    }
+                    // Drain already dispatched checks for conflicts. Once
+                    // this source cannot certify the restore, leave the
+                    // remaining transfer budget for another source.
+                    if unavailable.is_none() {
+                        if let Some(next) = checks.next() {
+                            reads.push(next);
+                        }
                     }
                 }
                 unavailable.map_or(Ok(()), Err)
