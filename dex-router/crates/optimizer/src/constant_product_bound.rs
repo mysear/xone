@@ -1710,7 +1710,7 @@ mod tests {
         let sqrt_price = xone_domain::v3::sqrt_ratio_at_tick(60).unwrap();
         let price_squared = &sqrt_price * &sqrt_price;
         let scale = BigUint::one() << 192usize;
-        for protocol in ["uniswap-v3", "pancake-v3"] {
+        for protocol in ["uniswap-v3", "pancake-v3", "aerodrome-slipstream"] {
             let mut v3_pool = original.clone();
             v3_pool.protocol = protocol.into();
             v3_pool.adapter_version = xone_domain::protocols::protocol(protocol)
@@ -1718,6 +1718,9 @@ mod tests {
                 .adapter
                 .into();
             let state = v3_pool.v3.as_mut().unwrap();
+            if protocol == "aerodrome-slipstream" {
+                state.factory_code_sha256 = "ab".repeat(32);
+            }
             state.tick = 60;
             state.sqrt_price_x96 = Amount(sqrt_price.clone());
             let mut reserve_pool = pool();

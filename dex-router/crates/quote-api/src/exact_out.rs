@@ -440,6 +440,7 @@ impl Api {
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
             ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
+            ("aerodrome-slipstream", "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"),
             ("aerodrome-slipstream-context", "SINGLE_POOL_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"),
             ("raydium-cpmm-creator", "SINGLE_POOL_CLASSIC_SPL_CREATOR_FEES"),
             ("raydium-cpmm-legacy", "SINGLE_POOL_CLASSIC_SPL_PRE_CREATOR"),
