@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from configuration import ROOT
-from quote_window_coverage import MAX_REPORT_BYTES, observed_quote_coverage, summarize
+from quote_window_coverage import MAX_REPORT_BYTES, missing_directions, observed_quote_coverage, summarize
 from r02_public_factory_process import CASES
 
 
@@ -68,7 +68,7 @@ def window_coverage(report, chain):
     return rows
 
 
-def execute_window(name, command, directory, report_name, timeout, *, chain):
+def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
@@ -86,6 +86,10 @@ def execute_window(name, command, directory, report_name, timeout, *, chain):
         if len(data) > MAX_REPORT_BYTES:
             raise ValueError('report size limit')
         rows = window_coverage(json.loads(data), chain)
+        if required_profile is not None and missing_directions(
+            row for row in rows if row['protocol'] == required_profile
+        ):
+            raise ValueError(f'incomplete bidirectional quotes for {required_profile}')
     except (OSError, ValueError, KeyError, TypeError) as error:
         outcome.update(status='INVALID_REPORT', report_error=str(error))
         return outcome, []
@@ -105,6 +109,12 @@ def main():
     parser.add_argument('--solana-witness', required=True)
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--solana-capture-timeout', type=int, default=300)
+    parser.add_argument('--slipstream-static-case', type=Path,
+                        help='fixed Base Slipstream deployment capture directory')
+    parser.add_argument('--slipstream-static-getters', type=Path,
+                        help='MPT-bound getter evidence for the fixed deployment')
+    parser.add_argument('--slipstream-quoter-rpc-url', action='append', default=[],
+                        help='two Base RPC endpoints for fixed-block QuoterV2 evidence')
     parser.add_argument('--require-bidirectional-coverage', action='store_true',
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
     parser.add_argument('--require-bidirectional-multihop-coverage', action='store_true',
@@ -113,6 +123,15 @@ def main():
     if not 1 <= args.solana_capture_timeout < args.case_timeout:
         parser.error('the case timeout must exceed the Solana capture timeout')
     directory = args.output.resolve()
+    static_slipstream = bool(args.slipstream_static_case or args.slipstream_static_getters
+                             or args.slipstream_quoter_rpc_url)
+    if static_slipstream:
+        if (args.slipstream_static_case is None or args.slipstream_static_getters is None
+                or len(args.slipstream_quoter_rpc_url) != 2
+                or len(set(args.slipstream_quoter_rpc_url)) != 2):
+            parser.error('static Slipstream requires the capture, getter evidence and two distinct RPC URLs')
+        if not directory.is_relative_to((ROOT / 'integration/artifacts/local').resolve()):
+            parser.error('static Slipstream requires output under integration/artifacts/local')
     directory.mkdir(mode=0o700)
     outcomes, observations = [], []
     for case in EVM_CASES:
@@ -122,6 +141,20 @@ def main():
                    '--capture-directory', str(directory / case)]
         outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
                                        chain=CASES[case].chain)
+        outcomes.append(outcome)
+        observations.extend(rows)
+    if static_slipstream:
+        case = 'r01-public-base-slipstream-static'
+        command = [sys.executable, str(TOOLS / 'r01_public_catalog_evm_normal.py'),
+                   '--case-directory', str(args.slipstream_static_case.resolve()),
+                   '--probe', str(args.slipstream_static_getters.resolve()),
+                   '--parser-bin', str(args.evm_parser.resolve()),
+                   '--router-bin', str(args.router.resolve()),
+                   '--out', str(directory / case), '--check-slipstream-exact-out']
+        for url in args.slipstream_quoter_rpc_url:
+            command.extend(('--slipstream-quoter-rpc-url', url))
+        outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
+                                       chain='evm:8453', required_profile='aerodrome-slipstream')
         outcomes.append(outcome)
         observations.extend(rows)
     command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
