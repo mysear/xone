@@ -52,9 +52,9 @@ func stagedDecoderVersion(provider string) string {
 // source deadline with the existing commit/revocation reserve. Commits remain
 // the existing prepared+journal transaction and renew the authority in order.
 func (s *Service) syncStaged(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader) error {
-	return s.syncStagedRuntime(ctx, ch, current, target, reader, nil)
+	return s.syncStagedRuntime(ctx, ch, current, target, reader, nil, nil)
 }
-func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, selection *RuntimeScopeSelection) error {
+func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, selection *RuntimeScopeSelection, observedHead *domain.BlockRef) error {
 	tracker := s.rawSources[ch.Key]
 	if tracker == nil {
 		return errors.New("STAGING_RAW_ARCHIVE_REQUIRED")
@@ -117,6 +117,12 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				return bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
 			},
 			Commit: func(ctx context.Context, expected ingest.Cursor, block ingest.Block) error {
+				// A provider can change its view between head observation and
+				// height-based staging. Require the terminal block to match.
+				if observedHead != nil && block.Height == target &&
+					(block.Hash != observedHead.Hash || block.ParentHash != observedHead.ParentHash) {
+					return errors.New("STAGING_OBSERVED_HEAD_CHANGED")
+				}
 				actual, ok := s.stores[ch.Key].Current()
 				if !ok || actual.Reference != current.Reference || actual.Reference.Block.Number != expected.Height || actual.Reference.Block.Hash != expected.Hash {
 					return errors.New("STAGING_COMMIT_FENCED")

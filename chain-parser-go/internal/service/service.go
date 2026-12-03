@@ -686,7 +686,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if settlement {
 			err = s.syncAvalancheSettlement(ctx, ch, current, head, a, selection)
 		} else {
-			err = s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection)
+			err = s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection, &head)
 		}
 		if err != nil {
 			applied, ok := store.Current()
