@@ -1222,6 +1222,11 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 				if err != nil {
 					return err
 				}
+				committed := record.Reference.Block
+				if block.Chain != committed.ChainKey || block.Anchor.Height != committed.Number ||
+					block.Anchor.Hash != committed.Hash || proof.Header.ParentHash != committed.ParentHash {
+					return errors.New("RUNTIME_DISCOVERY_PROOF_ANCHOR")
+				}
 				block.Raw = observed.Raw
 				candidates, err := c.Discover(ctx, ingest.CatalogOnline, block)
 				if err != nil {
