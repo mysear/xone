@@ -26,6 +26,7 @@ use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
 const HISTORY_PAGE_RPC_CONCURRENCY: usize = 4;
 const MAX_PAGE_PROOF_RESERVE_BYTES: usize = 32 << 10;
+const RPC_RESPONSE_LIMIT: &str = "HISTORY_RPC_RESPONSE_LIMIT";
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
 const CLOSING_HEAD_COLLECTION_TIME: Duration = Duration::from_millis(5);
 const RESTORE_MAX_PAGES: usize = 8;
@@ -684,7 +685,11 @@ fn source_read_unavailable(error: &xone_domain::Error) -> bool {
 }
 
 fn can_shorten_transaction_read(error: &xone_domain::Error) -> bool {
-    source_read_unavailable(error) || error.0 == "HISTORY_RESPONSE_BUDGET"
+    source_read_unavailable(error)
+        || matches!(
+            error.0.as_str(),
+            "HISTORY_RESPONSE_BUDGET" | RPC_RESPONSE_LIMIT
+        )
 }
 
 fn source_budget_or_availability_error(error: &xone_domain::Error) -> bool {
@@ -1697,7 +1702,7 @@ impl PublicSource {
             .content_length()
             .is_some_and(|len| len > maximum as u64)
         {
-            return Err(err("HISTORY_RESPONSE_BUDGET"));
+            return Err(err(RPC_RESPONSE_LIMIT));
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
@@ -1711,7 +1716,7 @@ impl PublicSource {
                 .checked_add(chunk.len())
                 .is_none_or(|n| n > maximum)
             {
-                return Err(err("HISTORY_RESPONSE_BUDGET"));
+                return Err(err(RPC_RESPONSE_LIMIT));
             }
             bytes.extend(chunk);
         }
@@ -2906,6 +2911,9 @@ impl HistoryRuntime {
             };
             match tokio::time::timeout_at(end, read(reader, end)).await {
                 Ok(Ok(result)) => return Ok(result),
+                // Another RPC may serialize the same finalized block more
+                // compactly. Retry within the original transfer budget.
+                Ok(Err(e)) if e.0 == RPC_RESPONSE_LIMIT => last = err("HISTORY_RESPONSE_BUDGET"),
                 Ok(Err(e))
                     if source_read_unavailable(&e)
                         || matches!(
