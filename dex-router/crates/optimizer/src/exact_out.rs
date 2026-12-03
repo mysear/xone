@@ -332,6 +332,14 @@ impl Solver<'_, '_, '_> {
                     let Some(current) = cells[mask * width + used].as_ref() else {
                         continue;
                     };
+                    // Every additional shard consumes positive input. Once a
+                    // feasible completion exists, a prefix already at the cap
+                    // cannot improve it or change the no-solution diagnosis.
+                    if (self.best.is_some() || best_mask.is_some())
+                        && current.input >= self.max_input.0
+                    {
+                        continue;
+                    }
                     self.execution
                         .check(self.best.is_some() || best_mask.is_some())?;
                     let current_input = current.input.clone();
