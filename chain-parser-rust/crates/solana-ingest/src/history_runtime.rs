@@ -3042,6 +3042,21 @@ impl HistoryRuntime {
             queue: queue.ok(),
         })
     }
+    pub(crate) fn append_backlog_metrics(&self, output: &mut String) {
+        use std::fmt::Write;
+
+        for (chain, queue) in &self.queues {
+            if let Ok(Some((gap_count, lag, unqueued))) = queue.backlog() {
+                let _ = writeln!(
+                    output,
+                    "xone_history_gap_range_count{{chain={chain:?}}} {gap_count}\n\
+                     xone_history_lag_slots{{chain={chain:?}}} {lag}\n\
+                     xone_history_unqueued_tail_slots{{chain={chain:?}}} {unqueued}"
+                );
+            }
+        }
+    }
+
     pub fn archive_receipt(
         &self,
         key: &str,

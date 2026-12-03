@@ -1247,6 +1247,24 @@ impl HistoryQueue {
             limits: self.registration.limits.clone(),
         })
     }
+    pub(crate) fn backlog(&self) -> Result<Option<(usize, u64, u64)>> {
+        let db = self.lock()?;
+        let Some(state) = read(&db)?.filter(|state| !state.revoked) else {
+            return Ok(None);
+        };
+        let mut oldest = state.tail_from;
+        let mut gap_count = 0;
+        for next in state.jobs.values().filter_map(|job| job.next) {
+            oldest = oldest.min(next);
+            gap_count += 1;
+        }
+        Ok(Some((
+            gap_count,
+            state.head.slot.saturating_sub(oldest),
+            state.head.slot.saturating_sub(state.tail_from),
+        )))
+    }
+
     pub fn pages(&self, limit: usize) -> Result<Vec<HistoryPage>> {
         if limit == 0 || limit > 16 {
             return Err(err("HISTORY_READ_BUDGET"));

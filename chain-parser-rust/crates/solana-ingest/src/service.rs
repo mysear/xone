@@ -1023,13 +1023,24 @@ async fn source_evidence(
 }
 
 async fn metrics(State(s): State<Parser>) -> String {
-    format!(
+    let mut output = format!(
         "xone_log_dropped_total {}\nxone_log_write_errors_total {}\nxone_checkpoint_cycles_total {}\nxone_checkpoint_failures_total {}\n",
         s.logger.counters.dropped.load(Ordering::Relaxed),
         s.logger.counters.write_errors.load(Ordering::Relaxed),
         s.checkpoint_metrics.cycles.load(Ordering::Relaxed),
         s.checkpoint_metrics.errors.load(Ordering::Relaxed)
-    )
+    );
+    let history = s.history.clone();
+    if let Ok(backlog) = tokio::task::spawn_blocking(move || {
+        let mut backlog = String::new();
+        history.append_backlog_metrics(&mut backlog);
+        backlog
+    })
+    .await
+    {
+        output.push_str(&backlog);
+    }
+    output
 }
 pub async fn run(config: ConfigSnapshot) -> Result<()> {
     serve(Parser::new(config)?).await
