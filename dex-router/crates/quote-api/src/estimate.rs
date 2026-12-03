@@ -359,6 +359,7 @@ fn calculate_inner(
                 "requiredSellAmount": allocation.required_input, "grossBuyAmount": allocation.gross_output(),
                 "minBuyAmount": allocation.target_output,
                 "outputSurplus": Amount(&allocation.gross_output().0 - &allocation.target_output.0),
+                "intermediateSurplus": allocation.intermediate_surplus()?,
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,

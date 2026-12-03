@@ -45,6 +45,17 @@ impl ExactOutAllocation {
             .as_ref()
             .unwrap_or(&self.target_output)
     }
+
+    pub fn intermediate_surplus(&self) -> Result<BTreeMap<&str, Amount>> {
+        let mut total = BTreeMap::new();
+        for route in &self.routes {
+            for (token, amount) in &route.intermediate_surplus {
+                let entry = total.entry(token.as_str()).or_insert_with(Amount::zero);
+                *entry = Amount::checked(&entry.0 + &amount.0)?;
+            }
+        }
+        Ok(total)
+    }
 }
 #[derive(Clone, Debug)]
 pub struct ExactOutOptimization {

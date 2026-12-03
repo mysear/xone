@@ -562,6 +562,7 @@ impl Api {
             "configRelease": self.config.release, "buyAmount": plan.allocation.target_output,
             "grossBuyAmount": plan.allocation.gross_output(), "minBuyAmount": plan.min_buy_amount,
             "outputSurplus": Amount(&plan.allocation.gross_output().0 - &plan.allocation.target_output.0),
+            "intermediateSurplus": plan.allocation.intermediate_surplus()?,
             "requiredSellAmount": plan.allocation.required_input, "consumedIn": plan.allocation.required_input,
             "inputBudget": plan.allocation.input_budget, "maxSellAmount": plan.max_sell_amount,
             "unusedInputBudget": plan.allocation.unused_input_budget, "refund": "0",

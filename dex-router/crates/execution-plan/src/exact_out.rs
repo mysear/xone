@@ -419,6 +419,20 @@ pub fn build(
             xone_domain::raydium::validate_pubkey(&route.edges[0].pool_id)?;
         }
         targeted += &route.output_target().0;
+        for (token, surplus) in &route.intermediate_surplus {
+            let Some(index) = route.tokens.iter().position(|intermediate| intermediate == token)
+            else {
+                return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
+            };
+            if index == 0
+                || index >= route.edges.len()
+                || surplus == &Amount::zero()
+                || route.edges[index - 1].protocol != xone_domain::lfj::PROFILE
+            {
+                return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
+            }
+            Amount::checked(&route.amounts[index].0 + &surplus.0)?;
+        }
         for amount in &route.amounts {
             Amount::checked(amount.0.clone())?;
         }

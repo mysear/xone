@@ -6,7 +6,7 @@ impl Api {
         // The economic hash binds routing, allocation and simulation limits.
         // The request deadline is in API configuration and is bound here.
         hash(&json!({
-            "version": "quote-search-policy/4",
+            "version": "quote-search-policy/5",
             "economicPolicyHash": self.config.economic_hash,
             "quoteTimeoutMs": self.config.config.api.quote_timeout_ms,
             "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

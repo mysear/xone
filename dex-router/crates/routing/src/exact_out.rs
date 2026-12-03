@@ -649,6 +649,16 @@ fn replay_exact_out(
         )
     };
     let solana = chain.is_some_and(|key| key.starts_with("solana:"));
+    let hop_funds = |index| {
+        funds.map(|funds| Funds {
+            sender: funds.sender,
+            recipient: if index + 1 == edges.len() {
+                funds.recipient
+            } else {
+                funds.sender
+            },
+        })
+    };
     let mut i = edges.len();
     while i > 0 {
         i -= 1;
@@ -659,7 +669,7 @@ fn replay_exact_out(
             i -= 1;
         } else {
             let p = &pools[&edges[i].pool_id];
-            amounts[i] = quote_edge(p, &edges[i], &amounts[i + 1], funds)?.amount_in;
+            amounts[i] = quote_edge(p, &edges[i], &amounts[i + 1], hop_funds(i))?.amount_in;
         }
         if solana && amounts[i].0.bits() > 64 {
             return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
@@ -675,14 +685,7 @@ fn replay_exact_out(
         let p = candidate
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
-        let hop_funds = funds.map(|funds| Funds {
-            sender: funds.sender,
-            recipient: if i + 1 == edges.len() {
-                funds.recipient
-            } else {
-                funds.sender
-            },
-        });
+        let hop_funds = hop_funds(i);
         let q = if let Some(second) = native_second.take() {
             second
         } else if edge.orca_two_hop {
