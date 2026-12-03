@@ -41,7 +41,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 		if err != nil {
 			return err
 		}
-		swaps, err := decodeSwapFacts(ref, receipts, a.Chain.Pools, version)
+		swaps, err := decodeSwapFactsContext(ctx, ref, receipts, a.Chain.Pools, version)
 		if err != nil {
 			return err
 		}

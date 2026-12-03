@@ -154,7 +154,7 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if verifiedRef != ref {
 		return empty, nil, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
 	}
-	facts, err := decodeSwapFacts(ref, coverage.CanonicalReceipts, chain.Pools, version)
+	facts, err := decodeSwapFactsContext(ctx, ref, coverage.CanonicalReceipts, chain.Pools, version)
 	if err != nil {
 		return empty, nil, err
 	}

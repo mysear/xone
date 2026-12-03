@@ -48,7 +48,7 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 		return empty, nil, e
 	}
 	version := HistorySwapDecoderVersion(a.Chain)
-	facts, e := decodeSwapFacts(ref, receipts, a.Chain.Pools, version)
+	facts, e := decodeSwapFactsContext(ctx, ref, receipts, a.Chain.Pools, version)
 	if e != nil {
 		return empty, nil, e
 	}

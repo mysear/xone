@@ -2,6 +2,7 @@ package evm
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"math/big"
@@ -272,8 +273,15 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 }
 
 func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
+	return decodeSwapFactsContext(context.Background(), block, receipts, pools, version)
+}
+
+func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
 	scope := map[string]config.PoolConfig{}
 	for _, p := range pools {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if swapFactPool(block.ChainKey, p, version) {
 			scope[strings.ToLower(p.ID)] = p
 		}
@@ -281,6 +289,9 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 	facts := []domain.SwapFact{}
 	for _, receipt := range receipts {
 		for _, log := range receipt.Logs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			p, ok := scope[strings.ToLower(log.Address)]
 			if !ok {
 				continue
@@ -327,6 +338,9 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 		}
 	}
 	sort.Slice(facts, func(i, j int) bool { return facts[i].LogIndex < facts[j].LogIndex })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return facts, nil
 }
 
