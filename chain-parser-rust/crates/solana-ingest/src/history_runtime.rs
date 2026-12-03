@@ -2886,7 +2886,7 @@ impl HistoryRuntime {
         // can retry after an archive reclaim within this same turn.
         let mut slot_stop = stop.clone();
         let mut slot_changes = changes.clone();
-        let _slots = tokio::select! {
+        let mut slots = tokio::select! {
             biased;
             _ = slot_stop.changed() => return Ok(false),
             _ = slot_changes.changed() => return Ok(false),
@@ -2902,6 +2902,11 @@ impl HistoryRuntime {
         })
         .await
         .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
+        // The queue can admit fewer pages than requested under its local
+        // quotas. Return unused capacity before reading the admitted pages.
+        let unused = usize::from(parallel_pages) - claims.len();
+        drop(slots.split(unused));
+        let _slots = slots;
         let Some(first) = claims.first() else {
             return Ok(false);
         };
