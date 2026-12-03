@@ -109,6 +109,16 @@ pub(crate) fn sparse_array_ids<'a>(p: &PoolConfig, ids: &'a [String]) -> &'a [St
     }
 }
 
+pub(crate) fn has_adaptive_oracle(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        "orca-whirlpools-adaptive"
+            | "orca-whirlpools-adaptive-rewards"
+            | "orca-whirlpools-adaptive-dynamic"
+            | orca_token_2022::PROFILE
+    )
+}
+
 pub(crate) fn supports_profile(protocol: &str) -> bool {
     matches!(
         protocol,
@@ -410,8 +420,7 @@ pub fn decode_orca_whirlpool(
         p.protocol.as_str(),
         "orca-whirlpools-adaptive-dynamic" | orca_token_2022::PROFILE
     );
-    let adaptive_profile =
-        p.protocol == "orca-whirlpools-adaptive" || adaptive_rewards || adaptive_dynamic;
+    let adaptive_profile = has_adaptive_oracle(&p.protocol);
     let adaptive = if adaptive_profile {
         Some(decode_initialized_oracle(oa, &p.id)?)
     } else {

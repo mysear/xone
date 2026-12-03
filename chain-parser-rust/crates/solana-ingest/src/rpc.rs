@@ -757,13 +757,7 @@ impl BaselineReader<'_> {
                 | "orca-whirlpools-adaptive-rewards"
                 | "orca-whirlpools-adaptive-dynamic"
                 | xone_domain::orca_token_2022::PROFILE => {
-                    if matches!(
-                        p.protocol.as_str(),
-                        "orca-whirlpools-adaptive"
-                            | "orca-whirlpools-adaptive-rewards"
-                            | "orca-whirlpools-adaptive-dynamic"
-                            | xone_domain::orca_token_2022::PROFILE
-                    ) {
+                    if crate::orca::has_adaptive_oracle(&p.protocol) {
                         adaptive_oracles.insert(crate::orca::oracle_address(p)?);
                     }
                     let required = crate::orca::required_accounts(p)?;
@@ -1434,7 +1428,7 @@ fn decode_bank_scope(
             | "orca-whirlpools-adaptive-dynamic"
             | xone_domain::orca_token_2022::PROFILE => {
                 let oracle = crate::orca::oracle_address(p)?;
-                let adaptive = p.protocol.contains("adaptive");
+                let adaptive = crate::orca::has_adaptive_oracle(&p.protocol);
                 let required = crate::orca::required_accounts(p)?;
                 let sparse = crate::orca::sparse_array_ids(p, &required);
                 let a = required
@@ -1443,8 +1437,9 @@ fn decode_bank_scope(
                         let v = &values[k];
                         let sparse_array = sparse.contains(k);
                         // Keep the tombstone in the proven bank. Decode its
-                        // absent account semantics only for a sparse tick PDA.
-                        let v = if sparse_array && v["lamports"].as_u64() == Some(0) {
+                        // absent account semantics only for optional accounts.
+                        let optional = sparse_array || (!adaptive && k == &oracle);
+                        let v = if optional && v["lamports"].as_u64() == Some(0) {
                             &Value::Null
                         } else {
                             v
