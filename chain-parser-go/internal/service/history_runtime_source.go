@@ -161,9 +161,9 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 	runtime.updateScope = historyScopeUpdater(queue, source, chain)
 	runtime.afterCommit = func(group string) {
 		source.mu.Lock()
-		if !source.identityVerified {
-			source.identityVerified = true
+		if source.identityPending {
 			source.identityReceipt = group
+			source.identityPending = false
 		}
 		source.mu.Unlock()
 	}
@@ -191,7 +191,7 @@ type historyPublicSource struct {
 	adapter             evm.Adapter
 	recorder            *rawRecorder
 	maxBytes, remaining int
-	identityVerified    bool
+	identityPending     bool // a refresh can only be reused once its raw group is committed
 	seen                map[historyRawReadKey]ingest.RawRef
 }
 
@@ -266,7 +266,7 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	h.recorder.mu.Unlock()
 	h.mu.RLock()
 	adapter := h.adapter
-	verified := h.identityVerified
+	pending := h.identityPending
 	identityReceipt := h.identityReceipt
 	h.mu.RUnlock()
 	var batch domain.FactBatch
@@ -276,14 +276,24 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 			return batch, nil, reducer.ErrHistoryDataset
 		}
 	}
-	// Verify every fixed endpoint before this independent source is first used.
-	// RPC URLs/chain/genesis cannot change through UpdateScope; rebuilding creates
-	// a fresh client and repeats verification. Quarantined endpoints stay fenced.
-	var err error
-	if !verified {
-		err = adapter.Client.VerifyEVM(ctx, adapter.Chain.Key, adapter.Chain.Genesis)
-	} else if evidence, ok := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); ok && identityReceipt != "" {
+	// Keep prior identity evidence as a parent when refreshing. A local rate
+	// limit can preserve eligibility from that earlier verified group.
+	if evidence, ok := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); ok && identityReceipt != "" {
 		evidence.Parents = []string{identityReceipt}
+	}
+	refresh := pending || identityReceipt == ""
+	for _, provider := range adapter.Client.Providers() {
+		if provider.Quarantined && provider.LastClass != rpc.IdentityMismatch {
+			refresh = true
+			break
+		}
+	}
+	var err error
+	if refresh {
+		h.mu.Lock()
+		h.identityPending = true
+		h.mu.Unlock()
+		err = adapter.Client.VerifyEVM(ctx, adapter.Chain.Key, adapter.Chain.Genesis)
 	}
 	var candidates []ingest.FactoryCandidate
 	if err == nil {

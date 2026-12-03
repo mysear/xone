@@ -462,6 +462,9 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 			s.verifiedChain, s.verifiedGenesis = chain, genesis
 		}
 		s.obs.Quarantined = quarantined
+		if quarantined && class == BudgetExceeded {
+			s.obs.LastClass = BudgetExceeded
+		}
 		if class == IdentityMismatch {
 			s.obs.LastClass = IdentityMismatch
 			s.obs.Failures++
