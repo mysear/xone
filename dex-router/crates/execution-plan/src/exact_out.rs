@@ -198,6 +198,7 @@ pub fn build(
                                 | xone_domain::pump_amm::PROFILE
                                 | xone_domain::pump_amm::BOOST_PROFILE
                                 | xone_domain::raydium::PROFILE
+                                | xone_domain::raydium::LEGACY_PROFILE
                                 | "raydium-clmm-static"
                                 | "raydium-clmm-rewards"
                                 | "raydium-clmm-token-fee"
@@ -238,6 +239,7 @@ pub fn build(
                                     | xone_domain::pump_amm::PROFILE
                                     | xone_domain::pump_amm::BOOST_PROFILE
                                     | xone_domain::raydium::PROFILE
+                                    | xone_domain::raydium::LEGACY_PROFILE
                                     | "raydium-clmm-static"
                                     | "raydium-clmm-rewards"
                                     | "raydium-clmm-token-fee"
@@ -253,7 +255,7 @@ pub fn build(
                             != (xone_domain::meteora::supports_profile(&edge.protocol)
                                 || xone_domain::pump::supports_curve_profile(&edge.protocol)
                                 || xone_domain::pump_amm::supports_profile(&edge.protocol)
-                                || edge.protocol == xone_domain::raydium::PROFILE
+                                || xone_domain::raydium::adapter(&edge.protocol).is_some()
                                 || xone_domain::orca::supports_swap_profile(&edge.protocol)
                                 || rayclmm_profile(&edge.protocol)))
                         || (if edge.protocol == "balancer-v2-weighted-multi"
@@ -392,7 +394,7 @@ pub fn build(
                     || route
                         .tokens
                         .contains(&xone_domain::pump::NATIVE_SOL.to_owned())
-            } else if route.edges[0].protocol == xone_domain::raydium::PROFILE {
+            } else if xone_domain::raydium::adapter(&route.edges[0].protocol).is_some() {
                 route.factory != xone_domain::raydium::PROGRAM_ID
                     || route
                         .tokens

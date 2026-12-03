@@ -228,7 +228,7 @@ func (p Pool) Validate() error {
 	if p.OrcaWhirlpool != nil {
 		return errors.New("ORCA_PROTOCOL_MISMATCH")
 	}
-	if p.Protocol == "raydium-cpmm-creator" {
+	if p.Protocol == "raydium-cpmm-creator" || p.Protocol == "raydium-cpmm-legacy" {
 		if p.RaydiumCPMM == nil {
 			return errors.New("RAYDIUM_STATE_REQUIRED")
 		}

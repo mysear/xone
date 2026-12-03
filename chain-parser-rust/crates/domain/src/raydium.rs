@@ -2,6 +2,16 @@ use crate::{err, wire, Amount, Pool, Result};
 use serde::{Deserialize, Serialize};
 pub const PROFILE: &str = "raydium-cpmm-creator";
 pub const ADAPTER: &str = "raydium-cpmm/f4b9b263-spl-1";
+pub const LEGACY_PROFILE: &str = "raydium-cpmm-legacy";
+pub const LEGACY_ADAPTER: &str = "raydium-cpmm/e1b98ac0-spl-1";
+
+pub fn adapter(protocol: &str) -> Option<&'static str> {
+    match protocol {
+        PROFILE => Some(ADAPTER),
+        LEGACY_PROFILE => Some(LEGACY_ADAPTER),
+        _ => None,
+    }
+}
 pub const PROGRAM_ID: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 pub const PROGRAM_DATA: &str = "DMawCQzbgNTmbzaESc7o6pvL1KAeetY8zA7jNpzntHhU";
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -123,8 +133,7 @@ impl RaydiumCPMMState {
         self.validate_wire()?;
         if !p.chain_key.starts_with("solana:")
             || crate::validate_chain(&p.chain_key).is_err()
-            || p.protocol != "raydium-cpmm-creator"
-            || p.adapter_version != "raydium-cpmm/f4b9b263-spl-1"
+            || adapter(&p.protocol) != Some(p.adapter_version.as_str())
             || p.token_behavior != "standard"
             || p.fee_denominator != 1000000
             || p.fee_numerator >= 1000000
@@ -134,6 +143,16 @@ impl RaydiumCPMMState {
             || p.singleton_cl.is_some()
         {
             return Err(err("RAYDIUM_POOL_IDENTITY"));
+        }
+        if p.protocol == LEGACY_PROFILE
+            && (self.creator_fee_enabled
+                || self.creator_fee_on != 0
+                || self.creator_fee_rate != 0
+                || self.creator_fee_share_rate != 0
+                || self.creator_fees0 != 0
+                || self.creator_fees1 != 0)
+        {
+            return Err(err("RAYDIUM_LEGACY_CREATOR_FIELDS"));
         }
         let mut seen = std::collections::BTreeSet::new();
         for key in [

@@ -27,6 +27,7 @@ pub const NAMES: &[&str] = &[
     "orca-whirlpools-rewards",
     "orca-whirlpools-static",
     "raydium-cpmm-creator",
+    crate::raydium::LEGACY_PROFILE,
     "pancake-infinity-bin",
     "uniswap-v4-advanced",
     "pancake-infinity-cl-advanced",
@@ -201,6 +202,14 @@ pub fn protocol(name: &str) -> Option<Profile> {
         "raydium-cpmm-creator" => (
             "raydium",
             "raydium-cpmm/f4b9b263-spl-1",
+            0,
+            1000000,
+            0,
+            true,
+        ),
+        crate::raydium::LEGACY_PROFILE => (
+            "raydium",
+            crate::raydium::LEGACY_ADAPTER,
             0,
             1000000,
             0,

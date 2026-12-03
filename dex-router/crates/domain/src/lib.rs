@@ -433,7 +433,7 @@ impl Pool {
         if self.orca_whirlpool.is_some() {
             return Err(err("ORCA_PROTOCOL_MISMATCH"));
         }
-        if self.protocol == "raydium-cpmm-creator" {
+        if raydium::adapter(&self.protocol).is_some() {
             return self
                 .raydium_cpmm
                 .as_ref()

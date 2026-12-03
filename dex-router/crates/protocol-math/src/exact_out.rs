@@ -47,6 +47,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
             | "sushiswap-v2"
             | "pancake-v2"
             | xone_domain::raydium::PROFILE
+            | xone_domain::raydium::LEGACY_PROFILE
             | xone_domain::pancake_bsc_lm::PROFILE
             | xone_domain::pancake_lm::PROFILE
             | xone_domain::slipstream_context::PROFILE
@@ -277,7 +278,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
             next_pool: q.next_pool,
         });
     }
-    if pool.protocol == xone_domain::raydium::PROFILE {
+    if xone_domain::raydium::adapter(&pool.protocol).is_some() {
         return crate::raydium::quote_exact_out(pool, output, zero);
     }
     if xone_domain::pump_amm::supports_profile(&pool.protocol) {

@@ -51,6 +51,8 @@ func Protocol(name string) (ProtocolProfile, bool) {
 		return ProtocolProfile{Family: "orca", AdapterVersion: "orca-whirlpools/cc683ec9-spl-static-1", FeeDenominator: 1000000, RequireIdentity: true}, true
 	case "raydium-cpmm-creator":
 		return ProtocolProfile{Family: "raydium", AdapterVersion: "raydium-cpmm/f4b9b263-spl-1", FeeDenominator: 1000000, RequireIdentity: true}, true
+	case "raydium-cpmm-legacy":
+		return ProtocolProfile{Family: "raydium", AdapterVersion: "raydium-cpmm/e1b98ac0-spl-1", FeeDenominator: 1000000, RequireIdentity: true}, true
 	case "uniswap-v4-advanced":
 		return ProtocolProfile{Family: "singleton-advanced", AdapterVersion: "uniswap-v4/core-advanced-1", FeeDenominator: 1000000, RequireIdentity: true}, true
 	case "pancake-infinity-cl-advanced":

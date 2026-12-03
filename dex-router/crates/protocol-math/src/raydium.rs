@@ -1,4 +1,4 @@
-//! Raydium CP-Swap f4b9b263 creator fee layout, standard SPL Token ExactIn/ExactOut.
+//! Raydium CP-Swap e1b98ac0 and f4b9b263, standard SPL Token ExactIn/ExactOut.
 //! Raw SPL balances and accrued fees, rather than the curve's temporary balances,
 //! define the next trade's net reserves. Token2022 and SBF execution are excluded.
 use crate::Swap;
@@ -32,7 +32,7 @@ fn add(a: u64, b: u64) -> Result<u64> {
 }
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<Swap> {
     pool.validate()?;
-    if pool.protocol != "raydium-cpmm-creator" {
+    if xone_domain::raydium::adapter(&pool.protocol).is_none() {
         return Err(err("PROTOCOL_UNSUPPORTED"));
     }
     let s = pool
@@ -197,7 +197,7 @@ fn settle(pool: &Pool, zero: bool, values: Settlement) -> Result<Swap> {
 // apply on either side; its integer split differs from reusing an ExactIn quote.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<crate::ExactOutSwap> {
     pool.validate()?;
-    if pool.protocol != "raydium-cpmm-creator" {
+    if xone_domain::raydium::adapter(&pool.protocol).is_none() {
         return Err(err("PROTOCOL_UNSUPPORTED"));
     }
     let out = u64_value(output)?;

@@ -132,7 +132,7 @@ pub(crate) fn owned_data<'a>(
 }
 
 pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
-    if p.protocol != "raydium-cpmm-creator"
+    if xone_domain::raydium::adapter(&p.protocol).is_none()
         || p.program_id != CPMM_PROGRAM
         || p.accounts.len() != 6
         || p.accounts[0] != p.id
@@ -232,6 +232,12 @@ pub fn decode_raydium_cpmm(
     let bank_epoch = u64_at(clock, 16);
     let state = owned_data(accounts, &p.accounts[0], CPMM_PROGRAM, 637)?;
     let cfg = owned_data(accounts, &p.accounts[3], CPMM_PROGRAM, 236)?;
+    if p.protocol == xone_domain::raydium::LEGACY_PROFILE
+        && (state[389..].iter().any(|byte| *byte != 0)
+            || cfg[108..].iter().any(|byte| *byte != 0))
+    {
+        return Err(err("RAYDIUM_LEGACY_CREATOR_FIELDS"));
+    }
     if state[..8] != [247, 237, 227, 245, 215, 195, 222, 70]
         || cfg[..8] != [218, 244, 33, 104, 203, 203, 43, 111]
         || state[389] > 2
@@ -386,14 +392,16 @@ pub fn decode_raydium_cpmm(
         raydium_cpmm: Some(s),
         chain_key: ch.key.clone(),
         pool_id: p.id.clone(),
-        protocol: "raydium-cpmm-creator".into(),
+        protocol: p.protocol.clone(),
         token0: p.token0.clone(),
         token1: p.token1.clone(),
         reserve0: Amount::checked(reserve0.into())?,
         reserve1: Amount::checked(reserve1.into())?,
         fee_numerator: trade_fee,
         fee_denominator: M,
-        adapter_version: "raydium-cpmm/f4b9b263-spl-1".into(),
+        adapter_version: xone_domain::raydium::adapter(&p.protocol)
+            .ok_or_else(|| err("PROGRAM_VERSION_UNSUPPORTED"))?
+            .into(),
         token_behavior: "standard".into(),
     };
     pool.validate()?;

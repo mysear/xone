@@ -320,7 +320,7 @@ fn check_confirmation(ch: &Chain) -> Result<()> {
     if ch
         .pools
         .iter()
-        .any(|p| p.protocol == "raydium-cpmm-creator")
+        .any(|p| xone_domain::raydium::adapter(&p.protocol).is_some())
         && ch.confirmation_tag != "finalized"
     {
         return Err(err("RAYDIUM_REQUIRES_FINALIZED"));
@@ -768,7 +768,7 @@ impl BaselineReader<'_> {
                     orca_ids.extend(crate::orca::required_accounts(p)?);
                     orca_oracles.insert(crate::orca::oracle_address(p)?);
                 }
-                "raydium-cpmm-creator" => {
+                xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
                     creator_ids.extend(crate::raydium::required_accounts(p)?);
                 }
                 "raydium-cpmm"
@@ -968,7 +968,7 @@ impl BaselineReader<'_> {
                     crate::pump::decode(ch, p, &pump_accounts, slot)?
                 } else if xone_domain::meteora::supports_profile(&p.protocol) {
                     crate::meteora::decode(ch, p, &meteora_accounts, slot)?
-                } else if p.protocol == "raydium-cpmm-creator" {
+                } else if xone_domain::raydium::adapter(&p.protocol).is_some() {
                     crate::raydium::decode_raydium_cpmm(ch, p, &creator_accounts, slot)?
                 } else {
                     decode_cpmm_at(ch, p, &accounts, timestamp / 1000)?
@@ -1297,9 +1297,9 @@ pub fn required_scope(ch: &Chain) -> Result<BTreeSet<String>> {
                     ids.insert(EXECUTION_MEMO_PROGRAM.into());
                 }
             }
-            "raydium-cpmm-creator" => {
+            xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
                 ids.extend(crate::raydium::required_accounts(p)?);
-                if ch.solana_capture_execution_accounts {
+                if ch.solana_capture_execution_accounts && p.protocol == xone_domain::raydium::PROFILE {
                     use crate::raydium::{pda, pubkey};
                     ids.insert(pda(&[b"observation", &pubkey(&p.id)?], &pubkey(CPMM_PROGRAM)?)?.0);
                 }
@@ -1405,7 +1405,7 @@ fn decode_bank_scope(
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 crate::raydium_clmm::decode_raydium_clmm(ch, p, &a, bank.bank.slot)?
             }
-            "raydium-cpmm-creator" => {
+            xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
                 let a = crate::raydium::required_accounts(p)?
                     .into_iter()
                     .map(|k| {

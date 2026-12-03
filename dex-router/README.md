@@ -34,6 +34,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 当报价采用费用排序且找到可计价单路径时，`quality.costRanking.optimizer.best_single_route.selected_improvement_token_units` 给出选中方案相对于该费用基线的改善量。ExactIn 使用买入币最小单位，ExactOut 使用卖出币最小单位。
 
+`raydium-cpmm-legacy` 的报价适配器以 CP-Swap `e1b98ac0` 源码为基准，适用于经典 SPL Token。配置需提供旧部署的 ProgramData、部署 slot 和程序字节摘要。解析器要求创建者费用字段为空，使用同一 finalized Bank 的金库余额、费率和已计提费用。该 profile 提供 ExactIn 和单池 ExactOut 报价。旧 `raydium-cpmm/archive-v1` 数据应按其原有布局读取。
+
 新报价计算中若恰遇正常快照前进，Router 可在原请求期限内用新视图完整重算一次。重算需要相同的链、解析权威、writer epoch、canonical epoch、池范围和适配器版本，并核对区块和日志水位前进。相邻区块还须核对父哈希。回滚、下线及权威切换沿用原拒绝语义。`/metrics` 的 `xone_quote_refresh_retries_total` 统计触发的重算次数。
 
 VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}/build在先校验有效期/重组后拒绝缺少独立仿真的计划。GET /internal/quotes/{id}/evidence可查看计划与版本证据。不能将该接口用于真实资金可执行报价。

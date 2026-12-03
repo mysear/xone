@@ -446,9 +446,9 @@ fn replay_exact_out(
     let mixed_solana_estimate = funds.is_none()
         && chain.is_some_and(|key| key.starts_with("solana:"))
         && matches!(edges, [first, last] if
-            (first.protocol == xone_domain::raydium::PROFILE
+            (xone_domain::raydium::adapter(&first.protocol).is_some()
                 && solana_concentrated(&last.protocol))
-            || (last.protocol == xone_domain::raydium::PROFILE
+            || (xone_domain::raydium::adapter(&last.protocol).is_some()
                 && solana_concentrated(&first.protocol)));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
@@ -507,7 +507,7 @@ fn replay_exact_out(
                     | xone_domain::pump_amm::PROFILE
                     | xone_domain::pump_amm::BOOST_PROFILE
             )
-            || pool.protocol == xone_domain::raydium::PROFILE
+            || xone_domain::raydium::adapter(&pool.protocol).is_some()
                 && !mixed_solana_estimate
                 && !atomic_solana
             || pool.protocol == xone_domain::slipstream_context::PROFILE && !aerodrome_estimate
@@ -535,7 +535,7 @@ fn replay_exact_out(
                 "EXACT_OUT_SLIPSTREAM_SINGLE_POOL_ONLY"
             } else if xone_domain::pump::supports_curve_profile(&pool.protocol) {
                 "EXACT_OUT_PUMP_SINGLE_POOL_ONLY"
-            } else if pool.protocol == xone_domain::raydium::PROFILE {
+            } else if xone_domain::raydium::adapter(&pool.protocol).is_some() {
                 "EXACT_OUT_RAYDIUM_SINGLE_POOL_ONLY"
             } else if xone_domain::meteora::supports_profile(&pool.protocol) {
                 "EXACT_OUT_METEORA_SINGLE_POOL_ONLY"

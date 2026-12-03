@@ -99,8 +99,13 @@ func (s RaydiumCPMMState) Validate(p Pool) error {
 	if e := s.validateWire(); e != nil {
 		return e
 	}
-	if !strings.HasPrefix(p.ChainKey, "solana:") || ValidateChain(p.ChainKey) != nil || p.Protocol != "raydium-cpmm-creator" || p.AdapterVersion != "raydium-cpmm/f4b9b263-spl-1" || p.TokenBehavior != "standard" || p.FeeDenominator != 1000000 || p.FeeNumerator >= 1000000 || p.V2 != nil || p.V3 != nil || p.Stable != nil || p.SingletonCL != nil {
+	profile, known := Protocol(p.Protocol)
+	if !strings.HasPrefix(p.ChainKey, "solana:") || ValidateChain(p.ChainKey) != nil || !known || profile.Family != "raydium" || p.AdapterVersion != profile.AdapterVersion || p.TokenBehavior != "standard" || p.FeeDenominator != 1000000 || p.FeeNumerator >= 1000000 || p.V2 != nil || p.V3 != nil || p.Stable != nil || p.SingletonCL != nil {
 		return errors.New("RAYDIUM_POOL_IDENTITY")
+	}
+	if p.Protocol == "raydium-cpmm-legacy" && (s.CreatorFeeEnabled || s.CreatorFeeOn != 0 || s.CreatorFeeRate != 0 ||
+		s.CreatorFeeShareRate != 0 || s.CreatorFees0 != 0 || s.CreatorFees1 != 0) {
+		return errors.New("RAYDIUM_LEGACY_CREATOR_FIELDS")
 	}
 	seen := map[string]bool{}
 	for _, key := range []string{p.PoolID, p.Token0, p.Token1, s.ProgramID, s.Programdata, s.Authority, s.AmmConfig, s.Vault0, s.Vault1, RaydiumTokenProgram, SolanaClock} {
