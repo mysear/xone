@@ -74,6 +74,7 @@ pub(super) struct QuoteBounds {
     graph: Option<GraphBoundEvaluation>,
     stopped_at_bound: bool,
     off_grid_evaluations: usize,
+    off_grid_pending: usize,
     selected_outside_grid: bool,
 }
 
@@ -81,6 +82,7 @@ pub(super) struct AllocationBounds {
     pub(super) deadline_hit: bool,
     pub(super) attained: Option<Bound>,
     pub(super) off_grid_evaluations: usize,
+    pub(super) off_grid_pending: usize,
     pub(super) selected_outside_grid: bool,
 }
 
@@ -135,6 +137,9 @@ impl QuoteBounds {
         if self.stopped_at_bound {
             quality["allocationSearch"]["stoppedAtAmountBound"] = true.into();
         }
+        if self.off_grid_pending > 0 {
+            quality["allocationSearch"]["offGridPending"] = self.off_grid_pending.into();
+        }
         if self.off_grid_evaluations > 0 {
             quality["allocationSearch"]["offGridEvaluations"] = self.off_grid_evaluations.into();
             quality["allocationSearch"]["selectedOutsideGrid"] = self.selected_outside_grid.into();
@@ -170,6 +175,7 @@ pub(super) fn evaluate<'a>(
         }),
         stopped_at_bound: allocation.attained.is_some(),
         off_grid_evaluations: allocation.off_grid_evaluations,
+        off_grid_pending: allocation.off_grid_pending,
         selected_outside_grid: allocation.selected_outside_grid,
         retained: allocation.attained,
         graph: None,

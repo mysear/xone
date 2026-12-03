@@ -713,6 +713,7 @@ impl Api {
                         deadline_hit: optimized.refinement_deadline_hit,
                         attained: optimized.attained_amount_bound,
                         off_grid_evaluations: optimized.off_grid_evaluations,
+                        off_grid_pending: optimized.off_grid_pending,
                         selected_outside_grid: optimized.selected_outside_grid,
                     },
                     allocation_limits,

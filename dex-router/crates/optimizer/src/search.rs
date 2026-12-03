@@ -249,6 +249,7 @@ pub struct OptimizationResult {
     /// Proof of the retained-scope gross objective when it ended refinement.
     pub attained_amount_bound: Option<Bound>,
     pub off_grid_evaluations: usize,
+    pub off_grid_pending: usize,
     pub selected_outside_grid: bool,
 }
 
@@ -375,11 +376,11 @@ impl Solver<'_, '_, '_> {
         candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
         evaluation_limit: usize,
     ) -> Result<()> {
-        while self.evaluations < evaluation_limit {
+        while self.evaluations < evaluation_limit && !candidates.as_slice().is_empty() {
+            self.check_time()?;
             let Some(proposal) = candidates.next() else {
                 break;
             };
-            self.check_time()?;
             let routes = proposal
                 .into_iter()
                 .map(|(index, input)| {
@@ -996,6 +997,11 @@ fn optimize_inner<'a>(
     if allocation.sell_amount != *input {
         return Err(err("INPUT_CONSERVATION"));
     }
+    let off_grid_pending = if attained_amount_bound.is_none() {
+        off_grid.len()
+    } else {
+        0
+    };
     let selected_outside_grid = solver.off_grid_evaluations > 0
         && !on_grid(
             input,
@@ -1012,6 +1018,7 @@ fn optimize_inner<'a>(
         used_independent_grid,
         attained_amount_bound,
         off_grid_evaluations: solver.off_grid_evaluations,
+        off_grid_pending,
         selected_outside_grid,
     })
 }

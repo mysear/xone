@@ -70,6 +70,7 @@ pub struct ExactOutOptimization {
     /// Proof of the retained-scope required input when it ended refinement.
     pub attained_amount_bound: Option<Bound>,
     pub off_grid_evaluations: usize,
+    pub off_grid_pending: usize,
     pub selected_outside_grid: bool,
 }
 
@@ -293,21 +294,24 @@ impl Solver<'_, '_, '_> {
         evaluation_limit: usize,
     ) -> Result<()> {
         while self.evaluations < evaluation_limit {
-            let Some(candidate) = candidates.next() else {
+            let Some(candidate) = candidates.as_slice().first() else {
                 break;
             };
             let proposals = candidate
-                .into_iter()
+                .iter()
                 .map(|(index, output)| {
                     Ok(ExactOutProposal {
-                        edges: self.paths[index].edges.clone(),
-                        amount_out: Amount::checked(output)?,
+                        edges: self.paths[*index].edges.clone(),
+                        amount_out: Amount::checked(output.clone())?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let before = self.evaluations;
             let result = self.evaluate(&proposals, self.output);
-            self.off_grid_evaluations += self.evaluations - before;
+            if self.evaluations != before {
+                candidates.next();
+                self.off_grid_evaluations += 1;
+            }
             result?;
         }
         Ok(())
@@ -947,6 +951,11 @@ fn optimize_inner<'a>(
             "NO_ROUTE"
         })
     })?;
+    let off_grid_pending = if attained_amount_bound.is_none() {
+        off_grid.len()
+    } else {
+        0
+    };
     let selected_outside_grid = solver.off_grid_evaluations > 0
         && !on_grid(
             output,
@@ -966,6 +975,7 @@ fn optimize_inner<'a>(
         used_independent_grid,
         attained_amount_bound,
         off_grid_evaluations: solver.off_grid_evaluations,
+        off_grid_pending,
         selected_outside_grid,
     })
 }
