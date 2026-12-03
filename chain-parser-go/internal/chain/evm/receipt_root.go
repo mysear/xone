@@ -109,12 +109,26 @@ func VerifyReceiptRoot(ctx context.Context, block RawBlock, receipts []Receipt) 
 		}
 		previous = receipt.CumulativeGasUsed
 	}
+	if err := validateBlockReceiptGas(block.GasUsed, previous); err != nil {
+		return err
+	}
 	root := types.DeriveSha(ordered, trie.NewStackTrie(nil))
 	if ctx.Err() != nil {
 		return errors.New("RPC_DEADLINE")
 	}
 	if root != common.HexToHash(block.ReceiptsRoot) {
 		return errors.New("RECEIPT_ROOT_MISMATCH")
+	}
+	return nil
+}
+
+func validateBlockReceiptGas(headerGas string, cumulative uint64) error {
+	if headerGas == "" {
+		return nil
+	}
+	gas, err := canonicalIndex(headerGas)
+	if err != nil || gas != cumulative {
+		return errors.New("RECEIPT_BLOCK_GAS_USED_MISMATCH")
 	}
 	return nil
 }

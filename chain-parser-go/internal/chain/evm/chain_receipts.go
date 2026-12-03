@@ -177,6 +177,9 @@ func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile,
 		}
 		encoded[i] = payload
 	}
+	if err := validateBlockReceiptGas(block.GasUsed, previous); err != nil {
+		return nil, err
+	}
 	return encoded, nil
 }
 
