@@ -39,6 +39,8 @@ def v2_input(target, reserve_in, reserve_out, fee, denominator, strict):
     left, right = 1, MAX_RESERVE - reserve_in
     threshold = reserve_in * denominator * target
     multiplier = (denominator - fee) * (reserve_out - target)
+    if right * multiplier < threshold or (strict and right * multiplier == threshold):
+        return None
     while left <= right:
         middle = (left + right) // 2
         delta = middle * multiplier - threshold
@@ -122,16 +124,20 @@ def prove(request, sample, snapshot):
                          denominator, pool["protocol"] == "pancake-v2")
     require(request["kind"] in ("EXACT_IN", "EXACT_OUT"), "unknown quote mode")
     exact_out = request["kind"] == "EXACT_OUT"
-    total = integer(atoms(request["buyAmount" if exact_out else "sellAmount"]), 1, 32)
+    total = atoms(request["buyAmount" if exact_out else "sellAmount"])
     max_input = atoms(request["maxSellAmount"]) if exact_out else None
     splits = integer(retained["maxSplits"], 1, len(paths))
+    require(total > 0 and (splits == 1 or total <= 32), "oracle multi-route atomic amount limit exceeded")
     best = None
+    best_allocation = ()
     evaluations = 0
 
-    def search(remaining, available, slots, reserves, objective):
-        nonlocal best, evaluations
+    def search(remaining, available, slots, reserves, objective, allocation):
+        nonlocal best, best_allocation, evaluations
         if remaining == 0:
-            best = objective if best is None else (min(best, objective) if exact_out else max(best, objective))
+            if best is None or (objective < best if exact_out else objective > best):
+                best = objective
+                best_allocation = allocation
             return
         if slots == 0:
             return
@@ -148,13 +154,16 @@ def prove(request, sample, snapshot):
                 value, next_reserves = result
                 candidate = objective + value
                 if max_input is None or candidate <= max_input:
-                    search(remaining - amount, next_paths, slots - 1, next_reserves, candidate)
+                    search(remaining - amount, next_paths, slots - 1, next_reserves, candidate,
+                           (*allocation, (index, amount)))
 
-    search(total, tuple(range(len(paths))), splits, state, 0)
+    search(total, tuple(range(len(paths))), splits, state, 0, ())
     require(best is not None, "no complete allocation in the pinned V2 oracle scope")
     return {"basis": "raw", "bestAtoms": str(best), "requestSha256": digest(request),
             "snapshotRef": snapshot["reference"], "scopeSha256": sample["scopeSha256"],
-            "snapshotSha256": digest(snapshot), "retainedPaths": paths, "evaluations": evaluations}
+            "snapshotSha256": digest(snapshot), "retainedPaths": paths, "evaluations": evaluations,
+            "bestAllocation": [{"pathIndex": index, "allocatedAtoms": str(amount)}
+                               for index, amount in best_allocation]}
 
 
 def main():
