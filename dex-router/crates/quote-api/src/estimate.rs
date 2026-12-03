@@ -207,13 +207,8 @@ fn calculate_inner(
         budget: Some((cancelled, deadline)),
         funds,
     };
-    let graph_search = |truncated: bool| {
-        objective_bounds::BoundSearch::new(
-            budget,
-            cancelled,
-            super::state_policy::optional_evidence_cutoff(deadline),
-            truncated,
-        )
+    let graph_search = |cutoff, truncated| {
+        objective_bounds::BoundSearch::new(budget, cancelled, cutoff, truncated)
     };
     let endpoints = (request.sell_token.as_str(), request.buy_token.as_str());
     let (mut response, objective_bounds, single_route_baseline) = match request.amounts {
@@ -241,6 +236,7 @@ fn calculate_inner(
             )
             .map_err(|error| super::allocation_search_error(error, candidates.budget_exhausted))?;
             let allocation = result.allocation;
+            let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let bounds = objective_bounds::evaluate(
                 view,
                 endpoints,
@@ -252,7 +248,7 @@ fn calculate_inner(
                     input: &sell,
                     selected_output: &allocation.gross_buy_amount,
                 },
-                graph_search(candidates.budget_exhausted),
+                graph_search(evidence_cutoff, candidates.budget_exhausted),
                 objective_bounds::AllocationBounds {
                     single_route_evaluations: result.single_route_evaluations,
                     deadline_hit: result.refinement_deadline_hit,
@@ -263,6 +259,7 @@ fn calculate_inner(
                 },
                 limits,
             )?;
+            let evidence_deadline_hit = Instant::now() >= evidence_cutoff;
             let bindings = view.protocol_bindings(
                 allocation
                     .routes
@@ -275,6 +272,7 @@ fn calculate_inner(
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
                         "retainedPaths": candidates.candidates.len(),
@@ -355,6 +353,7 @@ fn calculate_inner(
             )
             .map_err(|error| super::allocation_search_error(error, candidates.budget_exhausted))?;
             let allocation = result.allocation;
+            let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let bounds = objective_bounds::evaluate(
                 view,
                 endpoints,
@@ -366,7 +365,7 @@ fn calculate_inner(
                     output: &buy,
                     selected_input: &allocation.required_input,
                 },
-                graph_search(candidates.budget_exhausted),
+                graph_search(evidence_cutoff, candidates.budget_exhausted),
                 objective_bounds::AllocationBounds {
                     single_route_evaluations: result.single_route_evaluations,
                     deadline_hit: result.refinement_deadline_hit,
@@ -377,6 +376,7 @@ fn calculate_inner(
                 },
                 limits,
             )?;
+            let evidence_deadline_hit = Instant::now() >= evidence_cutoff;
             let bindings = view.protocol_bindings(
                 allocation
                     .routes
@@ -392,6 +392,7 @@ fn calculate_inner(
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
                         "retainedPaths": candidates.candidates.len(),
