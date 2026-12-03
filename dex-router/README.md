@@ -52,6 +52,10 @@ VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}
 
 ## 环境配置与调试
 
+`routing.max_pools_per_hop` 与 `routing.max_touched_ticks` 可分别设置每次路径扩展的不同物理池上限和单笔报价累计遍历步数上限，取值为正整数。省略字段时，对应上限不启用。候选搜索最多使用剩余遍历步数的一半，其余供拆单分配及重算使用。遍历计数包括 tick、bin、bitmap 扫描和失败探测。
+
+`GET /v1/quote-options` 报告配置上限。成功响应的 `quality.candidateSearch` 分别标记每跳池数截断和候选遍历截断，`quality.traversalBudget` 报告累计消耗。搜索截断后仍无法完成分配时，接口会返回预算错误。
+
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
 开发配置通过本机 8091、8092 端口的解析器消费 evm:1 与 solana:mainnet-beta 快照。两个解析器各自连接主网公开 RPC。测试配置供本地回归使用。生产文件是部署模板：需要填写真实 RPC、Kafka、控制面及认证参数。当前生产 TLS/SASL 能力仍受既有实现范围限制，生产模板缺少部署参数时校验失败。
