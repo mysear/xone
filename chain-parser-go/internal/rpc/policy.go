@@ -128,10 +128,12 @@ type ProviderObservation struct {
 const providerLatencyWindow = 128
 
 type providerState struct {
-	mu      sync.Mutex
-	obs     ProviderObservation
-	latency [providerLatencyWindow]time.Duration
-	budget  *providerRateBudget
+	mu              sync.Mutex
+	obs             ProviderObservation
+	latency         [providerLatencyWindow]time.Duration
+	budget          *providerRateBudget
+	verifiedChain   string
+	verifiedGenesis string
 }
 
 type providerRateBudget struct {

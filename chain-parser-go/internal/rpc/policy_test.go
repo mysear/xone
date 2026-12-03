@@ -409,6 +409,49 @@ func TestForkConfirmationPreservesCancellation(t *testing.T) {
 	}
 }
 
+func TestIdentityBudgetFencesEndpointsWithoutVerifiedGenesis(t *testing.T) {
+	server := func() *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var request struct{ Method string }
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				return
+			}
+			var result any = "0x1"
+			if request.Method == "eth_getBlockByNumber" {
+				result = map[string]string{"hash": "genesis", "number": "0x0"}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	first, second := server(), server()
+	client := New([]string{first.URL, second.URL}, time.Second, 1024)
+	if err := client.SetPolicy(Policy{RequestsPerSecond: 0.001, Burst: 2}); err != nil {
+		t.Fatal(err)
+	}
+	_, sources := client.ProviderClients()
+	var chain string
+	if err := sources[1].Call(context.Background(), "eth_chainId", nil, &chain); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.VerifyEVM(context.Background(), "evm:1", "genesis"); err != nil {
+		t.Fatal(err)
+	}
+	_, eligible := client.ProviderClients()
+	if len(eligible) != 1 || eligible[0].URLs[0] != first.URL {
+		t.Fatalf("eligible providers = %d, want only the verified endpoint", len(eligible))
+	}
+	if err := client.VerifyEVM(context.Background(), "evm:1", "genesis"); Classify(err) != BudgetExceeded {
+		t.Fatalf("refresh error = %v, want local rate budget", err)
+	}
+	_, eligible = client.ProviderClients()
+	if len(eligible) != 1 || eligible[0].URLs[0] != first.URL {
+		t.Fatalf("eligible providers after refresh = %d, want the previously verified endpoint", len(eligible))
+	}
+}
+
 func TestProbeDoesNotCallIgnoredHashSelectorSupported(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

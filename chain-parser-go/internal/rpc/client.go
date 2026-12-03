@@ -447,24 +447,31 @@ func (c *Client) verifyEVM(ctx context.Context, chain, genesis string) (map[stri
 		if errors.Is(e, ErrRecordingFailed) {
 			return nil, e
 		}
-		if Classify(e) == BudgetExceeded {
-			lastIdentityError = e
-			continue
-		}
-		c.mu.Lock()
-		if c.quarantined == nil {
-			c.quarantined = map[string]bool{}
-		}
-		c.quarantined[url] = e != nil
-		c.mu.Unlock()
+		class := Classify(e)
 		s := c.state(url)
+		c.mu.Lock()
 		s.mu.Lock()
-		s.obs.Quarantined = e != nil
-		if Classify(e) == IdentityMismatch {
+		quarantined := e != nil
+		if class == BudgetExceeded && !s.obs.Quarantined &&
+			s.verifiedChain == chain && strings.EqualFold(s.verifiedGenesis, genesis) {
+			// A local throttle supplies no new identity evidence. Retain
+			// an existing match, but fence an endpoint never verified.
+			quarantined = false
+		}
+		if e == nil {
+			s.verifiedChain, s.verifiedGenesis = chain, genesis
+		}
+		s.obs.Quarantined = quarantined
+		if class == IdentityMismatch {
 			s.obs.LastClass = IdentityMismatch
 			s.obs.Failures++
 		}
 		s.mu.Unlock()
+		if c.quarantined == nil {
+			c.quarantined = map[string]bool{}
+		}
+		c.quarantined[url] = quarantined
+		c.mu.Unlock()
 		if e != nil {
 			lastIdentityError = e
 		}
