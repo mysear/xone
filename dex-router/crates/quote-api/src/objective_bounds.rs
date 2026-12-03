@@ -178,7 +178,12 @@ pub(super) fn evaluate<'a>(
     if bounds.retained.is_none() {
         bounds.retained = index.evaluate_controlled(paths, objective, &search.control)?;
     }
-    if search.graph_truncated && bounds.retained.is_some() {
+    if search.graph_truncated
+        && super::state_policy::optional_evidence_budget_available(
+            search.control.cancel,
+            search.control.deadline,
+        )
+    {
         bounds.graph = index.evaluate_graph(
             &view.graph,
             endpoints,

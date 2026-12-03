@@ -227,6 +227,7 @@ struct PathRates {
     output: BigUint,
     input: BigUint,
     scope: Scope,
+    v2_v3_only: bool,
     effective_input_reserve: Option<BigUint>,
     curves: Vec<Curve>,
 }
@@ -235,7 +236,6 @@ struct PathRates {
 enum Coverage {
     Retained,
     Graph,
-    Proposals,
 }
 
 /// Bound allocations across retained paths, including off-grid splits. Each
@@ -267,7 +267,6 @@ pub(super) fn reserve_split_proposals<'a>(
         &index.by_id,
         paths,
         matches!(quantity, Quantity::Output),
-        Coverage::Proposals,
         &can_continue,
     ) else {
         return Vec::new();
@@ -296,7 +295,6 @@ fn evaluate_index<'a>(
         pools,
         paths.into_iter().inspect(|_| candidate_paths += 1),
         exact_out,
-        coverage,
         &can_continue,
     ) else {
         return Ok(None);
@@ -305,6 +303,7 @@ fn evaluate_index<'a>(
         output: output_rate,
         input: input_rate,
         scope,
+        v2_v3_only,
         effective_input_reserve,
         curves,
     } = rates;
@@ -380,11 +379,14 @@ fn evaluate_index<'a>(
             | Scope::WithReserveAndPancakeV2
     );
     let scope = match coverage {
-        Coverage::Graph if scope == Scope::WithConcentratedPools => {
+        Coverage::Graph if v2_v3_only && scope == Scope::WithConcentratedPools => {
             "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
         }
-        Coverage::Graph => "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH",
-        Coverage::Retained | Coverage::Proposals => match scope {
+        Coverage::Graph if scope <= Scope::WithReserveAndPancakeV2 => {
+            "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH"
+        }
+        Coverage::Graph => "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_GRAPH",
+        Coverage::Retained => match scope {
             Scope::StandardUniswapV2 => "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
             Scope::WithReserveV2 => {
                 "RETAINED_SUPPORTED_UNISWAP_V2_AND_SUSHISWAP_V2_PATHS_AT_SNAPSHOT"
@@ -437,7 +439,6 @@ fn max_path_rate<'a>(
     by_id: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
     exact_out: bool,
-    coverage: Coverage,
     can_continue: impl Fn() -> bool,
 ) -> Option<PathRates> {
     let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
@@ -479,17 +480,6 @@ fn max_path_rate<'a>(
                     }
                     Entry::Vacant(rate) => {
                         let step = step_rate(pool, edge, exact_out)?;
-                        if matches!(coverage, Coverage::Graph)
-                            && !matches!(
-                                step.2,
-                                Scope::StandardUniswapV2
-                                    | Scope::WithReserveV2
-                                    | Scope::WithPancakeV2
-                                    | Scope::WithConcentratedPools
-                            )
-                        {
-                            return None;
-                        }
                         rate.insert((edge, step))
                     }
                 };
@@ -549,6 +539,9 @@ fn max_path_rate<'a>(
         output,
         input,
         scope,
+        v2_v3_only: rates.values().all(|(_, (_, _, scope))| {
+            *scope <= Scope::WithReserveAndPancakeV2 || *scope == Scope::WithConcentratedPools
+        }),
         effective_input_reserve,
         curves,
     })
@@ -1088,7 +1081,6 @@ mod tests {
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice(), reverse.as_slice()],
             false,
-            Coverage::Retained,
             || true,
         )
         .is_none());
@@ -1104,7 +1096,6 @@ mod tests {
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice()],
             false,
-            Coverage::Retained,
             || true,
         )
         .is_none());
@@ -1245,7 +1236,6 @@ mod tests {
                 &PoolIndex::new(&pools).unwrap().by_id,
                 path_slices,
                 false,
-                Coverage::Retained,
                 || true,
             )
             .unwrap();
