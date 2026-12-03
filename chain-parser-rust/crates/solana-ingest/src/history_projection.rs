@@ -78,6 +78,7 @@ impl Visitor<'_> for Key {
             (Block, "previousBlockhash") => ("previousBlockhash", Full),
             (Block, "parentSlot") => ("parentSlot", Full),
             (Block, "blockTime") => ("blockTime", Full),
+            (Block, "blockHeight") => ("blockHeight", Full),
             (Block, "signatures") => ("signatures", Full),
             (Block, "transactions") => ("transactions", Transactions),
             (Transaction, "version") => ("version", Full),

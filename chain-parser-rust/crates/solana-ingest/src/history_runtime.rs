@@ -173,7 +173,7 @@ mod transaction_version_tests {
         );
         let expected_header = header(slot, block, u64::MAX).unwrap();
         assert_eq!(header(slot, &compact, u64::MAX).unwrap(), expected_header);
-        let fetched = fetched_block_header(slot, &receipt, u64::MAX).unwrap();
+        let (fetched, _) = fetched_block_header(slot, &receipt, u64::MAX).unwrap();
         assert_eq!(
             (fetched.hash, fetched.parent_slot, fetched.parent_hash),
             expected_header
@@ -738,7 +738,7 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
         let transactions = block_transactions(&receipt.params[1], &body)?;
         let signatures = value(witness)?;
         if header(slot, &signatures, now)? != (hash, parent_slot, parent_hash)
-            || signatures["blockTime"] != body["blockTime"]
+            || block_time_and_height(&signatures) != block_time_and_height(&body)
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
@@ -790,8 +790,17 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     if time.is_none() && !v["blockTime"].is_null() {
         return Err(err("HISTORY_BLOCK_HEADER_OR_FUTURE"));
     }
+    if !v["blockHeight"].is_null() && !v["blockHeight"].is_u64() {
+        return Err(err("HISTORY_BLOCK_HEADER"));
+    }
     validate_header_fields(slot, h, p, parent, time, now)?;
     Ok((h.into(), parent, p.into()))
+}
+
+type BlockTimeAndHeight = (Option<u64>, Option<u64>);
+
+fn block_time_and_height(block: &Value) -> BlockTimeAndHeight {
+    (block["blockTime"].as_u64(), block["blockHeight"].as_u64())
 }
 
 #[derive(Deserialize)]
@@ -801,6 +810,7 @@ struct BlockHeaderFields {
     previous_blockhash: String,
     parent_slot: u64,
     block_time: Option<u64>,
+    block_height: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -811,11 +821,15 @@ struct BlockHeaderReply {
     result: BlockHeaderFields,
 }
 
-fn fetched_block_header(slot: u64, receipt: &RpcReceipt, now: u64) -> Result<HistoryBlock> {
+fn fetched_block_header(
+    slot: u64,
+    receipt: &RpcReceipt,
+    now: u64,
+) -> Result<(HistoryBlock, BlockTimeAndHeight)> {
     // Skip the transaction body until the blocking page verifier needs it.
     // The projection preserves RPC error and compatibility semantics
     // when a reply cannot be read as the usual successful block shape.
-    let (hash, parent_slot, parent_hash) =
+    let ((hash, parent_slot, parent_hash), facts) =
         match serde_json::from_slice::<BlockHeaderReply>(&receipt.response) {
             Ok(reply) if reply.jsonrpc == "2.0" && reply.id == 1 && reply.error.is_none() => {
                 let h = reply.result;
@@ -827,17 +841,26 @@ fn fetched_block_header(slot: u64, receipt: &RpcReceipt, now: u64) -> Result<His
                     h.block_time,
                     now,
                 )?;
-                (h.blockhash, h.parent_slot, h.previous_blockhash)
+                (
+                    (h.blockhash, h.parent_slot, h.previous_blockhash),
+                    (h.block_time, h.block_height),
+                )
             }
-            _ => header(slot, &projected_block_value(receipt)?, now)?,
+            _ => {
+                let block = projected_block_value(receipt)?;
+                (header(slot, &block, now)?, block_time_and_height(&block))
+            }
         };
-    Ok(HistoryBlock {
-        slot,
-        hash,
-        parent_slot,
-        parent_hash,
-        transactions: Value::Null,
-    })
+    Ok((
+        HistoryBlock {
+            slot,
+            hash,
+            parent_slot,
+            parent_hash,
+            transactions: Value::Null,
+        },
+        facts,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -1065,12 +1088,12 @@ fn validate_page_evidence_with_cancel(
                         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
                     }
                     if r.params[1]["transactionDetails"] == "signatures" {
-                        let time = v["blockTime"].as_u64();
+                        let time_and_height = block_time_and_height(&v);
                         let signatures = v
                             .get("signatures")
                             .ok_or_else(|| err("HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"))?;
                         if signature_witnesses
-                            .insert(slot, (h, parent, previous, time, signatures.clone()))
+                            .insert(slot, (h, parent, previous, time_and_height, signatures.clone()))
                             .is_some()
                         {
                             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
@@ -1085,7 +1108,7 @@ fn validate_page_evidence_with_cancel(
                         .insert(
                             slot,
                             (
-                                v["blockTime"].as_u64(),
+                                block_time_and_height(&v),
                                 HistoryBlock {
                                     slot,
                                     hash: h,
@@ -1156,10 +1179,11 @@ fn validate_page_evidence_with_cancel(
     };
     let mut previous: Option<&HistoryBlock> = None;
     for (provided, slot) in p.produced.iter().zip(enumerated) {
-        let (block_time, b) = &blocks[&slot];
-        let (hash, parent_slot, parent_hash, witness_time, signatures) = &signature_witnesses[&slot];
+        let (block_time_and_height, b) = &blocks[&slot];
+        let (hash, parent_slot, parent_hash, witness_time_and_height, signatures) =
+            &signature_witnesses[&slot];
         if hash != &b.hash || *parent_slot != b.parent_slot || parent_hash != &b.parent_hash
-            || witness_time != block_time
+            || witness_time_and_height != block_time_and_height
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
@@ -1686,11 +1710,12 @@ impl PublicSource {
         };
         let receipts = receipts?;
         let now = xone_observability::now_ms();
-        let block = fetched_block_header(slot, &receipts[0], now)?;
-        let signatures = fetched_block_header(slot, &receipts[1], now)?;
+        let (block, block_time_and_height) = fetched_block_header(slot, &receipts[0], now)?;
+        let (signatures, witness_time_and_height) = fetched_block_header(slot, &receipts[1], now)?;
         if signatures.hash != block.hash
             || signatures.parent_slot != block.parent_slot
             || signatures.parent_hash != block.parent_hash
+            || witness_time_and_height != block_time_and_height
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
