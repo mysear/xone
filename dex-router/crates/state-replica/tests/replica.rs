@@ -77,6 +77,13 @@ fn trusted_checkpoint_rebuilds_same_generation_without_replaying_history() {
     r.restore_owner_checkpoint(s.clone()).unwrap();
     assert!(!old.is_valid());
     assert!(r.view("evm:31337").unwrap().is_valid());
+    let mut conflicting = s.clone();
+    conflicting.reference.block.number_or_slot += 1;
+    assert_eq!(
+        r.restore_owner_checkpoint(conflicting).unwrap_err().0,
+        "SNAPSHOT_CONTENT_CONFLICT"
+    );
+    assert_eq!(r.view("evm:31337").unwrap().reference, s.reference);
     let mut corrupted = s;
     corrupted.pools[0].reserve0 = "999".parse().unwrap();
     assert!(r.restore_owner_checkpoint(corrupted).is_err());

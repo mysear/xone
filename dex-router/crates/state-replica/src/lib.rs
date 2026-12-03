@@ -149,7 +149,9 @@ impl Replica {
         }
         let previous = views.get(&s.reference.block.chain_key);
         if let Some(old) = previous {
-            if old.reference == s.reference && old.pools != s.pools {
+            if old.reference.journal_seq == s.reference.journal_seq
+                && (old.reference != s.reference || old.pools != s.pools)
+            {
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
             }
             if old.reference == s.reference
