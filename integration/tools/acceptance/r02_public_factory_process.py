@@ -943,34 +943,8 @@ def check_static_pool_quotes(router, token, case, snapshot, reference):
 
 
 def write_window_report(out, report):
-    """Index the concrete pool profiles used by the verified quote responses."""
-    coverage = set()
-
-    def visit(value, location=()):
-        if isinstance(value, list):
-            for index, item in enumerate(value):
-                visit(item, (*location, str(index)))
-            return
-        if not isinstance(value, dict):
-            return
-        kind = value.get('kind')
-        snapshot = value.get('snapshotRef')
-        if kind in ('EXACT_IN', 'EXACT_OUT') and isinstance(snapshot, dict) and value.get('routes'):
-            block = snapshot['block']
-            for route in value['routes']:
-                path = route['path'] if kind == 'EXACT_IN' else route
-                for edge in path['edges']:
-                    coverage.add((block['chain_key'], block['number_or_slot'], block['hash'],
-                                  edge['pool_id'], edge['protocol'], kind, edge['zero_for_one'],
-                                  len(path['edges']), '/'.join(location)))
-            return
-        for name, item in value.items():
-            visit(item, (*location, name))
-
-    visit(report)
-    fields = ('chain', 'height', 'blockhash', 'pool_id', 'protocol', 'quote_kind',
-              'zero_for_one', 'route_hops', 'report_location')
-    report['observed_quote_coverage'] = [dict(zip(fields, row)) for row in sorted(coverage)]
+    from quote_window_coverage import observed_quote_coverage
+    report['observed_quote_coverage'] = observed_quote_coverage(report)
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 

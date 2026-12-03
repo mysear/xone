@@ -1298,6 +1298,8 @@ def compare_live_archived_quotes(observation, offline):
 
 
 def attach_live_archived_comparison(result, binary, config, requests, live_quotes):
+    from quote_window_coverage import observed_quote_coverage
+
     exported = read_bounded_json(live_quotes, 16 << 20, 'native-capture-live-quotes')
     request_digest = canonical_json_digest(archived_quote_requests(requests))
     require(isinstance(exported, dict) and exported.get('request_sha256') == request_digest
@@ -1311,6 +1313,7 @@ def attach_live_archived_comparison(result, binary, config, requests, live_quote
     result['live_archived_comparison'] = compare_live_archived_quotes(matches[0], offline)
     result['archived_wallet_free_quotes'] = offline
     result['live_router_quotes'] = exported['banks']
+    result['observed_quote_coverage'] = observed_quote_coverage({'live_router_quotes': exported['banks']})
 
 
 def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
