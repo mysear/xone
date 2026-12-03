@@ -353,12 +353,7 @@ impl Solver<'_, '_, '_> {
         Ok(Some(allocation))
     }
 
-    fn evaluate_off_grid(
-        &mut self,
-        splits: usize,
-        evaluation_limit: usize,
-        truncated: &mut bool,
-    ) -> Result<()> {
+    fn off_grid_candidates(&self, splits: usize) -> Result<Vec<Vec<(usize, BigUint)>>> {
         self.check_time()?;
         let candidates = off_grid_proposals(
             self.pools,
@@ -372,11 +367,18 @@ impl Solver<'_, '_, '_> {
             || self.check_time().is_ok(),
         );
         self.check_time()?;
-        for proposal in candidates {
-            if self.evaluations == evaluation_limit {
-                *truncated = true;
+        Ok(candidates)
+    }
+
+    fn evaluate_off_grid(
+        &mut self,
+        candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
+        evaluation_limit: usize,
+    ) -> Result<()> {
+        while self.evaluations < evaluation_limit {
+            let Some(proposal) = candidates.next() else {
                 break;
-            }
+            };
             self.check_time()?;
             let routes = proposal
                 .into_iter()
@@ -906,7 +908,7 @@ fn optimize_inner<'a>(
     let single_route_baseline = solver.best.clone();
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
-    let mut off_grid_truncated = false;
+    let mut off_grid = Vec::new().into_iter();
     let mut completed = BTreeSet::new();
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -932,8 +934,9 @@ fn optimize_inner<'a>(
             } else {
                 limits.max_evaluations
             };
-            solver.evaluate_off_grid(splits, off_grid_limit, &mut off_grid_truncated)?;
-            if off_grid_truncated && solver.evaluations == limits.max_evaluations {
+            off_grid = solver.off_grid_candidates(splits)?.into_iter();
+            solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
+            if off_grid.len() != 0 && solver.evaluations == limits.max_evaluations {
                 return Ok(());
             }
             if can_prove
@@ -949,7 +952,7 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if !off_grid_truncated && solver.supports_independent_grid() {
+        if off_grid.len() == 0 && solver.supports_independent_grid() {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());
@@ -965,6 +968,9 @@ fn optimize_inner<'a>(
                 break;
             }
         }
+        if off_grid.len() != 0 && !solver.exhausted {
+            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        }
         Ok(())
     });
     let (refinement_deadline_hit, traversal_exhausted) = solver
@@ -973,7 +979,7 @@ fn optimize_inner<'a>(
     solver.exhausted |= seed_limited
         || refinement_deadline_hit
         || traversal_exhausted
-        || (off_grid_truncated && attained_amount_bound.is_none());
+        || (off_grid.len() != 0 && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
