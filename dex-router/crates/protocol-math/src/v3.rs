@@ -291,15 +291,24 @@ pub fn supports_exact_out(protocol: &str) -> bool {
     matches!(protocol, "uniswap-v3" | "pancake-v3")
 }
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Swap> {
-    if !supports_exact_out(&pool.protocol) {
+    if !supports_exact_out(&pool.protocol) && pool.protocol != "aerodrome-slipstream" {
         return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
     }
-    Ok(quote_exact_out_with_trace(pool, output, zero)?.0)
+    Ok(quote_exact_out_inner(pool, output, zero, false)?.0)
 }
 pub fn quote_exact_out_with_trace(
     pool: &Pool,
     input: &Amount,
     zero: bool,
+) -> Result<(Swap, Vec<V3StepTrace>)> {
+    quote_exact_out_inner(pool, input, zero, true)
+}
+
+fn quote_exact_out_inner(
+    pool: &Pool,
+    input: &Amount,
+    zero: bool,
+    collect: bool,
 ) -> Result<(Swap, Vec<V3StepTrace>)> {
     pool.validate()?;
     if xone_domain::protocols::protocol(&pool.protocol).is_none_or(|p| p.family != "v3") {
@@ -371,7 +380,7 @@ pub fn quote_exact_out_with_trace(
         }
         .min(remaining.clone());
         let fee_amount = ceil_div(&consumed * &fee, &factor)?;
-        {
+        if collect {
             traces.push(V3StepTrace {
                 liquidity: liquidity.clone(),
                 fee_amount: fee_amount.clone(),

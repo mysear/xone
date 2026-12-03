@@ -180,7 +180,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     if crate::v3::supports_exact_out(&pool.protocol) || pool.protocol == "aerodrome-slipstream" {
         // The static profile has both external fee modules disabled. Its curve
         // is quotable without the contextual Slipstream execution ledger.
-        let (q, _) = crate::v3::quote_exact_out_with_trace(pool, output, zero)?;
+        let q = crate::v3::quote_exact_out(pool, output, zero)?;
         return Ok(ExactOutSwap {
             amount_in: q.consumed_in,
             amount_out: q.amount_out,
