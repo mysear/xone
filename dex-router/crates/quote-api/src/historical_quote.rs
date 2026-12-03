@@ -124,6 +124,15 @@ pub fn replay_with_authority(
     if hash(&adapters)? != selected.adapter_set_hash {
         return Err(bad());
     }
+    let request_hash = hash(&requests)?;
+    let parsed = requests
+        .iter()
+        .map(|request| {
+            let estimate = parse_request(request.clone(), &chain.key)?;
+            let limits = estimate.limits(&config.config.routing)?;
+            Ok((estimate, limits))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let block = selected.block.clone();
     let replica = Replica::new(vec![(
         chain.key.clone(),
@@ -148,15 +157,6 @@ pub fn replay_with_authority(
         history_gaps: Vec::new(),
     })?;
     let view = replica.view(&chain.key)?;
-    let request_hash = hash(&requests)?;
-    let parsed = requests
-        .iter()
-        .map(|request| {
-            let estimate = parse_request(request.clone(), &chain.key)?;
-            let limits = estimate.limits(&config.config.routing)?;
-            Ok((estimate, limits))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let cancelled = AtomicBool::new(false);
     let mut estimates = Vec::with_capacity(requests.len());
     let mut route_replays = Vec::new();
