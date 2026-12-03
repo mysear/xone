@@ -2086,6 +2086,8 @@ pub struct HistoryRuntimeStatus {
     pub chain_worker_share: f64,
     pub solana_dedicated_rpc_pacing: bool,
     pub parallel_pages: u8,
+    pub process_parallel_pages: usize,
+    pub available_process_pages: usize,
     pub replay_parallel_pages: u8,
     pub shared_closing_head_reads: u64,
     pub rpc_read_timeout_ms: u64,
@@ -2101,6 +2103,7 @@ pub struct HistoryRuntimeStatus {
 pub struct HistoryRuntime {
     queues: BTreeMap<String, HistoryQueue>,
     replay_page_slots: Semaphore,
+    replay_page_limit: usize,
     workers: BTreeMap<String, HistoryWorker>,
     sources: BTreeMap<String, Vec<HistorySource>>,
     http: reqwest::Client,
@@ -2269,6 +2272,7 @@ impl HistoryRuntime {
         Ok(Arc::new(Self {
             queues,
             replay_page_slots: Semaphore::new(page_budget),
+            replay_page_limit: page_budget,
             workers,
             sources,
             http,
@@ -2317,6 +2321,8 @@ impl HistoryRuntime {
             chain_worker_share: worker.share,
             solana_dedicated_rpc_pacing: self.dedicated_rpc_pacing,
             parallel_pages: worker.parallel_pages,
+            process_parallel_pages: self.replay_page_limit,
+            available_process_pages: self.replay_page_slots.available_permits(),
             replay_parallel_pages: s.replay_parallel_pages.unwrap_or(worker.parallel_pages),
             shared_closing_head_reads: worker.shared_closing_head_reads.load(Ordering::Relaxed),
             rpc_read_timeout_ms: self.rpc_read_timeout.as_millis() as u64,
