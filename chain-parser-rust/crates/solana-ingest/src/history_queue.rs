@@ -761,6 +761,18 @@ fn archived_neighbor_edge(
     history_runtime::archived_edge(&page, !previous_page, now)
 }
 
+fn boundary_upgrade(
+    stored: &history_runtime::HistoryEdge,
+    observed: &history_runtime::HistoryEdge,
+) -> Result<bool> {
+    if stored.predecessor != observed.predecessor
+        || matches!((&stored.successor, &observed.successor), (Some(a), Some(b)) if a != b)
+    {
+        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+    }
+    Ok(stored.successor.is_none() && observed.successor.is_some())
+}
+
 fn prune_completed(s: &mut State, limits: &HistoryLimits) {
     while encode(s, limits).is_err() {
         let Some(id) = s
@@ -1320,7 +1332,7 @@ impl HistoryQueue {
         let dataset_revision = format!("{}/{revision:020}", hash(&state.dataset)?);
         let page_prefix = format!("{PAGE_PREFIX}{dataset_revision}/");
         let mut batch = WriteBatch::default();
-        let mut staged_edges = BTreeMap::<u64, history_runtime::HistoryEdge>::new();
+        let mut staged_edges = BTreeMap::<u64, (history_runtime::HistoryEdge, usize)>::new();
         let mut restored = 0;
         let mut added_bytes = 0u64;
 
@@ -1365,13 +1377,17 @@ impl HistoryQueue {
                 (manifest.from, page.left, true),
                 (manifest.to + 1, page.right, false),
             ] {
-                if let Some(staged) = staged_edges.get(&boundary) {
-                    if staged != &edge {
-                        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
+                if let Some((staged, previous_bytes)) = staged_edges.get_mut(&boundary) {
+                    if boundary_upgrade(staged, &edge)? {
+                        let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
+                        added_bytes += encoded.len().saturating_sub(*previous_bytes) as u64;
+                        *previous_bytes = encoded.len();
+                        *staged = edge;
+                        batch.put(edge_key, encoded);
                     }
                     continue;
                 }
-                let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
                 if let Some(row) = db
                     .db
                     .get_pinned(edge_key.as_bytes())
@@ -1379,13 +1395,15 @@ impl HistoryQueue {
                 {
                     let stored: history_runtime::HistoryEdge =
                         serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
-                    if stored.predecessor != edge.predecessor
-                        || (stored.successor.is_some() && stored.successor != edge.successor)
-                    {
-                        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                    if boundary_upgrade(&stored, &edge)? {
+                        let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
+                        added_bytes += encoded.len().saturating_sub(row.len()) as u64;
+                        staged_edges.insert(boundary, (edge, encoded.len()));
+                        batch.put(edge_key, encoded);
                     }
                     continue;
                 }
+                let mut edge = edge;
                 if state.covered.iter().any(|r| {
                     if previous_page {
                         r.to + 1 == boundary
@@ -1395,15 +1413,13 @@ impl HistoryQueue {
                 }) {
                     let stored =
                         archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
-                    if stored.predecessor != edge.predecessor
-                        || (stored.successor.is_some() && stored.successor != edge.successor)
-                    {
-                        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                    if boundary_upgrade(&edge, &stored)? {
+                        edge = stored;
                     }
                 }
                 let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
                 added_bytes += encoded.len() as u64;
-                staged_edges.insert(boundary, edge);
+                staged_edges.insert(boundary, (edge, encoded.len()));
                 batch.put(edge_key, encoded);
             }
             added_bytes += bytes.len() as u64;
@@ -2043,20 +2059,21 @@ impl HistoryQueue {
         let mut stored_bytes = bytes.len() as u64;
         for (boundary, edge, previous_page) in [(c.from, &left, true), (to + 1, &right, false)] {
             let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
-            if let Some(stored) = db
+            if let Some(row) = db
                 .db
                 .get_pinned(edge_key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?
             {
                 let stored: history_runtime::HistoryEdge =
-                    serde_json::from_slice(&stored).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if stored.predecessor != edge.predecessor
-                    || (stored.successor.is_some() && stored.successor != edge.successor)
-                {
-                    return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                    serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+                if boundary_upgrade(&stored, edge)? {
+                    let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
+                    stored_bytes += encoded.len().saturating_sub(row.len()) as u64;
+                    batch.put(edge_key, encoded);
                 }
                 continue;
             }
+            let mut archived = None;
             if s.covered.iter().any(|range| {
                 if previous_page {
                     range.to.checked_add(1) == Some(boundary)
@@ -2066,13 +2083,12 @@ impl HistoryQueue {
             }) {
                 let stored =
                     archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
-                if stored.predecessor != edge.predecessor
-                    || (stored.successor.is_some() && stored.successor != edge.successor)
-                {
-                    return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+                if boundary_upgrade(edge, &stored)? {
+                    archived = Some(stored);
                 }
             }
-            let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
+            let encoded = serde_json::to_vec(archived.as_ref().unwrap_or(edge))
+                .map_err(|_| err("HISTORY_ENCODING"))?;
             stored_bytes += encoded.len() as u64;
             batch.put(edge_key, encoded);
         }
@@ -2166,6 +2182,25 @@ impl HistoryQueue {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_boundary_can_be_strengthened_without_replacing_a_known_successor() {
+        let old = history_runtime::HistoryEdge {
+            predecessor: (1, "parent".into()),
+            successor: None,
+        };
+        let mut proven = old.clone();
+        proven.successor = Some((2, "successor".into()));
+        assert!(boundary_upgrade(&old, &proven).unwrap());
+        assert!(!boundary_upgrade(&proven, &old).unwrap());
+        assert!(!boundary_upgrade(&proven, &proven).unwrap());
+        let mut conflict = proven.clone();
+        conflict.successor = Some((2, "different".into()));
+        assert_eq!(
+            boundary_upgrade(&proven, &conflict).unwrap_err().0,
+            "HISTORY_ADJACENT_PAGE_CONFLICT"
+        );
+    }
 
     fn state() -> State {
         let head = HistoryHead {
