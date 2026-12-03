@@ -292,6 +292,10 @@ func (r *CatalogRuntime) Begin(ctx context.Context, anchor ingest.CatalogAnchor,
 		return err
 	}
 	defer done()
+	return r.begin(ctx, anchor, f)
+}
+
+func (r *CatalogRuntime) begin(ctx context.Context, anchor ingest.CatalogAnchor, f CatalogFence) error {
 	r.mu.Lock()
 	if !catalogFenceFollows(f, r.disk.Fence) || anchor.Generation != f.Generation || anchor.Chain != r.options.Chain.Key || !runtimeDigest(anchor.Hash) || r.revokedLocked(anchor.Hash) {
 		r.mu.Unlock()
@@ -305,7 +309,7 @@ func (r *CatalogRuntime) Begin(ctx context.Context, anchor ingest.CatalogAnchor,
 	r.disk.Online = nil
 	r.disk.History = nil
 	r.emptySnapshotsLocked()
-	err = r.saveLocked()
+	err := r.saveLocked()
 	if err != nil {
 		r.blocked = true
 		r.mu.Unlock()
@@ -478,8 +482,12 @@ func (r *CatalogRuntime) Admit(ctx context.Context, namespace ingest.CatalogName
 		return err
 	}
 	defer done()
-	if err = r.check(ctx, revision); err != nil {
-		r.failAdmission(revision, "")
+	return r.admit(ctx, namespace, candidates, revision)
+}
+
+func (r *CatalogRuntime) admit(ctx context.Context, namespace ingest.CatalogNamespace, candidates []ingest.FactoryCandidate, revision uint64) error {
+	if err := r.check(ctx, revision); err != nil {
+		r.failAdmission(revision, namespace)
 		return err
 	}
 	if len(candidates) > r.options.Config.MaxCandidates {
@@ -498,14 +506,14 @@ func (r *CatalogRuntime) Admit(ctx context.Context, namespace ingest.CatalogName
 	if len(candidates) == 0 {
 		return ingest.ErrFactoryCandidate
 	}
-	err = d.Admit(ctx, namespace, anchor, candidates)
+	err := d.Admit(ctx, namespace, anchor, candidates)
 	if err != nil {
 		r.failAdmission(revision, namespace)
 		return err
 	}
 	err = r.check(ctx, revision)
 	if err != nil {
-		r.failAdmission(revision, "")
+		r.failAdmission(revision, namespace)
 	}
 	return err
 }
@@ -535,9 +543,17 @@ func (r *CatalogRuntime) failAdmission(revision uint64, namespace ingest.Catalog
 // Revalidate performs restart recovery: archived event proofs are checked in
 // Begin, then every candidate is admitted against one current HTTP anchor.
 func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAnchor, f CatalogFence) error {
-	if err := r.Begin(ctx, anchor, f); err != nil {
+	ctx, done, _, err := r.operation(ctx)
+	if err != nil {
 		return err
 	}
+	defer done()
+	if err := r.begin(ctx, anchor, f); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	revision := r.revision
+	r.mu.Unlock()
 	for _, ns := range []ingest.CatalogNamespace{ingest.CatalogOnline, ingest.CatalogHistory} {
 		r.mu.Lock()
 		var candidates []ingest.FactoryCandidate
@@ -547,8 +563,14 @@ func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAn
 		r.mu.Unlock()
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
 		if len(candidates) > 0 {
-			if err := r.Admit(ctx, ns, candidates); err != nil {
-				if ns == ingest.CatalogHistory && ctx.Err() == nil {
+			admitCtx, cancel := ctx, func() {}
+			if ns == ingest.CatalogHistory {
+				admitCtx, cancel = context.WithTimeout(ctx, time.Duration(r.options.Config.TimeoutMS)*time.Millisecond/4)
+			}
+			err := r.admit(admitCtx, ns, candidates, revision)
+			cancel()
+			if err != nil {
+				if ns == ingest.CatalogHistory {
 					continue
 				}
 				return err

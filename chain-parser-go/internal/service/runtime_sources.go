@@ -354,6 +354,9 @@ func (s *Service) ensureRuntimeCatalogAnchor(ctx context.Context, ch config.Chai
 	catalog.mu.Lock()
 	same := catalog.active && catalog.disk.Fence == f && catalog.anchor == a
 	catalog.mu.Unlock()
+	if catalog.busy.Load() {
+		return ingest.ErrFactoryBusy
+	}
 	if same {
 		return nil
 	}
