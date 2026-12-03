@@ -154,14 +154,14 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
     assert_eq!(one.single_route_seed_limit(5, 2, 0), 0);
 }
 
-pub(super) fn capacity_seed<'a>(
-    target: &Amount,
+pub(super) fn capacity_seeds<'a>(
+    target: &'a Amount,
     max_splits: usize,
-    input_limit: Option<&Amount>,
-    probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone,
-) -> Option<Vec<(usize, BigUint)>> {
+    input_limit: Option<&'a Amount>,
+    probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
+) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
     let attempts = std::iter::once(None).chain((0..4).map(Some));
-    attempts.into_iter().find_map(|skip| {
+    attempts.filter_map(move |skip| {
         greedy_capacity_seed(
             target,
             max_splits,
@@ -224,9 +224,9 @@ fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
     let paths = [vec![edge("a"), edge("b")], vec![edge("a")], vec![edge("b")]];
     let half: Amount = "5".parse().unwrap();
     let target: Amount = "10".parse().unwrap();
-    let seed = capacity_seed(&target, 2, Some(&target), paths.iter().enumerate().map(
+    let seed = capacity_seeds(&target, 2, Some(&target), paths.iter().enumerate().map(
         |(index, path)| (index, &half, &half, path.as_slice()),
-    ));
+    )).next();
     assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
 }
 
@@ -1056,7 +1056,7 @@ fn optimize_inner<'a>(
     let mut grid_exhaustive = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
-    let mut off_grid_seed = None;
+    let mut off_grid_seeds = BTreeSet::new();
     let mut completed = BTreeSet::new();
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -1064,10 +1064,13 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if seed_limited && solver.best.is_none() {
-            let seed = capacity_seed(input, splits, None, paths.iter().enumerate().map(|(index, path)| {
+            let seeds = capacity_seeds(input, splits, None, paths.iter().enumerate().map(|(index, path)| {
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
-            if let Some(seed) = seed {
+            for seed in seeds {
+                if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
+                    break;
+                }
                 if let Some(mut plan) = capacity_grid_plan(input, limits.parts, &seed) {
                     let mut start = 0;
                     for (_, width) in &mut plan {
@@ -1075,11 +1078,11 @@ fn optimize_inner<'a>(
                         *width = end - start;
                         start = end;
                     }
-                    solver.evaluate(&plan)?;
-                    completed.insert(plan);
-                } else {
-                    solver.evaluate_off_grid(&mut vec![seed.clone()].into_iter(), limits.max_evaluations)?;
-                    off_grid_seed = Some(seed);
+                    if completed.insert(plan.clone()) {
+                        solver.evaluate(&plan)?;
+                    }
+                } else if off_grid_seeds.insert(seed.clone()) {
+                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
                 }
             }
         }
@@ -1111,7 +1114,7 @@ fn optimize_inner<'a>(
                 limits.max_evaluations
             };
             let mut proposals = solver.off_grid_candidates(splits)?;
-            proposals.retain(|proposal| Some(proposal) != off_grid_seed.as_ref());
+            proposals.retain(|proposal| !off_grid_seeds.contains(proposal));
             off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
             if off_grid.len() != 0 && solver.evaluations == limits.max_evaluations {

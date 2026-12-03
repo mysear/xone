@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        capacity_grid_plan, capacity_seed, independent_paths, off_grid_proposals, on_grid, proposal_count,
+        capacity_grid_plan, capacity_seeds, independent_paths, off_grid_proposals, on_grid, proposal_count,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -896,7 +896,7 @@ fn optimize_inner<'a>(
     let mut grid_exhaustive = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
-    let mut off_grid_seed = None;
+    let mut off_grid_seeds = BTreeSet::new();
     let mut completed = BTreeSet::new();
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
     let refinement = seeded.and_then(|()| {
@@ -911,15 +911,18 @@ fn optimize_inner<'a>(
             // First try a combination already inside the total input cap.
             // Repricing the last, smaller shard may also make a larger
             // probe combination fit, so retain the unconstrained seed as fallback.
-            let seed = capacity_seed(output, splits, Some(max_input), probes())
-                .or_else(|| capacity_seed(output, splits, None, probes()));
-            if let Some(seed) = seed {
+            let seeds = capacity_seeds(output, splits, Some(max_input), probes())
+                .chain(capacity_seeds(output, splits, None, probes()));
+            for seed in seeds {
+                if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
+                    break;
+                }
                 if let Some(plan) = capacity_grid_plan(output, limits.parts, &seed) {
-                    solver.evaluate_grid_plan(&plan)?;
-                    completed.insert(plan);
-                } else {
-                    solver.evaluate_off_grid(&mut vec![seed.clone()].into_iter(), limits.max_evaluations)?;
-                    off_grid_seed = Some(seed);
+                    if completed.insert(plan.clone()) {
+                        solver.evaluate_grid_plan(&plan)?;
+                    }
+                } else if off_grid_seeds.insert(seed.clone()) {
+                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
                 }
             }
         }
@@ -948,7 +951,7 @@ fn optimize_inner<'a>(
                 limits.max_evaluations
             };
             let mut proposals = solver.off_grid_candidates()?;
-            proposals.retain(|proposal| Some(proposal) != off_grid_seed.as_ref());
+            proposals.retain(|proposal| !off_grid_seeds.contains(proposal));
             off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
             if off_grid.len() != 0 && solver.evaluations == limits.max_evaluations {
