@@ -660,6 +660,42 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 			if v := entry.Config.PancakeBscLm; v != nil && !matchesCatalogPancakeBscLm(p.PancakeBscLm, entry.Pool.PancakeBscLm, v) {
 				return ingest.ErrFactoryAdmission
 			}
+			if v := entry.Config.Stable; v != nil {
+				state := p.Stable
+				if state == nil || state.Factory != v.ExpectedFactory ||
+					state.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
+					state.CodeSHA256 != v.ExpectedCodeSHA256 ||
+					state.Implementation != v.ExpectedImplementation ||
+					state.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 {
+					return ingest.ErrFactoryAdmission
+				}
+			}
+			if v := entry.Config.Lfj; v != nil {
+				state := p.Lfj
+				if state == nil || state.Factory != v.ExpectedFactory ||
+					state.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
+					state.CodeSHA256 != v.ExpectedCodeSHA256 || state.BinStep != v.BinStep ||
+					state.Implementation != v.ExpectedImplementation ||
+					state.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 ||
+					state.Token0CodeSHA256 != v.ExpectedToken0CodeSHA256 ||
+					state.Token1CodeSHA256 != v.ExpectedToken1CodeSHA256 {
+					return ingest.ErrFactoryAdmission
+				}
+			}
+			if v := entry.Config.SlipstreamContext; v != nil {
+				state, admitted := p.SlipstreamContext, entry.Pool.SlipstreamContext
+				if state == nil || state.Core == nil || admitted == nil || admitted.Core == nil ||
+					state.Core.Factory != v.ExpectedFactory ||
+					state.Core.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
+					state.Core.CodeSHA256 != v.ExpectedCodeSHA256 ||
+					state.Core.Implementation != v.ExpectedImplementation ||
+					state.Core.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 ||
+					state.Core.TickSpacing != admitted.Core.TickSpacing ||
+					state.Token0CodeSHA256 != v.ExpectedToken0CodeSHA256 ||
+					state.Token1CodeSHA256 != v.ExpectedToken1CodeSHA256 {
+					return ingest.ErrFactoryAdmission
+				}
+			}
 		}
 		return nil
 	}
