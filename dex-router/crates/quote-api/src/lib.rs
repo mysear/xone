@@ -143,10 +143,27 @@ fn drain_kafka_units(
     Ok(complete)
 }
 
+fn check_live_quote_clock(timestamp_ms: u64, now: u64) -> Result<()> {
+    if timestamp_ms > now.saturating_add(30_000) {
+        return Err(err("STATE_CLOCK_SKEW"));
+    }
+    Ok(())
+}
+
+fn check_journal_quote_clock(kind: &str, timestamp_ms: u64) -> Result<()> {
+    // Revocation barriers must take effect even when the existing view clock
+    // was bad. Check only records capable of publishing quoteable state.
+    if matches!(kind, "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT" | "REORG_COMMIT") {
+        check_live_quote_clock(timestamp_ms, now_ms())?;
+    }
+    Ok(())
+}
+
 fn apply_kafka_unit(replica: &Replica, chain: &str, unit: Unit) -> Result<()> {
     if unit.snapshot.reference.block.chain_key != chain {
         return Err(err("JOURNAL_CHAIN_MISMATCH"));
     }
+    check_journal_quote_clock(&unit.kind, unit.snapshot.reference.block.timestamp_ms)?;
     if unit.kind == "ONLINE_BASELINE_COMMIT" {
         return replica.install_baseline(unit.snapshot);
     }
@@ -439,9 +456,7 @@ impl Api {
         }
         let now = now_ms();
         let timestamp = v.reference.block.timestamp_ms;
-        if timestamp > now.saturating_add(30_000) {
-            return Err(err("STATE_CLOCK_SKEW"));
-        }
+        check_live_quote_clock(timestamp, now)?;
         let age = now.saturating_sub(timestamp);
         if age > self.config.config.routing.max_state_age_ms {
             return Err(err("STATE_TOO_OLD"));
@@ -1510,7 +1525,9 @@ impl Api {
                     if record.reference.block.chain_key != chain {
                         return Err(err("STATE_SOURCE_WRONG_CHAIN"));
                     }
-                    if let Err(e) = self.replica.apply(record) {
+                    let result = check_journal_quote_clock(&record.kind, record.reference.block.timestamp_ms)
+                        .and_then(|()| self.replica.apply(record));
+                    if let Err(e) = result {
                         self.replica.suspend(chain);
                         // A complete owner checkpoint can recover a local-only
                         // suspension. Replica still rejects checkpoints while
