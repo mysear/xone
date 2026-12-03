@@ -57,3 +57,14 @@ pub(crate) fn charge_traversal() -> Result<()> {
         Ok(())
     })
 }
+
+pub fn traversal_usage() -> Option<TraversalUsage> {
+    ACTIVE.with(Cell::get)
+}
+
+pub fn check_traversal_budget() -> Result<()> {
+    if traversal_usage().is_some_and(|usage| usage.exhausted) {
+        return Err(err("TRAVERSAL_BUDGET_EXHAUSTED"));
+    }
+    Ok(())
+}

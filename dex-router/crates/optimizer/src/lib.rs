@@ -185,6 +185,7 @@ impl AllocationExecution<'_> {
     }
 
     fn check_hard_budget(&self) -> Result<()> {
+        xone_protocol_math::work_budget::check_traversal_budget()?;
         if self.runtime.budget.is_some_and(|(cancel, deadline)| {
             cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
         }) {
