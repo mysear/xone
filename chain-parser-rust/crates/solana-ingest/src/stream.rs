@@ -2175,7 +2175,7 @@ pub(crate) fn transaction_projection_sha256(
     let message = fields(tx.bytes(2)?, limits)?;
     let status = fields(&update.meta, limits)?;
     let mut digest = Sha256::new();
-    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V2\0");
+    digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V3\0");
     let version = if message.optional_bytes(7)?.is_some() {
         2u8
     } else {
@@ -2208,7 +2208,54 @@ pub(crate) fn transaction_projection_sha256(
         digest.update(group.number(1)?.to_le_bytes());
         hash_projection_instructions(&mut digest, &group, 2, true, limits)?;
     }
+    hash_projection_balances(&mut digest, &status, limits)?;
     Ok(hex::encode(digest.finalize()))
+}
+
+fn hash_projection_balances(
+    digest: &mut Sha256,
+    status: &Fields<'_>,
+    limits: StreamLimits,
+) -> Result<()> {
+    for field in [3, 4] {
+        let mut balances = Vec::new();
+        for (_, value) in status.0.iter().filter(|(number, _)| *number == field) {
+            match value {
+                Wire::Number(amount) => balances.push(*amount),
+                Wire::Bytes(mut packed) => {
+                    while !packed.is_empty() {
+                        balances.push(varint(&mut packed)?);
+                        if balances.len() > 256 {
+                            return Err(proto_error());
+                        }
+                    }
+                }
+                Wire::Fixed => return Err(proto_error()),
+            }
+            if balances.len() > 256 {
+                return Err(proto_error());
+            }
+        }
+        digest.update((balances.len() as u64).to_le_bytes());
+        for balance in balances {
+            digest.update(balance.to_le_bytes());
+        }
+    }
+    for field in [7, 8] {
+        digest.update((status.repeated(field).count() as u64).to_le_bytes());
+        for balance in status.repeated(field) {
+            let balance = fields(balance?, limits)?;
+            digest.update(balance.number(1)?.to_le_bytes());
+            hash_projection_bytes(digest, balance.bytes(2)?);
+            for field in [4, 5] {
+                hash_projection_bytes(digest, balance.optional_bytes(field)?.unwrap_or_default());
+            }
+            let amount = fields(balance.bytes(3)?, limits)?;
+            digest.update(amount.number(2)?.to_le_bytes());
+            hash_projection_bytes(digest, amount.bytes(3)?);
+        }
+    }
+    Ok(())
 }
 
 fn hash_projection_bytes(digest: &mut Sha256, bytes: &[u8]) {

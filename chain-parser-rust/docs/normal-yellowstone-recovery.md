@@ -696,9 +696,10 @@ slot, blockhash and quote replay arguments to repeat the comparison.
 `--witness-transaction-metadata` requests a bounded full finalized block from
 the witness RPC and compares status, fees, compute units, instruction counts,
 and a digest of the transaction message and ordered instructions for every
-archived transaction. The digest includes the message version and recorded CPI
-stack heights. The witness requests legacy and v0 transactions. The launch-chain
-batch enables this comparison.
+archived transaction. The digest includes the message version, recorded CPI
+stack heights, and ordered native and token balances before and after execution.
+Token balances use raw integer amounts and decimals. The launch-chain batch
+enables this comparison for legacy and v0 transactions.
 
 ```sh
 python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \

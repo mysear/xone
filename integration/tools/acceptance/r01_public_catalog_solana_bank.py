@@ -423,7 +423,7 @@ def archive_signature_params(slot, transaction_metadata=False):
 
 
 def rpc_transaction_projection_sha256(signed, meta, version):
-    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V2\0')
+    checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V3\0')
     label = 'historical-bank-witness-transaction-projection'
 
     def integer(value):
@@ -502,6 +502,36 @@ def rpc_transaction_projection_sha256(signed, meta, version):
     for group in inner:
         integer(group.get('index'))
         instructions(group['instructions'], inner=True)
+    for field in ('preBalances', 'postBalances'):
+        balances = meta.get(field)
+        require(isinstance(balances, list) and len(balances) <= 256, label)
+        integer(len(balances))
+        for balance in balances:
+            integer(balance)
+    for field in ('preTokenBalances', 'postTokenBalances'):
+        balances = meta.get(field)
+        if balances is None:
+            balances = []
+        require(isinstance(balances, list), label)
+        integer(len(balances))
+        for balance in balances:
+            require(isinstance(balance, dict), label)
+            integer(balance.get('accountIndex'))
+            for name in ('mint', 'owner', 'programId'):
+                address = balance.get(name)
+                if address is None and name != 'mint':
+                    address = ''
+                require(isinstance(address, str)
+                        and (address == '' and name != 'mint' or len(b58decode(address)) == 32), label)
+                framed(address.encode('ascii'))
+            amount = balance.get('uiTokenAmount')
+            require(isinstance(amount, dict), label)
+            integer(amount.get('decimals'))
+            raw = amount.get('amount')
+            require(isinstance(raw, str) and 0 < len(raw) <= 20
+                    and raw.isascii() and raw.isdecimal() and str(int(raw)) == raw
+                    and int(raw) < (1 << 64), label)
+            framed(raw.encode('ascii'))
     return checksum.hexdigest()
 
 
