@@ -212,24 +212,15 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 		d.Jobs[i].Until = time.Time{}
 	}
 	// Reconstruct declarations, including baseline H itself, after crash-before-hook.
-	if raw, c, err := s.db.Get([]byte("online/current")); err == nil {
-		var saved struct {
-			Reference   domain.SnapshotRef `json:"reference"`
-			HistoryGaps []domain.Gap       `json:"history_gaps"`
-		}
-		err = json.Unmarshal(raw, &saved)
-		c.Close()
-		if err != nil {
-			return nil, err
-		}
-		if saved.Reference.Block.ChainKey != o.Chain || saved.Reference.OwnerService != s.owner || saved.Reference.OwnerAssignmentVersion > s.assignment {
+	if saved := s.durable; saved.Block.ChainKey != "" {
+		if saved.Block.ChainKey != o.Chain || saved.OwnerService != s.owner || saved.OwnerAssignmentVersion > s.assignment {
 			return nil, errors.New("HISTORY_BASELINE_OWNER")
 		}
 		compactCompletedHistoryJobs(&d)
 		previousJobs := append([]HistoryJob(nil), d.Jobs...)
-		e = q.addBaseline(context.Background(), &d, saved.Reference, saved.HistoryGaps)
+		e = q.addBaseline(context.Background(), &d, saved, s.durableGaps)
 		if e == nil {
-			e = q.consumePendingBaseline(context.Background(), &d, saved.Reference, batch)
+			e = q.consumePendingBaseline(context.Background(), &d, saved, batch)
 		}
 		if e != nil {
 			if !errors.Is(e, ErrHistoryCapacity) || len(previousJobs) == 0 {
@@ -239,8 +230,6 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 			// after nearby jobs finish without losing the durable marker.
 			d.Jobs = previousJobs
 		}
-	} else if !errors.Is(err, pebble.ErrNotFound) {
-		return nil, err
 	}
 	if e = q.save(context.Background(), d, batch); e != nil {
 		return nil, e
@@ -642,6 +631,9 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	if e != nil {
 		return HistoryClaim{}, e
 	}
+	if q.store.reorg != nil {
+		return HistoryClaim{}, ErrHistoryRevision
+	}
 	// A canonical revision can change at the same time as the pool scope.
 	// Only BindDataset may adopt that new scope and its matching decoder.
 	if d.OwnerScope != q.store.durable.ScopeHash {
@@ -710,7 +702,7 @@ func (q *HistoryQueue) claimed(d *historyQueueDisk, c HistoryClaim, live bool) (
 	if c.Epoch != q.epoch || c.Token == "" || c.DatasetID != d.DatasetID || c.Revision != d.Revision || c.OwnerScope != d.OwnerScope {
 		return nil, ErrHistoryClaim
 	}
-	if d.Revision != q.revision() {
+	if q.store.reorg != nil || d.Revision != q.revision() {
 		return nil, ErrHistoryRevision
 	}
 	if d.OwnerScope != q.store.durable.ScopeHash {
@@ -922,7 +914,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		return HistoryQueueStatus{}, e
 	}
 	st := HistoryQueueStatus{Chain: d.Chain, Dataset: "configured swap pools and factory deployments", DatasetID: d.DatasetID, Revision: d.Revision, CurrentRevision: q.revision(), CanonicalEpoch: d.CanonicalEpoch, DecoderVersion: q.options.DecoderVersion, Authority: "public-block-complete-receipts-root-and-configured-witnesses", Canonicality: "RPC-observed; finality and independent consensus not established", Jobs: d.Jobs, FactBlocks: d.FactBlocks, Bytes: d.Bytes}
-	st.ScopeStale = d.Revision != st.CurrentRevision || d.OwnerScope != q.store.durable.ScopeHash
+	st.ScopeStale = q.store.reorg != nil || d.Revision != st.CurrentRevision || d.OwnerScope != q.store.durable.ScopeHash
 	st.MaxJobs = q.options.MaxJobs
 	st.MaxBytes = q.options.MaxBytes
 	for i, j := range d.Jobs {
@@ -992,7 +984,7 @@ func (q *HistoryQueue) Facts(ctx context.Context, n uint64) (domain.FactBatch, e
 	if e != nil {
 		return f, e
 	}
-	if d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
+	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
 		return f, ErrHistoryRevision
 	}
 	e = q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &f)
@@ -1025,7 +1017,7 @@ func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandi
 	if e != nil {
 		return nil, e
 	}
-	if d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
+	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
 		return nil, ErrHistoryRevision
 	}
 	e = q.readLocked(historyCandidateKey(d.DatasetID, d.Revision, n), &out)
