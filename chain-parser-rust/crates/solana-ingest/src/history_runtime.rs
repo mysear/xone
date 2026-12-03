@@ -1693,6 +1693,12 @@ impl PublicSource {
         if !status.is_success() {
             return Err(err("HISTORY_HTTP_STATUS"));
         }
+        if response
+            .content_length()
+            .is_some_and(|len| len > maximum as u64)
+        {
+            return Err(err("HISTORY_RESPONSE_BUDGET"));
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -2064,10 +2070,9 @@ impl PublicSource {
         let minimum_tail_wait = deadline.duration_since(start) / 4;
         let mut produced = Vec::with_capacity(slots.len());
         let mut block_evidence = Vec::with_capacity(2 * slots.len());
-        let mut retained_body_bytes = opening
-            .iter()
-            .map(RpcReceipt::encoded_body_len)
-            .sum::<usize>();
+        let mut retained_bytes = opening.iter_mut().try_fold(0usize, |len, receipt| {
+            receipt.encoded_len().map(|size| len + size + 1)
+        })?;
         let mut largest_block = 0usize;
         let mut longest_wave = Duration::ZERO;
         let mut full_successor = None;
@@ -2143,12 +2148,14 @@ impl PublicSource {
             }
             longest_wave = longest_wave.max(wave_started.elapsed());
             deferred_slot = batch.get(wave.len()).copied();
-            for BlockEvidence { block, receipts } in wave {
-                retained_body_bytes += receipts
-                    .iter()
-                    .map(RpcReceipt::encoded_body_len)
-                    .sum::<usize>();
-                if retained_body_bytes > self.limits.max_batch_bytes {
+            for BlockEvidence { block, mut receipts } in wave {
+                retained_bytes += receipts.iter_mut().try_fold(0usize, |len, receipt| {
+                    receipt.encoded_len().map(|size| len + size + 1)
+                })?;
+                retained_bytes += serde_json::to_vec(&block)
+                    .map_err(|_| err("HISTORY_ENCODING"))?
+                    .len();
+                if retained_bytes > self.limits.max_batch_bytes {
                     if produced.is_empty() {
                         return Err(err("HISTORY_PAGE_BUDGET"));
                     }
