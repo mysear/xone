@@ -53,9 +53,17 @@ impl Bound {
 pub struct GraphBound {
     #[serde(flatten)]
     bound: Bound,
+    #[serde(flatten)]
+    scan: GraphBoundScan,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphBoundScan {
     max_hops: usize,
     examined_edges: usize,
     max_examined_edges: usize,
+    enumerated_paths: usize,
     max_enumerated_paths: usize,
 }
 
@@ -70,7 +78,7 @@ pub enum GraphBoundUnavailable {
 
 pub enum GraphBoundEvaluation {
     Available(GraphBound),
-    Unavailable(GraphBoundUnavailable),
+    Unavailable(GraphBoundUnavailable, GraphBoundScan),
 }
 
 pub struct PoolIndex<'a> {
@@ -120,7 +128,7 @@ impl<'a> PoolIndex<'a> {
         Ok(
             match self.evaluate_graph_with_status(graph, endpoints, budget, control, objective)? {
                 GraphBoundEvaluation::Available(bound) => Some(bound),
-                GraphBoundEvaluation::Unavailable(_) => None,
+                GraphBoundEvaluation::Unavailable(..) => None,
             },
         )
     }
@@ -138,9 +146,6 @@ impl<'a> PoolIndex<'a> {
         let max_examined_edges = budget.max_expansions.min(128);
         let max_enumerated_paths = max_examined_edges;
         let (sell, buy) = endpoints;
-        if sell == buy || budget.max_hops == 0 {
-            return Ok(Unavailable(NoPath));
-        }
         let mut scan = SimplePaths {
             graph,
             buy,
@@ -150,15 +155,24 @@ impl<'a> PoolIndex<'a> {
             control,
             paths: Vec::new(),
         };
-        let complete = scan.visit(sell, budget.max_hops, &mut vec![sell], &mut Vec::new());
+        let complete = sell == buy
+            || budget.max_hops == 0
+            || scan.visit(sell, budget.max_hops, &mut vec![sell], &mut Vec::new());
+        let usage = GraphBoundScan {
+            max_hops: budget.max_hops,
+            examined_edges: scan.examined_edges,
+            max_examined_edges,
+            enumerated_paths: scan.paths.len(),
+            max_enumerated_paths,
+        };
         if scan.interrupted() {
-            return Ok(Unavailable(Interrupted));
+            return Ok(Unavailable(Interrupted, usage));
         }
         if !complete {
-            return Ok(Unavailable(ScanLimit));
+            return Ok(Unavailable(ScanLimit, usage));
         }
         if scan.paths.is_empty() {
-            return Ok(Unavailable(NoPath));
+            return Ok(Unavailable(NoPath, usage));
         }
         let bound = evaluate_index(
             &self.by_id,
@@ -168,18 +182,12 @@ impl<'a> PoolIndex<'a> {
             Some(&scan.control),
         )?;
         if scan.interrupted() {
-            return Ok(Unavailable(Interrupted));
+            return Ok(Unavailable(Interrupted, usage));
         }
         let Some(bound) = bound else {
-            return Ok(Unavailable(ModelUnavailable));
+            return Ok(Unavailable(ModelUnavailable, usage));
         };
-        Ok(Available(GraphBound {
-            bound,
-            max_hops: budget.max_hops,
-            examined_edges: scan.examined_edges,
-            max_examined_edges,
-            max_enumerated_paths,
-        }))
+        Ok(Available(GraphBound { bound, scan: usage }))
     }
 }
 
@@ -1152,8 +1160,8 @@ mod tests {
         // At two hops, both paths reach the target through a separate middle token.
         let graph_bound = scan(&pools, 2, 8, deadline).unwrap();
         assert_eq!(graph_bound.bound.candidate_paths, 2);
-        assert_eq!(graph_bound.examined_edges, 4);
-        assert_eq!(graph_bound.max_examined_edges, 8);
+        assert_eq!(graph_bound.scan.examined_edges, 4);
+        assert_eq!(graph_bound.scan.max_examined_edges, 8);
         assert!(scan(&pools, 2, 4, deadline).is_some());
         assert!(scan(&pools, 2, 3, deadline).is_none());
         assert!(scan(&pools, 2, 8, Instant::now()).is_none());
@@ -1179,7 +1187,7 @@ mod tests {
             pool.token1 = "separate-1".into();
             pools.push(pool);
         }
-        assert_eq!(scan(&pools, 2, 8, deadline).unwrap().examined_edges, 4);
+        assert_eq!(scan(&pools, 2, 8, deadline).unwrap().scan.examined_edges, 4);
         let template = pools[0].clone();
         for n in 0..130 {
             let mut pool = template.clone();
@@ -1190,12 +1198,12 @@ mod tests {
             if n == 2 {
                 let indexed = scan(&pools, 2, 5, deadline).unwrap();
                 assert_eq!(indexed.bound.candidate_paths, 2);
-                assert_eq!(indexed.examined_edges, 4);
+                assert_eq!(indexed.scan.examined_edges, 4);
             }
         }
         let indexed = scan(&pools, 2, 4, deadline).unwrap();
         assert_eq!(indexed.bound.candidate_paths, 2);
-        assert_eq!(indexed.examined_edges, 4);
+        assert_eq!(indexed.scan.examined_edges, 4);
         assert!(scan(&pools, 2, 3, deadline).is_none());
         for n in 0..2 {
             let mut first = pools[0].clone();
@@ -1206,7 +1214,7 @@ mod tests {
         }
         let indexed = scan(&pools, 2, 10, deadline).unwrap();
         assert_eq!(indexed.bound.candidate_paths, 10);
-        assert_eq!(indexed.examined_edges, 8);
+        assert_eq!(indexed.scan.examined_edges, 8);
         assert!(scan(&pools, 2, 9, deadline).is_none());
     }
 

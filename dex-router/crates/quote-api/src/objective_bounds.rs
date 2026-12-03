@@ -124,8 +124,9 @@ impl QuoteBounds {
             Some(GraphBoundEvaluation::Available(bound)) => {
                 quality["graphObjectiveBound"] = json!(bound);
             }
-            Some(GraphBoundEvaluation::Unavailable(reason)) => {
+            Some(GraphBoundEvaluation::Unavailable(reason, scan)) => {
                 quality["graphObjectiveBoundUnavailable"] = json!(reason);
+                quality["graphObjectiveBoundScan"] = json!(scan);
             }
             None => {}
         }
