@@ -256,6 +256,24 @@ impl Parser {
             .resolve(&self.config.config.state.path)
             .join("yellowstone")
             .join(chain.key.replace(':', "-"));
+        if !path.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+            let _actor = self.chain_actors[&chain.key].lock().await;
+            let mut store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if !store.active_manifest_refs()?.is_empty() {
+                let proof = store.committed_wal()?;
+                let max_bytes = cfg
+                    .archive_retention
+                    .as_ref()
+                    .map_or(cfg.max_wal_bytes as u64, |retention| retention.max_bytes);
+                let archived = crate::wal_segments::recover_rotated_refs(&path, &proof, max_bytes)?;
+                if archived.is_empty() {
+                    return Err(err("WAL_SEGMENT_COMMITTED_ARCHIVE_MISSING"));
+                }
+                store.release_manifest_refs(&archived)?;
+            }
+        }
         let limits = StreamLimits {
             max_bytes: cfg.max_stream_bytes,
             max_slots: cfg.max_stream_slots,

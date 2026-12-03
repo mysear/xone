@@ -75,6 +75,34 @@ pub(crate) fn read_manifest(path: &Path, max_bytes: u64) -> Result<Manifest> {
     Ok(manifest)
 }
 
+pub(crate) fn recover_rotated_refs(
+    active: &Path,
+    proof: &CommittedWal,
+    max_bytes: u64,
+) -> Result<Vec<crate::owner_scope::NativeManifestRef>> {
+    let root = active.with_extension("archives");
+    let destination = root.join(format!("{}-{}", proof.session_id, proof.cursor.sequence));
+    if !destination
+        .try_exists()
+        .map_err(|_| err("WAL_SEGMENT_READ"))?
+    {
+        return Ok(Vec::new());
+    }
+    let manifest = read_manifest(&destination, max_bytes)?;
+    if manifest.commit
+        != serde_json::to_value(proof).map_err(|_| err("WAL_SEGMENT_ENCODING"))?
+    {
+        return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+    }
+    // A previous process may have crashed after rename and before directory fsync.
+    for directory in [Some(root.as_path()), active.parent()].into_iter().flatten() {
+        std::fs::File::open(directory)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
+    }
+    Ok(manifest.native_refs)
+}
+
 /// Caller supplies live references read from the SAME owner ledger after commit.
 /// Protected segments are never evicted to make a budget pass.
 pub(crate) fn rotate(
