@@ -262,8 +262,10 @@ func TestCatalogPancakeBscLmFixedState(t *testing.T) {
 		})
 	}
 	source.PancakeBscLm.TokenCodeSHA256[candidate.Token0] = strings.Repeat("1", 64)
-	if _, err := catalog.readCurrent(context.Background(), client, candidate, anchor); err == nil {
-		t.Fatal("admitted a token with an incorrect code pin")
+	for _, at := range []ingest.CatalogAnchor{before, anchor} {
+		if _, err := catalog.readCurrent(context.Background(), client, candidate, at); err == nil {
+			t.Fatalf("admitted a token with an incorrect code pin at block %d", at.Height)
+		}
 	}
 }
 

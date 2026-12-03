@@ -35,13 +35,27 @@ func bindCatalogPancakeBscLm(ctx context.Context, client *rpc.Client, policy *co
 		}
 		return catalogCodeDigest(code)
 	}
-	lm, err := readAddress(pool.ID, "lmPool()")
-	if err != nil || lm == domain.SingletonZeroAddress {
-		return err
-	}
 	token0, token1 := policy.TokenCodeSHA256[pool.Token0], policy.TokenCodeSHA256[pool.Token1]
 	if token0 == "" || token1 == "" {
 		return ingest.ErrFactoryAdmission
+	}
+	lm, err := readAddress(pool.ID, "lmPool()")
+	if err != nil {
+		return err
+	}
+	if lm == domain.SingletonZeroAddress {
+		for _, token := range []struct{ address, expected string }{
+			{pool.Token0, token0}, {pool.Token1, token1},
+		} {
+			digest, err := readDigest(token.address)
+			if err != nil {
+				return err
+			}
+			if digest != token.expected {
+				return ingest.ErrFactoryAdmission
+			}
+		}
+		return nil
 	}
 	lmDigest, err := readDigest(lm)
 	if err != nil {
