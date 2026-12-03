@@ -1464,6 +1464,35 @@ async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_keeps_the_durable_parent_when_a_higher_finalized_bank_waits() {
+    let h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    drop(first);
+
+    let retry = h.connection().await;
+    assert_eq!(retry.request.from_slot, Some(101));
+    h.save_manifest(&h.manifest(&retry, 101));
+    h.save_manifest(&h.manifest(&retry, 102));
+    h.send_block(&retry, 101, false).await;
+    retry.send.send(Ok(finalized(102))).await.unwrap();
+    wait(&parser, |s| s.phase == "ASSEMBLING_UNCERTAIN").await;
+    retry.send.send(Ok(finalized(101))).await.unwrap();
+    h.send_block(&retry, 102, false).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.replay_sufficient).await;
+
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 102);
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intermediate_bank_does_not_extend_higher_finalized_deadline() {
     let mut h = Harness::new().await;
     h.cfg

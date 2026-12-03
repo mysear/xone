@@ -356,6 +356,7 @@ impl Parser {
             let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
             let mut published_in_session = false;
             let mut replay_sufficient = false;
+            let mut replay_parent = None;
             let mut finalized_block_deadline = None;
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -495,6 +496,9 @@ impl Parser {
                                 proof.scope.clone(),
                                 record.wal_generation,
                             )?;
+                            if from.is_some() {
+                                replay_parent = Some(proof.parent.anchor.clone());
+                            }
                             assembly_scope = proof.scope.clone();
                             assembler = Some(a);
                         }
@@ -602,9 +606,14 @@ impl Parser {
                             if let Some(from) = from {
                                 let extends_previous = previous.as_ref().is_some_and(|old| {
                                     old.block.number_or_slot.checked_add(1) == Some(from)
-                                        && proof.manifest.parent.slot == old.block.number_or_slot
-                                        && proof.manifest.parent.blockhash == old.block.hash
+                                        && replay_parent.as_ref().is_some_and(|parent| {
+                                            parent.bank.slot == old.block.number_or_slot
+                                                && parent.blockhash == old.block.hash
+                                        })
                                 });
+                                // The assembler proved every link from the initial
+                                // replay anchor, including complete intermediate
+                                // banks that could not reopen quotes by themselves.
                                 if !extends_previous {
                                     return Err(err("STREAM_REPLAY_PARENT_UNPROVEN"));
                                 }
