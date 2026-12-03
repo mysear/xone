@@ -16,6 +16,8 @@ enum Fields {
     Meta,
     Message,
     Header,
+    Instructions,
+    Instruction,
     AddressTableLookups,
     AddressTableLookup,
     LoadedAddresses,
@@ -83,6 +85,10 @@ impl Visitor<'_> for Key {
             (Message, "header") => ("header", Header),
             (Message, "accountKeys") => ("accountKeys", Full),
             (Message, "recentBlockhash") => ("recentBlockhash", Full),
+            (Message, "instructions") => ("instructions", Instructions),
+            (Instruction, "programIdIndex") => ("programIdIndex", Full),
+            (Instruction, "accounts") => ("accounts", Full),
+            (Instruction, "data") => ("data", Full),
             (Message, "addressTableLookups") => ("addressTableLookups", AddressTableLookups),
             (AddressTableLookup, "accountKey") => ("accountKey", Full),
             (AddressTableLookup, "writableIndexes") => ("writableIndexes", Full),
@@ -148,6 +154,7 @@ impl<'de> Visitor<'de> for Fields {
         let element = match self {
             Self::Complete => Some(Self::Complete),
             Self::Transactions => Some(Self::Transaction),
+            Self::Instructions => Some(Self::Instruction),
             Self::AddressTableLookups => Some(Self::AddressTableLookup),
             _ => None,
         };

@@ -462,6 +462,7 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
                                             "numReadonlySignedAccounts":0,
                                             "numReadonlyUnsignedAccounts":0},
                                   "accountKeys":[bs58::encode([1u8;32]).into_string()],
+                                  "instructions":[],
                                   "recentBlockhash":bs58::encode([2u8;32]).into_string()}},
     }]);
     let mut successor = history_block(2, 2, 1, 1);

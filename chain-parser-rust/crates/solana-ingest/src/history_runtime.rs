@@ -93,6 +93,24 @@ mod transaction_version_tests {
                 .0,
             "HISTORY_TRANSACTION_ADDRESS_LOOKUPS"
         );
+        let mut invalid_program = compact.clone();
+        let instruction = invalid_program["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|tx| {
+                tx["transaction"]["message"]["instructions"]
+                    .as_array_mut()?
+                    .first_mut()
+            })
+            .expect("the public block contains an instruction");
+        instruction["programIdIndex"] = json!(256);
+        assert_eq!(
+            block_transactions(&receipt.params[1], &invalid_program)
+                .unwrap_err()
+                .0,
+            "HISTORY_TRANSACTION_INSTRUCTION"
+        );
         for (small, full) in compact_transactions.iter().zip(transactions) {
             assert_eq!(small["version"], full["version"]);
             assert_eq!(
@@ -193,6 +211,7 @@ mod transaction_version_tests {
                                "numReadonlyUnsignedAccounts": 0},
                     "accountKeys": [bs58::encode([1u8; 32]).into_string()],
                     "recentBlockhash": bs58::encode([2u8; 32]).into_string(),
+                    "instructions": [],
                     "transactionConfig": {"computeUnitLimit": 300000},
                 },
                 "signatures": [signature],
@@ -295,7 +314,38 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
     if tx.iter().any(|t| !valid_loaded_addresses(t)) {
         return Err(err("HISTORY_TRANSACTION_ADDRESS_LOOKUPS"));
     }
+    if tx.iter().any(|t| !valid_transaction_instructions(t)) {
+        return Err(err("HISTORY_TRANSACTION_INSTRUCTION"));
+    }
     Ok(tx)
+}
+
+fn valid_transaction_instructions(transaction: &Value) -> bool {
+    let message = &transaction["transaction"]["message"];
+    let static_accounts = message["accountKeys"].as_array().map_or(0, Vec::len);
+    let loaded = &transaction["meta"]["loadedAddresses"];
+    let accounts = static_accounts
+        + loaded["writable"].as_array().map_or(0, Vec::len)
+        + loaded["readonly"].as_array().map_or(0, Vec::len);
+    message["instructions"].as_array().is_some_and(|instructions| {
+        instructions.iter().all(|instruction| {
+            // The program must be a static key and cannot be the fee payer.
+            instruction["programIdIndex"]
+                .as_u64()
+                .is_some_and(|index| index > 0 && index < static_accounts as u64)
+                && instruction["accounts"].as_array().is_some_and(|indices| {
+                    indices.iter().all(|index| {
+                        index.as_u64().is_some_and(|index| index < accounts as u64)
+                    })
+                })
+                && instruction["data"].as_str().is_some_and(|data| {
+                    data.bytes().all(|byte| {
+                        matches!(byte, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' |
+                            b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')
+                    })
+                })
+        })
+    })
 }
 
 fn valid_loaded_addresses(transaction: &Value) -> bool {
