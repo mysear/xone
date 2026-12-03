@@ -78,6 +78,8 @@ def main():
     parser.add_argument('--solana-witness', required=True)
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--solana-capture-timeout', type=int, default=300)
+    parser.add_argument('--require-bidirectional-coverage', action='store_true',
+                        help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
     args = parser.parse_args()
     if not 1 <= args.solana_capture_timeout < args.case_timeout:
         parser.error('the case timeout must exceed the Solana capture timeout')
@@ -105,8 +107,11 @@ def main():
     targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
     result = summarize(targets, observations)
     result['windows'] = outcomes
+    result['bidirectional_coverage_required'] = args.require_bidirectional_coverage
     (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-    return 0 if all(row['status'] == 'PASSED' for row in outcomes) else 1
+    windows_passed = all(row['status'] == 'PASSED' for row in outcomes)
+    coverage_passed = not args.require_bidirectional_coverage or result['bidirectional_coverage_complete']
+    return 0 if windows_passed and coverage_passed else 1
 
 
 if __name__ == '__main__':

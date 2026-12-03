@@ -10,6 +10,8 @@ from configuration import ROOT
 FIELDS = ('chain', 'height', 'blockhash', 'pool_id', 'protocol', 'quote_kind',
           'zero_for_one', 'route_hops', 'report_location')
 MAX_REPORT_BYTES = 128 << 20
+QUOTE_DIRECTIONS = tuple((kind, direction) for kind in ('EXACT_IN', 'EXACT_OUT')
+                         for direction in (True, False))
 PROFILE_FAMILIES = {
     'Uniswap V2': {'uniswap-v2', 'uniswap-v2-complete'},
     'Uniswap V3': {'uniswap-v3'},
@@ -69,6 +71,10 @@ def summarize(targets, observations):
         for family in target['planned_protocols']:
             rows_for_family = [row for row in observations if row['chain'] == chain
                                and matches_profile(family, row['protocol'])]
+            observed = {(row['quote_kind'], row['zero_for_one']) for row in rows_for_family}
+            missing = [{'kind': kind, 'zero_for_one': direction}
+                       for kind, direction in QUOTE_DIRECTIONS
+                       if (kind, direction) not in observed]
             profiles = []
             for profile in sorted({row['protocol'] for row in rows_for_family}):
                 profile_rows = [row for row in rows_for_family if row['protocol'] == profile]
@@ -79,11 +85,14 @@ def summarize(targets, observations):
                         {'kind': kind, 'zero_for_one': zero_for_one,
                          'route_hops': sorted({row['route_hops'] for row in profile_rows
                                               if row['quote_kind'] == kind and row['zero_for_one'] == zero_for_one})}
-                        for kind in ('EXACT_IN', 'EXACT_OUT') for zero_for_one in (True, False)
+                        for kind, zero_for_one in QUOTE_DIRECTIONS
                     ],
                 })
-            rows.append({'chain': chain, 'planned_protocol': family, 'profiles': profiles})
-    return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows}
+            rows.append({'chain': chain, 'planned_protocol': family, 'profiles': profiles,
+                         'missing_directions': missing})
+    return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
+            'bidirectional_coverage_complete': bool(rows)
+            and all(not row['missing_directions'] for row in rows)}
 
 
 def main():
