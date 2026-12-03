@@ -993,6 +993,9 @@ fn search_candidates_inner(
             if exact_in_input_token(pool, e)? != source.as_str() {
                 return Err(err("EXACT_IN_GRAPH_TOKEN_BINDING"));
             }
+            if blocked.contains_key(&e.pool_id) {
+                continue;
+            }
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
             }
