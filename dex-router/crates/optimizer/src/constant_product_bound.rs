@@ -268,7 +268,7 @@ pub(super) fn reserve_split_proposals<'a>(
         paths,
         matches!(quantity, Quantity::Output),
         Coverage::Proposals,
-        None,
+        &can_continue,
     ) else {
         return Vec::new();
     };
@@ -289,6 +289,7 @@ fn evaluate_index<'a>(
     coverage: Coverage,
     control: Option<&SearchControl<'_>>,
 ) -> Result<Option<Bound>> {
+    let can_continue = || !control.is_some_and(interrupted);
     let mut candidate_paths = 0;
     let exact_out = matches!(&objective, Objective::ExactOut { .. });
     let Some(rates) = max_path_rate(
@@ -296,7 +297,7 @@ fn evaluate_index<'a>(
         paths.into_iter().inspect(|_| candidate_paths += 1),
         exact_out,
         coverage,
-        control,
+        &can_continue,
     ) else {
         return Ok(None);
     };
@@ -310,7 +311,6 @@ fn evaluate_index<'a>(
     if control.is_some_and(interrupted) {
         return Ok(None);
     }
-    let can_continue = || !control.is_some_and(interrupted);
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
@@ -438,7 +438,7 @@ fn max_path_rate<'a>(
     paths: impl IntoIterator<Item = &'a [Edge]>,
     exact_out: bool,
     coverage: Coverage,
-    control: Option<&SearchControl<'_>>,
+    can_continue: impl Fn() -> bool,
 ) -> Option<PathRates> {
     let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
@@ -446,13 +446,16 @@ fn max_path_rate<'a>(
     let mut effective_input_reserve = Some(BigUint::zero());
     let mut curves = Vec::new();
     for path in paths {
-        if control.is_some_and(interrupted) || path.is_empty() {
+        if !can_continue() || path.is_empty() {
             return None;
         }
         let mut used = BTreeSet::new();
         let (mut output_rate, mut input_rate) = (BigUint::one(), BigUint::one());
         let mut curvature = BigUint::zero();
         for edge in path {
+            if !can_continue() {
+                return None;
+            }
             let pool = by_id.get(edge.pool_id.as_str())?;
             if pool.protocol != edge.protocol
                 || pool.token_behavior != "standard"
@@ -494,10 +497,10 @@ fn max_path_rate<'a>(
                 return None;
             }
             if effective_input_reserve.is_some() {
-                if matches!(*edge_scope, Scope::WithReserveV2 | Scope::WithPancakeV2)
-                    || (matches!(coverage, Coverage::Proposals)
-                        && *edge_scope == Scope::StandardUniswapV2)
-                {
+                if matches!(
+                    *edge_scope,
+                    Scope::StandardUniswapV2 | Scope::WithReserveV2 | Scope::WithPancakeV2
+                ) {
                     // Coalescing same-direction fills at the starting reserves
                     // can only improve output: sequential fills keep fees in
                     // the input reserve and intermediate integer rounding
@@ -1058,8 +1061,8 @@ mod tests {
                 "scope": "RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT",
                 "objective": "GROSS_OUTPUT_UPPER_BOUND",
                 "candidatePaths": 2,
-                "limitAtoms": "149",
-                "gapAtoms": "7",
+                "limitAtoms": "145",
+                "gapAtoms": "3",
             })
         );
         let quote_out = evaluate(
@@ -1072,8 +1075,8 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(quote_out.limit_atoms, "95");
-        assert_eq!(quote_out.gap_atoms, "5");
+        assert_eq!(quote_out.limit_atoms, "98");
+        assert_eq!(quote_out.gap_atoms, "2");
     }
 
     #[test]
@@ -1086,7 +1089,7 @@ mod tests {
             [forward.as_slice(), reverse.as_slice()],
             false,
             Coverage::Retained,
-            None,
+            || true,
         )
         .is_none());
         pools[0]
@@ -1102,7 +1105,7 @@ mod tests {
             [forward.as_slice()],
             false,
             Coverage::Retained,
-            None,
+            || true,
         )
         .is_none());
     }
@@ -1243,7 +1246,7 @@ mod tests {
                 path_slices,
                 false,
                 Coverage::Retained,
-                None,
+                || true,
             )
             .unwrap();
             let mut tighter_in = false;
