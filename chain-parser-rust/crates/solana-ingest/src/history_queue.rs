@@ -1889,6 +1889,9 @@ impl HistoryQueue {
     }
 
     pub(crate) fn claim_pages(&self, now: u64, maximum: u8) -> Result<Vec<HistoryClaim>> {
+        if maximum == 0 {
+            return Ok(Vec::new());
+        }
         let mut db = self.lock_history_operation(None)?;
         let mut s = self.state(&db)?;
         if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
@@ -1938,15 +1941,12 @@ impl HistoryQueue {
                 job.consecutive_failures = 0;
             }
         }
-        if s.session != db.scope_session {
+        let session_changed = s.session != db.scope_session;
+        if session_changed {
             s.epoch = hash(&(&s.epoch, db.scope_session))?;
             s.session = db.scope_session;
             for j in s.jobs.values_mut() {
-                if j.phase == HistoryPhase::Running {
-                    j.phase = HistoryPhase::Pending;
-                    j.lease_until_ms = 0;
-                    j.claim_head = None;
-                }
+                j.release_running_claim();
             }
         }
         // Give the earliest gap one retry without fresh sibling reads. A
@@ -1962,7 +1962,7 @@ impl HistoryQueue {
             None => s.next_claim_id(now),
         };
         let Some(id) = next else {
-            if resume {
+            if resume || session_changed {
                 save(&mut db, &s, limits)?;
             }
             return Ok(Vec::new());
