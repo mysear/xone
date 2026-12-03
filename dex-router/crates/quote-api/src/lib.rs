@@ -437,7 +437,12 @@ impl Api {
         {
             return Err(err("SNAPSHOT_REORGED"));
         }
-        let age = now_ms().saturating_sub(v.reference.block.timestamp_ms);
+        let now = now_ms();
+        let timestamp = v.reference.block.timestamp_ms;
+        if timestamp > now.saturating_add(30_000) {
+            return Err(err("STATE_CLOCK_SKEW"));
+        }
+        let age = now.saturating_sub(timestamp);
         if age > self.config.config.routing.max_state_age_ms {
             return Err(err("STATE_TOO_OLD"));
         }
@@ -1538,6 +1543,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "CHAIN_NOT_READY"
         | "STATE_TOO_OLD"
+        | "STATE_CLOCK_SKEW"
         | "QUOTE_HEAD_UNAVAILABLE"
         | "PREPARATION_BLOCK_UNAVAILABLE"
         | "CHECKPOINT_PEER_UNAVAILABLE"
