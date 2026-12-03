@@ -103,6 +103,16 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_RESPONSE_LIMIT")
 	}
 	if res.StatusCode != 200 {
+		if res.StatusCode == http.StatusBadRequest && method == "eth_getProof" {
+			var reply rpcResponse
+			if json.Unmarshal(b, &reply) == nil && reply.JSONRPC == "2.0" && reply.ID == 1 &&
+				reply.Result == nil && reply.Error != nil && reply.Error.Code == 27 {
+				height, found := strings.CutPrefix(reply.Error.Message, "Unknown state. First available state is ")
+				if number, err := strconv.ParseUint(height, 10, 64); found && err == nil && strconv.FormatUint(number, 10) == height {
+					return &CallError{Class: Unavailable, Code: ErrProofBlockStateUnavailable.Error(), Cause: ErrProofBlockStateUnavailable}
+				}
+			}
+		}
 		return fmt.Errorf("RPC_HTTP_%d", res.StatusCode)
 	}
 	if batch, ok := params.(ethCallBatch); ok {
