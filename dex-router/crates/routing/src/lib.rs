@@ -372,7 +372,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V5";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V6";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1068,7 +1068,9 @@ fn search_candidates_inner(
     }
     let balanced = balanced_split_probes(&probes[1..], input).collect::<Vec<_>>();
     let mut pool_limit_hit = false;
+    let mut hop_group = 0;
     'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
+        hop_group += 1;
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
@@ -1107,7 +1109,10 @@ fn search_candidates_inner(
                 continue;
             }
             if let Some(limit) = execution.max_pools_per_hop {
-                if !hop_pools.contains(e.pool_id.as_str()) && hop_pools.len() >= limit {
+                if e.to != buy
+                    && (hop_pools.len() > limit
+                        || hop_pools.len() == limit && !hop_pools.contains(e.pool_id.as_str()))
+                {
                     pool_limit_hit = true;
                     continue;
                 }
@@ -1228,7 +1233,7 @@ fn search_candidates_inner(
                         if execution.max_pools_per_hop.is_some() {
                             hop_pools.insert(e.pool_id.as_str());
                         }
-                        found.push((path, probe_out, probe_in));
+                        found.push((path, probe_out, probe_in, hop_group));
                     }
                     if exhausted || refinement_deadline_hit {
                         break 'search;
@@ -1337,6 +1342,35 @@ fn search_candidates_inner(
         }
     }
     execution.check_deadline()?;
+    if let Some(limit) = execution.max_pools_per_hop {
+        // Compare terminal pools using the quotes observed under the request budget.
+        found.sort_by(|a, b| {
+            a.3.cmp(&b.3).then_with(|| {
+                match (a.0.amount_in == *input, b.0.amount_in == *input) {
+                    (true, true) => b.0.amount_out.cmp(&a.0.amount_out),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => compare_output_rates((&a.1, &a.2), (&b.1, &b.2)),
+                }
+            })
+        });
+        let mut group = 0;
+        let mut retained = BTreeSet::new();
+        found.retain(|candidate| {
+            if group != candidate.3 {
+                group = candidate.3;
+                retained.clear();
+            }
+            let pool_id = &candidate.0.edges.last().expect("complete path").pool_id;
+            if retained.len() < limit || retained.contains(pool_id) {
+                retained.insert(pool_id.clone());
+                true
+            } else {
+                pool_limit_hit = true;
+                false
+            }
+        });
+    }
     if found.is_empty() {
         execution.check_budget()?;
         if exhausted
