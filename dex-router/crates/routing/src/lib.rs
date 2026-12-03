@@ -418,7 +418,7 @@ fn prioritize_split_capacity<T>(
     if cover_limit <= 1 || candidates.len() <= limit {
         return Ok(());
     }
-    let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>| {
+    let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>, allow_shrunk_final| {
         let mut pools = BTreeSet::new();
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
@@ -437,7 +437,12 @@ fn prioritize_split_capacity<T>(
             }
             if let Some(cap) = max_input {
                 let next_input = &used_input + &input.0;
-                if next_input > cap.0 {
+                if next_input > cap.0
+                    && !(allow_shrunk_final
+                        && used_input < cap.0
+                        && !selected.is_empty()
+                        && &total + &amount.0 > target.0)
+                {
                     continue;
                 }
                 used_input = next_input;
@@ -454,16 +459,16 @@ fn prioritize_split_capacity<T>(
         }
         Ok(None)
     };
-    if disjoint_cover(&mut candidates[..limit].iter())?.is_some() {
+    if disjoint_cover(&mut candidates[..limit].iter(), false)?.is_some() {
         return Ok(());
     }
-    if let Some(cover) = disjoint_cover(&mut candidates.iter())? {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter(), false)? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
     }
     // Stable sorting preserves the rate ordering for equal capacities.
     candidates.sort_by(|a, b| probe(b).map(|p| p.0).cmp(&probe(a).map(|p| p.0)));
-    if let Some(cover) = disjoint_cover(&mut candidates.iter())? {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter(), false)? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
     }
@@ -475,6 +480,7 @@ fn prioritize_split_capacity<T>(
                 .iter()
                 .enumerate()
                 .filter_map(|(index, candidate)| (index != skip).then_some(candidate)),
+            false,
         )? {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
             return Ok(());
@@ -489,7 +495,13 @@ fn prioritize_split_capacity<T>(
             .filter_map(|candidate| probe(candidate).map(|(_, input)| (input, candidate)))
             .collect();
         affordable.sort_by_key(|(input, _)| *input);
-        if let Some(cover) = disjoint_cover(&mut affordable.into_iter().map(|(_, route)| route))? {
+        let mut ordered = affordable.into_iter().map(|(_, route)| route);
+        let cover = disjoint_cover(&mut ordered.clone(), false)?;
+        let cover = match cover {
+            Some(cover) => Some(cover),
+            None => disjoint_cover(&mut ordered, true)?,
+        };
+        if let Some(cover) = cover {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         }
     }
