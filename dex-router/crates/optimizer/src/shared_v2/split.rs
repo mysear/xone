@@ -178,6 +178,22 @@ pub(super) fn refine(
         }
     }
 
+    let evaluate = |proposal: &[BigUint], remaining: &mut usize| {
+        *remaining -= count;
+        branches
+            .iter()
+            .zip(&branch_states)
+            .zip(proposal)
+            .map(|((path, branch), units)| replay(branch, path, units.clone()))
+            .sum::<Option<BigUint>>()
+    };
+    let improves = |candidate: &BigUint, current: &BigUint| {
+        if reverse {
+            candidate < current
+        } else {
+            candidate > current
+        }
+    };
     let mut best: Option<(Vec<BigUint>, BigUint)> = None;
     let mut seen = BTreeSet::new();
     for proposal in proposals {
@@ -187,30 +203,47 @@ pub(super) fn refine(
         if *remaining < count {
             break;
         }
-        if !seen.insert(proposal.clone()) {
-            continue;
-        }
-        *remaining -= count;
-        let Some(objective) = branches
-            .iter()
-            .zip(&branch_states)
-            .zip(&proposal)
-            .map(|((path, branch), units)| replay(branch, path, units.clone()))
-            .sum::<Option<BigUint>>()
-        else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(_, old)| {
-            if reverse {
-                objective < *old
-            } else {
-                objective > *old
+        if seen.insert(proposal.clone()) {
+            if let Some(objective) = evaluate(&proposal, remaining) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, old)| improves(&objective, old))
+                {
+                    best = Some((proposal, objective));
+                }
             }
-        }) {
-            best = Some((proposal, objective));
         }
     }
-    let (units, _) = best?;
+    let (mut units, mut objective) = best?;
+    if atom_parts.is_none() {
+        // Integer settlement can favor a neighbor of the smooth optimum
+        // or grid winner. Check one atom across each ordered branch pair.
+        let center = units.clone();
+        let atom = BigUint::one();
+        'neighbors: for (donor, share) in center.iter().enumerate() {
+            if share <= &atom {
+                continue;
+            }
+            for receiver in (0..count).filter(|&receiver| receiver != donor) {
+                if !can_continue() {
+                    return None;
+                }
+                if *remaining < count {
+                    break 'neighbors;
+                }
+                let mut proposal = center.clone();
+                proposal[donor] -= &atom;
+                proposal[receiver] += &atom;
+                if seen.insert(proposal.clone()) {
+                    if let Some(candidate) = evaluate(&proposal, remaining) {
+                        if improves(&candidate, &objective) {
+                            (units, objective) = (proposal, candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
     (units != original).then_some(units)
 }
 
