@@ -92,13 +92,21 @@ fn bracket_slopes(
     Some((denominator, [lower, upper]))
 }
 
-fn envelopes(curves: &[Curve], max_rate: (&BigUint, &BigUint), input: &BigUint) -> Vec<Envelope> {
-    let Some((denominator, slopes)) = bracket_slopes(curves, max_rate, input, Quantity::Input, || true)
+fn envelopes(
+    curves: &[Curve],
+    max_rate: (&BigUint, &BigUint),
+    amount: &BigUint,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Envelope> {
+    let Some((denominator, slopes)) =
+        bracket_slopes(curves, max_rate, amount, quantity, &can_continue)
     else {
         return Vec::new();
     };
     slopes
         .into_iter()
+        .take_while(|_| can_continue())
         .filter(|&slope| slope > 0)
         .map(|slope| {
             let numerator = max_rate.0 * slope;
@@ -129,7 +137,8 @@ pub(super) fn split_proposals(
     if !(2..=MAX_CURVES).contains(&curves.len()) || max_splits < 2 {
         return Vec::new();
     }
-    let Some((denominator, slopes)) = bracket_slopes(curves, max_rate, amount, quantity, &can_continue)
+    let Some((denominator, slopes)) =
+        bracket_slopes(curves, max_rate, amount, quantity, &can_continue)
     else {
         return Vec::new();
     };
@@ -174,6 +183,7 @@ pub(super) fn output_upper(
     curves: &[Curve],
     max_rate: (&BigUint, &BigUint),
     input: &BigUint,
+    can_continue: impl Fn() -> bool,
 ) -> Option<BigUint> {
     if let [curve] = curves {
         return Some(&curve.output * input / (&curve.input + &curve.curvature * input));
@@ -181,7 +191,7 @@ pub(super) fn output_upper(
     if curves.is_empty() || curves.len() > MAX_CURVES {
         return None;
     }
-    envelopes(curves, max_rate, input)
+    envelopes(curves, max_rate, input, Quantity::Input, can_continue)
         .into_iter()
         .map(|line| {
             let linear = ceil_div((line.numerator * input) << PRECISION_BITS, line.denominator);
@@ -195,6 +205,7 @@ pub(super) fn input_lower(
     max_rate: (&BigUint, &BigUint),
     output: &BigUint,
     selected_input: &BigUint,
+    can_continue: impl Fn() -> bool,
 ) -> Option<BigUint> {
     if let [curve] = curves {
         let capacity = &curve.curvature * output;
@@ -207,14 +218,27 @@ pub(super) fn input_lower(
         return None;
     }
     let scaled_output = output << PRECISION_BITS;
-    envelopes(curves, max_rate, selected_input)
-        .into_iter()
-        .filter(|line| scaled_output > line.intercept)
-        .map(|line| {
-            ceil_div(
-                (&scaled_output - line.intercept) * line.denominator,
-                line.numerator << PRECISION_BITS,
-            )
-        })
-        .max()
+    envelopes(
+        curves,
+        max_rate,
+        selected_input,
+        Quantity::Input,
+        &can_continue,
+    )
+    .into_iter()
+    .chain(envelopes(
+        curves,
+        max_rate,
+        output,
+        Quantity::Output,
+        can_continue,
+    ))
+    .filter(|line| scaled_output > line.intercept)
+    .map(|line| {
+        ceil_div(
+            (&scaled_output - line.intercept) * line.denominator,
+            line.numerator << PRECISION_BITS,
+        )
+    })
+    .max()
 }

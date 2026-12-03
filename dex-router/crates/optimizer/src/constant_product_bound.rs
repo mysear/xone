@@ -310,6 +310,7 @@ fn evaluate_index<'a>(
     if control.is_some_and(interrupted) {
         return Ok(None);
     }
+    let can_continue = || !control.is_some_and(interrupted);
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
@@ -322,9 +323,12 @@ fn evaluate_index<'a>(
             } else {
                 (&input.0 * &output_rate) / &input_rate
             };
-            if let Some(tighter) =
-                reserve_curve_bound::output_upper(&curves, (&output_rate, &input_rate), &input.0)
-            {
+            if let Some(tighter) = reserve_curve_bound::output_upper(
+                &curves,
+                (&output_rate, &input_rate),
+                &input.0,
+                can_continue,
+            ) {
                 limit = limit.min(tighter);
             }
             if limit < selected_output.0 {
@@ -354,6 +358,7 @@ fn evaluate_index<'a>(
                 (&output_rate, &input_rate),
                 &output.0,
                 &selected_input.0,
+                can_continue,
             ) {
                 limit = limit.max(tighter);
             }
