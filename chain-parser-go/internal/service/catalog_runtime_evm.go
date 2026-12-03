@@ -203,12 +203,17 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 		if pool.PancakeBscLm != nil {
 			core = pool.PancakeBscLm.Ledger.Core
 		}
-		if core == nil || pool.FeeNumerator != uint64(c.Fee) || core.TickSpacing != c.TickSpacing {
+		if core == nil || core.Factory != c.Factory ||
+			pool.FeeNumerator != uint64(c.Fee) || core.TickSpacing != c.TickSpacing {
 			return fail(ingest.ErrFactoryAdmission)
 		}
 	}
 	if c.Version == ingest.SlipstreamFactory &&
 		(pool.SlipstreamContext == nil || pool.SlipstreamContext.Core == nil || pool.SlipstreamContext.Core.TickSpacing != c.TickSpacing) {
+		return fail(ingest.ErrFactoryAdmission)
+	}
+	if c.Version == ingest.LfjV21Factory &&
+		(pool.Lfj == nil || pool.Lfj.Factory != c.Factory || pool.Lfj.BinStep != c.BinStep) {
 		return fail(ingest.ErrFactoryAdmission)
 	}
 	if err = pool.Validate(); err != nil {
