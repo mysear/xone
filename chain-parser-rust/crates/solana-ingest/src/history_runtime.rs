@@ -1172,12 +1172,16 @@ struct ReadHistoryPage {
 
 impl PublicSource {
     fn charge(&self, bytes: usize) -> Result<()> {
-        self.remaining
+        let previous = self
+            .remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(bytes)
+                Some(remaining.saturating_sub(bytes))
             })
-            .map(|_| ())
-            .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))
+            .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))?;
+        if bytes > previous {
+            return Err(err("HISTORY_RESPONSE_BUDGET"));
+        }
+        Ok(())
     }
 
     fn charge_transactions(&self, bytes: usize) -> Result<()> {
