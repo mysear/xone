@@ -56,6 +56,7 @@ pub struct GraphBound {
     max_hops: usize,
     examined_edges: usize,
     max_examined_edges: usize,
+    max_enumerated_paths: usize,
 }
 
 pub struct PoolIndex<'a> {
@@ -103,6 +104,7 @@ impl<'a> PoolIndex<'a> {
         objective: Objective<'_>,
     ) -> Result<Option<GraphBound>> {
         let max_examined_edges = budget.max_expansions.min(128);
+        let max_enumerated_paths = max_examined_edges;
         let (sell, buy) = endpoints;
         if sell == buy || budget.max_hops == 0 {
             return Ok(None);
@@ -112,6 +114,7 @@ impl<'a> PoolIndex<'a> {
             buy,
             examined_edges: 0,
             max_examined_edges,
+            max_enumerated_paths,
             control,
             paths: Vec::new(),
         };
@@ -135,6 +138,7 @@ impl<'a> PoolIndex<'a> {
             max_hops: budget.max_hops,
             examined_edges: scan.examined_edges,
             max_examined_edges,
+            max_enumerated_paths,
         }))
     }
 }
@@ -144,6 +148,7 @@ struct SimplePaths<'a> {
     buy: &'a str,
     examined_edges: usize,
     max_examined_edges: usize,
+    max_enumerated_paths: usize,
     control: SearchControl<'a>,
     paths: Vec<Vec<Edge>>,
 }
@@ -163,7 +168,7 @@ impl<'a> SimplePaths<'a> {
 
     fn record_path<'edge>(&mut self, edges: impl Iterator<Item = &'edge Edge>) -> bool {
         // Parallel edges can produce more paths than edge reads. Bound both.
-        if self.paths.len() == self.max_examined_edges || self.interrupted() {
+        if self.paths.len() == self.max_enumerated_paths || self.interrupted() {
             return false;
         }
         self.paths.push(edges.cloned().collect());

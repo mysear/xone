@@ -600,6 +600,7 @@ async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
             assert_eq!(bound["candidatePaths"], 3);
             assert_eq!(bound["maxHops"], 2);
             assert_eq!(bound["examinedEdges"], 4);
+            assert_eq!(bound["maxEnumeratedPaths"], bound["maxExaminedEdges"]);
             assert_eq!(bound["limitAtoms"], limit.to_string());
             assert_eq!(bound["gapAtoms"], gap.to_string());
         }
