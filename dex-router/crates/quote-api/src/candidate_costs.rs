@@ -236,11 +236,29 @@ impl Model {
         if let Some(assessment) = self.assessed_plans.get(plan_hash) {
             return Ok(assessment.clone());
         }
+        let plan_hash = plan_hash.clone();
+        let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
+        if !matches!(&assessment, CandidateCost::BudgetExhausted) {
+            // Repeated plans share their completed assessment for this quote,
+            // including unavailable costs after a bounded attempt.
+            self.assessed_plans.insert(plan_hash, assessment.clone());
+        }
+        Ok(assessment)
+    }
+
+    fn evaluate_plan(
+        &mut self,
+        selection: Selection,
+        plan_hash: &str,
+        input: &Amount,
+        output: &Amount,
+        exact_out: bool,
+    ) -> Result<CandidateCost> {
         if Instant::now() >= self.fee_cutoff {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
         if let Some(api) = self.solana_api.clone() {
-            return self.evaluate_solana(api, selection, input, output, exact_out);
+            return self.evaluate_solana(api, selection, plan_hash, input, output, exact_out);
         }
         let Some(backend) = self.backend.clone() else {
             return self.missing("LOCAL_BACKEND_UNAVAILABLE");
@@ -271,7 +289,7 @@ impl Model {
                     match backend.op_template(&self.config, &selection, template_deadline) {
                         Ok(template) => {
                             reserves.by_plan.insert(
-                                plan_hash.clone(),
+                                    plan_hash.to_owned(),
                                 json!({"input":input,"output":output,
                                     "sourceAnchor":template["sourceAnchor"],
                                     "bundleHash":template["bundleHash"],
@@ -286,10 +304,6 @@ impl Model {
             if Instant::now() >= self.fee_cutoff {
                 return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
             }
-            // The same allocation can be encountered in multiple search phases.
-            // A failed template attempt must consume budget only once per plan.
-            self.assessed_plans
-                .insert(plan_hash.clone(), CandidateCost::Unavailable);
             return self.missing("OP_SIGNED_ENVELOPE_REQUIRED");
         }
         let binding = match backend.candidate_binding(&self.config, &selection) {
@@ -305,7 +319,6 @@ impl Model {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
         self.attempts += 1;
-        let plan_hash = plan_hash.clone();
         let context = selection.context().clone();
         let config = self.config.clone();
         let cancelled = self.cancelled.clone();
@@ -331,8 +344,7 @@ impl Model {
                 .entry("EXECUTION_OR_AUTHORIZED_VALUATION_UNAVAILABLE".into())
                 .or_default() += 1;
         }
-        self.evidence.insert(plan_hash.clone(), response);
-        self.assessed_plans.insert(plan_hash, assessment.clone());
+        self.evidence.insert(plan_hash.to_owned(), response);
         Ok(assessment)
     }
 
@@ -340,6 +352,7 @@ impl Model {
         &mut self,
         api: crate::Api,
         selection: Selection,
+        plan_hash: &str,
         input: &Amount,
         output: &Amount,
         exact_out: bool,
@@ -355,10 +368,6 @@ impl Model {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
         self.attempts += 1;
-        let plan_hash = match &selection {
-            Selection::ExactIn(c) => c.plan.plan_hash.clone(),
-            Selection::ExactOut(c) => c.plan.plan_hash.clone(),
-        };
         let evidence = self.runtime.block_on(await_execution(
             async move {
                 tokio::time::timeout_at(
@@ -393,17 +402,15 @@ impl Model {
             if evidence["quoteViewId"] != self.view.view_id {
                 return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
             }
-            audited_solana_rejection(&evidence, &context, &plan_hash, &self.view.reference)?;
-            self.evidence.insert(plan_hash.clone(), evidence);
-            self.assessed_plans
-                .insert(plan_hash, CandidateCost::ExecutionRejected);
+            audited_solana_rejection(&evidence, &context, plan_hash, &self.view.reference)?;
+            self.evidence.insert(plan_hash.to_owned(), evidence);
             return Ok(CandidateCost::ExecutionRejected);
         }
         if needs_price {
             let native = audited_solana_fee(
                 &evidence,
                 &context,
-                &plan_hash,
+                plan_hash,
                 input,
                 output,
                 exact_out,
@@ -419,6 +426,7 @@ impl Model {
             }
             if let Some(Err(error)) = self.solana_price.as_ref() {
                 let reason = error.0.clone();
+                self.evidence.insert(plan_hash.to_owned(), evidence);
                 return self.missing(&reason);
             }
             let price = self
@@ -428,7 +436,10 @@ impl Model {
                 .ok_or_else(|| err("SOLANA_CANDIDATE_COST_VALUATION_BINDING"))?;
             evidence["tokenValuation"] = match price.fee_evidence(&native) {
                 Ok(value) => value,
-                Err(error) if error.0 == "AMOUNT_OVERFLOW" => return self.missing(&error.0),
+                Err(error) if error.0 == "AMOUNT_OVERFLOW" => {
+                    self.evidence.insert(plan_hash.to_owned(), evidence);
+                    return self.missing(&error.0);
+                }
                 Err(error) => return Err(error),
             };
             evidence
@@ -440,16 +451,14 @@ impl Model {
         let fee = audited_solana_cost(
             &evidence,
             &context,
-            &plan_hash,
+            plan_hash,
             input,
             output,
             exact_out,
             &self.view.reference,
         )?;
-        self.evidence.insert(plan_hash.clone(), evidence);
-        let assessment = CandidateCost::Priced(fee);
-        self.assessed_plans.insert(plan_hash, assessment.clone());
-        Ok(assessment)
+        self.evidence.insert(plan_hash.to_owned(), evidence);
+        Ok(CandidateCost::Priced(fee))
     }
 
     pub(crate) fn finish(self, ranking: &CostRanking, selected_hash: &str) -> Value {
@@ -1293,10 +1302,21 @@ fn disclose_solana(
     }
     let snapshot = serde_json::from_value(quote["snapshotRef"].clone()).map_err(|_| bad())?;
     let exact_out = quote["kind"] == "EXACT_OUT";
-    let fee = audited_solana_cost(
-        evidence, context, plan_hash, input, output, exact_out, &snapshot,
-    )?;
     let valuation = &evidence["tokenValuation"];
+    let unpriced =
+        valuation.is_null() && !solana_fee_uses_native_units(cost_token(context, exact_out));
+    let fee = if unpriced {
+        if applied {
+            return Err(bad());
+        }
+        audited_solana_fee(
+            evidence, context, plan_hash, input, output, exact_out, &snapshot,
+        )?
+    } else {
+        audited_solana_cost(
+            evidence, context, plan_hash, input, output, exact_out, &snapshot,
+        )?
+    };
     if !valuation.is_null() && valuation["priceBookHash"] != ranking["priceBookHash"] {
         return Err(bad());
     }
@@ -1309,7 +1329,9 @@ fn disclose_solana(
     costs["selectedPlanHash"] = plan_hash.into();
     costs["quoteRankingApplied"] = applied.into();
     costs["completeQuoteCosts"] = false.into();
-    costs["tokenValuationStatus"] = if valuation.is_null() {
+    costs["tokenValuationStatus"] = if unpriced {
+        "UNAVAILABLE"
+    } else if valuation.is_null() {
         "NATIVE_UNIT_IDENTITY"
     } else {
         "AUTHORIZED_SAME_BANK_ORACLE_RATIO"
@@ -1675,6 +1697,27 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.0, "SOLANA_CANDIDATE_COST_BINDING");
+
+        context.buy_token = context.sell_token.clone() + "-non-native";
+        let mut unpriced = evidence.clone();
+        unpriced["buyToken"] = context.buy_token.clone().into();
+        unpriced.as_object_mut().unwrap().remove("bindingHash");
+        unpriced["bindingHash"] = hash(&unpriced).unwrap().into();
+        gross_ranking["selectedExecution"] = unpriced.clone();
+        gross_ranking["candidateExecutions"]["plan"] = unpriced;
+        quote["costs"] = json!({});
+        disclose(
+            &mut quote,
+            &gross_ranking,
+            &context,
+            "plan",
+            &"12".parse().unwrap(),
+            &"10".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(quote["costs"]["networkFeeNative"], "11");
+        assert_eq!(quote["costs"]["tokenValuationStatus"], "UNAVAILABLE");
+        assert!(quote["costs"]["rankingObjective"].is_null());
     }
 
     fn record(fee: &str) -> (Context, Value) {
