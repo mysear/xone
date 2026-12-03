@@ -150,6 +150,11 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		return e
 	}
 	size := len(raw) + 2
+	revertedBytes, e := json.Marshal(reverted)
+	if e != nil {
+		return e
+	}
+	factBytes := len(revertedBytes)
 	for branch[len(branch)-1].Reference.Block.Number < head.Number {
 		if ctx.Err() != nil {
 			return errors.New("REORG_DEADLINE")
@@ -177,6 +182,16 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		if size > s.cfg.Config.Journal.MaxBytes {
 			return errors.New("REORG_STAGE_LIMIT")
 		}
+		encodedFacts, err := json.Marshal(facts)
+		if err != nil {
+			return err
+		}
+		// Reserve room before retaining the batch. Replacement swaps can be
+		// substantially larger than the corresponding pool-state snapshots.
+		if len(encodedFacts) > s.cfg.Config.Journal.MaxBytes-factBytes {
+			return errors.New("REORG_STAGE_LIMIT")
+		}
+		factBytes += len(encodedFacts)
 		factBlocks = append(factBlocks, facts...)
 		branch = append(branch, next)
 	}
