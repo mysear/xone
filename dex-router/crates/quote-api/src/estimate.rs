@@ -99,6 +99,7 @@ impl Api {
                 .map_err(|_| err("BUDGET_EXHAUSTED"))?
                 .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
+        response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         self.apply_state_policy(&view, policy.as_ref(), deadline, &mut response)
             .await?;
         if Instant::now() >= deadline {
