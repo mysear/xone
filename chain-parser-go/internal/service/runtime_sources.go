@@ -352,7 +352,11 @@ func (s *Service) ensureRuntimeCatalogAnchor(ctx context.Context, ch config.Chai
 	catalog := s.catalogRuntime[ch.Key]
 	a, f := runtimeAnchor(ref), runtimeFence(ref)
 	catalog.mu.Lock()
-	same := catalog.active && catalog.disk.Fence == f && catalog.anchor == a
+	// begin installs the anchor before candidate admission. A retry can
+	// reuse it only if online admission completed or there is no work.
+	onlineAdmitted := catalog.online.Ready || len(catalog.candidates[ingest.CatalogOnline]) == 0
+	same := catalog.active && !catalog.blocked && !catalog.closed &&
+		catalog.disk.Fence == f && catalog.anchor == a && onlineAdmitted
 	catalog.mu.Unlock()
 	if catalog.busy.Load() {
 		return ingest.ErrFactoryBusy

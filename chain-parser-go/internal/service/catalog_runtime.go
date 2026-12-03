@@ -584,6 +584,14 @@ func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAn
 				if ns == ingest.CatalogHistory {
 					continue
 				}
+				// Admission can fail before the discovery service runs, for
+				// example when the recovered candidates exceed today's limit.
+				r.mu.Lock()
+				active := r.active && r.revision == revision
+				r.mu.Unlock()
+				if active {
+					r.failAdmission(revision, ns)
+				}
 				return err
 			}
 		}
