@@ -70,7 +70,7 @@ func Classify(err error) ErrorClass {
 	}
 	code := err.Error()
 	switch {
-	case code == "RPC_RATE_BUDGET":
+	case code == "RPC_RATE_BUDGET" || code == errProviderCooling.Error():
 		return BudgetExceeded
 	case code == "RPC_HTTP_429" || code == "RPC_ERROR_-32005":
 		return RateLimited
@@ -142,10 +142,11 @@ type providerState struct {
 }
 
 type providerRateBudget struct {
-	mu         sync.Mutex
-	tokens     float64
-	updated    time.Time
-	retryAfter time.Time
+	mu              sync.Mutex
+	tokens          float64
+	updated         time.Time
+	retryAfter      time.Time
+	cooldownChanged chan struct{}
 }
 
 func (b *providerRateBudget) deferUntil(until time.Time) {
@@ -153,6 +154,10 @@ func (b *providerRateBudget) deferUntil(until time.Time) {
 	defer b.mu.Unlock()
 	if until.After(b.retryAfter) {
 		b.retryAfter = until
+		if b.cooldownChanged != nil {
+			close(b.cooldownChanged)
+			b.cooldownChanged = nil
+		}
 	}
 }
 
@@ -206,6 +211,10 @@ func (b *providerRateBudget) take(ctx context.Context, policy Policy, cost float
 		}
 		b.mu.Lock()
 		now := time.Now()
+		if now.Before(b.retryAfter) {
+			b.mu.Unlock()
+			return false, errProviderCooling
+		}
 		if b.updated.IsZero() {
 			b.tokens = float64(policy.Burst)
 		} else {
@@ -218,15 +227,22 @@ func (b *providerRateBudget) take(ctx context.Context, policy Policy, cost float
 			return true, nil
 		}
 		seconds := (cost - b.tokens) / policy.RequestsPerSecond
-		b.mu.Unlock()
 		if seconds > deadline.Sub(now).Seconds() {
+			b.mu.Unlock()
 			return false, nil
 		}
+		if b.cooldownChanged == nil {
+			b.cooldownChanged = make(chan struct{})
+		}
+		changed := b.cooldownChanged
+		b.mu.Unlock()
 		wait := time.NewTimer(time.Duration(math.Ceil(seconds * float64(time.Second))))
 		select {
 		case <-ctx.Done():
 			wait.Stop()
 			return false, ctx.Err()
+		case <-changed:
+			wait.Stop()
 		case <-wait.C:
 		}
 	}
