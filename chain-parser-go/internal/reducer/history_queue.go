@@ -555,6 +555,9 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 	if len(gaps) > q.options.MaxJobs {
 		return ErrHistoryCapacity
 	}
+	// Completed disjoint ranges retain coverage, but do not occupy an
+	// active slot. The disk still has a separate bound on total ranges.
+	active := activeHistoryJobs(d.Jobs)
 	for _, g := range gaps {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -568,14 +571,6 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		covered := false
 		added := make([]HistoryJob, 0, 1)
 		extensions := map[int]uint64{}
-		// Completed disjoint ranges retain coverage, but do not occupy an
-		// active slot. The disk still has a separate bound on total ranges.
-		active := 0
-		for _, job := range d.Jobs {
-			if !job.Done {
-				active++
-			}
-		}
 		appendRange := func(from, to uint64) error {
 			// Continue at the existing Next and retain the covered prefix.
 			// An unfinished job must keep the anchor of its in-flight work.
@@ -650,6 +645,16 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		sort.Slice(d.Jobs, func(i, j int) bool { return d.Jobs[i].From < d.Jobs[j].From })
 	}
 	return nil
+}
+
+func activeHistoryJobs(jobs []HistoryJob) int {
+	active := 0
+	for _, job := range jobs {
+		if !job.Done {
+			active++
+		}
+	}
+	return active
 }
 
 func compactCompletedHistoryJobs(d *historyQueueDisk) {
@@ -975,10 +980,8 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	st.MaxJobs = q.options.MaxJobs
 	st.MaxBytes = q.options.MaxBytes
 	st.RetainedJobLimit = maxHistoryJobRecords
+	st.ActiveJobs = activeHistoryJobs(d.Jobs)
 	for i, j := range d.Jobs {
-		if !j.Done {
-			st.ActiveJobs++
-		}
 		if st.ScopeStale {
 			j.Next = j.From
 			j.Done = false
