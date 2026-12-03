@@ -311,10 +311,10 @@ impl Solver<'_, '_, '_> {
             let before = self.evaluations;
             let result = self.evaluate(&proposals, self.output);
             if self.evaluations != before {
-                candidates.next();
                 self.off_grid_evaluations += 1;
             }
             result?;
+            candidates.next();
         }
         Ok(())
     }

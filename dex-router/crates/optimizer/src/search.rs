@@ -513,17 +513,17 @@ impl Solver<'_, '_, '_> {
         candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
         evaluation_limit: usize,
     ) -> Result<()> {
-        while self.evaluations < evaluation_limit && !candidates.as_slice().is_empty() {
-            self.check_time()?;
-            let Some(proposal) = candidates.next() else {
+        while self.evaluations < evaluation_limit {
+            let Some(proposal) = candidates.as_slice().first() else {
                 break;
             };
+            self.check_time()?;
             let routes = proposal
-                .into_iter()
+                .iter()
                 .map(|(index, input)| {
                     Ok(AllocatedRoute {
-                        path: self.paths[index].clone(),
-                        amount_in: Amount::checked(input)?,
+                        path: self.paths[*index].clone(),
+                        amount_in: Amount::checked(input.clone())?,
                         amount_out: Amount::zero(),
                     })
                 })
@@ -531,6 +531,7 @@ impl Solver<'_, '_, '_> {
             self.evaluations += 1;
             self.off_grid_evaluations += 1;
             self.evaluate_routes(&routes, true)?;
+            candidates.next();
         }
         Ok(())
     }
