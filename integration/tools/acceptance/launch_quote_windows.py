@@ -237,9 +237,10 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('output', 'evm-parser', 'router', 'solana-parser', 'solana-auditor',
-                 'solana-source', 'router-replay', 'router-config', 'solana-requests'):
+    for name in ('output', 'evm-parser', 'router', 'solana-auditor', 'router-replay'):
         parser.add_argument('--' + name, type=Path, required=True)
+    for name in ('solana-parser', 'solana-source', 'router-config', 'solana-requests'):
+        parser.add_argument('--' + name, type=Path)
     parser.add_argument('--solana-witness', required=True)
     parser.add_argument('--additional-solana-window', nargs=3, type=Path, action='append', default=[],
                         metavar=('SOURCE', 'ROUTER_CONFIG', 'REQUESTS'),
@@ -272,7 +273,17 @@ def main():
     parser.add_argument('--require-solana-native-route-coverage', action='store_true',
                         help='require matching live quotes and original-program replay in both modes and directions on one pool and Bank per protocol')
     args = parser.parse_args()
-    if not 1 <= args.solana_capture_timeout < args.case_timeout:
+    primary_solana = (args.solana_source, args.router_config, args.solana_requests)
+    if any(primary_solana) and not all(primary_solana):
+        parser.error('--solana-source, --router-config and --solana-requests must be supplied together')
+    solana_windows = list(args.additional_solana_window)
+    if all(primary_solana):
+        solana_windows.insert(0, primary_solana)
+    if not solana_windows and not args.archived_solana_window:
+        parser.error('at least one live or archived Solana window is required')
+    if solana_windows and args.solana_parser is None:
+        parser.error('live Solana windows require --solana-parser')
+    if solana_windows and not 1 <= args.solana_capture_timeout < args.case_timeout:
         parser.error('the case timeout must exceed the Solana capture timeout')
     directory = args.output.resolve()
     static_slipstream = bool(args.slipstream_static_case or args.slipstream_static_getters
@@ -345,8 +356,6 @@ def main():
                                        chain='evm:8453', required_profile='aerodrome-slipstream', slipstream_bound=True)
         outcomes.append(outcome)
         observations.extend(rows)
-    solana_windows = [(args.solana_source, args.router_config, args.solana_requests),
-                      *args.additional_solana_window]
     for index, (source, router_config, requests) in enumerate(solana_windows):
         case = 'solana' if index == 0 else f'solana-{index + 1}'
         command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
