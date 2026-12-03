@@ -3370,11 +3370,12 @@ impl HistoryRuntime {
         key: &str,
         pins: Vec<HistoryArchivePin>,
     ) -> Result<HistoryRestoreResult> {
-        let gate = self
-            .restore_gate
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| err("HISTORY_RESTORE_BUSY"))?;
+        let gate = Arc::new(
+            self.restore_gate
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| err("HISTORY_RESTORE_BUSY"))?,
+        );
         if pins.is_empty() || pins.len() > RESTORE_MAX_PAGES {
             return Err(err("HISTORY_RESTORE_LIMIT"));
         }
@@ -3400,12 +3401,16 @@ impl HistoryRuntime {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
         let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
+        let reader_gate = gate.clone();
         let target = tokio::select! {
             biased;
             _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
             result = tokio::time::timeout_at(
                 deadline,
-                tokio::task::spawn_blocking(move || reader.restore_target()),
+                tokio::task::spawn_blocking(move || {
+                    let _gate = reader_gate;
+                    reader.restore_target()
+                }),
             ) => result.map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
                 .map_err(|_| err("HISTORY_WORKER_JOIN"))??,
         };
@@ -3414,7 +3419,7 @@ impl HistoryRuntime {
             _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
             result = tokio::time::timeout_at(
                 deadline,
-                self.prepare_restore(key, remote, &target, &pins, deadline),
+                self.prepare_restore(key, remote, &target, &pins, deadline, &gate),
             ) => result.map_err(|_| err("HISTORY_RESTORE_DEADLINE"))??,
         };
         if self.closed.load(Ordering::SeqCst) || changes.has_changed().unwrap_or(true) {
@@ -3449,6 +3454,7 @@ impl HistoryRuntime {
         target: &RestoreTarget,
         pins: &[HistoryArchivePin],
         deadline: tokio::time::Instant,
+        gate: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Vec<RestorePage>> {
         let mut manifests = Vec::with_capacity(pins.len());
         for pin in pins {
@@ -3506,9 +3512,11 @@ impl HistoryRuntime {
             let expected_dataset = target.dataset.clone();
             let latest = target.head.slot;
             let active = active.clone();
+            let verifier_gate = gate.clone();
             async move {
                 let bytes = remote.load_history_payload(&receipt).await?;
                 tokio::task::spawn_blocking(move || {
+                    let _gate = verifier_gate;
                     let expired = || tokio::time::Instant::now() >= deadline;
                     if expired() {
                         return Err(err("HISTORY_RESTORE_DEADLINE"));
