@@ -166,14 +166,18 @@ fn calculate_with_limits(
             deadline,
         )
     };
-    if let Some(limit) = routing.max_touched_ticks {
+    let response = if let Some(limit) = routing.max_touched_ticks {
         let (result, usage) = xone_protocol_math::work_budget::with_traversal_budget(limit, run)?;
         let mut response = result?;
         super::publish_traversal_budget(&mut response["quality"], usage);
-        Ok(response)
+        response
     } else {
-        run()
+        run()?
+    };
+    if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return Err(err("BUDGET_EXHAUSTED"));
     }
+    Ok(response)
 }
 
 fn calculate_inner(
