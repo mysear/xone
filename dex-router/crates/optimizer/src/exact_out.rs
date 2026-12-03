@@ -256,6 +256,23 @@ impl Solver<'_, '_, '_> {
         self.evaluate(&proposals, &target)
     }
 
+    fn attained_bound(&self) -> Result<Option<Bound>> {
+        let Some(best) = &self.best else {
+            return Ok(None);
+        };
+        Ok(self
+            .execution
+            .attained_bound(
+                self.pools,
+                self.paths.iter().map(|path| path.edges.as_slice()),
+                Objective::ExactOut {
+                    output: self.output,
+                    selected_input: &best.required_input,
+                },
+            )?
+            .filter(Bound::has_strict_delivery))
+    }
+
     fn evaluate_off_grid(&mut self) -> Result<()> {
         self.check()?;
         let candidates = off_grid_proposals(
@@ -839,34 +856,36 @@ fn optimize_inner<'a>(
         if splits == 1 || solver.exhausted {
             return Ok(());
         }
-        if !seed_limited
+        let can_prove = !seed_limited
             && solver.execution.refinement_until.is_some()
             && solver.scorer.is_none()
-            && count > limits.max_evaluations
-        {
-            if let Some(best) = &solver.best {
-                // A strict-output route cannot improve the gross-output tie
-                // break, and a single route already wins the fewest-routes tie.
-                attained_amount_bound = solver
-                    .execution
-                    .attained_bound(
-                        pools,
-                        paths.iter().map(|path| path.edges.as_slice()),
-                        Objective::ExactOut {
-                            output,
-                            selected_input: &best.required_input,
-                        },
-                    )?
-                    .filter(Bound::has_strict_delivery);
-                if attained_amount_bound.is_some() {
-                    return Ok(());
-                }
+            && count > limits.max_evaluations;
+        if can_prove {
+            attained_amount_bound = solver.attained_bound()?;
+            if attained_amount_bound.is_some() {
+                return Ok(());
             }
         }
         if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid()?;
             if solver.exhausted {
                 return Ok(());
+            }
+            // Strict delivery fixes the gross-output tie. Every single route
+            // has already competed, so a winning two-route split also
+            // settles the fewest-routes tie among all remaining plans.
+            if can_prove
+                && solver.best.as_ref().is_some_and(|best| {
+                    best.routes.len() == 2
+                        && single_route_baseline
+                            .as_ref()
+                            .is_none_or(|baseline| best.required_input < baseline.required_input)
+                })
+            {
+                attained_amount_bound = solver.attained_bound()?;
+                if attained_amount_bound.is_some() {
+                    return Ok(());
+                }
             }
         }
         if solver.supports_independent_grid() {
