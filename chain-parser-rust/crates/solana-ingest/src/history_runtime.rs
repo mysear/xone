@@ -233,7 +233,7 @@ mod transaction_version_tests {
             },
             "meta": {"err": null, "fee": 5000, "preBalances": [6000], "postBalances": [1000],
                      "logMessages": ["keep the exact raw receipt"], "returnData": null,
-                     "computeUnitsConsumed": 100, "costUnits": 200},
+                     "computeUnitsConsumed": 100, "costUnits": 200, "status": {"Ok": null}},
         });
         for (path, bad) in [
             ("/version", json!(2)),
@@ -258,6 +258,9 @@ mod transaction_version_tests {
                                        "data": ["*", "base64"]})),
             ("/meta/computeUnitsConsumed", json!(-1)),
             ("/meta/costUnits", json!("200")),
+            ("/meta/err", json!(false)),
+            ("/meta/status", json!({"Err": "AccountNotFound"})),
+            ("/meta/status", json!({"Ok": null, "unknown": null})),
         ] {
             let mut bad_tx = tx.clone();
             *bad_tx.pointer_mut(path).unwrap() = bad;
@@ -343,10 +346,35 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
     if tx.iter().any(|t| !valid_transaction_balances(t)) {
         return Err(err("HISTORY_TRANSACTION_BALANCES"));
     }
+    if tx.iter().any(|t| !valid_transaction_status(&t["meta"])) {
+        return Err(err("HISTORY_TRANSACTION_STATUS"));
+    }
     if tx.iter().any(|t| !valid_execution_metadata(&t["meta"])) {
         return Err(err("HISTORY_TRANSACTION_EXECUTION_METADATA"));
     }
     Ok(tx)
+}
+
+fn valid_transaction_status(meta: &Value) -> bool {
+    let error = &meta["err"];
+    // TransactionError is either a unit variant or a single tagged payload.
+    if !error.is_null()
+        && !error.as_str().is_some_and(|name| !name.is_empty())
+        && !error.as_object().is_some_and(|tagged| tagged.len() == 1)
+    {
+        return false;
+    }
+    let Some(status) = meta.get("status") else {
+        return true;
+    };
+    let Some(status) = status.as_object().filter(|status| status.len() == 1) else {
+        return false;
+    };
+    if error.is_null() {
+        status.get("Ok").is_some_and(Value::is_null)
+    } else {
+        status.get("Err") == Some(error)
+    }
 }
 
 fn valid_execution_metadata(meta: &Value) -> bool {

@@ -604,6 +604,13 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                         signed, meta, observed.get('version')),
                     'historical-bank-witness-transaction-projection')
             units = meta.get('computeUnitsConsumed')
+            error = meta['err']
+            require(error is None or isinstance(error, str) and bool(error)
+                    or isinstance(error, dict) and len(error) == 1,
+                    'historical-bank-witness-transaction-status')
+            if 'status' in meta:
+                expected_status = {'Ok': None} if error is None else {'Err': error}
+                require(meta['status'] == expected_status, 'historical-bank-witness-transaction-status')
             require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)
                     and type(meta.get('fee')) is int and meta['fee'] >= 0
                     and type(archived.get('fee_lamports')) is int

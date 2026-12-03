@@ -186,7 +186,8 @@ requires them to agree. During blocking verification of compact pages, the
 normal JSON decoder walks the full receipt and retains the block identity,
 transaction version, required metadata and ordered signatures for comparison.
 Both page verification modes validate the shape of optional program logs,
-return data, and compute and cost units. Compact verification preserves log
+return data, and compute and cost units. When the RPC includes the redundant
+transaction status, it must agree with the error field. Compact verification preserves log
 text in the raw receipt and checks its shape without retaining a second copy.
 Expanded facts use the complete decoded transactions for comparison. New
 pages store the identities under
