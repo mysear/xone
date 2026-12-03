@@ -316,7 +316,14 @@ def oracle_gap(case, sample):
         return None
     gap = actual - optimum if exact_out else optimum - actual
     require(gap >= 0, "quote exceeds its asserted independent oracle bound")
-    return {"gapAtoms": str(gap), "basis": basis, "evidenceSha256": oracle["evidenceSha256"]}
+    observation = {"gapAtoms": str(gap), "basis": basis, "observedAtoms": str(actual),
+                   "bestAtoms": str(optimum), "evidenceSha256": oracle["evidenceSha256"]}
+    if "snapshotSha256" in oracle:
+        require(sha256(oracle["snapshotSha256"]), "invalid oracle snapshot digest")
+        observation["snapshotSha256"] = oracle["snapshotSha256"]
+    if "evaluations" in oracle:
+        observation["evaluations"] = integer(oracle["evaluations"], 1)
+    return observation
 
 
 def sample_quote(base, token, case_id, case, rule, timeout, phase_start):
@@ -420,6 +427,13 @@ def measure_case(samples, rule, previous_snapshot=None):
     if max_gap is not None:
         passed &= bool(oracle) and max(gap_atoms(item["gapAtoms"]) for item in oracle) <= gap_atoms(max_gap)
     gaps = quantiles([gap_atoms(item["gapAtoms"]) for item in oracle])
+    gaps_by_basis = {}
+    for basis in sorted({item["basis"] for item in oracle}):
+        values = [gap_atoms(item["gapAtoms"]) for item in oracle if item["basis"] == basis]
+        gaps_by_basis[basis] = {
+            "matches": len(values),
+            "gapAtoms": {metric: str(value) for metric, value in quantiles(values).items()},
+        }
     progress = snapshot_progress(served, previous_snapshot)
     passed &= progress["authorityRegressions"] == 0 and progress["advances"] >= rule.get("min_snapshot_advances", 0)
     return {"passed": passed, "requests": len(samples), "served": len(served), "refused": len(valid_rejections),
@@ -428,6 +442,7 @@ def measure_case(samples, rule, previous_snapshot=None):
             "truncatedQuotes": sum(sample["budgetExhausted"] for sample in served),
             "singleRouteBaselineMatches": baseline_matches, "oracleMatches": len(oracle),
             "oracleGapAtoms": None if gaps is None else {metric: str(value) for metric, value in gaps.items()},
+            "oracleGapByBasis": gaps_by_basis,
             "snapshotProgress": progress, "firstValidQuoteMs": first_ready}
 
 
