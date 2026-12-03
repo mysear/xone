@@ -341,6 +341,7 @@ type Chain struct {
 	OPOrigin               *OPOriginConfig       `json:"op_l1_origin,omitempty"`
 	ProofRPCURL            string                `json:"proof_rpc_url,omitempty"`
 	ProofRPCBlockNumber    bool                  `json:"proof_rpc_block_number,omitempty"`
+	ProofRPCBatchSize      int                   `json:"proof_rpc_storage_batch_size,omitempty"`
 	RPCRetry               *RPCRetryConfig       `json:"rpc_retry,omitempty"`
 	RPCRateLimit           *RPCRateLimitConfig   `json:"rpc_rate_limit,omitempty"`
 	BeaconFinality         *BeaconFinalityConfig `json:"beacon_finality,omitempty"`
@@ -776,6 +777,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.ProofRPCBlockNumber && ch.ProofRPCURL == "" {
 			return errors.New("CONFIG_PROOF_RPC_URL")
+		}
+		if size := ch.ProofRPCBatchSize; size < 0 || size > 256 || (size > 0 && ch.ProofRPCURL == "") {
+			return errors.New("CONFIG_PROOF_RPC_STORAGE_BATCH_SIZE")
 		}
 		if ch.ProofRPCURL != "" {
 			u, err := url.Parse(ch.ProofRPCURL)

@@ -44,6 +44,8 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 若指定归档源按高度提供历史证明，可同时设置 `proof_rpc_block_number: true`。请求使用已验证目标块的高度，账户和存储证明继续用该块原有的状态根验证，块、回执及合约字节码读取仍沿用原来源。
 
+V3 类池的存储证明默认每次请求 20 个槽。专用归档源确认支持更大批次后，可设置 `proof_rpc_storage_batch_size`，上限为 256。单块证明预算与每个槽的验证规则仍适用。
+
 V3 池可通过 `v3.tick_read_batch_size` 批量读取初始化 tick。省略或设为 0、1 时逐条发送，2–16 时把固定于同一块哈希的 `eth_call` 合并为 JSON-RPC 批次。端点需支持批量请求，限流按批次内调用数计费。解析器校验每项响应并按 bitmap 顺序发布完整 tick 列表。
 
 Base 和 Arbitrum 的 Uniswap V3 池可启用 `v3.tick_read_multicall`，同时省略 `tick_read_batch_size`。解析器在同一块哈希核对 Multicall 合约代码摘要，再以每组最多 64 项读取初始化 tick，并验证返回的执行高度与结果顺序。

@@ -333,7 +333,8 @@ func validateHistoryScope(scope, base config.Chain) error {
 	}
 	a, _ := json.Marshal(scope.RPCURLs)
 	b, _ := json.Marshal(base.RPCURLs)
-	if string(a) != string(b) || scope.ProofRPCURL != base.ProofRPCURL || scope.ProofRPCBlockNumber != base.ProofRPCBlockNumber {
+	if string(a) != string(b) || scope.ProofRPCURL != base.ProofRPCURL || scope.ProofRPCBlockNumber != base.ProofRPCBlockNumber ||
+		scope.ProofRPCBatchSize != base.ProofRPCBatchSize {
 		return errors.New("HISTORY_SCOPE_TRANSPORT_CHANGED")
 	}
 	return nil

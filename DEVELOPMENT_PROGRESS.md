@@ -7259,6 +7259,10 @@ Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态
 
 原版 Slipstream 可启用 `slipstream_state_proof`。两个报价 profile 共用 Factory 双向登记、克隆和实现代码、价格、流动性、bitmap 和 tick 证明。带费用上下文的池继续校验动态及自定义费用、调用方折扣、Voter、奖励字段和预言机观测。代币余额使用已证明的代码和存储，在所选调用方上下文中执行 `balanceOf`。Base USDC 代理每块核验已审阅的实现指针。固定块发现、重启和连续子块已接入证明模式，功能回归和真实数据联验随批执行。 [状态证明](chain-parser-go/internal/chain/evm/slipstream_native_state.go) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)
 
+早期发现窗口 `48157125–48157130` 的 dRPC 高度取证仍遇到缺历史状态。新增已准入的 WETH/USDC 固定窗口 `65037272–65037274`，用于核对正常 Parser、Rust Router 和 `65037273` 的真实 Swap。该池有 3,010 条预言机观测。原生证明模式对较大的 tick 和观察数组使用固定块的 Multicall3，全量字段每组最多 128 项，在发布前逐字段用原执行状态根证明。小数组沿用单次 getter。专用归档证明源可配置 V3 类存储证明批次。dRPC 实测单次返回 256 个槽的证明。Go 定向回归和 Python 验收代理用例通过。 [快照读取](chain-parser-go/internal/chain/evm/slipstream_context.go) · [复验命令](integration/test/source/deployment-catalog/README.md)
+
+较新窗口的两个公共来源已复核三块的固定哈希和父链接。按高度使用 dRPC 批量证明后，正常 Parser 仍在 60 秒预算内未完成 `65037272` 的启动，没有发布用于该轮报价对照的基线。此前独立验证的原始 Swap 回执继续保留，完整原生快照到报价验收仍待通过。
+
 ## Arbitrum SushiSwap V2 的发现与报价状态证明（2026-12-03，开发中）
 
 Arbitrum 原版 Factory 的 `PairCreated` 已接入动态池目录。`sushiswap_v2_state_proof` 同时覆盖静态池与发现池，从同一 Nitro 执行状态根核对 Factory 槽 3 的双向登记，以及池代码、代币顺序、锁和打包储备。V2 池未注入流动性时仍留在目录，Router 从报价图去掉双向边，后续储备恢复时重新加回。验收入口覆盖 `259305679` 的空池发现、现有混合报价和连续块。Tenderly 对两个固定高度的 `eth_getProof` 返回超出证明窗口，固定历史联验可指定归档证明来源。功能回归与真实数据验收随批执行。 [状态证明](chain-parser-go/internal/chain/evm/v2_native_state.go) · [报价图](dex-router/crates/routing/src/lib.rs) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)

@@ -1090,10 +1090,9 @@ def check_cross_dex(router, token, case, snapshot, amounts, static_token, revers
                 contract_intermediate_amounts=[str(forward_mid), str(reverse_mid)])
 
 
-def slipstream_reference(case, endpoint):
+def slipstream_reference(case, endpoint, *, spacing=200):
     tag = hex(case.quote_height)
     quoter = '0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0'
-    spacing = 200
 
     def read(method, params):
         for attempt, delay in enumerate((0.5, 1, 2, 0)):
@@ -1128,6 +1127,9 @@ def slipstream_reference(case, endpoint):
     reverse = amount('0x9e7defe6', case.new_token, case.base_token, forward)
     exact_out = (amount('0xfa6af908', case.base_token, case.new_token, forward),
                  amount('0xfa6af908', case.new_token, case.base_token, reverse))
+    if case.cross_dex_sell_amount is None:
+        check_block()
+        return str(forward), str(reverse), tuple(map(str, exact_out))
     static = case.static_pool
     forward_mid = pool_amount_out(call, static['id'], case.cross_dex_sell_amount, static['token1'])
     mixed = ((forward_mid, amount('0x9e7defe6', case.base_token, case.new_token, forward_mid)),
@@ -1141,6 +1143,122 @@ def slipstream_reference(case, endpoint):
     )
     check_block()
     return str(forward), str(reverse), tuple(map(str, exact_out)), mixed, mixed_exact_out
+
+
+def run_slipstream_proof_window(out, parser_binary, router_binary, proof_rpc, proof_rpc_block_number, restart_owner):
+    base = CASES['slipstream']
+    last = 65037274
+    hashes = {
+        65037272: '0x4f8e35fb789e249c80adce9c7a7a0e8319dbb78d4f1fd249fb96e96f8038629c',
+        65037273: '0x6d57e2df145a71aef368fb485ca4368ef8c5aa91fcddce1b4bc1ef62f8389797',
+        last: '0x7e26dd5f449c3284c3f636329c912b26bf4d686f004bada7116857d0292951dc',
+    }
+    first = min(hashes)
+    usdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+    factory = base.factory
+    fees = factory['slipstream']
+    pool = dict(id='0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59', protocol='aerodrome-slipstream-context',
+                token0=OP_STACK_WETH, token1=usdc, fee_numerator=0, fee_denominator=1000000,
+                slipstream_context=dict(expected_code_sha256=factory['pool_code_sha256'],
+                    expected_implementation=factory['pool_implementation'],
+                    expected_implementation_code_sha256=factory['pool_implementation_code_sha256'],
+                    expected_factory=factory['address'], expected_factory_code_sha256=factory['factory_code_sha256'],
+                    expected_voter=fees['voter'],
+                    expected_voter_code_sha256='621bb8e29a36ec7d8319e019a2ec47de06fee83e332465a893bd0b34955dff74',
+                    expected_token0_code_sha256=fees['token_code_sha256'][OP_STACK_WETH],
+                    expected_token1_code_sha256='98d785fcb1bf847f287adc2310759fd94cc13e754b974bc72131382e8266f607',
+                    token_policy='standard', origins=fees['origins'], swap_fee_module=fees['swap_fee_module'],
+                    unstaked_fee_module=fees['unstaked_fee_module'], tick_word_radius=0,
+                    max_initialized_ticks=256, max_steps=8192, max_observations=4096))
+    case = replace(base, probe_height=first, quote_height=last, quote_hash=hashes[last],
+                   prefetch_bulk_receipts=(True, True), new_pool=pool['id'], new_token=usdc,
+                   cross_dex_sell_amount=None)
+    captured = prefetch_receipts(case)
+    for height, block_hash in hashes.items():
+        key = rpc_request_key('eth_getBlockByNumber', [hex(height), False])
+        for source in case.sources:
+            block = captured[source][key]
+            require(block['hash'] == block_hash and (height == first or block['parentHash'] == hashes[height - 1]),
+                    'SLIPSTREAM_PROOF_WINDOW_HEADER')
+
+    token = secrets.token_urlsafe(32)
+    parser_port, router_port = free_port(), free_port()
+    parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
+    auth = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
+                genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
+    head = first
+    records = []
+    with ExitStack() as stack:
+        readers = [proxy(stack, source, lambda: head, captured[source]) for source in case.sources]
+        parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
+        parser_cfg['history']['enabled'] = False
+        parser_cfg['journal'].update(poll_interval_ms=1000, request_timeout_ms=60000)
+        chain = dict(auth, rpc_urls=readers, pools=[pool], slipstream_journal=True, slipstream_state_proof=True,
+                     block_integrity='known-evm-native-commitments-v2', receipts_mode='bulk-auto',
+                     native_proof=dict(max_bytes=64 << 20, max_headers=128, max_window_blocks=8,
+                                       max_transactions=4096, max_lookahead=32))
+        parser_cfg['chains'] = [chain]
+        configure_proof_rpc(stack, chain, proof_rpc, lambda: head, proof_rpc_block_number)
+        if proof_rpc:
+            chain['proof_rpc_storage_batch_size'] = 256
+        owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+        wait(owner, parser + '/health/ready', token, lambda _: True, timeout=250)
+        router_cfg = config_for('dex-router', out / 'router', token, router_port)
+        router_cfg['chains'] = [dict(auth, rpc_urls=[], pools=[])]
+        router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
+        route_process = start(stack, 'dex-router', router_cfg, out / 'router', router_binary)
+
+        def quote_block(pinned):
+            options = wait(route_process, router + '/v1/quote-options', token, lambda value:
+                any(c.get('ready') and c['snapshotRef']['block']['hash'] == pinned.quote_hash
+                    for c in value.get('chains', [])), timeout=250)
+            ref = next(c['snapshotRef'] for c in options['chains'] if c['chainKey'] == case.chain)
+            forward, reverse, exact_out = checked_reference(pinned, case.sources,
+                lambda at, endpoint: slipstream_reference(at, endpoint, spacing=100))
+            exact_in = [
+                quote(router, token, pinned, case.base_token, usdc, case.sell_amount, forward),
+                quote(router, token, pinned, usdc, case.base_token, forward, reverse),
+            ]
+            require(all(row['snapshotRef'] == ref for row in exact_in), 'SLIPSTREAM_PROOF_WINDOW_SNAPSHOT')
+            return dict(snapshot=ref, exact_in=exact_in,
+                        exact_out=check_direct_exact_out(router, token, pinned, ref, forward, reverse, exact_out))
+
+        for height, block_hash in hashes.items():
+            head = height
+            pinned = replace(case, quote_height=height, quote_hash=block_hash)
+            check = quote_block(pinned)
+            ref = check['snapshot']
+            if records:
+                previous = records[-1]['snapshot']
+                require(ref['online_generation'] == previous['online_generation']
+                        and ref['journal_seq'] == previous['journal_seq'] + 1
+                        and ref['block']['parent_hash'] == previous['block']['hash'], 'SLIPSTREAM_PROOF_WINDOW_CURSOR')
+                endpoint = f"{parser}/internal/chains/{case.chain}/journal?after={previous['journal_seq']}"
+                journal = read_http(endpoint, token)
+                require(journal['status'] == 200 and len(journal['body']) == 1, 'SLIPSTREAM_PROOF_WINDOW_JOURNAL')
+                delta = journal['body'][0]
+                require(delta['reference'] == ref, 'SLIPSTREAM_PROOF_WINDOW_JOURNAL_SNAPSHOT')
+                if height == 65037273:
+                    batch = delta['normalized_facts']
+                    require(batch['decoder_version'] == 'base-slipstream-swaps/1' and any(
+                        b['block'] == ref['block'] and any(
+                            s['pool_id'] == pool['id'] and s['tx_hash'] == '0xf33bf9c3caca3af44d058b873a4d08b96b3f7106d684a065cf0a2ddcdd95699b'
+                            and s['tx_index'] == 20 and s['log_index'] == 120 and s['amount1_in'] == '223755488'
+                            and s['amount0_out'] == '133748815117474026' for s in b['swaps']) for b in batch['blocks']),
+                        'SLIPSTREAM_PROOF_WINDOW_SWAP')
+                    check['facts'] = batch
+            records.append(check)
+        restarted = None
+        if restart_owner:
+            stop(owner)
+            wait(route_process, router + '/v1/quote-options', token,
+                 lambda value: not any(c.get('ready') for c in value.get('chains', [])), timeout=60)
+            owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+            restarted = quote_block(replace(case, quote_height=last, quote_hash=hashes[last]))
+            require(restarted['snapshot']['online_generation'] > records[-1]['snapshot']['online_generation'],
+                    'SLIPSTREAM_PROOF_WINDOW_RESTART_FENCE')
+    (out / 'report.json').write_text(json.dumps(dict(snapshots=records, restart=restarted,
+        slipstream_state_proof=True, proof_rpc_block_number=proof_rpc_block_number), indent=2) + '\n')
 
 
 def check_exact_out(router, token, case, snapshot, checks):
@@ -2048,7 +2166,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
     lfj_cases = ('avalanche-lfj-quote', 'avalanche-lfj-v3', 'avalanche-lfj-settled-window')
-    args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases, *V2_WINDOWS), default='ethereum')
+    slipstream_window = 'slipstream-proof-window'
+    args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases, *V2_WINDOWS, slipstream_window), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     args.add_argument('--restart-owner', action='store_true',
@@ -2079,8 +2198,10 @@ if __name__ == '__main__':
     if opts.lfj_v21_state_proof and opts.case not in ('avalanche-lfj-settled-window', 'avalanche-lfj-discovery',
                                                       'avalanche-lfj-funded', 'avalanche-lfj-follow'):
         args.error('--lfj-v21-state-proof requires an Avalanche LFJ case with native commitments')
-    if opts.slipstream_state_proof and opts.case not in ('slipstream', 'slipstream-follow', 'slipstream-swaps-follow'):
+    if opts.slipstream_state_proof and opts.case not in ('slipstream', 'slipstream-follow', 'slipstream-swaps-follow', slipstream_window):
         args.error('--slipstream-state-proof requires a Base Slipstream discovery scope')
+    if opts.case == slipstream_window and not opts.slipstream_state_proof:
+        args.error('the Slipstream proof window requires --slipstream-state-proof')
     if opts.sushiswap_v2_state_proof and not opts.case.startswith('arbitrum-sushi-v2'):
         args.error('--sushiswap-v2-state-proof requires an Arbitrum SushiSwap V2 case')
     proof_enabled = any((opts.uniswap_v2_state_proof, opts.pancake_v2_state_proof, opts.pancake_v3_state_proof,
@@ -2118,11 +2239,11 @@ if __name__ == '__main__':
             args.error('--restart-owner requires a factory discovery case')
         if opts.pancake_v2_state_proof:
             args.error('--pancake-v2-state-proof requires a Pancake V2 factory discovery scope')
-    else:
+    elif opts.case != slipstream_window:
         case = CASES[opts.case]
         if case.expect_empty and opts.restart_owner:
             args.error('--restart-owner requires a case with quotable pools')
-    if opts.pancake_v2_state_proof and (case.chain != 'evm:56' or 'pancake-v2' not in
+    if opts.pancake_v2_state_proof and (opts.case == slipstream_window or case.chain != 'evm:56' or 'pancake-v2' not in
                                       (case.factory['version'], case.static_pool['protocol'])):
         args.error('--pancake-v2-state-proof requires a Pancake V2 factory discovery scope')
     if opts.capture_directory is not None:
@@ -2135,7 +2256,10 @@ if __name__ == '__main__':
     with workspace as output:
         parser_binary = opts.parser_bin and opts.parser_bin.resolve()
         router_binary = opts.router_bin and opts.router_bin.resolve()
-        if opts.case in V2_WINDOWS:
+        if opts.case == slipstream_window:
+            run_slipstream_proof_window(Path(output), parser_binary, router_binary, proof_rpc,
+                                        opts.proof_rpc_block_number, opts.restart_owner)
+        elif opts.case in V2_WINDOWS:
             run_v2_window(Path(output), parser_binary, router_binary, V2_WINDOWS[opts.case],
                           sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc,
                           proof_rpc_block_number=opts.proof_rpc_block_number)

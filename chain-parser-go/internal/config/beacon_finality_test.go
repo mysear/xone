@@ -74,6 +74,15 @@ func TestAccountProofRPCConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	chain.ProofRPCBlockNumber = false
+	chain.ProofRPCBatchSize = 256
+	if err = cfg.Config.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	chain.ProofRPCBatchSize++
+	if err = cfg.Config.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_PROOF_RPC_STORAGE_BATCH_SIZE" {
+		t.Fatalf("oversized dedicated proof batch: %v", err)
+	}
+	chain.ProofRPCBatchSize = 0
 	for _, raw := range []string{"file:///proof", "/rpc", "https://user:pass@source.example", "https://source.example/#fragment", "https://source.example/a b"} {
 		chain.ProofRPCURL = raw
 		if err = cfg.Config.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_PROOF_RPC_URL" {

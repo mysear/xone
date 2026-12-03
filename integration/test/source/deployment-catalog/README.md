@@ -74,6 +74,8 @@ Aerodrome V2 和 Velodrome V2 的连续窗口使用 `public_evm_window.py --op-s
 
 归档源按区块高度提供证明时可加 `--proof-rpc-block-number`。Base 稳定池连续用例可搭配 `XONE_EVM_STATE_PROOF_RPC=https://base.drpc.org` 和 `--case base-aerodrome-stable-uniswap --op-stack-v2-state-proof --restart-owner` 复验。
 
+Base 已准入的 WETH/USDC Slipstream 池可用 `--case slipstream-proof-window --slipstream-state-proof --proof-rpc-block-number --restart-owner` 复验 `65037272–65037274`。该窗口包含 `65037273` 的固定 Swap，核对 Go journal、状态根证明和两路同块 QuoterV2 金额。专用归档证明源仍由 `XONE_EVM_STATE_PROOF_RPC` 指定。
+
 若公共 RPC 仅在 `latest` 保留证明，使用前一轮 BSC 原池执行目录推导账户与存储键，包括新 callback 地址对应的余额及授权键。工具保留批量原始响应，验证账户和存储证明与同一块的根一致。原池执行后再核对实际读取集，并从独立 RPC 保存后续 finalized 观测和同高度块头。
 
 ```sh

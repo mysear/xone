@@ -236,9 +236,10 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		}
 	}
 	read, batchSize := reader.readTicks, v.TickReadBatchSize
-	if v.TickReadMulticall {
+	multicallSlipstream := options.allowKnownSlipstreamModules && a.Chain.SlipstreamStateProof && len(initialized) > v3MulticallTickLimit
+	if v.TickReadMulticall || multicallSlipstream {
 		address, digest := v3MulticallDeployment(a.Chain.Key)
-		if address == "" || !config.SupportsV3TickMulticall(a.Chain.Key, p.Protocol) || batchSize != 0 || options.height == 0 {
+		if address == "" || (!multicallSlipstream && !config.SupportsV3TickMulticall(a.Chain.Key, p.Protocol)) || batchSize != 0 || options.height == 0 {
 			return domain.Pool{}, errors.New("V3_TICK_MULTICALL_CONFIG")
 		}
 		if len(initialized) != 0 {
