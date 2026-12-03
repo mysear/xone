@@ -55,6 +55,7 @@ fn tx(slot: u64) -> TransactionUpdate {
         failed: false,
         fee_lamports: 0,
         compute_units_consumed: None,
+        cost_units: None,
         instruction_count: 0,
         inner_instruction_count: 0,
         transaction: vec![4],

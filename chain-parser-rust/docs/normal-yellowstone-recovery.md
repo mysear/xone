@@ -701,7 +701,7 @@ Use `verify-native-archive --live-quotes live-router-quotes.json
 --live-router-config live-router/config-test.yaml` with the recorded segment,
 slot, blockhash and quote replay arguments to repeat the comparison.
 `--witness-transaction-metadata` requests a bounded full finalized block from
-the witness RPC and compares status, fees, compute units, instruction counts,
+the witness RPC and compares status, fees, compute units, cost units, instruction counts,
 and a digest of the transaction message and ordered instructions for every
 archived transaction. The digest includes the message version, recorded CPI
 stack heights, ordered native and token balances before and after execution,

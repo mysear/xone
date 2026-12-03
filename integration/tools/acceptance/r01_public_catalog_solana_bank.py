@@ -615,7 +615,6 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             require(archived.get('projection_sha256') == rpc_transaction_projection_sha256(
                         signed, meta, observed.get('version')),
                     'historical-bank-witness-transaction-projection')
-            units = meta.get('computeUnitsConsumed')
             error = meta['err']
             require(error is None or isinstance(error, str) and bool(error)
                     or isinstance(error, dict) and len(error) == 1,
@@ -626,12 +625,16 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)
                     and type(meta.get('fee')) is int and meta['fee'] >= 0
                     and type(archived.get('fee_lamports')) is int
-                    and meta['fee'] == archived['fee_lamports']
-                    and 'compute_units_consumed' in archived
-                    and (units is None or type(units) is int and units >= 0)
-                    and type(units) is type(archived['compute_units_consumed'])
-                    and units == archived['compute_units_consumed'],
+                    and meta['fee'] == archived['fee_lamports'],
                     'historical-bank-witness-transaction-metadata')
+            for rpc_field, archive_field in (('computeUnitsConsumed', 'compute_units_consumed'),
+                                             ('costUnits', 'cost_units')):
+                units = meta.get(rpc_field)
+                require(archive_field in archived
+                        and (units is None or type(units) is int and 0 <= units < (1 << 64))
+                        and type(units) is type(archived[archive_field])
+                        and units == archived[archive_field],
+                        'historical-bank-witness-transaction-metadata')
             witness_signatures.append(signed['signatures'][0])
     else:
         witness_signatures = witness.get('signatures')

@@ -83,6 +83,7 @@ pub struct TransactionUpdate {
     pub failed: bool,
     pub fee_lamports: u64,
     pub compute_units_consumed: Option<u64>,
+    pub cost_units: Option<u64>,
     pub instruction_count: u64,
     pub inner_instruction_count: u64,
     /// Exact nested transaction protobuf bytes, preserving fields outside this projection.
@@ -2092,6 +2093,7 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
         failed,
         fee_lamports: status.number(2)?,
         compute_units_consumed: status.optional_number(16)?,
+        cost_units: status.optional_number(17)?,
         instruction_count,
         inner_instruction_count,
         transaction: transaction.to_vec(),
