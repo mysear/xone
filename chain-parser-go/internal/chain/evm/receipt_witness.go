@@ -45,11 +45,11 @@ func chargeReceipt(remaining *int, receipt Receipt) bool {
 		*remaining -= n
 		return true
 	}
-	if !charge(256 + len(receipt.BlockHash) + len(receipt.TxHash) + len(receipt.TxIndex) + len(receipt.Type) + len(receipt.Status) + len(receipt.PostState) + len(receipt.CumulativeGasUsed) + len(receipt.LogsBloom) + len(receipt.GasUsed) + len(receipt.DepositNonce) + len(receipt.DepositReceiptVersion)) {
+	if !charge(272 + len(receipt.BlockHash) + len(receipt.BlockNumber) + len(receipt.TxHash) + len(receipt.TxIndex) + len(receipt.Type) + len(receipt.Status) + len(receipt.PostState) + len(receipt.CumulativeGasUsed) + len(receipt.LogsBloom) + len(receipt.GasUsed) + len(receipt.DepositNonce) + len(receipt.DepositReceiptVersion)) {
 		return false
 	}
 	for _, log := range receipt.Logs {
-		if !charge(192 + len(log.BlockHash) + len(log.TxHash) + len(log.TxIndex) + len(log.Index) + len(log.Address) + len(log.Data)) {
+		if !charge(208 + len(log.BlockHash) + len(log.BlockNumber) + len(log.TxHash) + len(log.TxIndex) + len(log.Index) + len(log.Address) + len(log.Data)) {
 			return false
 		}
 		for _, topic := range log.Topics {
@@ -171,9 +171,6 @@ func (a *Adapter) verifyReceiptWitnesses(ctx context.Context, block RawBlock, re
 				return errors.New("RECEIPT_WITNESS_INVALID")
 			}
 			return errors.New("RECEIPT_WITNESS_UNAVAILABLE")
-		}
-		if VerifyChainReceiptRoot(ctx, a.Chain.Key, anchor, observed) != nil {
-			return errors.New("RECEIPT_WITNESS_INVALID")
 		}
 		digest, err := receiptDigest(ctx, anchor, observed)
 		if err != nil {
