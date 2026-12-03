@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V25";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V26";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1086,6 +1086,23 @@ fn search_candidates_inner(
                             })
                         {
                             proposed = Some(partial);
+                        }
+                        if from == sell && !full_is_usable && evaluations < budget.max_expansions
+                            && !cutoff_reached(fallback.as_ref())
+                        {
+                            // A balanced shard establishes feasibility. One
+                            // larger probe can reveal capacity needed for an
+                            // uneven split without a linear search of the grid.
+                            let index = interior_targets.partition_point(|amount| amount <= target);
+                            if let Some(larger) = interior_targets.get(index) {
+                                execution.check_deadline()?;
+                                evaluations += 1;
+                                if let Ok(quote) = probe_path(&next_edges, larger) {
+                                    if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) {
+                                        proposed = Some(quote);
+                                    }
+                                }
+                            }
                         }
                         break;
                     }
