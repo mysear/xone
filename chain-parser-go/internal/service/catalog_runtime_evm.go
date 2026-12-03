@@ -255,16 +255,7 @@ func CatalogConfigs(s RuntimeCatalogSnapshot, f CatalogFence, ids []string) ([]c
 			return nil, ingest.ErrFactoryAdmission
 		}
 		seen[id] = true
-		// Deep-copy nested config pointers even when a caller passed its own snapshot.
-		if p.V2 != nil {
-			v := *p.V2
-			p.V2 = &v
-		}
-		if p.V3 != nil {
-			v := *p.V3
-			p.V3 = &v
-		}
-		configs = append(configs, p)
+		configs = append(configs, cloneDynamicPoolConfig(p))
 	}
 	return configs, nil
 }

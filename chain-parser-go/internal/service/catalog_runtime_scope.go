@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
@@ -21,24 +22,42 @@ type FrozenCatalogScope struct {
 func (f FrozenCatalogScope) Configs() []config.PoolConfig {
 	out := make([]config.PoolConfig, 0, len(f.Entries))
 	for _, e := range f.Entries {
-		p := e.Config
-		if p.V2 != nil {
-			v := *p.V2
-			p.V2 = &v
-		}
-		if p.V3 != nil {
-			v := *p.V3
-			p.V3 = &v
-		}
-		if p.PancakeBscLm != nil {
-			v := *p.PancakeBscLm
-			v.Predecessors = append([]config.BscPredecessorConfig(nil), v.Predecessors...)
-			p.PancakeBscLm = &v
-		}
-		out = append(out, p)
+		out = append(out, cloneDynamicPoolConfig(e.Config))
 	}
 	return out
 }
+
+// cloneDynamicPoolConfig detaches the profiles admitted by the factory catalog.
+func cloneDynamicPoolConfig(p config.PoolConfig) config.PoolConfig {
+	if p.V2 != nil {
+		v := *p.V2
+		p.V2 = &v
+	}
+	if p.V3 != nil {
+		v := *p.V3
+		p.V3 = &v
+	}
+	if p.Stable != nil {
+		v := *p.Stable
+		p.Stable = &v
+	}
+	if p.Lfj != nil {
+		v := *p.Lfj
+		p.Lfj = &v
+	}
+	if p.SlipstreamContext != nil {
+		v := *p.SlipstreamContext
+		v.Origins = slices.Clone(v.Origins)
+		p.SlipstreamContext = &v
+	}
+	if p.PancakeBscLm != nil {
+		v := *p.PancakeBscLm
+		v.Predecessors = slices.Clone(v.Predecessors)
+		p.PancakeBscLm = &v
+	}
+	return p
+}
+
 func (r *CatalogRuntime) Freeze(ctx context.Context, f CatalogFence, ids []string) (FrozenCatalogScope, error) {
 	if ctx.Err() != nil {
 		return FrozenCatalogScope{}, ctx.Err()
