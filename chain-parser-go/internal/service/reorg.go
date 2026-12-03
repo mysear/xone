@@ -289,6 +289,13 @@ func (s *Service) readReorgReplacement(ctx context.Context, key string, reader f
 func (s *Service) revokeScope(ctx context.Context, ch config.Chain, old domain.Snapshot) error {
 	// Stop local readers before the journal write or any sidecar I/O.
 	s.stores[ch.Key].Suspend()
+	s.historyMu.Lock()
+	history := s.historyRuntime[ch.Key]
+	delete(s.historyBoundScope, ch.Key)
+	s.historyMu.Unlock()
+	if history != nil {
+		history.suspendScope()
+	}
 	revoked := old
 	revoked.Reference.JournalSeq++
 	if revoked.Reference.JournalSeq == 0 {

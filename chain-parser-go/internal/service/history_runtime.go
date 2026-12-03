@@ -395,16 +395,27 @@ func (r *HistoryRuntime) UpdateScope(ctx context.Context, scope config.Chain, ex
 	if r.updateScope == nil {
 		return errors.New("HISTORY_NORMAL_SCOPE_REQUIRED")
 	}
-	if r.stepCancel != nil {
-		r.stepCancel()
-	}
-	r.scopePending = true
+	r.suspendScopeLocked()
 	e := r.updateScope(ctx, scope, expected)
 	if e == nil {
 		r.scopePending = false
 	}
 	return e
 }
+
+func (r *HistoryRuntime) suspendScope() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.suspendScopeLocked()
+}
+
+func (r *HistoryRuntime) suspendScopeLocked() {
+	r.scopePending = true
+	if r.stepCancel != nil {
+		r.stepCancel()
+	}
+}
+
 func (r *HistoryRuntime) HistoryArchive() *ingest.Archive { return r.options.RawArchive }
 func (r *HistoryRuntime) releaseRawGroup(ctx context.Context, group string) error {
 	proof, e := r.options.Queue.RawReceipt(ctx, group)
