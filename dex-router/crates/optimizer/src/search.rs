@@ -284,13 +284,17 @@ impl Solver<'_, '_, '_> {
         routes: &[AllocatedRoute],
         complete: bool,
     ) -> Result<Option<Allocation>> {
-        let Ok(allocation) = evaluate_allocation_context(
+        let allocation = match evaluate_allocation_context(
             self.pools,
             routes,
             self.cost,
             self.execution.runtime.funds,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(allocation) => allocation,
+            Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
+                return Err(error);
+            }
+            Err(_) => return Ok(None),
         };
         if complete {
             if let Some(scorer) = &mut self.scorer {

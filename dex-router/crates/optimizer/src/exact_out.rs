@@ -221,6 +221,9 @@ impl Solver<'_, '_, '_> {
                 self.keep_best(candidate);
                 Ok(None)
             }
+            Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
+                Err(error)
+            }
             Err(e) => {
                 self.over_budget |= complete && e.0 == "EXACT_OUT_MAX_INPUT";
                 Ok(None)
