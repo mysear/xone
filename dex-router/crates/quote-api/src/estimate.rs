@@ -169,6 +169,7 @@ pub(super) fn calculate_with_limits(
             funds,
         )
     };
+    let run = || xone_protocol_math::work_budget::with_traversal_deadline(deadline, run);
     let response = if let Some(limit) = routing.max_touched_ticks {
         let (result, usage) = xone_protocol_math::work_budget::with_traversal_budget(limit, run)?;
         let mut response = result?;

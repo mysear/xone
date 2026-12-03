@@ -786,6 +786,9 @@ impl Api {
                     optional_evidence_deadline_hit,
                 ))
             };
+            let calculate = || {
+                xone_protocol_math::work_budget::with_traversal_deadline(deadline, calculate)
+            };
             if let Some(limit) = traversal_limit {
                 let (result, usage) =
                     xone_protocol_math::work_budget::with_traversal_budget(limit, calculate)?;

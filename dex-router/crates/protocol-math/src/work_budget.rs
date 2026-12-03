@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::time::Instant;
 use xone_domain::{err, Result};
 
 pub const COUNTING_RULE: &str = "TICK_BIN_AND_BITMAP_LOOP_VISITS_INCLUDING_FAILED_PROBES";
@@ -12,6 +13,23 @@ pub struct TraversalUsage {
 
 thread_local! {
     static ACTIVE: Cell<Option<TraversalUsage>> = const { Cell::new(None) };
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Bound a synchronous quote's math loops even when its step limit is disabled.
+pub fn with_traversal_deadline<T>(deadline: Instant, calculate: impl FnOnce() -> T) -> T {
+    struct RestoreDeadline(Option<Instant>);
+    impl Drop for RestoreDeadline {
+        fn drop(&mut self) {
+            DEADLINE.with(|current| current.set(self.0));
+        }
+    }
+    DEADLINE.with(|current| {
+        let previous = current.get();
+        let _restore = RestoreDeadline(previous);
+        current.set(Some(previous.map_or(deadline, |outer| outer.min(deadline))));
+        calculate()
+    })
 }
 
 struct Reset;
@@ -45,6 +63,9 @@ pub fn with_traversal_budget<T>(
 }
 
 pub(crate) fn charge_traversal() -> Result<()> {
+    if DEADLINE.with(|deadline| deadline.get().is_some_and(|until| Instant::now() >= until)) {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
     ACTIVE.with(|active| {
         let Some(mut usage) = active.get() else {
             return Ok(());
