@@ -50,14 +50,15 @@ type RawBlock struct {
 	ReceiptsRoot       string   `json:"receiptsRoot"`
 }
 type Log struct {
-	BlockHash string   `json:"blockHash"`
-	TxHash    string   `json:"transactionHash"`
-	TxIndex   string   `json:"transactionIndex"`
-	Index     string   `json:"logIndex"`
-	Removed   bool     `json:"removed"`
-	Address   string   `json:"address"`
-	Topics    []string `json:"topics"`
-	Data      string   `json:"data"`
+	BlockHash   string   `json:"blockHash"`
+	BlockNumber string   `json:"blockNumber,omitempty"`
+	TxHash      string   `json:"transactionHash"`
+	TxIndex     string   `json:"transactionIndex"`
+	Index       string   `json:"logIndex"`
+	Removed     bool     `json:"removed"`
+	Address     string   `json:"address"`
+	Topics      []string `json:"topics"`
+	Data        string   `json:"data"`
 }
 type Receipt struct {
 	invalidChainEncoding   bool
@@ -67,6 +68,7 @@ type Receipt struct {
 	invalidTypeEncoding    bool
 	invalidOutcomeEncoding bool
 	BlockHash              string `json:"blockHash"`
+	BlockNumber            string `json:"blockNumber,omitempty"`
 	TxHash                 string `json:"transactionHash"`
 	TxIndex                string `json:"transactionIndex"`
 	Logs                   []Log  `json:"logs"`
@@ -146,6 +148,9 @@ func ValidateReceipts(b RawBlock, receipts []Receipt) error {
 		if e != nil || idx >= uint64(len(b.Transactions)) || r.TxHash != b.Transactions[idx] || r.BlockHash != b.Hash || ordered[idx] != nil {
 			return errors.New("RECEIPT_IDENTITY")
 		}
+		if r.BlockNumber != "" && r.BlockNumber != b.Number {
+			return errors.New("RECEIPT_BLOCK_NUMBER")
+		}
 		if r.Logs == nil {
 			return errors.New("RECEIPT_LOGS_MISSING")
 		}
@@ -154,6 +159,9 @@ func ValidateReceipts(b RawBlock, receipts []Receipt) error {
 			tx, e := canonicalIndex(l.TxIndex)
 			if e != nil || l.BlockHash != b.Hash || l.TxHash != r.TxHash || tx != idx || l.Removed {
 				return errors.New("LOG_IDENTITY")
+			}
+			if l.BlockNumber != "" && l.BlockNumber != b.Number {
+				return errors.New("LOG_BLOCK_NUMBER")
 			}
 			if e := validateReceiptLogEncoding(l); e != nil {
 				return e
