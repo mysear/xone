@@ -2907,10 +2907,14 @@ impl HistoryRuntime {
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?
             .clone();
         let reader = queue.clone();
-        let target = tokio::task::spawn_blocking(move || reader.restore_target())
-            .await
-            .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
         let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
+        let target = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || reader.restore_target()),
+        )
+        .await
+        .map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
+        .map_err(|_| err("HISTORY_WORKER_JOIN"))??;
         let pages = tokio::time::timeout_at(
             deadline,
             self.prepare_restore(key, remote, &target, &pins, deadline),
@@ -2921,10 +2925,9 @@ impl HistoryRuntime {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
         tokio::task::spawn_blocking(move || {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(err("HISTORY_RESTORE_DEADLINE"));
-            }
-            queue.restore_archives(&target, pages, xone_observability::now_ms())
+            queue.restore_archives(&target, pages, xone_observability::now_ms(), || {
+                tokio::time::Instant::now() >= deadline
+            })
         })
         .await
         .map_err(|_| err("HISTORY_WORKER_JOIN"))?

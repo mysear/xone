@@ -1305,8 +1305,12 @@ impl HistoryQueue {
         target: &RestoreTarget,
         pages: Vec<RestorePage>,
         now: u64,
+        expired: impl Fn() -> bool,
     ) -> Result<HistoryRestoreResult> {
         let mut db = self.lock()?;
+        if expired() {
+            return Err(err("HISTORY_RESTORE_DEADLINE"));
+        }
         let mut state = self.state(&db)?;
         if !state.paused
             || state.revoked
@@ -1466,6 +1470,9 @@ impl HistoryQueue {
                 state.records,
             ))?;
             batch.put(KEY, encode(&state, limits)?);
+            if expired() {
+                return Err(err("HISTORY_RESTORE_DEADLINE"));
+            }
             write(&mut db, batch)?;
         }
         Ok(HistoryRestoreResult {
