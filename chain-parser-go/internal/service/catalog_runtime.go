@@ -417,8 +417,8 @@ func (r *CatalogRuntime) discover(ctx context.Context, namespace ingest.CatalogN
 	r.mu.Unlock()
 	candidates, err := d.Discover(ctx, b)
 	if err != nil {
-		if namespace == ingest.CatalogOnline {
-			r.noteProviderFailure(revision, client, err)
+		if namespace == ingest.CatalogOnline && r.noteProviderFailure(revision, client, err) {
+			r.failAdmission(revision, namespace)
 		}
 		return nil, err
 	}
@@ -866,9 +866,9 @@ func (r *CatalogRuntime) selectAnchorClient(ctx context.Context, anchor ingest.C
 	return nil, last
 }
 
-func (r *CatalogRuntime) noteProviderFailure(revision uint64, client *rpc.Client, err error) {
+func (r *CatalogRuntime) noteProviderFailure(revision uint64, client *rpc.Client, err error) bool {
 	if client == nil {
-		return
+		return false
 	}
 	switch rpc.Classify(err) {
 	case rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.BudgetExceeded, rpc.AccessDenied:
@@ -876,8 +876,10 @@ func (r *CatalogRuntime) noteProviderFailure(revision uint64, client *rpc.Client
 		defer r.mu.Unlock()
 		if r.revision == revision && !r.closed {
 			r.failedProvider = client.Providers()[0].ID
+			return true
 		}
 	}
+	return false
 }
 
 // verifyAnchor checks exact HTTP header identity and method-specific selector
