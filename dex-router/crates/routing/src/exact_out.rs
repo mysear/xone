@@ -738,19 +738,10 @@ fn search_candidates(
     }
     execution.check_budget()?;
     let funds = execution.funds;
-    let state = pools
-        .iter()
-        .map(|p| (p.pool_id.clone(), p.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if state.len() != pools.len() {
-        return Err(err("DUPLICATE_PHYSICAL_POOL"));
-    }
+    let state = execution.index_pools(pools, &graph.chain_key)?;
     xone_domain::validate_pool_dependencies(pools.iter())?;
     if let Some(funds) = funds {
         validate_funds(&state, funds)?;
-    }
-    if pools.iter().any(|p| p.chain_key != graph.chain_key) {
-        return Err(err("CROSS_CHAIN_GRAPH"));
     }
     let mut excluded = graph.excluded_pools.clone();
     excluded.extend(xone_domain::unavailable_pool_reasons(pools.iter())?);

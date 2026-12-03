@@ -718,6 +718,20 @@ pub struct SearchExecution<'a> {
 }
 
 impl SearchExecution<'_> {
+    fn index_pools(&self, pools: &[Pool], chain: &str) -> Result<BTreeMap<String, Pool>> {
+        let mut state = BTreeMap::new();
+        for pool in pools {
+            self.check_budget()?;
+            if pool.chain_key != chain {
+                return Err(err("CROSS_CHAIN_GRAPH"));
+            }
+            if state.insert(pool.pool_id.clone(), pool.clone()).is_some() {
+                return Err(err("DUPLICATE_PHYSICAL_POOL"));
+            }
+        }
+        Ok(state)
+    }
+
     fn check_budget(&self) -> Result<()> {
         if self.control.as_ref().is_some_and(|control| {
             control.cancel.load(Ordering::Relaxed) || Instant::now() >= control.deadline
@@ -802,10 +816,7 @@ fn search_candidates(
         return Err(err("INVALID_SEARCH"));
     }
     execution.check_budget()?;
-    let base = pools
-        .iter()
-        .map(|p| (p.pool_id.clone(), p.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let base = execution.index_pools(pools, &graph.chain_key)?;
     // Candidate probes always start from this snapshot. Allocation replay can
     // start from modified pools and validates those independently on each call.
     let dependencies = xone_domain::validate_pool_dependencies(base.values());
