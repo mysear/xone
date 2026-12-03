@@ -631,6 +631,10 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return err
 		}
 	}
+	published := current.Reference.Block
+	if head.ChainKey != published.ChainKey || (head.Hash == published.Hash && head != published) {
+		return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
+	}
 	// Live updates obey the same clock admission as HEAD_FIRST recovery.
 	candidate := current
 	candidate.Reference.Block = head
@@ -640,12 +644,12 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if tag == "finalized" && head.Number < current.Reference.Block.Number {
 		// Providers may advance their finalized tags at different rates.
 		// Check the published block at its fixed height before entering fork recovery.
-		published := current.Reference.Block
 		confirmed, err := s.readObservedHeader(ctx, ch, reader, fmt.Sprintf("0x%x", published.Number))
 		if err != nil {
 			return err
 		}
-		if confirmed.Number != published.Number || (confirmed.Hash == published.Hash && confirmed != published) {
+		if confirmed.ChainKey != published.ChainKey || confirmed.Number != published.Number ||
+			(confirmed.Hash == published.Hash && confirmed != published) {
 			return errors.New("FINALIZED_CURRENT_BLOCK_IDENTITY")
 		}
 		if confirmed == published {
@@ -657,12 +661,12 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return e
 		}
 		if s.catalogRuntime[ch.Key] != nil {
-			published := current.Reference.Block
 			canonical, err := s.readObservedHeader(ctx, ch, reader, fmt.Sprintf("0x%x", published.Number))
 			if err != nil {
 				return err
 			}
-			if canonical.Number != published.Number || canonical.Hash == published.Hash && canonical != published {
+			if canonical.ChainKey != published.ChainKey || canonical.Number != published.Number ||
+				(canonical.Hash == published.Hash && canonical != published) {
 				return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
 			}
 			if canonical == published {
@@ -725,11 +729,15 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		}
 		// Recheck the latest committed block before treating the failed
 		// read as a transient source or catalog problem.
-		anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
+		anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", published.Number))
 		if check != nil {
 			return cause
 		}
-		if anchor.Hash != current.Reference.Block.Hash {
+		if anchor.ChainKey != published.ChainKey || anchor.Number != published.Number ||
+			(anchor.Hash == published.Hash && anchor != published) {
+			return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
+		}
+		if anchor.Hash != published.Hash {
 			return s.recoverFork(ctx, ch, current, a)
 		}
 		return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, cause)
