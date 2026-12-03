@@ -549,6 +549,13 @@ impl State {
         self.records - self.archived_records
     }
 
+    fn quota_blocked(&self, limits: &HistoryLimits) -> bool {
+        self.local_records() >= limits.max_records
+            || self.bytes >= limits.max_history_bytes
+            || self.blocked_bytes_at
+                .is_some_and(|limit| limits.max_history_bytes <= limit)
+    }
+
     fn next_claim_id(&self, now: u64) -> Option<String> {
         self.jobs
             .values()
@@ -1272,6 +1279,9 @@ impl HistoryQueue {
     pub fn status(&self) -> Result<HistoryStatus> {
         let db = self.lock()?;
         let s = read(&db)?;
+        let quota_blocked = s.as_ref().is_some_and(|state| {
+            !state.revoked && state.quota_blocked(&self.registration.limits)
+        });
         Ok(HistoryStatus {
             dataset: s.as_ref().map(|s| s.dataset.clone()),
             dataset_hash: s.as_ref().map(|s| hash(&s.dataset)).transpose()?,
@@ -1310,12 +1320,16 @@ impl HistoryQueue {
             archived_records: s.as_ref().map_or(0, |s| s.archived_records),
             local_records: s.as_ref().map_or(0, State::local_records),
             bytes: s.as_ref().map_or(0, |s| s.bytes),
-            last_error: s
-                .as_ref()
-                .map_or_else(String::new, |s| s.last_error.clone()),
-            source_status: s
-                .as_ref()
-                .map_or_else(|| "WAITING_BASELINE".into(), |s| s.source_status.clone()),
+            last_error: if quota_blocked {
+                "HISTORY_FACT_BUDGET".into()
+            } else {
+                s.as_ref().map_or_else(String::new, |s| s.last_error.clone())
+            },
+            source_status: if quota_blocked {
+                "QUOTA_PAUSED".into()
+            } else {
+                s.as_ref().map_or_else(|| "WAITING_BASELINE".into(), |s| s.source_status.clone())
+            },
             enabled: self.registration.enabled,
             paused: s.as_ref().is_some_and(|s| s.paused),
             history_independent: true,
@@ -1364,7 +1378,7 @@ impl HistoryQueue {
         HistoryBacklog {
             epoch: state.epoch.clone(),
             repair_active: self.registration.enabled && state.enabled && !state.paused
-                && state.source_status != "QUOTA_PAUSED",
+                && !state.quota_blocked(&self.registration.limits),
             jobs: state.jobs.len(),
             job_limit: self.registration.limits.max_jobs,
             retained_bytes: state.bytes,
@@ -1907,11 +1921,7 @@ impl HistoryQueue {
             return Err(err("HISTORY_DATASET_CHANGED"));
         }
         let limits = &self.registration.limits;
-        if s.local_records() >= limits.max_records
-            || s.bytes >= limits.max_history_bytes
-            || s.blocked_bytes_at
-                .is_some_and(|limit| limits.max_history_bytes <= limit)
-        {
+        if s.quota_blocked(limits) {
             if s.last_error != "HISTORY_FACT_BUDGET" || s.source_status != "QUOTA_PAUSED" {
                 s.last_error = "HISTORY_FACT_BUDGET".into();
                 s.source_status = "QUOTA_PAUSED".into();
