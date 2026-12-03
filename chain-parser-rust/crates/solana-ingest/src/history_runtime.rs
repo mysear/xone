@@ -1982,6 +1982,21 @@ impl PublicSource {
         .await
     }
 
+    async fn verify_restore_anchor(&self, slot: u64, expected: &RestoreAnchor) -> Result<()> {
+        let receipt = self.header_receipt(slot).await?;
+        let block = value(&receipt)?;
+        let (observed, parent, previous) = header(slot, &block, xone_observability::now_ms())?;
+        let (_, observed_height) = block_time_and_height(&block);
+        if observed != expected.hash
+            || previous != expected.parent_hash
+            || expected.parent.is_some_and(|slot| slot != parent)
+            || expected.height.is_some_and(|height| observed_height != Some(height))
+        {
+            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+        }
+        Ok(())
+    }
+
     async fn retention_floor(self, c: &HistoryClaim) -> Result<u64> {
         // Let the floor request overlap the anchor reads, but interpret its
         // result only after checking the source's chain and finalized head.
@@ -3345,26 +3360,18 @@ impl HistoryRuntime {
                 {
                     return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
                 }
-                let mut checks = Vec::with_capacity(anchors.len());
-                for (&slot, expected) in anchors {
-                    let source = &source;
-                    checks.push(async move {
-                        let receipt = source.header_receipt(slot).await?;
-                        let block = value(&receipt)?;
-                        let (observed, parent, previous) =
-                            header(slot, &block, xone_observability::now_ms())?;
-                        let (_, observed_height) = block_time_and_height(&block);
-                        if observed != expected.hash
-                            || previous != expected.parent_hash
-                            || expected.parent.is_some_and(|slot| slot != parent)
-                            || expected.height.is_some_and(|height| observed_height != Some(height))
-                        {
-                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                        }
-                        Ok(())
-                    });
-                }
-                let mut checks = checks.into_iter();
+                // Confirm the serving chain at the current anchor before
+                // spending the remaining budget on older observations.
+                let current = target.head.slot;
+                let expected = anchors
+                    .get(&current)
+                    .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
+                source.verify_restore_anchor(current, expected).await?;
+                let mut checks = anchors
+                    .iter()
+                    .rev()
+                    .filter(|(&slot, _)| slot != current)
+                    .map(|(&slot, expected)| source.verify_restore_anchor(slot, expected));
                 let mut reads = stream::FuturesUnordered::new();
                 reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
                 let mut unavailable: Option<xone_domain::Error> = None;
