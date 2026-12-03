@@ -16,7 +16,7 @@
 
 设计第 13.3 节预算接线核对：当前配置和搜索入口提供跳数、候选数、扩展数、分片数及请求期限，成本评估器发布 `maxSimulationPlans`。在报价 API 和配置源码中尚未定位到 `maxPoolsPerHop` 与 `maxTouchedTicks` 的配置及结果发布字段。这两项需要继续追踪协议数学内部的步数限制，补齐请求级预算传递和策略报告后才能确认该节实现完成。ExactOut 已有整单回退候选保留逻辑，本次源码核对未提供运行验证。
 
-数学层预算入口进一步核对到 `protocol-math/src/v3.rs` 的 ExactIn 和 ExactOut 循环、`raydium_clmm.rs` 的 tick 与 bitmap 遍历、`orca.rs` 的 Whirlpool 遍历，以及 `singleton.rs` 和 `lfj.rs` 的 bin 遍历。这些循环读取池状态的 `max_steps`，V3 的逐步 trace 只在单次数学调用中生成。请求级预算需要在循环发生时累计，包括失败探测的工作量，并贯穿候选搜索与分配重算；仅统计成功报价 trace 或修改某个池的 `max_steps` 无法证明请求累计上限。该项仍为代码缺口。
+数学层预算入口进一步核对到 `protocol-math/src/v3.rs` 的 ExactIn 和 ExactOut 循环、`raydium_clmm.rs` 的 tick 与 bitmap 遍历、`orca.rs` 的 Whirlpool 遍历，以及 `singleton.rs` 和 `lfj.rs` 的 bin 遍历。这些循环读取池状态的 `max_steps`，V3 的逐步 trace 只在单次数学调用中生成。请求级预算需要在循环发生时累计，包括失败探测的工作量，并贯穿候选搜索与分配重算；仅统计成功报价 trace 或修改某个池的 `max_steps` 无法证明请求累计上限。后续已增加同步计算范围内的累计计数，接入上述循环、Meteora 与 Infinity Bin，并提供可选配置 `routing.max_touched_ticks`。正式双向报价和估价入口已包裹计算范围，成功响应发布 `traversalBudget`。Pancake BSC LM、Pancake LM 和 Slipstream 上下文适配器复用 V3 trace 入口，沿用同一循环计数。分配器已增加预算耗尽时保留现有可行方案的处理。候选搜索耗尽后的回退、后续计划重算对已耗尽预算的处理、每跳池数预算和统一编译回归仍待完成。该批代码尚未取得运行验证。
 
 <a id="chain-parsing-and-quotes-2026-11-30"></a>
 
