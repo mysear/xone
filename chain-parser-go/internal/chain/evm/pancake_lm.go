@@ -176,9 +176,8 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 	if s.ObservationCardinalityNext == 0 || s.ObservationCardinalityNext > c.MaxObservations {
 		return fail("PANCAKE_LM_OBSERVATION_LIMIT")
 	}
-	for index := uint32(0); index < s.ObservationCardinalityNext; index++ {
-		value := r.call(p.ID, "observations(uint256)", word(uint64(index)), 4)
-		s.Observations = append(s.Observations, domain.PancakeObservation{BlockTimestamp: uint32(r.unsigned(value, 0, 32).Uint64()), TickCumulative: r.signed(value, 1, 56), SecondsPerLiquidityCumulativeX128: domain.Amount(r.unsigned(value, 2, 160).String()), Initialized: r.unsigned(value, 3, 1).Uint64() == 1})
+	if e = r.readObservations(p.ID, s, c.TickReadMulticall); e != nil {
+		return domain.Pool{}, e
 	}
 	for _, t := range core.Ticks {
 		value := r.call(p.ID, "ticks(int24)", signedArg(t.Tick), 8)
@@ -234,4 +233,49 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 		return pool, pool.Validate()
 	}
 	return pool, nil
+}
+
+func (r *pancakeRead) readObservations(pool string, state *domain.PancakeLmState, useMulticall bool) error {
+	const signature = "observations(uint256)"
+	appendObservation := func(value []byte) {
+		state.Observations = append(state.Observations, domain.PancakeObservation{
+			BlockTimestamp:                    uint32(r.unsigned(value, 0, 32).Uint64()),
+			TickCumulative:                    r.signed(value, 1, 56),
+			SecondsPerLiquidityCumulativeX128: domain.Amount(r.unsigned(value, 2, 160).String()),
+			Initialized:                       r.unsigned(value, 3, 1).Uint64() == 1,
+		})
+	}
+	if r.err != nil {
+		return r.err
+	}
+	count := int(state.ObservationCardinalityNext)
+	if !useMulticall {
+		for index := 0; index < count && r.err == nil; index++ {
+			appendObservation(r.call(pool, signature, fmt.Sprintf("%064x", index), 4))
+		}
+		return r.err
+	}
+	address, digest := v3MulticallDeployment(r.adapter.Chain.Key)
+	if _, err := r.adapter.verifyCode(r.ctx, address, digest, r.anchor); err != nil {
+		return fmt.Errorf("PANCAKE_LM_OBSERVATION_MULTICALL_CODE: %w", err)
+	}
+	reader := pinnedMulticallReader{client: r.adapter.Client, address: address, pool: pool, anchor: r.anchor, height: state.BlockNumber}
+	selector := strings.TrimPrefix(singletonSelector(signature), "0x")
+	for start := 0; start < count; start += v3MulticallTickLimit {
+		calls := make([]multicallView, min(v3MulticallTickLimit, count-start))
+		for index := range calls {
+			calls[index] = multicallView{data: fmt.Sprintf("%s%064x", selector, start+index), words: 4}
+		}
+		values, err := reader.read(r.ctx, calls, "PANCAKE_LM_OBSERVATION_MULTICALL")
+		if err != nil {
+			return err
+		}
+		for _, value := range values {
+			appendObservation(value)
+		}
+		if r.err != nil {
+			return r.err
+		}
+	}
+	return nil
 }
