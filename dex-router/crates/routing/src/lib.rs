@@ -372,7 +372,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V4";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V5";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1111,7 +1111,9 @@ fn search_candidates_inner(
                     pool_limit_hit = true;
                     continue;
                 }
-                hop_pools.insert(e.pool_id.as_str());
+                if e.to != buy {
+                    hop_pools.insert(e.pool_id.as_str());
+                }
             }
             let mut next = edges.clone();
             next.push(e.clone());
@@ -1223,6 +1225,9 @@ fn search_candidates_inner(
                         }
                     }
                     if let (Some(path), Some((probe_out, probe_in))) = (candidate, rate) {
+                        if execution.max_pools_per_hop.is_some() {
+                            hop_pools.insert(e.pool_id.as_str());
+                        }
                         found.push((path, probe_out, probe_in));
                     }
                     if exhausted || refinement_deadline_hit {

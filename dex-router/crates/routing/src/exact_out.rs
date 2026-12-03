@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V7";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V8";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -958,7 +958,9 @@ fn search_candidates_inner(
                     pool_limit_hit = true;
                     continue;
                 }
-                hop_pools.insert(edge.pool_id.as_str());
+                if from != sell {
+                    hop_pools.insert(edge.pool_id.as_str());
+                }
             }
             let mut next_edges = Vec::with_capacity(edges.len() + 1);
             next_edges.push(edge.clone());
@@ -1052,7 +1054,14 @@ fn search_candidates_inner(
                             fallback = Some(q.clone());
                         }
                     }
-                    if let Some(candidate) = proposed {
+                    if let Some(candidate) = proposed.filter(|candidate| {
+                        execution.max_pools_per_hop.is_none()
+                            || refinement
+                                .is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
+                    }) {
+                        if execution.max_pools_per_hop.is_some() {
+                            hop_pools.insert(edge.pool_id.as_str());
+                        }
                         candidates.push(candidate);
                     }
                     if stop_after_full {
