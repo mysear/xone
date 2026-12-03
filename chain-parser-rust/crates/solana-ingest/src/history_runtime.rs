@@ -1374,6 +1374,46 @@ impl HistorySource {
     }
 }
 
+fn history_attempt_deadline(
+    deadline: tokio::time::Instant,
+    sources: &[&HistorySource],
+) -> tokio::time::Instant {
+    // Reserve a share for endpoints that can recover before their turn.
+    // Longer cooldowns do not reduce the current endpoint's read time.
+    let first_slot_end = provider_deadline(deadline, sources.len());
+    let eligible = sources
+        .iter()
+        .filter(|source| {
+            source
+                .retry_deadline()
+                .is_none_or(|until| until <= first_slot_end)
+        })
+        .count();
+    provider_deadline(deadline, eligible.max(1))
+}
+
+#[test]
+fn short_source_cooldowns_reserve_attempt_time() {
+    let active = HistorySource {
+        url: String::new(),
+        fingerprint: String::new(),
+        retry_at: Arc::default(),
+    };
+    let standby = HistorySource {
+        retry_at: Arc::default(),
+        ..active.clone()
+    };
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(8);
+    standby.defer_until(now + Duration::from_secs(1));
+    assert!(history_attempt_deadline(deadline, &[&active, &standby]) < deadline);
+    standby.defer_until(now + Duration::from_secs(7));
+    assert_eq!(
+        history_attempt_deadline(deadline, &[&active, &standby]),
+        deadline
+    );
+}
+
 fn retry_after_delay(value: &reqwest::header::HeaderValue, now: SystemTime) -> Option<Duration> {
     let value = value.to_str().ok()?.trim();
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -3077,7 +3117,7 @@ impl HistoryRuntime {
                 tokio::time::sleep_until(next).await;
                 continue;
             };
-            let end = provider_deadline(deadline, 1 + ready.count());
+            let end = history_attempt_deadline(deadline, &untried);
             let source = untried.remove(index);
             let reader = PublicSource {
                 http: self.http.clone(),
