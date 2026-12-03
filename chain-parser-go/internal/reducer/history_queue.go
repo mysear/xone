@@ -108,6 +108,7 @@ type historyQueueDisk struct {
 	Version                                              int
 	Chain, Owner, Epoch, DatasetID, Revision, OwnerScope string
 	Assignment, CanonicalEpoch                           uint64
+	OwnerGeneration                                      uint64 `json:",omitempty"`
 	Jobs                                                 []HistoryJob
 	FactBlocks                                           uint64
 	Bytes                                                int // all retained datasets/revisions, receipts and manifests
@@ -361,7 +362,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 		}
 		d.FactBlocks = 0
 	}
-	if changed || d.OwnerScope != q.store.durable.ScopeHash {
+	if changed || d.OwnerScope != q.store.durable.ScopeHash || d.OwnerGeneration != q.store.durable.OnlineGeneration {
 		for i := range d.Jobs {
 			d.Jobs[i].Token = ""
 			d.Jobs[i].Until = time.Time{}
@@ -371,6 +372,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 	d.DatasetID = dataset
 	d.Revision = revision
 	d.OwnerScope = q.store.durable.ScopeHash
+	d.OwnerGeneration = q.store.durable.OnlineGeneration
 	d.CanonicalEpoch = q.store.durable.CanonicalEpoch
 	return nil
 }
@@ -393,7 +395,8 @@ func (q *HistoryQueue) BindDataset(ctx context.Context, id, decoderVersion strin
 	if d.DatasetID == id && q.options.DecoderVersion != "" && q.options.DecoderVersion != decoderVersion {
 		return ErrHistoryDataset
 	}
-	if d.DatasetID == id && d.Revision == q.revision() && d.OwnerScope == expected.ScopeHash {
+	if d.DatasetID == id && d.Revision == q.revision() && d.OwnerScope == expected.ScopeHash &&
+		d.OwnerGeneration == expected.OnlineGeneration {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -641,7 +644,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	}
 	b := q.store.db.NewBatch()
 	defer b.Close()
-	switched := d.Revision != q.revision()
+	switched := d.Revision != q.revision() || d.OwnerGeneration != q.store.durable.OnlineGeneration
 	if switched {
 		if e = q.bind(&d, d.DatasetID, b); e != nil {
 			return HistoryClaim{}, e
@@ -702,7 +705,7 @@ func (q *HistoryQueue) claimed(d *historyQueueDisk, c HistoryClaim, live bool) (
 	if c.Epoch != q.epoch || c.Token == "" || c.DatasetID != d.DatasetID || c.Revision != d.Revision || c.OwnerScope != d.OwnerScope {
 		return nil, ErrHistoryClaim
 	}
-	if q.store.reorg != nil || d.Revision != q.revision() {
+	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerGeneration != q.store.durable.OnlineGeneration {
 		return nil, ErrHistoryRevision
 	}
 	if d.OwnerScope != q.store.durable.ScopeHash {

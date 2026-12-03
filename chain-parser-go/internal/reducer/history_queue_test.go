@@ -352,6 +352,37 @@ func TestHistoryQueueRecoversUnregisteredBaselineAfterHeadAdvance(t *testing.T) 
 	})
 }
 
+func TestHistoryClaimsExpireOnOwnerGenerationChange(t *testing.T) {
+	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	baseline := historyBaseline(t)
+	if err = store.InstallBaseline(baseline); err != nil {
+		t.Fatal(err)
+	}
+	queue := historyQueue(t, store, 8)
+	ctx := context.Background()
+	now := time.Now()
+	old, err := queue.Claim(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline.Reference.OnlineGeneration++
+	baseline.Reference.JournalSeq++
+	if err = store.InstallBaseline(baseline); err != nil {
+		t.Fatal(err)
+	}
+	if err = queue.Retry(ctx, old, now, "OLD_GENERATION"); !errors.Is(err, ErrHistoryRevision) {
+		t.Fatalf("old claim remained authorized: %v", err)
+	}
+	fresh, err := queue.Claim(ctx, now)
+	if err != nil || fresh.Height != old.Height || fresh.Revision != old.Revision || fresh.Token == old.Token {
+		t.Fatalf("history claim after baseline change: %+v, error: %v", fresh, err)
+	}
+}
+
 func TestHistoryQueueExtendsCompletedAdjacentRangeAtJobLimit(t *testing.T) {
 	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
 	if err != nil {
