@@ -60,6 +60,13 @@ func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.C
 	if err != nil {
 		return current, err
 	}
+	if block.ChainKey != head.ChainKey || block.Number > head.Number ||
+		(block.Number == head.Number && block != head) {
+		return current, errObservedHeadChanged
+	}
+	if facts == nil || !domain.IsAvalancheSettlementDecoder(facts.DecoderVersion) || len(facts.Blocks) == 0 {
+		return current, errors.New("SAE_SETTLEMENT_FACTS_REQUIRED")
+	}
 	next := current
 	next.Reference.Block = block
 	next.Reference.JournalSeq++

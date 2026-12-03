@@ -62,6 +62,9 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	} else if err = appendFacts(b, receipts); err != nil {
 		return empty, nil, nil, err
 	}
+	if len(blocks) == 0 || blocks[0].Block.Number != start {
+		return empty, nil, nil, errors.New("SAE_SETTLEMENT_WINDOW_BOUNDARY")
+	}
 	tip := blocks[len(blocks)-1].Block
 	if tip.Number != coverage.StateAnchor.Height || tip.Hash != coverage.StateAnchor.BlockHash || tip.Number == head.Number && tip != head {
 		return empty, nil, nil, errors.New("SAE_SETTLEMENT_ANCHOR_MISMATCH")
