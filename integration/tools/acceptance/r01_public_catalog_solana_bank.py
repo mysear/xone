@@ -559,7 +559,16 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                         and estimate['quality'].get('quoteTimeoutMs') == timeout_ms
                         for estimate in estimates),
                 'historical-router-replay-timeout-binding')
-    for estimate in estimates:
+    for estimate, request in zip(estimates, request_rows):
+        if estimate['kind'] == 'EXACT_OUT' and 'maxSellAmount' in request:
+            amounts = (estimate.get('requiredSellAmount'), estimate.get('unusedInputBudget'),
+                       request['maxSellAmount'])
+            require(all(isinstance(amount, str) and 0 < len(amount) <= 78
+                        and amount.isascii() and amount.isdecimal() for amount in amounts),
+                    'historical-router-replay-input-budget')
+            required, unused, maximum = map(int, amounts)
+            require(required > 0 and required + unused == maximum,
+                    'historical-router-replay-input-budget')
         quality = estimate.get('quality')
         if not isinstance(quality, dict):
             continue
