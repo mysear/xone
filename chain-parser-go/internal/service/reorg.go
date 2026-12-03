@@ -239,19 +239,40 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 	tag := fmt.Sprintf("0x%x", previous.Number)
 	if settlement != nil {
 		observed, err := settlement.Header(ctx, tag)
-		if err != nil || observed.Hash != previous.Hash {
+		if err != nil {
 			return false, err
+		}
+		if observed.ChainKey != previous.ChainKey || observed.Number != previous.Number {
+			return false, errors.New("REORG_ANCESTOR_POSITION_CONFLICT")
+		}
+		if observed.Hash != previous.Hash {
+			return false, nil
+		}
+		if observed != previous {
+			return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
 		}
 	}
 	block, pools, err := reader.ReadState(ctx, tag, false)
 	if settlement != nil && errors.Is(err, evm.ErrExecutionStateNotDirectlySettled) {
 		return false, nil
 	}
-	if err != nil || block.Hash != previous.Hash {
+	if err != nil {
 		return false, err
 	}
-	before, _ := domain.Hash(ancestor.Pools)
-	after, _ := domain.Hash(pools)
+	if block.ChainKey != previous.ChainKey || block.Number != previous.Number {
+		return false, errors.New("REORG_ANCESTOR_POSITION_CONFLICT")
+	}
+	if block.Hash != previous.Hash {
+		return false, nil
+	}
+	before, err := domain.Hash(ancestor.Pools)
+	if err != nil {
+		return false, err
+	}
+	after, err := domain.Hash(pools)
+	if err != nil {
+		return false, err
+	}
 	if block != previous || before != after {
 		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
 	}
