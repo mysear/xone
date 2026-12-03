@@ -1377,6 +1377,7 @@ impl HistoryQueue {
         let mut batch = WriteBatch::default();
         let mut staged_edges = BTreeMap::<u64, (history_runtime::HistoryEdge, usize)>::new();
         let mut restored = 0;
+        let mut restored_ranges = Vec::new();
         let mut added_bytes = 0u64;
         let limits = &self.registration.limits;
 
@@ -1479,9 +1480,11 @@ impl HistoryQueue {
             }
             batch.put(key, bytes);
             merge_covered(&mut state.covered, manifest.from, manifest.to);
+            restored_ranges.push((manifest.from, manifest.to));
             restored += 1;
         }
         if restored != 0 {
+            let same_revision = state.canonical_revision == revision;
             state.canonical_revision = revision;
             state.bytes = state
                 .bytes
@@ -1496,17 +1499,32 @@ impl HistoryQueue {
                 .archived_records
                 .checked_add(restored as u64)
                 .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
-            let mut pending = state
-                .jobs
-                .values()
-                .filter_map(|job| {
-                    job.next.map(|from| Gap {
+            let mut pending = Vec::new();
+            state.jobs.retain(|_, job| {
+                let Some(from) = job.next else {
+                    return false;
+                };
+                if !same_revision
+                    || restored_ranges
+                        .iter()
+                        .any(|&(start, end)| start <= job.to && end >= from)
+                {
+                    pending.push(Gap {
                         from,
                         to: job.to,
                         reason: "ARCHIVE_RESTORE".into(),
-                    })
-                })
-                .collect::<Vec<_>>();
+                    });
+                    return false;
+                }
+                // The restore advances the lease epoch. Unaffected jobs keep
+                // their range, retry state and source hints.
+                if job.phase == HistoryPhase::Running {
+                    job.phase = HistoryPhase::Pending;
+                    job.lease_until_ms = 0;
+                    job.claim_head = None;
+                }
+                true
+            });
             // A fresh owner has no prior tail cursor. Rebuild gaps from the
             // recovered coverage through the current finalized head.
             pending.push(Gap {
@@ -1514,7 +1532,6 @@ impl HistoryQueue {
                 to: state.head.slot - 1,
                 reason: "ARCHIVE_RESTORE".into(),
             });
-            state.jobs.clear();
             add_ranges(&mut state, &pending, limits)?;
             state.epoch = hash(&(
                 &state.epoch,
