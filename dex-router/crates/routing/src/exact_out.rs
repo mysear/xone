@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V22";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V23";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1260,13 +1260,19 @@ fn search_candidates_inner(
         |candidate| &candidate.edges,
         |candidate| fundable(candidate).then(|| candidate.output_target()),
     );
-    if candidates.len() > budget.max_candidates {
+    if let Some(full) = &fallback {
+        if let Some(index) = candidates.iter().position(|candidate| candidate.edges == full.edges) {
+            candidates.remove(index);
+        }
+    }
+    let remaining = budget.max_candidates - usize::from(fallback.is_some());
+    if candidates.len() > remaining {
         exhausted = true;
-        if fallback.is_none() && split_parts > 1 {
+        if split_parts > 1 && !cutoff_reached(fallback.as_ref()) {
             crate::prioritize_split_capacity(
                 &mut candidates,
                 (
-                    budget.max_candidates,
+                    remaining,
                     refinement.map_or(usize::MAX, |(limits, _)| limits.max_splits),
                 ),
                 output,
@@ -1279,16 +1285,9 @@ fn search_candidates_inner(
             )?;
         }
     }
-    candidates.truncate(budget.max_candidates);
+    candidates.truncate(remaining);
     if let Some(full) = fallback {
-        if let Some(existing) = candidates.iter_mut().find(|p| p.edges == full.edges) {
-            *existing = full;
-        } else {
-            if candidates.len() == budget.max_candidates {
-                candidates.pop();
-            }
-            candidates.push(full);
-        }
+        candidates.push(full);
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {

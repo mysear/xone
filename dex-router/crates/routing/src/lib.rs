@@ -398,7 +398,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V15";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V16";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
@@ -1679,14 +1679,19 @@ fn search_candidates_inner(
         // proven full-order fallback solely because of those probe rates.
         let fallback = found
             .iter()
-            .filter(|p| p.0.amount_in == *input)
-            .max_by(|a, b| a.0.amount_out.cmp(&b.0.amount_out))
-            .cloned();
-        if fallback.is_none() && split_parts > 1 {
+            .enumerate()
+            .filter(|(_, p)| p.0.amount_in == *input)
+            .max_by(|(_, a), (_, b)| a.0.amount_out.cmp(&b.0.amount_out))
+            .map(|(index, _)| index);
+        let fallback = fallback.map(|index| found.remove(index));
+        let remaining = budget.max_candidates - usize::from(fallback.is_some());
+        if split_parts > 1
+            && (fallback.is_none() || refinement.is_none_or(|limits| Instant::now() < limits.cutoff))
+        {
             prioritize_split_capacity(
                 &mut found,
                 (
-                    budget.max_candidates,
+                    remaining,
                     refinement.map_or(usize::MAX, |limits| limits.max_splits),
                 ),
                 input,
@@ -1696,14 +1701,9 @@ fn search_candidates_inner(
                 || execution.check_deadline(),
             )?;
         }
-        found.truncate(budget.max_candidates);
+        found.truncate(remaining);
         if let Some(path) = fallback {
-            let retained = found
-                .iter()
-                .any(|p| p.0.tokens == path.0.tokens && p.0.edges == path.0.edges);
-            if !retained {
-                found[budget.max_candidates - 1] = path;
-            }
+            found.push(path);
         }
         exhausted = true;
     }
