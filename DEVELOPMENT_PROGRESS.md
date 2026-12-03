@@ -7269,6 +7269,12 @@ Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态
 
 合批账本 getter 后，最新主网复验收到了 17 组大批次证明响应，共约 18.17 MB，包括 3,010 个预言机槽。Parser 在发布前仍因 `STATE_PROOF_BUDGET` 拒绝启动，单块 64 MiB 上限继续生效。Go 的 Slipstream、固定块证明、账户证明和批量读取定向回归通过。
 
+线上账户证明现在沿用传输层对原始 JSON 的计费，验证阶段继续计入解码数据、trie 节点和验证结果。离线证明未经过 RPC 传输，验证入口仍计入原始 JSON。新增定向回归核对两条入口的总成本，并验证扣除传输费用后少一个字节也会拒绝。单块上限、响应上限及账户和存储根检查继续适用。 [证明预算](chain-parser-go/internal/chain/evm/chain_receipts_state_proof.go)
+
+计费修正后的主网复验收齐 17 组大批次存储证明，推进到代币余额证明。固定块的状态读取现在复用已经核对 SHA-256 的运行时代码，缓存仅在当前单块证明会话和同一 canonical 区块哈希内有效，保留的代码占用计入原预算。账户证明仍把代码的 Keccak-256 与执行状态根中承诺的值比较。Go 定向回归覆盖跨块、不同摘要、调用方修改返回值和取消请求。 [代码复用](chain-parser-go/internal/chain/evm/native_runtime_budget.go)
+
+`slipstream-proof-window --restart-owner` 主网复验通过。常规 Parser 在 64 MiB 单块预算和 60 秒启动期限内发布基线，顺序发布 `65037272–65037274`，journal 游标为 1、2、3。`65037273` 的 Swap 解析为输入 USDC `223755488`、输出 WETH `133748815117474026`，金额按最小单位计。Parser 停机后 Router 撤回该链报价资格，恢复后以代次 2、游标 5 重验末块。初始、连续和恢复共 16 份双向 ExactIn、ExactOut 结果与 Base 官方 RPC 和 Tenderly 的同块 QuoterV2 一致。报告 SHA-256 为 `e7877d309e5cf7cbeccfdb2f950fd1b955788bc131a83289a4e6ca61c9beef6d`。早期工厂发现窗口仍需归档证据。 [主网复验](integration/tools/acceptance/r02_public_factory_process.py)
+
 ## Arbitrum SushiSwap V2 的发现与报价状态证明（2026-12-03，开发中）
 
 Arbitrum 原版 Factory 的 `PairCreated` 已接入动态池目录。`sushiswap_v2_state_proof` 同时覆盖静态池与发现池，从同一 Nitro 执行状态根核对 Factory 槽 3 的双向登记，以及池代码、代币顺序、锁和打包储备。V2 池未注入流动性时仍留在目录，Router 从报价图去掉双向边，后续储备恢复时重新加回。验收入口覆盖 `259305679` 的空池发现、现有混合报价和连续块。Tenderly 对两个固定高度的 `eth_getProof` 返回超出证明窗口，固定历史联验可指定归档证明来源。功能回归与真实数据验收随批执行。 [状态证明](chain-parser-go/internal/chain/evm/v2_native_state.go) · [报价图](dex-router/crates/routing/src/lib.rs) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)

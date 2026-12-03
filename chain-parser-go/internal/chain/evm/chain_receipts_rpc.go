@@ -243,8 +243,8 @@ func (r *nativeProofReader) call(method string, params []any) (json.RawMessage, 
 		}
 		return nil, err
 	}
-	// The proof verifier accounts for the result buffer and its decoded JSON,
-	// and checks duplicate keys before using either. Transport was charged here.
+	// The proof verifier charges decoded JSON and checks duplicate keys.
+	// The transport already charged the original result in the HTTP body.
 	if method == "eth_getProof" {
 		return raw, nil
 	}
@@ -837,7 +837,7 @@ func (r *nativeProofReader) proveExecutionAccount(anchor ExecutionStateAnchor, a
 	if err != nil {
 		return empty, err
 	}
-	account, err := VerifyExecutionAccountProof(r.ctx, anchor, raw, r.budget.remaining)
+	account, err := verifyExecutionAccountProof(r.ctx, anchor, raw, r.budget.remaining, true)
 	if err != nil {
 		return empty, err
 	}

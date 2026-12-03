@@ -1,10 +1,12 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 )
 
 // Native pool reads retain the original RPC client's gate, retry/failover and
@@ -33,8 +35,58 @@ func (a *Adapter) nativeStateReader(ctx context.Context, block RawBlock) (*Adapt
 	copy := a.CopyWithChain(a.Chain)
 	copy.Client = a.Client.CopyWithHTTP(httpClient, a.Chain.ProofRPCURL)
 	copy.Client.MaxBytes = min(a.Client.MaxBytes, limits.MaxBytes)
+	copy.nativeCode = &nativeBlockCode{hash: block.Hash, session: session}
 	return copy, nil
 }
+
+type nativeBlockCode struct {
+	hash    string
+	session *nativeReadSession
+	mu      sync.Mutex
+	entries map[string]nativeCodeEntry
+}
+
+type nativeCodeEntry struct {
+	code   []byte
+	digest string
+}
+
+func (c *nativeBlockCode) at(ctx context.Context, anchor map[string]any) *nativeBlockCode {
+	if c == nil || c.hash == "" || ctx != c.session.ctx || len(anchor) != 2 || anchor["blockHash"] != c.hash || anchor["requireCanonical"] != true {
+		return nil
+	}
+	return c
+}
+
+func (c *nativeBlockCode) get(address string) nativeCodeEntry {
+	if c == nil {
+		return nativeCodeEntry{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries[address]
+}
+
+// Keep a private copy of code that already matched a configured SHA-256.
+func (c *nativeBlockCode) remember(address, digest string, code []byte) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries[address].digest == digest {
+		return nil
+	}
+	if err := c.session.consumeStateBytes(int64(len(code) + len(address) + len(digest) + 128)); err != nil {
+		return err
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]nativeCodeEntry)
+	}
+	c.entries[address] = nativeCodeEntry{code: bytes.Clone(code), digest: digest}
+	return nil
+}
+
 func (s *nativeReadSession) consumeStateBytes(n int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

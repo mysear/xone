@@ -37,11 +37,25 @@ type VerifiedAccountCommitment struct {
 // must use SAE's TargetStateAnchor, never the target block's stale own-header
 // stateRoot. This proves committed values, not arbitrary eth_call outputs.
 func VerifyExecutionAccountProof(ctx context.Context, anchor ExecutionStateAnchor, raw json.RawMessage, maxBytes int) (VerifiedAccountCommitment, error) {
+	return verifyExecutionAccountProof(ctx, anchor, raw, maxBytes, false)
+}
+
+func verifyExecutionAccountProof(ctx context.Context, anchor ExecutionStateAnchor, raw json.RawMessage, maxBytes int, wireCharged bool) (VerifiedAccountCommitment, error) {
 	var out VerifiedAccountCommitment
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if maxBytes <= 0 || maxBytes > 64<<20 || len(raw) > maxBytes/2 {
+	if maxBytes <= 0 || maxBytes > 64<<20 || len(raw) > maxBytes {
+		return out, errors.New("STATE_PROOF_BUDGET")
+	}
+	// The online reader has already paid for the original JSON in the HTTP
+	// body. Both paths reserve the decoded JSON and charge trie work below.
+	jsonBytes := len(raw) + 512
+	if !wireCharged {
+		jsonBytes += len(raw)
+	}
+	budget := receiptProofBudget{remaining: maxBytes}
+	if err := budget.charge(jsonBytes); err != nil {
 		return out, errors.New("STATE_PROOF_BUDGET")
 	}
 	if !receiptHex(anchor.StateRoot, 32) || !receiptHex(anchor.BlockHash, 32) || !receiptHex(anchor.SettlingHash, 32) || anchor.Authority == "" {
@@ -72,10 +86,6 @@ func VerifyExecutionAccountProof(ctx context.Context, anchor ExecutionStateAncho
 	}
 	nonce, err := canonicalIndex(proof.Nonce)
 	if err != nil {
-		return out, err
-	}
-	budget := receiptProofBudget{remaining: maxBytes}
-	if err = budget.charge(2*len(raw) + 512); err != nil {
 		return out, err
 	}
 	db := memorydb.New()

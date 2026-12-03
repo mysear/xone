@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -99,8 +100,15 @@ func (batch *accountProofBatch) verifyProvenTokenBalanceFrom(reader *Adapter, to
 }
 
 func (batch *accountProofBatch) readProvenViewCode(reader *Adapter, address, codeHash string) ([]byte, error) {
+	if err := batch.ctx.Err(); err != nil {
+		return nil, err
+	}
+	anchor := map[string]any{"blockHash": batch.block.Hash, "requireCanonical": true}
+	if entry := reader.nativeCode.at(batch.ctx, anchor).get(address); len(entry.code) > 0 && len(entry.code) <= 24576 && crypto.Keccak256Hash(entry.code).Hex() == codeHash {
+		return bytes.Clone(entry.code), nil
+	}
 	var encoded string
-	if err := reader.Client.Call(batch.ctx, "eth_getCode", []any{address, map[string]any{"blockHash": batch.block.Hash, "requireCanonical": true}}, &encoded); err != nil {
+	if err := reader.Client.Call(batch.ctx, "eth_getCode", []any{address, anchor}, &encoded); err != nil {
 		return nil, err
 	}
 	if len(encoded) <= 2 || len(encoded) > 2+2*24576 {

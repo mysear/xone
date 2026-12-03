@@ -2,7 +2,9 @@ package evm
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +13,69 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/rpc"
 )
+
+func TestNativeBlockCodeReuseChecksAnchorAndCommitment(t *testing.T) {
+	code := []byte{0x60, 0x00}
+	digest := fmt.Sprintf("%x", sha256.Sum256(code))
+	address := "0x" + strings.Repeat("a", 40)
+	hash := "0x" + strings.Repeat("b", 64)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID uint64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		calls.Add(1)
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":"0x6000"}`, request.ID)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &nativeReadSession{ctx: ctx, limits: nativeProofTestLimits(), remaining: 4096}
+	block := RawBlock{Hash: hash, nativeSession: session}
+	a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 4096), Chain: config.Chain{BlockIntegrity: ChainNativeCommitmentsV2}}
+	reader, err := a.nativeStateReader(ctx, block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := map[string]any{"blockHash": hash, "requireCanonical": true}
+	first, err := reader.verifyCode(ctx, address, digest, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first[0] = 0
+	second, err := reader.verifyCode(ctx, address, digest, anchor)
+	if err != nil || second[0] != code[0] || calls.Load() != 1 {
+		t.Fatalf("pinned code was not reused intact: %x %v (%d calls)", second, err, calls.Load())
+	}
+	second[0] = 0
+	batch := accountProofBatch{ctx: ctx, block: block}
+	proven, err := batch.readProvenViewCode(reader, address, crypto.Keccak256Hash(code).Hex())
+	if err != nil || proven[0] != code[0] || calls.Load() != 1 {
+		t.Fatalf("proof code was not reused intact: %x %v (%d calls)", proven, err, calls.Load())
+	}
+	if _, err := batch.readProvenViewCode(reader, address, digest); err == nil || calls.Load() != 2 {
+		t.Fatalf("cached code accepted a different proof commitment: %v (%d calls)", err, calls.Load())
+	}
+	if _, err := reader.verifyCode(ctx, address, strings.Repeat("0", 64), anchor); err == nil || calls.Load() != 3 {
+		t.Fatalf("cached code accepted a different SHA-256: %v (%d calls)", err, calls.Load())
+	}
+	otherAnchor := map[string]any{"blockHash": "0x" + strings.Repeat("c", 64), "requireCanonical": true}
+	if _, err := reader.verifyCode(ctx, address, digest, otherAnchor); err != nil || calls.Load() != 4 {
+		t.Fatalf("a different anchor reused cached code: %v (%d calls)", err, calls.Load())
+	}
+	cancel()
+	if _, err := reader.verifyCode(ctx, address, digest, anchor); err != context.Canceled || calls.Load() != 4 {
+		t.Fatalf("cached code bypassed cancellation: %v (%d calls)", err, calls.Load())
+	}
+}
 
 func nativeBudgetPool() config.PoolConfig {
 	return config.PoolConfig{ID: "0x28c96a719edc7c1ba3fb1bafcadf470ace9dfd75", Protocol: "uniswap-v2", Token0: "0x" + strings.Repeat("a", 40), Token1: "0x" + strings.Repeat("b", 40), FeeNumerator: 997, FeeDenominator: 1000}

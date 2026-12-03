@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,6 +25,13 @@ func (a *Adapter) stableCall(ctx context.Context, to, data string, anchor map[st
 	return b, nil
 }
 func (a *Adapter) verifyCode(ctx context.Context, address, expected string, anchor map[string]any) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cache := a.nativeCode.at(ctx, anchor)
+	if entry := cache.get(address); len(entry.code) > 0 && entry.digest == expected {
+		return bytes.Clone(entry.code), nil
+	}
 	var result string
 	if e := a.Client.Call(ctx, "eth_getCode", []any{address, anchor}, &result); e != nil {
 		return nil, e
@@ -35,6 +43,11 @@ func (a *Adapter) verifyCode(ctx context.Context, address, expected string, anch
 	hash := sha256.Sum256(b)
 	if hex.EncodeToString(hash[:]) != expected {
 		return nil, errors.New("STABLE_CODE_HASH_MISMATCH")
+	}
+	if strings.HasPrefix(result, "0x") {
+		if err := cache.remember(address, expected, b); err != nil {
+			return nil, err
+		}
 	}
 	return b, nil
 }

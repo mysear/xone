@@ -95,6 +95,11 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if hex.EncodeToString(h[:]) != v.ExpectedCodeSHA256 {
 		return domain.Pool{}, errors.New("V3_CODE_HASH_MISMATCH")
 	}
+	if strings.HasPrefix(code, "0x") {
+		if err := a.nativeCode.at(ctx, anchor).remember(p.ID, v.ExpectedCodeSHA256, raw); err != nil {
+			return domain.Pool{}, err
+		}
+	}
 	reader := v3PoolReader{client: a.Client, address: p.ID, origin: options.origin, anchor: anchor}
 	call := reader.call
 	for _, item := range []struct{ selector, expected string }{{"0x0dfe1681", p.Token0}, {"0xd21220a7", p.Token1}, {"0xc45a0155", v.ExpectedFactory}} {

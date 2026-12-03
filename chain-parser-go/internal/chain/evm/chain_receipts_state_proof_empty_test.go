@@ -271,6 +271,30 @@ func TestStateProofChargesRepeatedNodesAsJSONButLoadsThemOnce(t *testing.T) {
 	}
 }
 
+func TestStateProofUsesTransportChargeWithoutWaivingVerificationBudget(t *testing.T) {
+	anchor, proof := syntheticStateProof(t, "ethereum-account-rlp/v1", true, false)
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	offline, err := VerifyExecutionAccountProof(ctx, anchor, raw, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postTransport := offline.proofBytesUsed - len(raw)
+	online, err := verifyExecutionAccountProof(ctx, anchor, raw, postTransport, true)
+	if err != nil || online.proofBytesUsed != postTransport || online.StorageRoot != offline.StorageRoot {
+		t.Fatalf("unexpected online verification at the available budget: %v", err)
+	}
+	if _, err := verifyExecutionAccountProof(ctx, anchor, raw, postTransport-1, true); err == nil {
+		t.Fatal("online proof exceeded the remaining verification budget")
+	}
+	if _, err := VerifyExecutionAccountProof(ctx, anchor, raw, postTransport); err == nil {
+		t.Fatal("offline proof omitted its raw input charge")
+	}
+}
+
 func TestVerifiedStorageValueDerivesOnlyAuthenticatedEmptyRoot(t *testing.T) {
 	for _, exists := range []bool{false, true} {
 		a, p := syntheticStateProof(t, "coreth-account-held-xchain-rlp/v1", exists, true)

@@ -21,6 +21,7 @@ type Adapter struct {
 	OPOriginMaxAgeMS  uint64
 	Client            *rpc.Client
 	Chain             config.Chain
+	nativeCode        *nativeBlockCode
 	// OnComplete runs only after receipts/root/witness, pool state, and the
 	// final canonical anchor have all passed. An error backpressures the read.
 	OnComplete        func(context.Context, RawBlock, []Receipt) error
