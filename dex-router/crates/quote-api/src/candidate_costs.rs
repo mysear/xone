@@ -482,7 +482,15 @@ impl Model {
                 .into();
         }
         if let Some(reserves) = self.op_fee_reserves {
-            if reserves.exhausted {
+            // The unsigned OP template reports its deadline as SIMULATION_TIMEOUT.
+            // Keep that result retryable even though ranking uses raw amounts.
+            let deadline_hits = reserves
+                .unavailable
+                .get("SIMULATION_TIMEOUT")
+                .copied()
+                .unwrap_or_default();
+            let budget_exhausted = reserves.exhausted || deadline_hits > 0;
+            if budget_exhausted {
                 value["simulationBudgetExhausted"] = true.into();
             }
             value["preSignatureFeeReserves"] = json!({
@@ -490,7 +498,8 @@ impl Model {
                 "quoteViewId":self.view.view_id,
                 "maxPlans":self.max_plans,
                 "attemptedPlans":reserves.attempts,
-                "budgetExhausted":reserves.exhausted,
+                "attemptDeadlineHits":deadline_hits,
+                "budgetExhausted":budget_exhausted,
                 "unavailableReasons":reserves.unavailable,
                 "selected":reserves.by_plan.get(selected_hash),
                 "byPlanHash":reserves.by_plan,

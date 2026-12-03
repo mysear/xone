@@ -82,6 +82,10 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
         && quality["costRanking"]["simulationDeadlineHit"] != true
         && quality["costRanking"]["quoteCachePolicy"] != "RESIMULATE_MESSAGE_AT_CURRENT_BANK"
         && quality["costRanking"]["simulationRetryable"] != true
+        && quality["costRanking"]["preSignatureFeeReserves"]["attemptDeadlineHits"]
+            .as_u64()
+            .unwrap_or_default()
+            == 0
         && quality["costRanking"]["sharedSimulationDeadlineHit"] != true
         && quality["costRanking"]["sharedSimulationRetryable"] != true
 }
