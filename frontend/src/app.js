@@ -231,7 +231,12 @@ $('quoteForm').addEventListener('submit',async event=>{
     if (seq!==state.quoteSeq) return;
     validateQuoteView(q);
     if(q.estimateOnly!==true)throw new Error('Router 未返回兑换量估算');
-    state.estimate=q; modes();renderQuote(q); $('quoteTime').textContent=`${Math.round(performance.now()-started)} ms`; badge('stateBadge','报价成功','ok');
+    state.estimate=q;
+    modes();
+    renderQuote(q);
+    $('quoteTime').textContent=`${Math.round(performance.now()-started)} ms`;
+    const truncated=q.quality?.budgetExhausted===true;
+    badge('stateBadge',truncated?'报价成功，搜索受预算限制':'报价成功','ok');
   } catch(e) {
     if (seq!==state.quoteSeq) return;
     let message=e.name==='AbortError'?'计算超时':e.message;
