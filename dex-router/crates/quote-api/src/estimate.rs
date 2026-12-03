@@ -198,7 +198,12 @@ fn calculate_inner(
         funds: None,
     };
     let graph_search = |truncated: bool| {
-        objective_bounds::BoundSearch::new(budget, cancelled, deadline, truncated)
+        objective_bounds::BoundSearch::new(
+            budget,
+            cancelled,
+            super::state_policy::optional_evidence_cutoff(deadline),
+            truncated,
+        )
     };
     let endpoints = (request.sell_token.as_str(), request.buy_token.as_str());
     let (mut response, objective_bounds, single_route_baseline) = match request.amounts {

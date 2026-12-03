@@ -6,7 +6,7 @@ impl Api {
         // The economic hash binds routing, allocation and simulation limits.
         // The request deadline is in API configuration and is bound here.
         hash(&json!({
-            "version": "quote-search-policy/1",
+            "version": "quote-search-policy/2",
             "economicPolicyHash": self.config.economic_hash,
             "quoteTimeoutMs": self.config.config.api.quote_timeout_ms,
             "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -26,6 +26,29 @@ pub(super) fn allocation_refinement_cutoff(request_deadline: Instant) -> Instant
     let remaining = request_deadline.saturating_duration_since(Instant::now());
     // Leave a share for sealing the plan, checking the source and responding.
     request_deadline - remaining / 4
+}
+
+pub(super) fn optional_evidence_cutoff(request_deadline: Instant) -> Instant {
+    let remaining = request_deadline.saturating_duration_since(Instant::now());
+    request_deadline - remaining / 2
+}
+
+pub(super) fn optional_evidence<T>(
+    cancelled: &AtomicBool,
+    cutoff: Instant,
+    calculate: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let expired = || cancelled.load(Ordering::Relaxed) || Instant::now() >= cutoff;
+    if expired()
+        || xone_protocol_math::work_budget::traversal_usage().is_some_and(|usage| usage.exhausted)
+    {
+        return Ok(None);
+    }
+    let result = calculate();
+    if expired() {
+        return Ok(None);
+    }
+    result
 }
 
 pub(super) fn can_reuse_quote(response: &Value) -> bool {

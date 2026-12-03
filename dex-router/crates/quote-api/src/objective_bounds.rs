@@ -92,15 +92,14 @@ impl<'a> BoundSearch<'a> {
     pub(super) fn new(
         budget: Budget,
         cancel: &'a AtomicBool,
-        request_deadline: Instant,
+        evidence_deadline: Instant,
         graph_truncated: bool,
     ) -> Self {
-        let remaining = request_deadline.saturating_duration_since(Instant::now());
         Self {
             budget,
             control: SearchControl {
                 cancel,
-                deadline: request_deadline - remaining / 2,
+                deadline: evidence_deadline,
             },
             graph_truncated,
         }

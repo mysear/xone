@@ -707,6 +707,7 @@ impl Api {
                     &worker_view.reference,
                     &policy,
                 )?;
+                let evidence_cutoff = state_policy::optional_evidence_cutoff(deadline);
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -721,7 +722,7 @@ impl Api {
                     objective_bounds::BoundSearch::new(
                         search_budget,
                         &cancelled,
-                        deadline,
+                        evidence_cutoff,
                         candidates.budget_exhausted && !candidates.refinement_deadline_hit,
                     ),
                     objective_bounds::AllocationBounds {
@@ -732,31 +733,24 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
-                let (shared_suffix, shared_prefix, shared_dag) = if optimized
-                    .refinement_deadline_hit
-                    || xone_protocol_math::work_budget::traversal_usage()
-                        .is_some_and(|usage| usage.exhausted)
-                {
+                let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
                     (None, None, None)
                 } else {
-                    let shared_suffix = xone_optimizer::shared_v2::quote_suffix(
-                        &worker_view.pools,
-                        &plan.allocation,
-                    )
-                    .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
-                    .transpose()?;
-                    let shared_prefix = xone_optimizer::shared_v2::quote_prefix(
-                        &worker_view.pools,
-                        &plan.allocation,
-                    )
-                    .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
-                    .transpose()?;
-                    let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_in(
-                        &worker_view.pools,
-                        &plan.allocation,
-                    )
-                    .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
-                    .transpose()?;
+                    let shared_suffix = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
+                        xone_optimizer::shared_v2::quote_suffix(&worker_view.pools, &plan.allocation)
+                            .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
+                            .transpose()
+                    })?;
+                    let shared_prefix = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
+                        xone_optimizer::shared_v2::quote_prefix(&worker_view.pools, &plan.allocation)
+                            .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
+                            .transpose()
+                    })?;
+                    let shared_dag = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
+                        xone_optimizer::shared_v2::dag::quote_exact_in(&worker_view.pools, &plan.allocation)
+                            .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
+                            .transpose()
+                    })?;
                     (shared_suffix, shared_prefix, shared_dag)
                 };
                 let candidate_search = json!({

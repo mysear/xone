@@ -328,6 +328,7 @@ impl Api {
                     &worker_view.reference,
                     &policy,
                 )?;
+                let evidence_cutoff = crate::state_policy::optional_evidence_cutoff(deadline);
                 let objective_bounds = crate::objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -342,7 +343,7 @@ impl Api {
                     crate::objective_bounds::BoundSearch::new(
                         search_budget,
                         &cancelled,
-                        deadline,
+                        evidence_cutoff,
                         candidates.budget_exhausted && !candidates.refinement_deadline_hit,
                     ),
                     objective_bounds::AllocationBounds {
@@ -353,38 +354,42 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
-                let (shared_suffix, shared_prefix, shared_dag) = if optimized
-                    .refinement_deadline_hit
-                    || xone_protocol_math::work_budget::traversal_usage()
-                        .is_some_and(|usage| usage.exhausted)
-                {
+                let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
                     (None, None, None)
                 } else {
-                    let shared_suffix = xone_optimizer::shared_v2::quote_suffix_exact_out(
-                        &worker_view.pools,
-                        &commitment.allocation,
-                        funds,
-                    )
-                    .map(|candidate| {
-                        crate::shared_suffix_evidence(&commitment.plan_hash, candidate)
-                    })
-                    .transpose()?;
-                    let shared_prefix = xone_optimizer::shared_v2::quote_prefix_exact_out(
-                        &worker_view.pools,
-                        &commitment.allocation,
-                        funds,
-                    )
-                    .map(|candidate| {
-                        crate::shared_prefix_evidence(&commitment.plan_hash, candidate)
-                    })
-                    .transpose()?;
-                    let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_out(
-                        &worker_view.pools,
-                        &commitment.allocation,
-                        funds,
-                    )
-                    .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
-                    .transpose()?;
+                    let shared_suffix = crate::state_policy::optional_evidence(
+                        &cancelled,
+                        evidence_cutoff,
+                        || {
+                            xone_optimizer::shared_v2::quote_suffix_exact_out(
+                                &worker_view.pools, &commitment.allocation, funds,
+                            )
+                            .map(|candidate| crate::shared_suffix_evidence(&commitment.plan_hash, candidate))
+                            .transpose()
+                        },
+                    )?;
+                    let shared_prefix = crate::state_policy::optional_evidence(
+                        &cancelled,
+                        evidence_cutoff,
+                        || {
+                            xone_optimizer::shared_v2::quote_prefix_exact_out(
+                                &worker_view.pools, &commitment.allocation, funds,
+                            )
+                            .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
+                            .transpose()
+                        },
+                    )?;
+                    let shared_dag = crate::state_policy::optional_evidence(
+                        &cancelled,
+                        evidence_cutoff,
+                        || {
+                            xone_optimizer::shared_v2::dag::quote_exact_out(
+                                &worker_view.pools, &commitment.allocation, funds,
+                            )
+                            .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
+                            .transpose()
+                        },
+                    )?;
                     (shared_suffix, shared_prefix, shared_dag)
                 };
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
