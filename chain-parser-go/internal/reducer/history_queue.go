@@ -99,6 +99,7 @@ type HistoryQueueStatus struct {
 	Jobs                                                                                          []HistoryJob
 	Covered, Gaps                                                                                 []domain.Gap
 	LagBlocks                                                                                     uint64
+	BacklogBlocks, UnqueuedBlocks                                                                 uint64
 	PendingBaseline                                                                               *domain.Gap
 	FactBlocks                                                                                    uint64
 	Bytes                                                                                         int
@@ -936,6 +937,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 				reason = j.Reason
 			}
 			st.Gaps = append(st.Gaps, domain.Gap{From: j.Next, To: j.To, Reason: reason})
+			st.BacklogBlocks = addHistoryRangeCount(st.BacklogBlocks, j.Next, j.To)
 			if head := q.store.durable.Block.Number; head > j.Next {
 				st.LagBlocks = max(st.LagBlocks, head-j.Next)
 			}
@@ -951,22 +953,38 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	head := q.store.durable
 	if pending.Block.ChainKey == d.Chain && pending.Block.Number <= head.Block.Number {
 		st.PendingBaseline = &domain.Gap{From: pending.Block.Number, To: head.Block.Number, Reason: HistoryBaselineFactsGap}
-		firstUnqueued := pending.Block.Number
+		addUnqueued := func(from, to uint64) {
+			st.UnqueuedBlocks = addHistoryRangeCount(st.UnqueuedBlocks, from, to)
+			st.BacklogBlocks = addHistoryRangeCount(st.BacklogBlocks, from, to)
+			st.LagBlocks = max(st.LagBlocks, head.Block.Number-from)
+		}
+		cursor := pending.Block.Number
 		for _, job := range d.Jobs {
-			if job.From > firstUnqueued {
+			if job.From > head.Block.Number || cursor > head.Block.Number {
 				break
 			}
-			if job.To >= firstUnqueued {
-				firstUnqueued = job.To + 1
+			if job.From > cursor {
+				addUnqueued(cursor, job.From-1)
+			}
+			if job.To >= cursor {
+				cursor = job.To + 1
 			}
 		}
-		if firstUnqueued < head.Block.Number {
-			st.LagBlocks = max(st.LagBlocks, head.Block.Number-firstUnqueued)
+		if cursor <= head.Block.Number {
+			addUnqueued(cursor, head.Block.Number)
 		}
 	}
 	st.Declared = len(st.Jobs) > 0 || st.PendingBaseline != nil
 	st.Complete = st.Declared && !st.ScopeStale && len(st.Gaps) == 0 && st.PendingBaseline == nil
 	return st, nil
+}
+
+func addHistoryRangeCount(total, from, to uint64) uint64 {
+	span := to - from
+	if span >= math.MaxUint64-total {
+		return math.MaxUint64
+	}
+	return total + span + 1
 }
 func (q *HistoryQueue) readLocked(key []byte, out any) error {
 	b, c, e := q.store.db.Get(key)
