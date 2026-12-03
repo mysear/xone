@@ -647,7 +647,7 @@ func (c Config) Validate(expected string) error {
 	if c.API.Listen == "" || c.API.AuthToken != "" && len(c.API.AuthToken) < 24 || c.API.MaxBody < 1024 || c.API.MaxBody > 8388608 || c.API.RPM == 0 || len(c.Chains) == 0 {
 		return invalid()
 	}
-	if expected == "dex-router" && (c.Routing.MaxHops < 1 || c.Routing.MaxHops > 4 || c.Routing.MaxCandidates < 1 || c.Routing.MaxCandidates > 256 || c.Routing.MaxExpansions < 1 || c.Routing.MaxExpansions > 100000 || c.Routing.SplitParts < 1 || c.Routing.SplitParts > 100 || c.Routing.MaxSplits < 1 || c.Routing.MaxSplits > 2 || c.Routing.MaxAge == 0 || c.Routing.TTL == 0) {
+	if expected == "dex-router" && (c.Routing.MaxHops < 1 || c.Routing.MaxHops > 4 || c.Routing.MaxCandidates < 1 || c.Routing.MaxCandidates > 256 || c.Routing.MaxExpansions < 1 || c.Routing.MaxExpansions > 100000 || c.Routing.SplitParts < 1 || c.Routing.SplitParts > 100 || c.Routing.MaxSplits < 1 || c.Routing.MaxSplits > 8 || c.Routing.MaxAge == 0 || c.Routing.TTL == 0) {
 		return invalid()
 	}
 	if expected == "dex-router" && c.Simulation.Backend != "disabled" && c.Simulation.Backend != "evm-rpc" && c.Simulation.Backend != "revm-fixture" {
