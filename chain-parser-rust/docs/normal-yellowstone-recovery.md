@@ -671,6 +671,9 @@ saved in `live-router-quotes.json`. The archive auditor selects an observed
 Bank by exact slot and hash. After the independent RPC witness, the replay
 compares wallet-free live and historical amounts using the live Router's
 configuration, then checks the archived transaction on that same Bank.
+Use `verify-native-archive --live-quotes live-router-quotes.json
+--live-router-config live-router/config-test.yaml` with the recorded segment,
+slot, blockhash and quote replay arguments to repeat the comparison.
 
 ```sh
 python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \

@@ -1253,7 +1253,7 @@ def capture_with_live_router(parser, config, archives, router, directory, reques
 
 def find_archived_live_bank(auditor, config, archives, chain, observations):
     live = {
-        (block['number_or_slot'], block['hash']): observation
+        (block['number_or_slot'], block['hash'])
         for observation in observations
         for block in [observation['snapshot_ref']['block']]
     }
@@ -1268,10 +1268,10 @@ def find_archived_live_bank(auditor, config, archives, chain, observations):
         report = read_replay_json(command, 'native-capture-live-bank-inventory', 32 << 20)
         require(report.get('checksum') == receipt['checksum'] and report.get('chain') == chain,
                 'native-capture-live-bank-inventory-binding')
-        matches = live.keys() & {(row['bank']['slot'], row['blockhash']) for row in report['banks']}
+        matches = live & {(row['bank']['slot'], row['blockhash']) for row in report['banks']}
         if matches:
             slot, blockhash = max(matches)
-            return segment, receipt, slot, blockhash, live[(slot, blockhash)]
+            return segment, receipt, slot, blockhash
     raise VerificationError('native-capture-live-bank-not-sealed')
 
 
@@ -1282,7 +1282,9 @@ def compare_live_archived_quotes(observation, offline):
             and len(live_quotes) == len(offline['estimates']), 'native-capture-live-offline-bank-binding')
     comparisons = []
     for live, estimate in zip(live_quotes, offline['estimates']):
-        require(live.get('searchPolicyHash') == offline['search_policy_hash']
+        require(live.get('snapshotRef') == observation['snapshot_ref']
+                and live.get('estimateOnly') is True
+                and live.get('searchPolicyHash') == offline['search_policy_hash']
                 and live['kind'] == estimate['kind'], 'native-capture-live-offline-policy-binding')
         fields = ('consumedIn', 'refund', 'grossBuyAmount') if live['kind'] == 'EXACT_IN' else (
             'requiredSellAmount', 'buyAmount', 'grossBuyAmount', 'outputSurplus')
@@ -1293,6 +1295,22 @@ def compare_live_archived_quotes(observation, offline):
     return {'block': offline['block'], 'scope_hash': offline['scope_hash'],
             'request_sha256': offline['request_sha256'], 'search_policy_hash': offline['search_policy_hash'],
             'cases': comparisons}
+
+
+def attach_live_archived_comparison(result, binary, config, requests, live_quotes):
+    exported = read_bounded_json(live_quotes, 16 << 20, 'native-capture-live-quotes')
+    request_digest = canonical_json_digest(archived_quote_requests(requests))
+    require(isinstance(exported, dict) and exported.get('request_sha256') == request_digest
+            and isinstance(exported.get('banks'), list) and len(exported['banks']) == 2,
+            'native-capture-live-quotes-binding')
+    selected = result['owner_replay']['bank_evidence']['selected']
+    matches = [observation for observation in exported['banks']
+               if observation.get('snapshot_ref', {}).get('block') == selected['block']]
+    require(len(matches) == 1, 'native-capture-live-bank-not-sealed')
+    offline = replay_archived_quotes(binary, config, requests, result)
+    result['live_archived_comparison'] = compare_live_archived_quotes(matches[0], offline)
+    result['archived_wallet_free_quotes'] = offline
+    result['live_router_quotes'] = exported['banks']
 
 
 def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
@@ -1322,7 +1340,6 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     request_file.write_text(json.dumps(request_rows, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     started = time.monotonic()
     observations = None
-    selected_observation = None
     if live_router is None:
         slot, segment, receipt = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout)
         blockhash = receipt['commit']['blockhash']
@@ -1335,7 +1352,7 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
         observation_path.write_text(
             json.dumps({'request_sha256': canonical_json_digest(request_rows), 'banks': observations},
                        indent=2) + '\n', encoding='utf-8')
-        segment, receipt, slot, blockhash, selected_observation = find_archived_live_bank(
+        segment, receipt, slot, blockhash = find_archived_live_bank(
             auditor, config, archives, chain, observations)
     commit = receipt['commit']
     require(commit['chain'] == chain and commit['source_id'] == source['source_id'], 'native-capture-owner-identity')
@@ -1349,15 +1366,12 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     (directory / 'capture.json').write_text(json.dumps(capture, indent=2) + '\n', encoding='utf-8')
     result = verify_native_archive(auditor, config, segment, receipt['checksum'], chain,
                                    slot, blockhash, witness_endpoint)
-    if selected_observation is not None:
-        offline = replay_archived_quotes(binary, live_config, request_file, result)
-        result['live_archived_comparison'] = compare_live_archived_quotes(selected_observation, offline)
+    if observations is not None:
+        attach_live_archived_comparison(result, binary, live_config, request_file, observation_path)
     attach_quote_replays(result, binary, router_config, request_file, native_route=True)
     require(result['router_offline_quotes']['request_sha256'] == capture['request_sha256'],
             'native-capture-request-binding')
     result['capture'] = capture
-    if observations is not None:
-        result['live_router_quotes'] = observations
     staging = directory / 'evidence.tmp'
     staging.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     staging.replace(directory / 'evidence.json')
@@ -1377,6 +1391,8 @@ def main():
     archive.add_argument('--slot', type=int, required=True)
     for flag in ('router-replay', 'router-config', 'quote-requests'):
         archive.add_argument(f'--{flag}', type=Path)
+    archive.add_argument('--live-quotes', type=Path, help='previously captured live-router-quotes.json')
+    archive.add_argument('--live-router-config', type=Path, help='configuration used to capture the live quotes')
     native = archive.add_mutually_exclusive_group()
     native.add_argument('--native-single-pool', action='store_true',
                         help='compare each single-swap estimate to original SBF with a slippage negative control')
@@ -1403,8 +1419,14 @@ def main():
         replay_args = (args.router_replay, args.router_config, args.quote_requests)
         if (any(replay_args) or args.native_single_pool or args.native_route) and not all(replay_args):
             archive.error('--router-replay, --router-config and --quote-requests must be supplied together')
+        if (args.live_quotes or args.live_router_config) and not (
+                args.live_quotes and args.live_router_config and all(replay_args)):
+            archive.error('--live-quotes and --live-router-config require the router replay arguments')
         result = verify_native_archive(args.auditor, args.config, args.segment, args.checksum, args.chain,
                                        args.slot, args.blockhash, args.witness_endpoint)
+        if args.live_quotes:
+            attach_live_archived_comparison(result, args.router_replay, args.live_router_config,
+                                            args.quote_requests, args.live_quotes)
         if all(replay_args):
             attach_quote_replays(result, *replay_args, native_route=args.native_route,
                                  native_single_pool=args.native_single_pool)
