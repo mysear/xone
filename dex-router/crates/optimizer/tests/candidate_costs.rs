@@ -313,44 +313,39 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
     assert_eq!(rejected_in.err().unwrap().0, "SIMULATION_FAILED");
     assert_eq!(rejected_out.err().unwrap().0, "SIMULATION_FAILED");
 
-    let assessment = || {
-        let mut first = true;
-        move || {
-            if std::mem::take(&mut first) {
-                CandidateCost::Priced(amount(3))
-            } else {
-                CandidateCost::BudgetExhausted
-            }
+    for assessments in [
+        [CandidateCost::Priced(amount(3)), CandidateCost::BudgetExhausted],
+        [CandidateCost::Interrupted, CandidateCost::Priced(amount(3))],
+    ] {
+        let mut assess_in = assessments.clone().into_iter();
+        let mut assess_out = assessments.into_iter();
+        let capped_in = xone_optimizer::optimize_with_candidate_checks(
+            &pools,
+            &exact_in,
+            &input,
+            limits,
+            refinement(),
+            &mut |_| Ok(assess_in.next().unwrap()),
+        )
+        .unwrap();
+        let capped_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
+            &pools,
+            &exact_out,
+            &output,
+            &amount(300),
+            limits,
+            refinement(),
+            &mut |_| Ok(assess_out.next().unwrap()),
+        )
+        .unwrap();
+        assert!(capped_in.optimization.budget_exhausted);
+        assert!(capped_out.optimization.budget_exhausted);
+        for ranking in [&capped_in.ranking, &capped_out.ranking] {
+            assert!(ranking.cost_adjustment_applied);
+            assert_eq!(ranking.evaluated_candidates, 1);
+            assert_eq!(ranking.unavailable_candidates, 0);
+            assert_eq!(ranking.interrupted_candidates, 1);
         }
-    };
-    let mut assess_in = assessment();
-    let mut assess_out = assessment();
-    let capped_in = xone_optimizer::optimize_with_candidate_checks(
-        &pools,
-        &exact_in,
-        &input,
-        limits,
-        refinement(),
-        &mut |_| Ok(assess_in()),
-    )
-    .unwrap();
-    let capped_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
-        &pools,
-        &exact_out,
-        &output,
-        &amount(300),
-        limits,
-        refinement(),
-        &mut |_| Ok(assess_out()),
-    )
-    .unwrap();
-    assert!(capped_in.optimization.budget_exhausted);
-    assert!(capped_out.optimization.budget_exhausted);
-    for ranking in [&capped_in.ranking, &capped_out.ranking] {
-        assert!(ranking.cost_adjustment_applied);
-        assert_eq!(ranking.evaluated_candidates, 1);
-        assert_eq!(ranking.unavailable_candidates, 0);
-        assert_eq!(ranking.interrupted_candidates, 1);
     }
 }
 

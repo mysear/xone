@@ -171,7 +171,11 @@ impl Model {
                 if cutoff == self.fee_cutoff {
                     self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED")
                 } else {
-                    self.missing("SIMULATION_ATTEMPT_DEADLINE")
+                    *self
+                        .unavailable
+                        .entry("SIMULATION_ATTEMPT_DEADLINE".into())
+                        .or_default() += 1;
+                    Ok(CandidateCost::Interrupted)
                 }
             }
             code if executor_outside_scope(code) || retryable_worker_absence(code) => {

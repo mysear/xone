@@ -942,6 +942,7 @@ fn optimize_inner<'a>(
     solver.exhausted |= seed_limited
         || refinement_deadline_hit
         || work_exhausted
+        || solver.scorer.as_ref().is_some_and(|s| s.had_interruption())
         || (off_grid.len() != 0 && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {

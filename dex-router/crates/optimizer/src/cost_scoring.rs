@@ -1,8 +1,8 @@
 //! Whole-allocation costs supplied by the service's execution/cost model.
 //! The callback must bind its cost and atomic token unit to this allocation,
 //! source and request. This module does not authenticate a price or a bank.
-//! Unknown costs disable cost ranking for the eligible set. A candidate
-//! rejected by bound execution is excluded even from the raw fallback.
+//! Unknown costs disable cost ranking for the eligible set. Execution
+//! rejections and interrupted checks are excluded from the raw fallback.
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigInt;
 use serde::Serialize;
@@ -51,6 +51,9 @@ pub enum CandidateCost {
     Priced(Amount),
     Unavailable,
     ExecutionRejected,
+    /// This plan's attempt timed out. Further candidates can still compete.
+    Interrupted,
+    /// The whole cost evaluation budget is exhausted.
     BudgetExhausted,
 }
 
@@ -147,34 +150,42 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn execution_rejected(&self) -> bool {
         self.rejected > 0
     }
+    pub(crate) fn had_interruption(&self) -> bool {
+        self.interrupted > 0
+    }
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
-        let result = (self.evaluator)(allocation).and_then(|result| match result {
-            CandidateCost::BudgetExhausted => Err(xone_domain::err(COST_BUDGET_EXHAUSTED)),
-            result => Ok(result),
-        });
-        let result = match result {
+        let result = match (self.evaluator)(allocation) {
             Ok(result) => result,
             Err(error) => {
                 self.interrupted += 1;
                 return Err(error);
             }
         };
-        self.evaluated += 1;
         let cost = match result {
             CandidateCost::Priced(cost) => cost,
             CandidateCost::Unavailable => {
+                self.evaluated += 1;
                 self.unavailable += 1;
                 return Ok(true);
             }
             CandidateCost::ExecutionRejected => {
+                self.evaluated += 1;
                 self.rejected += 1;
                 return Ok(false);
             }
-            CandidateCost::BudgetExhausted => unreachable!("budget cutoffs return before scoring"),
+            CandidateCost::Interrupted => {
+                self.interrupted += 1;
+                return Ok(false);
+            }
+            CandidateCost::BudgetExhausted => {
+                self.interrupted += 1;
+                return Err(xone_domain::err(COST_BUDGET_EXHAUSTED));
+            }
         };
         cost.to_be_bytes()?;
+        self.evaluated += 1;
         let objective = allocation.objective(&cost);
         let improves = |(old, score, _): &(A, BigInt, Amount)| {
             A::compare_score(&objective, score)
@@ -195,7 +206,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         let priced = self.evaluated - self.unavailable - self.rejected;
         let applied = priced > 0 && self.unavailable == 0;
         let mut ranking = CostRanking {
-            model_version: "xone-candidate-cost-ranking/3",
+            model_version: "xone-candidate-cost-ranking/4",
             scope: if evaluated_off_grid {
                 "EVALUATED_COMPLETE_ALLOCATIONS_ON_AND_OFF_ORDERED_GRID"
             } else {
