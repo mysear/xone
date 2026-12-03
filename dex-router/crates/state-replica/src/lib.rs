@@ -155,14 +155,18 @@ impl Replica {
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
             }
             if old.reference == s.reference
-                && old.pools == s.pools
                 && (!checkpoint || old.is_valid())
             {
-                return if old.is_valid() {
-                    Ok(())
-                } else {
-                    Err(err("REANCHOR_REQUIRED"))
-                };
+                if !old.is_valid() {
+                    return Err(err("REANCHOR_REQUIRED"));
+                }
+                if checkpoint && (old.history_gaps != s.history_gaps || old.source != s.source) {
+                    let mut refreshed = (**old).clone();
+                    refreshed.history_gaps = s.history_gaps;
+                    refreshed.source = s.source;
+                    views.insert(s.reference.block.chain_key, Arc::new(refreshed));
+                }
+                return Ok(());
             }
             if (!checkpoint && s.reference.online_generation <= old.reference.online_generation
                 || checkpoint && s.reference.online_generation < old.reference.online_generation)

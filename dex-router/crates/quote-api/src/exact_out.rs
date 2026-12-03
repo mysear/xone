@@ -165,6 +165,8 @@ impl Api {
                     .await?;
             }
             self.check_view(&cached_view)?;
+            response["quality"]["historyGaps"] = json!(view.history_gaps);
+            response["quality"]["source"] = json!(view.source);
             self.apply_state_policy(
                 &cached_view,
                 request.state_policy.as_ref(),
