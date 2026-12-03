@@ -651,9 +651,6 @@ impl Parser {
                             }
                             snapshot.history_gaps = previous.history_gaps;
                         }
-                        if snapshot.history_gaps.len() >= cfg.max_wal_records {
-                            return Err(err("STREAM_HISTORY_GAP_LIMIT"));
-                        }
                         if !published_in_session {
                             if let Some(from) = from {
                                 let extends_previous = previous.as_ref().is_some_and(|old| {
@@ -687,6 +684,9 @@ impl Parser {
                                     reason: "HEAD_FIRST_CURRENT_BANK_BASELINE".into(),
                                 });
                             }
+                        }
+                        if snapshot.history_gaps.len() > cfg.max_wal_records {
+                            return Err(err("STREAM_HISTORY_GAP_LIMIT"));
                         }
                     }
                     let mut material=material;material.source=snapshot.source.clone();

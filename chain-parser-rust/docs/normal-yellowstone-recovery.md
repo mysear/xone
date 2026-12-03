@@ -547,9 +547,12 @@ never gate current scope readiness.
 Only `Store::committed_wal` can mint the normal committed capability from the
 actual same-batch owner proof and provenance. The capture worker checks chain,
 source/session, WAL generation, cursor and record digest before checkpointing.
-A segment rotates only at a completed committed bank, with no staged bank refs
-or uncommitted tail. The single capture writer closes before the segment is
-verified and atomically renamed into an archive. Native observation manifests are copied, digest-checked and fsynced into the
+A segment rotates from a verified owner checkpoint. If capture hits capacity
+between committed Banks, the segment manifest binds the later raw frames by
+their terminal sequence and digest. Offline audit verifies the entire frame
+chain and assembles Banks only through the owner checkpoint. The single capture
+writer closes before the segment is verified and atomically renamed into an
+archive. Native observation manifests are copied, digest-checked and fsynced into the
 segment before releasing their active-segment references. New active segments use fresh
 source sessions; archive/checkpoint state cannot restore live scope by itself.
 
@@ -561,8 +564,10 @@ are never removed to make a quota pass. Optional archive_retention supplies inde
 When absent, archive count uses max_stream_slots and total archive physical
 file bytes use max_wal_bytes. Native sidecars count toward that physical budget.
 A protected-capacity conflict fails closed. Rotation also uses a conservative
-combined raw/native byte threshold and a completed-bank-count threshold. A crash during rename is reconciled
-by immutable archive/active paths; no uncommitted records are discarded.
+combined raw/native byte threshold and a completed-bank-count threshold.
+Restart retries an interrupted seal before subscribing again. If the rename
+completed, restart verifies the archived owner receipt before clearing active
+manifest references.
 Owner ledger retention derives from max_catalog_pools and max_wal_records;
 account/snapshot budgets derive from max_stream_bytes. These are explicit caps,
 not RSS or throughput measurements. RocksDB physical amplification remains an
