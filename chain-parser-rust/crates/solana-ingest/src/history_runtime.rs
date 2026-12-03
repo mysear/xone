@@ -3084,8 +3084,8 @@ impl HistoryRuntime {
         if let Some(task) = self.task.lock().await.take() {
             let _ = task.await;
         }
-        // An archive request can outlive the worker task while its owner
-        // write is finishing. Wait for that write before closing the runtime.
+        // An archive request can outlive the worker task while a blocking
+        // reader, verifier or owner write finishes.
         let _restore = self.restore_gate.lock().await;
     }
     pub fn status(&self, key: &str) -> Result<HistoryRuntimeStatus> {
@@ -3401,7 +3401,10 @@ impl HistoryRuntime {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
         let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
+        let (_request_lifetime, active) = watch::channel(());
         let reader_gate = gate.clone();
+        let reader_active = active.clone();
+        let reader_changes = changes.clone();
         let target = tokio::select! {
             biased;
             _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
@@ -3409,6 +3412,12 @@ impl HistoryRuntime {
                 deadline,
                 tokio::task::spawn_blocking(move || {
                     let _gate = reader_gate;
+                    if reader_changes.has_changed().unwrap_or(true) {
+                        return Err(err("HISTORY_RESTORE_STALE"));
+                    }
+                    if tokio::time::Instant::now() >= deadline || reader_active.has_changed().is_err() {
+                        return Err(err("HISTORY_RESTORE_DEADLINE"));
+                    }
                     reader.restore_target()
                 }),
             ) => result.map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
@@ -3425,7 +3434,6 @@ impl HistoryRuntime {
         if self.closed.load(Ordering::SeqCst) || changes.has_changed().unwrap_or(true) {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
-        let (_request_lifetime, active) = watch::channel(());
         tokio::task::spawn_blocking(move || {
             // Keep the gate until the blocking write exits, including when
             // the request future is dropped while the write is queued.
