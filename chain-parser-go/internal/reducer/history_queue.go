@@ -489,6 +489,9 @@ func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) e
 	if s.Reference != q.store.durable {
 		return ErrHistoryRevision
 	}
+	if d.OwnerScope != s.Reference.ScopeHash {
+		return ErrHistoryDataset
+	}
 	b := q.store.db.NewBatch()
 	defer b.Close()
 	if e = q.bind(&d, d.DatasetID, b); e != nil {
@@ -511,6 +514,9 @@ func (q *HistoryQueue) Enqueue(ctx context.Context, gaps []domain.Gap) error {
 	d, e := q.load(true)
 	if e != nil {
 		return e
+	}
+	if d.OwnerScope != q.store.durable.ScopeHash {
+		return ErrHistoryDataset
 	}
 	b := q.store.db.NewBatch()
 	defer b.Close()
@@ -635,6 +641,11 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	if e != nil {
 		return HistoryClaim{}, e
 	}
+	// A canonical revision can change at the same time as the pool scope.
+	// Only BindDataset may adopt that new scope and its matching decoder.
+	if d.OwnerScope != q.store.durable.ScopeHash {
+		return HistoryClaim{}, ErrHistoryDataset
+	}
 	b := q.store.db.NewBatch()
 	defer b.Close()
 	switched := d.Revision != q.revision()
@@ -642,9 +653,6 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		if e = q.bind(&d, d.DatasetID, b); e != nil {
 			return HistoryClaim{}, e
 		}
-	}
-	if d.OwnerScope != q.store.durable.ScopeHash {
-		return HistoryClaim{}, ErrHistoryDataset
 	}
 	for _, j := range d.Jobs {
 		if j.Token != "" && now.Before(j.Until) {
