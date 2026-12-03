@@ -778,10 +778,12 @@ fn boundary_upgrade(
 ) -> Result<bool> {
     if stored.predecessor != observed.predecessor
         || matches!((&stored.successor, &observed.successor), (Some(a), Some(b)) if a != b)
+        || matches!((stored.successor_height, observed.successor_height), (Some(a), Some(b)) if a != b)
     {
         return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
     }
-    Ok(stored.successor.is_none() && observed.successor.is_some())
+    Ok((stored.successor.is_none() && observed.successor.is_some())
+        || (stored.successor_height.is_none() && observed.successor_height.is_some()))
 }
 
 fn prune_completed(s: &mut State, limits: &HistoryLimits) {
@@ -2223,12 +2225,23 @@ mod state_tests {
         let old = history_runtime::HistoryEdge {
             predecessor: (1, "parent".into()),
             successor: None,
+            successor_height: None,
         };
         let mut proven = old.clone();
         proven.successor = Some((2, "successor".into()));
         assert!(boundary_upgrade(&old, &proven).unwrap());
         assert!(!boundary_upgrade(&proven, &old).unwrap());
         assert!(!boundary_upgrade(&proven, &proven).unwrap());
+        let mut with_height = proven.clone();
+        with_height.successor_height = Some(1);
+        assert!(boundary_upgrade(&proven, &with_height).unwrap());
+        assert!(!boundary_upgrade(&with_height, &proven).unwrap());
+        let mut wrong_height = with_height.clone();
+        wrong_height.successor_height = Some(2);
+        assert_eq!(
+            boundary_upgrade(&with_height, &wrong_height).unwrap_err().0,
+            "HISTORY_ADJACENT_PAGE_CONFLICT"
+        );
         let mut conflict = proven.clone();
         conflict.successor = Some((2, "different".into()));
         assert_eq!(

@@ -868,12 +868,15 @@ pub(crate) struct HistoryEdge {
     pub predecessor: (u64, String),
     // Only an archive written before successor checks covered dense pages can lack this.
     pub successor: Option<(u64, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_height: Option<u64>,
 }
 impl HistoryEdge {
     fn from_block(block: &HistoryBlock) -> Self {
         Self {
             predecessor: (block.parent_slot, block.parent_hash.clone()),
             successor: Some((block.slot, block.hash.clone())),
+            successor_height: None,
         }
     }
 }
@@ -900,7 +903,8 @@ pub(crate) fn archived_edge(p: &HistoryPage, left: bool, now: u64) -> Result<His
                 && r.params[1]["transactionDetails"] == "none"
         })
         .ok_or_else(|| err("HISTORY_CORRUPT"))?;
-    let (hash, parent, previous) = header(next, &value(receipt)?, now)?;
+    let block = value(receipt)?;
+    let (hash, parent, previous) = header(next, &block, now)?;
     match p.produced.last() {
         Some(last) if parent == last.slot && previous == last.hash => {}
         None if parent < p.from => {}
@@ -908,6 +912,7 @@ pub(crate) fn archived_edge(p: &HistoryPage, left: bool, now: u64) -> Result<His
             return Ok(HistoryEdge {
                 predecessor: (last.slot, last.hash.clone()),
                 successor: None,
+                successor_height: None,
             });
         }
         _ => return Err(err("HISTORY_CORRUPT")),
@@ -915,6 +920,7 @@ pub(crate) fn archived_edge(p: &HistoryPage, left: bool, now: u64) -> Result<His
     Ok(HistoryEdge {
         predecessor: (parent, previous),
         successor: Some((next, hash)),
+        successor_height: block_time_and_height(&block).1,
     })
 }
 
@@ -1081,7 +1087,7 @@ fn validate_page_evidence_with_cancel(
                     && r.params[1]["transactionDetails"] == "none"
                 {
                     if successor_headers
-                        .insert(slot, (h, parent, previous))
+                        .insert(slot, (h, parent, previous, block_time_and_height(&v).1))
                         .is_some()
                         || successor_headers.len() > 1
                     {
@@ -1159,8 +1165,13 @@ fn validate_page_evidence_with_cancel(
     }
     let right = if parent > p.to {
         let slot = successor_slot.ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-        let (hash, parent, previous) = if slot == p.head.slot {
-            (p.head.hash.clone(), parent, p.head.parent_hash.clone())
+        let (hash, parent, previous, height) = if slot == p.head.slot {
+            (
+                p.head.hash.clone(),
+                parent,
+                p.head.parent_hash.clone(),
+                head_time_and_height.and_then(|facts| facts.1),
+            )
         } else {
             successor_headers
                 .remove(&slot)
@@ -1174,11 +1185,13 @@ fn validate_page_evidence_with_cancel(
         HistoryEdge {
             predecessor: (parent, previous),
             successor: Some((slot, hash)),
+            successor_height: height,
         }
     } else {
         HistoryEdge {
             predecessor: (parent, p.head.parent_hash.clone()),
             successor: Some((p.head.slot, p.head.hash.clone())),
+            successor_height: head_time_and_height.and_then(|facts| facts.1),
         }
     };
     let mut previous: Option<(&HistoryBlock, Option<u64>)> = None;
@@ -1219,10 +1232,23 @@ fn validate_page_evidence_with_cancel(
         }
         previous = Some((b, block_time_and_height.1));
     }
+    if let Some((_, Some(parent_height))) = previous {
+        if right
+            .successor_height
+            .is_some_and(|height| parent_height.checked_add(1) != Some(height))
+        {
+            return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
+        }
+    }
     let left = p
         .produced
         .first()
-        .map(HistoryEdge::from_block)
+        .map(|first| {
+            let mut edge = HistoryEdge::from_block(first);
+            let ((_, height), _) = &blocks[&first.slot];
+            edge.successor_height = *height;
+            edge
+        })
         .unwrap_or_else(|| right.clone());
     Ok((left, right, transferred))
 }
