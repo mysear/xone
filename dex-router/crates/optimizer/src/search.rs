@@ -149,6 +149,32 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
     assert_eq!(one.single_route_seed_limit(5, 2, 0), 0);
 }
 
+pub(super) fn capacity_seed<'a>(
+    target: &Amount,
+    max_splits: usize,
+    probes: impl Iterator<Item = (usize, &'a Amount, &'a [Edge])>,
+) -> Option<Vec<(usize, BigUint)>> {
+    let mut used_pools = BTreeSet::new();
+    let mut remaining = target.0.clone();
+    let mut proposal = Vec::new();
+    for (index, capacity, edges) in probes {
+        if capacity.0.is_zero() || edges.iter().any(|edge| used_pools.contains(edge.pool_id.as_str())) {
+            continue;
+        }
+        let quantity = capacity.0.clone().min(remaining.clone());
+        remaining -= &quantity;
+        proposal.push((index, quantity));
+        if remaining.is_zero() {
+            return (proposal.len() > 1).then_some(proposal);
+        }
+        if proposal.len() == max_splits {
+            break;
+        }
+        used_pools.extend(edges.iter().map(|edge| edge.pool_id.as_str()));
+    }
+    None
+}
+
 pub(super) fn on_grid<'a>(
     total: &Amount,
     parts: usize,
@@ -959,6 +985,14 @@ fn optimize_inner<'a>(
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             return Ok(());
+        }
+        if seed_limited && solver.best.is_none() {
+            let seed = capacity_seed(input, splits, paths.iter().enumerate().map(|(index, path)| {
+                (index, &path.amount_in, path.edges.as_slice())
+            }));
+            if let Some(seed) = seed {
+                solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+            }
         }
         // All single routes already competed. For a large gross-only grid,
         // a matching off-grid bound also proves no enumerated split can win.

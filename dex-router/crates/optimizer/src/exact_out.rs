@@ -4,8 +4,8 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        independent_paths, off_grid_proposals, on_grid, proposal_count, MAX_INDEPENDENT_GRID_PARTS,
-        MIN_INDEPENDENT_GRID_EVALUATIONS,
+        capacity_seed, independent_paths, off_grid_proposals, on_grid, proposal_count,
+        MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
     MAX_SPLITS, REFINEMENT_CUTOFF,
@@ -900,6 +900,14 @@ fn optimize_inner<'a>(
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             return Ok(());
+        }
+        if seed_limited && solver.best.is_none() {
+            let seed = capacity_seed(output, splits, paths.iter().enumerate()
+                .filter(|(_, path)| &path.amount_in <= max_input)
+                .map(|(index, path)| (index, path.output_target(), path.edges.as_slice())));
+            if let Some(seed) = seed {
+                solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
+            }
         }
         let can_prove = !seed_limited
             && solver.execution.refinement_until.is_some()
