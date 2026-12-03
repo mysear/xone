@@ -445,7 +445,7 @@ impl Solver<'_, '_, '_> {
                         }
                         for end in used + 1..=self.limits.parts {
                             if mask == 0 && end == self.limits.parts {
-                                continue; // Single routes were already replayed.
+                                continue; // Single routes use the separate seed budget.
                             }
                             let input = &boundaries[end] - &boundaries[used];
                             if input.is_zero() {
@@ -887,7 +887,7 @@ fn optimize_inner<'a>(
         if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid(splits)?;
         }
-        if !seed_limited && solver.supports_independent_grid() {
+        if solver.supports_independent_grid() {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());
