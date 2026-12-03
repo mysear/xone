@@ -1976,9 +1976,20 @@ impl HistoryQueue {
     pub(crate) fn prepare_page(
         &self,
         c: &HistoryClaim,
+        page: HistoryPage,
+        now: u64,
+        origin: HistoryPageOrigin,
+    ) -> Result<PreparedHistoryPage> {
+        self.prepare_page_with_cancel(c, page, now, origin, &|| false)
+    }
+
+    pub(crate) fn prepare_page_with_cancel(
+        &self,
+        c: &HistoryClaim,
         mut page: HistoryPage,
         now: u64,
         origin: HistoryPageOrigin,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<PreparedHistoryPage> {
         let (left, right, transferred) = history_runtime::validate_page(
             c,
@@ -1986,7 +1997,11 @@ impl HistoryQueue {
             &self.registration.limits,
             now,
             matches!(origin, HistoryPageOrigin::Caller),
+            cancelled,
         )?;
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         for block in &mut page.produced {
             block.transactions = serde_json::Value::Null;
         }

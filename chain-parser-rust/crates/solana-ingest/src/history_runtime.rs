@@ -312,6 +312,14 @@ mod transaction_version_tests {
 }
 
 fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Value]> {
+    block_transactions_with_cancel(options, block, &|| false)
+}
+
+fn block_transactions_with_cancel<'a>(
+    options: &Value,
+    block: &'a Value,
+    cancelled: &impl Fn() -> bool,
+) -> Result<&'a [Value]> {
     let tx = block["transactions"]
         .as_array()
         .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?;
@@ -338,6 +346,9 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
         return Err(err("HISTORY_TRANSACTION_VERSION"));
     }
     for transaction in tx {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         let (static_accounts, declared_accounts, actual_accounts) =
             transaction_account_layout(transaction)
                 .ok_or_else(|| err("HISTORY_TRANSACTION_ADDRESS_LOOKUPS"))?;
@@ -879,6 +890,7 @@ pub(crate) fn validate_page(
     l: &HistoryLimits,
     now: u64,
     require_transactions: bool,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<(HistoryEdge, HistoryEdge, usize)> {
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
@@ -892,13 +904,22 @@ pub(crate) fn validate_page(
     if require_transactions && p.produced.iter().any(|block| block.transactions.is_null()) {
         return Err(err("HISTORY_FACT_MISMATCH"));
     }
-    validate_page_evidence(p, l, now)
+    validate_page_evidence_with_cancel(p, l, now, cancelled)
 }
 
 pub(crate) fn validate_page_evidence(
     p: &HistoryPage,
     l: &HistoryLimits,
     now: u64,
+) -> Result<(HistoryEdge, HistoryEdge, usize)> {
+    validate_page_evidence_with_cancel(p, l, now, &|| false)
+}
+
+fn validate_page_evidence_with_cancel(
+    p: &HistoryPage,
+    l: &HistoryLimits,
+    now: u64,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<(HistoryEdge, HistoryEdge, usize)> {
     if p.verification != PAGE_VERIFICATION
         || p.historical_accounts_complete
@@ -929,6 +950,9 @@ pub(crate) fn validate_page_evidence(
     // in the receipts. Compact pages compare header identities and evidence.
     let compact = p.produced.iter().all(|block| block.transactions.is_null());
     for r in &p.raw {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
         transferred = transferred
             .checked_add(r.response.len())
             .and_then(|n| n.checked_add(serde_json::to_vec(&r.params).ok()?.len()))
@@ -1052,7 +1076,7 @@ pub(crate) fn validate_page_evidence(
                     if r.params[1]["transactionDetails"] != "full" {
                         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
                     }
-                    block_transactions(&r.params[1], &v)?;
+                    block_transactions_with_cancel(&r.params[1], &v, cancelled)?;
                     if blocks
                         .insert(
                             slot,
@@ -3360,9 +3384,15 @@ impl HistoryRuntime {
                     .await;
                 let outcome = match outcome {
                     _ if self.history_cancelled(stop, changes) => Ok(None),
-                    Ok(Some(fetched)) => Self::prepare_read(queue, &claim, fetched, meter)
-                        .await
-                        .map(Some),
+                    Ok(Some(fetched)) => Self::prepare_read(
+                        queue,
+                        &claim,
+                        fetched,
+                        meter,
+                        stop.clone(),
+                        changes.clone(),
+                    )
+                    .await,
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),
                 };
@@ -3436,10 +3466,12 @@ impl HistoryRuntime {
         claim: &HistoryClaim,
         fetched: FetchedHistory,
         meter: Option<&HistoryTurnWork>,
-    ) -> Result<PreparedHistoryRead> {
+        stop: watch::Receiver<bool>,
+        changes: watch::Receiver<u64>,
+    ) -> Result<Option<PreparedHistoryRead>> {
         let read = match fetched.read {
             HistoryRead::RetentionFloor(floor) => {
-                return Ok(PreparedHistoryRead::RetentionFloor(floor))
+                return Ok(Some(PreparedHistoryRead::RetentionFloor(floor)))
             }
             HistoryRead::Page(page) => page,
         };
@@ -3452,13 +3484,18 @@ impl HistoryRuntime {
                 page,
                 deferred_slot,
             } = *read;
-            let prepared = owner.prepare_page(
+            let prepared = owner.prepare_page_with_cancel(
                 &claim,
                 page,
                 xone_observability::now_ms(),
                 HistoryPageOrigin::Rpc {
                     source_has_headroom,
                     deferred_slot,
+                },
+                &|| {
+                    *stop.borrow()
+                        || stop.has_changed().is_err()
+                        || changes.has_changed().unwrap_or(true)
                 },
             );
             (prepared, started.elapsed())
@@ -3468,7 +3505,11 @@ impl HistoryRuntime {
         if let Some(meter) = meter {
             meter.charge(work);
         }
-        prepared.map(|page| PreparedHistoryRead::Page(Box::new(page)))
+        match prepared {
+            Ok(page) => Ok(Some(PreparedHistoryRead::Page(Box::new(page)))),
+            Err(error) if error.0 == "HISTORY_CANCELLED" => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn finish_claim(
