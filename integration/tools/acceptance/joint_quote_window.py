@@ -257,10 +257,17 @@ def quote_quality(request, quote, rule, observed_ms):
             baseline_basis = "evaluated-execution-fee"
     net = quote.get("netSellAmountEstimate" if exact_out else "netBuyAmountEstimate")
     scope = scope_binding(quote)
+    retained_paths = quality.get("retainedAllocationPaths")
+    if retained_paths is not None:
+        require(scope is not None and retained_path_binding(retained_paths)
+                == scope["retainedAllocationScope"]["pathOrderSha256"]
+                and len(retained_paths) == scope["retainedAllocationScope"]["pathCount"],
+                "quote retained paths do not match the allocation scope")
     return {"snapshotRef": reference, "quoteViewId": quote["quoteViewId"], "ageMs": max(0, age),
             "inputAtoms": str(spent), "outputAtoms": str(gross), "netAtoms": None if net is None else str(atoms(net)),
             "priced": priced, "executionFeeObjectiveAtoms": fee_objective,
             "scopeBinding": scope, "scopeSha256": None if scope is None else digest(scope),
+            "retainedAllocationPaths": retained_paths,
             "budgetExhausted": quality["budgetExhausted"],
             "singleRouteBaselineBasis": baseline_basis,
             "singleRouteImprovementAtoms": None if improvement is None else str(improvement)}

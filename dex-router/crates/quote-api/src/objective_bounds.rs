@@ -85,6 +85,7 @@ pub(super) fn exact_out_baseline(
 
 pub(super) struct QuoteBounds {
     allocation_scope: Value,
+    retained_paths: Option<Value>,
     retained: Option<Bound>,
     retained_mismatch: bool,
     graph: Option<GraphBoundEvaluation>,
@@ -139,6 +140,9 @@ impl QuoteBounds {
             quality["allocationSearch"][key] = self.allocation_scope[key].clone();
         }
         quality["retainedAllocationScope"] = self.allocation_scope;
+        if let Some(paths) = self.retained_paths {
+            quality["retainedAllocationPaths"] = paths;
+        }
         if let Some(bound) = self.retained {
             quality["objectiveBound"] = json!(bound);
         } else if self.retained_mismatch {
@@ -201,6 +205,7 @@ pub(super) fn evaluate<'a>(
             "rounding": "CUMULATIVE_FLOOR_ATOMIC_UNITS",
             "eachCandidateAtMostOnce": true,
         }),
+        retained_paths: (paths.len() <= 16).then(|| json!(paths)),
         stopped_at_bound: allocation.attained.is_some(),
         single_route_evaluations: allocation.single_route_evaluations,
         off_grid_evaluations: allocation.off_grid_evaluations,
