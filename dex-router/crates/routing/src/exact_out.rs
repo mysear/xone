@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V8";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V9";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -917,7 +917,9 @@ fn search_candidates_inner(
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
     let mut full_quote_over_input_limit = false;
+    let mut hop_group = 0;
     'search: while let Some((token, edges, tokens)) = queue.pop_front() {
+        hop_group += 1;
         execution.check_deadline()?;
         let mut hop_pools = BTreeSet::new();
         let neighbors = graph.incoming.get(&token).into_iter().flat_map(|edges| edges.iter());
@@ -955,7 +957,10 @@ fn search_candidates_inner(
                 continue;
             }
             if let Some(limit) = execution.max_pools_per_hop {
-                if !hop_pools.contains(edge.pool_id.as_str()) && hop_pools.len() >= limit {
+                if from != sell
+                    && (hop_pools.len() > limit
+                        || hop_pools.len() == limit && !hop_pools.contains(edge.pool_id.as_str()))
+                {
                     pool_limit_hit = true;
                     continue;
                 }
@@ -1048,15 +1053,19 @@ fn search_candidates_inner(
                     });
                     // Reserve a candidate slot only for a full order the caller
                     // can fund. Its split-size probe can still compete below.
-                    if let Some(q) = full.as_ref().filter(|q| {
+                    let fundable_full = full.as_ref().filter(|q| {
                         refinement.is_none_or(|(_, max_input)| &q.amount_in <= max_input)
-                    }) {
+                    });
+                    if let Some(q) = fundable_full {
                         if fallback
                             .as_ref()
                             .is_none_or(|best| compare_input_rates(q, best).is_lt())
                         {
                             fallback = Some(q.clone());
                         }
+                    }
+                    if execution.max_pools_per_hop.is_some() {
+                        proposed = fundable_full.cloned().or(proposed);
                     }
                     if let Some(candidate) = proposed.filter(|candidate| {
                         execution.max_pools_per_hop.is_none()
@@ -1066,7 +1075,7 @@ fn search_candidates_inner(
                         if execution.max_pools_per_hop.is_some() {
                             hop_pools.insert(edge.pool_id.as_str());
                         }
-                        candidates.push(candidate);
+                        candidates.push((hop_group, candidate));
                     }
                     if stop_after_full {
                         refinement_deadline_hit = true;
@@ -1130,6 +1139,38 @@ fn search_candidates_inner(
         }
     }
     execution.check_deadline()?;
+    if let Some(limit) = execution.max_pools_per_hop {
+        candidates.sort_by(|(group_a, a), (group_b, b)| {
+            group_a.cmp(group_b).then_with(|| {
+                (b.output_target() == output)
+                    .cmp(&(a.output_target() == output))
+                    .then_with(|| compare_input_rates(a, b))
+            })
+        });
+        let mut group = 0;
+        let mut retained = BTreeSet::new();
+        candidates.retain(|(candidate_group, candidate)| {
+            if group != *candidate_group {
+                group = *candidate_group;
+                retained.clear();
+            }
+            let pool_id = &candidate.edges[0].pool_id;
+            if retained.len() < limit || retained.contains(pool_id) {
+                retained.insert(pool_id.clone());
+                true
+            } else {
+                pool_limit_hit = true;
+                false
+            }
+        });
+        fallback = candidates
+            .iter()
+            .map(|(_, candidate)| candidate)
+            .filter(|candidate| candidate.output_target() == output)
+            .min_by(|a, b| compare_input_rates(a, b))
+            .cloned();
+    }
+    let mut candidates: Vec<_> = candidates.into_iter().map(|(_, quote)| quote).collect();
     if candidates.is_empty() {
         execution.check_budget()?;
         if exhausted
