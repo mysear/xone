@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -8,6 +9,22 @@ import (
 	"time"
 	"xone/chain-parser-go/internal/domain"
 )
+
+func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
+	s.historyMu.Lock()
+	runtimes := make(map[string]*HistoryRuntime, len(s.historyRuntime))
+	for chain, runtime := range s.historyRuntime {
+		runtimes[chain] = runtime
+	}
+	s.historyMu.Unlock()
+	for chain, runtime := range runtimes {
+		status, err := runtime.SourceStatus(ctx)
+		if err != nil || status.Queue.ScopeStale {
+			continue
+		}
+		fmt.Fprintf(w, "xone_history_gap_range_count{chain=%q} %d\nxone_history_lag_blocks{chain=%q} %d\n", chain, len(status.Queue.Gaps), chain, status.Queue.LagBlocks)
+	}
+}
 
 type scopeRestoreStats struct {
 	mu                                    sync.Mutex

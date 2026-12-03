@@ -65,6 +65,7 @@ type HistoryQueueStatus struct {
 	ScopeStale, Declared, Complete                                                                bool
 	Jobs                                                                                          []HistoryJob
 	Covered, Gaps                                                                                 []domain.Gap
+	LagBlocks                                                                                     uint64
 	FactBlocks                                                                                    uint64
 	Bytes                                                                                         int
 }
@@ -800,6 +801,9 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 				reason = j.Reason
 			}
 			st.Gaps = append(st.Gaps, domain.Gap{From: j.Next, To: j.To, Reason: reason})
+			if head := q.store.durable.Block.Number; head > j.Next {
+				st.LagBlocks = max(st.LagBlocks, head-j.Next)
+			}
 		}
 	}
 	if st.ScopeStale {

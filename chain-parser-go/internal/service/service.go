@@ -865,6 +865,7 @@ func (s *Service) Handler() http.Handler {
 		fmt.Fprintf(w, "xone_checkpoint_auto_attempts_total %d\nxone_checkpoint_auto_failures_total %d\nxone_checkpoint_auto_completions_total %d\nxone_checkpoint_auto_noop_total %d\n", s.checkpointAutoAttempts.Load(), s.checkpointAutoFailures.Load(), s.checkpointAutoCompletions.Load(), s.checkpointAutoNoop.Load())
 		fmt.Fprintf(w, "xone_log_dropped_total %d\nxone_log_write_errors_total %d\nxone_chain_sync_errors_total %d\n", s.log.Dropped.Load(), s.log.WriteErrors.Load(), s.lastError.Load())
 		s.writeRecoveryMetrics(w)
+		s.writeHistoryMetrics(r.Context(), w)
 	})
 	mux.HandleFunc("GET /internal/config", func(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, map[string]any{"release": s.cfg.Release, "public_hash": s.cfg.PublicHash, "economic_hash": s.cfg.EconomicHash})
