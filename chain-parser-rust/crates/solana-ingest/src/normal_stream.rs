@@ -742,9 +742,20 @@ impl Parser {
             .lock()
             .map_err(|_| err("SOURCE_REFS_LOCK"))?
             .clear();
-        if let Some(proof) = rotation {
+        let capacity_reached = result
+            .as_ref()
+            .is_err_and(|error| error.0 == "STREAM_WAL_CAPACITY");
+        if rotation.is_some() || capacity_reached {
             let _actor = self.chain_actors[&chain.key].lock().await;
+            let proof = match rotation {
+                Some(proof) => proof,
+                None => self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                    .committed_wal()?,
+            };
             self.rotate_stream_wal(chain, cfg, &path, proof).await?;
+            return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
         }
         result
     }

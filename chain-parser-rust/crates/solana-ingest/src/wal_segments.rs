@@ -120,6 +120,40 @@ pub(crate) fn rotate(
     if max_segments == 0 || max_bytes == 0 || proof.cursor.sequence == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
     }
+    // The capture worker has closed its writer before inventorying the archive.
+    let mut sessions = BTreeSet::new();
+    let uncommitted_end;
+    {
+        let wal = crate::stream::FrameWal::open_sealed(
+            active,
+            &proof.chain,
+            crate::stream::FrameWalLimits {
+                max_frame_bytes: 32 * 1024 * 1024,
+                max_total_bytes: usize::try_from(max_bytes)
+                    .map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
+                max_records: 1_000_000,
+            },
+        )?;
+        let receipt = wal.read(proof.cursor.sequence)?;
+        if receipt.frame.source.source_id != proof.source_id
+            || receipt.frame.source.session_id != proof.session_id
+            || receipt.wal_generation != proof.wal_generation
+            || receipt.cursor != proof.cursor
+        {
+            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+        }
+        if wal.recovery_cursor() != proof.cursor {
+            return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
+        }
+        uncommitted_end = if wal.len() > proof.cursor.sequence {
+            Some(wal.read(wal.len())?.cursor)
+        } else {
+            None
+        };
+        for sequence in 1..=wal.len() {
+            sessions.insert(wal.read(sequence)?.frame.source.session_id);
+        }
+    }
     let root = active.with_extension("archives");
     std::fs::create_dir_all(&root).map_err(|_| err("WAL_SEGMENT_WRITE"))?;
     let native_archive = active.join("NATIVE_MANIFESTS");
@@ -170,40 +204,6 @@ pub(crate) fn rotate(
         old.push((p, m, stored));
         if old.len() > max_segments {
             return Err(err("WAL_SEGMENT_COUNT_LIMIT"));
-        }
-    }
-    // The capture worker has closed its writer before inventorying the archive.
-    let mut sessions = BTreeSet::new();
-    let uncommitted_end;
-    {
-        let wal = crate::stream::FrameWal::open_sealed(
-            active,
-            &proof.chain,
-            crate::stream::FrameWalLimits {
-                max_frame_bytes: 32 * 1024 * 1024,
-                max_total_bytes: usize::try_from(max_bytes)
-                    .map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
-                max_records: 1_000_000,
-            },
-        )?;
-        let receipt = wal.read(proof.cursor.sequence)?;
-        if receipt.frame.source.source_id != proof.source_id
-            || receipt.frame.source.session_id != proof.session_id
-            || receipt.wal_generation != proof.wal_generation
-            || receipt.cursor != proof.cursor
-        {
-            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
-        }
-        if wal.recovery_cursor() != proof.cursor {
-            return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
-        }
-        uncommitted_end = if wal.len() > proof.cursor.sequence {
-            Some(wal.read(wal.len())?.cursor)
-        } else {
-            None
-        };
-        for sequence in 1..=wal.len() {
-            sessions.insert(wal.read(sequence)?.frame.source.session_id);
         }
     }
     let mut manifest = Manifest {
