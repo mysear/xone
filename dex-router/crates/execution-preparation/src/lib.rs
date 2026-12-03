@@ -23,8 +23,8 @@ pub mod rayclmm_reward;
 mod raydium;
 mod raydium_route;
 pub use raydium_route::{
-    archived_swap_plan, prepare_solana_route_captured_from_sources, SolanaRouteLeg,
-    SolanaRouteQuote,
+    archived_swap_plan, prepare_solana_route_captured_from_sources, prepare_solana_route_with_budget,
+    SolanaRouteLeg, SolanaRouteQuote,
 };
 pub const SOLANA_CLASSIC_ATOMIC_ROUTE: &str = "SOLANA_CLASSIC_ATOMIC_ROUTE";
 mod solana_native_cost;

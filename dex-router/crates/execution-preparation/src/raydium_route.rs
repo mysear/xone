@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 use xone_domain::protocols::solana_atomic_swap_program;
 use xone_domain::spl_token_2022::PROGRAM as TOKEN22;
 use xone_protocol_math::{exact_out::quote_exact_out, orca_two_hop, quote_exact_in};
+use xone_protocol_math::work_budget::{
+    traversal_usage, with_traversal_budget, with_traversal_deadline,
+};
 
 #[derive(Debug)]
 pub(super) struct AtomicLeg {
@@ -120,7 +123,29 @@ pub async fn prepare_solana_route_captured_from_sources(
     route: &SolanaRouteQuote,
     deadline: tokio::time::Instant,
 ) -> Result<SolanaPreparation> {
-    let legs = route.validated_legs()?;
+    prepare_solana_route_with_budget(urls, genesis_hash, route, deadline, None).await
+}
+
+pub async fn prepare_solana_route_with_budget(
+    urls: &[String],
+    genesis_hash: &str,
+    route: &SolanaRouteQuote,
+    deadline: tokio::time::Instant,
+    max_touched_ticks: Option<u64>,
+) -> Result<SolanaPreparation> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
+    let replay = || with_traversal_deadline(deadline.into_std(), || route.validated_legs());
+    // Candidate fee evaluation can call preparation from inside an active
+    // quote budget. Charge that budget rather than restarting its counter.
+    let legs = match (traversal_usage(), max_touched_ticks) {
+        (None, Some(limit)) => with_traversal_budget(limit, replay)?.0?,
+        _ => replay()?,
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
     let scope = PreparationBinding {
         context: &route.context,
         plan_hash: &route.plan_hash,

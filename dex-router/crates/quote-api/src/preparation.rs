@@ -685,11 +685,12 @@ pub(super) async fn prepare_route(
         .iter()
         .find(|chain| chain.key == route.context.chain_key)
         .ok_or_else(bad)?;
-    xone_execution_preparation::prepare_solana_route_captured_from_sources(
+    xone_execution_preparation::prepare_solana_route_with_budget(
         &chain.rpc_urls,
         &chain.genesis_hash,
         route,
         deadline.into(),
+        api.config.config.routing.max_touched_ticks,
     )
     .await
 }
