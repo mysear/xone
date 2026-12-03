@@ -581,6 +581,11 @@ func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAn
 			cancel()
 			if err != nil {
 				if ns == ingest.CatalogHistory {
+					r.mu.Lock()
+					if r.revision == revision && !r.closed {
+						r.history.LastError = err.Error()
+					}
+					r.mu.Unlock()
 					continue
 				}
 				// Admission can fail before the discovery service runs, for
@@ -595,7 +600,7 @@ func (r *CatalogRuntime) Revalidate(ctx context.Context, anchor ingest.CatalogAn
 			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (r *CatalogRuntime) historyContext(ctx context.Context) (context.Context, context.CancelFunc) {
