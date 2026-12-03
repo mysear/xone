@@ -76,6 +76,23 @@ mod transaction_version_tests {
             .expect("decode the compact proof from the same receipt");
         let compact_transactions = block_transactions(&receipt.params[1], &compact).unwrap();
         assert_eq!(compact_transactions.len(), transactions.len());
+        let mut mismatched_lookup = compact.clone();
+        let loaded = mismatched_lookup["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|tx| {
+                let loaded = tx["meta"]["loadedAddresses"]["readonly"].as_array_mut()?;
+                (!loaded.is_empty()).then_some(loaded)
+            })
+            .expect("the public block contains a transaction with readonly lookup accounts");
+        loaded.pop();
+        assert_eq!(
+            block_transactions(&receipt.params[1], &mismatched_lookup)
+                .unwrap_err()
+                .0,
+            "HISTORY_TRANSACTION_ADDRESS_LOOKUPS"
+        );
         for (small, full) in compact_transactions.iter().zip(transactions) {
             assert_eq!(small["version"], full["version"]);
             assert_eq!(
@@ -275,7 +292,58 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
     {
         return Err(err("HISTORY_TRANSACTION_VERSION"));
     }
+    if tx.iter().any(|t| !valid_loaded_addresses(t)) {
+        return Err(err("HISTORY_TRANSACTION_ADDRESS_LOOKUPS"));
+    }
     Ok(tx)
+}
+
+fn valid_loaded_addresses(transaction: &Value) -> bool {
+    let message = &transaction["transaction"]["message"];
+    let lookups = match message.get("addressTableLookups").filter(|value| !value.is_null()) {
+        Some(value) if transaction["version"].as_u64() == Some(0) => match value.as_array() {
+            Some(lookups) => lookups.as_slice(),
+            None => return false,
+        },
+        None if transaction["version"].as_u64() != Some(0) => &[],
+        _ => return false,
+    };
+    let mut counts = [0usize; 2];
+    let partitions = [
+        ("writableIndexes", "writable"),
+        ("readonlyIndexes", "readonly"),
+    ];
+    for lookup in lookups {
+        if !lookup["accountKey"].as_str().is_some_and(hash32) {
+            return false;
+        }
+        for (count, (index_field, _)) in counts.iter_mut().zip(partitions) {
+            let Some(indexes) = lookup[index_field].as_array() else {
+                return false;
+            };
+            *count += indexes.len();
+            if *count > 256
+                || indexes.iter().any(|index| {
+                    index.as_u64().is_none_or(|index| index > u8::MAX as u64)
+                })
+            {
+                return false;
+            }
+        }
+    }
+    let static_count = message["accountKeys"].as_array().map_or(0, Vec::len);
+    if static_count + counts.iter().sum::<usize>() > 256 {
+        return false;
+    }
+    let Some(loaded) = transaction["meta"].get("loadedAddresses").filter(|value| !value.is_null())
+    else {
+        return counts == [0, 0];
+    };
+    counts.iter().zip(partitions).all(|(count, (_, field))| {
+        loaded[field].as_array().is_some_and(|keys| {
+            keys.len() == *count && keys.iter().all(|key| key.as_str().is_some_and(hash32))
+        })
+    })
 }
 
 fn valid_transaction_message(transaction: &Value) -> bool {

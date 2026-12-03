@@ -16,6 +16,9 @@ enum Fields {
     Meta,
     Message,
     Header,
+    AddressTableLookups,
+    AddressTableLookup,
+    LoadedAddresses,
     Shape,
     Full,
     Complete,
@@ -75,10 +78,17 @@ impl Visitor<'_> for Key {
             (Wire, "signatures") => ("signatures", Full),
             (Meta, "err") => ("err", Discard),
             (Meta, "fee") => ("fee", Full),
+            (Meta, "loadedAddresses") => ("loadedAddresses", LoadedAddresses),
             (Message, "transactionConfig") => ("transactionConfig", Shape),
             (Message, "header") => ("header", Header),
             (Message, "accountKeys") => ("accountKeys", Full),
             (Message, "recentBlockhash") => ("recentBlockhash", Full),
+            (Message, "addressTableLookups") => ("addressTableLookups", AddressTableLookups),
+            (AddressTableLookup, "accountKey") => ("accountKey", Full),
+            (AddressTableLookup, "writableIndexes") => ("writableIndexes", Full),
+            (AddressTableLookup, "readonlyIndexes") => ("readonlyIndexes", Full),
+            (LoadedAddresses, "writable") => ("writable", Full),
+            (LoadedAddresses, "readonly") => ("readonly", Full),
             (Header, "numRequiredSignatures") => ("numRequiredSignatures", Full),
             (Header, "numReadonlySignedAccounts") => ("numReadonlySignedAccounts", Full),
             (Header, "numReadonlyUnsignedAccounts") => ("numReadonlyUnsignedAccounts", Full),
@@ -135,11 +145,13 @@ impl<'de> Visitor<'de> for Fields {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        if matches!(self, Self::Transactions | Self::Complete) {
-            let element = match self {
-                Self::Complete => Self::Complete,
-                _ => Self::Transaction,
-            };
+        let element = match self {
+            Self::Complete => Some(Self::Complete),
+            Self::Transactions => Some(Self::Transaction),
+            Self::AddressTableLookups => Some(Self::AddressTableLookup),
+            _ => None,
+        };
+        if let Some(element) = element {
             let mut kept = Vec::new();
             while let Some(value) = seq.next_element_seed(element)? {
                 kept.push(value);
