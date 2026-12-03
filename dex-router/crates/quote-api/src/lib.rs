@@ -759,6 +759,7 @@ impl Api {
                     "retainedPaths": candidates.candidates.len(),
                     "budgetExhausted": candidates.budget_exhausted,
                     "poolLimitHit": candidates.pool_limit_hit,
+                    "traversalLimitHit": candidates.traversal_limit_hit,
                     "refinementDeadlineHit": candidates.refinement_deadline_hit,
                     "maxHops": search_budget.max_hops,
                     "maxCandidates": search_budget.max_candidates,

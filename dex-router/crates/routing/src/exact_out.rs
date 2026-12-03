@@ -34,6 +34,7 @@ impl ExactOutPathQuote {
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
     pub pool_limit_hit: bool,
+    pub traversal_limit_hit: bool,
     pub candidates: Vec<ExactOutPathQuote>,
     pub excluded_pools: BTreeMap<String, String>,
     pub budget_exhausted: bool,
@@ -801,7 +802,8 @@ fn search_candidates(
             )
         });
     result.map(|mut result| {
-        result.budget_exhausted |= usage.is_some_and(|usage| usage.exhausted);
+        result.traversal_limit_hit = usage.is_some_and(|usage| usage.exhausted);
+        result.budget_exhausted |= result.traversal_limit_hit;
         result
     })
 }
@@ -1114,6 +1116,7 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
         pool_limit_hit,
+        traversal_limit_hit: false,
         candidates,
         excluded_pools: excluded,
         budget_exhausted: exhausted

@@ -311,6 +311,7 @@ impl Budget {
 }
 pub struct SearchResult {
     pub pool_limit_hit: bool,
+    pub traversal_limit_hit: bool,
     pub candidates: Vec<PathQuote>,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
@@ -891,7 +892,8 @@ fn search_candidates(
             )
         });
     result.map(|mut result| {
-        result.budget_exhausted |= usage.is_some_and(|usage| usage.exhausted);
+        result.traversal_limit_hit = usage.is_some_and(|usage| usage.exhausted);
+        result.budget_exhausted |= result.traversal_limit_hit;
         result
     })
 }
@@ -1257,6 +1259,7 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     Ok(SearchResult {
         pool_limit_hit,
+        traversal_limit_hit: false,
         candidates: found.into_iter().map(|p| p.0).collect(),
         budget_exhausted: exhausted
             || pool_limit_hit
