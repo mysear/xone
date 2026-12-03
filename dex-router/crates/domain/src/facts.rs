@@ -166,9 +166,7 @@ impl FactBatch {
             }
             if i > 0 {
                 let p = &self.blocks[i - 1].block;
-                if b.block.number_or_slot.checked_sub(p.number_or_slot) != Some(1)
-                    || b.block.parent_hash != p.hash
-                {
+                if !b.block.extends(p) {
                     return Err(err("FACT_BLOCK_SEQUENCE"));
                 }
             }
@@ -232,9 +230,7 @@ impl FactBatch {
             }
             if i > 0 {
                 let p = &self.reverted_blocks[i - 1];
-                if p.number_or_slot.checked_sub(b.number_or_slot) != Some(1)
-                    || p.parent_hash != b.hash
-                {
+                if !p.extends(b) {
                     return Err(err("FACT_REVERT_SEQUENCE"));
                 }
             }
@@ -250,9 +246,7 @@ impl FactBatch {
                 {
                     return Err(err("FACT_REORG_ANCESTOR"));
                 }
-            } else if tip.hash != last.parent_hash
-                || last.number_or_slot.checked_sub(tip.number_or_slot) != Some(1)
-            {
+            } else if !last.extends(tip) {
                 return Err(err("FACT_REORG_ANCESTOR"));
             }
         }

@@ -220,6 +220,16 @@ pub struct BlockRef {
     pub parent_hash: String,
     pub timestamp_ms: u64,
 }
+
+impl BlockRef {
+    pub fn extends(&self, previous: &Self) -> bool {
+        self.chain_key == previous.chain_key
+            && self.number_or_slot.checked_sub(previous.number_or_slot) == Some(1)
+            && self.parent_hash == previous.hash
+            && self.timestamp_ms >= previous.timestamp_ms
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRef {
