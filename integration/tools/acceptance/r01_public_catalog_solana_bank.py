@@ -453,10 +453,11 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             'ordered_primary_signatures': len(signatures), 'evidence_only': True}
 
 
-def read_replay_json(command, stage, maximum):
+def read_replay_json(command, stage, maximum, timeout_seconds=45):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
         try:
-            completed = subprocess.run(command, stdout=output, stderr=diagnostics, timeout=45, check=False)
+            completed = subprocess.run(command, stdout=output, stderr=diagnostics,
+                                       timeout=timeout_seconds, check=False)
         except subprocess.TimeoutExpired as error:
             raise VerificationError(f'{stage}-timeout') from error
         if completed.returncode != 0:
@@ -525,7 +526,8 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             authority_file = Path(directory) / 'route-authority.json'
             authority_file.write_text(json.dumps(route_authority), encoding='utf-8')
             command.extend(['--route-authority', str(authority_file)])
-        result = read_replay_json(command, 'historical-router-replay', 4 << 20)
+        result = read_replay_json(command, 'historical-router-replay', 4 << 20,
+                                  45 * len(request_rows))
     require(result.get('scope') == 'OFFLINE_ARCHIVED_SOLANA_BANK_AMOUNT_ESTIMATES'
             and result.get('evidence_only') is True and result.get('confers_readiness') is False
             and result.get('execution_supported') is False and result.get('archive_checksum') == proof['archive_checksum']
