@@ -2535,12 +2535,29 @@ fn allocation_search_error(
     if search_truncated
         && matches!(
             error.0.as_str(),
-            "NO_ROUTE" | "NO_EXECUTABLE_ALLOCATION" | "EXACT_OUT_MAX_INPUT"
+            "NO_ROUTE" | "NO_EXECUTABLE_ALLOCATION" | "EXACT_OUT_MAX_INPUT" | "SIMULATION_FAILED"
         )
     {
         return err("BUDGET_EXHAUSTED");
     }
     error
+}
+
+#[test]
+fn truncated_candidate_search_cannot_conclude_that_every_route_reverts() {
+    let failure = || err("SIMULATION_FAILED");
+    assert_eq!(
+        allocation_search_error(failure(), true).0,
+        "BUDGET_EXHAUSTED"
+    );
+    assert_eq!(
+        allocation_search_error(failure(), false).0,
+        "SIMULATION_FAILED"
+    );
+    assert_eq!(
+        allocation_search_error(err("CANDIDATE_COST_BINDING"), true).0,
+        "CANDIDATE_COST_BINDING"
+    );
 }
 
 fn candidate_traversal_budget(
