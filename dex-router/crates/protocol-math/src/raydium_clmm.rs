@@ -586,7 +586,7 @@ fn quote_mode(pool: &Pool, input: &Amount, left: bool, exact_in: bool) -> Result
         return Err(err("RAYCLMM_SWAP_PROFILE_UNSUPPORTED"));
     }
     pool.validate()?;
-    let amount = as_u64(input.0.clone())?;
+    let amount = u64::try_from(&input.0).map_err(|_| err("RAYCLMM_AMOUNT_WIDTH"))?;
     if amount == 0 {
         return Err(err("ZERO_INPUT"));
     }
