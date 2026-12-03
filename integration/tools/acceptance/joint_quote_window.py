@@ -110,6 +110,10 @@ def scope_binding(quote):
             "allocationStrategy": quality.get("allocationSearch", {}).get("strategy"),
             "economicPolicyHash": quote.get("economicPolicyHash"), "estimateOnly": quote.get("estimateOnly") is True,
             "priceBookHash": ranking.get("priceBookHash"), "publicationRevision": ranking.get("publicationRevision")}
+    pool_state = quality.get("retainedAllocationV2PoolStateSha256")
+    if pool_state is not None:
+        require(sha256(pool_state), "invalid retained V2 pool state digest")
+        scope["retainedAllocationV2PoolStateSha256"] = pool_state
     if ranking.get("costAdjustmentApplied") is True:
         costs = quote["costs"]
         scope["executionFeeScope"] = {"scope": ranking["scope"], "authority": ranking["authority"],

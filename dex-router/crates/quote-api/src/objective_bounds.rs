@@ -86,6 +86,7 @@ pub(super) fn exact_out_baseline(
 pub(super) struct QuoteBounds {
     allocation_scope: Value,
     retained_paths: Option<Value>,
+    retained_pool_state_hash: Option<String>,
     retained: Option<Bound>,
     retained_mismatch: bool,
     graph: Option<GraphBoundEvaluation>,
@@ -143,6 +144,9 @@ impl QuoteBounds {
         if let Some(paths) = self.retained_paths {
             quality["retainedAllocationPaths"] = paths;
         }
+        if let Some(hash) = self.retained_pool_state_hash {
+            quality["retainedAllocationV2PoolStateSha256"] = json!(hash);
+        }
         if let Some(bound) = self.retained {
             quality["objectiveBound"] = json!(bound);
         } else if self.retained_mismatch {
@@ -194,6 +198,43 @@ pub(super) fn evaluate<'a>(
         Objective::ExactOut { output, .. } => *output,
     };
     let parts = limits.distinct_parts(amount);
+    let retained_pool_state_hash = if paths.len() <= 16
+        && paths.iter().flat_map(|path| path.iter()).all(|edge| {
+            matches!(edge.protocol.as_str(), "uniswap-v2" | "pancake-v2" | "sushiswap-v2")
+        })
+    {
+        let ids: std::collections::BTreeSet<_> = paths
+            .iter()
+            .flat_map(|path| path.iter().map(|edge| edge.pool_id.as_str()))
+            .collect();
+        let mut pools: Vec<_> = view
+            .pools
+            .iter()
+            .filter(|pool| ids.contains(pool.pool_id.as_str()))
+            .collect();
+        pools.sort_unstable_by(|a, b| a.pool_id.cmp(&b.pool_id));
+        let rows: Vec<_> = pools
+            .iter()
+            .map(|pool| {
+                (
+                    &pool.pool_id,
+                    &pool.chain_key,
+                    &pool.protocol,
+                    &pool.token0,
+                    &pool.token1,
+                    &pool.reserve0,
+                    &pool.reserve1,
+                    pool.fee_numerator,
+                    pool.fee_denominator,
+                    &pool.adapter_version,
+                    &pool.token_behavior,
+                )
+            })
+            .collect();
+        Some(hash(&("xone-retained-v2-pool-state/1", rows))?)
+    } else {
+        None
+    };
     let mut bounds = QuoteBounds {
         allocation_scope: json!({
             "version": 1,
@@ -206,6 +247,7 @@ pub(super) fn evaluate<'a>(
             "eachCandidateAtMostOnce": true,
         }),
         retained_paths: (paths.len() <= 16).then(|| json!(paths)),
+        retained_pool_state_hash,
         stopped_at_bound: allocation.attained.is_some(),
         single_route_evaluations: allocation.single_route_evaluations,
         off_grid_evaluations: allocation.off_grid_evaluations,

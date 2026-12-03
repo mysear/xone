@@ -24,7 +24,11 @@ def read_object(path):
 
 def v2_output(amount, reserve_in, reserve_out, fee, denominator):
     effective = amount * (denominator - fee)
-    return effective * reserve_out // (reserve_in * denominator + effective)
+    numerator = effective * reserve_out
+    divisor = reserve_in * denominator + effective
+    if max(effective, numerator, divisor).bit_length() > 256:
+        return None
+    return numerator // divisor
 
 
 def v2_input(target, reserve_in, reserve_out, fee, denominator, strict):
@@ -79,7 +83,7 @@ def apply_path(path, amount, state, fees, exact_out):
         else:
             input_ = amount
             output = v2_output(input_, reserve_in, reserve_out, fee, denominator)
-        if input_ is None or reserve_in + input_ > MAX_RESERVE or output == 0:
+        if input_ is None or reserve_in + input_ > MAX_RESERVE or not output:
             return None
         updated = (reserve_in + input_, reserve_out - output)
         next_state[pool_id] = updated if zero else updated[::-1]
@@ -101,8 +105,15 @@ def prove(request, sample, snapshot):
     pools = {pool["pool_id"]: pool for pool in snapshot["pools"]}
     require(len(pools) == len(snapshot["pools"]), "duplicate oracle pool")
     validate_paths(request, paths, pools)
+    pool_ids = sorted({edge["pool_id"] for path in paths for edge in path})
+    fields = ("pool_id", "chain_key", "protocol", "token0", "token1", "reserve0", "reserve1",
+              "fee_numerator", "fee_denominator", "adapter_version", "token_behavior")
+    rows = [[pools[pool_id][field] for field in fields] for pool_id in pool_ids]
+    require(digest(["xone-retained-v2-pool-state/1", rows])
+            == scope.get("retainedAllocationV2PoolStateSha256"),
+            "oracle reserves or fees differ from the quote's pinned pool state")
     state, fees = {}, {}
-    for pool_id in {edge["pool_id"] for path in paths for edge in path}:
+    for pool_id in pool_ids:
         pool = pools[pool_id]
         state[pool_id] = tuple(atoms(pool[key]) for key in ("reserve0", "reserve1"))
         require(all(0 < reserve <= MAX_RESERVE for reserve in state[pool_id]), "invalid V2 reserves")
