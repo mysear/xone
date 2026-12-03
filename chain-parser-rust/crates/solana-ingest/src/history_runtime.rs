@@ -216,7 +216,8 @@ mod transaction_version_tests {
                 },
                 "signatures": [signature],
             },
-            "meta": {"err": null, "fee": 5000, "logMessages": ["keep the exact raw receipt"]},
+            "meta": {"err": null, "fee": 5000, "preBalances": [6000], "postBalances": [1000],
+                     "logMessages": ["keep the exact raw receipt"]},
         });
         for (path, bad) in [
             ("/version", json!(2)),
@@ -235,6 +236,7 @@ mod transaction_version_tests {
             ("/transaction/message/recentBlockhash", json!("invalid")),
             ("/meta", Value::Null),
             ("/meta/fee", json!("5000")),
+            ("/meta/postBalances", json!([])),
         ] {
             let mut bad_tx = tx.clone();
             *bad_tx.pointer_mut(path).unwrap() = bad;
@@ -317,16 +319,25 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
     if tx.iter().any(|t| !valid_transaction_instructions(t)) {
         return Err(err("HISTORY_TRANSACTION_INSTRUCTION"));
     }
+    if tx.iter().any(|t| !valid_transaction_balances(t)) {
+        return Err(err("HISTORY_TRANSACTION_BALANCES"));
+    }
     Ok(tx)
 }
 
-fn valid_transaction_instructions(transaction: &Value) -> bool {
+fn transaction_account_counts(transaction: &Value) -> (usize, usize) {
     let message = &transaction["transaction"]["message"];
     let static_accounts = message["accountKeys"].as_array().map_or(0, Vec::len);
     let loaded = &transaction["meta"]["loadedAddresses"];
     let accounts = static_accounts
         + loaded["writable"].as_array().map_or(0, Vec::len)
         + loaded["readonly"].as_array().map_or(0, Vec::len);
+    (static_accounts, accounts)
+}
+
+fn valid_transaction_instructions(transaction: &Value) -> bool {
+    let message = &transaction["transaction"]["message"];
+    let (static_accounts, accounts) = transaction_account_counts(transaction);
     message["instructions"].as_array().is_some_and(|instructions| {
         instructions.iter().all(|instruction| {
             // The program must be a static key and cannot be the fee payer.
@@ -345,6 +356,41 @@ fn valid_transaction_instructions(transaction: &Value) -> bool {
                     })
                 })
         })
+    })
+}
+
+fn valid_transaction_balances(transaction: &Value) -> bool {
+    let (_, accounts) = transaction_account_counts(transaction);
+    let meta = &transaction["meta"];
+    ["preBalances", "postBalances"].iter().all(|field| {
+        meta[*field].as_array().is_some_and(|balances| {
+            balances.len() == accounts && balances.iter().all(Value::is_u64)
+        })
+    }) && ["preTokenBalances", "postTokenBalances"].iter().all(|field| {
+        let rows = &meta[*field];
+        // Token balance recording was unavailable for some historical slots.
+        rows.is_null()
+            || rows.as_array().is_some_and(|rows| {
+                let mut seen = BTreeSet::new();
+                rows.iter().all(|row| {
+                    row["accountIndex"].as_u64().is_some_and(|index| {
+                        index < accounts as u64 && seen.insert(index)
+                    })
+                        && row["mint"].as_str().is_some_and(hash32)
+                        && ["owner", "programId"].iter().all(|key| {
+                            row[*key].is_null() || row[*key].as_str().is_some_and(hash32)
+                        })
+                        && row["uiTokenAmount"]["decimals"]
+                            .as_u64()
+                            .is_some_and(|value| value <= u8::MAX as u64)
+                        && row["uiTokenAmount"]["amount"].as_str().is_some_and(|raw| {
+                            raw.len() <= 20
+                                && raw.bytes().all(|byte| byte.is_ascii_digit())
+                                && (raw == "0" || !raw.starts_with('0'))
+                                && raw.parse::<u64>().is_ok()
+                        })
+                })
+            })
     })
 }
 

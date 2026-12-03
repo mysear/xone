@@ -456,7 +456,8 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     block.hash = claim.head.parent_hash.clone();
     block.transactions = json!([{
         "version":"legacy",
-        "meta":{"err":null,"fee":5000,"logMessages":["S".repeat(24 << 10)]},
+        "meta":{"err":null,"fee":5000,"preBalances":[6000],"postBalances":[1000],
+                "logMessages":["S".repeat(24 << 10)]},
         "transaction":{"signatures":[bs58::encode([9; 64]).into_string()],
                        "message":{"header":{"numRequiredSignatures":1,
                                             "numReadonlySignedAccounts":0,

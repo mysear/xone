@@ -816,7 +816,7 @@ async fn public_history_rpc(
                                                   "numReadonlyUnsignedAccounts":0},
                                         "transactionConfig":{"computeUnitLimit":300000}}
                         },
-                        "meta": {"fee":5000,"err":null}
+                        "meta": {"fee":5000,"err":null,"preBalances":[6000],"postBalances":[1000]}
                     }])
                 } else {
                     json!([])
