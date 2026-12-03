@@ -72,6 +72,7 @@ impl Api {
     ) -> Result<Value> {
         self.check_view(&view)?;
         let routing = self.config.config.routing.clone();
+        request.limits(&routing)?;
         let permit = self
             .permits
             .clone()
