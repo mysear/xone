@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"github.com/cockroachdb/pebble"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -220,7 +221,6 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 			return nil, errors.New("HISTORY_BASELINE_OWNER")
 		}
 		compactCompletedHistoryJobs(&d)
-		previousJobs := append([]HistoryJob(nil), d.Jobs...)
 		e = q.registerBaseline(context.Background(), &d, saved, s.durableGaps, batch)
 		if e != nil {
 			if !errors.Is(e, ErrHistoryCapacity) {
@@ -228,7 +228,6 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 			}
 			// Keep the queue inspectable and runnable. Older owners may
 			// have committed this baseline before durable markers existed.
-			d.Jobs = previousJobs
 			if e = s.stageHistoryBaseline(batch, saved); e != nil {
 				return nil, e
 			}
@@ -459,8 +458,13 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 			return errors.New("HISTORY_BASELINE_RANGE")
 		}
 	}
-	if e := q.addGaps(ctx, d, gaps, &r); e != nil {
-		return e
+	// Each declaration is atomic within the queue. Keep earlier successful
+	// declarations if a later one reaches capacity, and leave the marker for
+	// retry so the complete set is reconciled after restart.
+	for i := range gaps {
+		if e := q.addGaps(ctx, d, gaps[i:i+1], &r); e != nil {
+			return e
+		}
 	}
 	if err := q.addGaps(ctx, d, []domain.Gap{{From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap}}, &r); err != nil {
 		return err
@@ -493,6 +497,14 @@ func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) e
 		return e
 	}
 	if e = q.registerBaseline(ctx, &d, s.Reference, s.HistoryGaps, b); e != nil {
+		if errors.Is(e, ErrHistoryCapacity) {
+			if markErr := q.store.stageHistoryBaseline(b, s.Reference); markErr != nil {
+				return markErr
+			}
+			if saveErr := q.save(ctx, d, b); saveErr != nil {
+				return saveErr
+			}
+		}
 		return e
 	}
 	return q.save(ctx, d, b)
@@ -675,8 +687,9 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		case e == nil:
 			registered = true
 		case errors.Is(e, ErrHistoryCapacity):
-			// Existing jobs can still progress and free room for a future claim.
-			d.Jobs = previousJobs
+			// Continue with any registered jobs while the marker retains the
+			// remainder, including when the next runnable job is backed off.
+			registered = !slices.Equal(previousJobs, d.Jobs)
 			registrationBlocked = true
 		default:
 			return HistoryClaim{}, e
