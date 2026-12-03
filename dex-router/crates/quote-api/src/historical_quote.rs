@@ -236,6 +236,11 @@ fn route_replay(
     let amount = |field: &str| -> Result<Amount> {
         serde_json::from_value(estimate[field].clone()).map_err(|_| bad())
     };
+    if estimate["sellToken"].as_str() != Some(context.sell_token.as_str())
+        || estimate["buyToken"].as_str() != Some(context.buy_token.as_str())
+    {
+        return Err(bad());
+    }
     let output = amount("grossBuyAmount")?;
     let estimate_hash = hash(estimate)?;
     let routes = match estimate["kind"].as_str() {
@@ -257,7 +262,14 @@ fn route_replay(
         }
         Some("EXACT_OUT") => {
             let input = amount("requiredSellAmount")?;
-            if output != amount("minBuyAmount")? || output != amount("buyAmount")? {
+            let budget = amount("inputBudget")?;
+            if output != amount("minBuyAmount")?
+                || output != amount("buyAmount")?
+                || budget != amount("maxSellAmount")?
+                || input > budget
+                || &input.0 + &amount("unusedInputBudget")?.0 != budget.0
+                || amount("refund")? != Amount::zero()
+            {
                 return Err(bad());
             }
             let routes: Vec<_> =
