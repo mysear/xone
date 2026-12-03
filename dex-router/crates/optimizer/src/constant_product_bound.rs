@@ -161,6 +161,15 @@ impl<'a> SimplePaths<'a> {
         true
     }
 
+    fn record_path<'edge>(&mut self, edges: impl Iterator<Item = &'edge Edge>) -> bool {
+        // Parallel edges can produce more paths than edge reads. Bound both.
+        if self.paths.len() == self.max_examined_edges || self.interrupted() {
+            return false;
+        }
+        self.paths.push(edges.cloned().collect());
+        true
+    }
+
     fn visit_two_hops_from_target(
         &mut self,
         from: &str,
@@ -168,6 +177,8 @@ impl<'a> SimplePaths<'a> {
         prefix: &[&Edge],
     ) -> bool {
         let graph = self.graph;
+        let mut previous_middle = None;
+        let mut first_edges = Vec::new();
         for (middle, last) in graph.incoming_edges(self.buy) {
             if !self.examine_edge() {
                 return false;
@@ -176,24 +187,27 @@ impl<'a> SimplePaths<'a> {
                 continue;
             }
             if middle == from {
-                self.paths
-                    .push(prefix.iter().copied().chain([last]).cloned().collect());
+                if !self.record_path(prefix.iter().copied().chain([last])) {
+                    return false;
+                }
             } else if middle != self.buy && !tokens.contains(&middle) {
-                for first in graph.edges_between(from, middle) {
-                    if !self.examine_edge() {
-                        return false;
+                if previous_middle != Some(middle) {
+                    previous_middle = Some(middle);
+                    first_edges.clear();
+                    for first in graph.edges_between(from, middle) {
+                        if !self.examine_edge() {
+                            return false;
+                        }
+                        if prefix.iter().all(|edge| edge.pool_id != first.pool_id) {
+                            first_edges.push(first);
+                        }
                     }
+                }
+                for &first in &first_edges {
                     if first.pool_id != last.pool_id
-                        && prefix.iter().all(|edge| edge.pool_id != first.pool_id)
+                        && !self.record_path(prefix.iter().copied().chain([first, last]))
                     {
-                        self.paths.push(
-                            prefix
-                                .iter()
-                                .copied()
-                                .chain([first, last])
-                                .cloned()
-                                .collect(),
-                        );
+                        return false;
                     }
                 }
             }
@@ -213,9 +227,10 @@ impl<'a> SimplePaths<'a> {
                 if !self.examine_edge() {
                     return false;
                 }
-                if prefix.iter().all(|prior| prior.pool_id != edge.pool_id) {
-                    self.paths
-                        .push(prefix.iter().copied().chain([edge]).cloned().collect());
+                if prefix.iter().all(|prior| prior.pool_id != edge.pool_id)
+                    && !self.record_path(prefix.iter().copied().chain([edge]))
+                {
+                    return false;
                 }
             }
             return true;
@@ -246,8 +261,9 @@ impl<'a> SimplePaths<'a> {
             }
             prefix.push(edge);
             if edge.to == self.buy {
-                self.paths
-                    .push(prefix.iter().map(|&hop| hop.clone()).collect());
+                if !self.record_path(prefix.iter().copied()) {
+                    return false;
+                }
             } else {
                 tokens.push(&edge.to);
                 if !self.visit(&edge.to, remaining_hops - 1, tokens, prefix) {
@@ -1131,6 +1147,17 @@ mod tests {
         assert_eq!(indexed.bound.candidate_paths, 2);
         assert_eq!(indexed.examined_edges, 4);
         assert!(scan(&pools, 2, 3, deadline).is_none());
+        for n in 0..2 {
+            let mut first = pools[0].clone();
+            first.pool_id = format!("parallel-first-{n}");
+            let mut last = pools[3].clone();
+            last.pool_id = format!("parallel-last-{n}");
+            pools.extend([first, last]);
+        }
+        let indexed = scan(&pools, 2, 10, deadline).unwrap();
+        assert_eq!(indexed.bound.candidate_paths, 10);
+        assert_eq!(indexed.examined_edges, 8);
+        assert!(scan(&pools, 2, 9, deadline).is_none());
     }
 
     #[test]
