@@ -857,32 +857,35 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
         }
         merged.push((from, to));
     }
+    let mut existing: Vec<_> = s
+        .jobs
+        .values()
+        .map(|j| (j.from, j.to))
+        .chain(s.covered.iter().map(|r| (r.from, r.to)))
+        .collect();
+    existing.sort_unstable();
     for (from, to) in merged {
-        let mut todo = vec![(from, to)];
-        let existing = s
-            .jobs
-            .values()
-            .map(|j| (j.from, j.to))
-            .chain(s.covered.iter().map(|r| (r.from, r.to)))
-            .collect::<Vec<_>>();
-        for (old_from, old_to) in existing {
-            let mut next = Vec::new();
-            for (a, b) in todo {
-                if old_to < a || old_from > b {
-                    next.push((a, b));
-                    continue;
-                }
-                if a < old_from {
-                    next.push((a, old_from - 1));
-                }
-                if old_to < b {
-                    next.push((old_to + 1, b));
-                }
+        let mut todo = Vec::new();
+        let mut cursor = from;
+        // Sweep the union of queued and covered intervals in height order.
+        // Partially completed jobs can overlap the separate coverage index.
+        for &(old_from, old_to) in &existing {
+            if old_to < cursor {
+                continue;
             }
-            todo = next;
-            if todo.len() > limits.max_jobs {
-                return Err(err("HISTORY_QUEUE_BUDGET"));
+            if old_from > to {
+                break;
             }
+            if cursor < old_from {
+                todo.push((cursor, old_from - 1));
+            }
+            cursor = old_to + 1;
+            if cursor > to {
+                break;
+            }
+        }
+        if cursor <= to {
+            todo.push((cursor, to));
         }
         for (from, to) in todo {
             // Only untouched work can be rebound to the newer finalized head.
