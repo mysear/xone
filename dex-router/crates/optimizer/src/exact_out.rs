@@ -934,14 +934,20 @@ fn optimize_inner<'a>(
                 return Ok(());
             }
         }
-        if !seed_limited && solver.execution.refinement_until.is_some() {
-            let off_grid_limit = if count <= limits.max_evaluations {
+        if solver.execution.refinement_until.is_some() {
+            let off_grid_limit = if seed_limited {
+                // Let both allocation searches compete when the single-route
+                // candidates already exceed the available evaluation budget.
+                solver.evaluations + (limits.max_evaluations - solver.evaluations) / 2
+            } else if count <= limits.max_evaluations {
                 // Leave room for every unvisited grid plan when the grid fits.
                 limits.max_evaluations - count.saturating_sub(solver.evaluations)
             } else {
                 limits.max_evaluations
             };
-            off_grid = solver.off_grid_candidates()?.into_iter();
+            let mut proposals = solver.off_grid_candidates()?;
+            proposals.retain(|proposal| Some(proposal) != off_grid_seed.as_ref());
+            off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
             if off_grid.len() != 0 && solver.evaluations == limits.max_evaluations {
                 return Ok(());
@@ -983,16 +989,6 @@ fn optimize_inner<'a>(
             solver.enumerate(&mut Vec::new(), 0, depth, &completed)?;
         }
         if off_grid.len() != 0 && !solver.exhausted {
-            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        }
-        Ok(())
-    }).and_then(|()| {
-        if seed_limited && splits > 1 && !solver.exhausted
-            && solver.execution.refinement_until.is_some() && solver.evaluations < limits.max_evaluations
-        {
-            let mut proposals = solver.off_grid_candidates()?;
-            proposals.retain(|proposal| Some(proposal) != off_grid_seed.as_ref());
-            off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())
