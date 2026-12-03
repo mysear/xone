@@ -20,6 +20,9 @@ type ErrorClass string
 // ErrAttemptTimeout reports an expired request attempt while its caller is still active.
 var ErrAttemptTimeout = errors.New("RPC_ATTEMPT_TIMEOUT")
 
+// ErrProofBlockStateUnavailable identifies an explicit missing-state reply to eth_getProof.
+var ErrProofBlockStateUnavailable = errors.New("RPC_PROOF_BLOCK_STATE_UNAVAILABLE")
+
 const (
 	InvalidRequest   ErrorClass = "invalid_request"
 	Unsupported      ErrorClass = "unsupported"

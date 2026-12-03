@@ -1,7 +1,9 @@
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import unittest
 from unittest.mock import patch
@@ -12,6 +14,24 @@ from r02_public_factory_process import CASES, prefetch_receipts, proxy, rpc_requ
 
 
 class CapturedRPCProxyTests(unittest.TestCase):
+    def test_proxy_reports_jsonrpc_codes_once_and_leaves_response_intact(self):
+        upstream_reply = [{'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': 'provider detail'}},
+                          {'jsonrpc': '2.0', 'id': 1, 'result': '0x1'}]
+        request_body = [{'jsonrpc': '2.0', 'id': 1, 'method': 'eth_chainId', 'params': []},
+                        {'jsonrpc': '2.0', 'id': 2, 'method': 'eth_getProof', 'params': []}]
+        response = CompletedProcess([], 0, stdout=json.dumps(upstream_reply).encode() + b'200')
+        log = StringIO()
+        with (ExitStack() as stack, redirect_stderr(log),
+              patch('r02_public_factory_process.subprocess.run', return_value=response)):
+            url = proxy(stack, 'https://example.invalid/private-path', lambda: 0x12)
+            for _ in range(2):
+                request = Request(url, data=json.dumps(request_body).encode())
+                with urlopen(request, timeout=3) as reply:
+                    self.assertEqual(json.load(reply), upstream_reply)
+        self.assertEqual(log.getvalue().splitlines(), [
+            "RPC proxy example.invalid: methods=('eth_chainId', 'eth_getProof') HTTP=200 curl=0 RPC_ERRORS=(-32603,)"
+        ])
+
     def test_slipstream_reference_retries_rate_limit_without_changing_the_pinned_read(self):
         case = CASES['slipstream-swaps-follow']
         error = ValueError('eth_getBlockByNumber curl: (56) The requested URL returned error: 429')

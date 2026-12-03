@@ -643,6 +643,17 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
 
     failures = set()
     failure_lock = threading.Lock()
+    host = urllib.parse.urlsplit(source).hostname
+
+    def note_failure(methods, status, curl_code, rpc_errors=()):
+        failure = (methods, status, curl_code, rpc_errors)
+        with failure_lock:
+            if failure in failures:
+                return
+            failures.add(failure)
+        detail = f' RPC_ERRORS={rpc_errors}' if rpc_errors else ''
+        print(f'RPC proxy {host}: methods={methods} HTTP={status} curl={curl_code}{detail}',
+              file=sys.stderr, flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -676,31 +687,36 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                     input=json.dumps(query).encode(), capture_output=True,
                 )
                 status = 502 if upstream.returncode else int(upstream.stdout[-3:])
+                methods = tuple(sorted({request['method'] for request in requests}))
                 if status != 200:
-                    failure = (tuple(sorted({request['method'] for request in requests})), status, upstream.returncode)
-                    with failure_lock:
-                        if failure not in failures:
-                            failures.add(failure)
-                            host = urllib.parse.urlsplit(source).hostname
-                            print(f'RPC proxy {host}: methods={failure[0]} HTTP={status} curl={upstream.returncode}',
-                                  file=sys.stderr, flush=True)
+                    note_failure(methods, status, upstream.returncode)
                 if upstream.returncode:
                     self.send_error(502)
                     return
                 payload = upstream.stdout[:-3]
-                if (record_state and status == 200 and not isinstance(query, list)
-                        and query['method'] in ('eth_call', 'eth_getBalance', 'eth_getCode', 'eth_getStorageAt')
-                        and isinstance(query['params'][-1], dict)
-                        and query['params'][-1].get('requireCanonical') is True
-                        and 'blockHash' in query['params'][-1]):
+                record_call = (record_state and status == 200 and not isinstance(query, list)
+                               and query['method'] in ('eth_call', 'eth_getBalance', 'eth_getCode', 'eth_getStorageAt')
+                               and isinstance(query['params'][-1], dict)
+                               and query['params'][-1].get('requireCanonical') is True
+                               and 'blockHash' in query['params'][-1])
+                reply = None
+                if status == 200 and (len(payload) <= 1 << 20 or record_call or 'eth_getProof' in methods):
                     try:
                         reply = json.loads(payload)
                     except ValueError:
-                        reply = None
-                    if (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == query['id']
-                            and 'error' not in reply and isinstance(reply.get('result'), str)
-                            and reply['result'].startswith('0x')):
-                        recorded.setdefault(keys[0], reply['result'])
+                        pass
+                    errors = set()
+                    for item in reply if isinstance(reply, list) else [reply]:
+                        error = item.get('error') if isinstance(item, dict) else None
+                        code = error.get('code') if isinstance(error, dict) else None
+                        if type(code) is int:
+                            errors.add(code)
+                    if errors:
+                        note_failure(methods, status, upstream.returncode, tuple(sorted(errors)))
+                if (record_call and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
+                        and reply.get('id') == query['id'] and 'error' not in reply
+                        and isinstance(reply.get('result'), str) and reply['result'].startswith('0x')):
+                    recorded.setdefault(keys[0], reply['result'])
             if replies is not None:
                 payload = json.dumps(replies if isinstance(query, list) else replies[0]).encode()
             self.send_response(status)
@@ -1312,7 +1328,7 @@ def lfj_window_swaps(endpoint, case, first):
 
 
 def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False, settled=False,
-                  lfj_v21_state_proof=False):
+                  lfj_v21_state_proof=False, proof_rpc=None):
     case = replace(CASES['avalanche'], new_pool=LFJ_POOL['id'])
     pools = [LFJ_POOL]
     if settled or os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1':
@@ -1360,6 +1376,8 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
             )
         if lfj_v21_state_proof:
             parser_cfg['chains'][0]['lfj_v21_state_proof'] = True
+            if proof_rpc:
+                parser_cfg['chains'][0]['proof_rpc_url'] = proxy(stack, proof_rpc, lambda: head)
         started = time.monotonic()
         owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
         wait(owner, parser + '/health/ready', token, lambda _: True, timeout=90)
@@ -1376,6 +1394,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
                       quote_reference_source_count=len(quote_sources), recorded_state_calls=len(recorded or {}))
         if lfj_v21_state_proof:
             report['lfj_v21_state_proof'] = True
+            report['dedicated_proof_rpc'] = bool(proof_rpc)
         if settled:
             report.update(startup_seconds=startup_seconds, successors=[])
             previous = quotes['exact_in'][0]['snapshotRef']
@@ -1566,6 +1585,7 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
     report = dict(snapshots=results, quote_sources=window.quote_sources, swap_witness=window.witness)
     if sushi_v2_state_proof:
         report['sushiswap_v2_state_proof'] = True
+        report['dedicated_proof_rpc'] = bool(proof_rpc)
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
@@ -1702,8 +1722,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             parser_cfg['chains'][0]['sushiswap_v2_journal'] = True
         if sushi_v2_state_proof:
             parser_cfg['chains'][0]['sushiswap_v2_state_proof'] = True
-            if proof_rpc:
-                parser_cfg['chains'][0]['proof_rpc_url'] = proxy(stack, proof_rpc, lambda: height)
+        if proof_rpc:
+            parser_cfg['chains'][0]['proof_rpc_url'] = proxy(stack, proof_rpc, lambda: height)
         if polygon_v3:
             parser_cfg['chains'][0]['uniswap_v3_journal'] = True
         if case.lfj_quote_inputs:
@@ -1877,6 +1897,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report = dict(initial=initial, admission=admitted, scope=scope, quote_options=options, **quotes,
                           quote_reference_source_count=len(reference_sources),
                           consecutive_blocks=case.quote_height - case.creation_height)
+            if lfj_v21_state_proof:
+                report['lfj_v21_state_proof'] = True
+                report['dedicated_proof_rpc'] = bool(proof_rpc)
             if restart_owner:
                 recovery = recover_scope(current)
                 current = recovery['scope']['snapshot_ref']
@@ -1911,6 +1934,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                           rejected_quotes=rejected_quotes, qualified=qualified)
             if sushi_v2_state_proof:
                 report['sushiswap_v2_state_proof'] = True
+                report['dedicated_proof_rpc'] = bool(proof_rpc)
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return
         forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
@@ -1934,6 +1958,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['slipstream_state_proof'] = True
         if sushi_v2_state_proof:
             report['sushiswap_v2_state_proof'] = True
+        if proof_rpc:
+            report['dedicated_proof_rpc'] = True
         if direct_static_reference is not None:
             report[static_quote_field] = check_static_pool_quotes(
                 router, token, case, forward['snapshotRef'], direct_static_reference,
@@ -2045,7 +2071,12 @@ if __name__ == '__main__':
         args.error('--slipstream-state-proof requires a Base Slipstream discovery scope')
     if opts.sushiswap_v2_state_proof and not opts.case.startswith('arbitrum-sushi-v2'):
         args.error('--sushiswap-v2-state-proof requires an Arbitrum SushiSwap V2 case')
-    proof_rpc = os.environ.get('XONE_ARBITRUM_STATE_PROOF_RPC', '').strip() if opts.sushiswap_v2_state_proof else None
+    proof_enabled = any((opts.uniswap_v2_state_proof, opts.pancake_v2_state_proof, opts.pancake_v3_state_proof,
+                         opts.op_stack_v2_state_proof, opts.lfj_v21_state_proof, opts.slipstream_state_proof,
+                         opts.sushiswap_v2_state_proof))
+    proof_rpc = os.environ.get('XONE_EVM_STATE_PROOF_RPC', '').strip() if proof_enabled else ''
+    if not proof_rpc and opts.sushiswap_v2_state_proof:
+        proof_rpc = os.environ.get('XONE_ARBITRUM_STATE_PROOF_RPC', '').strip()
     if opts.op_stack_v2_state_proof:
         candidate = CASES.get(opts.case)
         factory_version = {'evm:8453': 'aerodrome-v2', 'evm:10': 'velodrome-v2'}.get(candidate.chain) if candidate else None
@@ -2096,7 +2127,7 @@ if __name__ == '__main__':
         elif opts.case in lfj_cases:
             run_lfj_quote(Path(output), parser_binary, router_binary, opts.lfj_rpc_replay,
                           mixed=opts.case == 'avalanche-lfj-v3', settled=opts.case == 'avalanche-lfj-settled-window',
-                          lfj_v21_state_proof=opts.lfj_v21_state_proof)
+                          lfj_v21_state_proof=opts.lfj_v21_state_proof, proof_rpc=proof_rpc)
         else:
             run(Path(output), parser_binary, router_binary, case, restart_owner=opts.restart_owner,
                 quote_sources=quote_sources, uniswap_v2_state_proof=opts.uniswap_v2_state_proof,

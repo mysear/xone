@@ -260,13 +260,17 @@ func (f *v2ProofBank) adapter(t *testing.T, fault string) *Adapter {
 			json.Unmarshal(q.Params[0], &address)
 			json.Unmarshal(q.Params[1], &keys)
 			anchorErr := json.Unmarshal(q.Params[2], &anchor)
-			if fault == "number-only" {
+			if fault == "number-only" || fault == "number-only-missing-hash-state" {
 				if anchorErr == nil {
 					if hash, ok := anchor["blockHash"].(string); !ok || !receiptHex(hash, 32) || anchor["requireCanonical"] != true || len(anchor) != 2 {
 						t.Error("proof did not first request a canonical hash")
 					}
+					code, message := -32602, "expected block number"
+					if fault == "number-only-missing-hash-state" {
+						code, message = -32603, fmt.Sprintf("no state found for block number %d", f.bank.StateAnchor.Number)
+					}
 					json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID,
-						"error": map[string]any{"code": -32602, "message": "expected block number"}})
+						"error": map[string]any{"code": code, "message": message}})
 					return
 				}
 				if string(q.Params[2]) != fmt.Sprintf(`"0x%x"`, f.bank.StateAnchor.Number) {
@@ -560,8 +564,16 @@ func TestV2AccountProofBatchContinuesOnlyAfterProviderUnavailability(t *testing.
 }
 
 func TestNumberedAccountProofUsesOnlyTheCommittedTargetState(t *testing.T) {
-	for _, foreign := range []bool{false, true} {
-		t.Run(fmt.Sprintf("foreign-state=%t", foreign), func(t *testing.T) {
+	for _, test := range []struct {
+		selectorFault string
+		foreign       bool
+	}{
+		{"number-only", false},
+		{"number-only", true},
+		{"number-only-missing-hash-state", false},
+		{"number-only-missing-hash-state", true},
+	} {
+		t.Run(fmt.Sprintf("%s/foreign-state=%t", test.selectorFault, test.foreign), func(t *testing.T) {
 			body := newV2ProofBank(t, "")
 			a := body.adapter(t, "")
 			ctx := context.Background()
@@ -574,15 +586,15 @@ func TestNumberedAccountProofUsesOnlyTheCommittedTargetState(t *testing.T) {
 				t.Fatal(err)
 			}
 			fault := ""
-			if foreign {
+			if test.foreign {
 				fault = "committed-reserves"
 			}
 			state := newV2ProofBank(t, fault)
-			a.Client = rpc.New([]string{state.adapter(t, "number-only").Client.URLs[0], a.Client.URLs[0]}, 3*time.Second, 16<<20)
+			a.Client = rpc.New([]string{state.adapter(t, test.selectorFault).Client.URLs[0], a.Client.URLs[0]}, 3*time.Second, 16<<20)
 			batch := accountProofBatch{adapter: a, block: block, ctx: ctx}
 			pool := body.bank.Pool.PoolID
 			proof, err := batch.read(pool, []string{"0x8"})
-			if foreign {
+			if test.foreign {
 				if err == nil || state.proofReads.Load() != 2 || body.proofReads.Load() != 0 || batch.endpoint.url != "" {
 					t.Fatalf("incompatible state was accepted or retried on the backup: %v", err)
 				}

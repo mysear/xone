@@ -7241,6 +7241,12 @@ BNB Smart Chain 的普通 Pancake V3 池可启用 `pancake_v3_state_proof`。静
 
 Base Aerodrome V2 与 OP Mainnet Velodrome V2 的稳定池和波动池可启用 `op_stack_v2_state_proof`。从同块状态根核对官方 Factory、双向池注册、克隆和实现代码，读取储备、精度、曲线、锁状态和费率。原部署 Solidity 0.8.19 布局给出的池储备均在槽 20 和 21，Factory 的注册及自定义费率槽按部署选择。费率覆盖包含显式零费的 420 标记。动态目录用同块注册证明准入，连续窗口与固定块工厂发现保留独立合约报价对照。功能回归及主网双源验证随批执行。 [状态证明](chain-parser-go/internal/chain/evm/op_stack_v2_state.go) · [部署识别](chain-parser-go/internal/config/op_stack_v2_state_proof.go)
 
+OP Mainnet 以 `optimism-velodrome-stable-uniswap` 和 `--restart-owner` 完成状态证明模式的解析到报价联验。Tenderly 和 OP Mainnet 公共 RPC 独立对照固定块的原合约金额。覆盖稳定池和跨 DEX 双向 ExactIn、ExactOut、动态发现、重启以及后继块，验收报告 SHA-256 为 `2a4201bb3c62666d87a708cac2b1a15969894a3147b8c86963e8d35399de6ee6`。Base 首次发现用例在初始高度 `3647440` 无法取得可用证明，Base 官方 RPC 对区块哈希与高度均返回 `-32602` 和证明窗口超限。验收可用 `XONE_EVM_STATE_PROOF_RPC` 单独指定归档证明来源，保留原块、回执与独立合约报价对照。代理的诊断记录方法和 JSON-RPC 错误码。 [固定块验收](integration/tools/acceptance/r02_public_factory_process.py)
+
+Base 稳定池混合用例在初始高度 `63467851` 观察到 dRPC 对哈希请求返回 `-32603` 和 `no state found for block number 63467851`，同地址和存储键按高度请求返回了证明。账户证明入口对这条明确的缺状态响应，可在原预算内试用原区块高度。验证仍绑定原状态根，只有证明通过才复用高度参数。回归覆盖同高度正确状态、异根状态拒绝及后续请求复用。 [RPC 分类](chain-parser-go/internal/rpc/client.go) · [证明回归](chain-parser-go/internal/chain/evm/v2_complete_proof_test.go)
+
+以 dRPC 作为 Base 专用状态证明源，正常 Parser 通过初始基线和两池目标范围提交。推进到 `63467853` 时出现 `RPC_PROOF_WINDOW_UNAVAILABLE`，后续重新建立基线并记录历史缺口。公开 dRPC 可为所测地址返回 `63467852–63467854` 按高度查询的单槽证明。这些单槽响应与已通过的基线保留为阶段证据。完整连续窗口需要所有所需账户、存储和块证据同时可用。 [连续窗口](integration/tools/acceptance/r02_public_factory_process.py)
+
 ## Avalanche LFJ v2.1 报价状态证明（2026-12-03，开发中）
 
 Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态目录复用同块 Factory 注册证明和原部署身份，核对注册的 bin step、池地址和路由标记。两代经核对的 v2.1 池实现使用同一布局，报价直接读取经 Coreth 执行状态根证明的动态费参数、储备、协议费、三层 bin 索引、各 bin 储备与份额及预言机样本。池的实际代币余额由绑定字节码和存储的 `balanceOf` 核对，已核对的 Avalanche USDC 和 USDT 代理每块验证实现指针。固定结算窗口与工厂发现接入证明模式，功能、真实 RPC 预算及主网联验随批执行。 [状态读取](chain-parser-go/internal/chain/evm/lfj_native_state.go) · [代币证明](chain-parser-go/internal/chain/evm/avalanche_token_balance.go)
@@ -7278,6 +7284,8 @@ Uniswap V2、SushiSwap V2 与固定费率 Pancake V2 的金额界保留各条路
 同一分叉与汇合之间最多八条物理池互斥的标准 Uniswap V2 分支可重新分配。整数分配可在预算内穷举时直接求解。大额 ExactIn 分配输入，ExactOut 分配目标输出，使用分支储备曲线补充固定整数网格。分支试算全图共用 256 次预算，最终按原执行顺序重放完整 DAG，并保留比例计划参加比较。新版候选哈希同时用于报价和执行计划重算。两种报价的整数守恒、收益和哈希回归随批执行。 [共享 DAG 求解](dex-router/crates/optimizer/src/shared_v2/dag.rs) · [HTTP 回归](dex-router/crates/quote-api/tests/exact_out.rs)
 
 共用前缀和后缀的四种候选复用同一整数分配器。分支公用物理池时继续按原顺序执行比例方案。新分配须完整重放并改善最终金额才会取代可用的原方案。ExactOut 继续校验最大输入和精确交付。新版候选哈希在报价与执行绑定两侧一致。HTTP 回归覆盖前缀两种金额模式的小额穷举，独立原版 Router 重放脚本按候选分配生成前缀、后缀和 DAG 的链上交易。 [共享流程](dex-router/crates/optimizer/src/shared_v2.rs) · [原版合约重放](integration/tools/ci/ordered-v2-split-replay.cjs)
+
+上海执行环境下，原版 Router 与独立挖块的共用前缀、共用后缀和 DAG calldata 绑定测试各通过。REVM 重放共 8 份已挖交易，核对了实扣、实收、Gas 和有效单价。三种共享形态的两种金额模式通过报价、模拟、未签名构建与费用比较，另通过费用次数不足、过时估值和缺少执行器的场景。 [执行测试](dex-router/crates/execution-plan/tests/ordered_v2.rs) · [HTTP 验收](integration/tools/acceptance/ordered_split_http.py)
 
 ## 候选费用模拟暂不可用时继续报价（2026-12-03，开发中）
 

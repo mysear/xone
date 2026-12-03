@@ -819,7 +819,8 @@ func (r *nativeProofReader) proveExecutionAccount(anchor ExecutionStateAnchor, a
 	var err error
 	if !useNumber {
 		raw, err = r.call("eth_getProof", args)
-		useNumber = err != nil && err.Error() == "RPC_ERROR_-32602" && !errors.Is(err, rpc.ErrRecordingFailed)
+		useNumber = err != nil && !errors.Is(err, rpc.ErrRecordingFailed) &&
+			(err.Error() == "RPC_ERROR_-32602" || errors.Is(err, rpc.ErrProofBlockStateUnavailable))
 	}
 	if useNumber {
 		// The number is a transport selector only. Verification still uses the

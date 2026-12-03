@@ -694,9 +694,10 @@ elif __name__ == '__main__' and sys.argv[1:2] == ['--shared-suffix']:
     report = json.loads(bank.read_bytes())
     shared_flow_scenario(binary, bank, report, output)
     if 'orderedExecutor' in report['binding']:
-        for mode in ['budget', 'stale', 'missing-executor']:
+        modes = ('budget', 'stale', 'missing-executor')
+        for mode in modes:
             shared_flow_scenario(binary, bank, report, output / mode, mode)
-        (output / 'report.json').write_text(json.dumps(dict(passed=True, scenarios=10)) + '\n')
+        (output / 'report.json').write_text(json.dumps(dict(passed=True, scenarios=1 + len(modes))) + '\n')
 elif __name__ == '__main__' and sys.argv[1:2] in (['--shared-prefix'], ['--shared-dag']):
     binary, bank, output = map(lambda arg: Path(arg).resolve(), sys.argv[2:])
     report = json.loads(bank.read_bytes())

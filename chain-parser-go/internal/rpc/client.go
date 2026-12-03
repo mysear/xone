@@ -132,6 +132,11 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 			response.Error.Message == "distance to target block exceeds maximum proof window" {
 			return &CallError{Class: Unavailable, Code: "RPC_PROOF_WINDOW_UNAVAILABLE"}
 		}
+		if height, found := strings.CutPrefix(response.Error.Message, "no state found for block number "); method == "eth_getProof" && response.Error.Code == -32603 && found {
+			if number, parseErr := strconv.ParseUint(height, 10, 64); parseErr == nil && strconv.FormatUint(number, 10) == height {
+				return &CallError{Class: Unavailable, Code: ErrProofBlockStateUnavailable.Error(), Cause: ErrProofBlockStateUnavailable}
+			}
+		}
 		// Public dRPC and OnFinality gateways can report throttling in a
 		// successful HTTP response.
 		if response.Error.Code == 15 && response.Error.Message == "You reached Public endpoint rate limit, please upgrade to paid plan" ||
