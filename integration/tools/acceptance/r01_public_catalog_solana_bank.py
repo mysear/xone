@@ -595,6 +595,13 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                     and all(isinstance(route, dict) for route in routes), label)
             quality = estimate.get('quality')
             search = quality.get('candidateSearch') if isinstance(quality, dict) else None
+            allocation = quality.get('retainedAllocationScope') if isinstance(quality, dict) else None
+            if isinstance(allocation, dict):
+                max_splits = allocation.get('maxSplits')
+                path_count = allocation.get('pathCount')
+                require(type(max_splits) is int and type(path_count) is int
+                        and len(routes) <= max_splits <= path_count,
+                        'historical-router-replay-split-limit')
             constraints = request.get('constraints')
             requested_hops = constraints.get('maxHops') if isinstance(constraints, dict) else None
             max_hops = search.get('maxHops') if isinstance(search, dict) else requested_hops
