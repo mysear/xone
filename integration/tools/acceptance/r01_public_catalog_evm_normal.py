@@ -162,15 +162,22 @@ def slipstream_exact_out_reference(endpoint, row, case, getter_calls):
     check_block()
     require(call(quoter, '0xc45a0155') == '0x' + factory[2:].zfill(64),
             'NORMAL_SLIPSTREAM_QUOTER_FACTORY')
-    tokens = case['token_in'][2:].zfill(64) + case['token_out'][2:].zfill(64)
+    sell, buy = (case[key][2:].zfill(64) for key in ('token_in', 'token_out'))
+    tokens = sell + buy
     require(call(factory, f'0x28af8d0b{tokens}{spacing:064x}') == '0x' + pool[2:].zfill(64),
             'NORMAL_SLIPSTREAM_QUOTER_POOL')
     target = int(case['actual_net_recipient'])
-    response = call(quoter, f'0xfa6af908{tokens}{target:064x}{spacing:064x}{0:064x}')
-    require(isinstance(response, str) and re.fullmatch(r'0x[0-9a-f]{256}', response)
-            and int(response[:66], 16) > 0, 'NORMAL_SLIPSTREAM_QUOTER_AMOUNT')
+    def amount(selector, pair, value):
+        response = call(quoter, f'{selector}{pair}{value:064x}{spacing:064x}{0:064x}')
+        require(isinstance(response, str) and re.fullmatch(r'0x[0-9a-f]{256}', response)
+                and int(response[:66], 16) > 0, 'NORMAL_SLIPSTREAM_QUOTER_AMOUNT')
+        return int(response[:66], 16)
+
+    forward_input = amount('0xfa6af908', tokens, target)
+    reverse_output = amount('0x9e7defe6', buy + sell, target)
+    reverse_input = amount('0xfa6af908', buy + sell, reverse_output)
     check_block()
-    return str(int(response[:66], 16))
+    return tuple(map(str, (forward_input, reverse_output, reverse_input)))
 
 
 def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
@@ -201,6 +208,7 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
         require(row['id'] == 'base-aerodrome-slipstream' and not permit_getter_rejection,
                 'NORMAL_SLIPSTREAM_EXACT_OUT_SCOPE')
     quoter_input = None
+    quoter_reverse_input = None
     if slipstream_quoter_rpc_urls:
         require(check_slipstream_exact_out and len(set(slipstream_quoter_rpc_urls))
                 == len(slipstream_quoter_rpc_urls) == 2, 'NORMAL_SLIPSTREAM_QUOTER_SOURCES')
@@ -209,13 +217,17 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
         first, second = (slipstream_exact_out_reference(url, row, case, getter_calls)
                          for url in slipstream_quoter_rpc_urls)
         require(first == second, 'NORMAL_SLIPSTREAM_QUOTER_DISAGREEMENT')
-        quoter_input = first
+        quoter_input, quoter_reverse_output, quoter_reverse_input = first
+        require(reverse_expected_amount in (None, quoter_reverse_output),
+                'NORMAL_SLIPSTREAM_REVERSE_REFERENCE_DISAGREEMENT')
+        reverse_expected_amount = quoter_reverse_output
     result = normal_run(
         directory, output, timeout_seconds, parser_bin, router_bin,
         rpc_factory=lambda source, calls, refs: StageFixedRPC(source, calls, refs, directory, storage),
         freshness_ms=freshness, reverse_expected_amount=reverse_expected_amount,
         check_slipstream_exact_out=check_slipstream_exact_out,
         slipstream_quoter_input=quoter_input,
+        slipstream_reverse_quoter_input=quoter_reverse_input,
     )
     q = result.get('quote', {}).get('body', {})
     gross=q.get('grossBuyAmount');quoted=result['normal_parser_router_quote_observed'];delta=int(case['recipient_after'])-int(case['recipient_before']);exact=not permit_getter_rejection and quoted and int(gross)==delta==int(case['actual_net_recipient'])
