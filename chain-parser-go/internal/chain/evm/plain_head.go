@@ -14,6 +14,7 @@ import (
 func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvider string, original domain.BlockRef) (RawBlock, error) {
 	_, providers := a.Client.ProviderClients()
 	anchors := []domain.BlockRef{original}
+providers:
 	for _, provider := range providers {
 		if provider.Providers()[0].ID == originalProvider {
 			continue
@@ -49,12 +50,16 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 		}
 		for _, anchor := range anchors {
 			if ref.Number < anchor.Number {
-				return RawBlock{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
+				continue providers
 			}
 			confirmed := ref
 			if ref.Number > anchor.Number {
 				confirmed, err = peer.Header(ctx, fmt.Sprintf("0x%x", anchor.Number))
 				if err != nil {
+					switch rpc.Classify(err) {
+					case rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.InvalidResponse:
+						continue providers
+					}
 					return RawBlock{}, err
 				}
 			}
