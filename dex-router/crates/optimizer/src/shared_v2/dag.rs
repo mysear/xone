@@ -65,15 +65,24 @@ impl<'a> Graph<'a> {
                 });
             }
         }
-        // A graph consisting only of a common entrance or exit is already
-        // handled by the dedicated execution candidates.
-        if !merged
-            || !nodes
-                .iter()
-                .any(|(&token, node)| token != buy && node.incoming.len() > 1)
-            || !nodes
-                .iter()
-                .any(|(&token, node)| token != sell && node.outgoing.len() > 1)
+        if !merged {
+            return None;
+        }
+        let forks = nodes
+            .values()
+            .filter(|node| node.outgoing.len() > 1)
+            .count();
+        let joins = nodes
+            .values()
+            .filter(|node| node.incoming.len() > 1)
+            .count();
+        // A single split and merge touching an endpoint belongs to the
+        // dedicated prefix or suffix candidate. With multiple split or
+        // merge sites, some routes can bypass a shared segment entirely.
+        if forks == 0
+            || (forks == 1
+                && joins == 1
+                && (nodes.get(sell)?.outgoing.len() > 1 || nodes.get(buy)?.incoming.len() > 1))
         {
             return None;
         }
@@ -573,14 +582,36 @@ mod tests {
         (edges, tokens.iter().map(|token| (*token).into()).collect())
     }
 
-    fn admitted(first: &[&str], second: &[&str]) -> bool {
-        let paths = [path(first), path(second)];
+    fn admitted_paths(routes: &[&[&str]]) -> bool {
+        let paths = routes.iter().map(|tokens| path(tokens)).collect::<Vec<_>>();
         let paths = paths
             .iter()
             .map(|(edges, tokens)| (edges.as_slice(), tokens.as_slice()))
             .collect::<Vec<_>>();
         let amount: Amount = "100".parse().unwrap();
-        Graph::new(&paths, &[&amount, &amount]).is_some()
+        Graph::new(&paths, &vec![&amount; paths.len()]).is_some()
+    }
+
+    fn admitted(first: &[&str], second: &[&str]) -> bool {
+        admitted_paths(&[first, second])
+    }
+
+    #[test]
+    fn shared_dag_admits_partial_prefix_and_suffix_groups() {
+        let prefix = [
+            &["a", "b", "z"][..],
+            &["a", "b", "c", "z"],
+            &["a", "d", "z"],
+        ];
+        let suffix = [
+            &["a", "b", "z"][..],
+            &["a", "c", "b", "z"],
+            &["a", "d", "z"],
+        ];
+        assert!(!admitted_paths(&prefix[..2]));
+        assert!(!admitted_paths(&suffix[..2]));
+        assert!(admitted_paths(&prefix));
+        assert!(admitted_paths(&suffix));
     }
 
     #[test]
