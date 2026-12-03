@@ -889,14 +889,19 @@ fn search_candidates_inner(
                 .or_insert_with(|| "EXACT_OUT_PROTOCOL_UNSUPPORTED".into());
         }
     }
-    let probe = Amount((&output.0 / budget.split_parts).max(num_bigint::BigUint::one()));
+    let split_parts = if refinement.is_some_and(|(limits, _)| limits.max_splits <= 1) {
+        1
+    } else {
+        budget.split_parts
+    };
+    let probe = Amount((&output.0 / split_parts).max(num_bigint::BigUint::one()));
     let mut interior_targets = Vec::new();
     if &probe < output {
         interior_targets.push(probe.clone());
     }
     let mut previous = probe.clone();
-    for part in 2..budget.split_parts {
-        let target = Amount(&output.0 * part / budget.split_parts);
+    for part in 2..split_parts {
+        let target = Amount(&output.0 * part / split_parts);
         if target > previous && &target < output {
             previous = target.clone();
             interior_targets.push(target);
@@ -1239,7 +1244,7 @@ fn search_candidates_inner(
     );
     if candidates.len() > budget.max_candidates {
         exhausted = true;
-        if fallback.is_none() && budget.split_parts > 1 {
+        if fallback.is_none() && split_parts > 1 {
             crate::prioritize_split_capacity(
                 &mut candidates,
                 (

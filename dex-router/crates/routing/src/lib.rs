@@ -1304,9 +1304,14 @@ fn search_candidates_inner(
         has_full_path && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff)
     };
     let mut evaluations = 0;
+    let split_parts = if refinement.is_some_and(|limits| limits.max_splits <= 1) {
+        1
+    } else {
+        budget.split_parts
+    };
     let mut probes = vec![input.clone()];
-    for part in 1..budget.split_parts {
-        let amount = Amount::checked(&input.0 * part / budget.split_parts)?;
+    for part in 1..split_parts {
+        let amount = Amount::checked(&input.0 * part / split_parts)?;
         if amount != Amount::zero() && !probes.contains(&amount) {
             probes.push(amount);
         }
@@ -1668,7 +1673,7 @@ fn search_candidates_inner(
             .filter(|p| p.0.amount_in == *input)
             .max_by(|a, b| a.0.amount_out.cmp(&b.0.amount_out))
             .cloned();
-        if fallback.is_none() && budget.split_parts > 1 {
+        if fallback.is_none() && split_parts > 1 {
             prioritize_split_capacity(
                 &mut found,
                 (
