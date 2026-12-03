@@ -820,6 +820,12 @@ fn search_candidates(
     refine_until: Option<Instant>,
 ) -> Result<SearchResult> {
     let funds = execution.funds;
+    if graph.chain_key.starts_with("solana:") && input.0.bits() > 64 {
+        return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
+    }
+    if input.0.bits() > 256 {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
     if sell == buy || input == &Amount::zero() || !budget.valid() {
         return Err(err("INVALID_SEARCH"));
     }

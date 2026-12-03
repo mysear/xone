@@ -727,6 +727,14 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refinement: Option<(Instant, &Amount)>,
 ) -> Result<ExactOutSearchResult> {
+    let input_bits = refinement.map_or(0, |(_, max_input)| max_input.0.bits());
+    let amount_bits = output.0.bits().max(input_bits);
+    if graph.chain_key.starts_with("solana:") && amount_bits > 64 {
+        return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+    }
+    if amount_bits > 256 {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
     if sell == buy || output.0.is_zero() || !budget.valid() {
         return Err(err("EXACT_OUT_SEARCH_BUDGET"));
     }

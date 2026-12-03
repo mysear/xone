@@ -80,11 +80,10 @@ fn evaluate_allocation_context(
     max_input: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<ExactOutAllocation> {
-    if pools
+    let solana = pools
         .first()
-        .is_some_and(|p| p.chain_key.starts_with("solana:"))
-        && (output.0.bits() > 64 || max_input.0.bits() > 64)
-    {
+        .is_some_and(|p| p.chain_key.starts_with("solana:"));
+    if solana && (output.0.bits() > 64 || max_input.0.bits() > 64) {
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
     if proposals.is_empty()
@@ -139,6 +138,9 @@ fn evaluate_allocation_context(
         }
         targeted += &proposal.amount_out.0;
         delivered += &quote.amount_out.0;
+        if solana && delivered.bits() > 64 {
+            return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+        }
         if input.bits() > 256 || delivered.bits() > 256 || targeted.bits() > 256 {
             return Err(err("EXACT_OUT_UINT256_OVERFLOW"));
         }

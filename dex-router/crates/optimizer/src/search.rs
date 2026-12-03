@@ -731,6 +731,7 @@ fn optimize_inner<'a>(
         || limits.max_evaluations > 1_000_000
         || paths.len() > 256
         || input.0.is_zero()
+        || input.0.bits() > 256
     {
         return Err(err("INVALID_OPTIMIZER_BUDGET"));
     }
