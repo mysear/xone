@@ -1909,12 +1909,13 @@ impl PublicSource {
     async fn retention_floor(self, c: &HistoryClaim) -> Result<u64> {
         // Let the floor request overlap the anchor reads, but interpret its
         // result only after checking the source's chain and finalized head.
-        let (head, floor) = tokio::join!(
-            self.head_receipts(c),
-            self.call("getFirstAvailableBlock", json!([]))
-        );
-        let (_, head_parent) = head?;
-        let floor = floor?
+        let mut head = std::pin::pin!(self.head_receipts(c));
+        let mut floor = std::pin::pin!(self.call("getFirstAvailableBlock", json!([])));
+        let ((_, head_parent), floor) = tokio::select! {
+            result = &mut head => (result?, floor.await?),
+            result = &mut floor => (head.await?, result?),
+        };
+        let floor = floor
             .as_u64()
             .filter(|slot| c.from < *slot && *slot <= head_parent)
             .ok_or_else(|| err("HISTORY_RETENTION_UNKNOWN"))?;
@@ -2992,9 +2993,17 @@ impl HistoryRuntime {
                 )
                 .await
                 .map(HistoryRead::RetentionFloor)
-                .map_err(|error| match error.0.as_str() {
-                    "HISTORY_RESPONSE_BUDGET" | "HISTORY_SOURCE_DEADLINE" => error,
-                    _ => cause,
+                .map_err(|error| {
+                    if source_read_unavailable(&error)
+                        || matches!(
+                            error.0.as_str(),
+                            "HISTORY_RETENTION_UNKNOWN" | "HISTORY_FINALIZED_HEAD_UNKNOWN"
+                        )
+                    {
+                        cause
+                    } else {
+                        error
+                    }
                 })
             }
             Err(cause) => Err(cause),
