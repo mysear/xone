@@ -25,6 +25,9 @@ func (a *Adapter) readInfinityBin(ctx context.Context, p config.PoolConfig, anch
 	if v == nil || p.Protocol != "pancake-infinity-bin" || v.TokenPolicy != "standard" || v.ExpectedVaultCodeSHA256 != infinityBinVaultSHA256 || v.MaxBins == 0 || v.MaxBins > 1024 || v.MaxTreeWords == 0 || v.MaxTreeWords > 1024 {
 		return fail("INFINITY_BIN_CONFIG")
 	}
+	if len(anchor) != 2 || anchor["blockHash"] != block.Hash || anchor["requireCanonical"] != true || block.TimestampMS%1000 != 0 {
+		return fail("INFINITY_BIN_FIXED_BLOCK_BINDING")
+	}
 	identity := v.SnapshotIdentity()
 	if e := identity.ValidateIdentity(p.Token0, p.Token1); e != nil {
 		return domain.Pool{}, e
