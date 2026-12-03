@@ -271,6 +271,20 @@ impl Solver<'_, '_, '_> {
         self.execution.check(self.best.is_some())
     }
 
+    fn attained_bound(&self) -> Result<Option<Bound>> {
+        let Some(best) = &self.best else {
+            return Ok(None);
+        };
+        self.execution.attained_bound(
+            self.pools,
+            self.paths.iter().map(|path| path.edges.as_slice()),
+            Objective::ExactIn {
+                input: self.input,
+                selected_output: &best.gross_buy_amount,
+            },
+        )
+    }
+
     fn evaluate(&mut self, proposals: &[(usize, usize)]) -> Result<Option<Allocation>> {
         self.check_time()?;
         self.replay(proposals)
@@ -894,30 +908,33 @@ fn optimize_inner<'a>(
         }
         // All single routes already competed. For a large gross-only grid,
         // a matching off-grid bound also proves no enumerated split can win.
-        if !seed_limited
+        let can_prove = !seed_limited
             && solver.execution.refinement_until.is_some()
             && solver.scorer.is_none()
             && solver.cost.0.is_zero()
-            && count > limits.max_evaluations
-        {
-            if let Some(best) = &solver.best {
-                attained_amount_bound = solver.execution.attained_bound(
-                    pools,
-                    paths.iter().map(|path| path.edges.as_slice()),
-                    Objective::ExactIn {
-                        input,
-                        selected_output: &best.gross_buy_amount,
-                    },
-                )?;
-                if attained_amount_bound.is_some() {
-                    return Ok(());
-                }
+            && count > limits.max_evaluations;
+        if can_prove {
+            attained_amount_bound = solver.attained_bound()?;
+            if attained_amount_bound.is_some() {
+                return Ok(());
             }
         }
         if !seed_limited && solver.execution.refinement_until.is_some() {
             solver.evaluate_off_grid(splits)?;
             if solver.exhausted {
                 return Ok(());
+            }
+            if can_prove
+                && solver.best.as_ref().is_some_and(|best| {
+                    single_route_baseline
+                        .as_ref()
+                        .is_none_or(|baseline| best.gross_buy_amount > baseline.gross_buy_amount)
+                })
+            {
+                attained_amount_bound = solver.attained_bound()?;
+                if attained_amount_bound.is_some() {
+                    return Ok(());
+                }
             }
         }
         if solver.supports_independent_grid() {

@@ -177,7 +177,10 @@ impl AllocationExecution<'_> {
         objective: constant_product_bound::Objective<'_>,
     ) -> Result<Option<constant_product_bound::Bound>> {
         self.check(true)?;
-        let bound = constant_product_bound::evaluate(pools, paths, objective)?;
+        let Some(index) = constant_product_bound::PoolIndex::new(pools) else {
+            return Ok(None);
+        };
+        let bound = index.evaluate_while(paths, objective, || self.check(true).is_ok())?;
         self.check(true)?;
         Ok(bound.filter(constant_product_bound::Bound::is_tight))
     }

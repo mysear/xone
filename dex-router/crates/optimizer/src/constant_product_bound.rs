@@ -116,7 +116,7 @@ impl<'a> PoolIndex<'a> {
         paths: impl IntoIterator<Item = &'path [Edge]>,
         objective: Objective<'_>,
     ) -> Result<Option<Bound>> {
-        evaluate_index(&self.by_id, paths, objective, Coverage::Retained, None)
+        self.evaluate_while(paths, objective, || true)
     }
 
     pub fn evaluate_controlled<'path>(
@@ -125,12 +125,21 @@ impl<'a> PoolIndex<'a> {
         objective: Objective<'_>,
         control: &SearchControl<'_>,
     ) -> Result<Option<Bound>> {
+        self.evaluate_while(paths, objective, || !interrupted(control))
+    }
+
+    pub(super) fn evaluate_while<'path>(
+        &self,
+        paths: impl IntoIterator<Item = &'path [Edge]>,
+        objective: Objective<'_>,
+        can_continue: impl Fn() -> bool,
+    ) -> Result<Option<Bound>> {
         evaluate_index(
             &self.by_id,
             paths,
             objective,
             Coverage::Retained,
-            Some(control),
+            can_continue,
         )
     }
 
@@ -193,7 +202,7 @@ impl<'a> PoolIndex<'a> {
             scan.paths.iter().map(Vec::as_slice),
             objective,
             Coverage::Graph,
-            Some(&scan.control),
+            || !scan.interrupted(),
         )?;
         if scan.interrupted() {
             return Ok(Unavailable(Interrupted, usage));
@@ -457,9 +466,8 @@ fn evaluate_index<'a>(
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
     coverage: Coverage,
-    control: Option<&SearchControl<'_>>,
+    can_continue: impl Fn() -> bool,
 ) -> Result<Option<Bound>> {
-    let can_continue = || !control.is_some_and(interrupted);
     let mut candidate_paths = 0;
     let exact_out = matches!(&objective, Objective::ExactOut { .. });
     let Some(rates) = max_path_rate(
@@ -478,7 +486,7 @@ fn evaluate_index<'a>(
         effective_input_reserve,
         curves,
     } = rates;
-    if control.is_some_and(interrupted) {
+    if !can_continue() {
         return Ok(None);
     }
     let (kind, limit, gap) = match objective {
@@ -497,7 +505,7 @@ fn evaluate_index<'a>(
                 &curves,
                 (&output_rate, &input_rate),
                 &input.0,
-                can_continue,
+                &can_continue,
             ) {
                 limit = limit.min(tighter);
             }
@@ -528,7 +536,7 @@ fn evaluate_index<'a>(
                 (&output_rate, &input_rate),
                 &output.0,
                 &selected_input.0,
-                can_continue,
+                &can_continue,
             ) {
                 limit = limit.max(tighter);
             }
@@ -539,7 +547,7 @@ fn evaluate_index<'a>(
             ("REQUIRED_INPUT_LOWER_BOUND", limit, gap)
         }
     };
-    if control.is_some_and(interrupted) {
+    if !can_continue() {
         return Ok(None);
     }
     let strict_delivery = matches!(
