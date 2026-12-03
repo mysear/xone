@@ -213,7 +213,11 @@ def witness_page(page, endpoint, *, transaction_metadata=False):
         slot = entry['slot']
         full = receipts[slot, 'full']
         signatures = receipts[slot, 'signatures']
-        witness = read('getBlock', block_params(slot, 'full' if transaction_metadata else 'signatures'))
+        if transaction_metadata:
+            witness_record = read_witness_record(endpoint, 'getBlock', block_params(slot, 'full'))
+            witness = rpc_result(witness_record['response'])
+        else:
+            witness = read('getBlock', block_params(slot, 'signatures'))
         require(identity(full) == identity(signatures) == identity(witness)
                 == (entry['hash'], entry['parent_slot'], entry['parent_hash']),
                 'live-history-witness-block')
@@ -235,6 +239,7 @@ def witness_page(page, endpoint, *, transaction_metadata=False):
                         == rpc_transaction_projection_sha256(observed['transaction'], observed['meta'], observed.get('version')),
                         'live-history-witness-transaction-projection')
             result['transaction_metadata_verified'] = True
+            result['transaction_witness_response_sha256'] = witness_record['raw_response_sha256']
         evidence.append(result)
     following = None
     if successor is not None and successor != head['slot']:
