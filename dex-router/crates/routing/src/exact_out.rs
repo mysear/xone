@@ -787,22 +787,19 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refinement: Option<(Instant, &Amount)>,
 ) -> Result<ExactOutSearchResult> {
-    let remaining = xone_protocol_math::work_budget::traversal_usage()
-        .map_or(u64::MAX, |usage| usage.limit.saturating_sub(usage.consumed));
-    let (result, usage) =
-        xone_protocol_math::work_budget::with_traversal_phase(remaining / 2, || {
-            search_candidates_inner(
-                graph,
-                pools,
-                (sell, buy),
-                output,
-                budget,
-                execution,
-                refinement,
-            )
-        });
+    let (result, limit_hit) = crate::with_candidate_traversal_limit(|| {
+        search_candidates_inner(
+            graph,
+            pools,
+            (sell, buy),
+            output,
+            budget,
+            execution,
+            refinement,
+        )
+    });
     result.map(|mut result| {
-        result.traversal_limit_hit = usage.is_some_and(|usage| usage.exhausted);
+        result.traversal_limit_hit = limit_hit;
         result.budget_exhausted |= result.traversal_limit_hit;
         result
     })

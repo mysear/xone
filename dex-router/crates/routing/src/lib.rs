@@ -868,6 +868,17 @@ pub fn search_with_refinement_cutoff(
 
 pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_V1";
 
+fn with_candidate_traversal_limit<T>(search: impl FnOnce() -> T) -> (T, bool) {
+    use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase};
+
+    let Some(usage) = traversal_usage() else {
+        return (search(), false);
+    };
+    let remaining = usage.limit.saturating_sub(usage.consumed);
+    let (result, phase) = with_traversal_phase(remaining / 2, search);
+    (result, phase.is_some_and(|usage| usage.exhausted))
+}
+
 fn search_candidates(
     graph: &Graph,
     pools: &[Pool],
@@ -877,22 +888,19 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refine_until: Option<Instant>,
 ) -> Result<SearchResult> {
-    let remaining = xone_protocol_math::work_budget::traversal_usage()
-        .map_or(u64::MAX, |usage| usage.limit.saturating_sub(usage.consumed));
-    let (result, usage) =
-        xone_protocol_math::work_budget::with_traversal_phase(remaining / 2, || {
-            search_candidates_inner(
-                graph,
-                pools,
-                (sell, buy),
-                input,
-                budget,
-                execution,
-                refine_until,
-            )
-        });
+    let (result, limit_hit) = crate::with_candidate_traversal_limit(|| {
+        search_candidates_inner(
+            graph,
+            pools,
+            (sell, buy),
+            input,
+            budget,
+            execution,
+            refine_until,
+        )
+    });
     result.map(|mut result| {
-        result.traversal_limit_hit = usage.is_some_and(|usage| usage.exhausted);
+        result.traversal_limit_hit = limit_hit;
         result.budget_exhausted |= result.traversal_limit_hit;
         result
     })
