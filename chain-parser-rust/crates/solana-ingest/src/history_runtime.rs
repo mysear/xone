@@ -3052,6 +3052,8 @@ impl HistoryRuntime {
                     "xone_history_gap_range_count{{chain={chain:?}}} {}\n\
                      xone_history_lag_slots{{chain={chain:?}}} {}\n\
                      xone_history_unqueued_tail_slots{{chain={chain:?}}} {}\n\
+                     xone_history_backlog_slots{{chain={chain:?}}} {}\n\
+                     xone_history_unqueued_slots{{chain={chain:?}}} {}\n\
                      xone_history_queue_jobs{{chain={chain:?}}} {}\n\
                      xone_history_queue_job_limit{{chain={chain:?}}} {}\n\
                      xone_history_retained_bytes{{chain={chain:?}}} {}\n\
@@ -3059,6 +3061,8 @@ impl HistoryRuntime {
                     backlog.gap_count,
                     backlog.lag,
                     backlog.unqueued,
+                    backlog.backlog_slots,
+                    backlog.unqueued_slots,
                     backlog.jobs,
                     backlog.job_limit,
                     backlog.retained_bytes,

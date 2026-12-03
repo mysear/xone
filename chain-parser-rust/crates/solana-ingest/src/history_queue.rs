@@ -1198,6 +1198,8 @@ pub(crate) struct HistoryBacklog {
     pub(crate) gap_count: usize,
     pub(crate) lag: u64,
     pub(crate) unqueued: u64,
+    pub(crate) backlog_slots: u64,
+    pub(crate) unqueued_slots: u64,
 }
 impl HistoryQueue {
     pub fn open(db: Arc<Mutex<Store>>, registration: HistoryRegistration) -> Result<Self> {
@@ -1311,11 +1313,34 @@ impl HistoryQueue {
         let Some(state) = read(&db)?.filter(|state| !state.revoked) else {
             return Ok(None);
         };
-        let mut oldest = state.tail_from;
-        let mut gap_count = 0;
-        for next in state.jobs.values().filter_map(|job| job.next) {
-            oldest = oldest.min(next);
-            gap_count += 1;
+        let pending: Vec<_> = state.jobs.values().filter_map(|job| job.next.map(|next| (next, job.to))).collect();
+        let gap_count = pending.len();
+        let mut oldest = state.head.slot;
+        let mut backlog_slots = 0;
+        for (from, to) in merge_slot_ranges(pending) {
+            oldest = oldest.min(from);
+            backlog_slots += to - from + 1;
+        }
+        let mut unqueued_slots = 0;
+        if state.tail_from < state.head.slot {
+            let existing = merge_slot_ranges(
+                state.jobs.values().map(|job| (job.from, job.to))
+                    .chain(state.covered.iter().map(|range| (range.from, range.to)))
+                    .collect(),
+            );
+            let mut cursor = state.tail_from;
+            let start = existing.partition_point(|&(_, end)| end < cursor);
+            for &(from, to) in &existing[start..] {
+                if cursor < from {
+                    oldest = oldest.min(cursor);
+                    unqueued_slots += from - cursor;
+                }
+                cursor = to + 1;
+            }
+            if cursor < state.head.slot {
+                oldest = oldest.min(cursor);
+                unqueued_slots += state.head.slot - cursor;
+            }
         }
         Ok(Some(HistoryBacklog {
             jobs: state.jobs.len(),
@@ -1325,6 +1350,8 @@ impl HistoryQueue {
             gap_count,
             lag: state.head.slot.saturating_sub(oldest),
             unqueued: state.head.slot.saturating_sub(state.tail_from),
+            backlog_slots: backlog_slots + unqueued_slots,
+            unqueued_slots,
         }))
     }
 
