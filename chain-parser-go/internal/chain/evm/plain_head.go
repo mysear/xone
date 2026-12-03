@@ -13,65 +13,84 @@ import (
 
 func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvider string, original domain.BlockRef) (RawBlock, error) {
 	_, providers := a.Client.ProviderClients()
-	anchors := []domain.BlockRef{original}
-providers:
+	backups := providers[:0]
 	for _, provider := range providers {
-		if provider.Providers()[0].ID == originalProvider {
-			continue
+		if provider.Providers()[0].ID != originalProvider {
+			backups = append(backups, provider)
 		}
-		if err := provider.VerifyEVM(ctx, a.Chain.Key, a.Chain.Genesis); err != nil {
-			switch rpc.Classify(err) {
-			case rpc.IdentityMismatch, rpc.Transient, rpc.Unavailable, rpc.RateLimited:
-				continue
-			}
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	anchors := []domain.BlockRef{original}
+	for i, provider := range backups {
+		if err := ctx.Err(); err != nil {
 			return RawBlock{}, err
 		}
+		attempt, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(backups)-i))
 		peer := *a
 		peer.Client = provider
-		block, _, err := peer.plainBlock(ctx, tag, true)
-		if err != nil {
-			switch rpc.Classify(err) {
-			case rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.InvalidResponse:
-				continue
+		block, stale, err := peer.probePlainHead(rpc.WithTransportFailureScope(attempt, ctx), tag, anchors)
+		attemptErr := attempt.Err()
+		stop()
+		if ctx.Err() != nil {
+			return RawBlock{}, ctx.Err()
+		}
+		if err == nil && attemptErr == nil {
+			return block, nil
+		}
+		if errors.Is(err, bootstrap.ErrBaselineTooOld) {
+			if stale.Hash != "" {
+				anchors = append(anchors, stale)
 			}
-			return RawBlock{}, err
-		}
-		ref, err := blockReference(a.Chain.Key, block)
-		if err != nil {
-			return RawBlock{}, err
-		}
-		switch err = bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); err {
-		case bootstrap.ErrBaselineTooOld:
-			anchors = append(anchors, ref)
 			continue
-		case nil:
+		}
+		if err == nil {
+			err = attemptErr
+		}
+		switch rpc.Classify(err) {
+		case rpc.IdentityMismatch, rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.InvalidResponse:
+		case rpc.Deadline:
+			if !errors.Is(attemptErr, context.DeadlineExceeded) {
+				return RawBlock{}, err
+			}
 		default:
 			return RawBlock{}, err
 		}
-		for _, anchor := range anchors {
-			if ref.Number < anchor.Number {
-				continue providers
-			}
-			confirmed := ref
-			if ref.Number > anchor.Number {
-				confirmed, err = peer.Header(ctx, fmt.Sprintf("0x%x", anchor.Number))
-				if err != nil {
-					switch rpc.Classify(err) {
-					case rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.InvalidResponse:
-						continue providers
-					}
-					return RawBlock{}, err
-				}
-			}
-			if confirmed.Number != anchor.Number || confirmed.TimestampMS != anchor.TimestampMS ||
-				!rpc.SameEVMHash(confirmed.Hash, anchor.Hash) || !rpc.SameEVMHash(confirmed.ParentHash, anchor.ParentHash) {
-				return RawBlock{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
-			}
-		}
-		return block, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return RawBlock{}, err
 	}
 	return RawBlock{}, bootstrap.ErrBaselineTooOld
+}
+
+func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []domain.BlockRef) (RawBlock, domain.BlockRef, error) {
+	if err := a.Client.VerifyEVM(ctx, a.Chain.Key, a.Chain.Genesis); err != nil {
+		return RawBlock{}, domain.BlockRef{}, err
+	}
+	block, _, err := a.plainBlock(ctx, tag, true)
+	if err != nil {
+		return RawBlock{}, domain.BlockRef{}, err
+	}
+	ref, err := blockReference(a.Chain.Key, block)
+	if err != nil {
+		return RawBlock{}, domain.BlockRef{}, err
+	}
+	if err := bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); err != nil {
+		return RawBlock{}, ref, err
+	}
+	for _, anchor := range anchors {
+		if ref.Number < anchor.Number {
+			return RawBlock{}, domain.BlockRef{}, bootstrap.ErrBaselineTooOld
+		}
+		confirmed := ref
+		if ref.Number > anchor.Number {
+			confirmed, err = a.Header(ctx, fmt.Sprintf("0x%x", anchor.Number))
+			if err != nil {
+				return RawBlock{}, domain.BlockRef{}, err
+			}
+		}
+		if confirmed.Number != anchor.Number || confirmed.TimestampMS != anchor.TimestampMS ||
+			!rpc.SameEVMHash(confirmed.Hash, anchor.Hash) || !rpc.SameEVMHash(confirmed.ParentHash, anchor.ParentHash) {
+			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
+		}
+	}
+	return block, domain.BlockRef{}, nil
 }
