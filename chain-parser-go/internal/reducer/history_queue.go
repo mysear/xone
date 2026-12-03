@@ -90,7 +90,7 @@ type HistoryJob struct {
 }
 type HistoryClaim struct {
 	Height, From                                  uint64
-	Attempts                                      uint64
+	Attempts                                      *uint64 `json:"Attempts,omitempty"`
 	Epoch, Token, DatasetID, Revision, OwnerScope string
 }
 type HistoryQueueStatus struct {
@@ -697,7 +697,8 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 			// Older queues retained the preceding block's retry count.
 			j.Attempts = 0
 		}
-		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: j.Attempts, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
+		attempts := j.Attempts
+		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: &attempts, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
 		return c, q.save(ctx, d, b)
 	}
 	if switched || registered {

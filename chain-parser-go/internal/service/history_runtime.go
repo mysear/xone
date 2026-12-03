@@ -316,7 +316,11 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	retry := r.options.RetryMin
-	for n := uint64(0); n < claim.Attempts && retry < r.options.RetryMax; n++ {
+	var attempts uint64
+	if claim.Attempts != nil {
+		attempts = *claim.Attempts
+	}
+	for n := uint64(0); n < attempts && retry < r.options.RetryMax; n++ {
 		if retry > r.options.RetryMax/2 {
 			retry = r.options.RetryMax
 			break
