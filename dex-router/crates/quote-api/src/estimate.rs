@@ -239,7 +239,7 @@ fn calculate_inner(
                     input: &sell,
                     selected_output: &allocation.gross_buy_amount,
                 },
-                graph_search(candidates.budget_exhausted && !candidates.refinement_deadline_hit),
+                graph_search(candidates.budget_exhausted),
                 objective_bounds::AllocationBounds {
                     deadline_hit: result.refinement_deadline_hit,
                     attained: result.attained_amount_bound,
@@ -339,7 +339,7 @@ fn calculate_inner(
                     output: &buy,
                     selected_input: &allocation.required_input,
                 },
-                graph_search(candidates.budget_exhausted && !candidates.refinement_deadline_hit),
+                graph_search(candidates.budget_exhausted),
                 objective_bounds::AllocationBounds {
                     deadline_hit: result.refinement_deadline_hit,
                     attained: result.attained_amount_bound,

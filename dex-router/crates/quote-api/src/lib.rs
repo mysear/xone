@@ -723,7 +723,7 @@ impl Api {
                         search_budget,
                         &cancelled,
                         evidence_cutoff,
-                        candidates.budget_exhausted && !candidates.refinement_deadline_hit,
+                        candidates.budget_exhausted,
                     ),
                     objective_bounds::AllocationBounds {
                         deadline_hit: optimized.refinement_deadline_hit,
