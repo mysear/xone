@@ -119,7 +119,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 				continue
 			}
 			topic := strings.ToLower(log.Topics[0])
-			if !ingest.IsFactoryCreationTopic(topic) {
+			if topic != ingest.FactoryCreationTopic(s.Version) {
 				continue
 			}
 			tx, txErr := canonicalIndex(log.TxIndex)

@@ -373,6 +373,9 @@ func (d *FactoryDiscovery) Discover(ctx context.Context, b FactoryBlock) ([]Fact
 			}
 			return nil, ErrFactorySource
 		}
+		if d.options.FilterSources && log.Topics[0] != FactoryCreationTopic(source.Version) {
+			continue
+		}
 		if !checked[source.Address] {
 			if err := d.options.VerifySource(ctx, source, b.Anchor); err != nil {
 				return nil, err
