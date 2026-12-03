@@ -353,7 +353,12 @@ impl Solver<'_, '_, '_> {
         Ok(Some(allocation))
     }
 
-    fn evaluate_off_grid(&mut self, splits: usize) -> Result<()> {
+    fn evaluate_off_grid(
+        &mut self,
+        splits: usize,
+        evaluation_limit: usize,
+        truncated: &mut bool,
+    ) -> Result<()> {
         self.check_time()?;
         let candidates = off_grid_proposals(
             self.pools,
@@ -368,8 +373,8 @@ impl Solver<'_, '_, '_> {
         );
         self.check_time()?;
         for proposal in candidates {
-            if self.evaluations == self.limits.max_evaluations {
-                self.exhausted = true;
+            if self.evaluations == evaluation_limit {
+                *truncated = true;
                 break;
             }
             self.check_time()?;
@@ -901,6 +906,7 @@ fn optimize_inner<'a>(
     let single_route_baseline = solver.best.clone();
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
+    let mut off_grid_truncated = false;
     let mut completed = BTreeSet::new();
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -920,8 +926,14 @@ fn optimize_inner<'a>(
             }
         }
         if !seed_limited && solver.execution.refinement_until.is_some() {
-            solver.evaluate_off_grid(splits)?;
-            if solver.exhausted {
+            let off_grid_limit = if count <= limits.max_evaluations {
+                // Leave room for every unvisited grid plan when the grid fits.
+                limits.max_evaluations - count.saturating_sub(solver.evaluations)
+            } else {
+                limits.max_evaluations
+            };
+            solver.evaluate_off_grid(splits, off_grid_limit, &mut off_grid_truncated)?;
+            if off_grid_truncated && solver.evaluations == limits.max_evaluations {
                 return Ok(());
             }
             if can_prove
@@ -937,7 +949,7 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if solver.supports_independent_grid() {
+        if !off_grid_truncated && solver.supports_independent_grid() {
             used_independent_grid = true;
             if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());
@@ -958,7 +970,10 @@ fn optimize_inner<'a>(
     let (refinement_deadline_hit, traversal_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.best.is_some())?;
-    solver.exhausted |= seed_limited || refinement_deadline_hit || traversal_exhausted;
+    solver.exhausted |= seed_limited
+        || refinement_deadline_hit
+        || traversal_exhausted
+        || (off_grid_truncated && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"

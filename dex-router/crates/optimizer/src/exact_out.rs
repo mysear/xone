@@ -273,7 +273,11 @@ impl Solver<'_, '_, '_> {
             .filter(Bound::has_strict_delivery))
     }
 
-    fn evaluate_off_grid(&mut self) -> Result<()> {
+    fn evaluate_off_grid(
+        &mut self,
+        evaluation_limit: usize,
+        truncated: &mut bool,
+    ) -> Result<()> {
         self.check()?;
         let candidates = off_grid_proposals(
             self.pools,
@@ -285,8 +289,8 @@ impl Solver<'_, '_, '_> {
         );
         self.check()?;
         for candidate in candidates {
-            if self.evaluations == self.limits.max_evaluations {
-                self.exhausted = true;
+            if self.evaluations == evaluation_limit {
+                *truncated = true;
                 break;
             }
             let proposals = candidate
@@ -851,6 +855,7 @@ fn optimize_inner<'a>(
     let single_route_baseline = solver.best.clone();
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
+    let mut off_grid_truncated = false;
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -867,8 +872,14 @@ fn optimize_inner<'a>(
             }
         }
         if !seed_limited && solver.execution.refinement_until.is_some() {
-            solver.evaluate_off_grid()?;
-            if solver.exhausted {
+            let off_grid_limit = if count <= limits.max_evaluations {
+                // Leave room for every unvisited grid plan when the grid fits.
+                limits.max_evaluations - count.saturating_sub(solver.evaluations)
+            } else {
+                limits.max_evaluations
+            };
+            solver.evaluate_off_grid(off_grid_limit, &mut off_grid_truncated)?;
+            if off_grid_truncated && solver.evaluations == limits.max_evaluations {
                 return Ok(());
             }
             // Strict delivery fixes the gross-output tie. Every single route
@@ -888,7 +899,7 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if solver.supports_independent_grid() {
+        if !off_grid_truncated && solver.supports_independent_grid() {
             used_independent_grid = true;
             if solver.independent_grid(splits)? {
                 return Ok(());
@@ -910,7 +921,10 @@ fn optimize_inner<'a>(
     let (refinement_deadline_hit, traversal_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.best.is_some())?;
-    solver.exhausted |= seed_limited || refinement_deadline_hit || traversal_exhausted;
+    solver.exhausted |= seed_limited
+        || refinement_deadline_hit
+        || traversal_exhausted
+        || (off_grid_truncated && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
