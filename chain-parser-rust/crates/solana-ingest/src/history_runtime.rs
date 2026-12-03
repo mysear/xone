@@ -2864,8 +2864,8 @@ impl HistoryRuntime {
         &self,
         key: &str,
         queue: &HistoryQueue,
-        stop: &mut watch::Receiver<bool>,
-        changes: &mut watch::Receiver<u64>,
+        stop: &watch::Receiver<bool>,
+        changes: &watch::Receiver<u64>,
         turn: ReplayTurn<'_>,
     ) -> Result<bool> {
         let ReplayTurn {
@@ -2882,10 +2882,14 @@ impl HistoryRuntime {
         let parallel_pages = window.limit;
         // Reserve capacity before leasing ranges so contending chains do not
         // consume lease time waiting for their share of the process budget.
+        // Leave control changes pending on the turn's receivers. The caller
+        // can retry after an archive reclaim within this same turn.
+        let mut slot_stop = stop.clone();
+        let mut slot_changes = changes.clone();
         let _slots = tokio::select! {
             biased;
-            _ = stop.changed() => return Ok(false),
-            _ = changes.changed() => return Ok(false),
+            _ = slot_stop.changed() => return Ok(false),
+            _ = slot_changes.changed() => return Ok(false),
             slots = self.replay_page_slots.acquire_many(u32::from(parallel_pages)) => {
                 slots.map_err(|_| err("HISTORY_WORKER_JOIN"))?
             }
@@ -2908,8 +2912,6 @@ impl HistoryRuntime {
             .map(|source| source.fingerprint.as_str())
             .collect::<Vec<_>>();
         let mut unassigned = sources.clone();
-        let stop = &*stop;
-        let changes = &*changes;
         // Single-page turns leave their page for the next turn, where its
         // upload can overlap the next history read.
         let archive = archive.filter(|_| claims.len() > 1);
@@ -3094,7 +3096,7 @@ impl HistoryRuntime {
                 Ok(true)
             }
             Err(e) => {
-                let _ = self.settle(queue, &claim, false, &e.0).await;
+                self.settle(queue, &claim, false, &e.0).await?;
                 Err(e)
             }
         }
@@ -3234,8 +3236,8 @@ impl HistoryRuntime {
                             self.replay_pages(
                                 key,
                                 queue,
-                                &mut stop,
-                                &mut changes,
+                                &stop,
+                                &changes,
                                 ReplayTurn {
                                     window: &mut replay_window,
                                     meter,
