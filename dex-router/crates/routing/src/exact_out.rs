@@ -1076,6 +1076,9 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     if candidates.is_empty() {
         execution.check_budget()?;
+        if pool_limit_hit {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
     }
     candidates.sort_by(compare_input_rates);
     if candidates.len() > budget.max_candidates {

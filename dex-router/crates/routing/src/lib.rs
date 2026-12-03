@@ -1209,6 +1209,9 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     if found.is_empty() {
         execution.check_budget()?;
+        if pool_limit_hit {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
     }
     found.sort_by(|a, b| {
         compare_output_rates((&a.1, &a.2), (&b.1, &b.2)).then_with(|| a.0.tokens.cmp(&b.0.tokens))
