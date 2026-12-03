@@ -117,7 +117,9 @@ pub(super) fn evaluate<'a>(
         retained: allocation.attained,
         graph: None,
     };
-    if allocation.deadline_hit {
+    if allocation.deadline_hit
+        || xone_protocol_math::work_budget::traversal_usage().is_some_and(|usage| usage.exhausted)
+    {
         return Ok(bounds);
     }
     let Some(index) = PoolIndex::new(&view.pools) else {
