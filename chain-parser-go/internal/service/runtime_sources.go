@@ -641,7 +641,13 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 		}
 		for _, entry := range selection.Frozen.Entries {
 			p, ok := pools[entry.Config.ID]
-			if !ok || p.ChainKey != selection.Chain || p.Protocol != entry.Config.Protocol || p.Token0 != entry.Config.Token0 || p.Token1 != entry.Config.Token1 || p.AdapterVersion != entry.Pool.AdapterVersion || p.FeeNumerator != entry.Pool.FeeNumerator || p.FeeDenominator != entry.Pool.FeeDenominator {
+			if !ok || p.ChainKey != selection.Chain || p.Protocol != entry.Config.Protocol || p.Token0 != entry.Config.Token0 || p.Token1 != entry.Config.Token1 || p.AdapterVersion != entry.Pool.AdapterVersion || p.FeeDenominator != entry.Pool.FeeDenominator {
+				return ingest.ErrFactoryAdmission
+			}
+			// The stable adapter reads the factory fee at the target block.
+			// Reusing the admission block still requires its original fee.
+			allowsFeeRefresh := entry.Config.Stable != nil && ref.Block.Number > selection.Frozen.Anchor.Height
+			if p.FeeNumerator != entry.Pool.FeeNumerator && !allowsFeeRefresh {
 				return ingest.ErrFactoryAdmission
 			}
 			if err := p.Validate(); err != nil {
