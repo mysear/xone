@@ -475,11 +475,14 @@ def read_replay_json(command, stage, maximum, timeout_seconds=45):
 
 
 def read_bounded_json(path, maximum, label):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as source:
-        metadata = os.fstat(source.fileno())
-        require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= maximum, label + '-file')
-        raw = source.read(maximum + 1)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            metadata = os.fstat(source.fileno())
+            require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= maximum, label + '-file')
+            raw = source.read(maximum + 1)
+    except OSError as error:
+        raise VerificationError(label + '-file') from error
     require(len(raw) <= maximum, label + '-size')
     try:
         return json.loads(raw)
