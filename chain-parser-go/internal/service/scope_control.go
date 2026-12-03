@@ -51,12 +51,6 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 	}
 	defer finish()
 	r = r.WithContext(ctx)
-	merged := s.runtimeCatalogChain(*selected)
-	selected = &merged
-	catalog := map[string]bool{}
-	for _, p := range selected.Pools {
-		catalog[p.ID] = true
-	}
 	seen := map[string]bool{}
 	for _, id := range request.PoolIDs {
 		if seen[id] || id == "" {
@@ -64,10 +58,6 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seen[id] = true
-		if !catalog[id] {
-			fail(404, "POOL_NOT_IN_ADMITTED_CATALOG")
-			return
-		}
 	}
 	actor := s.chainLock(key)
 	if !actor.TryLock() {
@@ -85,6 +75,17 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 		fail(409, "POOL_SCOPE_GENERATION_CHANGED")
 		return
 	}
+	// Resolve dynamic admissions only after fencing the expected generation.
+	catalog := map[string]bool{}
+	for _, pool := range s.runtimeCatalogChain(*selected).Pools {
+		catalog[pool.ID] = true
+	}
+	for _, id := range request.PoolIDs {
+		if !catalog[id] {
+			fail(404, "POOL_NOT_IN_ADMITTED_CATALOG")
+			return
+		}
+	}
 	current, ready := store.Current()
 	previousRef := current.Reference
 	hadFreshScope := ready && bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil
@@ -98,7 +99,7 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 			missing = true
 		}
 	}
-	if missing || !ready || bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) != nil {
+	if missing || !hadFreshScope {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
 		defer cancel()
 		if err := s.reanchorScope(ctx, *selected, false, request.PoolIDs); err != nil {
@@ -138,7 +139,8 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	final, ok := store.Current()
-	if !ok || final.Reference != current.Reference {
+	owner := s.captureRuntimeOwner(*selected)
+	if !ok || final.Reference != current.Reference || !owner.Valid || owner.Ref != current.Reference {
 		fail(409, "POOL_SCOPE_GENERATION_CHANGED")
 		return
 	}
