@@ -85,6 +85,7 @@ type HistoryRuntime struct {
 	updateScope             func(context.Context, config.Chain, domain.SnapshotRef) error
 	recoverMu               sync.Mutex
 	recoveryCursor          string
+	recoveryPassFailed      bool
 	closeSource             func()
 	closeOnce               sync.Once
 	mu                      sync.Mutex
@@ -97,6 +98,7 @@ type HistoryRuntime struct {
 	closed, paused, started bool
 	lastWork, cooldown      time.Duration
 	lastError               string
+	rawRecoveryError        string
 }
 
 func NewHistoryRuntime(o HistoryRuntimeOptions) (*HistoryRuntime, error) {
@@ -216,9 +218,6 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	_, recoveryErr := r.RecoverRawPins(ctx, 16)
 	if recoveryErr != nil {
 		defer func() {
-			if err == nil {
-				r.setError("HISTORY_RAW_RECOVERY_RETRY")
-			}
 			err = errors.Join(err, recoveryErr)
 		}()
 	}
@@ -263,6 +262,9 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		}
 		r.mu.Unlock()
 	}
+	if e == nil {
+		r.setError("")
+	}
 	if e == nil && len(rawGroups) > 0 {
 		// The owner receipt is durable before archive pin cleanup. Publish its
 		// identity dependency even if cleanup has to resume on a later tick.
@@ -271,12 +273,11 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		}
 		e = r.releaseRawGroup(ctx, rawGroups[0].ID)
 		if e != nil {
-			r.setError("HISTORY_RAW_RELEASE_RETRY")
+			r.setRawRecoveryError("HISTORY_RAW_RELEASE_RETRY")
 			return true, e
 		}
 	}
 	if e == nil {
-		r.setError("")
 		return true, nil
 	}
 	code := "HISTORY_SOURCE_RETRY"
@@ -314,6 +315,12 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	return true, errors.Join(e, releaseErr)
 }
 func (r *HistoryRuntime) setError(code string) { r.mu.Lock(); r.lastError = code; r.mu.Unlock() }
+
+func (r *HistoryRuntime) setRawRecoveryError(code string) {
+	r.mu.Lock()
+	r.rawRecoveryError = code
+	r.mu.Unlock()
+}
 func (r *HistoryRuntime) Pause(paused bool) {
 	r.mu.Lock()
 	r.paused = paused
@@ -335,6 +342,9 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 	r.mu.Lock()
 	pending := r.scopePending
 	st := HistoryRuntimeStatus{Enabled: r.options.Config.Enabled, Paused: r.paused || r.options.Config.MaxShare == 0, Running: r.stepCancel != nil, Closed: r.closed, MaxShare: r.options.Config.MaxShare, LastWork: r.lastWork, Cooldown: r.cooldown, LastError: r.lastError}
+	if st.LastError == "" {
+		st.LastError = r.rawRecoveryError
+	}
 	r.mu.Unlock()
 	var e error
 	st.Queue, e = r.sink.Status(ctx)
@@ -363,7 +373,7 @@ func (r *HistoryRuntime) Close() {
 			_, e := r.RecoverRawPins(cleanup, 16)
 			cancel()
 			if e != nil {
-				r.setError("HISTORY_RAW_CLOSE_RECOVERY_RETRY")
+				r.setRawRecoveryError("HISTORY_RAW_CLOSE_RECOVERY_RETRY")
 			}
 		}
 		if r.closeSource != nil {
@@ -423,12 +433,24 @@ func (r *HistoryRuntime) releaseRawReceipt(ctx context.Context, proof reducer.Hi
 // facts+receipt transaction. Failed/uncommitted/orphan pins remain held. It also
 // reconciles unknown commit results after the owner Store has been reopened.
 // Each call scans at most limit receipts, and performs no source RPC calls.
-func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (bool, error) {
+func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (more bool, err error) {
 	if r.options.RawArchive == nil {
 		return false, nil
 	}
 	r.recoverMu.Lock()
 	defer r.recoverMu.Unlock()
+	defer func() {
+		if err != nil {
+			r.recoveryPassFailed = true
+			r.setRawRecoveryError("HISTORY_RAW_RECOVERY_RETRY")
+		}
+		if r.recoveryCursor == "" {
+			if !r.recoveryPassFailed {
+				r.setRawRecoveryError("")
+			}
+			r.recoveryPassFailed = false
+		}
+	}()
 	pending, next, e := r.options.Queue.RawReceiptPage(ctx, r.recoveryCursor, limit)
 	if e != nil {
 		return false, e
