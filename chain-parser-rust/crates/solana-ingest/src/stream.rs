@@ -315,6 +315,7 @@ pub struct StreamAssembler {
     skipped_bytes: usize,
     slots: BTreeMap<BankId, SlotBuffer>,
     tip: Option<BankAnchor>,
+    tip_block_height: Option<u64>,
     source: Option<SourceSession>,
     scope: BTreeSet<Pubkey>,
     next_sequence: u64,
@@ -338,6 +339,7 @@ impl StreamAssembler {
             skipped_bytes: 0,
             slots: BTreeMap::new(),
             tip: None,
+            tip_block_height: None,
             source: None,
             scope: BTreeSet::new(),
             next_sequence: 0,
@@ -377,6 +379,7 @@ impl StreamAssembler {
         self.base_bytes = base_bytes;
         self.usage.bytes = base_bytes;
         self.tip = Some(anchor);
+        self.tip_block_height = None;
         self.source = Some(source);
         self.scope = scope;
         self.next_sequence = next_sequence;
@@ -602,6 +605,7 @@ impl StreamAssembler {
         // Keep only the small last-known identity for gap reporting, not a large
         // spare-capacity anchor allocation after invalidation.
         self.tip = self.tip.clone();
+        self.tip_block_height = None;
         self.scope.clear();
         self.source = None;
         self.base_bytes = 0;
@@ -1121,6 +1125,11 @@ impl StreamAssembler {
         {
             return Err(err("STREAM_PARENT_MISMATCH"));
         }
+        if let (Some(parent_height), Some(height)) = (self.tip_block_height, metadata.block_height) {
+            if parent_height.checked_add(1) != Some(height) {
+                return Err(err("STREAM_BLOCK_HEIGHT_CONFLICT"));
+            }
+        }
         let transactions = metadata.executed_transaction_count;
         if transactions > self.limits.max_updates as u64 {
             return Err(err("STREAM_TRANSACTION_COUNT"));
@@ -1235,6 +1244,7 @@ impl StreamAssembler {
             bank: bank.clone(),
             blockhash,
         });
+        self.tip_block_height = block_height;
         self.committed = true;
         self.slots.retain(|id, _| id.slot > bank.slot);
         self.skipped = None;
