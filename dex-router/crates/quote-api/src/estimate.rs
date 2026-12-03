@@ -161,7 +161,7 @@ pub(super) fn calculate(
     if let Some(limit) = traversal_limit {
         let (result, usage) = xone_protocol_math::work_budget::with_traversal_budget(limit, run)?;
         let mut response = result?;
-        response["quality"]["traversalBudget"] = super::traversal_budget_report(usage);
+        super::publish_traversal_budget(&mut response["quality"], usage);
         Ok(response)
     } else {
         run()

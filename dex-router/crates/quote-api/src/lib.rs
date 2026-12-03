@@ -854,7 +854,7 @@ impl Api {
         .into();
         objective_bounds.publish(&mut response["quality"]);
         if let Some(usage) = traversal_usage {
-            response["quality"]["traversalBudget"] = traversal_budget_report(usage);
+            publish_traversal_budget(&mut response["quality"], usage);
         }
         if let Some(baseline) = single_route_baseline {
             response["quality"]["singleRouteBaseline"] = baseline;
@@ -2533,15 +2533,21 @@ fn allocation_search_error(
     error
 }
 
-fn traversal_budget_report(usage: xone_protocol_math::work_budget::TraversalUsage) -> Value {
-    json!({
+fn publish_traversal_budget(
+    quality: &mut Value,
+    usage: xone_protocol_math::work_budget::TraversalUsage,
+) {
+    if usage.exhausted {
+        quality["budgetExhausted"] = true.into();
+    }
+    quality["traversalBudget"] = json!({
         "version": 1,
         "maxTouchedTicks": usage.limit,
         "consumedSteps": usage.consumed,
         "budgetExhausted": usage.exhausted,
         "candidatePolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
         "counting": xone_protocol_math::work_budget::COUNTING_RULE,
-    })
+    });
 }
 
 async fn chain_status(

@@ -498,7 +498,7 @@ impl Api {
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
         if let Some(usage) = traversal_usage {
-            quality["traversalBudget"] = super::traversal_budget_report(usage);
+            super::publish_traversal_budget(&mut quality, usage);
         }
         if let Some(baseline) = optimized
             .single_route_baseline
