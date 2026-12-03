@@ -3,6 +3,7 @@ pub mod exact_out;
 mod shared_vault;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -447,9 +448,23 @@ fn evaluate_path_context(
     xone_domain::validate_pool_dependencies(pools.values())?;
     validate_exact_in_funds(has_managed_v2(pools), funds)?;
     let blocked = exact_in_unavailable(pools)?;
-    let (output, next_pools) = replay_exact_in(pools, &blocked, path, input, funds)?;
+    let (output, next_pools) =
+        replay_exact_in(Cow::Borrowed(pools), &blocked, path, input, funds)?;
     *pools = next_pools;
     Ok(output)
+}
+
+/// Replay against disposable allocation state. A failed leg drops that state.
+pub fn evaluate_path_owned(
+    pools: BTreeMap<String, Pool>,
+    path: &[Edge],
+    input: &Amount,
+    funds: Option<Funds<'_>>,
+) -> Result<(Amount, BTreeMap<String, Pool>)> {
+    xone_domain::validate_pool_dependencies(pools.values())?;
+    validate_exact_in_funds(has_managed_v2(&pools), funds)?;
+    let blocked = exact_in_unavailable(&pools)?;
+    replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds)
 }
 
 fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
@@ -478,7 +493,7 @@ impl<'a> ExactInSnapshot<'a> {
     }
 
     pub fn quote(&self, edges: &[Edge], input: &Amount) -> Result<Amount> {
-        replay_exact_in(self.pools, &self.blocked, edges, input, self.funds)
+        replay_exact_in(Cow::Borrowed(self.pools), &self.blocked, edges, input, self.funds)
             .map(|(amount, _)| amount)
     }
 }
@@ -511,7 +526,7 @@ fn exact_in_unavailable(pools: &BTreeMap<String, Pool>) -> Result<BTreeMap<Strin
 }
 
 fn replay_exact_in(
-    pools: &BTreeMap<String, Pool>,
+    pools: Cow<'_, BTreeMap<String, Pool>>,
     blocked: &BTreeMap<String, String>,
     path: &[Edge],
     input: &Amount,
@@ -629,7 +644,7 @@ fn replay_exact_in(
             }
         }
     }
-    let mut candidate = pools.clone();
+    let mut candidate = pools.into_owned();
     let out = evaluate_path_in_place(&mut candidate, path, input, funds)?;
     Ok((out, candidate))
 }
@@ -1021,7 +1036,7 @@ fn search_candidates_inner(
     validate_exact_in_funds(has_managed_v2(&base), funds)?;
     let blocked = xone_domain::unavailable_pool_reasons(base.values())?;
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
-        replay_exact_in(&base, &blocked, path, amount, funds).map(|(output, _)| output)
+        replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds).map(|(output, _)| output)
     };
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],

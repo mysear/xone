@@ -3,6 +3,7 @@ use crate::{Budget, Edge, Funds, Graph, SearchExecution};
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
 };
@@ -329,6 +330,27 @@ pub fn evaluate_path_context(
     Ok(quote)
 }
 
+/// Replay against disposable allocation state. A failed leg drops that state.
+pub fn evaluate_path_owned(
+    pools: BTreeMap<String, Pool>,
+    edges: &[Edge],
+    output: &Amount,
+    funds: Option<Funds<'_>>,
+) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+    let (chain, excluded) = {
+        let snapshot = ExactOutSnapshot::new(&pools, funds)?;
+        (snapshot.chain.map(str::to_owned), snapshot.excluded)
+    };
+    replay_exact_out(
+        Cow::Owned(pools),
+        chain.as_deref(),
+        &excluded,
+        edges,
+        output,
+        funds,
+    )
+}
+
 pub struct ExactOutSnapshot<'a> {
     pools: &'a BTreeMap<String, Pool>,
     chain: Option<&'a str>,
@@ -369,7 +391,7 @@ impl<'a> ExactOutSnapshot<'a> {
             return Err(err("EXACT_OUT_INVALID_PATH"));
         }
         replay_exact_out(
-            self.pools,
+            Cow::Borrowed(self.pools),
             self.chain,
             &self.excluded,
             edges,
@@ -384,7 +406,7 @@ impl<'a> ExactOutSnapshot<'a> {
 }
 
 fn replay_exact_out(
-    pools: &BTreeMap<String, Pool>,
+    pools: Cow<'_, BTreeMap<String, Pool>>,
     chain: Option<&str>,
     excluded: &BTreeMap<String, String>,
     edges: &[Edge],
@@ -657,7 +679,7 @@ fn replay_exact_out(
     while i > 0 {
         i -= 1;
         if i > 0 && edges[i - 1].orca_two_hop {
-            let pair = native_pair(pools, i - 1, &amounts[i + 1])?;
+            let pair = native_pair(&pools, i - 1, &amounts[i + 1])?;
             amounts[i] = Amount(pair.intermediate_gross.into());
             amounts[i - 1] = pair.first.consumed_in;
             i -= 1;
@@ -672,7 +694,10 @@ fn replay_exact_out(
             return Err(err("AMOUNT_OVERFLOW"));
         }
     }
-    let mut candidate = pools.clone();
+    let factory = factory
+        .ok_or_else(|| err("EXACT_OUT_FACTORY_REQUIRED"))?
+        .to_owned();
+    let mut candidate = pools.into_owned();
     let mut intermediate_surplus = BTreeMap::new();
     let mut native_second = None;
     for (i, edge) in edges.iter().enumerate() {
@@ -745,9 +770,7 @@ fn replay_exact_out(
         target_output: (amounts[edges.len()] != *output).then(|| output.clone()),
         amounts,
         intermediate_surplus,
-        factory: factory
-            .ok_or_else(|| err("EXACT_OUT_FACTORY_REQUIRED"))?
-            .to_owned(),
+        factory,
     };
     Ok((result, candidate))
 }
@@ -873,7 +896,7 @@ fn search_candidates_inner(
         crate::balanced_split_probes(&interior_targets, output).collect::<Vec<_>>();
     let chain = Some(graph.chain_key.as_str());
     let probe_path = |edges: &[Edge], amount: &Amount| {
-        replay_exact_out(&state, chain, &excluded, edges, amount, funds)
+        replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
             .ok()
             .map(|(quote, _)| quote)
     };

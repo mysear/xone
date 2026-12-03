@@ -19,7 +19,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    exact_out::{compare_input_rates, evaluate_path_context, ExactOutPathQuote, ExactOutSnapshot},
+    exact_out::{compare_input_rates, evaluate_path_owned, ExactOutPathQuote, ExactOutSnapshot},
     Edge, Funds,
 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,8 +123,9 @@ fn evaluate_allocation_context(
         if proposal.amount_out.0.is_zero() {
             return Err(err("EXACT_OUT_ZERO_OUTPUT"));
         }
-        let quote =
-            evaluate_path_context(&mut state, &proposal.edges, &proposal.amount_out, funds)?;
+        let (quote, next_state) =
+            evaluate_path_owned(state, &proposal.edges, &proposal.amount_out, funds)?;
+        state = next_state;
         let pair = (
             quote
                 .tokens

@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
-use xone_routing::{evaluate_path, evaluate_path_with_funds, Funds, PathQuote};
+use xone_routing::{evaluate_path_owned, Funds, PathQuote};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AllocatedRoute {
     pub path: PathQuote,
@@ -108,11 +108,9 @@ fn evaluate_allocation_context(
         if route.path.tokens.first() != Some(sell) || route.path.tokens.last() != Some(buy) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }
-        let result = if let Some(funds) = funds {
-            evaluate_path_with_funds(&mut state, &route.path.edges, &route.amount_in, funds)?
-        } else {
-            evaluate_path(&mut state, &route.path.edges, &route.amount_in)?
-        };
+        let (result, next_state) =
+            evaluate_path_owned(state, &route.path.edges, &route.amount_in, funds)?;
+        state = next_state;
         out += &result.0;
         total += &route.amount_in.0;
         if solana && (out.bits() > 64 || total.bits() > 64) {
