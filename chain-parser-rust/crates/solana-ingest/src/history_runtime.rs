@@ -2166,7 +2166,15 @@ where
         let mut result = Ok(false);
         while let Some(page) = ready.recv().await {
             let settled = finish(page).await;
-            result = result.and_then(|saved| settled.map(|next| saved || next));
+            result = match (result, settled) {
+                (Ok(saved), Ok(next)) => Ok(saved || next),
+                (Err(previous), Err(next))
+                    if source_read_unavailable(&previous) && !source_read_unavailable(&next) =>
+                {
+                    Err(next)
+                }
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            };
         }
         result
     };
