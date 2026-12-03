@@ -318,10 +318,10 @@ impl Parser {
         }
         let pending = wal.len().saturating_sub(recovered.sequence);
         let mut replay_records = 0;
+        let mut projection_failed = false;
         // No old receipt is admitted as LIVE. Without durable parent/manifest
         // continuity, even a complete raw replay cannot restore online authority.
         if pending <= cfg.max_replay_records as u64 {
-            let mut projection_failed = false;
             wal.replay_from(&recovered, |record| {
                 replay_records += 1;
                 projection_failed |= project_yellowstone(&record, limits).is_err();
@@ -344,17 +344,27 @@ impl Parser {
             "wal-{generation:016x}-{nonce:032x}-{:x}",
             std::process::id()
         );
-        let last = self.stores[&chain.key]
-            .lock()
-            .map_err(|_| err("STATE_LOCK_POISONED"))?
-            .previous();
-        let from = if try_replay && pending <= cfg.max_replay_records as u64 {
-            last.as_ref()
-                .filter(|r| {
-                    now_ms().saturating_sub(r.block.timestamp_ms)
-                        <= self.config.config.startup.max_baseline_age_ms
-                })
-                .and_then(|r| r.block.number_or_slot.checked_add(1))
+        let from = if try_replay && !projection_failed && pending <= cfg.max_replay_records as u64 {
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            let last = store.previous().filter(|r| {
+                now_ms().saturating_sub(r.block.timestamp_ms)
+                    <= self.config.config.startup.max_baseline_age_ms
+            });
+            if let Some(last) = last {
+                let proof = store.recover_committed_wal()?;
+                if proof.source_id == cfg.source_id
+                    && proof.bank.slot == last.block.number_or_slot
+                    && proof.blockhash == last.block.hash
+                {
+                    proof.bank.slot.checked_add(1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
