@@ -724,6 +724,19 @@ fn save(db: &mut Store, s: &State, limits: &HistoryLimits) -> Result<()> {
     batch.put(KEY, encode(s, limits)?);
     write(db, batch)
 }
+fn save_claim_state(
+    db: &mut Store,
+    state: &State,
+    limits: &HistoryLimits,
+    claim: &HistoryClaim,
+) -> Result<()> {
+    let mut batch = WriteBatch::default();
+    batch.put(KEY, encode(state, limits)?);
+    if xone_observability::now_ms() >= claim.lease_until_ms {
+        return Err(err("HISTORY_STALE_CLAIM"));
+    }
+    write(db, batch)
+}
 fn merge_covered(ranges: &mut Vec<Gap>, from: u64, to: u64) {
     ranges.push(Gap {
         from,
@@ -1900,7 +1913,7 @@ impl HistoryQueue {
             .ok_or_else(|| err("HISTORY_LEASE"))?;
         let mut renewed = c.clone();
         renewed.lease_until_ms = job.lease_until_ms;
-        save(&mut db, &state, &self.registration.limits)?;
+        save_claim_state(&mut db, &state, &self.registration.limits, c)?;
         Ok(renewed)
     }
     pub fn retry(&self, c: &HistoryClaim, now: u64, reason: &str) -> Result<()> {
@@ -1952,7 +1965,7 @@ impl HistoryQueue {
             "UNKNOWN_OR_UNAVAILABLE"
         }
         .into();
-        save(&mut db, &s, &self.registration.limits)
+        save_claim_state(&mut db, &s, &self.registration.limits, c)
     }
 
     pub(crate) fn defer_retention(
@@ -2017,7 +2030,7 @@ impl HistoryQueue {
         j.phase = HistoryPhase::Pending;
         j.lease_until_ms = 0;
         j.claim_head = None;
-        save(&mut db, &s, &self.registration.limits)
+        save_claim_state(&mut db, &s, &self.registration.limits, c)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
         let prepared = self.prepare_page(c, page, now, HistoryPageOrigin::Caller)?;
