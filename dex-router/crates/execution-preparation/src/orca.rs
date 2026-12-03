@@ -393,7 +393,6 @@ fn swap_tick_arrays(
     state: &o::OrcaWhirlpoolState,
     zero: bool,
     tick: i32,
-    count: i64,
 ) -> Result<Vec<String>> {
     let span = i64::from(state.tick_spacing) * 88;
     let current = (i64::from(tick)
@@ -405,7 +404,7 @@ fn swap_tick_arrays(
     .div_euclid(span)
         * span;
     let mut arrays = Vec::new();
-    for i in 0..count {
+    for i in 0..3 {
         let start = current + if zero { -i * span } else { i * span };
         if let Some(a) = state
             .tick_arrays
@@ -443,7 +442,7 @@ pub(super) fn swap_instruction(
     } else {
         (addresses.destination_program, addresses.source_program)
     };
-    let arrays = swap_tick_arrays(state, s.zero, tick, 3)?;
+    let arrays = swap_tick_arrays(state, s.zero, tick)?;
     let discriminator = if token2022 {
         &b"global:swap_v2"[..]
     } else {
@@ -527,8 +526,8 @@ pub(super) fn two_hop_instruction(
     {
         return Err(bad());
     }
-    let arrays_one = swap_tick_arrays(one_state, one.zero, tick_one, 6)?;
-    let arrays_two = swap_tick_arrays(two_state, two.zero, tick_two, 6)?;
+    let arrays_one = swap_tick_arrays(one_state, one.zero, tick_one)?;
+    let arrays_two = swap_tick_arrays(two_state, two.zero, tick_two)?;
     let mut metas = vec![
         meta(&one.pool.pool_id, false, true),
         meta(&two.pool.pool_id, false, true),
@@ -547,9 +546,9 @@ pub(super) fn two_hop_instruction(
         meta(&one.context.caller, true, false),
     ];
     metas.extend(
-        arrays_one[..3]
+        arrays_one
             .iter()
-            .chain(&arrays_two[..3])
+            .chain(&arrays_two)
             .map(|key| meta(key, false, true)),
     );
     metas.extend([
@@ -567,22 +566,9 @@ pub(super) fn two_hop_instruction(
     data.extend(limit.to_le_bytes());
     data.extend([u8::from(!one.exact), u8::from(one.zero), u8::from(two.zero)]);
     data.extend([0; 32]); // Use the original program's default price bounds.
-    let supplemental = [(7, &arrays_one[3..]), (8, &arrays_two[3..])];
-    let count = supplemental
-        .iter()
-        .filter(|(_, arrays)| !arrays.is_empty())
-        .count() as u32;
-    data.push(u8::from(count > 0));
-    if count > 0 {
-        data.extend(count.to_le_bytes());
-        for (kind, arrays) in supplemental
-            .into_iter()
-            .filter(|(_, arrays)| !arrays.is_empty())
-        {
-            data.extend([kind, arrays.len() as u8]);
-            metas.extend(arrays.iter().map(|key| meta(key, false, true)));
-        }
-    }
+    // The pinned builder selects at most three directional arrays per leg.
+    // The selected accounts, including sparse PDAs, fill the explicit slots.
+    data.push(0);
     Ok(Instruction {
         program_id: o::PROGRAM_ID.into(),
         accounts: metas,
