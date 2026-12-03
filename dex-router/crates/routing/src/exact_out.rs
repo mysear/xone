@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V5";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V6";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1014,6 +1014,14 @@ fn search_candidates_inner(
                         }
                         evaluations += 1;
                         if let Some(partial) = probe_path(&next_edges, target) {
+                            if from == sell
+                                && refinement
+                                    .is_some_and(|(_, max_input)| &partial.amount_in > max_input)
+                            {
+                                // A valid quote can still exceed the order's funding cap.
+                                // Keep looking for a smaller executable allocation.
+                                continue;
+                            }
                             if !full_is_usable
                                 || proposed.as_ref().is_none_or(|best| {
                                     compare_input_rates(&partial, best).is_lt()
