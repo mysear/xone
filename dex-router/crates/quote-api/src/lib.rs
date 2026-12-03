@@ -1573,16 +1573,18 @@ impl Api {
                     .await?,
                 )
                 .map_err(|_| err("JOURNAL_SCHEMA"))?;
-                let _fence =
+                let fence =
                     self.fence_journal_batch(chain, records.iter().map(|record| record.kind.as_str()));
+                if records.iter().any(|record| record.reference.block.chain_key != chain) {
+                    self.replica.suspend(chain);
+                    return Err(err("STATE_SOURCE_WRONG_CHAIN"));
+                }
                 let target = snapshot.reference.journal_seq;
                 let mut checkpoint = Some(snapshot);
                 for record in records {
-                    if record.reference.block.chain_key != chain {
-                        return Err(err("STATE_SOURCE_WRONG_CHAIN"));
-                    }
                     if let Some(expected) = &checkpoint {
                         if record.reference.journal_seq > target {
+                            self.replica.suspend(chain);
                             return Err(err("JOURNAL_INCOMPLETE_TAIL"));
                         }
                         if record.reference.journal_seq == target
@@ -1600,7 +1602,7 @@ impl Api {
                         // A complete owner checkpoint can recover a local-only
                         // suspension. Replica still rejects checkpoints while
                         // a canonical reorg barrier is pending.
-                        if e.0 == "REANCHOR_REQUIRED" {
+                        if e.0 == "REANCHOR_REQUIRED" && fence.is_none() {
                             if let Some(snapshot) = checkpoint {
                                 return self.replica.restore_owner_checkpoint(snapshot);
                             }
@@ -1614,6 +1616,9 @@ impl Api {
                     }
                 }
                 if checkpoint.is_some() {
+                    if fence.is_some() {
+                        self.replica.suspend(chain);
+                    }
                     return Err(err("JOURNAL_INCOMPLETE_TAIL"));
                 }
                 Ok(())
