@@ -878,9 +878,14 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
     );
     let mut unclaimed_by_start = BTreeMap::new();
     let mut unclaimed_by_end = BTreeMap::new();
-    for job in s.jobs.values().filter(|job| job.unclaimed()) {
-        unclaimed_by_start.insert(job.from, job.id.clone());
-        unclaimed_by_end.insert(job.to, job.id.clone());
+    let mut completed_by_start = BTreeMap::new();
+    for job in s.jobs.values() {
+        if job.unclaimed() {
+            unclaimed_by_start.insert(job.from, job.id.clone());
+            unclaimed_by_end.insert(job.to, job.id.clone());
+        } else if job.phase == HistoryPhase::Complete {
+            completed_by_start.insert(job.from, job.id.clone());
+        }
     }
     for (from, to) in merge_slot_ranges(ranges) {
         let mut todo = Vec::new();
@@ -913,13 +918,7 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
             let to = after.map_or(to, |job| job.to);
             let neighbors = [before, after].map(|job| job.map(|job| job.id.clone()));
             while neighbors.iter().all(Option::is_none) && s.jobs.len() >= limits.max_jobs {
-                let Some(id) = s
-                    .jobs
-                    .values()
-                    .filter(|j| j.phase == HistoryPhase::Complete)
-                    .min_by_key(|j| j.from)
-                    .map(|j| j.id.clone())
-                else {
+                let Some((_, id)) = completed_by_start.pop_first() else {
                     // Earlier ranges in this ordered pass are already
                     // represented by a queued job or durable coverage.
                     s.tail_from = from;
