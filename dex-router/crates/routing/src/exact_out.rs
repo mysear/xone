@@ -1087,7 +1087,12 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     if candidates.is_empty() {
         execution.check_budget()?;
-        if pool_limit_hit {
+        if exhausted
+            || pool_limit_hit
+            || intermediate_budget_hit
+            || dropped_labels > 0
+            || refinement_deadline_hit
+        {
             return Err(err("BUDGET_EXHAUSTED"));
         }
     }
