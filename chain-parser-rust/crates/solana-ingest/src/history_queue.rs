@@ -1950,12 +1950,9 @@ impl HistoryQueue {
             }
         }
         // Give the earliest gap one retry without fresh sibling reads. A
-        // second failure returns to ordinary scheduling and backoff.
-        let deadline_retry = if maximum > 1 {
-            s.oldest_deadline_retry()
-        } else {
-            None
-        };
+        // second failure returns to ordinary scheduling and backoff. Apply
+        // the same ordering if the scheduler could reserve only one permit.
+        let deadline_retry = s.oldest_deadline_retry();
         let next = match deadline_retry {
             Some(job) if job.due_ms <= now => Some(job.id.clone()),
             Some(_) => None,
@@ -2577,6 +2574,7 @@ mod state_tests {
         queue.retry(&first, now, "HISTORY_SOURCE_DEADLINE").unwrap();
 
         let due = now + 2 * limits.retry_min_ms;
+        assert!(queue.claim(due - 1).unwrap().is_none());
         assert!(queue.claim_pages(due - 1, 4).unwrap().is_empty());
         let retry = queue.claim_pages(due, 4).unwrap();
         assert_eq!(retry.len(), 1);
