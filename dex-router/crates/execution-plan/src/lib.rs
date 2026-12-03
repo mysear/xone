@@ -7,6 +7,7 @@ pub mod solana_wsol;
 pub mod v4_single;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use xone_domain::{err, hash, Amount, Result, SnapshotRef};
 use xone_optimizer::Allocation;
 
@@ -90,8 +91,29 @@ pub fn build(
         }
     }
     for route in &allocation.routes {
-        xone_routing::validate_orca_two_hop_edges(&route.path.edges)?;
-        if !solana && route.path.edges.iter().any(|edge| edge.orca_two_hop) {
+        let path = &route.path;
+        xone_routing::validate_orca_two_hop_edges(&path.edges)?;
+        if solana {
+            let mut pools = BTreeSet::new();
+            let mut tokens = BTreeSet::new();
+            if path.edges.is_empty()
+                || path.tokens.len() != path.edges.len() + 1
+                || path.tokens.first() != Some(&context.sell_token)
+                || path.tokens.last() != Some(&context.buy_token)
+                || !path.tokens.iter().all(|token| tokens.insert(token))
+                || !path
+                    .edges
+                    .iter()
+                    .zip(path.tokens.windows(2))
+                    .all(|(edge, pair)| {
+                        pools.insert(&edge.pool_id)
+                            && edge.to == pair[1]
+                            && edge.from_token.as_ref().is_none_or(|from| from == &pair[0])
+                    })
+            {
+                return Err(err("EXACT_IN_INVALID_ALLOCATION_PATH"));
+            }
+        } else if path.edges.iter().any(|edge| edge.orca_two_hop) {
             return Err(err("ORCA_TWO_HOP_PATH"));
         }
     }
