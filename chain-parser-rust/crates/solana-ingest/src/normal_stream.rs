@@ -393,7 +393,7 @@ impl Parser {
             let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
             let mut intermediate_manifests = Vec::<crate::owner_scope::NativeManifestRef>::new();
             let mut published_in_session = false;
-            let mut archived_catalog = false;
+            let mut archived_catalog_bytes = None;
             let mut replay_sufficient = false;
             let mut replay_parent = None;
             let mut finalized_block_deadline = None;
@@ -695,10 +695,14 @@ impl Parser {
                             return Err(err("STREAM_HISTORY_GAP_LIMIT"));
                         }
                     }
-                    if !archived_catalog {
-                        crate::wal_segments::persist_catalog(&path, &catalog, &identity)?;
-                        archived_catalog = true;
-                    }
+                    let catalog_bytes = match archived_catalog_bytes {
+                        Some(bytes) => bytes,
+                        None => {
+                            let bytes = crate::wal_segments::persist_catalog(&path, &catalog, &identity)?;
+                            archived_catalog_bytes = Some(bytes);
+                            bytes
+                        }
+                    };
                     let mut material=material;material.source=snapshot.source.clone();
                     self.commit_snapshot(&target,snapshot.clone(),false,Some(material.clone())).await?;
                     self.certified.lock().map_err(|_|err("SCOPE_CACHE_LOCK"))?.insert(chain.key.clone(),material);
@@ -713,7 +717,7 @@ impl Parser {
                     let should_rotate = proofs.is_empty()
                         && (record.cursor.sequence >= cfg.max_wal_records as u64
                             || native_refs.len() >= cfg.max_stream_slots
-                            || native_bytes.saturating_add(retained_estimate).saturating_add(65536)
+                            || native_bytes.saturating_add(catalog_bytes).saturating_add(retained_estimate).saturating_add(65536)
                                 >= cfg.max_wal_bytes as u64 / 2);
                     self.stream_update(&chain.key, |s| {
                         // Set the gate under the same chain actor that protects

@@ -112,21 +112,30 @@ pub(crate) fn persist_catalog(
     active: &Path,
     catalog: &crate::bank_manifest::AdmittedCatalog,
     identity: &str,
-) -> Result<()> {
+) -> Result<u64> {
     let directory = active.join("NATIVE_CATALOGS");
     std::fs::create_dir_all(&directory).map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
     let data = serde_json::to_vec(catalog).map_err(|_| err("WAL_NATIVE_CATALOG_ENCODING"))?;
-    let temp = directory.join("catalog.tmp");
-    let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
-    file.write_all(&data)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
-    std::fs::rename(&temp, directory.join(format!("{identity}.json")))
-        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    let destination = directory.join(format!("{identity}.json"));
+    if destination.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        let saved: crate::bank_manifest::AdmittedCatalog =
+            crate::bank_manifest::read_bounded(&destination, data.len())?;
+        if saved.identity()? != identity {
+            return Err(err("WAL_NATIVE_CATALOG_DIGEST"));
+        }
+    } else {
+        let temp = directory.join("catalog.tmp");
+        let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+        file.write_all(&data)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+        std::fs::rename(&temp, destination).map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    }
     std::fs::File::open(&directory)
         .and_then(|file| file.sync_all())
         .and_then(|()| std::fs::File::open(active)?.sync_all())
-        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))
+        .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
+    size(&directory)
 }
 
 /// Caller supplies live references read from the SAME owner ledger after commit.
@@ -181,6 +190,9 @@ pub(crate) fn rotate(
     std::fs::create_dir_all(&root).map_err(|_| err("WAL_SEGMENT_WRITE"))?;
     let native_archive = active.join("NATIVE_MANIFESTS");
     std::fs::create_dir_all(&native_archive).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    let mut checked_catalogs = BTreeSet::new();
+    let max_read_bytes =
+        usize::try_from(max_bytes).map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?;
     for reference in native_refs {
         if Path::new(&reference.filename)
             .file_name()
@@ -192,10 +204,28 @@ pub(crate) fn rotate(
         let source = native_directory.join(&reference.filename);
         let manifest: crate::bank_manifest::BankManifest = crate::bank_manifest::read_bounded(
             &source,
-            usize::try_from(max_bytes).map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
+            max_read_bytes,
         )?;
         if xone_domain::hash(&manifest)? != reference.sha256 {
             return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
+        }
+        let identity = &reference.catalog_identity;
+        if !identity.is_empty() {
+            if !xone_domain::native_valuation::canonical_hex(identity, 32)
+                || &manifest.catalog_identity != identity
+            {
+                return Err(err("WAL_NATIVE_CATALOG_DIGEST"));
+            }
+            if checked_catalogs.insert(identity) {
+                let catalog: crate::bank_manifest::AdmittedCatalog =
+                    crate::bank_manifest::read_bounded(
+                        &active.join("NATIVE_CATALOGS").join(format!("{identity}.json")),
+                        max_read_bytes,
+                    )?;
+                if catalog.identity()? != *identity {
+                    return Err(err("WAL_NATIVE_CATALOG_DIGEST"));
+                }
+            }
         }
         let data =
             serde_json::to_vec(&manifest).map_err(|_| err("WAL_NATIVE_MANIFEST_ENCODING"))?;
