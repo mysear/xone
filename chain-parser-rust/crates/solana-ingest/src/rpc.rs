@@ -1441,6 +1441,14 @@ fn decode_bank_scope(
                     .iter()
                     .map(|k| {
                         let v = &values[k];
+                        let sparse_array = sparse.contains(k);
+                        // Keep the tombstone in the proven bank. Decode its
+                        // absent account semantics only for a sparse tick PDA.
+                        let v = if sparse_array && v["lamports"].as_u64() == Some(0) {
+                            &Value::Null
+                        } else {
+                            v
+                        };
                         Ok((
                             k.clone(),
                             if adaptive && k == &oracle {
@@ -1450,7 +1458,7 @@ fn decode_bank_scope(
                                     k,
                                     if k == &oracle { &oracle } else { "" },
                                     v,
-                                    sparse.contains(k),
+                                    sparse_array,
                                 )?
                             },
                         ))
