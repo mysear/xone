@@ -35,6 +35,12 @@ async fn rpc(State(case): State<Arc<Value>>, Json(call): Json<Value>) -> Json<Va
     let slot = &case["pool"]["orca_whirlpool"]["bank_slot"];
     let result = match call["method"].as_str().unwrap() {
         "getGenesisHash" => json!(GENESIS),
+        "getBlock" => {
+            assert_eq!(&params[0], slot);
+            json!({"blockhash":case["blockhash"],"previousBlockhash":GENESIS,
+                "parentSlot":slot.as_u64().unwrap() - 1,
+                "blockTime":case["pool"]["orca_whirlpool"]["bank_unix_timestamp"]})
+        }
         "getMultipleAccounts" => {
             let values: Vec<_> = params[0]
                 .as_array()
@@ -172,7 +178,7 @@ async fn orca_swap_v2_preparation_and_deployed_program_cpi() {
                     let expected_input = u64::try_from(&expected.consumed_in.0).unwrap();
                     let expected_output = u64::try_from(&expected.amount_out.0).unwrap();
                     let snapshot: SnapshotRef = serde_json::from_value(json!({
-                        "block":{"chain_key":pool.chain_key,"number_or_slot":slot,"hash":case["blockhash"],"parent_hash":case["blockhash"],"timestamp_ms":timestamp_ms},
+                        "block":{"chain_key":pool.chain_key,"number_or_slot":slot,"hash":case["blockhash"],"parent_hash":GENESIS,"timestamp_ms":timestamp_ms},
                         "scope_hash":"0".repeat(64),"adapter_set_hash":"0".repeat(64),"canonical_epoch":1,
                         "journal_seq":1,"schema_version":1,"online_generation":1,"writer_epoch":1,
                         "owner_service":"chain-parser-rust","owner_assignment_version":1

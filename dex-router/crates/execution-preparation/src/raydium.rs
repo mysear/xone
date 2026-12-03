@@ -30,26 +30,25 @@ fn bump(seeds: &[&[u8]], program: &str, address: &str) -> Result<u8> {
     }
     Err(bad())
 }
-pub(super) async fn resolve(
-    config: &SolanaRpcConfig,
+pub(super) struct LegAccounts {
+    pub addresses: classic_funding::Addresses,
+    pub observation: String,
+    pub ids: Vec<String>,
+}
+
+pub(super) fn leg_accounts(
     s: &SolanaQuote,
-    request: SolanaRequest,
-    capture: Capture,
-) -> Result<Value> {
-    let using_funding = request.create_destination_ata
-        || request.wrap_source_sol
-        || request.refund_wrapped_source
-        || request.unwrap_destination_sol;
+    request: &SolanaRequest,
+    using_funding: bool,
+) -> Result<LegAccounts> {
     let p = &s.pool;
     let state = p.raydium_cpmm.as_ref().ok_or_else(bad)?;
-    let (input, output, iv, ov) = if s.zero {
-        (&p.token0, &p.token1, &state.vault0, &state.vault1)
+    let (input, output) = if s.zero {
+        (&p.token0, &p.token1)
     } else {
-        (&p.token1, &p.token0, &state.vault1, &state.vault0)
+        (&p.token1, &p.token0)
     };
-    let addresses = classic_funding::Addresses::new(s, &request, input, output)?;
-    let source = addresses.source.clone();
-    let destination = addresses.destination.clone();
+    let addresses = classic_funding::Addresses::new(s, request, input, output)?;
     let pool_key = m::pubkey(&p.pool_id)?;
     let observation = m::pda(&[b"observation", &pool_key], r::PROGRAM_ID)?;
     let token_pd = m::pda(&[&m::pubkey(TOKEN)?], LOADER)?;
@@ -65,8 +64,8 @@ pub(super) async fn resolve(
         state.programdata.clone(),
         TOKEN.into(),
         token_pd,
-        source.clone(),
-        destination.clone(),
+        addresses.source.clone(),
+        addresses.destination.clone(),
         s.context.caller.clone(),
         s.context.recipient.clone(),
         r::CLOCK.into(),
@@ -82,51 +81,41 @@ pub(super) async fn resolve(
     }
     let mut unique = std::collections::BTreeSet::new();
     ids.retain(|id| unique.insert(id.clone()));
-    let rpc = Rpc {
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| bad())?,
-        url: config.url.clone(),
-        capture,
-        chain_key: s.context.chain_key.clone(),
-        genesis_hash: config.genesis_hash.clone(),
-    };
-    if rpc.call("getGenesisHash", json!([])).await?.as_str() != Some(config.genesis_hash.as_str()) {
-        return Err(err("PREPARATION_WRONG_CHAIN"));
-    }
-    let response=rpc.call("getMultipleAccounts",json!([ids,{"encoding":"base64","commitment":"finalized","minContextSlot":state.bank_slot}])).await?;
-    let slot = response["context"]["slot"].as_u64().ok_or_else(bad)?;
-    if slot < state.bank_slot {
-        return Err(err("PREPARATION_STALE_RPC"));
-    }
-    let values = response["value"]
-        .as_array()
-        .filter(|v| v.len() == ids.len())
-        .ok_or_else(bad)?;
-    let bank = ids
-        .iter()
-        .zip(values)
-        .map(|(key, v)| Ok((key.clone(), account(v)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(LegAccounts {
+        addresses,
+        observation,
+        ids,
+    })
+}
+
+pub(super) fn verify_leg_bank(
+    s: &SolanaQuote,
+    observation: &str,
+    bank: &BTreeMap<String, Option<Account>>,
+    slot: u64,
+    using_funding: bool,
+) -> Result<()> {
+    let p = &s.pool;
+    let state = p.raydium_cpmm.as_ref().ok_or_else(bad)?;
+    let pool_key = m::pubkey(&p.pool_id)?;
     code(
-        &bank,
+        bank,
         r::PROGRAM_ID,
         &state.program_code_sha256,
         slot,
         Some(state.deployed_slot),
     )?;
-    code(&bank, TOKEN, &state.token_program_code_sha256, slot, None)?;
+    code(bank, TOKEN, &state.token_program_code_sha256, slot, None)?;
     if using_funding {
-        code(&bank, ASSOCIATED, ASSOCIATED_CODE, slot, None)?;
-        let system = get(&bank, SYSTEM)?;
+        code(bank, ASSOCIATED, ASSOCIATED_CODE, slot, None)?;
+        let system = get(bank, SYSTEM)?;
         if !system.executable || system.owner != "NativeLoader1111111111111111111111111111111" {
             return Err(bad());
         }
     }
 
-    let raw = owned(&bank, &p.pool_id, r::PROGRAM_ID, 637)?;
-    let cfg = owned(&bank, &state.amm_config, r::PROGRAM_ID, 236)?;
+    let raw = owned(bank, &p.pool_id, r::PROGRAM_ID, 637)?;
+    let cfg = owned(bank, &state.amm_config, r::PROGRAM_ID, 236)?;
     if raw[..8] != [247, 237, 227, 245, 215, 195, 222, 70]
         || cfg[..8] != [218, 244, 33, 104, 203, 203, 43, 111]
         || raw[329] & !7 != 0
@@ -196,7 +185,7 @@ pub(super) async fn resolve(
         }
     }
     let clock = owned(
-        &bank,
+        bank,
         r::CLOCK,
         "Sysvar1111111111111111111111111111111111111",
         40,
@@ -208,7 +197,7 @@ pub(super) async fn resolve(
     {
         return Err(err("QUOTE_CLOCK_CHANGED"));
     }
-    let obs = owned(&bank, &observation, r::PROGRAM_ID, 4075)?;
+    let obs = owned(bank, observation, r::PROGRAM_ID, 4075)?;
     if obs[..8] != m::discriminator("ObservationState")
         || obs[8] > 1
         || m::u16_at(obs, 9) >= 100
@@ -233,7 +222,7 @@ pub(super) async fn resolve(
     .into_iter()
     .enumerate()
     {
-        let data = owned(&bank, mint, TOKEN, 82)?;
+        let data = owned(bank, mint, TOKEN, 82)?;
         if data[45] != 1
             || u32::from(data[44]) != decimals
             || m::key(raw, 232 + i * 32) != TOKEN
@@ -241,25 +230,22 @@ pub(super) async fn resolve(
                 &[b"pool_vault", &pool_key, &m::pubkey(mint)?],
                 r::PROGRAM_ID,
             )? != *vault
-            || token(get(&bank, vault)?, mint, &state.authority, TOKEN)? != balance
+            || token(get(bank, vault)?, mint, &state.authority, TOKEN)? != balance
         {
             return Err(err("QUOTE_STATE_CHANGED"));
         }
     }
-    let required = if s.exact { s.limit } else { s.amount };
-    let mut funding =
-        classic_funding::prepare(&rpc, &bank, s, &request, &addresses, required).await?;
-    funding.result["observedSlot"] = slot.into();
-    if !funding.result["blockers"]
-        .as_array()
-        .ok_or_else(bad)?
-        .is_empty()
-    {
-        return Ok(funding.result);
-    }
-    let recent_blockhash = rpc.latest_blockhash(slot).await?;
-    let blockhash = recent_blockhash.hash.as_str();
-    let last = recent_blockhash.last_valid_block_height;
+    Ok(())
+}
+
+pub(super) fn swap_instruction(s: &SolanaQuote, leg: &LegAccounts) -> Result<Instruction> {
+    let p = &s.pool;
+    let state = p.raydium_cpmm.as_ref().ok_or_else(bad)?;
+    let (input, output, iv, ov) = if s.zero {
+        (&p.token0, &p.token1, &state.vault0, &state.vault1)
+    } else {
+        (&p.token1, &p.token0, &state.vault1, &state.vault0)
+    };
     let instruction_name = if s.exact {
         "global:swap_base_output"
     } else {
@@ -279,22 +265,64 @@ pub(super) async fn resolve(
         meta(&state.authority, false, false),
         meta(&state.amm_config, false, false),
         meta(&p.pool_id, false, true),
-        meta(&source, false, true),
-        meta(&destination, false, true),
+        meta(&leg.addresses.source, false, true),
+        meta(&leg.addresses.destination, false, true),
         meta(iv, false, true),
         meta(ov, false, true),
         meta(TOKEN, false, false),
         meta(TOKEN, false, false),
         meta(input, false, false),
         meta(output, false, false),
-        meta(&observation, false, true),
+        meta(&leg.observation, false, true),
     ];
-    let mut instructions = std::mem::take(&mut funding.prefix);
-    instructions.push(Instruction {
+    Ok(Instruction {
         program_id: r::PROGRAM_ID.into(),
         accounts,
         data_base64: STANDARD.encode(data),
-    });
+    })
+}
+
+pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
+    let using_funding = request.create_destination_ata
+        || request.wrap_source_sol
+        || request.refund_wrapped_source
+        || request.unwrap_destination_sol;
+    let leg = leg_accounts(s, &request, using_funding)?;
+    let ids = &leg.ids;
+    let source = &leg.addresses.source;
+    let destination = &leg.addresses.destination;
+    let minimum_slot = s.pool.raydium_cpmm.as_ref().ok_or_else(bad)?.bank_slot;
+    let response = rpc.capture_accounts(ids, minimum_slot).await?;
+    let slot = response["context"]["slot"].as_u64().ok_or_else(bad)?;
+    if slot < minimum_slot {
+        return Err(err("PREPARATION_STALE_RPC"));
+    }
+    let values = response["value"]
+        .as_array()
+        .filter(|v| v.len() == ids.len())
+        .ok_or_else(bad)?;
+    let bank = ids
+        .iter()
+        .zip(values)
+        .map(|(key, v)| Ok((key.clone(), account(v)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    verify_leg_bank(s, &leg.observation, &bank, slot, using_funding)?;
+    let required = if s.exact { s.limit } else { s.amount };
+    let mut funding =
+        classic_funding::prepare(rpc, &bank, s, &request, &leg.addresses, required).await?;
+    funding.result["observedSlot"] = slot.into();
+    if !funding.result["blockers"]
+        .as_array()
+        .ok_or_else(bad)?
+        .is_empty()
+    {
+        return Ok(funding.result);
+    }
+    let recent_blockhash = rpc.latest_blockhash(slot).await?;
+    let blockhash = recent_blockhash.hash.as_str();
+    let last = recent_blockhash.last_valid_block_height;
+    let mut instructions = std::mem::take(&mut funding.prefix);
+    instructions.push(swap_instruction(s, &leg)?);
     instructions.extend(std::mem::take(&mut funding.suffix));
     let message = compile_message_many(&s.context.caller, blockhash, &instructions)?;
     let (cost, fee_slot) = rpc.message_fee(&message, &recent_blockhash).await?;
@@ -323,8 +351,8 @@ pub(super) async fn resolve(
             .filter(|v| v.len() == 3)
             .ok_or_else(bad)?;
         let before = [
-            values[ids.iter().position(|v| v == &source).ok_or_else(bad)?].clone(),
-            values[ids.iter().position(|v| v == &destination).ok_or_else(bad)?].clone(),
+            values[ids.iter().position(|v| v == source).ok_or_else(bad)?].clone(),
+            values[ids.iter().position(|v| v == destination).ok_or_else(bad)?].clone(),
             values[ids
                 .iter()
                 .position(|v| v == &s.context.caller)

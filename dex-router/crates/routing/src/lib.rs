@@ -14,6 +14,10 @@ use xone_domain::{err, Amount, Pool, Result};
 use xone_protocol_math::quote_exact_in;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edge {
+    /// The original Whirlpool instruction settles this edge and the next
+    /// in one vault-to-vault transaction step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orca_two_hop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_token: Option<String>,
     #[serde(default)]
@@ -21,6 +25,31 @@ pub struct Edge {
     pub pool_id: String,
     pub zero_for_one: bool,
     pub to: String,
+}
+
+fn can_pair_orca(first: &Edge, second: &Edge) -> bool {
+    !second.orca_two_hop
+        && first.from_token.is_none()
+        && second.from_token.is_none()
+        && xone_domain::orca::supports_swap_profile(&first.protocol)
+        && xone_domain::orca::supports_swap_profile(&second.protocol)
+}
+
+pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
+    let mut after_pair = false;
+    for (index, edge) in edges.iter().enumerate() {
+        if edge.orca_two_hop {
+            if after_pair
+                || !edges
+                    .get(index + 1)
+                    .is_some_and(|next| can_pair_orca(edge, next))
+            {
+                return Err(err("ORCA_TWO_HOP_PATH"));
+            }
+        }
+        after_pair = edge.orca_two_hop;
+    }
+    Ok(())
 }
 /// Immutable adjacency buckets are shared across published graph generations.
 #[derive(Clone, Debug, Default)]
@@ -77,6 +106,7 @@ impl PoolTopology {
             edges.push((
                 from.to_owned(),
                 Edge {
+                    orca_two_hop: false,
                     from_token: self.multi_asset.then(|| from.to_owned()),
                     protocol: self.protocol.clone(),
                     pool_id: pool_id.to_owned(),
@@ -143,7 +173,13 @@ impl Graph {
         for pool in pools {
             pool.validate()?;
             let topology = PoolTopology::of(pool);
-            if topology.directions == [false; 2] {
+            if xone_domain::protocols::protocol(&pool.protocol).is_some_and(|p| p.family == "v2")
+                && (pool.reserve0 == Amount::zero() || pool.reserve1 == Amount::zero())
+            {
+                excluded_pools
+                    .entry(pool.pool_id.clone())
+                    .or_insert_with(|| "V2_NO_LIQUIDITY".into());
+            } else if topology.directions == [false; 2] {
                 excluded_pools
                     .entry(pool.pool_id.clone())
                     .or_insert_with(|| "LFJ_NO_REACHABLE_LIQUIDITY".into());
@@ -266,6 +302,7 @@ pub struct Budget {
 pub struct SearchResult {
     pub candidates: Vec<PathQuote>,
     pub budget_exhausted: bool,
+    pub refinement_deadline_hit: bool,
     pub expansions: usize,
     pub evaluations: usize,
     pub prefix_evaluations: usize,
@@ -314,20 +351,34 @@ fn evaluate_path_context(
     funds: Option<Funds<'_>>,
 ) -> Result<Amount> {
     xone_domain::validate_pool_dependencies(pools.values())?;
-    if pools.values().any(|p| {
+    validate_exact_in_funds(has_managed_v2(pools), funds)?;
+    let blocked = exact_in_unavailable(pools)?;
+    let (output, next_pools) = replay_exact_in(pools, &blocked, path, input, funds)?;
+    *pools = next_pools;
+    Ok(output)
+}
+
+fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
+    pools.values().any(|p| {
         p.multi_asset
             .as_ref()
             .is_some_and(|s| s.managed_v2.is_some())
-    }) {
-        if let Some(funds) = funds {
-            for address in [funds.sender, funds.recipient] {
-                xone_domain::protocols::validate_address(address)?;
-                if address == "0x0000000000000000000000000000000000000000" {
-                    return Err(err("MANAGED_V2_BPT_ZERO_FUNDS_ADDRESS"));
-                }
+    })
+}
+
+fn validate_exact_in_funds(has_managed_v2: bool, funds: Option<Funds<'_>>) -> Result<()> {
+    if let (true, Some(funds)) = (has_managed_v2, funds) {
+        for address in [funds.sender, funds.recipient] {
+            xone_domain::protocols::validate_address(address)?;
+            if address == "0x0000000000000000000000000000000000000000" {
+                return Err(err("MANAGED_V2_BPT_ZERO_FUNDS_ADDRESS"));
             }
         }
     }
+    Ok(())
+}
+
+fn exact_in_unavailable(pools: &BTreeMap<String, Pool>) -> Result<BTreeMap<String, String>> {
     let blocked = xone_domain::unavailable_pool_reasons(pools.values())?;
     let mut chain = None;
     for (key, pool) in pools.iter() {
@@ -339,6 +390,17 @@ fn evaluate_path_context(
         }
         chain = Some(&pool.chain_key);
     }
+    Ok(blocked)
+}
+
+fn replay_exact_in(
+    pools: &BTreeMap<String, Pool>,
+    blocked: &BTreeMap<String, String>,
+    path: &[Edge],
+    input: &Amount,
+    funds: Option<Funds<'_>>,
+) -> Result<(Amount, BTreeMap<String, Pool>)> {
+    validate_orca_two_hop_edges(path)?;
     for edge in path {
         if let Some(reason) = blocked.get(&edge.pool_id) {
             return Err(err(reason));
@@ -446,8 +508,7 @@ fn evaluate_path_context(
     }
     let mut candidate = pools.clone();
     let out = evaluate_path_in_place(&mut candidate, path, input, funds)?;
-    *pools = candidate;
-    Ok(out)
+    Ok((out, candidate))
 }
 fn evaluate_path_in_place(
     pools: &mut BTreeMap<String, Pool>,
@@ -457,6 +518,7 @@ fn evaluate_path_in_place(
 ) -> Result<Amount> {
     let mut amount = input.clone();
     let mut previous_output: Option<String> = None;
+    let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
         if e.protocol != pool.protocol {
@@ -510,7 +572,22 @@ fn evaluate_path_in_place(
                 }
             }
         }
-        let q = if pool.protocol == xone_domain::pancake_bsc_lm::PROFILE {
+        let q = if let Some(second) = native_second.take() {
+            second
+        } else if e.orca_two_hop {
+            let next = &path[hop + 1];
+            let next_pool = pools
+                .get(&next.pool_id)
+                .ok_or_else(|| err("MISSING_POOL"))?;
+            let mut pair = xone_protocol_math::orca_two_hop::quote_exact_in(
+                (pool, e.zero_for_one),
+                (next_pool, next.zero_for_one),
+                &amount,
+            )?;
+            native_second = Some(pair.second);
+            pair.first.amount_out = Amount(pair.intermediate_gross.into());
+            pair.first
+        } else if pool.protocol == xone_domain::pancake_bsc_lm::PROFILE {
             xone_protocol_math::pancake_bsc_lm::quote_exact_in(pool, &amount, e.zero_for_one)?
         } else if pool.protocol == xone_domain::pancake_lm::PROFILE {
             xone_protocol_math::pancake_lm::quote_exact_in(pool, &amount, e.zero_for_one)?
@@ -639,6 +716,17 @@ pub struct SearchExecution<'a> {
     pub control: Option<SearchControl<'a>>,
     pub funds: Option<Funds<'a>>,
 }
+
+impl SearchExecution<'_> {
+    fn check_budget(&self) -> Result<()> {
+        if self.control.as_ref().is_some_and(|control| {
+            control.cancel.load(Ordering::Relaxed) || Instant::now() >= control.deadline
+        }) {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        Ok(())
+    }
+}
 pub fn search_bounded(
     graph: &Graph,
     pools: &[Pool],
@@ -670,7 +758,40 @@ pub fn search_bounded_with_funds(
     budget: Budget,
     execution: SearchExecution<'_>,
 ) -> Result<SearchResult> {
-    let SearchExecution { control, funds } = execution;
+    search_candidates(graph, pools, (sell, buy), input, budget, execution, None)
+}
+
+/// Stop optional candidate expansion after a complete input path is available.
+pub fn search_with_refinement_cutoff(
+    graph: &Graph,
+    pools: &[Pool],
+    endpoints: (&str, &str),
+    input: &Amount,
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refine_until: Instant,
+) -> Result<SearchResult> {
+    search_candidates(
+        graph,
+        pools,
+        endpoints,
+        input,
+        budget,
+        execution,
+        Some(refine_until),
+    )
+}
+
+fn search_candidates(
+    graph: &Graph,
+    pools: &[Pool],
+    (sell, buy): (&str, &str),
+    input: &Amount,
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refine_until: Option<Instant>,
+) -> Result<SearchResult> {
+    let funds = execution.funds;
     if sell == buy
         || budget.max_hops == 0
         || budget.max_candidates == 0
@@ -680,10 +801,28 @@ pub fn search_bounded_with_funds(
     {
         return Err(err("INVALID_SEARCH"));
     }
+    execution.check_budget()?;
     let base = pools
         .iter()
         .map(|p| (p.pool_id.clone(), p.clone()))
         .collect::<BTreeMap<_, _>>();
+    // Candidate probes always start from this snapshot. Allocation replay can
+    // start from modified pools and validates those independently on each call.
+    let dependencies = xone_domain::validate_pool_dependencies(base.values());
+    let blocked = exact_in_unavailable(&base);
+    let managed = has_managed_v2(&base);
+    let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
+        dependencies.as_ref().map_err(Clone::clone)?;
+        validate_exact_in_funds(managed, funds)?;
+        replay_exact_in(
+            &base,
+            blocked.as_ref().map_err(Clone::clone)?,
+            path,
+            amount,
+            funds,
+        )
+        .map(|(output, _)| output)
+    };
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],
         edges: Vec::new(),
@@ -697,6 +836,11 @@ pub fn search_bounded_with_funds(
     let mut found = Vec::new();
     let mut expansions = 0;
     let mut exhausted = false;
+    let mut has_full_path = false;
+    let mut refinement_deadline_hit = false;
+    let cutoff_reached = |has_full_path| {
+        has_full_path && refine_until.is_some_and(|cutoff| Instant::now() >= cutoff)
+    };
     let mut evaluations = 0;
     let mut probes = vec![input.clone()];
     for part in 1..budget.split_parts {
@@ -705,19 +849,19 @@ pub fn search_bounded_with_funds(
             probes.push(amount);
         }
     }
-    while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
-        if control
-            .as_ref()
-            .is_some_and(|c| c.cancel.load(Ordering::Relaxed) || Instant::now() >= c.deadline)
-        {
-            return Err(err("BUDGET_EXHAUSTED"));
-        }
+    'search: while let Some(PathPrefix { tokens, edges }) = queue.pop_front() {
+        execution.check_budget()?;
         for e in graph
             .adjacency
             .get(tokens.last().ok_or_else(|| err("INVALID_PATH"))?)
             .into_iter()
             .flat_map(|edges| edges.iter())
         {
+            execution.check_budget()?;
+            if cutoff_reached(has_full_path) {
+                refinement_deadline_hit = true;
+                break 'search;
+            }
             if expansions >= budget.max_expansions {
                 exhausted = true;
                 break;
@@ -730,100 +874,124 @@ pub fn search_bounded_with_funds(
             next.push(e.clone());
             let mut next_tokens = tokens.clone();
             next_tokens.push(e.to.clone());
-            if e.to == buy {
-                let mut candidate = None;
-                let mut rate: Option<(Amount, Amount)> = None;
-                for amount in &probes {
-                    if control.as_ref().is_some_and(|c| {
-                        c.cancel.load(Ordering::Relaxed) || Instant::now() >= c.deadline
-                    }) {
-                        return Err(err("BUDGET_EXHAUSTED"));
-                    }
-                    if evaluations >= budget.max_expansions {
+            let paired = next.len().checked_sub(2).and_then(|first| {
+                let used = first > 0 && next[first - 1].orca_two_hop;
+                if used || !can_pair_orca(&next[first], &next[first + 1]) {
+                    return None;
+                }
+                let mut paired = next.clone();
+                paired[first].orca_two_hop = true;
+                Some(paired)
+            });
+            for (variant, next) in [Some(next), paired].into_iter().flatten().enumerate() {
+                if variant > 0 {
+                    if expansions >= budget.max_expansions {
                         exhausted = true;
                         break;
                     }
-                    evaluations += 1;
-                    let mut state = base.clone();
-                    match evaluate_path_context(&mut state, &next, amount, funds) {
-                        Ok(out) => {
-                            if rate.as_ref().is_none_or(|(output, input)| {
-                                &out.0 * &input.0 > &output.0 * &amount.0
-                            }) {
-                                rate = Some((out.clone(), amount.clone()));
-                            }
-                            if candidate.is_none() {
-                                candidate = Some(PathQuote {
-                                    amount_in: amount.clone(),
-                                    edges: next.clone(),
-                                    tokens: next_tokens.clone(),
-                                    amount_out: out,
-                                });
-                            }
-                            // Keep a successful full-order quote, but rank it
-                            // using a split-size probe as well. Full-order
-                            // average prices alone discard useful small pools.
-                            if *amount != *input {
-                                break;
-                            }
+                    expansions += 1;
+                }
+                if e.to == buy {
+                    let mut candidate = None;
+                    let mut rate: Option<(Amount, Amount)> = None;
+                    for amount in &probes {
+                        execution.check_budget()?;
+                        if cutoff_reached(has_full_path) {
+                            refinement_deadline_hit = true;
+                            break;
                         }
-                        Err(e) => {
-                            if ![
-                                "PANCAKE_LM_RAW_BALANCE",
-                                "PANCAKE_LM_FEE_GROWTH_WIDTH",
-                                "PANCAKE_LM_PROTOCOL_MULTIPLICATION_OVERFLOW",
-                                "PANCAKE_LM_REWARD_FULLMATH_WIDTH",
-                                "PANCAKE_LM_REWARD_GROWTH_WIDTH",
-                                "SLIPSTREAM_RAW_BALANCE",
-                                "SLIPSTREAM_FEE_GROWTH_OVERFLOW",
-                                "SLIPSTREAM_REWARD_GROWTH_OVERFLOW",
-                                "LFJ_OUT_OF_LIQUIDITY",
-                                "LFJ_MAX_STEPS",
-                                "LFJ_UINT128_OVERFLOW",
-                                "LFJ_INPUT_UINT128",
-                                "LFJ_PRICE_RANGE",
-                                "LFJ_ORACLE_UINT64_OVERFLOW",
-                                "V3_TICK_RANGE_INCOMPLETE",
-                                "V3_MAX_STEPS",
-                                "V3_PRICE_LIMIT_REACHED",
-                                "V3_INPUT_INT256_RANGE",
-                                "V2_RESERVE_OVERFLOW",
-                                "BALANCER_MULTI_MAX_IN_RATIO",
-                                "MANAGED_V2_MAX_IN_RATIO",
-                                "MANAGED_V2_CIRCUIT_BREAKER_TRIPPED",
-                                "MANAGED_V2_BPT_MIN_INVARIANT_RATIO",
-                                "MANAGED_V2_BPT_INSUFFICIENT_REGISTERED_CASH",
-                                "MANAGED_V2_BPT_INSUFFICIENT_BALANCE",
-                                "MANAGED_V2_BPT_VAULT_UINT112",
-                                "WEIGHTED_MAX_IN_RATIO",
-                                "V2_INTERMEDIATE_OVERFLOW",
-                                // Checked Curve arithmetic/packing can exhaust capacity
-                                // for this allocation; every retry revalidates the pool.
-                                "CURVE_UINT256_OVERFLOW",
-                                "CURVE_NG_PACK128_OVERFLOW",
-                                "INSUFFICIENT_OUTPUT",
-                            ]
-                            .contains(&e.0.as_str())
-                            {
-                                break;
+                        if evaluations >= budget.max_expansions {
+                            exhausted = true;
+                            break;
+                        }
+                        evaluations += 1;
+                        match probe_path(&next, amount, funds) {
+                            Ok(out) => {
+                                has_full_path |= amount == input;
+                                if rate.as_ref().is_none_or(|(output, input)| {
+                                    &out.0 * &input.0 > &output.0 * &amount.0
+                                }) {
+                                    rate = Some((out.clone(), amount.clone()));
+                                }
+                                if candidate.is_none() {
+                                    candidate = Some(PathQuote {
+                                        amount_in: amount.clone(),
+                                        edges: next.clone(),
+                                        tokens: next_tokens.clone(),
+                                        amount_out: out,
+                                    });
+                                }
+                                // Keep a successful full-order quote, but rank it
+                                // using a split-size probe as well. Full-order
+                                // average prices alone discard useful small pools.
+                                if *amount != *input {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                if ![
+                                    "PANCAKE_LM_RAW_BALANCE",
+                                    "PANCAKE_LM_FEE_GROWTH_WIDTH",
+                                    "PANCAKE_LM_PROTOCOL_MULTIPLICATION_OVERFLOW",
+                                    "PANCAKE_LM_REWARD_FULLMATH_WIDTH",
+                                    "PANCAKE_LM_REWARD_GROWTH_WIDTH",
+                                    "SLIPSTREAM_RAW_BALANCE",
+                                    "SLIPSTREAM_FEE_GROWTH_OVERFLOW",
+                                    "SLIPSTREAM_REWARD_GROWTH_OVERFLOW",
+                                    "LFJ_OUT_OF_LIQUIDITY",
+                                    "LFJ_MAX_STEPS",
+                                    "LFJ_UINT128_OVERFLOW",
+                                    "LFJ_INPUT_UINT128",
+                                    "LFJ_PRICE_RANGE",
+                                    "LFJ_ORACLE_UINT64_OVERFLOW",
+                                    "V3_TICK_RANGE_INCOMPLETE",
+                                    "V3_MAX_STEPS",
+                                    "V3_PRICE_LIMIT_REACHED",
+                                    "V3_INPUT_INT256_RANGE",
+                                    "V2_RESERVE_OVERFLOW",
+                                    "BALANCER_MULTI_MAX_IN_RATIO",
+                                    "MANAGED_V2_MAX_IN_RATIO",
+                                    "MANAGED_V2_CIRCUIT_BREAKER_TRIPPED",
+                                    "MANAGED_V2_BPT_MIN_INVARIANT_RATIO",
+                                    "MANAGED_V2_BPT_INSUFFICIENT_REGISTERED_CASH",
+                                    "MANAGED_V2_BPT_INSUFFICIENT_BALANCE",
+                                    "MANAGED_V2_BPT_VAULT_UINT112",
+                                    "WEIGHTED_MAX_IN_RATIO",
+                                    "V2_INTERMEDIATE_OVERFLOW",
+                                    // Checked Curve arithmetic/packing can exhaust capacity
+                                    // for this allocation; every retry revalidates the pool.
+                                    "CURVE_UINT256_OVERFLOW",
+                                    "CURVE_NG_PACK128_OVERFLOW",
+                                    "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED",
+                                    "ORCA_ADAPTIVE_PARTIAL_FILL_UNSUPPORTED",
+                                    "ORCA_TWO_HOP_PARTIAL_FILL",
+                                    "INSUFFICIENT_OUTPUT",
+                                ]
+                                .contains(&e.0.as_str())
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
+                    if let (Some(path), Some((output, input))) = (candidate, rate) {
+                        found.push((path, output, input));
+                    }
+                    if refinement_deadline_hit {
+                        break 'search;
+                    }
+                } else if next.len() < budget.max_hops {
+                    prefixes
+                        .entry(e.to.clone())
+                        .or_insert_with(|| {
+                            next_tokens_by_order.push(e.to.clone());
+                            Vec::new()
+                        })
+                        .push(PathPrefix {
+                            tokens: next_tokens.clone(),
+                            edges: next,
+                        });
                 }
-                if let (Some(path), Some((output, input))) = (candidate, rate) {
-                    found.push((path, output, input));
-                }
-            } else if next.len() < budget.max_hops {
-                prefixes
-                    .entry(e.to.clone())
-                    .or_insert_with(|| {
-                        next_tokens_by_order.push(e.to.clone());
-                        Vec::new()
-                    })
-                    .push(PathPrefix {
-                        tokens: next_tokens,
-                        edges: next,
-                    });
             }
         }
         if exhausted {
@@ -831,6 +999,11 @@ pub fn search_bounded_with_funds(
         }
         if queue.is_empty() {
             for token in next_tokens_by_order.drain(..) {
+                execution.check_budget()?;
+                if cutoff_reached(has_full_path) {
+                    refinement_deadline_hit = true;
+                    break 'search;
+                }
                 let labels = prefixes.remove(&token).unwrap_or_default();
                 if labels.len() <= 1 {
                     queue.extend(labels);
@@ -845,22 +1018,17 @@ pub fn search_bounded_with_funds(
                     let mut rate: Option<(Amount, &Amount)> = None;
                     let mut full_order_output = None;
                     for amount in &probes {
-                        if control.as_ref().is_some_and(|c| {
-                            c.cancel.load(Ordering::Relaxed) || Instant::now() >= c.deadline
-                        }) {
-                            return Err(err("BUDGET_EXHAUSTED"));
+                        execution.check_budget()?;
+                        if cutoff_reached(has_full_path) {
+                            refinement_deadline_hit = true;
+                            break 'search;
                         }
                         if prefix_evaluations >= budget.max_expansions {
                             prefix_budget_exhausted = true;
                             break;
                         }
                         prefix_evaluations += 1;
-                        if let Ok(output) = evaluate_path_context(
-                            &mut base.clone(),
-                            &prefix.edges,
-                            amount,
-                            prefix_funds,
-                        ) {
+                        if let Ok(output) = probe_path(&prefix.edges, amount, prefix_funds) {
                             if amount == input {
                                 full_order_output = Some(output.clone());
                             }
@@ -908,6 +1076,7 @@ pub fn search_bounded_with_funds(
             }
         }
     }
+    execution.check_budget()?;
     found.sort_by(|a, b| {
         compare_output_rates((&a.1, &a.2), (&b.1, &b.2)).then_with(|| a.0.tokens.cmp(&b.0.tokens))
     });
@@ -922,23 +1091,23 @@ pub fn search_bounded_with_funds(
             .cloned();
         found.truncate(budget.max_candidates);
         if let Some(path) = fallback {
-            let retained = found.iter().any(|p| {
-                p.0.tokens == path.0.tokens
-                    && p.0.edges.iter().map(|e| (&e.pool_id, &e.to)).eq(path
-                        .0
-                        .edges
-                        .iter()
-                        .map(|e| (&e.pool_id, &e.to)))
-            });
+            let retained = found
+                .iter()
+                .any(|p| p.0.tokens == path.0.tokens && p.0.edges == path.0.edges);
             if !retained {
                 found[budget.max_candidates - 1] = path;
             }
         }
         exhausted = true;
     }
+    execution.check_budget()?;
     Ok(SearchResult {
         candidates: found.into_iter().map(|p| p.0).collect(),
-        budget_exhausted: exhausted || prefix_budget_exhausted || dropped_labels > 0,
+        budget_exhausted: exhausted
+            || prefix_budget_exhausted
+            || dropped_labels > 0
+            || refinement_deadline_hit,
+        refinement_deadline_hit,
         expansions,
         evaluations,
         prefix_evaluations,

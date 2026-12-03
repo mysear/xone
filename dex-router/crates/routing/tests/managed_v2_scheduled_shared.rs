@@ -291,6 +291,7 @@ fn same_clock_mixed_profiles_route_twice_and_late_failure_is_atomic() {
         .unwrap()
         .clone();
     let edge = xone_routing::Edge {
+        orca_two_hop: false,
         pool_id: selected.pool_id.clone(),
         protocol: selected.protocol.clone(),
         from_token: Some(selected.token0.clone()),
@@ -312,6 +313,7 @@ fn same_clock_mixed_profiles_route_twice_and_late_failure_is_atomic() {
     assert!(out > Amount::zero());
     xone_domain::validate_pool_dependencies(map.values()).unwrap();
     let back = xone_routing::Edge {
+        orca_two_hop: false,
         pool_id: selected.pool_id.clone(),
         protocol: selected.protocol,
         from_token: Some(selected.token1),
@@ -341,6 +343,7 @@ fn fixed_source_clock_none_and_some_are_consistent_and_disjoint_peer_is_unchange
         .unwrap()
         .clone();
     let edge = xone_routing::Edge {
+        orca_two_hop: false,
         pool_id: selected.pool_id,
         protocol: selected.protocol,
         from_token: Some(selected.token0),

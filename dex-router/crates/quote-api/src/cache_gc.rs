@@ -152,6 +152,7 @@ mod tests {
             cached.view,
             cached.plan.context,
             snapshot.pools[0].clone(),
+            Vec::new(),
             &json!({"ready":true,"preparationHash":"prepared","quoteId":exact_in["quoteId"]}),
             Some(xone_execution_preparation::AccountSnapshot {
                 schema_version: 1,

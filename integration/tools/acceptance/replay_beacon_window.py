@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from beacon_owner_archive import LIMITS
-from current_v2_evidence import (METHODS, RecordedRPC, canonical, pairs, provider_id, require, sha,
+from current_v2_evidence import (METHODS, RecordedRPC, TransportFailure, canonical, pairs, provider_id, require, sha,
                                  rpc_observation, sealed_payload)
 from verify_beacon_owner import execution_endpoints
 
@@ -26,6 +26,30 @@ def valid_call_batch(request):
         and call['jsonrpc'] == '2.0' and type(call['id']) is int and call['id'] == i
         and call['method'] == 'eth_call' and isinstance(call['params'], list) and len(call['params']) == 2
         for i, call in enumerate(request, 1))
+
+
+def replayable_proof_failure(method, params, reply):
+    # Preserve the original endpoint response so the parser applies its
+    # proof failover policy during replay.
+    if method not in ('eth_getBlockReceipts', 'eth_getProof') or not (
+            isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and type(reply.get('id')) is int
+            and reply['id'] == 1 and len({key.lower() for key in reply}) == len(reply)):
+        return False
+    if method == 'eth_getProof' and 'result' in reply and 'error' not in reply:
+        return reply['result'] is None
+    if 'result' in reply or not isinstance(reply.get('error'), dict):
+        return False
+    code = reply['error'].get('code')
+    if type(code) is not int:
+        return False
+    if code == -32602 and method == 'eth_getProof' and isinstance(params, list) and len(params) == 3:
+        block = params[2]
+        # Receipt and state anchors are checked by the replayed parser. Only
+        # replay the error on its original request, including the selector.
+        return ((isinstance(block, dict) and set(block) == {'blockHash', 'requireCanonical'}
+                 and isinstance(block['blockHash'], str) and block['requireCanonical'] is True)
+                or reply['error'].get('message') == 'distance to target block exceeds maximum proof window')
+    return code == -32601 or method == 'eth_getProof' and code not in (-32600, -32602)
 
 
 class ArchiveRPC(RecordedRPC):
@@ -79,11 +103,7 @@ class ArchiveRPC(RecordedRPC):
                 # Retain the missing result so the replay client can fail over.
                 # The archive contains the body, without the HTTP status.
                 self.add_fallback(path, method, params, body)
-            elif (method == 'eth_getBlockReceipts' and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
-                  and type(reply.get('id')) is int and reply['id'] == 1 and 'result' not in reply
-                  and isinstance(reply.get('error'), dict) and type(reply['error'].get('code')) is int
-                  and reply['error']['code'] == -32601 and len({key.lower() for key in reply}) == len(reply)):
-                # Reproduce the native reader's supported per-transaction fallback.
+            elif replayable_proof_failure(method, params, reply):
                 self.add_fallback(path, method, params, body)
             else:
                 self.errors += 1
@@ -103,8 +123,8 @@ class ArchiveRPC(RecordedRPC):
         key = (method, canonical(params))
         digest = sha(body)
         previous = self.fallbacks.get(key)
-        # Prefer a recorded HTTP error, then an explicit JSON-RPC error.
-        priority = (status == 200, not body, status, digest)
+        # Prefer complete replies when the same endpoint recorded different failures.
+        priority = (isinstance(status, TransportFailure), status == 200, not body, status, digest)
         if previous is None or priority < previous[1]:
             self.fallbacks[key] = path, priority, digest, status
 

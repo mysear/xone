@@ -18,6 +18,7 @@ import socket
 import subprocess
 import threading
 import time
+from typing import NamedTuple
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -65,10 +66,24 @@ def sealed_payload(path, file_budget, expected_chain='evm:1', *, with_capture_ti
     return owner, data, identity
 
 
+class TransportFailure(NamedTuple):
+    phase: str
+    reason: str
+
+
 def rpc_observation(owner, data, identity, methods):
     require(owner['Height'] == 0 and owner['Hash'] == identity['data_sha256']
             and re.fullmatch(r'rpc-[0-9a-f]{24}', owner['ProviderID']), 'CAPTURE_OWNER')
     observation=json.loads(data,object_pairs_hook=pairs)
+    require(isinstance(observation, dict), 'CAPTURE_METHOD')
+    if observation.get('source_kind') == 'raw-json-rpc-transport-failure':
+        require(set(observation) == {'source_kind', 'method', 'params', 'transport_failure'}
+                and observation['method'] in methods and isinstance(observation['params'], list), 'CAPTURE_METHOD')
+        failure = observation['transport_failure']
+        require(isinstance(failure, dict) and set(failure) == {'phase', 'reason'}
+                and failure['phase'] in ('request', 'body') and failure['reason'] in ('timeout', 'network'),
+                'CAPTURE_TRANSPORT_FAILURE')
+        return observation['method'], observation['params'], b'', TransportFailure(**failure)
     status=observation.pop('http_status', 200)
     require(type(status) is int and 100 <= status <= 999, 'CAPTURE_HTTP_STATUS')
     require(set(observation)=={'source_kind','method','params','response'} and observation['source_kind']=='raw-json-rpc-response' and observation['method'] in methods,'CAPTURE_METHOD')
@@ -128,6 +143,17 @@ class RecordedRPC:
                     with owner.lock:owner.trace.append({'error':str(error)})
                     body=json.dumps({'jsonrpc':'2.0','id':1,'error':{'code':-32000,'message':str(error)}}).encode()
                     status=200
+                if isinstance(status, TransportFailure):
+                    self.close_connection = True
+                    if status.reason == 'timeout':
+                        # Keep the request unanswered until the replay client's
+                        # own deadline disconnects. Bound a misbehaving client.
+                        self.connection.settimeout(60)
+                        try:
+                            self.connection.recv(1, socket.MSG_PEEK)
+                        except OSError:
+                            pass
+                    return
                 self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=self.server.serve_forever,daemon=True).start()
         return 'http://127.0.0.1:'+str(self.server.server_port)

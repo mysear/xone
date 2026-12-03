@@ -16,6 +16,7 @@ fn corpus() -> Value {
 }
 fn edge(p: &Pool, zero: bool) -> Edge {
     Edge {
+        orca_two_hop: false,
         from_token: None,
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),
@@ -85,7 +86,7 @@ fn rayclmm_route_scope_and_internal_funds_are_explicit_and_atomic() {
             },
         )
         .unwrap_err();
-        assert_eq!(e.0, "EXACT_OUT_RAYCLMM_SINGLE_POOL_ONLY");
+        assert_eq!(e.0, "EXACT_OUT_PATH_CYCLE_UNSUPPORTED");
         assert_eq!(map, before);
         let state = p.raydium_clmm.as_ref().unwrap();
         for internal in [

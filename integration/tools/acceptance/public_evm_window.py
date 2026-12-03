@@ -251,7 +251,8 @@ def avalanche_node_rpc(base):
     return endpoint
 
 
-def config_for(target, rpc_urls=None, *, node_rpc_url=None):
+def config_for(target, rpc_urls=None, *, node_rpc_url=None, uniswap_v3_state_proof=False,
+               pancake_v2_state_proof=False, pancake_v3_state_proof=False, op_stack_v2_state_proof=False):
     config = json.loads((ROOT / target['owner'] / 'config/config-dev.yaml').read_bytes())
     base, = config['chains']
     chain = probe_owner_chain(base, target)
@@ -268,9 +269,27 @@ def config_for(target, rpc_urls=None, *, node_rpc_url=None):
         chain['pancake_v3_journal'] = True
     if pool['protocol'] == 'uniswap-v3' and chain['key'] in UNISWAP_V3_SWAP_WITNESSES:
         chain['uniswap_v3_journal'] = True
+    if uniswap_v3_state_proof:
+        factory_code = target['public_pool_probe'].get('factory_runtime_sha256', '')
+        require(pool['protocol'] == 'uniswap-v3' and re.fullmatch('[0-9a-f]{64}', factory_code),
+                'PUBLIC_WINDOW_UNISWAP_V3_STATE_PROOF_SCOPE')
+        chain['uniswap_v3_state_proof'] = True
+        pool['v3']['expected_factory_code_sha256'] = factory_code
+    if pancake_v2_state_proof:
+        require(chain['key'] == 'evm:56' and pool['protocol'] == 'pancake-v2',
+                'PUBLIC_WINDOW_PANCAKE_V2_STATE_PROOF_SCOPE')
+        chain['pancake_v2_state_proof'] = True
+    if pancake_v3_state_proof:
+        require(chain['key'] == 'evm:56' and pool['protocol'] == 'pancake-v3',
+                'PUBLIC_WINDOW_PANCAKE_V3_STATE_PROOF_SCOPE')
+        chain['pancake_v3_state_proof'] = True
     if pool['protocol'] in OP_STACK_V2_PROBE_CHAINS:
         chain['op_stack_swap_journal'] = True
         chain['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000, attempt_timeout_ms=6000)
+    if op_stack_v2_state_proof:
+        require(OP_STACK_V2_PROBE_CHAINS.get(pool['protocol']) == chain['key'],
+                'PUBLIC_WINDOW_OP_STACK_V2_STATE_PROOF_SCOPE')
+        chain['op_stack_v2_state_proof'] = True
     if chain['key'] in V3_MULTICALL and 'v3' in pool:
         chain.setdefault('rpc_retry', dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000))
         pool['v3'].pop('tick_read_batch_size', None)
@@ -1207,6 +1226,20 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
     if protocol == 'pancake-v3':
         require(profile.get('expected_factory_code_sha256') == probe['factory_runtime_sha256'],
                 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
+    if chain.get('uniswap_v3_state_proof'):
+        factory_code = probe.get('factory_runtime_sha256', '')
+        require(protocol == 'uniswap-v3' and re.fullmatch('[0-9a-f]{64}', factory_code)
+                and profile.get('expected_factory_code_sha256') == factory_code,
+                'PUBLIC_WINDOW_UNISWAP_V3_STATE_PROOF_SCOPE')
+    if chain.get('pancake_v2_state_proof'):
+        require(chain['key'] == 'evm:56' and protocol == 'pancake-v2',
+                'PUBLIC_WINDOW_PANCAKE_V2_STATE_PROOF_SCOPE')
+    if chain.get('pancake_v3_state_proof'):
+        require(chain['key'] == 'evm:56' and protocol == 'pancake-v3',
+                'PUBLIC_WINDOW_PANCAKE_V3_STATE_PROOF_SCOPE')
+    if chain.get('op_stack_v2_state_proof'):
+        require(OP_STACK_V2_PROBE_CHAINS.get(protocol) == chain['key'],
+                'PUBLIC_WINDOW_OP_STACK_V2_STATE_PROOF_SCOPE')
     if op_stack:
         require(chain.get('op_stack_swap_journal') is True and profile == op_stack_v2_identity(probe),
                 'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
@@ -1237,6 +1270,9 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         if protocol in V3_PROBE_PROTOCOLS:
             state = published['v3']
             fields = ('sqrt_price_x96', 'tick', 'liquidity', 'tick_spacing', 'tick_words', 'ticks')
+            if chain.get('uniswap_v3_state_proof'):
+                require(state.get('factory_code_sha256') == profile['expected_factory_code_sha256'],
+                        'PUBLIC_WINDOW_UNISWAP_V3_STATE_PROOF_SCOPE')
             if protocol == 'pancake-v3':
                 require(state['factory_code_sha256'] == probe['factory_runtime_sha256'],
                         'PUBLIC_WINDOW_RETAINED_POOL_SCOPE')
@@ -1251,7 +1287,7 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         require(check['block'] == snapshot['reference']['block'] and check['block']['chain_key'] == chain['key']
                 and check['pool'] == probe['pool'] and check.get('protocol', protocol) == protocol
                 and check['contract_state'] == {key: state[key] for key in fields}, 'PUBLIC_WINDOW_RETAINED_WITNESS')
-    if protocol == 'pancake-v3' or op_stack:
+    if protocol == 'pancake-v3' or op_stack or chain.get('pancake_v2_state_proof'):
         require('pool_witness_records' in online, 'PUBLIC_WINDOW_POOL_WITNESS_REQUIRED')
     if 'pool_witness_records' in online:
         first_records, last_records = online['pool_witness_records']
@@ -1280,6 +1316,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--chain', choices=eligible, default='bsc')
     parser.add_argument('--pool-protocol', help='select a pinned public pool by protocol on this chain')
+    parser.add_argument('--uniswap-v3-state-proof', action='store_true',
+                        help='require state-root proofs for the pinned Uniswap V3 pool during capture')
+    parser.add_argument('--pancake-v2-state-proof', action='store_true',
+                        help='require state-root proofs for the pinned BNB Smart Chain Pancake V2 pool')
+    parser.add_argument('--pancake-v3-state-proof', action='store_true',
+                        help='require state-root proofs for the pinned BNB Smart Chain Pancake V3 pool')
+    parser.add_argument('--op-stack-v2-state-proof', action='store_true',
+                        help='derive the pinned Aerodrome or Velodrome V2 pool from state-root proofs')
     parser.add_argument('--commits', type=int, default=3, help='minimum consecutive commits after the baseline')
     parser.add_argument('--require-swaps', action='store_true',
                         help='require public RPC logs matching journal facts for the pinned pool')
@@ -1345,9 +1389,12 @@ def main(argv=None):
             parser.error(f'--require-swaps supports at most {MAX_SWAP_WINDOW_BLOCKS} commits')
     try:
         if args.replay_directory is not None:
-            if any(value is not None for value in (args.max_finalized_age_seconds, args.max_tail_blocks,
-                                                    args.block_stage_workers, args.poll_interval_ms,
-                                                    args.raw_evidence_max_mib, args.rpc_urls)):
+            proof_overrides = (args.uniswap_v3_state_proof, args.pancake_v2_state_proof,
+                               args.pancake_v3_state_proof, args.op_stack_v2_state_proof)
+            capture_overrides = (args.max_finalized_age_seconds, args.max_tail_blocks,
+                                 args.block_stage_workers, args.poll_interval_ms,
+                                 args.raw_evidence_max_mib, args.rpc_urls)
+            if any(proof_overrides) or any(value is not None for value in capture_overrides):
                 parser.error('--replay-directory uses the retained capture configuration')
             quote_binary = args.quote_binary.resolve() if args.quote_binary is not None else None
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
@@ -1355,7 +1402,11 @@ def main(argv=None):
             print(json.dumps(result), flush=True)
             return 0
         node_rpc_url = avalanche_node_rpc(args.avalanche_node) if args.avalanche_node is not None else None
-        config, chain = config_for(target, args.rpc_urls, node_rpc_url=node_rpc_url)
+        config, chain = config_for(target, args.rpc_urls, node_rpc_url=node_rpc_url,
+                                  uniswap_v3_state_proof=args.uniswap_v3_state_proof,
+                                  pancake_v2_state_proof=args.pancake_v2_state_proof,
+                                  pancake_v3_state_proof=args.pancake_v3_state_proof,
+                                  op_stack_v2_state_proof=args.op_stack_v2_state_proof)
         if args.max_finalized_age_seconds is not None:
             if not 1 <= args.max_finalized_age_seconds <= 315360000:
                 parser.error('--max-finalized-age-seconds must be between 1 and 315360000')

@@ -49,6 +49,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def canonical_json_digest(value):
+    canonical = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    for char, escape in [('<', '\\u003c'), ('>', '\\u003e'), ('&', '\\u0026'), ('\u2028', '\\u2028'), ('\u2029', '\\u2029')]:
+        canonical = canonical.replace(char, escape)
+    return digest(canonical.encode())
+
+
 def b58decode(value):
     require(isinstance(value,str) and bool(value),'invalid-base58')
     try:

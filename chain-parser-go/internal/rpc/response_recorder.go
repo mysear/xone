@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/url"
 	"sync"
 )
 
@@ -19,9 +22,29 @@ const RecordingFailed ErrorClass = "recording_failed"
 type ResponseRecorder func(ctx context.Context, providerID, method string, params json.RawMessage, response []byte) error
 type HTTPResponseRecorder func(ctx context.Context, providerID, method string, params json.RawMessage, response []byte, status int) error
 
+type TransportFailure struct {
+	Phase  string `json:"phase"`
+	Reason string `json:"reason"`
+}
+
+// TransportFailureRecorder receives a failed request with no complete body.
+// It uses the original read scope so an individual attempt's deadline does
+// not prevent the failure from being recorded while that scope is still live.
+type TransportFailureRecorder func(ctx context.Context, providerID, method string, params json.RawMessage, failure TransportFailure) error
+
 type recorderState struct {
-	mu     sync.RWMutex
-	record HTTPResponseRecorder
+	mu        sync.RWMutex
+	record    HTTPResponseRecorder
+	transport TransportFailureRecorder
+}
+
+type transportRecordingScopeKey struct{}
+
+// WithTransportFailureScope opts an attempt into transport observations. Both
+// contexts must be part of the same read; scope retains the capture owner and
+// the deadline shared by all attempts.
+func WithTransportFailureScope(attempt, scope context.Context) context.Context {
+	return context.WithValue(attempt, transportRecordingScopeKey{}, scope)
 }
 
 func (c *Client) recorderState() *recorderState {
@@ -53,6 +76,14 @@ func (c *Client) SetHTTPRecorder(record HTTPResponseRecorder) {
 	state.record = record
 	state.mu.Unlock()
 }
+
+func (c *Client) SetTransportFailureRecorder(record TransportFailureRecorder) {
+	state := c.recorderState()
+	state.mu.Lock()
+	state.transport = record
+	state.mu.Unlock()
+}
+
 func (c *Client) recordResponse(ctx context.Context, providerID, method string, request, response []byte, status int) error {
 	state := c.recorderState()
 	state.mu.RLock()
@@ -61,6 +92,62 @@ func (c *Client) recordResponse(ctx context.Context, providerID, method string, 
 	if record == nil {
 		return nil
 	}
+	method, params, err := recordedRequest(method, request)
+	if err == nil {
+		err = record(ctx, providerID, method, params, append([]byte(nil), response...), status)
+	}
+	return responseRecordingError(ctx, providerID, err)
+}
+
+func (c *Client) recordTransportFailure(ctx context.Context, providerID, method string, request []byte, phase string, cause error) error {
+	scope, _ := ctx.Value(transportRecordingScopeKey{}).(context.Context)
+	if scope == nil || scope.Err() != nil || errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
+	reason := transportFailureReason(cause)
+	if reason == "" {
+		return nil
+	}
+	state := c.recorderState()
+	state.mu.RLock()
+	record := state.transport
+	state.mu.RUnlock()
+	if record == nil {
+		return nil
+	}
+	method, params, err := recordedRequest(method, request)
+	if err == nil {
+		err = record(scope, providerID, method, params, TransportFailure{Phase: phase, Reason: reason})
+	}
+	return responseRecordingError(scope, providerID, err)
+}
+
+func transportFailureReason(cause error) string {
+	var wrapped *url.Error
+	if errors.As(cause, &wrapped) {
+		// url.Error implements net.Error even for a locally rejected request.
+		cause = wrapped.Err
+	}
+	if errors.Is(cause, context.Canceled) {
+		return ""
+	}
+	if errors.Is(cause, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(cause, io.EOF) || errors.Is(cause, io.ErrUnexpectedEOF) {
+		return "network"
+	}
+	var network net.Error
+	if errors.As(cause, &network) {
+		if network.Timeout() {
+			return "timeout"
+		}
+		return "network"
+	}
+	return ""
+}
+
+func recordedRequest(method string, request []byte) (string, json.RawMessage, error) {
 	var envelope struct {
 		Params json.RawMessage `json:"params"`
 	}
@@ -68,9 +155,12 @@ func (c *Client) recordResponse(ctx context.Context, providerID, method string, 
 		method = batchArchiveMethod
 		envelope.Params = request
 	} else if err := json.Unmarshal(request, &envelope); err != nil {
-		return &CallError{ProviderID: providerID, Class: RecordingFailed, Code: ErrRecordingFailed.Error(), Cause: errors.Join(ErrRecordingFailed, err)}
+		return "", nil, err
 	}
-	err := record(ctx, providerID, method, append(json.RawMessage(nil), envelope.Params...), append([]byte(nil), response...), status)
+	return method, append(json.RawMessage(nil), envelope.Params...), nil
+}
+
+func responseRecordingError(ctx context.Context, providerID string, err error) error {
 	if err != nil {
 		if contextErr := ctx.Err(); contextErr != nil && err == contextErr {
 			return contextErr

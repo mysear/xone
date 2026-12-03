@@ -308,8 +308,19 @@ impl Engine {
         buy: &str,
         preparation: &Value,
     ) -> Result<Value> {
-        self.simulate_inner(pool, caller, recipient, sell, buy, preparation, None, None)
-            .await
+        self.simulate_inner(
+            pool,
+            caller,
+            recipient,
+            sell,
+            buy,
+            preparation,
+            None,
+            None,
+            &[],
+            false,
+        )
+        .await
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn simulate_captured(
@@ -334,8 +345,111 @@ impl Engine {
             preparation,
             Some(capture),
             None,
+            &[],
+            false,
         )
         .await
+    }
+
+    pub async fn simulate_route_captured(
+        &self,
+        pools: &[Pool],
+        context: &xone_execution_plan::Context,
+        preparation: &Value,
+        capture: &Value,
+        signed: Option<&str>,
+    ) -> Result<Value> {
+        self.validate_route_capture(pools, context, preparation, capture)?;
+        self.simulate_inner(
+            &pools[0],
+            &context.caller,
+            &context.recipient,
+            &context.sell_token,
+            &context.buy_token,
+            preparation,
+            Some(capture),
+            signed,
+            pools,
+            false,
+        )
+        .await
+    }
+
+    /// Quote candidates may expose a bound instruction failure for ranking.
+    /// Transaction preparation and explicit simulation keep their error API.
+    pub async fn simulate_candidate_captured(
+        &self,
+        pool: &Pool,
+        route: &[Pool],
+        context: &xone_execution_plan::Context,
+        preparation: &Value,
+        capture: &Value,
+    ) -> Result<Value> {
+        if !self.manifest.rpc_capture {
+            return Err(err("SBF_CAPTURE_NOT_ENABLED"));
+        }
+        if !route.is_empty() {
+            self.validate_route_capture(route, context, preparation, capture)?;
+            if route.first() != Some(pool) {
+                return Err(err("SBF_CAPTURE_BINDING_INVALID"));
+            }
+        }
+        self.simulate_inner(
+            pool,
+            &context.caller,
+            &context.recipient,
+            &context.sell_token,
+            &context.buy_token,
+            preparation,
+            Some(capture),
+            None,
+            route,
+            true,
+        )
+        .await
+    }
+
+    fn validate_route_capture(
+        &self,
+        pools: &[Pool],
+        context: &xone_execution_plan::Context,
+        preparation: &Value,
+        capture: &Value,
+    ) -> Result<()> {
+        let rows = preparation["routeLegs"]
+            .as_array()
+            .ok_or_else(|| err("SBF_PREPARATION_INVALID"))?;
+        if !self.manifest.rpc_capture
+            || preparation["operation"] != xone_execution_preparation::SOLANA_CLASSIC_ATOMIC_ROUTE
+            || !(2..=8).contains(&pools.len())
+            || pools.len() != rows.len()
+        {
+            return Err(err("SBF_PREPARATION_INVALID"));
+        }
+        let mut seen = BTreeMap::new();
+        for (pool, row) in pools.iter().zip(rows) {
+            pool.validate()?;
+            if !self.available(pool, &self.manifest.genesis_hash) {
+                return Err(err("SBF_BANK_NOT_COVERED"));
+            }
+            let slot = pool
+                .raydium_cpmm
+                .as_ref()
+                .map(|state| state.bank_slot)
+                .or_else(|| pool.orca_whirlpool.as_ref().map(|state| state.bank_slot))
+                .or_else(|| pool.raydium_clmm.as_ref().map(|state| state.bank_slot));
+            if xone_domain::protocols::solana_atomic_swap_program(&pool.protocol).is_none()
+                || pool.chain_key != context.chain_key
+                || row["poolId"] != pool.pool_id
+                || seen
+                    .insert(&pool.pool_id, pool)
+                    .is_some_and(|original| original != pool)
+                || slot != capture["observedSlot"].as_u64()
+            {
+                return Err(err("SBF_CAPTURE_BINDING_INVALID"));
+            }
+        }
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn simulate_signed(
@@ -361,6 +475,8 @@ impl Engine {
             preparation,
             capture,
             Some(signed),
+            &[],
+            false,
         )
         .await
     }
@@ -375,6 +491,8 @@ impl Engine {
         preparation: &Value,
         capture: Option<&Value>,
         signed: Option<&str>,
+        route: &[Pool],
+        return_rejection: bool,
     ) -> Result<Value> {
         let _permit = self
             .permits
@@ -394,6 +512,8 @@ impl Engine {
             || preparation["ready"] != true
             || preparation["signed"] != false
             || preparation["submitted"] != false
+            || (preparation["operation"] == xone_execution_preparation::SOLANA_CLASSIC_ATOMIC_ROUTE)
+                != !route.is_empty()
         {
             return Err(err("SBF_PREPARATION_INVALID"));
         }
@@ -520,6 +640,9 @@ impl Engine {
             bank
         };
         let mut request = json!({"protocol":PROTOCOL,"bank":bank.value,"preparation":preparation,"caller":caller,"recipient":recipient,"sellToken":sell,"buyToken":buy,"maxComputeUnits":self.manifest.max_compute_units});
+        if !route.is_empty() {
+            request["bank"]["routePools"] = json!(route);
+        }
         if let Some(signed) = signed {
             request["signedTransaction"] = signed.into();
         }
@@ -618,9 +741,16 @@ impl Engine {
                 return Err(err("SBF_SIMULATION_TIMEOUT"));
             }
         };
-        if result["protocol"] != PROTOCOL
-            || result["success"] != true
-            || result["sourceBankUnchanged"] != true
+        let reject = return_rejection
+            && result["protocol"] == PROTOCOL
+            && result["success"] == false
+            && result["error"] == "SBF_TRANSACTION_FAILED"
+            && result["sourceBankUnchanged"] == true
+            && bound_instruction_failure(&result, preparation, self.manifest.max_compute_units)?;
+        if !reject
+            && (result["protocol"] != PROTOCOL
+                || result["success"] != true
+                || result["sourceBankUnchanged"] != true)
         {
             return Err(err(result["error"]
                 .as_str()
@@ -644,7 +774,16 @@ impl Engine {
             result["actualInput"] == preparation["quotedInput"]
                 && result["actualOutput"] == preparation["quotedOutput"]
         };
-        if !quantities_match {
+        if !reject && !quantities_match {
+            return Err(err("SBF_AMOUNT_MISMATCH"));
+        }
+        if !reject
+            && !route.is_empty()
+            && (result["routeLegs"] != preparation["routeLegs"]
+                || result["routePathEnds"] != preparation["routePathEnds"]
+                || result["routeAtaCreations"] != preparation["routeAtaCreations"]
+                || result["routeIntermediateBalancesReconciled"] != true)
+        {
             return Err(err("SBF_AMOUNT_MISMATCH"));
         }
         result["level"] = if capture.is_some() {
@@ -675,9 +814,55 @@ impl Engine {
         result["preparationHash"] = preparation["preparationHash"].clone();
         result["planHash"] = preparation["planHash"].clone();
         result["quoteViewId"] = preparation["quoteViewId"].clone();
+        if reject {
+            result["level"] = "RPC_CAPTURE_SBF_INSTRUCTION_REJECTED".into();
+        }
         result["evidenceHash"] = hash(&result)?.into();
         Ok(result)
     }
+}
+
+fn bound_instruction_failure(
+    result: &Value,
+    preparation: &Value,
+    max_compute: u64,
+) -> Result<bool> {
+    let Some(instruction) = result["nativeError"]
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("InstructionError"))
+        .and_then(Value::as_array)
+    else {
+        // Loading or preflight failure is not an observed instruction revert.
+        return Ok(false);
+    };
+    let bad = || err("SBF_REJECTION_BINDING_INVALID");
+    let Some(index) = result["failedInstruction"].as_u64() else {
+        return Err(bad());
+    };
+    let units = result["unitsConsumed"].as_u64().ok_or_else(bad)?;
+    let wire = preparation["unsignedTransaction"]
+        .as_str()
+        .ok_or_else(bad)?;
+    if wire.len() > 1644
+        || instruction.len() != 2
+        || instruction[0].as_u64() != Some(index)
+        || index > u64::from(u8::MAX)
+        || !(instruction[1].as_str().is_some_and(|code| !code.is_empty())
+            || instruction[1].as_object().is_some_and(|custom| {
+                custom.len() == 1
+                    && custom
+                        .get("Custom")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|code| code <= u64::from(u32::MAX))
+            }))
+        || units == 0
+        || units > max_compute
+        || result["transactionSha256"] != digest(&STANDARD.decode(wire).map_err(|_| bad())?)
+    {
+        return Err(bad());
+    }
+    Ok(true)
 }
 fn worker_failure_diagnostic(
     error: &str,
@@ -716,6 +901,35 @@ async fn limited_with_progress(
 #[cfg(test)]
 mod worker_io_tests {
     use super::*;
+
+    #[test]
+    fn captured_instruction_rejection_binds_the_wire_and_execution() {
+        let wire = [1u8; 134];
+        let preparation = json!({"unsignedTransaction":STANDARD.encode(wire)});
+        let accepted = json!({
+            "nativeError":{"InstructionError":[1,{"Custom":17}]},
+            "failedInstruction":1,"unitsConsumed":27,"transactionSha256":digest(&wire),
+        });
+        assert!(bound_instruction_failure(&accepted, &preparation, 100).unwrap());
+        for (field, invalid) in [
+            ("failedInstruction", json!(2)),
+            ("unitsConsumed", json!(0)),
+            ("unitsConsumed", json!(101)),
+            ("transactionSha256", json!("another transaction")),
+        ] {
+            let mut conflicting = accepted.clone();
+            conflicting[field] = invalid;
+            assert_eq!(
+                bound_instruction_failure(&conflicting, &preparation, 100)
+                    .err()
+                    .unwrap()
+                    .0,
+                "SBF_REJECTION_BINDING_INVALID"
+            );
+        }
+        let loading = json!({"nativeError":"BlockhashNotFound"});
+        assert!(!bound_instruction_failure(&loading, &preparation, 100).unwrap());
+    }
     #[tokio::test]
     async fn bounded_output_keeps_the_limit_and_counts_observed_bytes() {
         let progress = AtomicUsize::new(0);

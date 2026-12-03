@@ -300,6 +300,7 @@ fn case(buy_delta: u64, revert: bool) -> Case {
             amount_out: Amount::zero(),
             tokens: vec![TOKEN0.into(), TOKEN1.into()],
             edges: vec![Edge {
+                orca_two_hop: false,
                 pool_id: PAIR.into(),
                 protocol: "uniswap-v2".into(),
                 zero_for_one: true,

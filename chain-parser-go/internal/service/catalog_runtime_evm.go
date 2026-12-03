@@ -95,7 +95,7 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	var templateBinding *V3TemplateBinding
 	data := "0xe6a43905" + strings.Repeat("0", 24) + c.Token0[2:] + strings.Repeat("0", 24) + c.Token1[2:]
 	switch c.Version {
-	case ingest.UniswapV2Factory, ingest.PancakeV2Factory:
+	case ingest.UniswapV2Factory, ingest.PancakeV2Factory, ingest.SushiV2Factory:
 		poolConfig.FeeNumerator, poolConfig.FeeDenominator = 3, 1000
 		if c.Version == ingest.PancakeV2Factory {
 			profile, ok := domain.Protocol(c.Version)
@@ -154,22 +154,30 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	default:
 		return fail(ingest.ErrFactorySource)
 	}
-	var member string
-	if err = client.Call(ctx, "eth_call", []any{map[string]string{"to": c.Factory, "data": data}, map[string]any{"blockHash": a.Hash, "requireCanonical": true}}, &member); err != nil {
-		return fail(err)
-	}
-	if c.Version == ingest.LfjV21Factory {
-		if len(member) != 258 || !strings.HasPrefix(member, "0x") ||
-			member[2:66] != fmt.Sprintf("%064x", c.BinStep) ||
-			(member[130:194] != fmt.Sprintf("%064x", 0) && member[130:194] != fmt.Sprintf("%064x", 1)) ||
-			member[194:] != fmt.Sprintf("%064x", 0) {
+	provenRegistry := r.options.Chain.OPStackV2StateProof &&
+		(c.Version == ingest.AerodromeV2Factory || c.Version == ingest.VelodromeV2Factory) ||
+		r.options.Chain.LFJV21StateProof && c.Version == ingest.LfjV21Factory ||
+		r.options.Chain.SlipstreamStateProof && c.Version == ingest.SlipstreamFactory ||
+		r.options.Chain.SushiV2StateProof && c.Version == ingest.SushiV2Factory ||
+		r.options.Chain.PancakeBscLmStateProof && c.Version == ingest.PancakeV3Factory
+	if !provenRegistry {
+		var member string
+		if err = client.Call(ctx, "eth_call", []any{map[string]string{"to": c.Factory, "data": data}, map[string]any{"blockHash": a.Hash, "requireCanonical": true}}, &member); err != nil {
+			return fail(err)
+		}
+		if c.Version == ingest.LfjV21Factory {
+			if len(member) != 258 || !strings.HasPrefix(member, "0x") ||
+				member[2:66] != fmt.Sprintf("%064x", c.BinStep) ||
+				(member[130:194] != fmt.Sprintf("%064x", 0) && member[130:194] != fmt.Sprintf("%064x", 1)) ||
+				member[194:] != fmt.Sprintf("%064x", 0) {
+				return fail(ingest.ErrFactoryAdmission)
+			}
+			member = "0x" + member[66:130]
+		}
+		address, err := catalogAddressWord(member)
+		if err != nil || address != c.Pool {
 			return fail(ingest.ErrFactoryAdmission)
 		}
-		member = "0x" + member[66:130]
-	}
-	address, err := catalogAddressWord(member)
-	if err != nil || address != c.Pool {
-		return fail(ingest.ErrFactoryAdmission)
 	}
 	if s.PancakeBscLm != nil {
 		if err = bindCatalogPancakeBscLm(ctx, client, s.PancakeBscLm, &poolConfig, a.Hash); err != nil {

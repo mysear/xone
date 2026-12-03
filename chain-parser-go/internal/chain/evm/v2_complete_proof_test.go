@@ -36,6 +36,7 @@ type v2ProofBank struct {
 	proofReads   atomic.Int64
 	chainIDReads atomic.Int64
 	genesisReads atomic.Int64
+	getterReads  atomic.Int64
 }
 
 func v2TrieNodes(t *testing.T, tree *trie.Trie, key []byte) []string {
@@ -58,8 +59,29 @@ func v2TrieNodes(t *testing.T, tree *trie.Trie, key []byte) []string {
 }
 func newV2ProofBank(t *testing.T, fault string) *v2ProofBank {
 	t.Helper()
+	return newV2ProofBankAtFactory(t, fault, "")
+}
+
+func newV2ProofBankAtFactory(t *testing.T, fault, factory string) *v2ProofBank {
+	t.Helper()
 	f := &v2ProofBank{bank: loadCompleteV2OriginalBank(t), state: trie.NewEmpty(nil), storage: map[string]*trie.Trie{}}
 	f.bank.Pool.ChainKey = "evm:1"
+	if factory != "" {
+		for i := range f.bank.Accounts {
+			account := &f.bank.Accounts[i]
+			if account.Address == f.bank.Pool.V2.Factory {
+				account.Address = factory
+			}
+			if account.Address == f.bank.Pool.PoolID {
+				for j := range account.Storage {
+					if common.HexToHash(account.Storage[j].Slot) == common.HexToHash("0x5") {
+						account.Storage[j].Value = common.HexToHash(factory).Hex()
+					}
+				}
+			}
+		}
+		f.bank.Pool.V2.Factory = factory
+	}
 
 	if fault == "slot-limit-token" {
 		for i := range f.bank.Accounts {
@@ -237,9 +259,43 @@ func (f *v2ProofBank) adapter(t *testing.T, fault string) *Adapter {
 			var anchor map[string]any
 			json.Unmarshal(q.Params[0], &address)
 			json.Unmarshal(q.Params[1], &keys)
-			json.Unmarshal(q.Params[2], &anchor)
-			if anchor["blockHash"] != f.bank.StateAnchor.Hash || anchor["requireCanonical"] != true || len(anchor) != 2 {
+			anchorErr := json.Unmarshal(q.Params[2], &anchor)
+			if fault == "number-only" {
+				if anchorErr == nil {
+					if hash, ok := anchor["blockHash"].(string); !ok || !receiptHex(hash, 32) || anchor["requireCanonical"] != true || len(anchor) != 2 {
+						t.Error("proof did not first request a canonical hash")
+					}
+					json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID,
+						"error": map[string]any{"code": -32602, "message": "expected block number"}})
+					return
+				}
+				if string(q.Params[2]) != fmt.Sprintf(`"0x%x"`, f.bank.StateAnchor.Number) {
+					t.Error("proof not requested at the fixed height")
+				}
+			} else if anchor["blockHash"] != f.bank.StateAnchor.Hash || anchor["requireCanonical"] != true || len(anchor) != 2 {
 				t.Error("proof not hash-pinned")
+			}
+			if fault == "proof-window" || fault == "mixed-proof-envelope" {
+				reply := map[string]any{"jsonrpc": "2.0", "id": q.ID,
+					"error": map[string]any{"code": -32602, "message": "distance to target block exceeds maximum proof window"}}
+				if fault == "mixed-proof-envelope" {
+					reply["result"] = f.proof(t, address, keys)
+				}
+				json.NewEncoder(w).Encode(reply)
+				return
+			}
+			if fault == "proof-unavailable" {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if fault == "proof-method-missing" {
+				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID,
+					"error": map[string]any{"code": -32601, "message": "method not found"}})
+				return
+			}
+			if fault == "proof-deadline" {
+				<-r.Context().Done()
+				return
 			}
 			p := f.proof(t, address, keys)
 			if fault == "missing-storage" && len(p.StorageProof) > 0 {
@@ -263,6 +319,9 @@ func (f *v2ProofBank) adapter(t *testing.T, fault string) *Adapter {
 			}
 			respond(p)
 		default:
+			if q.Method == "eth_call" || q.Method == "eth_getCode" {
+				f.getterReads.Add(1)
+			}
 			r.Body = io.NopCloser(strings.NewReader(raw))
 			base.serve(w, r)
 		}
@@ -398,41 +457,142 @@ func TestV2AccountBatchProvesEveryAccountAtOneVerifiedAnchor(t *testing.T) {
 func TestV2BatchEndpointChangeRequiresFreshIdentity(t *testing.T) {
 	bank := newV2ProofBank(t, "")
 	a := bank.adapter(t, "")
-	limits := nativeProofTestLimits()
-	var endpoint proofEndpointIdentity
-	reader, err := newNativeProofReaderForEndpoint(context.Background(), a, limits, &endpoint)
+	ctx := context.Background()
+	block, err := a.Block(ctx, fmt.Sprintf("0x%x", bank.bank.StateAnchor.Number))
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader.cancel()
+	block, _, err = a.ReadQualifiedReceipts(ctx, block, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := *block.NativeCoverage.StateAnchor
+	limits := nativeProofTestLimits()
+	budget := receiptProofBudget{remaining: limits.MaxBytes}
+	plan, err := planContractStorage(ctx, ContractStorageSource{ChainKey: a.Chain.Key, GenesisHash: a.Chain.Genesis}, anchor, []string{"0x8"}, &budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var endpoint proofEndpointIdentity
+	if _, _, err = a.readNativeContractAccountProof(ctx, anchor, bank.bank.Pool.PoolID, plan, limits, &endpoint); err != nil {
+		t.Fatal(err)
+	}
 	original := endpoint
-	for _, wrong := range []string{"chain", "genesis"} {
+	for _, wrong := range []string{"wrong-chain", "wrong-genesis"} {
 		t.Run(wrong, func(t *testing.T) {
-			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var request struct{ Method string }
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Error(err)
-					return
-				}
-				var result any
-				switch request.Method {
-				case "eth_chainId":
-					result = "0x1"
-					if wrong == "chain" {
-						result = "0x2"
-					}
-				case "eth_getBlockByNumber":
-					result = map[string]string{"hash": "0x00"}
-				default:
-					t.Errorf("unexpected request %s", request.Method)
-				}
-				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
-			}))
-			t.Cleanup(other.Close)
-			a.Client = rpc.New([]string{other.URL}, time.Second, 1<<20)
-			reader, err := newNativeProofReaderForEndpoint(context.Background(), a, limits, &endpoint)
-			if reader != nil || err == nil || err.Error() != "BLOCK_BODY_FINGERPRINT" || endpoint != original {
+			a.Client = bank.adapter(t, wrong).Client
+			before := bank.proofReads.Load()
+			_, _, err := a.readNativeContractAccountProof(ctx, anchor, bank.bank.Pool.PoolID, plan, limits, &endpoint)
+			if err == nil || err.Error() != "BLOCK_BODY_FINGERPRINT" || endpoint != original || bank.proofReads.Load() != before {
 				t.Fatal("new endpoint inherited identity", err)
+			}
+		})
+	}
+}
+
+func TestV2AccountProofBatchContinuesOnlyAfterProviderUnavailability(t *testing.T) {
+	for _, fault := range []string{"proof-unavailable", "proof-method-missing", "proof-window", "proof-deadline", "bad-node", "mixed-proof-envelope", "dedicated-proof-unavailable"} {
+		t.Run(fault, func(t *testing.T) {
+			peer := newV2ProofBank(t, "")
+			a := peer.adapter(t, "")
+			ctx := context.Background()
+			block, err := a.Block(ctx, fmt.Sprintf("0x%x", peer.bank.StateAnchor.Number))
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, _, err = a.ReadQualifiedReceipts(ctx, block, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			main := newV2ProofBank(t, "")
+			primary := main.adapter(t, strings.TrimPrefix(fault, "dedicated-")).Client.URLs[0]
+			backup := a.Client.URLs[0]
+			a.Client = rpc.New([]string{primary, backup}, 3*time.Second, 16<<20)
+			if fault == "proof-deadline" {
+				digest := sha256.Sum256([]byte(primary))
+				primaryID := fmt.Sprintf("rpc-%x", digest[:12])
+				var failures []rpc.TransportFailure
+				a.Client.SetTransportFailureRecorder(func(scope context.Context, provider, method string, params json.RawMessage, failure rpc.TransportFailure) error {
+					if scope.Err() != nil || provider != primaryID || method != "eth_getProof" || !strings.Contains(string(params), block.Hash) {
+						t.Fatalf("transport record lost its live scope or request binding: %s %s %s", provider, method, params)
+					}
+					failures = append(failures, failure)
+					return nil
+				})
+				t.Cleanup(func() {
+					if len(failures) != 1 || failures[0].Phase != "request" || failures[0].Reason != "timeout" {
+						t.Fatalf("expected the primary deadline evidence, got %+v", failures)
+					}
+				})
+			}
+			if fault == "dedicated-proof-unavailable" {
+				a.Chain.ProofRPCURL = primary
+			}
+			batch := accountProofBatch{adapter: a, block: block, ctx: ctx}
+			before := block.nativeSession.remaining
+			ids := peer.chainIDReads.Load()
+			pool := peer.bank.Pool.PoolID
+			first, err := batch.read(pool, []string{"0x8"})
+			if fault == "bad-node" || fault == "mixed-proof-envelope" || fault == "dedicated-proof-unavailable" {
+				if err == nil || peer.proofReads.Load() != 0 || block.nativeSession.remaining != 0 || batch.endpoint.url != "" {
+					t.Fatalf("rejected read used backup or left reusable state: %v", err)
+				}
+				return
+			}
+			if err != nil || batch.endpoint.url != backup || main.proofReads.Load() == 0 ||
+				peer.chainIDReads.Load() != ids+1 || peer.proofReads.Load() != 1 {
+				t.Fatalf("backup did not prove the target with its own identity: %v", err)
+			}
+			if fault == "proof-window" && main.proofReads.Load() != 1 {
+				t.Fatal("the primary was retried after it reported its proof window")
+			}
+			if first.ProofBytesUsed != before-block.nativeSession.remaining {
+				t.Fatal("failed attempt and successful proof did not share the block budget")
+			}
+			primaryReads := main.proofReads.Load()
+			second, err := batch.read(pool, []string{"0x8"})
+			if err != nil || second.Account.StateAnchor != first.Account.StateAnchor ||
+				main.proofReads.Load() != primaryReads || peer.proofReads.Load() != 2 || peer.chainIDReads.Load() != ids+1 {
+				t.Fatalf("follow-up proof did not reuse the verified endpoint: %v", err)
+			}
+		})
+	}
+}
+
+func TestNumberedAccountProofUsesOnlyTheCommittedTargetState(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		t.Run(fmt.Sprintf("foreign-state=%t", foreign), func(t *testing.T) {
+			body := newV2ProofBank(t, "")
+			a := body.adapter(t, "")
+			ctx := context.Background()
+			block, err := a.Block(ctx, fmt.Sprintf("0x%x", body.bank.StateAnchor.Number))
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, _, err = a.ReadQualifiedReceipts(ctx, block, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fault := ""
+			if foreign {
+				fault = "committed-reserves"
+			}
+			state := newV2ProofBank(t, fault)
+			a.Client = rpc.New([]string{state.adapter(t, "number-only").Client.URLs[0], a.Client.URLs[0]}, 3*time.Second, 16<<20)
+			batch := accountProofBatch{adapter: a, block: block, ctx: ctx}
+			pool := body.bank.Pool.PoolID
+			proof, err := batch.read(pool, []string{"0x8"})
+			if foreign {
+				if err == nil || state.proofReads.Load() != 2 || body.proofReads.Load() != 0 || batch.endpoint.url != "" {
+					t.Fatalf("incompatible state was accepted or retried on the backup: %v", err)
+				}
+				return
+			}
+			if err != nil || proof.Account.StateAnchor.BlockHash != block.Hash || !batch.endpoint.numberedProof || state.proofReads.Load() != 2 {
+				t.Fatalf("fixed-height state was not verified: %+v %v", proof.Account.StateAnchor, err)
+			}
+			if _, err = batch.read(pool, []string{"0x7"}); err != nil || state.proofReads.Load() != 3 || state.chainIDReads.Load() != 1 {
+				t.Fatalf("verified endpoint and selector were not reused: %v", err)
 			}
 		})
 	}

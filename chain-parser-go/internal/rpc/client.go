@@ -68,6 +68,11 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	req.Header.Set("Content-Type", "application/json")
 	res, e := c.HTTP.Do(req)
 	if e != nil {
+		if res == nil {
+			if err := c.recordTransportFailure(ctx, endpointID(url), method, b, "request", e); err != nil {
+				return err
+			}
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -79,7 +84,11 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	defer res.Body.Close()
 	requestBytes := b
 	b, e = io.ReadAll(io.LimitReader(res.Body, int64(c.MaxBytes)+1))
-	if e == nil && len(b) <= c.MaxBytes {
+	if e != nil {
+		if err := c.recordTransportFailure(ctx, endpointID(url), method, requestBytes, "body", e); err != nil {
+			return err
+		}
+	} else if len(b) <= c.MaxBytes {
 		if err := c.recordResponse(ctx, endpointID(url), method, requestBytes, b, res.StatusCode); err != nil {
 			return err
 		}
@@ -112,9 +121,16 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return errors.New("RPC_INVALID_ENVELOPE")
 	}
 	if response.Error != nil {
+		if method == "eth_getProof" && response.Result != nil {
+			return errors.New("RPC_INVALID_ENVELOPE")
+		}
 		code := fmt.Sprintf("RPC_ERROR_%d", response.Error.Code)
 		if response.Error.Code == -32602 && strings.HasPrefix(response.Error.Message, "Archive requests require a personal token.") {
 			return &CallError{Class: AccessDenied, Code: "RPC_ARCHIVE_ACCESS_DENIED"}
+		}
+		if method == "eth_getProof" && (response.Error.Code == -32602 || response.Error.Code == -32603) &&
+			response.Error.Message == "distance to target block exceeds maximum proof window" {
+			return &CallError{Class: Unavailable, Code: "RPC_PROOF_WINDOW_UNAVAILABLE"}
 		}
 		// Public dRPC and OnFinality gateways can report throttling in a
 		// successful HTTP response.

@@ -21,12 +21,20 @@ pub struct AdmittedCatalog {
     pub chain_key: String,
     pub genesis_hash: String,
     pub pools: Vec<PoolConfig>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_execution_accounts: bool,
 }
 pub fn read_bounded<T: serde::de::DeserializeOwned>(path: &Path, max: usize) -> Result<T> {
-    let file = std::fs::File::open(path).map_err(|_| err("BANK_AUTHORITY_UNAVAILABLE"))?;
+    let file = std::fs::File::open(path).map_err(|error| {
+        err(if error.kind() == std::io::ErrorKind::NotFound {
+            "BANK_AUTHORITY_UNAVAILABLE"
+        } else {
+            "BANK_AUTHORITY_READ"
+        })
+    })?;
     if !file
         .metadata()
-        .map_err(|_| err("BANK_AUTHORITY_UNAVAILABLE"))?
+        .map_err(|_| err("BANK_AUTHORITY_READ"))?
         .is_file()
     {
         return Err(err("BANK_AUTHORITY_FILE"));
@@ -66,6 +74,7 @@ impl AdmittedCatalog {
     pub fn chain(&self, original: &Chain) -> Chain {
         let mut c = original.clone();
         c.pools = self.pools.clone();
+        c.solana_capture_execution_accounts = self.capture_execution_accounts;
         c
     }
 }

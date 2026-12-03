@@ -440,6 +440,7 @@ async fn run_seed_scope_rpc(
         accounts: std::sync::Arc::new(accounts),
         calls: calls.clone(),
         change_anchor: false,
+        first_account_slot: 100,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -68,6 +68,11 @@ type NativeValuationConfig struct {
 	Policies           []NativePricePolicy `json:"policies"`
 }
 
+type SolanaNativeValuationConfig struct {
+	ObservationsFile string              `json:"observations_file"`
+	Policies         []NativePricePolicy `json:"policies"`
+}
+
 func canonicalPriceHex(s string, n int) bool {
 	if len(s) != n*2 {
 		return false
@@ -94,18 +99,26 @@ func (v NativeValuationConfig) valid(chains []Chain) bool {
 	if path := v.PublicationJournal; path != nil && (*path == "" || len(*path) > 4096 || strings.ContainsRune(*path, '\x00') || *path == v.ObservationsFile) {
 		return false
 	}
-	if v.ObservationsFile == "" || len(v.ObservationsFile) > 4096 || strings.ContainsRune(v.ObservationsFile, '\x00') || len(v.Policies) == 0 || len(v.Policies) > 128 {
+	return validPriceBook(v.ObservationsFile, v.Policies, chains, false)
+}
+
+func (v SolanaNativeValuationConfig) valid(chains []Chain) bool {
+	return validPriceBook(v.ObservationsFile, v.Policies, chains, true)
+}
+
+func validPriceBook(path string, policies []NativePricePolicy, chains []Chain, solana bool) bool {
+	if path == "" || len(path) > 4096 || strings.ContainsRune(path, '\x00') || len(policies) == 0 || len(policies) > 128 {
 		return false
 	}
 	pairs := map[string]bool{}
-	for _, p := range v.Policies {
+	for _, p := range policies {
 		pair := p.ChainKey + "/" + p.GenesisHash + "/" + p.Token
-		if pairs[pair] || domain.ValidateChain(p.ChainKey) != nil || !strings.HasPrefix(p.ChainKey, "evm:") || len(p.GenesisHash) != 66 || !strings.HasPrefix(p.GenesisHash, "0x") || !canonicalPriceHex(p.GenesisHash[2:], 32) || p.GenesisHash == "0x"+strings.Repeat("0", 64) || domain.ValidateEVMAddress(p.Token) != nil || p.Token == "0x"+strings.Repeat("0", 40) || !priceName(p.SourceID) || len(p.Signers) < 2 || len(p.Signers) > 16 || p.Threshold < 2 || p.Threshold > len(p.Signers) || p.MaxAgeMS == 0 || p.MaxAgeMS > 3600000 || p.MaxValidityMS == 0 || p.MaxValidityMS > 3600000 {
+		if !p.validAsset(solana) || pairs[pair] || domain.ValidateChain(p.ChainKey) != nil || !priceName(p.SourceID) || len(p.Signers) < 2 || len(p.Signers) > 16 || p.Threshold < 2 || p.Threshold > len(p.Signers) || p.MaxAgeMS == 0 || p.MaxAgeMS > 3600000 || p.MaxValidityMS == 0 || p.MaxValidityMS > 3600000 {
 			return false
 		}
 		found := false
 		for _, chain := range chains {
-			found = found || chain.Key == p.ChainKey && chain.Genesis == p.GenesisHash
+			found = found || chain.Key == p.ChainKey && chain.Genesis == p.GenesisHash && (!solana || len(chain.RPCURLs) > 0)
 		}
 		if !found {
 			return false
@@ -123,4 +136,11 @@ func (v NativeValuationConfig) valid(chains []Chain) bool {
 		pairs[pair] = true
 	}
 	return true
+}
+
+func (p NativePricePolicy) validAsset(solana bool) bool {
+	if solana {
+		return strings.HasPrefix(p.ChainKey, "solana:") && len(p.GenesisHash) <= 44 && len(p.Token) <= 44 && domain.ValidateSolanaPubkey(p.GenesisHash) == nil && domain.ValidateSolanaPubkey(p.Token) == nil
+	}
+	return strings.HasPrefix(p.ChainKey, "evm:") && len(p.GenesisHash) == 66 && strings.HasPrefix(p.GenesisHash, "0x") && canonicalPriceHex(p.GenesisHash[2:], 32) && p.GenesisHash != "0x"+strings.Repeat("0", 64) && domain.ValidateEVMAddress(p.Token) == nil && p.Token != "0x"+strings.Repeat("0", 40)
 }

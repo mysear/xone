@@ -294,9 +294,21 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
         .unwrap();
         let after_fee = 10_003 * 9_975;
         let output = after_fee * reserve_out / (reserve_in * 10_000 + after_fee);
-        let limit = after_fee * reserve_out / (reserve_in * 10_000);
+        let limit = output;
         assert_eq!(quote["estimateOnly"], true);
         assert_eq!(quote["grossBuyAmount"], output.to_string());
+        let scope = &quote["quality"]["retainedAllocationScope"];
+        assert_eq!(scope["pathCount"], 1);
+        assert_eq!(scope["maxSplits"], 1);
+        assert_eq!(scope["gridParts"], api.config.config.routing.split_parts);
+        assert_eq!(
+            scope["pathOrderSha256"],
+            xone_domain::hash(&(
+                "xone-retained-path-order/1",
+                vec![&quote["routes"][0]["path"]["edges"]],
+            ))
+            .unwrap()
+        );
         assert_eq!(
             quote["quality"]["objectiveBound"],
             json!({
@@ -333,9 +345,23 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
         .unwrap();
         let numerator = reserve_in * output * 10_000;
         let required = numerator / ((reserve_out - output) * 9_975) + 1;
-        let limit = numerator.div_ceil(reserve_out * 9_975);
+        let limit = numerator.div_ceil((reserve_out - output) * 9_975);
         assert_eq!(quote["estimateOnly"], true);
         assert_eq!(quote["requiredSellAmount"], required.to_string());
+        let scope = &quote["quality"]["retainedAllocationScope"];
+        assert_eq!(scope["pathCount"], 1);
+        assert_eq!(
+            scope["maxEvaluations"],
+            api.config.config.routing.max_expansions
+        );
+        assert_eq!(
+            scope["pathOrderSha256"],
+            xone_domain::hash(&(
+                "xone-retained-path-order/1",
+                vec![&quote["routes"][0]["edges"]],
+            ))
+            .unwrap()
+        );
         assert_eq!(
             quote["quality"]["objectiveBound"],
             json!({
@@ -346,6 +372,77 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
                 "gapAtoms": (required - limit).to_string(),
             })
         );
+    }
+}
+
+#[tokio::test]
+async fn normal_quotes_and_estimates_publish_retained_amount_bound_stops() {
+    let mut cfg = config();
+    cfg.config.routing.max_splits = 2;
+    cfg.config.routing.split_parts = 32;
+    cfg.config.routing.max_expansions = 20;
+    cfg.config.api.quote_timeout_ms = 5_000;
+    let api = Api::new(cfg).unwrap();
+    let mut snapshot = baseline();
+    snapshot.pools.truncate(2);
+    let sell = format!("0x{:040x}", 31);
+    let buy = format!("0x{:040x}", 32);
+    for (pool, reserve) in snapshot.pools.iter_mut().zip(["2000", "1100"]) {
+        pool.token0.clone_from(&sell);
+        pool.token1.clone_from(&buy);
+        pool.reserve0 = "1000".parse().unwrap();
+        pool.reserve1 = reserve.parse().unwrap();
+    }
+    snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    for funded in [false, true] {
+        for exact_out in [false, true] {
+            let mut body = request();
+            body["sellToken"] = json!(sell);
+            body["buyToken"] = json!(buy);
+            if !funded {
+                body.as_object_mut().unwrap().remove("caller");
+                body.as_object_mut().unwrap().remove("recipient");
+            }
+            let endpoint = if exact_out {
+                body["kind"] = json!("EXACT_OUT");
+                body.as_object_mut().unwrap().remove("sellAmount");
+                body["buyAmount"] = json!("181");
+                body["maxSellAmount"] = json!("1000");
+                "/v1/quote-exact-out"
+            } else {
+                body["sellAmount"] = json!("100");
+                "/v1/quote"
+            };
+            let response = api
+                .handler()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header("authorization", format!("Bearer {}", api.config.token))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let quote: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{quote}");
+            let search = &quote["quality"]["allocationSearch"];
+            assert_eq!(search["stoppedAtAmountBound"], true, "{quote}");
+            assert_eq!(search["evaluations"], 2);
+            assert_eq!(search["exhaustiveWithinGrid"], false);
+            let proof = &quote["quality"]["objectiveBound"];
+            assert_eq!(proof["candidatePaths"], 2);
+            assert_eq!(proof["limitAtoms"], if exact_out { "100" } else { "181" });
+            assert_eq!(proof["gapAtoms"], "0");
+        }
     }
 }
 

@@ -62,6 +62,7 @@ impl Fixture {
             auto_reorg_window: 32,
             analysis_interval_ms: 0,
             solana_rpc_account_batch_size: None,
+            solana_capture_execution_accounts: false,
         };
         let mut state = vec![0; 637];
         state[..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);

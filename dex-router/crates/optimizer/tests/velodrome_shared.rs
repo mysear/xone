@@ -29,6 +29,7 @@ fn sequential_velodrome_allocations_match_original_post_state_in_both_directions
                 amount_out: Amount::zero(),
                 tokens: vec![sell.clone(), buy.clone()],
                 edges: vec![Edge {
+                    orca_two_hop: false,
                     pool_id: pool.pool_id.clone(),
                     protocol: pool.protocol.clone(),
                     zero_for_one: zero,

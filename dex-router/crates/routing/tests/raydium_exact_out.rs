@@ -20,6 +20,7 @@ fn raydium_exact_out_routes_preserve_native_state_and_atomic_rejection() {
         let p: Pool = serde_json::from_value(c["pool"].clone()).unwrap();
         let zero = c["zero_for_one"].as_bool().unwrap();
         let edge = Edge {
+            orca_two_hop: false,
             from_token: None,
             pool_id: p.pool_id.clone(),
             protocol: p.protocol.clone(),
@@ -94,6 +95,7 @@ fn raydium_sequential_both_direction_post_states_match_original_helpers() {
             let pool = state.values().next().unwrap();
             let zero = step["zero_for_one"].as_bool().unwrap();
             let edge = Edge {
+                orca_two_hop: false,
                 from_token: None,
                 pool_id: pool.pool_id.clone(),
                 protocol: pool.protocol.clone(),

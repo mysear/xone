@@ -38,6 +38,7 @@ fn fixture(reverse: bool) -> (Plan, Vec<Pool>) {
         path: PathQuote {
             amount_in: amount.clone(),
             edges: vec![Edge {
+                orca_two_hop: false,
                 pool_id: PAIR.into(),
                 protocol: "uniswap-v2".into(),
                 zero_for_one: !reverse,

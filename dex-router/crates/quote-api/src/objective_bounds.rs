@@ -1,21 +1,78 @@
 use serde_json::{json, Value};
-use xone_domain::Result;
-use xone_optimizer::constant_product_bound::{Bound, GraphBound, Objective, PoolIndex};
+use xone_domain::{hash, Amount, Result};
+use xone_optimizer::{
+    constant_product_bound::{Bound, GraphBound, Objective, PoolIndex},
+    exact_out::ExactOutAllocation,
+    Allocation, OptimizationLimits,
+};
 use xone_routing::{Budget, Edge, SearchControl};
 use xone_state_replica::QuoteView;
 
+fn single_route_baseline(objective: &str, edges: &[Edge], sell: &Amount, buy: &Amount) -> Value {
+    json!({
+        "scope": "EVALUATED_FEASIBLE_SINGLE_ROUTES_ON_QUOTE_SNAPSHOT",
+        "objective": objective,
+        "pools": edges.iter().map(|edge| &edge.pool_id).collect::<Vec<_>>(),
+        "requiredSellAmount": sell,
+        "grossBuyAmount": buy,
+    })
+}
+
+pub(super) fn exact_in_baseline(baseline: &Allocation) -> Option<Value> {
+    let [route] = baseline.routes.as_slice() else {
+        return None;
+    };
+    Some(single_route_baseline(
+        "MAXIMUM_GROSS_BUY_AMOUNT",
+        &route.path.edges,
+        &baseline.sell_amount,
+        &baseline.gross_buy_amount,
+    ))
+}
+
+pub(super) fn exact_out_baseline(baseline: &ExactOutAllocation) -> Option<Value> {
+    let [route] = baseline.routes.as_slice() else {
+        return None;
+    };
+    Some(single_route_baseline(
+        "MINIMUM_REQUIRED_SELL_AMOUNT",
+        &route.edges,
+        &baseline.required_input,
+        baseline.gross_output(),
+    ))
+}
+
 pub(super) struct QuoteBounds {
+    allocation_scope: Value,
     retained: Option<Bound>,
     graph: Option<GraphBound>,
+    stopped_at_bound: bool,
+    off_grid_evaluations: usize,
+    selected_outside_grid: bool,
+}
+
+pub(super) struct AllocationBounds {
+    pub(super) deadline_hit: bool,
+    pub(super) attained: Option<Bound>,
+    pub(super) off_grid_evaluations: usize,
+    pub(super) selected_outside_grid: bool,
 }
 
 impl QuoteBounds {
     pub(super) fn publish(self, quality: &mut Value) {
+        quality["retainedAllocationScope"] = self.allocation_scope;
         if let Some(bound) = self.retained {
             quality["objectiveBound"] = json!(bound);
         }
         if let Some(bound) = self.graph {
             quality["graphObjectiveBound"] = json!(bound);
+        }
+        if self.stopped_at_bound {
+            quality["allocationSearch"]["stoppedAtAmountBound"] = true.into();
+        }
+        if self.off_grid_evaluations > 0 {
+            quality["allocationSearch"]["offGridEvaluations"] = self.off_grid_evaluations.into();
+            quality["allocationSearch"]["selectedOutsideGrid"] = self.selected_outside_grid.into();
         }
     }
 }
@@ -26,19 +83,46 @@ pub(super) fn evaluate<'a>(
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
     truncated: Option<(Budget, SearchControl<'_>)>,
+    allocation: AllocationBounds,
+    limits: OptimizationLimits,
 ) -> Result<QuoteBounds> {
-    let Some(index) = PoolIndex::new(&view.pools) else {
-        return Ok(QuoteBounds {
-            retained: None,
-            graph: None,
-        });
+    let paths = paths.into_iter().collect::<Vec<_>>();
+    let amount = match &objective {
+        Objective::ExactIn { input, .. } => *input,
+        Objective::ExactOut { output, .. } => *output,
     };
-    let retained = index.evaluate(paths, objective)?;
-    let graph = match truncated {
-        Some((budget, control)) if retained.is_some() => {
+    let parts = limits.distinct_parts(amount);
+    let mut bounds = QuoteBounds {
+        allocation_scope: json!({
+            "version": 1,
+            "pathOrderSha256": hash(&("xone-retained-path-order/1", &paths))?,
+            "pathCount": paths.len(),
+            "gridParts": parts,
+            "maxSplits": limits.max_splits.min(paths.len()).min(parts),
+            "maxEvaluations": limits.max_evaluations,
+            "rounding": "CUMULATIVE_FLOOR_ATOMIC_UNITS",
+            "eachCandidateAtMostOnce": true,
+        }),
+        stopped_at_bound: allocation.attained.is_some(),
+        off_grid_evaluations: allocation.off_grid_evaluations,
+        selected_outside_grid: allocation.selected_outside_grid,
+        retained: allocation.attained,
+        graph: None,
+    };
+    if allocation.deadline_hit {
+        return Ok(bounds);
+    }
+    let Some(index) = PoolIndex::new(&view.pools) else {
+        return Ok(bounds);
+    };
+    if bounds.retained.is_none() {
+        bounds.retained = index.evaluate(paths, objective)?;
+    }
+    bounds.graph = match truncated {
+        Some((budget, control)) if bounds.retained.is_some() => {
             index.evaluate_graph(&view.graph, endpoints, budget, control, objective)?
         }
         _ => None,
     };
-    Ok(QuoteBounds { retained, graph })
+    Ok(bounds)
 }

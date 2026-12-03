@@ -59,6 +59,7 @@ fn bound(c: &Value) -> (BoundEvmExactOutExecution, Vec<Pool>) {
                 })
                 .unwrap();
             Edge {
+                orca_two_hop: false,
                 pool_id: p.pool_id.clone(),
                 protocol: p.protocol.clone(),
                 zero_for_one: p.token0 == from,

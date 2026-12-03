@@ -74,6 +74,16 @@ func ParseLiquidityNet(s string) (*big.Int, error) {
 	}
 	return n, nil
 }
+
+func V3MaxLiquidityPerTick(spacing int32) (*big.Int, error) {
+	if spacing <= 0 || spacing >= 16384 {
+		return nil, errors.New("V3_STATE_LIMIT")
+	}
+	numTicks := (MaxV3Tick/spacing - MinV3Tick/spacing) + 1
+	maxUint128 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1))
+	return maxUint128.Quo(maxUint128, big.NewInt(int64(numTicks))), nil
+}
+
 func (v V3State) Validate() error {
 	if v.FactoryCodeSHA256 != "" {
 		if e := ValidateEVMIdentity(v.Factory, v.FactoryCodeSHA256); e != nil {
@@ -141,8 +151,10 @@ func (v V3State) Validate() error {
 	if len(expected) != len(v.Ticks) {
 		return errors.New("V3_INCOMPLETE_TICKS")
 	}
-	numTicks := (MaxV3Tick / v.TickSpacing) - (MinV3Tick / v.TickSpacing) + 1
-	maxGross := new(big.Int).Quo(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)), big.NewInt(int64(numTicks)))
+	maxGross, e := V3MaxLiquidityPerTick(v.TickSpacing)
+	if e != nil {
+		return e
+	}
 	for i, t := range v.Ticks {
 		if t.Tick != expected[i] {
 			return errors.New("V3_INCOMPLETE_TICKS")

@@ -1,3 +1,4 @@
+use crate::reserve_curve_bound::{self, Curve, Quantity};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::Serialize;
@@ -25,7 +26,7 @@ pub enum Objective<'a> {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bound {
     scope: &'static str,
@@ -33,6 +34,18 @@ pub struct Bound {
     candidate_paths: usize,
     limit_atoms: String,
     gap_atoms: String,
+    #[serde(skip)]
+    strict_delivery: bool,
+}
+
+impl Bound {
+    pub(super) fn is_tight(&self) -> bool {
+        self.gap_atoms == "0"
+    }
+
+    pub(super) fn has_strict_delivery(&self) -> bool {
+        self.strict_delivery
+    }
 }
 
 #[derive(Serialize)]
@@ -195,6 +208,7 @@ struct PathRates {
     input: BigUint,
     scope: Scope,
     effective_input_reserve: Option<BigUint>,
+    curves: Vec<Curve>,
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +229,33 @@ pub fn evaluate<'a>(
         return Ok(None);
     };
     index.evaluate(paths, objective)
+}
+
+pub(super) fn reserve_split_proposals<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+    amount: &Amount,
+    quantity: Quantity,
+    max_splits: usize,
+) -> Vec<Vec<(usize, BigUint)>> {
+    let Some(index) = PoolIndex::new(pools) else {
+        return Vec::new();
+    };
+    let Some(rates) = max_path_rate(
+        &index.by_id,
+        paths,
+        matches!(quantity, Quantity::Output),
+        Coverage::Retained,
+    ) else {
+        return Vec::new();
+    };
+    reserve_curve_bound::split_proposals(
+        &rates.curves,
+        (&rates.output, &rates.input),
+        &amount.0,
+        quantity,
+        max_splits,
+    )
 }
 
 fn evaluate_index<'a>(
@@ -238,19 +279,25 @@ fn evaluate_index<'a>(
         input: input_rate,
         scope,
         effective_input_reserve,
+        curves,
     } = rates;
     let (kind, limit, gap) = match objective {
         Objective::ExactIn {
             input,
             selected_output,
         } => {
-            let limit = if let Some(reserve) = effective_input_reserve {
+            let mut limit = if let Some(reserve) = effective_input_reserve {
                 // Jensen's inequality with weights Ki / sum(Ki), after
                 // relaxing every path to the best initial rate in the set.
-                (&input.0 * output_rate * &reserve) / (input_rate * (&reserve + &input.0))
+                (&input.0 * &output_rate * &reserve) / (&input_rate * (&reserve + &input.0))
             } else {
-                (&input.0 * output_rate) / input_rate
+                (&input.0 * &output_rate) / &input_rate
             };
+            if let Some(tighter) =
+                reserve_curve_bound::output_upper(&curves, (&output_rate, &input_rate), &input.0)
+            {
+                limit = limit.min(tighter);
+            }
             if limit < selected_output.0 {
                 return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
             }
@@ -261,18 +308,26 @@ fn evaluate_index<'a>(
             output,
             selected_input,
         } => {
-            let scaled_output = &output.0 * input_rate;
+            let scaled_output = &output.0 * &input_rate;
             let (numerator, denominator) = if let Some(reserve) = effective_input_reserve {
-                let output_capacity = output_rate * &reserve;
+                let output_capacity = &output_rate * &reserve;
                 if scaled_output >= output_capacity {
                     return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
                 }
                 let denominator = output_capacity - &scaled_output;
                 (scaled_output * reserve, denominator)
             } else {
-                (scaled_output, output_rate)
+                (scaled_output, output_rate.clone())
             };
-            let limit = (numerator + &denominator - BigUint::one()) / denominator;
+            let mut limit = (numerator + &denominator - BigUint::one()) / denominator;
+            if let Some(tighter) = reserve_curve_bound::input_lower(
+                &curves,
+                (&output_rate, &input_rate),
+                &output.0,
+                &selected_input.0,
+            ) {
+                limit = limit.max(tighter);
+            }
             if limit > selected_input.0 {
                 return Err(err("CONSTANT_PRODUCT_BOUND_MISMATCH"));
             }
@@ -280,6 +335,13 @@ fn evaluate_index<'a>(
             ("REQUIRED_INPUT_LOWER_BOUND", limit, gap)
         }
     };
+    let strict_delivery = matches!(
+        scope,
+        Scope::StandardUniswapV2
+            | Scope::WithReserveV2
+            | Scope::WithPancakeV2
+            | Scope::WithReserveAndPancakeV2
+    );
     let scope = match coverage {
         Coverage::Graph if scope == Scope::WithConcentratedPools => {
             "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
@@ -330,6 +392,7 @@ fn evaluate_index<'a>(
         candidate_paths,
         limit_atoms: limit.to_string(),
         gap_atoms: gap.to_string(),
+        strict_delivery,
     }))
 }
 
@@ -343,6 +406,7 @@ fn max_path_rate<'a>(
     let mut best: Option<(BigUint, BigUint)> = None;
     let mut scope = Scope::StandardUniswapV2;
     let mut effective_input_reserve = Some(BigUint::zero());
+    let mut curves = Vec::new();
     for path in paths {
         if path.is_empty() {
             return None;
@@ -392,7 +456,7 @@ fn max_path_rate<'a>(
                 return None;
             }
             if effective_input_reserve.is_some() {
-                if *edge_scope == Scope::WithReserveV2 {
+                if matches!(*edge_scope, Scope::WithReserveV2 | Scope::WithPancakeV2) {
                     // Coalescing same-direction fills at the starting reserves
                     // can only improve output: sequential fills keep fees in
                     // the input reserve and intermediate integer rounding
@@ -403,6 +467,7 @@ fn max_path_rate<'a>(
                         + &output_rate * (pool.fee_denominator - pool.fee_numerator);
                 } else {
                     effective_input_reserve = None;
+                    curves.clear();
                 }
             }
             output_rate *= &*numerator;
@@ -412,6 +477,11 @@ fn max_path_rate<'a>(
         if let Some(reserve) = &mut effective_input_reserve {
             // Rounding B/C up relaxes this path's finite-size curve.
             *reserve += (&input_rate + &curvature - BigUint::one()) / &curvature;
+            curves.push(Curve {
+                output: output_rate.clone(),
+                input: input_rate.clone(),
+                curvature,
+            });
         }
         if best
             .as_ref()
@@ -432,6 +502,7 @@ fn max_path_rate<'a>(
         input,
         scope,
         effective_input_reserve,
+        curves,
     })
 }
 
@@ -827,6 +898,7 @@ mod tests {
 
     fn edge(pool: &Pool, zero_for_one: bool) -> Edge {
         Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: pool.protocol.clone(),
             pool_id: pool.pool_id.clone(),
@@ -986,6 +1058,61 @@ mod tests {
             Coverage::Retained
         )
         .is_none());
+    }
+
+    #[test]
+    fn unequal_reserve_curves_close_both_integer_gaps_when_one_pool_wins() {
+        let mut strong = pool();
+        strong.protocol = "uniswap-v2".into();
+        strong.adapter_version = "uniswap-v2/1".into();
+        strong.v2 = None;
+        strong.reserve0 = "1000".parse().unwrap();
+        strong.reserve1 = "2000".parse().unwrap();
+        let mut weak = strong.clone();
+        weak.pool_id = format!("0x{:040x}", 100);
+        weak.reserve1 = "1100".parse().unwrap();
+        let pools = [strong, weak];
+        let routes = [[edge(&pools[0], true)], [edge(&pools[1], true)]];
+        let swap = |pool: &Pool, input: u128| {
+            if input == 0 {
+                return 0;
+            }
+            997 * input * pool.reserve1.0.to_string().parse::<u128>().unwrap()
+                / (1000 * pool.reserve0.0.to_string().parse::<u128>().unwrap() + 997 * input)
+        };
+        let best_output = |input| {
+            (0..=input)
+                .map(|left| swap(&pools[0], left) + swap(&pools[1], input - left))
+                .max()
+                .unwrap()
+        };
+        let output = best_output(100);
+        let input = (1..=100)
+            .find(|&amount| best_output(amount) >= output)
+            .unwrap();
+        assert_eq!((input, output), (100, 181));
+        for (objective, expected) in [
+            (
+                Objective::ExactIn {
+                    input: &Amount(input.into()),
+                    selected_output: &Amount(output.into()),
+                },
+                "181",
+            ),
+            (
+                Objective::ExactOut {
+                    output: &Amount(output.into()),
+                    selected_input: &Amount(input.into()),
+                },
+                "100",
+            ),
+        ] {
+            let bound = evaluate(&pools, routes.iter().map(|path| path.as_slice()), objective)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bound.limit_atoms, expected);
+            assert_eq!(bound.gap_atoms, "0");
+        }
     }
 
     #[test]
@@ -1184,8 +1311,9 @@ mod tests {
                     .unwrap()
                     .unwrap();
                     let expected = BigUint::from(input * reserve_out * 9975 / (reserve_in * 10000));
-                    assert_eq!(bound.limit_atoms, expected.to_string());
-                    assert_eq!(bound.gap_atoms, (&expected - best).to_string());
+                    let limit = bound.limit_atoms.parse::<BigUint>().unwrap();
+                    assert!(best <= limit && limit <= expected);
+                    assert_eq!(bound.gap_atoms, (&limit - best).to_string());
                     assert_eq!(bound.candidate_paths, 2);
                 }
                 if let Some(best) = (0..=input)
@@ -1210,8 +1338,9 @@ mod tests {
                     let numerator = input * reserve_in * 10_000;
                     let denominator = reserve_out * 9_975;
                     let expected = BigUint::from(numerator.div_ceil(denominator));
-                    assert_eq!(bound.limit_atoms, expected.to_string());
-                    assert_eq!(bound.gap_atoms, (best - expected).to_string());
+                    let limit = bound.limit_atoms.parse::<BigUint>().unwrap();
+                    assert!(expected <= limit && limit <= best);
+                    assert_eq!(bound.gap_atoms, (best - limit).to_string());
                     assert_eq!(bound.candidate_paths, 2);
                 }
             }

@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""Measure quotes and local process observations in the same acceptance window."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+from http.client import HTTPException
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from solana_native_cost_evidence import canonical
+
+
+RESPONSE_BYTES = 4 << 20
+STATE_REJECTIONS = {
+    (503, "CHAIN_NOT_READY"), (503, "QUOTE_HEAD_UNAVAILABLE"), (503, "STATE_TOO_OLD"),
+}
+EXPECTED_REJECTIONS = STATE_REJECTIONS | {
+    (409, "SNAPSHOT_REORGED"), (422, "INDEPENDENT_SIMULATION_UNAVAILABLE"),
+    (429, "RATE_LIMITED"), (504, "BUDGET_EXHAUSTED"),
+}
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def atoms(value):
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit() or len(value) > 78:
+        raise ValueError("invalid atomic amount")
+    number = int(value)
+    if value != str(number) or number.bit_length() > 256:
+        raise ValueError("invalid atomic amount")
+    return number
+
+
+def signed_objective(value):
+    require(isinstance(value, str) and 0 < len(value) <= 79, "invalid signed objective")
+    number = int(value)
+    require(str(number) == value and number.bit_length() <= 257, "invalid signed objective")
+    return number
+
+
+def gap_atoms(value):
+    amount = signed_objective(value)
+    require(amount >= 0, "negative oracle gap")
+    return amount
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def integer(value, lower=0, upper=2**64 - 1):
+    require(type(value) is int and lower <= value <= upper, "invalid integer")
+    return value
+
+
+def sha256(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def retained_path_binding(paths):
+    require(isinstance(paths, list) and 0 < len(paths) <= 256, "invalid retained paths")
+    for path in paths:
+        require(isinstance(path, list) and 0 < len(path) <= 16, "invalid retained path")
+        for edge in path:
+            require(isinstance(edge, dict)
+                    and set(edge) <= {"from_token", "orca_two_hop", "pool_id", "protocol", "zero_for_one", "to"}
+                    and type(edge["zero_for_one"]) is bool, "invalid retained path edge")
+            for field in ("pool_id", "protocol", "to"):
+                require(isinstance(edge[field], str) and bool(edge[field]), "invalid retained path identity")
+            if "from_token" in edge:
+                require(isinstance(edge["from_token"], str) and bool(edge["from_token"]), "invalid source token")
+            if "orca_two_hop" in edge:
+                require(edge["orca_two_hop"] is True, "invalid Orca two-hop edge marker")
+    return digest(["xone-retained-path-order/1", paths])
+
+
+def scope_binding(quote):
+    quality = quote["quality"]
+    retained = quality.get("retainedAllocationScope")
+    if retained is None:
+        return None
+    require(retained["version"] == 1 and sha256(retained["pathOrderSha256"])
+            and retained["eachCandidateAtMostOnce"] is True
+            and retained["rounding"] == "CUMULATIVE_FLOOR_ATOMIC_UNITS", "invalid retained allocation scope")
+    paths = integer(retained["pathCount"], 1, 256)
+    parts = integer(retained["gridParts"], 1, 100)
+    order_amount = atoms(quote["buyAmount"] if quote["kind"] == "EXACT_OUT" else quote["sellAmount"])
+    require(parts <= order_amount, "retained grid repeats atomic boundaries")
+    integer(retained["maxSplits"], 1, min(parts, paths, 8))
+    integer(retained["maxEvaluations"], 1)
+    search = quality["candidateSearch"]
+    for name in ("maxHops", "maxCandidates", "maxExpansions", "probeParts"):
+        integer(search[name], 1)
+    ranking = quality.get("costRanking", {})
+    scope = {"retainedAllocationScope": retained, "excludedPools": quality.get("excludedPools"),
+            "candidateSearch": {key: search.get(key) for key in
+                                ("strategy", "maxHops", "maxCandidates", "maxExpansions", "probeParts")},
+            "allocationStrategy": quality.get("allocationSearch", {}).get("strategy"),
+            "economicPolicyHash": quote.get("economicPolicyHash"), "estimateOnly": quote.get("estimateOnly") is True,
+            "priceBookHash": ranking.get("priceBookHash"), "publicationRevision": ranking.get("publicationRevision")}
+    if ranking.get("costAdjustmentApplied") is True:
+        costs = quote["costs"]
+        scope["executionFeeScope"] = {"scope": ranking["scope"], "authority": ranking["authority"],
+            "chainFeeCompleteness": costs["chainFeeCompleteness"],
+            "objective": ranking["optimizer"]["objective"], "token": costs["rankingObjective"]["token"]}
+    return scope
+
+
+def quantiles(values):
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    return {name: ordered[math.ceil(len(ordered) * percent / 100) - 1]
+            for name, percent in (("p50", 50), ("p95", 95), ("p99", 99), ("max", 100))}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def fetch_quote(base, token, quote, timeout):
+    path = "/v1/quote-exact-out" if quote.get("kind") == "EXACT_OUT" else "/v1/quote"
+    message = urllib.request.Request(base.rstrip("/") + path, method="POST",
+        data=json.dumps(quote).encode(), headers={"Authorization": "Bearer " + token,
+        "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    deadline = time.monotonic() + timeout
+    try:
+        response = opener.open(message, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        raw = bytearray()
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("quote response exceeded the request deadline")
+            chunk = response.read1(65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+            require(len(raw) <= RESPONSE_BYTES, "quote response exceeded the byte limit")
+        value = json.loads(raw)
+        require(isinstance(value, dict), "quote response is not an object")
+        return response.code, value
+
+
+def quote_quality(request, quote, rule, observed_ms):
+    exact_out = request.get("kind") == "EXACT_OUT"
+    expected_kind = "EXACT_OUT" if exact_out else "EXACT_IN"
+    require(quote["kind"] == expected_kind, "wrong quote direction")
+    reference = quote["snapshotRef"]
+    block = reference["block"]
+    require(quote["chainKey"] == request["chainKey"] == block["chain_key"], "wrong quote chain")
+    require(isinstance(block["hash"], str) and block["hash"], "missing block identity")
+    require(isinstance(quote["quoteViewId"], str) and quote["quoteViewId"], "missing quote view")
+    for name, obj in (("canonical_epoch", reference), ("writer_epoch", reference),
+                      ("online_generation", reference), ("number_or_slot", block)):
+        require(integer(obj[name]) >= rule.get("snapshot_floor", {}).get(name, 0), "snapshot below " + name)
+    if "onlineGeneration" in quote:
+        require(quote["onlineGeneration"] == reference["online_generation"], "generation mismatch")
+    expiry = quote.get("validity", {}).get("expiresAtMs")
+    if expiry is not None:
+        require(integer(expiry) > observed_ms, "already expired quote")
+    age = observed_ms - integer(block["timestamp_ms"])
+    require(age >= -rule["clock_skew_ms"], "snapshot timestamp exceeds clock skew")
+    require(age <= rule["max_snapshot_age_ms"], "snapshot exceeds the age limit")
+    verification = quote["verification"]
+    if request["verification"] == "VERIFIED":
+        require(verification["level"] == "VERIFIED" and verification["success"] is True,
+                "VERIFIED quote was downgraded")
+    quality = quote["quality"]
+    require(type(quality["budgetExhausted"]) is bool, "missing quality budget flag")
+    gross = atoms(quote["grossBuyAmount"])
+    routes = quote["routes"]
+    require(isinstance(routes, list) and routes, "missing routes")
+    require(sum(atoms(route["amount_out"]) for route in routes) == gross, "route outputs do not add up")
+    if exact_out:
+        spent = atoms(quote["requiredSellAmount"])
+        target = atoms(request["buyAmount"])
+        maximum = atoms(request["maxSellAmount"])
+        require(atoms(quote["buyAmount"]) == target and gross >= target, "output target not met")
+        require(sum(atoms(route.get("target_output", route["amount_out"])) for route in routes) == target,
+                "route targets do not add up")
+        require(spent + atoms(quote["unusedInputBudget"]) == maximum, "input budget does not balance")
+    else:
+        spent = atoms(quote["consumedIn"])
+        request_input = atoms(request["sellAmount"])
+        require(atoms(quote["sellAmount"]) == request_input == spent + atoms(quote["refund"]),
+                "input amount does not balance")
+    require(sum(atoms(route["amount_in"]) for route in routes) == spent, "route inputs do not add up")
+    ranking = quality.get("costRanking", {})
+    priced = ranking.get("costAdjustmentApplied") is True
+    baseline = quality.get("singleRouteBaseline")
+    improvement = None
+    baseline_basis = None
+    fee_objective = None
+    if baseline and not priced:
+        required = atoms(baseline["requiredSellAmount"])
+        delivered = atoms(baseline["grossBuyAmount"])
+        if exact_out:
+            require(delivered >= target, "single-route baseline misses the output target")
+            improvement = required - spent
+        else:
+            require(required == spent, "single-route baseline uses a different input")
+            improvement = gross - delivered
+        require(improvement >= 0, "quote is worse than its same-snapshot single-route baseline")
+        baseline_basis = "raw"
+    elif priced:
+        optimizer = ranking["optimizer"]
+        objective = "MINIMUM_INPUT_PLUS_CANDIDATE_COST" if exact_out else "MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST"
+        require(optimizer["objective"] == objective, "wrong execution fee objective")
+        fee = atoms(optimizer["selected_cost_token_units"])
+        selected = signed_objective(optimizer["signed_objective_token_units"])
+        disclosed = quote["costs"]["rankingObjective"]
+        token = request["sellToken"] if exact_out else request["buyToken"]
+        require(selected == (spent + fee if exact_out else gross - fee)
+                and disclosed["token"] == token and atoms(disclosed["feeAtoms"]) == fee
+                and signed_objective(disclosed["signedAmountAtoms"]) == selected
+                and disclosed["chainFeeCompleteness"] == quote["costs"]["chainFeeCompleteness"],
+                "quoted execution fee does not reconcile with the objective")
+        fee_objective = str(selected)
+        valued_baseline = optimizer.get("best_single_route")
+        if valued_baseline is not None:
+            single = signed_objective(valued_baseline["signed_objective_token_units"])
+            improvement = single - selected if exact_out else selected - single
+            require(improvement >= 0, "fee-ranked quote is worse than its evaluated single-route baseline")
+            baseline_basis = "evaluated-execution-fee"
+    net = quote.get("netSellAmountEstimate" if exact_out else "netBuyAmountEstimate")
+    scope = scope_binding(quote)
+    return {"snapshotRef": reference, "quoteViewId": quote["quoteViewId"], "ageMs": max(0, age),
+            "inputAtoms": str(spent), "outputAtoms": str(gross), "netAtoms": None if net is None else str(atoms(net)),
+            "priced": priced, "executionFeeObjectiveAtoms": fee_objective,
+            "scopeBinding": scope, "scopeSha256": None if scope is None else digest(scope),
+            "budgetExhausted": quality["budgetExhausted"],
+            "singleRouteBaselineBasis": baseline_basis,
+            "singleRouteImprovementAtoms": None if improvement is None else str(improvement)}
+
+
+def oracle_gap(case, sample):
+    if sample["scopeBinding"] is None:
+        return None
+    anchor = sample["snapshotRef"]
+    hits = [oracle for oracle in case.get("oracles", [])
+            if oracle["requestSha256"] == digest(case["request"])
+            and oracle["snapshotRef"] == anchor and oracle["scopeSha256"] == sample["scopeSha256"]]
+    require(len(hits) <= 1, "duplicate independent oracle evidence")
+    if not hits:
+        return None
+    oracle = hits[0]
+    scope = sample["scopeBinding"]["retainedAllocationScope"]
+    require(len(oracle["retainedPaths"]) == scope["pathCount"]
+            and retained_path_binding(oracle["retainedPaths"]) == scope["pathOrderSha256"],
+            "independent oracle retained paths do not match the quote")
+    basis = oracle["basis"]
+    exact_out = case["request"].get("kind") == "EXACT_OUT"
+    if basis == "evaluated-execution-fee":
+        if sample["executionFeeObjectiveAtoms"] is None:
+            return None
+        actual = signed_objective(sample["executionFeeObjectiveAtoms"])
+        optimum = signed_objective(oracle["bestAtoms"])
+    elif basis == "net" and sample["netAtoms"] is not None:
+        actual = atoms(sample["netAtoms"])
+        optimum = atoms(oracle["bestAtoms"])
+    elif basis == "raw" and not sample["priced"]:
+        actual = atoms(sample["inputAtoms" if exact_out else "outputAtoms"])
+        optimum = atoms(oracle["bestAtoms"])
+    else:
+        return None
+    gap = actual - optimum if exact_out else optimum - actual
+    require(gap >= 0, "quote exceeds its asserted independent oracle bound")
+    return {"gapAtoms": str(gap), "basis": basis, "evidenceSha256": oracle["evidenceSha256"]}
+
+
+def sample_quote(base, token, case_id, case, rule, timeout, phase_start):
+    started = time.monotonic()
+    sample = {"case": case_id, "verification": case["request"]["verification"],
+              "chain": case["request"]["chainKey"]}
+    try:
+        status, quote = fetch_quote(base, token, case["request"], timeout)
+        sample["status"] = status
+        if status == 200:
+            sample.update(quote_quality(case["request"], quote, rule, time.time_ns() // 1_000_000))
+            sample["oracle"] = oracle_gap(case, sample)
+            sample["outcome"] = "served"
+        else:
+            error = quote.get("error")
+            sample["error"] = error if (isinstance(error, str) and 0 < len(error) <= 100
+                and all(char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for char in error)
+                and token not in error) else "INVALID_ERROR_CODE"
+            sample["outcome"] = "rejected" if (status, sample["error"]) in EXPECTED_REJECTIONS else "failure"
+    except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+        sample.update(outcome="failure", error=type(error).__name__)
+        if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str):
+            sample["violation"] = error.args[0][:160]
+    finished = time.monotonic()
+    sample["latencyMs"] = round((finished - started) * 1000, 3)
+    sample["elapsedMs"] = round((finished - phase_start) * 1000, 3)
+    return sample
+
+
+def cpu_seconds(value):
+    day, sep, rest = value.partition("-")
+    parts = (rest if sep else day).split(":")
+    seconds = float(parts.pop())
+    minutes = int(parts.pop()) if parts else 0
+    hours = int(parts.pop()) if parts else 0
+    require(not parts and math.isfinite(seconds), "invalid process CPU time")
+    return (int(day) * 24 * 3600 if sep else 0) + hours * 3600 + minutes * 60 + seconds
+
+
+def process_metrics(pids):
+    result = subprocess.run(["ps", "-p", ",".join(str(pid) for pid in pids.values()),
+                             "-o", "pid=,rss=,time=,stat=,lstart="],
+                            capture_output=True, text=True, timeout=3, check=False,
+                            env={**os.environ, "LC_ALL": "C"})
+    require(result.returncode in (0, 1) and not result.stderr, "process metrics unavailable")
+    observed = {}
+    for line in result.stdout.splitlines():
+        pid, rss, cpu, state, started = line.split(maxsplit=4)
+        if not state.startswith("Z"):
+            observed[int(pid)] = {"rssKiB": int(rss), "cpuSeconds": cpu_seconds(cpu), "started": started}
+    return {name: observed.get(pid) for name, pid in pids.items()}
+
+
+def snapshot_progress(served, previous):
+    epochs = ("writer_epoch", "canonical_epoch", "online_generation")
+    advances = regressions = 0
+    first = last = None
+    for sample in served:
+        reference = sample["snapshotRef"]
+        block = reference["block"]
+        current = {**{epoch: reference[epoch] for epoch in epochs},
+                   "height": block["number_or_slot"], "hash": block["hash"]}
+        if first is None:
+            first = current
+        if previous is not None:
+            stale = any(current[epoch] < previous[epoch] for epoch in epochs)
+            if current["canonical_epoch"] == previous["canonical_epoch"]:
+                stale |= current["height"] < previous["height"] or (
+                    current["height"] == previous["height"] and current["hash"] != previous["hash"])
+            if stale:
+                regressions += 1
+                continue
+        if last is not None and current["height"] > last["height"]:
+            advances += 1
+        last = previous = current
+    return {"advances": advances, "authorityRegressions": regressions,
+            "firstObserved": first, "lastAccepted": previous}
+
+
+def measure_case(samples, rule, previous_snapshot=None):
+    served = [sample for sample in samples if sample["outcome"] == "served"]
+    valid_rejections = [sample for sample in samples if sample["outcome"] == "rejected"]
+    oracle = [sample["oracle"] for sample in served if sample["oracle"] is not None]
+    baseline_matches = sum(sample["singleRouteImprovementAtoms"] is not None for sample in served)
+    latency = quantiles([sample["latencyMs"] for sample in samples])
+    first_ready = min((sample["elapsedMs"] for sample in served), default=None)
+    passed = (bool(samples) and len(served) + len(valid_rejections) == len(samples)
+              and latency["p99"] <= rule["p99_ms"])
+    if rule["availability"] == "withdrawn":
+        passed &= all((sample.get("status"), sample.get("error")) in STATE_REJECTIONS for sample in samples)
+    else:
+        passed &= bool(served) and len(served) >= len(samples) * rule["min_success_ratio"]
+        if rule["availability"] == "recover":
+            passed &= first_ready is not None and first_ready <= rule["max_recovery_ms"]
+    passed &= len(oracle) >= rule.get("min_oracle_matches", 0)
+    passed &= baseline_matches >= rule.get("min_baseline_matches", 0)
+    max_gap = rule.get("max_oracle_gap_atoms")
+    if max_gap is not None:
+        passed &= bool(oracle) and max(gap_atoms(item["gapAtoms"]) for item in oracle) <= gap_atoms(max_gap)
+    gaps = quantiles([gap_atoms(item["gapAtoms"]) for item in oracle])
+    progress = snapshot_progress(served, previous_snapshot)
+    passed &= progress["authorityRegressions"] == 0 and progress["advances"] >= rule.get("min_snapshot_advances", 0)
+    return {"passed": passed, "requests": len(samples), "served": len(served), "refused": len(valid_rejections),
+            "failures": len(samples) - len(served) - len(valid_rejections), "latencyMs": latency,
+            "snapshotAgeMs": quantiles([sample["ageMs"] for sample in served]),
+            "truncatedQuotes": sum(sample["budgetExhausted"] for sample in served),
+            "singleRouteBaselineMatches": baseline_matches, "oracleMatches": len(oracle),
+            "oracleGapAtoms": None if gaps is None else {metric: str(value) for metric, value in gaps.items()},
+            "snapshotProgress": progress, "firstValidQuoteMs": first_ready}
+
+
+def validate_plan(plan):
+    integer(plan["workers"], 1, 64)
+    integer(plan["request_timeout_ms"], 1, 60_000)
+    require(1 <= len(plan["routers"]) <= 8, "router count out of bounds")
+    require(1 <= len(plan["pids"]) <= 32, "process count out of bounds")
+    require(2 <= len(plan["cases"]) <= 64, "case count out of bounds")
+    require(1 <= len(plan["phases"]) <= 16, "phase count out of bounds")
+    require(len(set(plan["pids"].values())) == len(plan["pids"]), "duplicate PID")
+    for pid in plan["pids"].values():
+        integer(pid, 1, 2**31 - 1)
+    for address in plan["routers"].values():
+        url = urllib.parse.urlsplit(address)
+        require(url.scheme in {"http", "https"} and url.hostname and not url.username
+                and not url.password and not url.query and not url.fragment, "invalid router URL")
+    chains = set()
+    for case in plan["cases"].values():
+        request = case["request"]
+        chain = request["chainKey"]
+        require(isinstance(chain, str) and bool(chain), "missing chain")
+        chains.add(chain)
+        require(request["verification"] in {"FAST", "VERIFIED"}, "invalid verification mode")
+        require(request["kind"] in {"EXACT_IN", "EXACT_OUT"}, "invalid quote kind")
+        for oracle in case.get("oracles", []):
+            require(oracle["basis"] in {"raw", "net", "evaluated-execution-fee"}, "invalid oracle basis")
+            for field in ("evidenceSha256", "requestSha256", "scopeSha256"):
+                require(sha256(oracle[field]), "invalid oracle digest")
+            if oracle["basis"] == "evaluated-execution-fee":
+                signed_objective(oracle["bestAtoms"])
+            else:
+                atoms(oracle["bestAtoms"])
+            retained_path_binding(oracle["retainedPaths"])
+    require(len(chains) >= 2, "the window must exercise multiple chains")
+    require(len({phase["name"] for phase in plan["phases"]}) == len(plan["phases"]), "duplicate phase")
+    sample_limit = 0
+    for phase in plan["phases"]:
+        require(phase["router"] in plan["routers"], "unknown router")
+        duration = integer(phase["duration_ms"], 1, 3_600_000)
+        interval = integer(phase["interval_ms"], 10, duration)
+        require(set(phase["rules"]) == set(plan["cases"]), "each phase needs rules for every case")
+        phase_rounds = math.ceil(duration / interval)
+        if "fault_process" in phase:
+            require(phase["fault_process"] in plan["pids"], "unknown fault process")
+            phase_rounds += math.ceil(integer(phase["fault_wait_ms"], 1, 3_600_000) / interval)
+        sample_limit += phase_rounds * len(plan["cases"])
+        for name, limits in phase.get("resource_limits", {}).items():
+            require(name in plan["pids"], "unknown resource process")
+            integer(limits.get("min_samples", 1), 1)
+            if "max_rss_kib" in limits:
+                integer(limits["max_rss_kib"], 1)
+            if "p99_cpu_percent" in limits:
+                upper = limits["p99_cpu_percent"]
+                require(type(upper) in (int, float) and math.isfinite(upper) and upper >= 0,
+                        "invalid CPU limit")
+        for rule in phase["rules"].values():
+            require(rule["availability"] in {"serve", "withdrawn", "recover"}, "invalid availability rule")
+            integer(rule["p99_ms"], 1)
+            integer(rule["max_snapshot_age_ms"], 1)
+            integer(rule["clock_skew_ms"])
+            if rule["availability"] != "withdrawn":
+                ratio = rule["min_success_ratio"]
+                require(type(ratio) in (int, float) and 0 < ratio <= 1, "invalid minimum success ratio")
+            if rule["availability"] == "recover":
+                integer(rule["max_recovery_ms"], 1)
+            for field in ("min_oracle_matches", "min_baseline_matches", "min_snapshot_advances"):
+                integer(rule.get(field, 0))
+            if rule["availability"] == "withdrawn":
+                require(rule.get("min_snapshot_advances", 0) == 0, "withdrawn case cannot require snapshot advances")
+            if "max_oracle_gap_atoms" in rule:
+                gap_atoms(rule["max_oracle_gap_atoms"])
+            for key, floor in rule.get("snapshot_floor", {}).items():
+                require(key in {"canonical_epoch", "writer_epoch", "online_generation", "number_or_slot"},
+                        "invalid snapshot floor")
+                integer(floor)
+    require(sample_limit <= 100_000, "sample limit exceeded")
+
+
+def load_oracle_pins(plan, directory):
+    remaining_bytes = 32 << 20
+    for case in plan["cases"].values():
+        observations = []
+        require(len(case.get("oracles", [])) <= 1024, "oracle pin limit exceeded")
+        for pin in case.get("oracles", []):
+            path = directory / pin["evidenceFile"]
+            with path.open("rb") as stream:
+                raw = stream.read(RESPONSE_BYTES + 1)
+            require(len(raw) <= min(RESPONSE_BYTES, remaining_bytes), "oracle evidence exceeded the byte limit")
+            remaining_bytes -= len(raw)
+            actual_hash = hashlib.sha256(raw).hexdigest()
+            require(actual_hash == pin["evidenceSha256"], "oracle evidence digest mismatch")
+            observation = json.loads(raw)
+            require(isinstance(observation, dict), "invalid oracle evidence object")
+            observations.append({**observation, "evidenceSha256": actual_hash})
+        case["oracles"] = observations
+
+
+def observe_fault(process, pids, observed_identities, measured):
+    require(process in observed_identities, "fault process was never observed running: " + process)
+    observation = measured[process]
+    if observation is None or observation["started"] != observed_identities[process]:
+        return {"process": process, "pid": pids[process],
+                "originalStart": observed_identities[process], "observedAtMs": time.time_ns() // 1_000_000}
+    return None
+
+
+def run_window(plan, token, samples_path):
+    validate_plan(plan)
+    phases = []
+    identities = {}
+    previous_metrics = {}
+    previous_snapshots = {}
+    timeout = plan["request_timeout_ms"] / 1000
+    with samples_path.open("x") as stream, ThreadPoolExecutor(max_workers=plan["workers"]) as workers:
+        for phase in plan["phases"]:
+            print(json.dumps({"phase": phase["name"], "faultProcess": phase.get("fault_process")}), flush=True)
+            waiting_for = phase.get("fault_process")
+            if waiting_for is not None:
+                require(waiting_for in identities, "fault process was never observed running: " + waiting_for)
+            fault = None
+            started = time.monotonic()
+            scored_from = started
+            duration = phase["duration_ms"] / 1000
+            end = started + (phase["fault_wait_ms"] / 1000 if waiting_for is not None else duration)
+            interval = phase["interval_ms"] / 1000
+            base = plan["routers"][phase["router"]]
+            samples = {case_id: [] for case_id in plan["cases"]}
+            resources = {process: [] for process in plan["pids"]}
+            while time.monotonic() < end:
+                round_start = time.monotonic()
+                measured = process_metrics(plan["pids"])
+                resource_time = time.monotonic()
+                if waiting_for is not None:
+                    fault = observe_fault(waiting_for, plan["pids"], identities, measured)
+                    if fault is not None:
+                        waiting_for = None
+                        scored_from = time.monotonic()
+                        end = scored_from + duration
+                scored = waiting_for is None
+                futures = [workers.submit(sample_quote, base, token, case_id, case,
+                            phase["rules"][case_id], timeout, scored_from)
+                           for case_id, case in plan["cases"].items()]
+                for name, resource in measured.items():
+                    if resource is not None:
+                        identity = identities.setdefault(name, resource["started"])
+                        same_process = resource["started"] == identity
+                        earlier = previous_metrics.get(name)
+                        if same_process and earlier is not None and resource_time > earlier[0]:
+                            used = resource["cpuSeconds"] - earlier[1]
+                            require(used >= 0, "process CPU counter went backwards")
+                            resource["cpuPercent"] = round(100 * used / (resource_time - earlier[0]), 3)
+                        if same_process:
+                            previous_metrics[name] = (resource_time, resource["cpuSeconds"])
+                        if scored and same_process:
+                            resources[name].append(resource)
+                stream.write(json.dumps({"phase": phase["name"], "scored": scored, "processes": measured,
+                    "elapsedMs": round((time.monotonic() - started) * 1000, 3)}) + "\n")
+                for future in futures:
+                    sample = future.result()
+                    if scored:
+                        samples[sample["case"]].append(sample)
+                    stream.write(json.dumps({"phase": phase["name"], "scored": scored, "quote": sample}) + "\n")
+                stream.flush()
+                time.sleep(max(0, min(round_start + interval, end) - time.monotonic()))
+            cases = {case_id: measure_case(items, phase["rules"][case_id], previous_snapshots.get(case_id))
+                     for case_id, items in samples.items()}
+            previous_snapshots = {case_id: case["snapshotProgress"]["lastAccepted"] for case_id, case in cases.items()}
+            resource_summary = {name: {"samples": len(items),
+                    "rssKiB": quantiles([item["rssKiB"] for item in items]),
+                    "cpuPercent": quantiles([item["cpuPercent"] for item in items if "cpuPercent" in item])}
+                for name, items in resources.items()}
+            for name, limits in phase.get("resource_limits", {}).items():
+                result = resource_summary[name]
+                within_limits = result["samples"] >= limits.get("min_samples", 1)
+                if "max_rss_kib" in limits:
+                    within_limits &= result["rssKiB"] is not None and result["rssKiB"]["max"] <= limits["max_rss_kib"]
+                if "p99_cpu_percent" in limits:
+                    within_limits &= result["cpuPercent"] is not None and result["cpuPercent"]["p99"] <= limits["p99_cpu_percent"]
+                result["passed"] = within_limits
+            phases.append({"name": phase["name"], "router": phase["router"], "faultObservation": fault,
+                "elapsedMs": round((time.monotonic() - started) * 1000, 3),
+                "passed": waiting_for is None and all(case["passed"] for case in cases.values())
+                    and any(resources.values()) and all(result.get("passed", True) for result in resource_summary.values()),
+                "cases": cases, "resources": resource_summary})
+    return {"schemaVersion": 1, "planSha256": digest(plan), "scope": "OBSERVED_QUOTE_AND_PROCESS_WINDOWS",
+            "productionReady": False, "passed": all(phase["passed"] for phase in phases), "phases": phases}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--token-env", default="XONE_API_TOKEN")
+    args = parser.parse_args()
+    with args.plan.open("rb") as stream:
+        raw_plan = stream.read(RESPONSE_BYTES + 1)
+    require(len(raw_plan) <= RESPONSE_BYTES, "plan exceeded the byte limit")
+    plan = json.loads(raw_plan)
+    token = os.environ.get(args.token_env)
+    if not token or len(token) > 4096 or not all(33 <= ord(char) <= 126 for char in token):
+        parser.error("the API token must be supplied through " + args.token_env)
+    args.output.mkdir(parents=True, exist_ok=True)
+    destination = args.output / "joint-quote-report.json"
+    require(not destination.exists(), "joint quote report already exists")
+    samples_path = args.output / "joint-quote-samples.ndjson"
+    try:
+        load_oracle_pins(plan, args.plan.parent)
+        report = run_window(plan, token, samples_path)
+    except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        report = {"schemaVersion": 1, "planSha256": digest(plan), "passed": False,
+                  "productionReady": False, "failure": str(error)[:200]}
+    report["inputPlanSha256"] = hashlib.sha256(raw_plan).hexdigest()
+    report["toolSha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if samples_path.exists():
+        with samples_path.open("rb") as stream:
+            report["samplesSha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    with destination.open("x") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    print(json.dumps({"report": str(destination), "passed": report["passed"]}), flush=True)
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -13,6 +13,7 @@ fn data() -> Value {
 }
 fn edge(p: &Pool, zero: bool) -> Edge {
     Edge {
+        orca_two_hop: false,
         from_token: None,
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),

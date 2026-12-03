@@ -111,9 +111,13 @@ func (c *DynamicCatalogConfig) Validate(chain string) error {
 			return errors.New("DYNAMIC_CATALOG_POOL_IMPLEMENTATION_UNSUPPORTED")
 		}
 		switch s.Version {
-		case "uniswap-v2", "pancake-v2", "aerodrome-v2", "velodrome-v2":
+		case "uniswap-v2", "pancake-v2", "sushiswap-v2", "aerodrome-v2", "velodrome-v2":
 			if s.TickWordRadius != 0 || s.MaxInitializedTicks != 0 || s.MaxSteps != 0 {
 				return errors.New("DYNAMIC_CATALOG_VERSION_INVALID")
+			}
+			if s.Version == "sushiswap-v2" && (chain != "evm:42161" || s.Address != domain.ArbitrumSushiV2Factory ||
+				s.FactoryCodeSHA256 != ArbitrumSushiV2FactorySHA256 || s.PoolCodeSHA256 != domain.ArbitrumSushiV2PairSHA256) {
+				return errors.New("DYNAMIC_CATALOG_SUSHISWAP_V2_INVALID")
 			}
 		case "uniswap-v3", "pancake-v3", slipstreamFactoryVersion:
 			if s.TickWordRadius > 32 || s.MaxInitializedTicks == 0 || s.MaxInitializedTicks > 65536 || s.MaxSteps == 0 || s.MaxSteps > 100000 {

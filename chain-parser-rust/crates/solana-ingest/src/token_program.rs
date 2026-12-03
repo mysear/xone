@@ -9,6 +9,10 @@ use xone_domain::{err, Result};
 const UPGRADEABLE: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 const IMMUTABLE: &str = "BPFLoader2111111111111111111111111111111111";
 
+pub(crate) fn programdata_address(program: &str) -> Result<String> {
+    Ok(pda(&[&pubkey(program)?], &pubkey(UPGRADEABLE)?)?.0)
+}
+
 pub(crate) fn append_dependency(
     ids: &mut Vec<String>,
     upgrade: Option<&TokenProgramUpgradeConfig>,
@@ -21,7 +25,7 @@ pub(crate) fn append_dependency_for(
     upgrade: Option<&TokenProgramUpgradeConfig>,
 ) -> Result<()> {
     if let Some(upgrade) = upgrade {
-        let expected = pda(&[&pubkey(program)?], &pubkey(UPGRADEABLE)?)?.0;
+        let expected = programdata_address(program)?;
         if upgrade.deployed_slot == 0 || upgrade.programdata != expected {
             return Err(err("TOKEN_PROGRAM_VERSION_UNSUPPORTED"));
         }

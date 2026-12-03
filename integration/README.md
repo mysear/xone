@@ -358,3 +358,32 @@ docker compose -f integration/compose/compose.yaml down
 
 
 EVM完整块现已校验标准receipt 0–4及legacy post-state的`receiptsRoot`。`receipt-root-test`运行service-local独立向量与异常专项；`receipt-root-quote-test`运行专用PG/Kafka双副本共享删尾/共识字段故障；`receipt-root-evidence-check`检查本轮来源与30范围回归绑定。普通测试读取固定参考数据，不执行Node或下载依赖；只有`receipt-root-reference-refresh`显式安装锁定的EthereumJS依赖并重建12组向量及11个合成进程fixture根。该校验依赖RPC声明的区块头承诺，独立区块头/共识验证仍未完成。
+### Multi-chain quote and failover window
+
+Use `joint-quote-window` to collect one timeline from already running Parser and Router instances. Launch the approved peak input, logging, compaction, and replica-failover scenario separately. Keep the capture on the machine that owns the supplied PIDs. The collector continues issuing quote requests while it waits for a declared process to exit. Quote and resource results for that phase are scored from the first observation of the exit. A recovery time measures the first valid quote after that observation.
+
+```bash
+make -C integration joint-quote-window \
+  JOINT_QUOTE_PLAN=/path/to/window-plan.json \
+  JOINT_QUOTE_OUTPUT=/path/to/window-evidence
+```
+
+The process environment supplies `XONE_API_TOKEN`. Keep the token out of the plan and evidence files. The output directory receives `joint-quote-samples.ndjson` with per-request and process observations, and `joint-quote-report.json` with phase verdicts and distributions. Use a new output directory for a repeat. The check reports `productionReady: false` and leaves deployment eligibility to the full release audit.
+
+The JSON plan contains these fields.
+
+| Field | Contents |
+|---|---|
+| `routers` | A map from names to Router base URLs. |
+| `pids` | A map from role names to the actual Parser and Router PIDs. RSS comes from the OS and CPU percentage is the process CPU-time change over the sampling interval. |
+| `workers`, `request_timeout_ms` | Maximum concurrent requests and per-request deadline. |
+| `cases` | A map from case IDs to `{"request": {…}, "oracles": […]}`. Each request uses the normal `EXACT_IN` or `EXACT_OUT` contract and explicit `FAST` or `VERIFIED`. Include multiple chains. |
+| `phases` | Ordered records with `name`, `router`, `duration_ms`, `interval_ms`, and `rules` keyed by case ID. A fault phase also specifies `fault_process` from `pids` and `fault_wait_ms`. First observe that process running in an earlier phase. |
+
+Each case rule supplies the approved `p99_ms`, `max_snapshot_age_ms`, and `clock_skew_ms`. Select `availability` as `serve`, `withdrawn`, or `recover`. A `serve` or `recover` rule also supplies `min_success_ratio`, and `recover` supplies `max_recovery_ms`. A `withdrawn` case expects explicit state-readiness refusal. The optional `snapshot_floor` specifies minimum `writer_epoch`, `canonical_epoch`, `online_generation`, or `number_or_slot` to reject old authority. Add `min_baseline_matches`, `min_oracle_matches`, and `max_oracle_gap_atoms` when the run requires those quality comparisons.
+
+Set `min_snapshot_advances` on serving and recovery cases to require forward block or slot observations within the phase. The report records advancements and rejects authority regression across phases. A higher canonical epoch permits a replacement at the same or a lower height.
+
+A phase can set `resource_limits` by process name. Each entry can set `min_samples`, `p99_cpu_percent`, and `max_rss_kib`. CPU thresholds apply to the measured sampling intervals and can be above 100 for a multi-core process.
+
+Each oracle entry pins a reference artifact with `evidenceFile` and its byte-level `evidenceSha256`. The artifact supplies `requestSha256`, the full `snapshotRef`, `scopeSha256`, `basis`, `bestAtoms` as a decimal string, and `retainedPaths` in candidate order. Each path uses the wire `Edge` fields `pool_id`, `protocol`, `zero_for_one`, `to`, and optional `from_token`. Generate the paths and objective using the independent contract, program, or exhaustive grid for the case. The collector recomputes the ordered path digest and matches the request, snapshot and scope before recording a gap. Use `raw` for the gross objective, `net` for the published complete net amount, or `evaluated-execution-fee` for the signed objective based on the disclosed execution costs. The latter binds fee scope, unit and valuation revision. Single-route baseline comparisons report their raw or evaluated-execution-fee basis.

@@ -19,6 +19,7 @@ fn edge(p: &Pool, i: usize, j: usize) -> Edge {
         .map(|s| s.assets.iter().map(|a| a.token.clone()).collect::<Vec<_>>())
         .unwrap_or_else(|| vec![p.token0.clone(), p.token1.clone()]);
     Edge {
+        orca_two_hop: false,
         pool_id: p.pool_id.clone(),
         protocol: p.protocol.clone(),
         zero_for_one: i == 0 && j == 1,

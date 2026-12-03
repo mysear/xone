@@ -10,6 +10,8 @@ import (
 	"xone/chain-parser-go/internal/config"
 )
 
+var errNativeAnchorReorged = errors.New("ANCHOR_REORGED")
+
 type nativeReadSession struct {
 	mu        sync.Mutex
 	ctx       context.Context
@@ -64,6 +66,14 @@ func (s *nativeReadSession) reject() {
 	s.remaining = 0
 }
 
+// Caller holds mu. A failed proof may already have consumed wire or verifier
+// work that its reader cannot return as a complete usage record.
+func (s *nativeReadSession) rejectOnError(err *error) {
+	if *err != nil {
+		s.reject()
+	}
+}
+
 func (a *Adapter) nativeRuntimeBlock(ctx context.Context, tag string) (RawBlock, error) {
 	var empty RawBlock
 	limits, err := NativeRuntimeLimits(a.Chain)
@@ -94,7 +104,7 @@ func (a *Adapter) nativeRuntimeBlock(ctx context.Context, tag string) (RawBlock,
 // ReadQualifiedReceipts is the normal entry point. V2 always carries typed
 // coverage and archive evidence; it never falls through to own-header roots or
 // legacy witnesses after a successor/system-isolation proof has succeeded.
-func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, requireState bool) (RawBlock, []Receipt, error) {
+func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, requireState bool) (_ RawBlock, _ []Receipt, err error) {
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		receipts, err := a.ReadReceiptsWithMode(ctx, block, a.Chain.ReceiptsMode)
 		if err != nil {
@@ -118,6 +128,7 @@ func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, req
 	if err != nil {
 		return block, nil, err
 	}
+	defer session.rejectOnError(&err)
 	coverage, err := a.readNativeReceiptCoverageCached(ctx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
 	if err != nil {
 		return block, nil, err
@@ -145,6 +156,9 @@ func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, req
 	state, stateErr := coverage.TargetStateAnchor()
 	if stateErr != nil && requireState {
 		return block, nil, stateErr
+	}
+	if err = ctx.Err(); err != nil {
+		return block, nil, err
 	}
 	block.NativeCoverage = &coverage
 	block.CurrentStateAnchor = state
@@ -194,7 +208,7 @@ func nativeBusinessAddresses(chain config.Chain, block RawBlock) []string {
 	}
 	return out
 }
-func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (RawBlock, error) {
+func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock, err error) {
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		return a.Block(ctx, block.Number)
 	}
@@ -208,12 +222,16 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (RawBlock, e
 	if err != nil {
 		return RawBlock{}, err
 	}
+	defer session.rejectOnError(&err)
 	proof, err := a.ReadNativeBlockProof(ctx, block.Number, limits)
 	if err != nil {
 		return RawBlock{}, err
 	}
 	if err = session.consume(proof.ProofBytesUsed); err != nil {
 		return RawBlock{}, err
+	}
+	if !sameReceiptAnchor(block, proof.Block) {
+		return RawBlock{}, errNativeAnchorReorged
 	}
 	// Only SAE has successor work after the final body proof. Own-header
 	// completion may use the last byte without requiring a budget for a no-op.
@@ -230,7 +248,7 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (RawBlock, e
 			return RawBlock{}, err
 		}
 	}
-	return proof.Block, nil
+	return proof.Block, ctx.Err()
 }
 func (b RawBlock) NativeReadContext() context.Context { return b.nativeContext }
 
@@ -265,39 +283,41 @@ func (a *Adapter) RecheckNativeReceiptEvidence(ctx context.Context, block RawBlo
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 || block.nativeSession == nil || block.nativeSession.ctx != ctx {
 		return errors.New("NATIVE_NORMAL_BODY_PROOF_REQUIRED")
 	}
-	session := block.nativeSession
-	session.mu.Lock()
-	limits, err := session.available()
+	coverage, err := a.verifyArchivedReceiptCoverage(ctx, block, evidence)
 	if err != nil {
-		session.mu.Unlock()
-		return err
-	}
-	coverage, err := VerifyNativeReceiptEvidence(ctx, a.Chain.Key, block, evidence, limits)
-	if err == nil {
-		err = session.consume(coverage.ProofBytesUsed)
-	}
-	session.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if err = VerifyNativeBusinessCoverage(a.Chain, coverage); err != nil {
 		return err
 	}
 	block.NativeCoverage = &coverage
 	return a.RecheckQualifiedBlock(ctx, block)
 }
 
+func (a *Adapter) verifyArchivedReceiptCoverage(ctx context.Context, block RawBlock, evidence NativeReceiptEvidence) (coverage VerifiedReceiptCoverage, err error) {
+	session := block.nativeSession
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	limits, err := session.available()
+	if err != nil {
+		return coverage, err
+	}
+	defer session.rejectOnError(&err)
+	coverage, err = VerifyNativeReceiptEvidence(ctx, a.Chain.Key, block, evidence, limits)
+	if err != nil {
+		return coverage, err
+	}
+	if err = session.consume(coverage.ProofBytesUsed); err != nil {
+		return coverage, err
+	}
+	return coverage, VerifyNativeBusinessCoverage(a.Chain, coverage)
+}
+
 func (a *Adapter) recheckNativeSettling(ctx context.Context, coverage VerifiedReceiptCoverage, limits ReceiptProofLimits) (int, error) {
 	if coverage.Evidence == nil || coverage.Evidence.SAE == nil {
 		return 0, nil
 	}
-	reader, err := newNativeProofReader(ctx, a, limits)
-	if err != nil {
-		return 0, err
-	}
-	defer reader.cancel()
-	err = reader.recheckSettlingHeader(coverage.Evidence.SAE.Headers)
-	return limits.MaxBytes - reader.budget.remaining, err
+	return readNativeProofByProvider(ctx, a, limits, func(reader *nativeProofReader) (int, error) {
+		err := reader.recheckSettlingHeader(coverage.Evidence.SAE.Headers)
+		return limits.MaxBytes - reader.budget.remaining, err
+	})
 }
 
 func (reader *nativeProofReader) recheckSettlingHeader(headers []json.RawMessage) error {
@@ -338,7 +358,8 @@ func (a *Adapter) ReadNativeContractAccountProof(ctx context.Context, block RawB
 
 // A batch is private to one synchronous pool read. The first account verifies
 // the receipt evidence and scope. Later accounts prove new MPT paths against
-// the copied execution anchor and consume the same block session budget.
+// the copied execution anchor and prefer the last verified proof endpoint.
+// Every attempt consumes the same block session budget.
 type accountProofBatch struct {
 	adapter  *Adapter
 	block    RawBlock
@@ -378,8 +399,8 @@ func (batch *accountProofBatch) read(address string, logicalKeys []string) (out 
 	if !receiptHex(address, 20) {
 		return out, errors.New("STATE_PROOF_REQUEST_INVALID")
 	}
-	// After proof work starts, failure terminates this session: unknown partial
-	// constructor/retry costs must never be refunded into a reusable read scope.
+	// After proof work starts, a terminal error invalidates the whole block
+	// read. A failed proof or its partial work cannot enter a later pool read.
 	defer func() {
 		if err != nil {
 			s.reject()

@@ -1,6 +1,28 @@
 use super::*;
 use xone_domain::{BlockRef, SnapshotRef};
 
+pub(super) fn candidate_refinement_cutoff(request_deadline: Instant) -> Instant {
+    let remaining = request_deadline.saturating_duration_since(Instant::now());
+    request_deadline - remaining / 2
+}
+
+pub(super) fn allocation_refinement_cutoff(request_deadline: Instant) -> Instant {
+    let remaining = request_deadline.saturating_duration_since(Instant::now());
+    // Leave a share for sealing the plan, checking the source and responding.
+    request_deadline - remaining / 4
+}
+
+pub(super) fn can_reuse_quote(response: &Value) -> bool {
+    let quality = &response["quality"];
+    quality["candidateSearch"]["refinementDeadlineHit"] != true
+        && quality["allocationSearch"]["refinementDeadlineHit"] != true
+        && quality["costRanking"]["simulationDeadlineHit"] != true
+        && quality["costRanking"]["quoteCachePolicy"] != "RESIMULATE_MESSAGE_AT_CURRENT_BANK"
+        && quality["costRanking"]["simulationRetryable"] != true
+        && quality["costRanking"]["sharedSimulationDeadlineHit"] != true
+        && quality["costRanking"]["sharedSimulationRetryable"] != true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatePolicy {
@@ -91,6 +113,9 @@ impl Api {
         let mut refresh_retried = false;
         loop {
             let result = quote(view.clone(), deadline).await;
+            if result.is_ok() && Instant::now() >= deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
             if !refresh_retried && matches!(&result, Err(error) if error.0 == "SNAPSHOT_REORGED") {
                 if let Ok(current) = self.replica.view(chain) {
                     if is_forward_refresh(&view.reference, &current.reference)
@@ -133,6 +158,9 @@ impl Api {
         deadline: Instant,
         response: &mut Value,
     ) -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
         let Some(policy) = policy else {
             return Ok(());
         };

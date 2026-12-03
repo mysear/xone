@@ -157,6 +157,7 @@ impl Harness {
             "max_manifest_bytes":1048576,"max_catalog_pools":16,"manifest_directory":directory.0.join("manifests"),"catalog_file":directory.0.join("catalog.json")})).unwrap();
         cfg.config.yellowstone.insert(chain.key.clone(), stream);
         let catalog = AdmittedCatalog {
+            capture_execution_accounts: false,
             version: 1,
             revision: 1,
             chain_key: chain.key,

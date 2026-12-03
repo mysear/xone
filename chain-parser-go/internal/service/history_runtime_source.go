@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,6 +142,7 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 	source := &historyPublicSource{adapter: evm.Adapter{Client: client, Chain: chain}, recorder: newRawRecorder(key, archive), maxBytes: 4 * maxBytes}
 	source.installNativeHistoryEvidence()
 	client.SetHTTPRecorder(source.recordHTTP)
+	client.SetTransportFailureRecorder(source.recordTransportFailure)
 	opts.ReadFacts = source.read
 	opts.RawArchive = archive
 	opts.MaxRawPins = 512
@@ -180,6 +180,10 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 type historyClaimContextKey struct{}
 type historyEvidenceContextKey struct{}
 type historyStepEvidence struct{ Parents []string }
+type historyRawReadKey struct {
+	capture *rawCapture
+	digest  [sha256.Size]byte
+}
 type historyPublicSource struct {
 	recordMu            sync.Mutex // protects the transfer budget and deduplication across concurrent pinned reads
 	identityReceipt     string
@@ -188,7 +192,7 @@ type historyPublicSource struct {
 	recorder            *rawRecorder
 	maxBytes, remaining int
 	identityVerified    bool
-	seen                map[string]ingest.RawRef
+	seen                map[historyRawReadKey]ingest.RawRef
 }
 
 func (h *historyPublicSource) record(ctx context.Context, provider, method string, params json.RawMessage, response []byte) error {
@@ -204,7 +208,7 @@ func (h *historyPublicSource) recordHTTP(ctx context.Context, provider, method s
 	}
 	h.remaining -= cost
 	group, _ := ctx.Value(rawCaptureKey{}).(*rawCapture)
-	key := ""
+	key := historyRawReadKey{capture: group}
 	if group != nil {
 		digest := sha256.New()
 		_ = binary.Write(digest, binary.BigEndian, uint16(status))
@@ -212,10 +216,15 @@ func (h *historyPublicSource) recordHTTP(ctx context.Context, provider, method s
 			_ = binary.Write(digest, binary.BigEndian, uint64(len(part)))
 			_, _ = digest.Write(part)
 		}
-		key = hex.EncodeToString(digest.Sum(nil))
+		copy(key.digest[:], digest.Sum(nil))
 		// The earlier exact response is already durable and held by this group.
 		// Only raw content/pin ownership is shared; the RPC/re-anchor still executes.
 		if ref, ok := h.seen[key]; ok {
+			group.mu.Lock()
+			defer group.mu.Unlock()
+			if group.Sealed || group.Chain != h.recorder.chain {
+				return errors.New("RAW_CAPTURE_CLOSED_OR_BUDGET")
+			}
 			h.recorder.mu.Lock()
 			h.recorder.recent = &ref
 			h.recorder.mu.Unlock()
@@ -227,7 +236,7 @@ func (h *historyPublicSource) recordHTTP(ctx context.Context, provider, method s
 	}
 	if group != nil {
 		if h.seen == nil {
-			h.seen = map[string]ingest.RawRef{}
+			h.seen = map[historyRawReadKey]ingest.RawRef{}
 		}
 		if ref, ok := h.recorder.last(); ok {
 			h.seen[key] = ref
@@ -235,9 +244,23 @@ func (h *historyPublicSource) recordHTTP(ctx context.Context, provider, method s
 	}
 	return nil
 }
+
+func (h *historyPublicSource) recordTransportFailure(ctx context.Context, provider, method string, params json.RawMessage, failure rpc.TransportFailure) error {
+	h.recordMu.Lock()
+	defer h.recordMu.Unlock()
+	cost := len(params) + len(failure.Phase) + len(failure.Reason)
+	if cost > h.remaining {
+		return errors.New("HISTORY_SOURCE_BUFFER_BUDGET")
+	}
+	h.remaining -= cost
+	return h.recorder.captureTransportFailure(ctx, provider, method, params, failure)
+}
+
 func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.FactBatch, []reducer.HistoryCandidate, error) {
+	h.recordMu.Lock()
 	h.remaining = h.maxBytes
-	h.seen = map[string]ingest.RawRef{}
+	h.seen = nil
+	h.recordMu.Unlock()
 	h.recorder.mu.Lock()
 	h.recorder.recent = nil
 	h.recorder.mu.Unlock()

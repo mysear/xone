@@ -30,6 +30,7 @@ fn orders_exact_out_optimizer_reprices_candidates_and_shared_pool_allocations() 
         let p: Pool = serde_json::from_value(steps[0]["pool"].clone()).unwrap();
         let zero = c["zero_for_one"].as_bool().unwrap();
         let edge = Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: p.protocol.clone(),
             pool_id: p.pool_id.clone(),

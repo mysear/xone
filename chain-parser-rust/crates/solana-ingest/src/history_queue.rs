@@ -156,6 +156,8 @@ pub struct HistoryJob {
     pub last_error: String,
     pub claim_head: Option<HistoryHead>,
     pub bound_head: HistoryHead,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred_rpc_source_fingerprint: Option<String>,
 }
 impl HistoryJob {
     fn pending(id: String, from: u64, to: u64, bound_head: HistoryHead) -> Self {
@@ -173,6 +175,7 @@ impl HistoryJob {
             last_error: String::new(),
             claim_head: None,
             bound_head,
+            deferred_rpc_source_fingerprint: None,
         }
     }
 
@@ -209,6 +212,10 @@ pub struct HistoryClaim {
     pub head: HistoryHead,
     #[serde(default)]
     pub(crate) last_rpc_source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred_rpc_source_fingerprint: Option<String>,
+    #[serde(skip)]
+    pub(crate) first_block_hint: Option<history_runtime::HistoryEdge>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RpcReceipt {
@@ -262,7 +269,10 @@ pub struct HistoryPage {
 
 pub(crate) enum HistoryPageOrigin {
     Caller,
-    Rpc { source_has_headroom: bool },
+    Rpc {
+        source_has_headroom: bool,
+        deferred_slot: Option<u64>,
+    },
 }
 
 pub(crate) struct PreparedHistoryPage {
@@ -273,6 +283,7 @@ pub(crate) struct PreparedHistoryPage {
     left: history_runtime::HistoryEdge,
     right: history_runtime::HistoryEdge,
     can_widen: bool,
+    defer_rpc_source: bool,
 }
 
 impl HistoryPage {
@@ -559,6 +570,8 @@ impl State {
             to: job.claim_end(from, limits.page_slots),
             head: job.bound_head.clone(),
             last_rpc_source_fingerprint: self.last_rpc_source_fingerprint.clone(),
+            deferred_rpc_source_fingerprint: job.deferred_rpc_source_fingerprint.clone(),
+            first_block_hint: None,
         })
     }
 
@@ -654,6 +667,10 @@ fn validate_state(state: &State) -> Result<()> {
                 .next
                 .is_some_and(|next| !(job.from..=job.to).contains(&next))
             || (job.phase == HistoryPhase::Complete) != job.next.is_none()
+            || job
+                .deferred_rpc_source_fingerprint
+                .as_deref()
+                .is_some_and(|source| job.next.is_none() || !is_sha256(source))
         {
             return Err(err("HISTORY_RECONCILE_REQUIRED"));
         }
@@ -1760,6 +1777,25 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         batch.put(KEY, encoded);
+        let revision = format!("{}/{:020}", hash(&s.dataset)?, s.canonical_revision);
+        for claim in &mut claims {
+            let key = format!("history_boundary/v1/{revision}/{:020}", claim.from);
+            if let Some(raw) = db
+                .db
+                .get_pinned(key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?
+            {
+                let edge: history_runtime::HistoryEdge =
+                    serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CORRUPT"))?;
+                if edge
+                    .successor
+                    .as_ref()
+                    .is_some_and(|(slot, _)| (claim.from..=claim.to).contains(slot))
+                {
+                    claim.first_block_hint = Some(edge);
+                }
+            }
+        }
         write(&mut db, batch)?;
         claims.sort_unstable_by_key(|claim| claim.from);
         Ok(claims)
@@ -1943,7 +1979,8 @@ impl HistoryQueue {
         let can_widen = matches!(
             origin,
             HistoryPageOrigin::Rpc {
-                source_has_headroom: true
+                source_has_headroom: true,
+                ..
             }
         ) && page.to == c.to
             && c.to - c.from + 1 < limits.page_slots
@@ -1956,6 +1993,8 @@ impl HistoryQueue {
             left,
             right,
             can_widen,
+            defer_rpc_source: matches!(origin, HistoryPageOrigin::Rpc { deferred_slot: Some(slot), .. }
+                if page.to < c.to && slot == page.to + 1),
         })
     }
 
@@ -1972,6 +2011,7 @@ impl HistoryQueue {
             left,
             right,
             can_widen,
+            defer_rpc_source,
         } = page;
         let c = &claim;
         // Preparation is independent of the current owner. Recheck the
@@ -2066,6 +2106,11 @@ impl HistoryQueue {
             }
         }
         j.next = if to >= j.to { None } else { Some(to + 1) };
+        j.deferred_rpc_source_fingerprint = if defer_rpc_source && j.next.is_some() {
+            rpc_source_fingerprint.clone()
+        } else {
+            None
+        };
         j.phase = if j.next.is_none() {
             HistoryPhase::Complete
         } else {
@@ -2083,8 +2128,23 @@ impl HistoryQueue {
         s.last_error.clear();
         s.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
         prune_completed(&mut s, &self.registration.limits);
+        let limits = &self.registration.limits;
+        let mut metadata = encode(&s, limits);
+        if metadata
+            .as_ref()
+            .is_err_and(|e| e.0 == "HISTORY_QUEUE_BUDGET")
+            && defer_rpc_source
+            && s.jobs
+                .get_mut(&c.id)
+                .and_then(|job| job.deferred_rpc_source_fingerprint.take())
+                .is_some()
+        {
+            // A source preference is optional when the verified cursor and
+            // boundaries already consume the available queue metadata budget.
+            metadata = encode(&s, limits);
+        }
         batch.put(key, &bytes);
-        batch.put(KEY, encode(&s, &self.registration.limits)?);
+        batch.put(KEY, metadata?);
         if xone_observability::now_ms() >= c.lease_until_ms {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
@@ -2139,6 +2199,7 @@ mod state_tests {
                 last_error: String::new(),
                 claim_head: None,
                 bound_head: head.clone(),
+                deferred_rpc_source_fingerprint: None,
             },
         );
         State {

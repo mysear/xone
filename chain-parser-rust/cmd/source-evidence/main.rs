@@ -79,8 +79,8 @@ async fn main() {
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--verify-segment") {
-        const USAGE: &str = "usage: source-evidence-rust --verify-segment --config FILE --chain KEY --segment DIRECTORY --checksum SHA256";
-        let [_, _, config_flag, config, chain_flag, chain, segment_flag, segment, checksum_flag, checksum] =
+        const USAGE: &str = "usage: source-evidence-rust --verify-segment --config FILE --chain KEY --segment DIRECTORY --checksum SHA256 [--bank SLOT --blockhash HASH]";
+        let [_, _, config_flag, config, chain_flag, chain, segment_flag, segment, checksum_flag, checksum, selection @ ..] =
             args.as_slice()
         else {
             return Err(USAGE.into());
@@ -93,12 +93,25 @@ async fn run() -> Result<(), String> {
             return Err(USAGE.into());
         }
         let config = xone_config::load(config, "chain-parser-rust").map_err(|e| e.0)?;
-        let report = xone_solana_ingest::verify_archived_segment(
-            &config,
-            chain,
-            Path::new(segment),
-            checksum,
-        )
+        let report = match selection {
+            [] => xone_solana_ingest::verify_archived_segment(
+                &config,
+                chain,
+                Path::new(segment),
+                checksum,
+            ),
+            [flag, slot, hash_flag, hash] if flag == "--bank" && hash_flag == "--blockhash" => {
+                xone_solana_ingest::verify_archived_bank(
+                    &config,
+                    chain,
+                    Path::new(segment),
+                    checksum,
+                    slot.parse().map_err(|_| USAGE)?,
+                    hash,
+                )
+            }
+            _ => return Err(USAGE.into()),
+        }
         .map_err(|e| e.0)?;
         println!("{report}");
         return Ok(());

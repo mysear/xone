@@ -2,7 +2,9 @@
 use super::*;
 use num_traits::ToPrimitive;
 use xone_domain::{meteora as m, Pool};
-use xone_execution_preparation::{SolanaQuote, SolanaRpcConfig};
+use xone_execution_preparation::{SolanaQuote, SolanaRouteLeg, SolanaRouteQuote, SolanaRpcConfig};
+use xone_optimizer::AllocatedRoute;
+use xone_routing::exact_out::ExactOutPathQuote;
 pub(super) type Request = xone_execution_preparation::SolanaRequest;
 
 #[derive(serde::Deserialize)]
@@ -211,7 +213,7 @@ struct Selection {
 fn bad() -> xone_domain::Error {
     err("PREPARATION_ACCOUNT_INVALID")
 }
-fn select(api: &Api, id: &str) -> Result<(Selection, Value)> {
+fn select(api: &Api, id: &str) -> Result<local_simulation::Selection> {
     if let Some(c) = api
         .cache
         .lock()
@@ -219,29 +221,7 @@ fn select(api: &Api, id: &str) -> Result<(Selection, Value)> {
         .get(id)
         .cloned()
     {
-        xone_execution_plan::verify_plan_hash(&c.plan)?;
-        if c.expires <= now_ms() {
-            return Err(err("QUOTE_EXPIRED"));
-        }
-        if c.plan.allocation.routes.len() != 1 {
-            return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
-        }
-        let route = &c.plan.allocation.routes[0];
-        if route.path.edges.len() != 1 {
-            return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
-        }
-        let mut selection = selected(
-            c.view,
-            c.plan.context,
-            c.plan.plan_hash,
-            &route.path.edges[0],
-            false,
-            &route.amount_in,
-            &c.plan.min_buy_amount,
-        )?;
-        selection.expected_input = route.amount_in.0.to_u64().ok_or_else(bad)?;
-        selection.expected_output = route.amount_out.0.to_u64().ok_or_else(bad)?;
-        return Ok((selection, c.response));
+        return Ok(local_simulation::Selection::ExactIn(c));
     }
     let c = api
         .exact_out_cache
@@ -250,29 +230,267 @@ fn select(api: &Api, id: &str) -> Result<(Selection, Value)> {
         .get(id)
         .cloned()
         .ok_or_else(|| err("UNKNOWN_QUOTE"))?;
+    Ok(local_simulation::Selection::ExactOut(c))
+}
+
+fn select_exact_in(c: &Cached) -> Result<Selection> {
+    xone_execution_plan::verify_plan_hash(&c.plan)?;
+    if c.expires <= now_ms() {
+        return Err(err("QUOTE_EXPIRED"));
+    }
+    let [route] = c.plan.allocation.routes.as_slice() else {
+        return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
+    };
+    let [edge] = route.path.edges.as_slice() else {
+        return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
+    };
+    let mut selection = selected(
+        c.view.clone(),
+        c.plan.context.clone(),
+        c.plan.plan_hash.clone(),
+        edge,
+        false,
+        &route.amount_in,
+        &c.plan.min_buy_amount,
+    )?;
+    selection.expected_input = route.amount_in.0.to_u64().ok_or_else(bad)?;
+    selection.expected_output = route.amount_out.0.to_u64().ok_or_else(bad)?;
+    Ok(selection)
+}
+
+fn select_exact_out(c: &exact_out::ExactOutCached) -> Result<Selection> {
     xone_execution_plan::exact_out::verify(&c.plan)?;
     if c.expires <= now_ms() {
         return Err(err("QUOTE_EXPIRED"));
     }
-    if c.plan.allocation.routes.len() != 1 {
+    let [route] = c.plan.allocation.routes.as_slice() else {
         return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
-    }
-    let route = &c.plan.allocation.routes[0];
-    if route.edges.len() != 1 {
+    };
+    let [edge] = route.edges.as_slice() else {
         return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
-    }
+    };
     let mut selection = selected(
-        c.view,
-        c.plan.context,
-        c.plan.plan_hash,
-        &route.edges[0],
+        c.view.clone(),
+        c.plan.context.clone(),
+        c.plan.plan_hash.clone(),
+        edge,
         true,
         route.output_target(),
         &c.plan.max_sell_amount,
     )?;
     selection.expected_input = route.amount_in.0.to_u64().ok_or_else(bad)?;
     selection.expected_output = route.amount_out.0.to_u64().ok_or_else(bad)?;
-    Ok((selection, c.response))
+    Ok(selection)
+}
+
+pub(super) async fn candidate_preparation(
+    api: &Api,
+    candidate: &local_simulation::Selection,
+    deadline: Instant,
+) -> Result<(Pool, xone_execution_preparation::SolanaPreparation)> {
+    let selection = match candidate {
+        local_simulation::Selection::ExactIn(c) => select_exact_in(c)?,
+        local_simulation::Selection::ExactOut(c) => select_exact_out(c)?,
+    };
+    current(api, &selection)?;
+    let preparation = prepare_inner(api, &selection, Request::default(), deadline).await?;
+    current(api, &selection)?;
+    Ok((selection.pool, preparation))
+}
+
+/// Build the ordered classic SPL paths from the committed allocation.
+/// The preparation crate independently verifies each amount against its pool.
+pub(super) fn candidate_route(
+    candidate: &local_simulation::Selection,
+) -> Result<Option<SolanaRouteQuote>> {
+    let view = candidate.view();
+    let (plan_hash, limit, quoted_input, quoted_output, allocation) = match candidate {
+        local_simulation::Selection::ExactIn(c) => {
+            let allocation = &c.plan.allocation;
+            (
+                &c.plan.plan_hash,
+                &c.plan.min_buy_amount,
+                &allocation.sell_amount,
+                &allocation.gross_buy_amount,
+                SolanaAllocation::ExactIn(&allocation.routes),
+            )
+        }
+        local_simulation::Selection::ExactOut(c) => {
+            let allocation = &c.plan.allocation;
+            (
+                &c.plan.plan_hash,
+                &c.plan.max_sell_amount,
+                &allocation.required_input,
+                &allocation.target_output,
+                SolanaAllocation::ExactOut(&allocation.routes),
+            )
+        }
+    };
+    if allocation.leg_count() <= 1 {
+        return Ok(None);
+    }
+    allocation.check_size()?;
+    match candidate {
+        local_simulation::Selection::ExactIn(c) => xone_execution_plan::verify_plan_hash(&c.plan)?,
+        local_simulation::Selection::ExactOut(c) => {
+            xone_execution_plan::exact_out::verify(&c.plan)?;
+            if c.plan.allocation.gross_output() != &c.plan.allocation.target_output {
+                return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
+            }
+        }
+    }
+    allocation
+        .into_route(
+            view,
+            candidate.context().clone(),
+            plan_hash.clone(),
+            limit,
+            quoted_input,
+            quoted_output,
+        )
+        .map(Some)
+}
+
+pub(super) enum SolanaAllocation<'a> {
+    ExactIn(&'a [AllocatedRoute]),
+    ExactOut(&'a [ExactOutPathQuote]),
+}
+
+impl SolanaAllocation<'_> {
+    fn leg_count(&self) -> usize {
+        match self {
+            Self::ExactIn(routes) => routes.iter().map(|route| route.path.edges.len()).sum(),
+            Self::ExactOut(routes) => routes.iter().map(|route| route.edges.len()).sum(),
+        }
+    }
+
+    fn check_size(&self) -> Result<()> {
+        if self.leg_count() > 8 {
+            return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_route(
+        self,
+        view: &QuoteView,
+        context: Context,
+        plan_hash: String,
+        limit: &Amount,
+        quoted_input: &Amount,
+        quoted_output: &Amount,
+    ) -> Result<SolanaRouteQuote> {
+        self.check_size()?;
+        let find_pool = |edge: &xone_routing::Edge| -> Result<&Pool> {
+            if edge.from_token.is_some()
+                || xone_domain::protocols::solana_atomic_swap_program(&edge.protocol).is_none()
+            {
+                return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
+            }
+            view.pools
+                .iter()
+                .find(|pool| pool.pool_id == edge.pool_id && pool.protocol == edge.protocol)
+                .ok_or_else(bad)
+        };
+        let number = |amount: &Amount| amount.0.to_u64().ok_or_else(bad);
+        let mut legs = Vec::new();
+        let mut path_ends = Vec::new();
+        let mut orca_two_hop_starts = Vec::new();
+        let mut push = |pool: &Pool,
+                        edge: &xone_routing::Edge,
+                        input: &Amount,
+                        output: &Amount|
+         -> Result<()> {
+            if edge.orca_two_hop {
+                orca_two_hop_starts.push(legs.len());
+            }
+            legs.push(SolanaRouteLeg {
+                pool: pool.clone(),
+                zero_for_one: edge.zero_for_one,
+                input: number(input)?,
+                output: number(output)?,
+            });
+            Ok(())
+        };
+        let exact_out = matches!(self, Self::ExactOut(_));
+        let path_lengths = match self {
+            Self::ExactIn(routes) => {
+                let mut overrides = std::collections::BTreeMap::new();
+                for route in routes {
+                    let mut input = route.amount_in.clone();
+                    let mut native_second = None;
+                    for (index, edge) in route.path.edges.iter().enumerate() {
+                        let pool = find_pool(edge)?;
+                        let before = overrides.get(&pool.pool_id).unwrap_or(pool);
+                        let swap = if let Some(second) = native_second.take() {
+                            second
+                        } else if edge.orca_two_hop {
+                            let next_edge = route.path.edges.get(index + 1).ok_or_else(bad)?;
+                            let next = find_pool(next_edge)?;
+                            let next = overrides.get(&next.pool_id).unwrap_or(next);
+                            let mut pair = xone_protocol_math::orca_two_hop::quote_exact_in(
+                                (before, edge.zero_for_one),
+                                (next, next_edge.zero_for_one),
+                                &input,
+                            )?;
+                            native_second = Some(pair.second);
+                            pair.first.amount_out = Amount(pair.intermediate_gross.into());
+                            pair.first
+                        } else {
+                            xone_protocol_math::quote_exact_in(before, &input, edge.zero_for_one)?
+                        };
+                        push(pool, edge, &input, &swap.amount_out)?;
+                        overrides.insert(pool.pool_id.clone(), swap.next_pool);
+                        input = swap.amount_out;
+                    }
+                    if input != route.amount_out {
+                        return Err(bad());
+                    }
+                }
+                routes
+                    .iter()
+                    .map(|route| route.path.edges.len())
+                    .collect::<Vec<_>>()
+            }
+            Self::ExactOut(routes) => {
+                for route in routes {
+                    if route.amounts.len() != route.edges.len() + 1
+                        || route.amounts.first() != Some(&route.amount_in)
+                        || route.amounts.last() != Some(&route.amount_out)
+                        || route.target_output.is_some()
+                        || !route.intermediate_surplus.is_empty()
+                    {
+                        return Err(bad());
+                    }
+                    for (edge, amount) in route.edges.iter().zip(route.amounts.windows(2)) {
+                        push(find_pool(edge)?, edge, &amount[0], &amount[1])?;
+                    }
+                }
+                routes
+                    .iter()
+                    .map(|route| route.edges.len())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let mut end = 0;
+        for len in path_lengths {
+            end += len;
+            path_ends.push(end);
+        }
+        Ok(SolanaRouteQuote {
+            context,
+            plan_hash,
+            quote_view_id: view.view_id.clone(),
+            snapshot: view.reference.clone(),
+            exact_out,
+            limit: number(limit)?,
+            quoted_input: number(quoted_input)?,
+            quoted_output: number(quoted_output)?,
+            legs,
+            path_ends,
+            orca_two_hop_starts,
+        })
+    }
 }
 fn selected(
     view: Arc<QuoteView>,
@@ -336,52 +554,150 @@ pub(super) async fn prepare(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let (s, quote) = select(&api, &id).map_err(failure)?;
-    current(&api, &s).map_err(failure)?;
+    let cached = select(&api, &id).map_err(failure)?;
     let deadline = Instant::now()
         + Duration::from_millis(api.config.config.api.quote_timeout_ms.clamp(1000, 15000));
-    api.check_cached_state_policy(&s.view, &quote, deadline)
+    if cached
+        .view()
+        .reference
+        .block
+        .chain_key
+        .starts_with("solana:")
+    {
+        if let Some(route) = candidate_route(&cached).map_err(failure)? {
+            if !request.supports_atomic_route_accounts() {
+                return Err(failure(err("PREPARATION_OPTIONS_UNSUPPORTED")));
+            }
+            check_route_current(&api, &cached, deadline)
+                .await
+                .map_err(failure)?;
+            let prepared = prepare_route(&api, &route, deadline)
+                .await
+                .map_err(failure)?;
+            check_route_current(&api, &cached, deadline)
+                .await
+                .map_err(failure)?;
+            let mut result = prepared.result;
+            result["quoteId"] = id.into();
+            result["quoteKind"] = if route.exact_out {
+                "EXACT_OUT"
+            } else {
+                "EXACT_IN"
+            }
+            .into();
+            result["minBuyAmount"] = if route.exact_out {
+                route.quoted_output
+            } else {
+                route.limit
+            }
+            .to_string()
+            .into();
+            if let Some(policy) = cached.response().get("statePolicy") {
+                result["statePolicy"] = policy.clone();
+            }
+            solana_simulation::bind_account_capture(&mut result, prepared.accounts.as_ref())
+                .map_err(failure)?;
+            let pools = route
+                .legs
+                .into_iter()
+                .map(|leg| leg.pool)
+                .collect::<Vec<_>>();
+            solana_simulation::store(
+                &api,
+                cached.view().clone(),
+                route.context,
+                pools[0].clone(),
+                pools,
+                &result,
+                prepared.accounts,
+            )
+            .map_err(failure)?;
+            return Ok(Json(result));
+        }
+    }
+    let s = match &cached {
+        local_simulation::Selection::ExactIn(c) => select_exact_in(c),
+        local_simulation::Selection::ExactOut(c) => select_exact_out(c),
+    }
+    .map_err(failure)?;
+    let quote = cached.response();
+    current(&api, &s).map_err(failure)?;
+    api.check_cached_state_policy(&s.view, quote, deadline)
         .await
         .map_err(failure)?;
-    let result = tokio::time::timeout_at(deadline.into(), prepare_inner(&api, &s, request))
-        .await
-        .map_err(|_| failure(err("PREPARATION_RPC_TIMEOUT")))?
-        .map_err(failure)?;
-    api.check_cached_state_policy(&s.view, &quote, deadline)
+    let result =
+        tokio::time::timeout_at(deadline.into(), prepare_inner(&api, &s, request, deadline))
+            .await
+            .map_err(|_| failure(err("PREPARATION_RPC_TIMEOUT")))?
+            .map_err(failure)?;
+    api.check_cached_state_policy(&s.view, quote, deadline)
         .await
         .map_err(failure)?;
     current(&api, &s).map_err(failure)?;
     let captured = result.accounts;
     let mut result = result.result;
-    if let Some(ref accounts) = captured {
-        result["accountSnapshot"] = accounts.summary().map_err(failure)?;
-    }
     result["quoteId"] = id.into();
     result["quoteKind"] = if s.exact { "EXACT_OUT" } else { "EXACT_IN" }.into();
     result["minBuyAmount"] = if s.exact { s.amount } else { s.limit }.to_string().into();
     if let Some(policy) = quote.get("statePolicy") {
         result["statePolicy"] = policy.clone();
     }
-    result
-        .as_object_mut()
-        .ok_or_else(|| failure(bad()))?
-        .remove("preparationHash");
-    result["preparationHash"] = hash(&result).map_err(failure)?.into();
+    solana_simulation::bind_account_capture(&mut result, captured.as_ref()).map_err(failure)?;
     solana_simulation::store(
         &api,
         s.view.clone(),
         s.context.clone(),
         s.pool.clone(),
+        Vec::new(),
         &result,
         captured,
     )
     .map_err(failure)?;
     Ok(Json(result))
 }
+
+async fn check_route_current(
+    api: &Api,
+    cached: &local_simulation::Selection,
+    deadline: Instant,
+) -> Result<()> {
+    api.check_cached_state_policy(cached.view(), cached.response(), deadline)
+        .await?;
+    api.check_view(cached.view())?;
+    if cached.expires() <= now_ms() {
+        return Err(err("QUOTE_EXPIRED"));
+    }
+    if api.replica.view(&cached.context().chain_key)?.view_id != cached.view().view_id {
+        return Err(err("QUOTE_STATE_CHANGED"));
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare_route(
+    api: &Api,
+    route: &xone_execution_preparation::SolanaRouteQuote,
+    deadline: Instant,
+) -> Result<xone_execution_preparation::SolanaPreparation> {
+    let chain = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == route.context.chain_key)
+        .ok_or_else(bad)?;
+    xone_execution_preparation::prepare_solana_route_captured_from_sources(
+        &chain.rpc_urls,
+        &chain.genesis_hash,
+        route,
+        deadline.into(),
+    )
+    .await
+}
 async fn prepare_inner(
     api: &Api,
     s: &Selection,
     request: Request,
+    deadline: Instant,
 ) -> Result<xone_execution_preparation::SolanaPreparation> {
     let chain = api
         .config
@@ -390,14 +706,6 @@ async fn prepare_inner(
         .iter()
         .find(|c| c.key == s.context.chain_key)
         .ok_or_else(bad)?;
-    let config = SolanaRpcConfig {
-        url: chain
-            .rpc_urls
-            .first()
-            .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))?
-            .clone(),
-        genesis_hash: chain.genesis_hash.clone(),
-    };
     let quote = SolanaQuote {
         context: s.context.clone(),
         pool: s.pool.clone(),
@@ -411,5 +719,12 @@ async fn prepare_inner(
         expected_input: s.expected_input,
         expected_output: s.expected_output,
     };
-    xone_execution_preparation::prepare_solana_captured(&config, &quote, request).await
+    xone_execution_preparation::prepare_solana_captured_from_sources(
+        &chain.rpc_urls,
+        &chain.genesis_hash,
+        &quote,
+        request,
+        deadline.into(),
+    )
+    .await
 }

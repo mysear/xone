@@ -182,6 +182,7 @@ async fn preparation_checks_current_program_accounts_funds_and_compiles_unsigned
     );
     assert!(bank.calls.lock().unwrap().iter().all(|m| [
         "getGenesisHash",
+        "getBlock",
         "getMultipleAccounts",
         "getLatestBlockhash",
         "getFeeForMessage"
@@ -295,6 +296,7 @@ async fn destination_ata_creation_rent_and_original_rpc_simulation_are_bound_to_
     assert_eq!(result["instructions"].as_array().unwrap().len(), 1);
     assert!(bank.calls.lock().unwrap().iter().all(|m| [
         "getGenesisHash",
+        "getBlock",
         "getMultipleAccounts",
         "getLatestBlockhash",
         "getFeeForMessage",

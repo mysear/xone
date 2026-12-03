@@ -23,6 +23,26 @@ type PancakeBscLmDiscoveryConfig struct {
 	MaxObservations      uint32            `json:"max_observations"`
 }
 
+func (c Chain) validPancakeBscLmStateProof() bool {
+	if !c.validV3StateProof("pancake-v3", OfficialPancakeV3BSCPool076) {
+		return false
+	}
+	profile := V3PoolTemplateConfig{Profile: OfficialPancakeV3BSCPool076}
+	for _, p := range c.Pools {
+		if p.Protocol != domain.PancakeBscLmProtocol {
+			continue
+		}
+		if p.PancakeBscLm == nil {
+			return false
+		}
+		ledger := p.PancakeBscLm.Ledger
+		if _, err := profile.Deployment(c.Key, c.Genesis, ledger.ExpectedFactory, ledger.ExpectedFactoryCodeSHA256); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (s FactoryDeployment) validatePancakeBscLmDiscovery(chain string) bool {
 	c := s.PancakeBscLm
 	if chain != "evm:56" || s.Version != "pancake-v3" || s.PoolTemplate == nil || s.PoolTemplate.Profile != OfficialPancakeV3BSCPool076 ||

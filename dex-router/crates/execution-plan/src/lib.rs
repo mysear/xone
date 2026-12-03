@@ -62,6 +62,14 @@ pub fn build(
     {
         return Err(err("INVALID_EXECUTION_CONTEXT"));
     }
+    for route in &allocation.routes {
+        xone_routing::validate_orca_two_hop_edges(&route.path.edges)?;
+        if !context.chain_key.starts_with("solana:")
+            && route.path.edges.iter().any(|edge| edge.orca_two_hop)
+        {
+            return Err(err("ORCA_TWO_HOP_PATH"));
+        }
+    }
     let minimum = minimum_output(&allocation.gross_buy_amount, context.slippage_bps)?;
     let hash = hash(
         &serde_json::json!({"context":context,"snapshot":snapshot,"allocation":allocation,"min_buy_amount":minimum,"economic_policy_hash":policy}),

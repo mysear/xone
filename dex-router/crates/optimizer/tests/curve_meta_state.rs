@@ -13,6 +13,7 @@ fn pool() -> Pool {
 fn shared_meta_swaps_recompute_entire_raw_admin_state_and_keep_base_readonly() {
     let p = pool();
     let edge = Edge {
+        orca_two_hop: false,
         from_token: Some(p.token0.clone()),
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),

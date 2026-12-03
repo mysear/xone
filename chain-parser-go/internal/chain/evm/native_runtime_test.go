@@ -18,17 +18,22 @@ import (
 
 type nativeDutyKey struct{}
 type normalNativeFixture struct {
-	chain           config.Chain
-	target          RawBlock
-	headers         map[string]json.RawMessage
-	full            map[string]json.RawMessage
-	receipts        map[string][]Receipt
-	observed        string
-	corruptSettling atomic.Bool
-	unavailableBody int32
-	fullReads       atomic.Int32
-	tagReads        atomic.Int32
-	stateReads      atomic.Int32
+	chain               config.Chain
+	target              RawBlock
+	headers             map[string]json.RawMessage
+	full                map[string]json.RawMessage
+	receipts            map[string][]Receipt
+	observed            string
+	corruptSettling     atomic.Bool
+	unavailableIdentity bool
+	unavailableTag      bool
+	unavailableHeader   string
+	unavailableBody     int32
+	unavailableReceipts bool
+	fullReads           atomic.Int32
+	receiptReads        atomic.Int32
+	tagReads            atomic.Int32
+	stateReads          atomic.Int32
 }
 
 func newNormalNativeFixture(t *testing.T, name string) *normalNativeFixture {
@@ -66,6 +71,10 @@ func (f *normalNativeFixture) serve(t *testing.T) *httptest.Server {
 		var result any
 		switch req.Method {
 		case "eth_chainId":
+			if f.unavailableIdentity {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			ids := map[string]string{"evm:1": "0x1", "evm:43114": "0xa86a", "evm:42161": "0xa4b1", "evm:137": "0x89", "evm:10": "0xa", "evm:8453": "0x2105"}
 			result = ids[f.chain.Key]
 		case "eth_getBlockByNumber":
@@ -78,6 +87,10 @@ func (f *normalNativeFixture) serve(t *testing.T) *httptest.Server {
 			} else {
 				if tag == "latest" || tag == "safe" || tag == "finalized" {
 					f.tagReads.Add(1)
+					if f.unavailableTag {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
 					tag = f.observed
 				}
 				if full {
@@ -87,6 +100,10 @@ func (f *normalNativeFixture) serve(t *testing.T) *httptest.Server {
 					}
 					result = f.full[tag]
 				} else {
+					if f.unavailableHeader != "" && tag == f.unavailableHeader {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
 					raw := f.headers[tag]
 					if f.corruptSettling.Load() && tag == f.observed {
 						var h map[string]json.RawMessage
@@ -98,6 +115,11 @@ func (f *normalNativeFixture) serve(t *testing.T) *httptest.Server {
 				}
 			}
 		case "eth_getBlockReceipts":
+			f.receiptReads.Add(1)
+			if f.unavailableReceipts {
+				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}`)
+				return
+			}
 			var hash string
 			json.Unmarshal(req.Params[0], &hash)
 			result = f.receipts[hash]
@@ -163,6 +185,43 @@ func TestNativeReadCompleteRetriesNumberedBodyUnavailable(t *testing.T) {
 				t.Fatalf("numbered block retry did not stop: err=%v reads=%d", err, f.fullReads.Load())
 			}
 		})
+	}
+}
+
+func TestFixedNativeProofRestartsOnAlternateProviderAndChargesFailedAttempt(t *testing.T) {
+	primary := newNormalNativeFixture(t, "arbitrum")
+	secondary := newNormalNativeFixture(t, "arbitrum")
+	primary.unavailableBody = 16
+	primary.unavailableReceipts = true
+	left, right := primary.serve(t), secondary.serve(t)
+	limits, err := NativeRuntimeLimits(primary.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	control := Adapter{Client: rpc.New([]string{right.URL}, 10*time.Second, 16<<20), Chain: primary.chain}
+	a := Adapter{Client: rpc.New([]string{left.URL, right.URL}, 10*time.Second, 16<<20), Chain: primary.chain}
+	before, err := control.ReadNativeBlockProof(ctx, primary.target.Number, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := a.ReadNativeBlockProof(ctx, primary.target.Number, limits)
+	if err != nil || proof.Block.Hash != before.Block.Hash || proof.ProofBytesUsed <= before.ProofBytesUsed {
+		t.Fatalf("alternate body did not retain the failed attempt's byte charge: %v", err)
+	}
+	got, err := a.readNativeReceiptCoverageCached(ctx, proof.Block, "bulk-auto", limits, &proof)
+	if err != nil || !got.CanonicalReceiptsProven || got.CanonicalBlock.Hash != before.Block.Hash ||
+		primary.receiptReads.Load() == 0 || secondary.receiptReads.Load() == 0 {
+		t.Fatalf("alternate receipts did not prove the same target: %v", err)
+	}
+
+	invalid := newNormalNativeFixture(t, "arbitrum")
+	invalid.full[invalid.target.Number] = json.RawMessage(`{"transactions":{}}`)
+	reads := secondary.fullReads.Load()
+	a.Client = rpc.New([]string{invalid.serve(t).URL, right.URL}, 10*time.Second, 16<<20)
+	_, err = a.ReadNativeBlockProof(ctx, invalid.target.Number, limits)
+	if err == nil || rpc.Classify(err) != rpc.InvalidResponse || secondary.fullReads.Load() != reads {
+		t.Fatalf("invalid body was allowed to fail over: %v", err)
 	}
 }
 

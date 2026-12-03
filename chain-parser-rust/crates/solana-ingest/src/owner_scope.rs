@@ -59,6 +59,41 @@ struct Ledger {
     #[serde(default)]
     manifests: BTreeMap<String, NativeManifestRef>,
 }
+impl Ledger {
+    fn record_native_manifest(&mut self, snapshot: &Snapshot) -> ScopeResult<()> {
+        let Ok(source) = serde_json::from_str::<crate::service::StreamEvidence>(&snapshot.source)
+        else {
+            return Ok(());
+        };
+        let block = &snapshot.reference.block;
+        let filename = format!(
+            "{}-{}-{}.json",
+            source.session_id, block.number_or_slot, source.bank_id
+        );
+        if let Some(existing) = self.manifests.get(&filename) {
+            if existing.sha256 != source.manifest_sha256 || existing.blockhash != block.hash {
+                return Err(ScopeError::StoreConflict);
+            }
+            // A later scope publication may reuse this Bank. Replay starts with its original scope.
+            return Ok(());
+        }
+        self.manifests.insert(
+            filename.clone(),
+            NativeManifestRef {
+                filename,
+                blockhash: block.hash.clone(),
+                sha256: source.manifest_sha256,
+                bytes: source.manifest_bytes,
+                pool_ids: snapshot
+                    .pools
+                    .iter()
+                    .map(|pool| pool.pool_id.clone())
+                    .collect(),
+            },
+        );
+        Ok(())
+    }
+}
 fn io(e: xone_domain::Error) -> ScopeError {
     ScopeError::Storage(e.0)
 }
@@ -523,21 +558,7 @@ fn committed_projection(l: &Ledger, u: &Unit) -> ScopeResult<Ledger> {
     // Retain older jobs and commit proofs for audit without their account payloads.
     projected.data.clear();
     projected.data.insert(j.id.clone(), intent.publication);
-    if let Ok(e) = serde_json::from_str::<crate::service::StreamEvidence>(&u.snapshot.source) {
-        let filename = format!(
-            "{}-{}-{}.json",
-            e.session_id, u.snapshot.reference.block.number_or_slot, e.bank_id
-        );
-        projected.manifests.insert(
-            filename.clone(),
-            NativeManifestRef {
-                filename,
-                blockhash: u.snapshot.reference.block.hash.clone(),
-                sha256: e.manifest_sha256,
-                bytes: e.manifest_bytes,
-            },
-        );
-    }
+    projected.record_native_manifest(&u.snapshot)?;
     Ok(projected)
 }
 fn unit_fence(u: &Unit, f: &Fence) -> bool {
@@ -848,21 +869,8 @@ pub(crate) fn apply_scope_batch(
         .collect::<std::collections::BTreeSet<_>>();
     l.demands
         .retain(|_, ids| !ids.iter().all(|id| published.contains(id.as_str())));
-    if let Ok(e) = serde_json::from_str::<crate::service::StreamEvidence>(&s.source) {
-        let filename = format!(
-            "{}-{}-{}.json",
-            e.session_id, s.reference.block.number_or_slot, e.bank_id
-        );
-        l.manifests.insert(
-            filename.clone(),
-            NativeManifestRef {
-                filename,
-                blockhash: s.reference.block.hash.clone(),
-                sha256: e.manifest_sha256,
-                bytes: e.manifest_bytes,
-            },
-        );
-    }
+    l.record_native_manifest(s)
+        .map_err(|error| err(&error.to_string()))?;
     l.commits.insert(
         intent.job_id.clone(),
         Commit {
@@ -1242,6 +1250,8 @@ pub(crate) struct NativeManifestRef {
     pub blockhash: String,
     pub sha256: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_ids: Vec<String>,
 }
 impl Store {
     pub(crate) fn active_manifest_refs(&self) -> xone_domain::Result<Vec<NativeManifestRef>> {

@@ -10,6 +10,9 @@ import (
 
 const lfjV21AvalancheImplementation = "0xee5a90098b270596ec35d637b30d908c862c86df"
 const lfjV21AvalancheImplementationDigest = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"
+const lfjV21AvalancheFactory = "0x8e42f2f4101563bf679975178e880fd87d3efd4e"
+const lfjV21AvalancheFactoryDigest = "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6"
+const avalancheGenesis = "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b"
 
 type LfjDiscoveryConfig struct {
 	TokenCodeSHA256  map[string]string `json:"token_code_sha256"`
@@ -21,27 +24,57 @@ type LfjDiscoveryConfig struct {
 func (s FactoryDeployment) validLfjDiscovery(chain string) bool {
 	d := s.Lfj
 	if chain != "evm:43114" || s.Version != domain.LfjProtocol || d == nil ||
-		s.PoolTemplate != nil || s.Address != "0x8e42f2f4101563bf679975178e880fd87d3efd4e" ||
-		s.FactoryCodeSHA256 != "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6" ||
+		s.PoolTemplate != nil || s.Address != lfjV21AvalancheFactory ||
+		s.FactoryCodeSHA256 != lfjV21AvalancheFactoryDigest ||
 		len(d.TokenCodeSHA256) < 2 || len(d.TokenCodeSHA256) > 4096 || d.MaxBins == 0 || d.MaxBins > 4096 {
 		return false
 	}
-	var implementationDigest string
-	switch s.PoolImplementation {
-	case lfjV21AvalancheImplementation:
-		implementationDigest = lfjV21AvalancheImplementationDigest
-	case "0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f":
-		implementationDigest = "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68"
-	default:
-		return false
-	}
-	if s.PoolImplementationCodeSHA256 != implementationDigest ||
+	if lfjV21AvalancheDeploymentHeight(s.PoolImplementation, s.PoolImplementationCodeSHA256) == 0 ||
 		d.BinReadTree && !lfjBinTreeSupported(chain, d.BinReadMulticall, s.PoolImplementation, s.PoolImplementationCodeSHA256) {
 		return false
 	}
 	for token, digest := range d.TokenCodeSHA256 {
 		if !catalogHex(token, 20, true) || !catalogHex(digest, 32, false) || token == s.Address || token == s.PoolImplementation {
 			return false
+		}
+	}
+	return true
+}
+
+func lfjV21AvalancheDeploymentHeight(implementation, digest string) uint64 {
+	switch {
+	case implementation == lfjV21AvalancheImplementation && digest == lfjV21AvalancheImplementationDigest:
+		return 28371398
+	case implementation == "0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f" &&
+		digest == "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68":
+		return 30356497
+	default:
+		return 0
+	}
+}
+
+// LFJV21ProofDeployment returns the first block for the reviewed clone
+// implementation and the original factory on the canonical Avalanche chain.
+func (c Chain) LFJV21ProofDeployment(p PoolConfig) (uint64, bool) {
+	v := p.Lfj
+	if c.Key != "evm:43114" || c.Genesis != avalancheGenesis || c.BlockIntegrity != "known-evm-native-commitments-v2" ||
+		c.NativeProof == nil || !p.validateLfj(c.Key) || v.ExpectedFactory != lfjV21AvalancheFactory ||
+		v.ExpectedFactoryCodeSHA256 != lfjV21AvalancheFactoryDigest {
+		return 0, false
+	}
+	height := lfjV21AvalancheDeploymentHeight(v.ExpectedImplementation, v.ExpectedImplementationCodeSHA256)
+	return height, height != 0
+}
+
+func (c Chain) validLFJV21StateProof() bool {
+	if c.Key != "evm:43114" || c.Genesis != avalancheGenesis || c.BlockIntegrity != "known-evm-native-commitments-v2" || c.NativeProof == nil {
+		return false
+	}
+	for _, p := range c.Pools {
+		if p.Protocol == domain.LfjProtocol {
+			if _, ok := c.LFJV21ProofDeployment(p); !ok {
+				return false
+			}
 		}
 	}
 	return true

@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 import json
 
-from current_v2_evidence import (ENDPOINTS, METHODS, POOL, pairs, provider_id, require,
+from current_v2_evidence import (ENDPOINTS, METHODS, POOL, TransportFailure, pairs, provider_id, require,
                                  rpc_observation, sealed_payload)
 
 LIMITS = dict(max_bytes=4 << 30, max_record_bytes=128 << 20, max_records=10000)
@@ -38,6 +38,9 @@ def audit_archive(directory, blocks, endpoints=ENDPOINTS):
         method, params, body, status = rpc_observation(owner, data, identity, METHODS | {'eth_getRawTransactionByHash'})
         methods[source][method] += 1
         error = {'provider': providers[source], 'method': method, 'params': params, 'file': path.name}
+        if isinstance(status, TransportFailure):
+            errors.append(dict(error, transport_failure=dict(phase=status.phase, reason=status.reason)))
+            continue
         if status != 200:
             errors.append(dict(error, http_status=status))
             continue

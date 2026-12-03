@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     io::Read,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -20,6 +21,34 @@ use xone_execution_preparation::native_valuation::{
 use xone_simulation::evm_fixture::FixtureState;
 
 const MAX_PRICE_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn read_price_book(path: &Path) -> Result<PriceBook> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Do not block on special files while inspecting the opened handle.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| err("NATIVE_VALUATION_BOOK_UNREADABLE"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| err("NATIVE_VALUATION_BOOK_UNREADABLE"))?;
+    if !metadata.is_file() || metadata.len() > MAX_PRICE_BYTES {
+        return Err(err("NATIVE_VALUATION_BOOK_LIMIT"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PRICE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| err("NATIVE_VALUATION_BOOK_UNREADABLE"))?;
+    if bytes.len() as u64 > MAX_PRICE_BYTES {
+        return Err(err("NATIVE_VALUATION_BOOK_LIMIT"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| err("NATIVE_VALUATION_BOOK_INVALID"))
+}
 #[derive(serde::Deserialize)]
 #[serde(
     tag = "operation",
@@ -279,33 +308,7 @@ impl ValuationState {
         };
         policy.validate()?;
         let path = config.resolve(&policy.observations_file);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        // Inspect the opened handle, but do not block opening a FIFO while
-        // waiting for a writer. Only regular handles may be read below.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options
-            .open(path)
-            .map_err(|_| err("NATIVE_VALUATION_BOOK_UNREADABLE"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| err("NATIVE_VALUATION_BOOK_UNREADABLE"))?;
-        if !metadata.is_file() || metadata.len() > MAX_PRICE_BYTES {
-            return Err(err("NATIVE_VALUATION_BOOK_LIMIT"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_PRICE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| err("NATIVE_VALUATION_BOOK_UNREADABLE"))?;
-        if bytes.len() as u64 > MAX_PRICE_BYTES {
-            return Err(err("NATIVE_VALUATION_BOOK_LIMIT"));
-        }
-        let book: PriceBook =
-            serde_json::from_slice(&bytes).map_err(|_| err("NATIVE_VALUATION_BOOK_INVALID"))?;
+        let book = read_price_book(&path)?;
         let source = &fixture.state_anchor;
         let anchor = PriceAnchor {
             chain_key: source.chain_key.clone(),

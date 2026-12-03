@@ -3,13 +3,20 @@ use num_traits::Zero;
 pub mod constant_product_bound;
 pub mod cost_scoring;
 pub mod exact_out;
+mod reserve_curve_bound;
 mod search;
 pub mod shared_v2;
 pub use search::{
-    optimize_with_costs, optimize_with_limits, OptimizationLimits, OptimizationResult, MAX_SPLITS,
+    optimize_with_candidate_checks, optimize_with_costs, optimize_with_costs_and_refinement,
+    optimize_with_limits, optimize_with_refinement_cutoff, OptimizationLimits, OptimizationResult,
+    MAX_SPLITS,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{evaluate_path, evaluate_path_with_funds, Funds, PathQuote};
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +68,9 @@ fn evaluate_allocation_context(
     if state.len() != pools.len() {
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
+    let solana = pools
+        .first()
+        .is_some_and(|pool| pool.chain_key.starts_with("solana:"));
     let sell = routes[0]
         .path
         .tokens
@@ -101,6 +111,9 @@ fn evaluate_allocation_context(
         };
         out += &result.0;
         total += &route.amount_in.0;
+        if solana && (out.bits() > 64 || total.bits() > 64) {
+            return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
+        }
         let mut path = route.path.clone();
         path.amount_out = result.clone();
         path.amount_in = route.amount_in.clone();
@@ -140,6 +153,63 @@ pub fn optimize(
 pub struct OptimizationExecution<'a> {
     pub budget: Option<(&'a AtomicBool, Instant)>,
     pub funds: Option<Funds<'a>>,
+}
+
+pub struct RefinementExecution<'a> {
+    pub execution: OptimizationExecution<'a>,
+    pub refine_until: Instant,
+}
+
+const REFINEMENT_CUTOFF: &str = "OPTIMIZER_REFINEMENT_CUTOFF";
+
+struct AllocationExecution<'a> {
+    runtime: OptimizationExecution<'a>,
+    refinement_until: Option<Instant>,
+}
+
+impl AllocationExecution<'_> {
+    fn attained_bound<'p>(
+        &self,
+        pools: &[Pool],
+        paths: impl IntoIterator<Item = &'p [xone_routing::Edge]>,
+        objective: constant_product_bound::Objective<'_>,
+    ) -> Result<Option<constant_product_bound::Bound>> {
+        self.check(true)?;
+        let bound = constant_product_bound::evaluate(pools, paths, objective)?;
+        self.check(true)?;
+        Ok(bound.filter(constant_product_bound::Bound::is_tight))
+    }
+
+    fn check_hard_budget(&self) -> Result<()> {
+        if self.runtime.budget.is_some_and(|(cancel, deadline)| {
+            cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+        }) {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        Ok(())
+    }
+
+    fn check(&self, has_complete_allocation: bool) -> Result<()> {
+        self.check_hard_budget()?;
+        if has_complete_allocation
+            && self
+                .refinement_until
+                .is_some_and(|cutoff| Instant::now() >= cutoff)
+        {
+            return Err(err(REFINEMENT_CUTOFF));
+        }
+        Ok(())
+    }
+
+    fn finish(&self, refinement: Result<()>) -> Result<bool> {
+        match refinement {
+            Ok(()) => self.check_hard_budget().map(|()| false),
+            Err(error) if self.refinement_until.is_some() && error.0 == REFINEMENT_CUTOFF => {
+                self.check_hard_budget().map(|()| true)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 pub fn optimize_bounded(
     pools: &[Pool],

@@ -141,6 +141,7 @@ fn breaker_rejection_rolls_back_complete_ordered_path() {
         .collect::<BTreeMap<_, _>>();
     let mut state = initial.clone();
     let edge = Edge {
+        orca_two_hop: false,
         from_token: Some(c["token_in"].as_str().unwrap().into()),
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),
@@ -226,6 +227,7 @@ fn original_shared_order_reuses_both_complete_physical_pools_and_wallets() {
                 .unwrap();
             let p = &state[own];
             let e = Edge {
+                orca_two_hop: false,
                 from_token: Some(c["token_in"].as_str().unwrap().into()),
                 protocol: p.protocol.clone(),
                 pool_id: p.pool_id.clone(),
@@ -283,6 +285,7 @@ fn original_shared_order_reuses_both_complete_physical_pools_and_wallets() {
 
 fn edge(p: &Pool, sell: &str, buy: &str) -> Edge {
     Edge {
+        orca_two_hop: false,
         from_token: Some(sell.into()),
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),

@@ -28,6 +28,7 @@ fn standard_v3_two_fee_tier_allocation_matches_actual_original_contract_grid() {
         let target: Amount = grid["target"].as_str().unwrap().parse().unwrap();
         let budget: Amount = grid["bestRequiredInput"].as_str().unwrap().parse().unwrap();
         let edge = |p: &Pool| Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: p.protocol.clone(),
             pool_id: p.pool_id.clone(),

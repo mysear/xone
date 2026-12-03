@@ -21,6 +21,7 @@ fn edges(pools: &[Pool], tokens: &[serde_json::Value]) -> Vec<Edge> {
                 })
                 .unwrap();
             Edge {
+                orca_two_hop: false,
                 pool_id: pool.pool_id.clone(),
                 protocol: pool.protocol.clone(),
                 zero_for_one: pool.token0 == from,

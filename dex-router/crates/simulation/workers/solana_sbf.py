@@ -19,6 +19,8 @@ ORCA='whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc'
 COMPUTE_BUDGET='ComputeBudget111111111111111111111111111111'
 RAYDIUM='CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C'
 SYSTEM='11111111111111111111111111111111'
+ASSOCIATED='ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'
+ASSOCIATED_CODE='6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d'
 LOADER='BPFLoaderUpgradeab1e11111111111111111111111'
 IMMUTABLE='BPFLoader2111111111111111111111111111111111'
 CLOCK='SysvarC1ock11111111111111111111111111111111'
@@ -283,6 +285,333 @@ def validate_rayclmm(model,accounts,Pubkey):
         mint=model[f'token{side}'];vault=s[f'vault{side}'];a=accounts[vault];d=raw(a);require(a['owner']==TOKEN and not a['executable']and len(d)==165 and d[:32]==bytes(Pubkey.from_string(mint))and d[32:64]==bytes(Pubkey.from_string(model['pool_id']))and d[108]==1 and int.from_bytes(d[64:72],'little')==s[f'raw_vault{side}'],'SBF_RAYCLMM_VAULT')
         if mint=='So11111111111111111111111111111111111111112':require(d[109:113]==b'\1\0\0\0'and a['lamports']>=int.from_bytes(d[113:121],'little')+s[f'raw_vault{side}'],'SBF_RAYCLMM_VAULT_BACKING')
 
+def validate_ray_cpmm(model, accounts, clock):
+    state = model['raydium_cpmm']
+    pair = raw(accounts[model['pool_id']])
+    require(len(pair) == 637 and pair[329] & 4 == 0, 'SBF_BANK_POOL_MISMATCH')
+    for offset, key in [(341,'protocol_fees0'),(349,'protocol_fees1'),(357,'fund_fees0'),(365,'fund_fees1'),(373,'open_time'),(381,'recent_epoch'),(397,'creator_fees0'),(405,'creator_fees1')]:
+        require(int.from_bytes(pair[offset:offset+8], 'little') == state[key], 'SBF_BANK_LEDGER_MISMATCH')
+    require(pair[389] == state['creator_fee_on'] and bool(pair[390]) == state['creator_fee_enabled'], 'SBF_BANK_CREATOR_MISMATCH')
+    cfg = raw(accounts[state['amm_config']])
+    for offset, value in [(12,model['fee_numerator']),(20,state['protocol_fee_rate']),(28,state['fund_fee_rate']),(108,state['creator_fee_rate']),(116,state['creator_fee_share_rate'])]:
+        require(int.from_bytes(cfg[offset:offset+8], 'little') == value, 'SBF_BANK_CONFIG_MISMATCH')
+    for side in [0, 1]:
+        require(int.from_bytes(raw(accounts[state[f'vault{side}']])[64:72], 'little') == state[f'raw_vault{side}'], 'SBF_BANK_VAULT_MISMATCH')
+    require(int.from_bytes(clock[16:24], 'little') == state['bank_epoch'], 'SBF_BANK_EPOCH_MISMATCH')
+
+def validate_route_creation_prefix(request, tx, keys, bank, preparation, Pubkey, offset):
+    creates = preparation['routeAtaCreations']
+    require(isinstance(creates, list) and len(creates) <= len(preparation['routeLegs']), 'SBF_ROUTE_CREATION_SCOPE')
+    recipients = {}
+    for i, leg in enumerate(preparation['routeLegs']):
+        if leg.get('orcaTwoHop') == 'FIRST':
+            continue
+        owner = request['recipient'] if i + 1 in preparation['routePathEnds'] else request['caller']
+        recipients[leg['destinationTokenAccount']] = (owner, leg['buyToken'], leg.get('destinationTokenProgram', TOKEN))
+    addresses = [creation['address'] for creation in creates]
+    require(addresses == sorted(set(addresses)) and preparation['sourceTokenAccount'] not in addresses
+            and preparation['accountCreation'] == (preparation['destinationTokenAccount'] in addresses)
+            and preparation['sourceAccountCreation'] is False, 'SBF_ROUTE_CREATION_SCOPE')
+    for ix, creation in zip(tx.message.instructions[offset:], creates):
+        key, owner, mint = creation['address'], creation['owner'], creation['mint']
+        program = creation.get('tokenProgram', TOKEN)
+        require(program in (TOKEN, TOKEN22) and recipients.get(key) == (owner, mint, program), 'SBF_ROUTE_CREATION_SCOPE')
+        seeds = [bytes(Pubkey.from_string(v)) for v in (owner, program, mint)]
+        require(str(Pubkey.find_program_address(seeds, Pubkey.from_string(ASSOCIATED))[0]) == key, 'SBF_ROUTE_CREATION_SCOPE')
+        prior = bank['accounts'].get(key)
+        require((key in bank['absentAccounts'] and prior is None) or
+                (prior is not None and prior['owner'] == SYSTEM and not prior['executable'] and not raw(prior)),
+                'SBF_ROUTE_CREATION_SCOPE')
+        require(int(creation['prefundedLamports']) == (0 if prior is None else prior['lamports']), 'SBF_ROUTE_CREATION_SCOPE')
+        require(keys[ix.program_id_index] == ASSOCIATED and bytes(ix.data) == b'\x01'
+                and [keys[i] for i in ix.accounts] == [request['caller'], key, owner, mint, SYSTEM, program],
+                'SBF_ROUTE_CREATION_INSTRUCTION')
+    return creates
+
+def route_program(model):
+    if model['protocol'] == 'raydium-cpmm-creator':
+        return RAYDIUM, model['raydium_cpmm']
+    if model['protocol'] in RAYCLMM_PROFILES:
+        return RAYCLMM, model['raydium_clmm']
+    require(model['protocol'] in ORCA_PROFILES, 'SBF_ROUTE_POOL_MISMATCH')
+    return ORCA, model['orca_whirlpool']
+
+def rayclmm_route_arrays(model, state, window, side, first_use):
+    tick = window['tickBefore']
+    require(type(tick) is int and -443636 <= tick <= 443636, 'SBF_ROUTE_TICK_WINDOW')
+    require(not first_use or tick == state['tick_current'], 'SBF_ROUTE_TICK_WINDOW')
+    span = state['tick_spacing'] * 60
+    center = (tick // span) * span
+    directional = [row for row in state['tick_arrays']
+                   if (row['start_tick_index'] >= center if side else row['start_tick_index'] <= center)]
+    if not side:
+        directional.reverse()
+    selected = window['arrays']
+    require(isinstance(selected, list) and selected, 'SBF_ROUTE_TICK_WINDOW')
+    remaining = []
+    may_remove_orders = not first_use and model['protocol'] in (RAYCLMM_ORDERS, RAYCLMM_ADVANCED)
+    for row in directional:
+        address = row['address']
+        liquidity = any(int(t['liquidity_gross']) for t in row['ticks'])
+        orders = any(int(order['orders_amount']) or int(order['part_filled_orders_remaining'])
+                     for t in row['ticks'] if (order := t.get('limit_orders')) is not None)
+        if liquidity or orders and (not may_remove_orders or address in selected):
+            remaining.append(address)
+    require(selected == remaining, 'SBF_ROUTE_TICK_WINDOW')
+    return selected
+
+def orca_transfer_fee(asset, epoch, amount):
+    if asset is None:
+        return 0, None
+    mint = bytes.fromhex(asset['mint_data'])
+    require(len(mint) == 278 and mint[45] == 1 and mint[82:165] == bytes(83)
+            and mint[165:170] == b'\x01\x01\x00\x6c\x00', 'SBF_ROUTE_TRANSFER_FEE')
+    older, old_cap, old_bps, newer, new_cap, new_bps = struct.unpack('<QQHQQH', mint[242:])
+    require(older <= newer and old_bps <= 10000 and new_bps <= 10000, 'SBF_ROUTE_TRANSFER_FEE')
+    cap, bps = (new_cap, new_bps) if epoch >= newer else (old_cap, old_bps)
+    fee = min(cap, (amount * bps + 9999) // 10000)
+    return fee, (MEMO, [], f'TFe: {bps}, {cap}'.encode('ascii'))
+
+def checked_route_transfer(program, source, mint, target, owner, amount, decimals):
+    return program, [source, mint, target, owner], b'\x0c' + struct.pack('<QB', amount, decimals)
+
+def orca_route_arrays(leg, state, side, count):
+    tick = leg['orcaTickBefore']
+    require(type(tick) is int and -443636 <= tick <= 443636, 'SBF_ROUTE_TICK_WINDOW')
+    span = state['tick_spacing'] * 88
+    start = ((tick + (state['tick_spacing'] if side else 0)) // span) * span
+    table = {row['start_tick_index']: row['address'] for row in state['tick_arrays']}
+    arrays = []
+    for i in range(count):
+        current = start + (span if side else -span) * i
+        if current not in table:
+            break
+        arrays.append(table[current])
+    require(arrays, 'SBF_ROUTE_TICK_WINDOW')
+    arrays.extend([arrays[-1]] * (3 - len(arrays)))
+    return arrays
+
+def orca_two_hop_instruction(request, one, two, first_model, second_model, exact_out):
+    first, second = first_model['orca_whirlpool'], second_model['orca_whirlpool']
+    a, b = int(one['sellToken'] != first_model['token0']), int(two['sellToken'] != second_model['token0'])
+    arrays_one = orca_route_arrays(one, first, a, 6)
+    arrays_two = orca_route_arrays(two, second, b, 6)
+    require(one['destinationTokenAccount'] == two['sourceTokenAccount'] == second[f'vault{b}'],
+            'SBF_ROUTE_TWO_HOP_VAULT')
+    expected = [first_model['pool_id'], second_model['pool_id'], one['sellToken'], one['buyToken'], two['buyToken'],
+                one['sourceTokenProgram'], one['destinationTokenProgram'], two['destinationTokenProgram'],
+                one['sourceTokenAccount'], first[f'vault{a}'], first[f'vault{1-a}'], second[f'vault{b}'],
+                second[f'vault{1-b}'], two['destinationTokenAccount'], request['caller'],
+                *arrays_one[:3], *arrays_two[:3], first['oracle'], second['oracle'], MEMO]
+    amount, limit = (two['amount'], one['limit']) if exact_out else (one['amount'], two['limit'])
+    wire = (hashlib.sha256(b'global:two_hop_swap_v2').digest()[:8] + struct.pack('<QQ', int(amount), int(limit))
+            + bytes([not exact_out, a == 0, b == 0]) + bytes(32))
+    supplemental = [(kind, arrays[3:]) for kind, arrays in ((7, arrays_one), (8, arrays_two)) if len(arrays) > 3]
+    wire += bytes([bool(supplemental)])
+    if supplemental:
+        wire += struct.pack('<I', len(supplemental))
+        for kind, arrays in supplemental:
+            wire += bytes([kind, len(arrays)])
+            expected.extend(arrays)
+    return expected, wire
+
+def validate_atomic_route(request, tx, keys, bank, preparation, models, clock, Pubkey, prefix_len):
+    legs = preparation['routeLegs']
+    ends = preparation['routePathEnds']
+    swaps = tx.message.instructions[prefix_len:]
+    require(bank.get('rpcCapture') and bank['pool'] == models[0]
+            and 2 <= len(legs) == len(models) <= 8 and len(tx.message.instructions) <= 8,
+            'SBF_ROUTE_SHAPE')
+    require(isinstance(ends, list) and ends and all(type(end) is int for end in ends)
+            and ends == sorted(set(ends)) and ends[0] > 0 and ends[-1] == len(legs), 'SBF_ROUTE_SHAPE')
+    roles = [leg.get('orcaTwoHop') for leg in legs]
+    require(len(swaps) == len(legs) - roles.count('SECOND'), 'SBF_ROUTE_SHAPE')
+    for i, role in enumerate(roles):
+        require(role in (None, 'FIRST', 'SECOND'), 'SBF_ROUTE_SHAPE')
+        if role == 'FIRST':
+            require(i + 1 < len(roles) and i + 1 not in ends and roles[i + 1] == 'SECOND'
+                    and models[i]['pool_id'] != models[i + 1]['pool_id']
+                    and all(model['protocol'] in ORCA_PROFILES for model in models[i:i+2]), 'SBF_ROUTE_SHAPE')
+        elif role == 'SECOND':
+            require(i > 0 and roles[i - 1] == 'FIRST', 'SBF_ROUTE_SHAPE')
+    require(isinstance(preparation['exactOut'], bool), 'SBF_ROUTE_SHAPE')
+    exact_out = preparation['exactOut']
+    name = b'global:swap_base_output' if exact_out else b'global:swap_base_input'
+    discriminator = hashlib.sha256(name).digest()[:8]
+    seen = set()
+    vault_checks = {}
+    transfers = []
+    checked_pools = {}
+    route_programs = {}
+    token2022_deployment = None
+    total_in = total_out = total_limit = 0
+    total_output_fee = 0
+    classic_token_hash = route_program(models[0])[1]['token_program_code_sha256']
+    instructions = iter(swaps)
+    for index, (leg, model) in enumerate(zip(legs, models)):
+        native_first, native_second = roles[index] == 'FIRST', roles[index] == 'SECOND'
+        program, state = route_program(model)
+        reference = route_programs.setdefault(program, state)
+        for field in ('programdata','deployed_slot','program_code_sha256','token_program_code_sha256'):
+            require(state[field] == reference[field], 'SBF_ROUTE_BANK_MISMATCH')
+        require(state['bank_slot'] == int.from_bytes(clock[:8], 'little')
+                and state['bank_epoch'] == int.from_bytes(clock[16:24], 'little')
+                and state['bank_unix_timestamp'] == int.from_bytes(clock[32:40], 'little')
+                and state['token_program_code_sha256'] == classic_token_hash,
+                'SBF_ROUTE_BANK_MISMATCH')
+        require(leg['poolId'] == model['pool_id'] and leg['protocol'] == model['protocol'], 'SBF_ROUTE_POOL_MISMATCH')
+        first_use = model['pool_id'] not in checked_pools
+        if first_use:
+            if program == RAYDIUM:
+                validate_ray_cpmm(model, bank['accounts'], clock)
+            elif program == RAYCLMM:
+                validate_rayclmm(model, bank['accounts'], Pubkey)
+            else:
+                validate_orca(model, bank['accounts'], Pubkey)
+                require(leg['orcaTickBefore'] == state['tick_current_index'], 'SBF_ROUTE_TICK_WINDOW')
+            checked_pools[model['pool_id']] = model
+        require(checked_pools[model['pool_id']] == model, 'SBF_ROUTE_POOL_MISMATCH')
+        sell, buy = leg['sellToken'], leg['buyToken']
+        side = 0 if sell == model['token0'] else 1
+        token_state = state.get('token_2022')
+        input_asset = (token_state or {}).get(f'token{side}')
+        output_asset = (token_state or {}).get(f'token{1-side}')
+        input_program = TOKEN22 if input_asset is not None else TOKEN
+        output_program = TOKEN22 if output_asset is not None else TOKEN
+        require(leg.get('sourceTokenProgram', TOKEN) == input_program
+                and leg.get('destinationTokenProgram', TOKEN) == output_program, 'SBF_ROUTE_TOKEN_PROGRAM')
+        if token_state is not None:
+            deployment = tuple(token_state[field] for field in ('programdata', 'deployed_slot', 'program_code_sha256'))
+            require(token2022_deployment is None or deployment == token2022_deployment, 'SBF_ROUTE_BANK_MISMATCH')
+            token2022_deployment = deployment
+        starts = index == 0 or index in ends
+        finishes = index + 1 in ends
+        if starts:
+            seen = {request['sellToken']}
+            require(sell == request['sellToken'] and leg['sourceTokenAccount'] == preparation['sourceTokenAccount']
+                    and input_program == preparation['sourceTokenProgram'],
+                    'SBF_ROUTE_AMOUNT_BINDING')
+        else:
+            prior = legs[index-1]
+            require(sell == prior['buyToken'] and leg['sourceTokenAccount'] == prior['destinationTokenAccount']
+                    and input_program == prior.get('destinationTokenProgram', TOKEN)
+                    and leg['input'] == prior['output'], 'SBF_ROUTE_AMOUNT_BINDING')
+        require(buy not in seen and {sell, buy} == {model['token0'], model['token1']}, 'SBF_ROUTE_TOKEN_ORDER')
+        seen.add(buy)
+        if finishes:
+            require(buy == request['buyToken'] and leg['destinationTokenAccount'] == preparation['destinationTokenAccount']
+                    and output_program == preparation['destinationTokenProgram'],
+                    'SBF_ROUTE_AMOUNT_BINDING')
+        amount, limit = int(leg['amount']), int(leg['limit'])
+        paid, received = int(leg['input']), int(leg['output'])
+        input_fee, output_fee = int(leg.get('inputTransferFee', '0')), int(leg.get('outputTransferFee', '0'))
+        require(0 < paid < 2**64 and 0 < received < 2**64, 'SBF_ROUTE_AMOUNT_BINDING')
+        gross_output = received + output_fee
+        require(0 <= input_fee < paid and 0 <= output_fee and gross_output < 2**64, 'SBF_ROUTE_TRANSFER_FEE')
+        expected_input_fee, input_memo = orca_transfer_fee(input_asset, state['bank_epoch'], paid)
+        expected_output_fee, output_memo = (0, None) if native_first else orca_transfer_fee(output_asset, state['bank_epoch'], gross_output)
+        require((input_fee, output_fee) == (expected_input_fee, expected_output_fee), 'SBF_ROUTE_TRANSFER_FEE')
+        require((amount == received and limit >= paid and (starts or limit == paid)) if exact_out
+                else (amount == paid and limit <= received and (finishes or limit == received)),
+                'SBF_ROUTE_AMOUNT_BINDING')
+        if starts:
+            total_in += paid
+        if finishes:
+            total_out += received
+            total_output_fee += output_fee
+        if (exact_out and starts) or (not exact_out and finishes):
+            total_limit += limit
+        in_vault, out_vault = state[f'vault{side}'], state[f'vault{1-side}']
+        require(program == ORCA or leg['orcaTickBefore'] is None, 'SBF_ROUTE_INSTRUCTION_MISMATCH')
+        require(program == RAYCLMM or leg.get('rayclmmWindow') is None, 'SBF_ROUTE_INSTRUCTION_MISMATCH')
+        if native_first or native_second:
+            vault_owner = model['pool_id']
+            if native_first:
+                expected, wire = orca_two_hop_instruction(request, leg, legs[index + 1], model, models[index + 1], exact_out)
+        elif program == RAYDIUM:
+            a, b = (limit, amount) if exact_out else (amount, limit)
+            observation = str(Pubkey.find_program_address([b'observation', bytes(Pubkey.from_string(model['pool_id']))], Pubkey.from_string(RAYDIUM))[0])
+            vault_owner = state['authority']
+            expected = [request['caller'],vault_owner,state['amm_config'],model['pool_id'],
+                        leg['sourceTokenAccount'],leg['destinationTokenAccount'],in_vault,out_vault,TOKEN,TOKEN,sell,buy,observation]
+            wire = discriminator + struct.pack('<QQ', a, b)
+        elif program == RAYCLMM:
+            window = leg.get('rayclmmWindow')
+            require(isinstance(window, dict), 'SBF_ROUTE_TICK_WINDOW')
+            arrays = rayclmm_route_arrays(model, state, window, side, first_use)
+            vault_owner = model['pool_id']
+            expected = [request['caller'],state['amm_config'],vault_owner,
+                        leg['sourceTokenAccount'],leg['destinationTokenAccount'],in_vault,out_vault,
+                        state['observation'],TOKEN,TOKEN22,MEMO,sell,buy]
+            if state.get('bitmap_extension') is not None:
+                expected.append(state['bitmap_extension']['address'])
+            expected.extend(arrays)
+            wire = (hashlib.sha256(b'global:swap_v2').digest()[:8] + struct.pack('<QQ', amount, limit)
+                    + bytes(16) + bytes([not exact_out]))
+        else:
+            vault_owner = model['pool_id']
+            arrays = orca_route_arrays(leg, state, side, 3)
+            owner0, owner1 = leg['sourceTokenAccount'], leg['destinationTokenAccount']
+            if side:
+                owner0, owner1 = owner1, owner0
+            price_limit = 79226673515401279992447579055 if side else 4295048016
+            if token_state is not None:
+                program0, program1 = (output_program, input_program) if side else (input_program, output_program)
+                expected = [program0, program1, MEMO, request['caller'], vault_owner, model['token0'], model['token1'],
+                            owner0, state['vault0'], owner1, state['vault1'], *arrays, state['oracle']]
+                wire = hashlib.sha256(b'global:swap_v2').digest()[:8]
+            else:
+                expected = [TOKEN, request['caller'], vault_owner, owner0, state['vault0'], owner1, state['vault1'], *arrays, state['oracle']]
+                wire = hashlib.sha256(b'global:swap').digest()[:8]
+            wire += struct.pack('<QQ', amount, limit) + price_limit.to_bytes(16, 'little') + bytes([not exact_out, side == 0])
+            if token_state is not None:
+                wire += bytes(1)
+        if native_first:
+            into_vault = checked_route_transfer(input_program, leg['sourceTokenAccount'], sell, in_vault, request['caller'], paid, state[f'mint{side}_decimals'])
+            transfers.append([cpi for cpi in (input_memo, into_vault) if cpi is not None])
+        elif native_second:
+            previous_model = models[index - 1]
+            previous_state = previous_model['orca_whirlpool']
+            previous_output_side = int(sell == previous_model['token1'])
+            require(state[f'mint{side}_decimals'] == previous_state[f'mint{previous_output_side}_decimals'], 'SBF_ROUTE_TOKEN_PROGRAM')
+            between_vaults = checked_route_transfer(input_program, previous_state[f'vault{previous_output_side}'], sell,
+                                                    in_vault, previous_model['pool_id'], paid, state[f'mint{side}_decimals'])
+            from_vault = checked_route_transfer(output_program, out_vault, buy, leg['destinationTokenAccount'], vault_owner, gross_output, state[f'mint{1-side}_decimals'])
+            transfers[-1].extend(cpi for cpi in (input_memo, between_vaults, output_memo, from_vault) if cpi is not None)
+        elif program == ORCA and token_state is None:
+            transfers.append([
+                (TOKEN, [leg['sourceTokenAccount'], in_vault, request['caller']], b'\x03' + struct.pack('<Q', paid)),
+                (TOKEN, [out_vault, leg['destinationTokenAccount'], vault_owner], b'\x03' + struct.pack('<Q', received)),
+            ])
+        else:
+            into_vault = checked_route_transfer(input_program, leg['sourceTokenAccount'], sell, in_vault, request['caller'], paid, state[f'mint{side}_decimals'])
+            from_vault = checked_route_transfer(output_program, out_vault, buy, leg['destinationTokenAccount'], vault_owner, gross_output, state[f'mint{1-side}_decimals'])
+            transfers.append([transfer for transfer in [input_memo, into_vault, output_memo, from_vault] if transfer is not None])
+        if not native_second:
+            ix = next(instructions)
+            require(keys[ix.program_id_index] == program and [keys[n] for n in ix.accounts] == expected
+                    and bytes(ix.data) == wire, 'SBF_ROUTE_INSTRUCTION_MISMATCH')
+        for key, mint, token_program, delta, fee_delta in ((in_vault, sell, input_program, paid - input_fee, input_fee),
+                                                           (out_vault, buy, output_program, -gross_output, 0)):
+            identity = mint, vault_owner, token_program
+            old = vault_checks.get(key, (*identity, 0, 0))
+            require(old[:3] == identity, 'SBF_ROUTE_VAULT_DELTA')
+            vault_checks[key] = (*identity, old[3] + delta, old[4] + fee_delta)
+    require(total_in == int(preparation['quotedInput']) and total_out == int(preparation['quotedOutput'])
+            and total_limit == int(preparation['allocationLimit'])
+            and total_output_fee == int(preparation['expectedDestinationTransferFee'])
+            and int(preparation['requiredInput']) == (total_limit if exact_out else total_in), 'SBF_ROUTE_AMOUNT_BINDING')
+    return vault_checks, transfers, route_programs, token2022_deployment
+
+def verify_route_transfers(keys, expected, observed):
+    require(len(observed) == len(expected), 'SBF_ROUTE_TRANSFER_COUNT')
+    for want, group in zip(expected, observed):
+        require(len(group) == len(want), 'SBF_ROUTE_TRANSFER_COUNT')
+        for actual, (program, accounts, wire) in zip(group, want):
+            ix = actual.instruction()
+            require(keys[ix.program_id_index] == program and [keys[n] for n in ix.accounts] == accounts
+                    and bytes(ix.data) == wire, 'SBF_ROUTE_TRANSFER_MISMATCH')
+
 def main():
     runtime=Path(sys.argv[1]).resolve()
     sys.path.insert(0,str(runtime))
@@ -324,6 +653,8 @@ def main():
     require(bytes(tx.message)==base64.b64decode(preparation['messageBase64'],validate=True),'SBF_MESSAGE_BINDING')
     if signed is not None:
         require(str(tx.message.recent_blockhash)==preparation['recentBlockhash'],'SBF_BLOCKHASH_MISMATCH')
+    route = bank.get('routePools')
+    require((route is not None) == (preparation.get('operation') == 'SOLANA_CLASSIC_ATOMIC_ROUTE'), 'SBF_ROUTE_SHAPE')
     budget=ComputeBudget(True);budget.compute_unit_limit=limit
     svm=LiteSVM().with_mainnet_features().with_compute_budget(budget).with_blockhash_check(False).with_sigverify(signed is not None)
     # Local and preparation-RPC banks both run under explicitly pinned VM
@@ -345,8 +676,9 @@ def main():
         require(target==RAYCLMM and bank.get('rpcCapture')
                 and programs=={RAYCLMM,COMPUTE_BUDGET} and len(tx.message.instructions)==2,
                 'SBF_RAYCLMM_POSITION_INSTRUCTION')
-    require(target in programs and programs<=({SYSTEM,TOKEN,TOKEN22,target,'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'}|({COMPUTE_BUDGET}if target in[ORCA,RAYCLMM] else set())|({MEMO}if target==RAYCLMM else set())),'SBF_PROGRAM_ALLOWLIST')
-    if target in[ORCA,RAYCLMM]:
+    if route is None:
+        require(target in programs and programs<=({SYSTEM,TOKEN,TOKEN22,target,ASSOCIATED}|({COMPUTE_BUDGET}if target in[ORCA,RAYCLMM] else set())|({MEMO}if target==RAYCLMM else set())),'SBF_PROGRAM_ALLOWLIST')
+    if route is None and target in[ORCA,RAYCLMM]:
         limits=[ix for ix in tx.message.instructions if str(tx.message.account_keys[ix.program_id_index])==COMPUTE_BUDGET]
         require(len(limits)==1 and len(limits[0].accounts)==0 and bytes(limits[0].data)==b'\x02'+(1400000).to_bytes(4,'little')and preparation.get('computeUnitLimit')==1400000 and limit>=1400000,'SBF_ORCA_COMPUTE_BUDGET')
     model=bank['pool'];state=model.get('raydium_clmm')if target==RAYCLMM else model.get('orca_whirlpool')if target==ORCA else model.get('raydium_cpmm') if target==RAYDIUM else model.get('pump')if target in [PUMP_AMM,PUMP] else model.get('meteora')
@@ -365,7 +697,7 @@ def main():
         if state.get('token2022'):
             t=state['token2022'];require(account_bytes(model['token0']).hex()==t['mint_data'] and int.from_bytes(clock_data[16:24],'little')==t['bank_epoch'],'SBF_BANK_TOKEN2022_MISMATCH')
             require(account_bytes(str(Pubkey.from_bytes(pair[152:184]))).hex()==t['vault_data'],'SBF_BANK_VAULT_MISMATCH')
-    elif target==RAYCLMM:
+    elif target==RAYCLMM and route is None:
         validate_rayclmm(model,bank['accounts'],Pubkey)
         require(int.from_bytes(clock_data[16:24],'little')==state['bank_epoch'],'SBF_RAYCLMM_EPOCH')
         if rayclmm_claim:
@@ -401,7 +733,7 @@ def main():
             data = hashlib.sha256(b'global:decrease_liquidity_v2').digest()[:8] + bytes(32)
             require(bytes(ix.data)==data and [str(tx.message.account_keys[i]) for i in ix.accounts]==metas,
                     'SBF_RAYCLMM_POSITION_INSTRUCTION')
-    elif target==ORCA:
+    elif target==ORCA and route is None:
         validate_orca(model,bank['accounts'],Pubkey,claim)
         if claim:
             index=preparation['rewardIndex']
@@ -448,17 +780,34 @@ def main():
         require(state['user']==request['caller']==request['recipient'],'SBF_PUMP_USER_MISMATCH')
         for item in state['accounts']:
             require(account_bytes(item['address']).hex()==item['data'] and bank['accounts'][item['address']]['owner']==item['owner'] and bank['accounts'][item['address']]['lamports']==item['lamports'],'SBF_BANK_POOL_MISMATCH')
-    else:
-        pair=account_bytes(model['pool_id']);require(len(pair)==637 and pair[329]&4==0,'SBF_BANK_POOL_MISMATCH')
-        for offset,key in [(341,'protocol_fees0'),(349,'protocol_fees1'),(357,'fund_fees0'),(365,'fund_fees1'),(373,'open_time'),(381,'recent_epoch'),(397,'creator_fees0'),(405,'creator_fees1')]:require(int.from_bytes(pair[offset:offset+8],'little')==state[key],'SBF_BANK_LEDGER_MISMATCH')
-        require(pair[389]==state['creator_fee_on']and bool(pair[390])==state['creator_fee_enabled'],'SBF_BANK_CREATOR_MISMATCH')
-        cfg=account_bytes(state['amm_config'])
-        for offset,value in [(12,model['fee_numerator']),(20,state['protocol_fee_rate']),(28,state['fund_fee_rate']),(108,state['creator_fee_rate']),(116,state['creator_fee_share_rate'])]:require(int.from_bytes(cfg[offset:offset+8],'little')==value,'SBF_BANK_CONFIG_MISMATCH')
-        for side in [0,1]:require(int.from_bytes(account_bytes(state[f'vault{side}'])[64:72],'little')==state[f'raw_vault{side}'],'SBF_BANK_VAULT_MISMATCH')
-        require(int.from_bytes(clock_data[16:24],'little')==state['bank_epoch'],'SBF_BANK_EPOCH_MISMATCH')
+    elif route is None:
+        validate_ray_cpmm(model, bank['accounts'], clock_data)
+    route_programs = {}
+    route_token2022 = None
+    if route is not None:
+        swap_programs = {route_program(model)[0] for model in route}
+        has_budget = bool({ORCA, RAYCLMM} & swap_programs)
+        offset = int(has_budget)
+        if has_budget:
+            compute = tx.message.instructions[0]
+            require(keys[compute.program_id_index] == COMPUTE_BUDGET and not compute.accounts
+                    and bytes(compute.data) == b'\x02' + (1400000).to_bytes(4, 'little')
+                    and preparation['computeUnitLimit'] == 1400000 and limit >= 1400000, 'SBF_ROUTE_COMPUTE_BUDGET')
+        route_creations = validate_route_creation_prefix(request, tx, keys, bank, preparation, Pubkey, offset)
+        require(programs == swap_programs | ({ASSOCIATED} if route_creations else set()) | ({COMPUTE_BUDGET} if has_budget else set())
+                and str(tx.message.recent_blockhash) == preparation['recentBlockhash'], 'SBF_ROUTE_SHAPE')
+        route_prefix_len = len(route_creations) + offset
+        route_vaults, route_transfers, route_programs, route_token2022 = validate_atomic_route(
+            request, tx, keys, bank, preparation, route, clock_data, Pubkey, route_prefix_len)
     dependencies={target,TOKEN}
-    orca_token22=model['protocol']==ORCA_TOKEN22 and not claim
-    if target==RAYCLMM or orca_token22:dependencies.update([TOKEN22,MEMO])
+    dependencies.update(route_programs)
+    if route is not None and route_creations:
+        dependencies.add(ASSOCIATED)
+    orca_token22=route is None and model['protocol']==ORCA_TOKEN22 and not claim
+    has_rayclmm = target == RAYCLMM or RAYCLMM in route_programs
+    if has_rayclmm or orca_token22 or route_token2022 is not None:dependencies.update([TOKEN22,MEMO])
+    if route is not None and any(leg.get('orcaTwoHop') == 'FIRST' for leg in preparation['routeLegs']):
+        dependencies.add(MEMO)
     if target in [PUMP_AMM,PUMP]:dependencies.add(FEE)
     token22_state=state.get('token_2022') if orca_token22 else state.get('token2022')
     if token22_state is not None:dependencies.add(TOKEN22)
@@ -468,7 +817,7 @@ def main():
     for pid in sorted(dependencies):
         a=bank['accounts'][pid];data=raw(a)
         if pid==MEMO:
-            require(a['executable']is True and a['owner']==IMMUTABLE and hashlib.sha256(data).hexdigest()==MEMO_CODE,'SBF_RAYCLMM_MEMO_CODE' if target==RAYCLMM else 'SBF_ORCA_MEMO_CODE')
+            require(a['executable']is True and a['owner']==IMMUTABLE and hashlib.sha256(data).hexdigest()==MEMO_CODE,'SBF_RAYCLMM_MEMO_CODE' if has_rayclmm else 'SBF_ORCA_MEMO_CODE')
             svm.add_program_with_loader(Pubkey.from_string(pid),data,Pubkey.from_string(IMMUTABLE))
             continue
         require(a['executable']is True and a['owner']==LOADER and len(data)==36 and data[:4]==b'\x02\0\0\0','SBF_PROGRAM_LAYOUT')
@@ -478,17 +827,29 @@ def main():
         deployment=int.from_bytes(programdata_bytes[4:12],'little')
         require(deployment<=expected_slot,'SBF_BANK_DEPLOYMENT_MISMATCH')
         if pid==target:require(deployment==state['deployed_slot'],'SBF_BANK_DEPLOYMENT_MISMATCH')
+        if pid in route_programs:
+            model_state = route_programs[pid]
+            require(deployment == model_state['deployed_slot'] and pd == model_state['programdata'], 'SBF_BANK_DEPLOYMENT_MISMATCH')
         if pid==FEE:require(deployment==state['fee_deployed_slot'],'SBF_BANK_DEPLOYMENT_MISMATCH')
-        if pid==TOKEN22 and target!=RAYCLMM:
-            if claim:
+        if pid==TOKEN22:
+            if route_token2022 is not None:
+                require((pd, deployment) == route_token2022[:2], 'SBF_BANK_DEPLOYMENT_MISMATCH')
+            elif claim:
                 require(deployment==preparation['rewardTokenDeployedSlot'],'SBF_BANK_DEPLOYMENT_MISMATCH')
-            else:
+            elif not has_rayclmm:
                 require(pd==token22_state['programdata'] and deployment==token22_state['deployed_slot'],'SBF_BANK_DEPLOYMENT_MISMATCH')
         payload=raw(programdata)[45:]
         if claim and pid==reward_program:
             expected=preparation['rewardTokenCodeSha256']
-        elif target==RAYCLMM and pid==TOKEN22:
+        elif has_rayclmm and pid==TOKEN22:
             expected=RAY_TOKEN22_DEPLOYED_CODE if deployment==RAY_TOKEN22_DEPLOYED_SLOT else RAY_TOKEN22_LEGACY_CODE
+            require(route_token2022 is None or route_token2022[2] == expected, 'SBF_BANK_PROGRAM_MISMATCH')
+        elif pid == TOKEN22 and route_token2022 is not None:
+            expected = route_token2022[2]
+        elif pid == ASSOCIATED:
+            expected = ASSOCIATED_CODE
+        elif pid in route_programs:
+            expected = route_programs[pid]['program_code_sha256']
         else:
             expected=state['program_code_sha256'] if pid==target else state['fee_program_code_sha256']if pid==FEE else token22_state['program_code_sha256'] if pid==TOKEN22 else state['token_program_code_sha256']
         require(hashlib.sha256(payload).hexdigest()==expected,'SBF_BANK_PROGRAM_MISMATCH')
@@ -523,7 +884,15 @@ def main():
         current=svm.get_account(Pubkey.from_string(key))
         require((bytes(a)if a else None)==(bytes(current)if current else None),'SBF_BANK_MUTATED')
     if native.get('err')is not None:
-        return dict(protocol=PROTOCOL,success=False,error='SBF_TRANSACTION_FAILED',nativeError=native['err'],unitsConsumed=native['meta']['compute_units_consumed'],sourceBankUnchanged=True)
+        error = native['err']
+        instruction = error.get('InstructionError') if isinstance(error, dict) and len(error) == 1 else None
+        failed = dict(protocol=PROTOCOL, success=False, error='SBF_TRANSACTION_FAILED', nativeError=error,
+                      unitsConsumed=native['meta']['compute_units_consumed'], sourceBankUnchanged=True,
+                      transactionSha256=hashlib.sha256(wire).hexdigest())
+        if (isinstance(instruction, list) and len(instruction) == 2 and type(instruction[0]) is int
+                and 0 <= instruction[0] < len(tx.message.instructions)):
+            failed['failedInstruction'] = instruction[0]
+        return failed
     post={str(key):value for key,value in result.post_accounts()}
     require(post.keys() <= before.keys(), 'SBF_POST_ACCOUNT_NOT_IN_MESSAGE')
     for key in readonly_keys & post.keys():
@@ -571,7 +940,17 @@ def main():
     else:source_initial,source_rent=funding(source_before,account(source),request['sellToken'],caller,source_program,preparation['sourceAccountCreation'])
     if destination_native or preparation['unwrapDestinationSol']:dest_initial,dest_rent=0,0
     else:dest_initial,dest_rent=funding(destination_before,account(destination),request['buyToken'],request['recipient'],dest_program,preparation['accountCreation'])
-    require(source_rent+dest_rent==persistent,'SBF_RENT_CHANGED')
+    intermediate_rent = 0
+    created_intermediates = {}
+    if route is not None:
+        for creation in route_creations:
+            key, mint, owner = creation['address'], creation['mint'], creation['owner']
+            initial, deposit = funding(before[key], account(key), mint, owner, creation.get('tokenProgram', TOKEN), True)
+            require(initial == int(creation['initialTokenAmount']) and deposit == int(creation['rentLamports']), 'SBF_RENT_CHANGED')
+            if key != destination:
+                intermediate_rent += deposit
+                created_intermediates[key] = initial
+    require(source_rent+dest_rent+intermediate_rent==persistent,'SBF_RENT_CHANGED')
     if source_native:
         paid=native_before-native_after.lamports-fee-persistent
     elif preparation['refundWrappedSource']:
@@ -599,6 +978,36 @@ def main():
             if kind==2:found=int.from_bytes(data[cursor:cursor+8],'little')
             cursor+=size
         require(found is not None,'SBF_TOKEN2022_FEE_REQUIRED');return found
+    if route is not None:
+        inner = result.meta().inner_instructions()
+        require(len(inner) == len(tx.message.instructions), 'SBF_ROUTE_TRANSFER_COUNT')
+        verify_route_transfers(keys, route_transfers, inner[route_prefix_len:])
+        intermediates = {}
+        for index, leg in enumerate(preparation['routeLegs']):
+            if index + 1 in preparation['routePathEnds'] or leg.get('orcaTwoHop') == 'FIRST':
+                continue
+            key = leg['destinationTokenAccount']
+            require(key not in (source, destination), 'SBF_ROUTE_INTERMEDIATE_BALANCE')
+            identity = (leg['buyToken'], leg.get('destinationTokenProgram', TOKEN), int(leg['destinationInitialTokenBalance']))
+            prior = intermediates.get(key, (*identity, 0))
+            require(prior[:3] == identity, 'SBF_ROUTE_INTERMEDIATE_BALANCE')
+            intermediates[key] = (*identity, prior[3] + int(leg.get('outputTransferFee', '0')))
+        for key, (mint, program, wanted, fee) in intermediates.items():
+            a = before[key]
+            initial = created_intermediates[key] if key in created_intermediates else amount(a, mint, caller, program)
+            settled = account(key)
+            require(initial == wanted and amount(settled, mint, caller, program) == wanted,
+                    'SBF_ROUTE_INTERMEDIATE_BALANCE')
+            if program == TOKEN22:
+                require(withheld(settled) - withheld(a) == fee, 'SBF_ROUTE_INTERMEDIATE_WITHHELD')
+            elif key not in created_intermediates:
+                require(bytes(settled) == bytes(a), 'SBF_ROUTE_INTERMEDIATE_BALANCE')
+        for key, (mint, owner, program, delta, fee) in route_vaults.items():
+            settled = account(key)
+            require(amount(settled, mint, owner, program) - amount(before[key], mint, owner, program) == delta,
+                    'SBF_ROUTE_VAULT_DELTA')
+            if program == TOKEN22:
+                require(withheld(settled) - withheld(before[key]) == fee, 'SBF_ROUTE_VAULT_WITHHELD')
     if source_program==TOKEN22:require(withheld(account(source))==withheld(source_before),'SBF_SOURCE_WITHHELD_MISMATCH')
     if dest_program==TOKEN22:require(withheld(account(destination))-withheld(destination_before)==int(preparation['expectedDestinationTransferFee']),'SBF_DESTINATION_WITHHELD_MISMATCH')
     if orca_token22:
@@ -624,6 +1033,11 @@ def main():
     if signed is not None:
         evidence['walletSignature'] = str(tx.signatures[0])
     evidence['messageAccountLocks'] = account_locks
+    if route is not None:
+        evidence['routeLegs'] = preparation['routeLegs']
+        evidence['routePathEnds'] = preparation['routePathEnds']
+        evidence['routeAtaCreations'] = preparation['routeAtaCreations']
+        evidence['routeIntermediateBalancesReconciled'] = True
     return evidence
 
 if __name__=='__main__':

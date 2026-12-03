@@ -34,7 +34,7 @@ fn policy(api: &Api, chain: &str) -> Result<()> {
     }
     Ok(())
 }
-pub(super) async fn rpc(api: &Api, chain: &str, method: &str, params: Value) -> Result<Value> {
+fn rpc_endpoint<'a>(api: &'a Api, chain: &str, preparation: Option<&Value>) -> Result<&'a str> {
     let configured = api
         .config
         .config
@@ -42,10 +42,51 @@ pub(super) async fn rpc(api: &Api, chain: &str, method: &str, params: Value) -> 
         .iter()
         .find(|v| v.key == chain)
         .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-    let url = configured
+    if let Some(selection) = preparation.and_then(|value| value.get("rpcSourceSelection")) {
+        let fingerprint = selection["selectedSourceFingerprint"]
+            .as_str()
+            .filter(|_| selection["policy"] == "ONE_ENDPOINT_PER_ATTEMPT")
+            .ok_or_else(|| err("PREPARATION_RPC_SOURCE_INVALID"))?;
+        return configured
+            .rpc_urls
+            .iter()
+            .find(|url| xone_execution_preparation::solana_rpc_fingerprint(url) == fingerprint)
+            .map(String::as_str)
+            .ok_or_else(|| err("PREPARATION_RPC_SOURCE_CHANGED"));
+    }
+    configured
         .rpc_urls
         .first()
-        .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))?;
+        .map(String::as_str)
+        .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))
+}
+
+pub(super) async fn primary_rpc(
+    api: &Api,
+    chain: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    rpc_at(api, rpc_endpoint(api, chain, None)?, method, params).await
+}
+
+async fn rpc(
+    api: &Api,
+    chain: &str,
+    preparation: &Value,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    rpc_at(
+        api,
+        rpc_endpoint(api, chain, Some(preparation))?,
+        method,
+        params,
+    )
+    .await
+}
+
+async fn rpc_at(api: &Api, url: &str, method: &str, params: Value) -> Result<Value> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(
@@ -83,8 +124,17 @@ pub(super) async fn rpc(api: &Api, chain: &str, method: &str, params: Value) -> 
         .cloned()
         .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))
 }
-pub(super) async fn genesis(api: &Api, chain: &str, expected: &str) -> Result<()> {
-    if rpc(api, chain, "getGenesisHash", json!([])).await?.as_str() != Some(expected) {
+pub(super) async fn genesis(
+    api: &Api,
+    chain: &str,
+    preparation: &Value,
+    expected: &str,
+) -> Result<()> {
+    if rpc(api, chain, preparation, "getGenesisHash", json!([]))
+        .await?
+        .as_str()
+        != Some(expected)
+    {
         return Err(err("PREPARATION_WRONG_CHAIN"));
     }
     Ok(())
@@ -97,8 +147,10 @@ fn signed(
 ) -> Result<(solana_simulation::Prepared, SignedTransaction, Vec<u8>)> {
     let p = solana_simulation::selected(api, id, preparation)?;
     policy(api, &p.context.chain_key)?;
-    if !xone_protocol_math::capabilities::describe(&p.pool)?.wallet_submission {
-        return Err(err("TRANSACTION_SUBMISSION_DISABLED"));
+    for pool in std::iter::once(&p.pool).chain(&p.route) {
+        if !xone_protocol_math::capabilities::describe(pool)?.wallet_submission {
+            return Err(err("TRANSACTION_SUBMISSION_DISABLED"));
+        }
     }
     let engine = api
         .solana_sbf
@@ -121,6 +173,11 @@ fn signed(
     if evidence["success"] != true
         || evidence["evidenceHash"].as_str() != Some(request.evidence_hash.as_str())
         || evidence["preparationHash"] != p.result["preparationHash"]
+        || (!p.route.is_empty()
+            && (evidence["routeLegs"] != p.result["routeLegs"]
+                || evidence["routePathEnds"] != p.result["routePathEnds"]
+                || evidence["routeAtaCreations"] != p.result["routeAtaCreations"]
+                || evidence["routeIntermediateBalancesReconciled"] != true))
     {
         return Err(err("INDEPENDENT_SIMULATION_REQUIRED"));
     }
@@ -210,6 +267,7 @@ pub(super) async fn observe_blockhash<'a>(
     let height = rpc(
         api,
         chain,
+        &p.result,
         "getBlockHeight",
         json!([{"commitment":"confirmed","minContextSlot":slot}]),
     )
@@ -225,6 +283,7 @@ pub(super) async fn observe_blockhash<'a>(
     let valid = rpc(
         api,
         chain,
+        &p.result,
         "isBlockhashValid",
         json!([blockhash,{"commitment":"confirmed","minContextSlot":slot}]),
     )
@@ -260,12 +319,13 @@ async fn preflight(
     }
     let message_sha256 = format!("{:x}", Sha256::digest(message));
     let chain = &p.context.chain_key;
-    genesis(api, chain, expected_genesis).await?;
+    genesis(api, chain, &p.result, expected_genesis).await?;
     let blockhash = observe_blockhash(api, p).await?;
     let observed_blockhash_slot = blockhash.observed_slot;
     let fee = rpc(
         api,
         chain,
+        &p.result,
         "getFeeForMessage",
         json!([p.result["messageBase64"],{"commitment":"confirmed","minContextSlot":observed_blockhash_slot}]),
     )
@@ -280,14 +340,20 @@ async fn preflight(
     if p.result["feeLamports"].as_str() != Some(cost.to_string().as_str()) {
         return Err(err("PREPARATION_FEE_CHANGED"));
     }
-    let addresses = json!([
-        p.result["sourceTokenAccount"],
-        p.result["destinationTokenAccount"],
-        p.context.caller
-    ]);
+    let mut addresses = vec![
+        p.result["sourceTokenAccount"].clone(),
+        p.result["destinationTokenAccount"].clone(),
+        json!(p.context.caller),
+    ];
+    addresses.extend(
+        xone_execution_preparation::solana_intermediate_accounts(&p.result)?
+            .into_iter()
+            .map(|key| json!(key.address)),
+    );
     let before = rpc(
         api,
         chain,
+        &p.result,
         "getMultipleAccounts",
         json!([addresses,{"encoding":"base64","commitment":"confirmed","minContextSlot":fee_slot}]),
     )
@@ -296,7 +362,7 @@ async fn preflight(
         .as_u64()
         .filter(|n| *n >= fee_slot)
         .ok_or_else(|| err("PREPARATION_STALE_RPC"))?;
-    let simulation=rpc(api,chain,"simulateTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","commitment":"confirmed","minContextSlot":observed,"sigVerify":true,"replaceRecentBlockhash":false,"accounts":{"encoding":"base64","addresses":addresses}}])).await?;
+    let simulation=rpc(api,chain,&p.result,"simulateTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","commitment":"confirmed","minContextSlot":observed,"sigVerify":true,"replaceRecentBlockhash":false,"accounts":{"encoding":"base64","addresses":addresses}}])).await?;
     if simulation["value"].get("err") != Some(&Value::Null) {
         return Err(err("PREPARATION_SIMULATION_FAILED"));
     }
@@ -414,7 +480,7 @@ pub(crate) async fn submit(
     }
     // A durable SUBMITTING intent precedes this call. An uncertain result is
     // reconciled by signature; never automatically send it again.
-    let response=rpc(&api,&receipt.context.chain_key,"sendTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,"preflightCommitment":"confirmed","maxRetries":0,"minContextSlot":preflight.minimum_send_slot}])).await;
+    let response=rpc(&api,&receipt.context.chain_key,&receipt.preparation,"sendTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,"preflightCommitment":"confirmed","maxRetries":0,"minContextSlot":preflight.minimum_send_slot}])).await;
     receipt.updated_at_ms = now_ms();
     match response {
         Ok(value) if value.as_str() == Some(receipt.signature.as_str()) => {
@@ -484,6 +550,24 @@ fn token_balance(
     } else {
         Err(err("RECEIPT_META_MISSING"))
     }
+}
+
+fn verify_receipt_token_program(meta: &Value, index: usize, program: Option<&str>) -> Result<()> {
+    let Some(program @ xone_domain::spl_token_2022::PROGRAM) = program else {
+        return Ok(());
+    };
+    let balance = |phase: &str| {
+        meta[phase].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["accountIndex"].as_u64() == Some(index as u64))
+        })
+    };
+    if balance("preTokenBalances").is_some_and(|row| row["programId"] != program)
+        || balance("postTokenBalances").is_none_or(|row| row["programId"] != program)
+    {
+        return Err(err("RECEIPT_TOKEN_IDENTITY"));
+    }
+    Ok(())
 }
 // Derive rent and effective pre-initialization WSOL from executed metadata.
 // A preparation's rent estimate can change before an idempotent ATA create.
@@ -652,9 +736,40 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
             false,
         )?
     };
-    let persistent = source_rent
+    let mut persistent = source_rent
         .checked_add(destination_rent)
         .ok_or_else(|| err("RECEIPT_AMOUNT_MISMATCH"))?;
+    let mut intermediate_credits = Vec::new();
+    for key in xone_execution_preparation::solana_intermediate_accounts(p)? {
+        let account = index(key.address)?;
+        verify_receipt_token_program(meta, account, Some(key.token_program))?;
+        let (initial, rent) =
+            executed_account_funding(meta, account, key.mint, &c.caller, key.created, false)?;
+        let ending = token_balance(
+            meta,
+            "postTokenBalances",
+            account,
+            key.mint,
+            &c.caller,
+            false,
+        )?;
+        let credit = ending
+            .checked_sub(initial)
+            .ok_or_else(|| err("RECEIPT_AMOUNT_MISMATCH"))?;
+        persistent = persistent
+            .checked_add(rent)
+            .ok_or_else(|| err("RECEIPT_AMOUNT_MISMATCH"))?;
+        intermediate_credits.push(json!({"address":key.address,"mint":key.mint,"creditedTokenAmount":credit.to_string(),"rentDepositNative":rent.to_string()}));
+    }
+    if p["operation"] == xone_execution_preparation::SOLANA_CLASSIC_ATOMIC_ROUTE {
+        verify_receipt_token_program(meta, source, p["sourceTokenProgram"].as_str())?;
+        verify_receipt_token_program(meta, destination, p["destinationTokenProgram"].as_str())?;
+        if i128::from(native_before) - i128::from(native_after)
+            != i128::from(fee) + i128::from(persistent)
+        {
+            return Err(err("RECEIPT_AMOUNT_MISMATCH"));
+        }
+    }
     let paid = if p["refundWrappedSource"] == true
         || (p["sourceNativeSol"] == true && c.sell_token == xone_domain::pump::NATIVE_SOL)
     {
@@ -715,6 +830,9 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
         return Err(err("RECEIPT_AMOUNT_MISMATCH"));
     }
     let mut observation = json!({"verified":true,"actualInput":paid.to_string(),"actualOutput":received.to_string(),"minBuyAmount":minimum.to_string(),"maxSellAmount":p["requiredInput"],"feeLamports":fee.to_string(),"actualPersistentRentLamports":persistent.to_string(),"payerLamportDelta":(i128::from(native_after)-i128::from(native_before)).to_string(),"settlementAsset":p["settlementAsset"],"transactionSha256":info.transaction_sha256});
+    if !intermediate_credits.is_empty() {
+        observation["intermediateAccounts"] = json!(intermediate_credits);
+    }
     let costs =
         native_economics::evaluated(c, p, &observation, native_economics::Source::RpcReceipt)?;
     observation["costs"] = costs;
@@ -741,13 +859,19 @@ pub(crate) async fn receipt(
     ) {
         return Ok(Json(record.public()));
     }
-    genesis(&api, &record.context.chain_key, &record.genesis_hash)
-        .await
-        .map_err(failure)?;
+    genesis(
+        &api,
+        &record.context.chain_key,
+        &record.preparation,
+        &record.genesis_hash,
+    )
+    .await
+    .map_err(failure)?;
     let minimum_slot = receipt_minimum_slot(&record).map_err(failure)?;
     let response = rpc(
         &api,
         &record.context.chain_key,
+        &record.preparation,
         "getSignatureStatuses",
         json!([[signature],{"searchTransactionHistory":true}]),
     )
@@ -771,6 +895,7 @@ pub(crate) async fn receipt(
         let height = rpc(
             &api,
             &record.context.chain_key,
+            &record.preparation,
             "getBlockHeight",
             json!([{"commitment":"confirmed","minContextSlot":minimum_slot}]),
         )
@@ -809,7 +934,7 @@ pub(crate) async fn receipt(
             record.error =
                 Some(json!({"code":"ONCHAIN_TRANSACTION_FAILED","detail":onchain_error}));
             if status != "processed" {
-                let tx=rpc(&api,&record.context.chain_key,"getTransaction",json!([signature,{"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}])).await.map_err(failure)?;
+                let tx=rpc(&api,&record.context.chain_key,&record.preparation,"getTransaction",json!([signature,{"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}])).await.map_err(failure)?;
                 if tx.is_null() {
                     record.error.as_mut().unwrap()["feeVerificationError"] =
                         "RECEIPT_META_MISSING".into();
@@ -833,7 +958,7 @@ pub(crate) async fn receipt(
         } else if status == "processed" {
             record.state = TransactionState::Processed;
         } else {
-            let tx=rpc(&api,&record.context.chain_key,"getTransaction",json!([signature,{"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}])).await.map_err(failure)?;
+            let tx=rpc(&api,&record.context.chain_key,&record.preparation,"getTransaction",json!([signature,{"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}])).await.map_err(failure)?;
             if tx.is_null() {
                 record.state = TransactionState::ReceiptPending;
                 record.error = Some(json!({"code":"RECEIPT_META_MISSING"}));

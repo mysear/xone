@@ -21,8 +21,17 @@ mod pump_curve;
 mod rayclmm;
 pub mod rayclmm_reward;
 mod raydium;
+mod raydium_route;
+pub use raydium_route::{
+    archived_swap_plan, prepare_solana_route_captured_from_sources, SolanaRouteLeg,
+    SolanaRouteQuote,
+};
+pub const SOLANA_CLASSIC_ATOMIC_ROUTE: &str = "SOLANA_CLASSIC_ATOMIC_ROUTE";
 mod solana_native_cost;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -48,7 +57,9 @@ const MEMO_CODE: &str = "f520eaf096361abbb9639ea4dc3e5388a87b9330e121f476607b87c
 const OBSERVED_TOKEN22_SLOT: u64 = 460497271;
 const OBSERVED_TOKEN22_CODE: &str =
     "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d";
-#[derive(Deserialize, Default)]
+const MAX_PREPARATION_RESPONSE_BYTES: usize = 16 << 20;
+const MAX_PREPARATION_RPC_BYTES: usize = 64 << 20;
+#[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SolanaRequest {
     source_token_account: Option<String>,
@@ -65,6 +76,17 @@ pub struct SolanaRequest {
     unwrap_destination_sol: bool,
 }
 
+impl SolanaRequest {
+    pub fn supports_atomic_route_accounts(&self) -> bool {
+        self.source_token_account.is_none()
+            && self.destination_token_account.is_none()
+            && !self.wrap_source_sol
+            && !self.refund_wrapped_source
+            && !self.unwrap_destination_sol
+            && !self.simulate
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SolanaQuote {
     pub context: Context,
@@ -79,10 +101,42 @@ pub struct SolanaQuote {
     pub expected_input: u64,
     pub expected_output: u64,
 }
+
+struct PreparationBinding<'a> {
+    context: &'a Context,
+    plan_hash: &'a str,
+    quote_view_id: &'a str,
+    snapshot: &'a SnapshotRef,
+}
+
+impl<'a> From<&'a SolanaQuote> for PreparationBinding<'a> {
+    fn from(s: &'a SolanaQuote) -> Self {
+        Self {
+            context: &s.context,
+            plan_hash: &s.plan_hash,
+            quote_view_id: &s.quote_view_id,
+            snapshot: &s.snapshot,
+        }
+    }
+}
+
+enum PreparationTask<'a> {
+    Single(&'a SolanaQuote, SolanaRequest),
+    AtomicRoute(&'a SolanaRouteQuote, Vec<raydium_route::AtomicLeg>),
+}
 #[derive(Clone, Debug)]
 pub struct SolanaRpcConfig {
     pub url: String,
     pub genesis_hash: String,
+}
+
+/// Stable identifier for a configured preparation endpoint. The endpoint URL
+/// and its credentials are never included in the preparation or receipt.
+pub fn solana_rpc_fingerprint(url: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"xone-solana-preparation-rpc/1\0");
+    hash.update(url.as_bytes());
+    format!("{:x}", hash.finalize())
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -114,11 +168,35 @@ pub struct SolanaPreparation {
     pub result: Value,
     pub accounts: Option<AccountSnapshot>,
 }
-#[derive(Clone, Default)]
-struct Capture(
-    Arc<Mutex<Option<AccountSnapshot>>>,
-    Arc<Mutex<Option<solana_native_cost::FeeObservation>>>,
-);
+#[derive(Clone)]
+struct Capture {
+    accounts: Arc<Mutex<Option<AccountSnapshot>>>,
+    fee: Arc<Mutex<Option<solana_native_cost::FeeObservation>>>,
+    remaining_rpc_bytes: Arc<AtomicUsize>,
+}
+impl Capture {
+    fn new(remaining_rpc_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            accounts: Arc::default(),
+            fee: Arc::default(),
+            remaining_rpc_bytes,
+        }
+    }
+
+    fn charge_rpc(&self, bytes: usize) -> Result<()> {
+        self.remaining_rpc_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .map(|_| ())
+            .map_err(|_| err("PREPARATION_RPC_TOTAL_LIMIT"))
+    }
+}
+impl Default for Capture {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicUsize::new(MAX_PREPARATION_RPC_BYTES)))
+    }
+}
 pub async fn prepare_solana(
     config: &SolanaRpcConfig,
     s: &SolanaQuote,
@@ -130,6 +208,26 @@ pub async fn prepare_solana_captured(
     config: &SolanaRpcConfig,
     s: &SolanaQuote,
     request: SolanaRequest,
+) -> Result<SolanaPreparation> {
+    prepare_solana_captured_from_sources(
+        std::slice::from_ref(&config.url),
+        &config.genesis_hash,
+        s,
+        request,
+        tokio::time::Instant::now() + Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Resolve one complete message and account capture on one endpoint. A
+/// transient failure can restart the read, with a fresh capture and the
+/// original request-wide deadline and byte allowance.
+pub async fn prepare_solana_captured_from_sources(
+    urls: &[String],
+    genesis_hash: &str,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    deadline: tokio::time::Instant,
 ) -> Result<SolanaPreparation> {
     s.pool.validate()?;
     if !m::supports_profile(&s.pool.protocol)
@@ -168,21 +266,112 @@ pub async fn prepare_solana_captured(
     {
         return Err(err("PREPARATION_QUOTE_INVALID"));
     }
-    let remaining = s
+    prepare_from_sources(
+        urls,
+        genesis_hash,
+        s.into(),
+        PreparationTask::Single(s, request),
+        deadline,
+    )
+    .await
+}
+
+async fn prepare_from_sources(
+    urls: &[String],
+    genesis_hash: &str,
+    scope: PreparationBinding<'_>,
+    task: PreparationTask<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<SolanaPreparation> {
+    let remaining = scope
         .context
         .deadline_ms
         .checked_sub(now_ms())
         .filter(|n| *n > 0)
         .ok_or_else(|| err("QUOTE_EXPIRED"))?;
-    let capture = Capture::default();
-    let mut result = tokio::time::timeout(
-        Duration::from_millis(remaining.min(15000)),
-        resolve(config, s, request, capture.clone()),
-    )
-    .await
-    .map_err(|_| err("PREPARATION_RPC_TIMEOUT"))??;
+    let deadline =
+        deadline.min(tokio::time::Instant::now() + Duration::from_millis(remaining.min(15_000)));
+    let remaining_rpc_bytes = Arc::new(AtomicUsize::new(MAX_PREPARATION_RPC_BYTES));
+    let mut last = err("PREPARATION_RPC_NOT_CONFIGURED");
+    for (index, url) in urls.iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(err("PREPARATION_RPC_TIMEOUT"));
+        }
+        let providers =
+            u32::try_from(urls.len() - index).map_err(|_| err("PREPARATION_RPC_LIMIT"))?;
+        let until = now + deadline.duration_since(now) / providers;
+        let config = SolanaRpcConfig {
+            url: url.clone(),
+            genesis_hash: genesis_hash.to_owned(),
+        };
+        let capture = Capture::new(remaining_rpc_bytes.clone());
+        let result = tokio::time::timeout_at(until, async {
+            let rpc = Rpc::new(&config, &scope.context.chain_key, capture.clone())?;
+            let mut result = match &task {
+                PreparationTask::Single(s, request) => resolve(&rpc, s, request.clone()).await?,
+                PreparationTask::AtomicRoute(route, legs) => {
+                    raydium_route::resolve(&rpc, route, legs).await?
+                }
+            };
+            if result["ready"] == true {
+                result["finalizedBlocks"] = rpc.finalized_blocks(scope.snapshot, &result).await?;
+            }
+            Ok::<_, xone_domain::Error>(result)
+        })
+        .await;
+        match result {
+            Ok(Ok(result)) => {
+                if now_ms() >= scope.context.deadline_ms {
+                    return Err(err("QUOTE_EXPIRED"));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(err("PREPARATION_RPC_TIMEOUT"));
+                }
+                let source_selection = (urls.len() > 1).then(|| {
+                    json!({
+                        "configuredSources":urls.len(),"attemptedSources":index + 1,
+                        "selectedSourceIndex":index,"policy":"ONE_ENDPOINT_PER_ATTEMPT",
+                        "selectedSourceFingerprint":solana_rpc_fingerprint(url),
+                    })
+                });
+                let prepared =
+                    finish_solana_preparation(result, &scope, capture, source_selection)?;
+                if now_ms() >= scope.context.deadline_ms {
+                    return Err(err("QUOTE_EXPIRED"));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(err("PREPARATION_RPC_TIMEOUT"));
+                }
+                return Ok(prepared);
+            }
+            Ok(Err(error))
+                if matches!(
+                    error.0.as_str(),
+                    "PREPARATION_RPC_UNAVAILABLE"
+                        | "PREPARATION_STALE_RPC"
+                        | "PREPARATION_BLOCKHASH_EXPIRED"
+                        | "PREPARATION_BLOCK_UNAVAILABLE"
+                        | "SOLANA_CANDIDATE_FEE_BANK_MOVED"
+                ) =>
+            {
+                last = error
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => last = err("PREPARATION_RPC_TIMEOUT"),
+        }
+    }
+    Err(last)
+}
+
+fn finish_solana_preparation(
+    mut result: Value,
+    scope: &PreparationBinding<'_>,
+    capture: Capture,
+    source_selection: Option<Value>,
+) -> Result<SolanaPreparation> {
     let mut captured = capture
-        .0
+        .accounts
         .lock()
         .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?
         .take();
@@ -190,11 +379,14 @@ pub async fn prepare_solana_captured(
         captured = None;
     }
     let fee = capture
-        .1
+        .fee
         .lock()
         .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?
         .take();
-    solana_native_cost::attach(&mut result, s, captured.as_ref(), fee.as_ref())?;
+    if let Some(source) = source_selection {
+        result["rpcSourceSelection"] = source;
+    }
+    solana_native_cost::attach(&mut result, scope, captured.as_ref(), fee.as_ref())?;
     Ok(SolanaPreparation {
         result,
         accounts: captured,
@@ -227,7 +419,121 @@ struct RecentBlockhash {
     observed_slot: u64,
     last_valid_block_height: u64,
 }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FinalizedBlock {
+    slot: u64,
+    blockhash: String,
+    previous_blockhash: String,
+    parent_slot: u64,
+    timestamp_ms: u64,
+}
+
 impl Rpc {
+    fn new(config: &SolanaRpcConfig, chain_key: &str, capture: Capture) -> Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| bad())?,
+            url: config.url.clone(),
+            capture,
+            chain_key: chain_key.into(),
+            genesis_hash: config.genesis_hash.clone(),
+        })
+    }
+
+    async fn capture_accounts(&self, ids: &[String], minimum_slot: u64) -> Result<Value> {
+        let genesis = self.call("getGenesisHash", json!([])).await?;
+        if genesis.as_str() != Some(self.genesis_hash.as_str()) {
+            return Err(err("PREPARATION_WRONG_CHAIN"));
+        }
+        self.call(
+            "getMultipleAccounts",
+            json!([ids,{"encoding":"base64","commitment":"finalized","minContextSlot":minimum_slot}]),
+        )
+        .await
+    }
+
+    async fn finalized_block(&self, slot: u64) -> Result<FinalizedBlock> {
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none","rewards":false}]),
+            )
+            .await?;
+        if block.is_null() {
+            return Err(err("PREPARATION_BLOCK_UNAVAILABLE"));
+        }
+        let invalid = || err("PREPARATION_RPC_INVALID");
+        let hash = |key| -> Result<String> {
+            let value = block[key].as_str().ok_or_else(invalid)?;
+            m::pubkey(value).map_err(|_| invalid())?;
+            Ok(value.into())
+        };
+        let blockhash = hash("blockhash")?;
+        let previous_blockhash = hash("previousBlockhash")?;
+        if blockhash == previous_blockhash {
+            return Err(invalid());
+        }
+        Ok(FinalizedBlock {
+            slot,
+            blockhash,
+            previous_blockhash,
+            parent_slot: block["parentSlot"]
+                .as_u64()
+                .filter(|parent| *parent < slot)
+                .ok_or_else(invalid)?,
+            timestamp_ms: block["blockTime"]
+                .as_u64()
+                .and_then(|time| time.checked_mul(1_000))
+                .ok_or_else(invalid)?,
+        })
+    }
+
+    async fn finalized_blocks(&self, snapshot: &SnapshotRef, result: &Value) -> Result<Value> {
+        let observed = self
+            .capture
+            .accounts
+            .lock()
+            .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?
+            .as_ref()
+            .map(|accounts| accounts.observed_slot)
+            .ok_or_else(bad)?;
+        if result["observedSlot"].as_u64() != Some(observed) {
+            return Err(bad());
+        }
+        let quoted = &snapshot.block;
+        if observed < quoted.number_or_slot {
+            return Err(err("PREPARATION_STALE_RPC"));
+        }
+        let quote = self.finalized_block(quoted.number_or_slot).await?;
+        if quote.blockhash != quoted.hash
+            || quote.previous_blockhash != quoted.parent_hash
+            || quote.timestamp_ms != quoted.timestamp_ms
+        {
+            return Err(err("PREPARATION_BLOCK_CONFLICT"));
+        }
+        if observed == quote.slot {
+            return Ok(json!({"relationship":"SAME_SLOT","quote":&quote,"accounts":&quote}));
+        }
+        let accounts = self.finalized_block(observed).await?;
+        if accounts.blockhash == quote.blockhash {
+            return Err(err("PREPARATION_BLOCK_CONFLICT"));
+        }
+        let relationship = if accounts.parent_slot <= quote.slot {
+            if accounts.parent_slot != quote.slot || accounts.previous_blockhash != quote.blockhash
+            {
+                return Err(err("PREPARATION_BLOCK_CONFLICT"));
+            }
+            "DIRECT_PARENT"
+        } else {
+            "SAME_SOURCE_FINALIZED"
+        };
+        Ok(json!({"relationship":relationship,"quote":quote,"accounts":accounts}))
+    }
+
     async fn latest_blockhash(&self, minimum_slot: u64) -> Result<RecentBlockhash> {
         let response = self
             .call(
@@ -261,7 +567,7 @@ impl Rpc {
         let slot = observation.observed_slot;
         let mut capture = self
             .capture
-            .1
+            .fee
             .lock()
             .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?;
         if capture.is_some() {
@@ -272,15 +578,27 @@ impl Rpc {
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let request =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":&params}))
+                .map_err(|_| err("PREPARATION_RPC_INVALID"))?;
+        self.capture.charge_rpc(request.len())?;
         let response = self
             .client
             .post(&self.url)
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":&params}))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(request)
             .send()
             .await
             .map_err(|_| err("PREPARATION_RPC_UNAVAILABLE"))?;
         if !response.status().is_success() {
-            return Err(err("PREPARATION_RPC_UNAVAILABLE"));
+            let status = response.status();
+            return Err(err(
+                if status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408 {
+                    "PREPARATION_RPC_UNAVAILABLE"
+                } else {
+                    "PREPARATION_RPC_INVALID"
+                },
+            ));
         }
         let mut response = response;
         let mut raw = Vec::new();
@@ -289,17 +607,37 @@ impl Rpc {
             .await
             .map_err(|_| err("PREPARATION_RPC_UNAVAILABLE"))?
         {
-            if raw.len() + chunk.len() > 16 * 1024 * 1024 {
+            self.capture.charge_rpc(chunk.len())?;
+            if raw.len() + chunk.len() > MAX_PREPARATION_RESPONSE_BYTES {
                 return Err(err("PREPARATION_RPC_LIMIT"));
             }
             raw.extend_from_slice(&chunk);
         }
         let body: Value =
             serde_json::from_slice(&raw).map_err(|_| err("PREPARATION_RPC_INVALID"))?;
-        if body.get("error").is_some() || body.get("result").is_none() || body["id"] != 1 {
+        if body["id"] != 1 || body["jsonrpc"] != "2.0" {
             return Err(err("PREPARATION_RPC_INVALID"));
         }
-        let value = body["result"].clone();
+        if let Some(error) = body.get("error") {
+            if body.get("result").is_some() {
+                return Err(err("PREPARATION_RPC_INVALID"));
+            }
+            // Agave RPC reports node health and minimum context separately
+            // from invalid requests and transaction preflight failures.
+            let reason = match error["code"].as_i64() {
+                Some(-32005) => "PREPARATION_RPC_UNAVAILABLE",
+                Some(-32016) => "PREPARATION_STALE_RPC",
+                Some(-32001 | -32004 | -32007 | -32009 | -32014) if method == "getBlock" => {
+                    "PREPARATION_BLOCK_UNAVAILABLE"
+                }
+                _ => "PREPARATION_RPC_INVALID",
+            };
+            return Err(err(reason));
+        }
+        let value = body
+            .get("result")
+            .cloned()
+            .ok_or_else(|| err("PREPARATION_RPC_INVALID"))?;
         if method == "getMultipleAccounts" {
             let ids = params[0]
                 .as_array()
@@ -325,7 +663,7 @@ impl Rpc {
             };
             let mut capture = self
                 .capture
-                .0
+                .accounts
                 .lock()
                 .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?;
             if capture.is_some() {
@@ -458,39 +796,21 @@ fn withheld(a: &Account) -> Result<u64> {
         .map(|account| account.withheld)
         .map_err(|_| bad())
 }
-async fn resolve(
-    config: &SolanaRpcConfig,
-    s: &SolanaQuote,
-    request: SolanaRequest,
-    capture: Capture,
-) -> Result<Value> {
+async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
     if s.pool.protocol == xone_domain::pump::PROFILE {
-        return pump_curve::resolve(config, s, request, capture).await;
+        return pump_curve::resolve(rpc, s, request).await;
     }
     if xone_domain::pump_amm::supports_profile(&s.pool.protocol) {
-        return pump_amm::resolve(config, s, request, capture).await;
+        return pump_amm::resolve(rpc, s, request).await;
     }
     if xone_domain::raydium_clmm::supports_classic_profile(&s.pool.protocol) {
-        return rayclmm::resolve(config, s, request, capture).await;
+        return rayclmm::resolve(rpc, s, request).await;
     }
     if xone_domain::orca::supports_swap_profile(&s.pool.protocol) {
-        return orca::resolve(config, s, request, capture).await;
+        return orca::resolve(rpc, s, request).await;
     }
     if s.pool.protocol == xone_domain::raydium::PROFILE {
-        return raydium::resolve(config, s, request, capture).await;
-    }
-    let rpc = Rpc {
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| bad())?,
-        url: config.url.clone(),
-        capture,
-        chain_key: s.context.chain_key.clone(),
-        genesis_hash: config.genesis_hash.clone(),
-    };
-    if rpc.call("getGenesisHash", json!([])).await?.as_str() != Some(config.genesis_hash.as_str()) {
-        return Err(err("PREPARATION_WRONG_CHAIN"));
+        return raydium::resolve(rpc, s, request).await;
     }
     let p = &s.pool;
     let m = p.meteora.as_ref().ok_or_else(bad)?;
@@ -597,12 +917,7 @@ async fn resolve(
     if ids.len() > 100 {
         return Err(err("PREPARATION_ACCOUNT_LIMIT"));
     }
-    let response = rpc
-        .call(
-            "getMultipleAccounts",
-            json!([ids,{"encoding":"base64","commitment":"finalized","minContextSlot":m.slot}]),
-        )
-        .await?;
+    let response = rpc.capture_accounts(&ids, m.slot).await?;
     let slot = response["context"]["slot"].as_u64().ok_or_else(bad)?;
     if slot < m.slot {
         return Err(err("PREPARATION_STALE_RPC"));
@@ -1195,6 +1510,74 @@ fn created_rent(
     Ok(reserve.saturating_sub(before.map_or(0, |a| a.lamports)))
 }
 
+pub struct SolanaIntermediateAccount<'a> {
+    pub address: &'a str,
+    pub mint: &'a str,
+    pub created: bool,
+    pub token_program: &'a str,
+    pub expected_withheld: u64,
+}
+
+/// Accounts between the input and output of each committed atomic path.
+/// Their order is also used by the submission RPC account capture.
+pub fn solana_intermediate_accounts(
+    prepared: &Value,
+) -> Result<Vec<SolanaIntermediateAccount<'_>>> {
+    if prepared["operation"] != SOLANA_CLASSIC_ATOMIC_ROUTE {
+        return Ok(Vec::new());
+    }
+    let legs = prepared["routeLegs"]
+        .as_array()
+        .filter(|legs| (2..=8).contains(&legs.len()))
+        .ok_or_else(bad)?;
+    let ends = prepared["routePathEnds"].as_array().ok_or_else(bad)?;
+    let creations = prepared["routeAtaCreations"].as_array().ok_or_else(bad)?;
+    let mut rows = BTreeMap::new();
+    for (index, leg) in legs.iter().enumerate() {
+        if leg["orcaTwoHop"] == "FIRST"
+            || ends
+                .iter()
+                .any(|end| end.as_u64() == Some((index + 1) as u64))
+        {
+            continue;
+        }
+        let address = leg["destinationTokenAccount"].as_str().ok_or_else(bad)?;
+        let mint = leg["buyToken"].as_str().ok_or_else(bad)?;
+        let token_program = leg["destinationTokenProgram"].as_str().unwrap_or(TOKEN);
+        let withheld = match leg["outputTransferFee"].as_str() {
+            Some(value) => value.parse::<u64>().map_err(|_| bad())?,
+            None if leg["outputTransferFee"].is_null() => 0,
+            None => return Err(bad()),
+        };
+        if prepared["sourceTokenAccount"] == address
+            || prepared["destinationTokenAccount"] == address
+            || !matches!(token_program, TOKEN | xone_domain::spl_token_2022::PROGRAM)
+            || token_program == TOKEN && withheld != 0
+        {
+            return Err(bad());
+        }
+        let row = rows.entry(address).or_insert((mint, token_program, 0u64));
+        if row.0 != mint || row.1 != token_program {
+            return Err(bad());
+        }
+        row.2 = row.2.checked_add(withheld).ok_or_else(bad)?;
+    }
+    Ok(rows
+        .into_iter()
+        .map(
+            |(address, (mint, token_program, expected_withheld))| SolanaIntermediateAccount {
+                address,
+                mint,
+                token_program,
+                expected_withheld,
+                created: creations
+                    .iter()
+                    .any(|creation| creation["address"] == address),
+            },
+        )
+        .collect())
+}
+
 /// Validate a signed RPC simulation's account deltas against the immutable
 /// preparation, including native settlement and Token2022 withheld balances.
 pub fn verify_simulated_settlement(
@@ -1204,7 +1587,8 @@ pub fn verify_simulated_settlement(
     after: &[Value],
     fee: u64,
 ) -> Result<(u64, u64)> {
-    if before.len() != 3 || after.len() != 3 {
+    let intermediates = solana_intermediate_accounts(prepared)?;
+    if before.len() != 3 + intermediates.len() || after.len() != before.len() {
         return Err(bad());
     }
     let source_native = prepared["sourceNativeSol"] == true;
@@ -1257,7 +1641,7 @@ pub fn verify_simulated_settlement(
     let persistent = number("rentLamports")?
         .checked_sub(number("rentRefundLamports")?)
         .ok_or_else(bad)?;
-    let actual_rent = created_rent(
+    let mut actual_rent = created_rent(
         before_source.as_ref(),
         after_source.as_ref(),
         &context.sell_token,
@@ -1274,6 +1658,48 @@ pub fn verify_simulated_settlement(
         prepared["accountCreation"] == true,
     )?)
     .ok_or_else(bad)?;
+    for (key, (before, after)) in intermediates
+        .iter()
+        .zip(before[3..].iter().zip(&after[3..]))
+    {
+        let original = account(before)?;
+        let settled = account(after)?.ok_or_else(bad)?;
+        if original.is_none() && !key.created {
+            return Err(bad());
+        }
+        let initial = before_token_balance(
+            original.as_ref(),
+            &settled,
+            key.mint,
+            &context.caller,
+            key.token_program,
+            key.created,
+        )?;
+        if token(&settled, key.mint, &context.caller, key.token_program)? != initial {
+            return Err(err("PREPARATION_SIMULATION_AMOUNT_MISMATCH"));
+        }
+        if key.token_program == xone_domain::spl_token_2022::PROGRAM {
+            let prior = original
+                .as_ref()
+                .filter(|a| !(key.created && empty_system(a)))
+                .map(withheld)
+                .transpose()?
+                .unwrap_or(0);
+            if withheld(&settled)?.checked_sub(prior) != Some(key.expected_withheld) {
+                return Err(err("PREPARATION_SIMULATION_FEE_MISMATCH"));
+            }
+        }
+        actual_rent = actual_rent
+            .checked_add(created_rent(
+                original.as_ref(),
+                Some(&settled),
+                key.mint,
+                &context.caller,
+                key.token_program,
+                key.created,
+            )?)
+            .ok_or_else(bad)?;
+    }
     if actual_rent != persistent {
         return Err(err("PREPARATION_RENT_CHANGED"));
     }

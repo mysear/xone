@@ -85,8 +85,10 @@ func (c V3PoolTemplateConfig) deploymentForChain(chain string) (V3TemplateDeploy
 	return d, ok
 }
 
+const bnbSmartChainGenesis = "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b"
+
 var pancakeV3BSCDeployment = V3TemplateDeployment{
-	Genesis:           "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b",
+	Genesis:           bnbSmartChainGenesis,
 	Factory:           "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
 	FactoryCodeSHA256: "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00",
 	SourceSHA256:      "2873b2dbdb7627bca13ad8183f632753f12421f6dea16b89bba91dfffd3017a2",
@@ -101,6 +103,31 @@ var officialV3Deployments = map[string]V3TemplateDeployment{
 	"evm:10":    {Genesis: "0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b", Factory: "0x1f98431c8ad98523631ae4a59f267346ea31f984", FactoryCodeSHA256: "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572", SourceSHA256: "60a35bfac38d4a4049b70d1345fb1d620be2a0de98579216dcd56f36ad72c38b", DeploymentHeight: 0},
 	"evm:137":   {Genesis: "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b", Factory: "0x1f98431c8ad98523631ae4a59f267346ea31f984", FactoryCodeSHA256: "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572", SourceSHA256: "9d1856735810590b15d7d8dab28970f353fd5689ddbf95934447ec2d115037cd", DeploymentHeight: 22757547},
 	"evm:43114": {Genesis: "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b", Factory: "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad", FactoryCodeSHA256: "8e2e7189ed878d23159e2f650684b91220a4a69e433c59cf298653302b813b1b", SourceSHA256: "f7e537e524db044b80aa521ce419d265666f700f898140bcb9816297ae47e22c", DeploymentHeight: 27832972},
+}
+
+func (c Chain) validV3StateProof(protocol, template string) bool {
+	profile := V3PoolTemplateConfig{Profile: template}
+	d, ok := profile.deploymentForChain(c.Key)
+	if !ok || c.Genesis != d.Genesis || c.BlockIntegrity != "known-evm-native-commitments-v2" || c.NativeProof == nil {
+		return false
+	}
+	for _, pool := range c.Pools {
+		if pool.Protocol != protocol {
+			continue
+		}
+		v := pool.V3
+		if v == nil || v.ExpectedFactory != d.Factory || v.ExpectedFactoryCodeSHA256 != d.FactoryCodeSHA256 || v.ExpectedImplementation != "" || v.ExpectedImplementationCodeSHA256 != "" {
+			return false
+		}
+	}
+	if c.DynamicCatalog != nil {
+		for _, source := range c.DynamicCatalog.Sources {
+			if source.Version == protocol && (source.Address != d.Factory || source.FactoryCodeSHA256 != d.FactoryCodeSHA256 || source.PoolImplementation != "" || source.PoolImplementationCodeSHA256 != "") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ValidateFactoryPoolCode is the per-source hook for DynamicCatalogConfig.

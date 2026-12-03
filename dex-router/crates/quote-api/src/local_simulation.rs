@@ -3187,6 +3187,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_candidate_worker_preserves_fast_quotes_without_reusing_the_fallback() {
+        let (mut exact_in_api, exact_in_id) = api_with_cached_quote().await;
+        let (mut exact_out_api, exact_out_id) = api_with_exact_out_quote().await;
+        let exact_in = exact_in_api.cache.lock().unwrap()[&exact_in_id]
+            .plan
+            .clone();
+        let exact_out = exact_out_api.exact_out_cache.lock().unwrap()[&exact_out_id]
+            .plan
+            .clone();
+        // Keep the fixture backend's single permit occupied so cost scoring
+        // deterministically sees admission pressure without spawning a worker.
+        Arc::make_mut(&mut exact_in_api.config)
+            .config
+            .simulation
+            .candidate_cost_max_plans = 1;
+        Arc::make_mut(&mut exact_out_api.config)
+            .config
+            .simulation
+            .candidate_cost_max_plans = 1;
+        let _in_permit = exact_in_api
+            .local_simulation
+            .as_ref()
+            .unwrap()
+            .permits
+            .try_acquire()
+            .unwrap();
+        let _out_permit = exact_out_api
+            .local_simulation
+            .as_ref()
+            .unwrap()
+            .permits
+            .try_acquire()
+            .unwrap();
+        let c = &exact_in.context;
+        let bid = json!({"chainKey":c.chain_key,"kind":"EXACT_IN","sellToken":c.sell_token,
+            "buyToken":c.buy_token,"sellAmount":exact_in.allocation.sell_amount,"caller":c.caller,
+            "recipient":c.recipient,"slippageBps":c.slippage_bps,"verification":"FAST"});
+        let c = &exact_out.context;
+        let ask = json!({"chainKey":c.chain_key,"kind":"EXACT_OUT","sellToken":c.sell_token,
+            "buyToken":c.buy_token,"buyAmount":exact_out.allocation.target_output,
+            "maxSellAmount":exact_out.allocation.input_budget,"caller":c.caller,
+            "recipient":c.recipient,"slippageBps":c.slippage_bps,"verification":"FAST"});
+        exact_in_api.cache.lock().unwrap().clear();
+        exact_out_api.exact_out_cache.lock().unwrap().clear();
+        let exact_in_quote = exact_in_api
+            .quote(serde_json::from_value(bid).unwrap())
+            .await
+            .unwrap();
+        let exact_out_quote = exact_out_api
+            .quote_exact_out(serde_json::from_value(ask).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            exact_in_quote["grossBuyAmount"],
+            json!(exact_in.allocation.gross_buy_amount)
+        );
+        assert_eq!(
+            exact_out_quote["requiredSellAmount"],
+            json!(exact_out.allocation.required_input)
+        );
+        for quote in [exact_in_quote, exact_out_quote] {
+            let ranking = &quote["quality"]["costRanking"];
+            assert_eq!(quote["verification"]["level"], "INDICATIVE");
+            assert_eq!(ranking["costAdjustmentApplied"], false);
+            assert_eq!(ranking["unavailableReasons"], json!({"SIMULATION_BUSY":1}));
+            assert_eq!(ranking["simulationRetryable"], true);
+            assert!(!crate::state_policy::can_reuse_quote(&quote));
+        }
+    }
+
+    #[tokio::test]
     async fn exact_out_worker_request_selects_one_mode_and_preserves_legacy_wire() {
         let (api, id) = api_with_exact_out_quote().await;
         let cached = api.exact_out_cache.lock().unwrap()[&id].clone();

@@ -1,5 +1,6 @@
 use super::{exact_out::ExactOutRequest, *};
 use std::collections::BTreeSet;
+use xone_config::Routing;
 use xone_optimizer::{
     constant_product_bound::Objective, OptimizationExecution, OptimizationLimits,
 };
@@ -71,28 +72,7 @@ impl Api {
     ) -> Result<Value> {
         self.check_view(&view)?;
         let routing = &self.config.config.routing;
-        let max_hops = request
-            .constraints
-            .as_ref()
-            .map_or(routing.max_hops, |c| c.max_hops);
-        if max_hops == 0 || max_hops > routing.max_hops {
-            return Err(err("INVALID_HOP_LIMIT"));
-        }
-        let budget = Budget {
-            split_parts: if routing.max_splits > 1 {
-                routing.split_parts
-            } else {
-                1
-            },
-            max_hops,
-            max_candidates: routing.max_candidates,
-            max_expansions: routing.max_expansions,
-        };
-        let limits = OptimizationLimits {
-            parts: routing.split_parts,
-            max_splits: routing.max_splits,
-            max_evaluations: routing.max_expansions,
-        };
+        let (budget, limits) = request.limits(routing)?;
         let permit = self
             .permits
             .clone()
@@ -118,7 +98,35 @@ impl Api {
     }
 }
 
-fn calculate(
+impl Estimate {
+    pub(super) fn limits(&self, routing: &Routing) -> Result<(Budget, OptimizationLimits)> {
+        let max_hops = self
+            .constraints
+            .as_ref()
+            .map_or(routing.max_hops, |c| c.max_hops);
+        if max_hops == 0 || max_hops > routing.max_hops {
+            return Err(err("INVALID_HOP_LIMIT"));
+        }
+        let budget = Budget {
+            split_parts: if routing.max_splits > 1 {
+                routing.split_parts
+            } else {
+                1
+            },
+            max_hops,
+            max_candidates: routing.max_candidates,
+            max_expansions: routing.max_expansions,
+        };
+        let limits = OptimizationLimits {
+            parts: routing.split_parts,
+            max_splits: routing.max_splits,
+            max_evaluations: routing.max_expansions,
+        };
+        Ok((budget, limits))
+    }
+}
+
+pub(super) fn calculate(
     request: Estimate,
     view: &QuoteView,
     budget: Budget,
@@ -147,24 +155,25 @@ fn calculate(
         ))
     };
     let endpoints = (request.sell_token.as_str(), request.buy_token.as_str());
-    let (mut response, objective_bounds) = match request.amounts {
+    let (mut response, objective_bounds, single_route_baseline) = match request.amounts {
         Amounts::ExactIn { sell } => {
-            let candidates = xone_routing::search_bounded_with_funds(
+            let candidates = xone_routing::search_with_refinement_cutoff(
                 &view.graph,
                 &view.pools,
-                &request.sell_token,
-                &request.buy_token,
+                endpoints,
                 &sell,
                 budget,
                 search,
+                super::state_policy::candidate_refinement_cutoff(deadline),
             )?;
-            let result = xone_optimizer::optimize_with_limits(
+            let result = xone_optimizer::optimize_with_refinement_cutoff(
                 &view.pools,
                 &candidates.candidates,
                 &sell,
                 &Amount::zero(),
                 limits,
                 optimize,
+                super::state_policy::allocation_refinement_cutoff(deadline),
             )?;
             let allocation = result.allocation;
             let bounds = objective_bounds::evaluate(
@@ -178,7 +187,14 @@ fn calculate(
                     input: &sell,
                     selected_output: &allocation.gross_buy_amount,
                 },
-                graph_search(candidates.budget_exhausted),
+                graph_search(candidates.budget_exhausted && !candidates.refinement_deadline_hit),
+                objective_bounds::AllocationBounds {
+                    deadline_hit: result.refinement_deadline_hit,
+                    attained: result.attained_amount_bound,
+                    off_grid_evaluations: result.off_grid_evaluations,
+                    selected_outside_grid: result.selected_outside_grid,
+                },
+                limits,
             )?;
             let bindings = view.protocol_bindings(
                 allocation
@@ -192,6 +208,19 @@ fn calculate(
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "candidateSearch": {
+                        "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
+                        "maxHops": budget.max_hops,
+                        "maxCandidates": budget.max_candidates,
+                        "maxExpansions": budget.max_expansions,
+                        "probeParts": budget.split_parts,
+                        "refinementDeadlineHit": candidates.refinement_deadline_hit
+                    },
+                    "allocationSearch": {
+                        "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
+                        "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
+                        "refinementDeadlineHit": result.refinement_deadline_hit
+                    },
                     "excludedPools": view.graph.excluded_pools,
                     "candidatePoolIds": candidates.candidates.iter()
                         .flat_map(|path| &path.edges)
@@ -199,25 +228,33 @@ fn calculate(
                         .collect::<BTreeSet<_>>()
                 }
             });
-            (response, bounds)
+            (
+                response,
+                bounds,
+                result
+                    .single_route_baseline
+                    .as_ref()
+                    .and_then(objective_bounds::exact_in_baseline),
+            )
         }
         Amounts::ExactOut { buy, max_sell } => {
-            let candidates = xone_routing::exact_out::search(
+            let candidates = xone_routing::exact_out::search_with_refinement_cutoff(
                 &view.graph,
                 &view.pools,
-                &request.sell_token,
-                &request.buy_token,
-                &buy,
+                endpoints,
+                (&buy, &max_sell),
                 budget,
                 search,
+                super::state_policy::candidate_refinement_cutoff(deadline),
             )?;
-            let result = xone_optimizer::exact_out::optimize_with_limits(
+            let result = xone_optimizer::exact_out::optimize_with_refinement_cutoff(
                 &view.pools,
                 &candidates.candidates,
                 &buy,
                 &max_sell,
                 limits,
                 optimize,
+                super::state_policy::allocation_refinement_cutoff(deadline),
             )?;
             let allocation = result.allocation;
             let bounds = objective_bounds::evaluate(
@@ -231,7 +268,14 @@ fn calculate(
                     output: &buy,
                     selected_input: &allocation.required_input,
                 },
-                graph_search(candidates.budget_exhausted),
+                graph_search(candidates.budget_exhausted && !candidates.refinement_deadline_hit),
+                objective_bounds::AllocationBounds {
+                    deadline_hit: result.refinement_deadline_hit,
+                    attained: result.attained_amount_bound,
+                    off_grid_evaluations: result.off_grid_evaluations,
+                    selected_outside_grid: result.selected_outside_grid,
+                },
+                limits,
             )?;
             let bindings = view.protocol_bindings(
                 allocation
@@ -247,6 +291,19 @@ fn calculate(
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "candidateSearch": {
+                        "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
+                        "maxHops": budget.max_hops,
+                        "maxCandidates": budget.max_candidates,
+                        "maxExpansions": budget.max_expansions,
+                        "probeParts": budget.split_parts,
+                        "refinementDeadlineHit": candidates.refinement_deadline_hit
+                    },
+                    "allocationSearch": {
+                        "evaluations": result.evaluations, "exhaustiveWithinGrid": result.grid_exhaustive,
+                        "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
+                        "refinementDeadlineHit": result.refinement_deadline_hit
+                    },
                     "excludedPools": candidates.excluded_pools,
                     "candidatePoolIds": candidates.candidates.iter()
                         .flat_map(|path| &path.edges)
@@ -254,10 +311,20 @@ fn calculate(
                         .collect::<BTreeSet<_>>()
                 }
             });
-            (response, bounds)
+            (
+                response,
+                bounds,
+                result
+                    .single_route_baseline
+                    .as_ref()
+                    .and_then(objective_bounds::exact_out_baseline),
+            )
         }
     };
     let quality = &mut response["quality"];
+    if let Some(baseline) = single_route_baseline {
+        quality["singleRouteBaseline"] = baseline;
+    }
     quality["historyIndependent"] = json!(true);
     quality["historyGaps"] = json!(view.history_gaps);
     objective_bounds.publish(quality);

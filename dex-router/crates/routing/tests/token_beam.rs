@@ -1,6 +1,10 @@
-use std::collections::BTreeMap;
-use xone_domain::{v2_swap, Pool};
-use xone_routing::{exact_out, Budget, Funds, Graph, SearchExecution};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
+use xone_domain::{v2_swap, Amount, Pool};
+use xone_routing::{exact_out, Budget, Funds, Graph, SearchControl, SearchExecution};
 
 const SELL: &str = "0x0000000000000000000000000000000000000001";
 const MID: &str = "0x0000000000000000000000000000000000000002";
@@ -45,6 +49,88 @@ fn pool_with_reserves(id: u8, token0: &str, token1: &str, reserve0: u64, reserve
         }
     }))
     .unwrap()
+}
+
+#[test]
+fn candidate_cutoff_retains_only_a_full_size_fallback_under_the_request_constraints() {
+    let pools = [pool(10, SELL, BUY, 110_000), pool(11, SELL, BUY, 1_000_000)];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        split_parts: 4,
+        max_hops: 1,
+        max_candidates: 2,
+        max_expansions: 32,
+    };
+    let cancelled = AtomicBool::new(false);
+    let cutoff = Instant::now();
+    let deadline = cutoff + Duration::from_secs(10);
+    let execution = |deadline| SearchExecution {
+        control: Some(SearchControl {
+            cancel: &cancelled,
+            deadline,
+        }),
+        funds: Some(FUNDS),
+    };
+    let amount: Amount = "100000".parse().unwrap();
+    let max_input: Amount = "500000".parse().unwrap();
+    let exact_in = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &amount,
+        budget,
+        execution(deadline),
+        cutoff,
+    )
+    .unwrap();
+    assert!(exact_in.refinement_deadline_hit && exact_in.budget_exhausted);
+    assert_eq!(exact_in.candidates[0].amount_in, amount);
+
+    let exact_out = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&amount, &max_input),
+        budget,
+        execution(deadline),
+        cutoff,
+    )
+    .unwrap();
+    assert!(exact_out.refinement_deadline_hit && exact_out.budget_exhausted);
+    assert!(exact_out
+        .candidates
+        .iter()
+        .any(|path| path.output_target() == &amount
+            && path.amount_in <= max_input
+            && path.edges[0].pool_id == pools[1].pool_id));
+
+    let too_small: Amount = "100".parse().unwrap();
+    let no_fallback = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&amount, &too_small),
+        budget,
+        execution(deadline),
+        cutoff,
+    )
+    .unwrap();
+    assert!(!no_fallback.refinement_deadline_hit);
+    assert_eq!(no_fallback.expansions, 2);
+    assert_eq!(
+        exact_out::search_with_refinement_cutoff(
+            &graph,
+            &pools,
+            (SELL, BUY),
+            (&amount, &max_input),
+            budget,
+            execution(cutoff),
+            cutoff,
+        )
+        .unwrap_err()
+        .0,
+        "BUDGET_EXHAUSTED"
+    );
 }
 
 #[test]

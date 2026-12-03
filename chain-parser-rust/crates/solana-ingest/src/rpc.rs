@@ -16,6 +16,7 @@ use xone_domain::{err, hash, scope_hash, Amount, BlockRef, Result, Snapshot, Sna
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 pub(crate) const MAX_ACCOUNT_SHARDS: usize = 32;
+const EXECUTION_MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 pub(crate) fn center_tick_window(
     index: i32,
@@ -1283,7 +1284,15 @@ pub fn required_scope(ch: &Chain) -> Result<BTreeSet<String>> {
             | "raydium-clmm-dynamic"
             | xone_domain::raydium_clmm::LIMIT_ORDERS_PROFILE
             | xone_domain::raydium_clmm::ADVANCED_PROFILE => {
-                ids.extend(crate::raydium_clmm::required_accounts(p)?)
+                ids.extend(crate::raydium_clmm::required_accounts(p)?);
+                if ch.solana_capture_execution_accounts {
+                    let token_2022 = xone_domain::spl_token_2022::PROGRAM;
+                    ids.extend([
+                        token_2022.into(),
+                        crate::token_program::programdata_address(token_2022)?,
+                        EXECUTION_MEMO_PROGRAM.into(),
+                    ]);
+                }
             }
             "orca-whirlpools-static"
             | "orca-whirlpools-rewards"
@@ -1291,9 +1300,18 @@ pub fn required_scope(ch: &Chain) -> Result<BTreeSet<String>> {
             | "orca-whirlpools-adaptive-rewards"
             | "orca-whirlpools-adaptive-dynamic"
             | xone_domain::orca_token_2022::PROFILE => {
-                ids.extend(crate::orca::required_accounts(p)?)
+                ids.extend(crate::orca::required_accounts(p)?);
+                if ch.solana_capture_execution_accounts {
+                    ids.insert(EXECUTION_MEMO_PROGRAM.into());
+                }
             }
-            "raydium-cpmm-creator" => ids.extend(crate::raydium::required_accounts(p)?),
+            "raydium-cpmm-creator" => {
+                ids.extend(crate::raydium::required_accounts(p)?);
+                if ch.solana_capture_execution_accounts {
+                    use crate::raydium::{pda, pubkey};
+                    ids.insert(pda(&[b"observation", &pubkey(&p.id)?], &pubkey(CPMM_PROGRAM)?)?.0);
+                }
+            }
             "raydium-cpmm"
                 if p.program_id == CPMM_PROGRAM
                     && p.accounts.len() == 6
@@ -1306,6 +1324,16 @@ pub fn required_scope(ch: &Chain) -> Result<BTreeSet<String>> {
     }
     Ok(ids)
 }
+pub(crate) fn bank_account_value(account: &crate::stream::AccountUpdate) -> Value {
+    json!({
+        "owner": bs58::encode(account.owner).into_string(),
+        "lamports": account.lamports,
+        "executable": account.executable,
+        "rentEpoch": account.rent_epoch,
+        "data": [STANDARD.encode(&account.data), "base64"]
+    })
+}
+
 /// Decode only independently verified, complete bank accounts. No RPC context
 /// conversion occurs at this boundary; all ordinary protocol pin checks still run.
 pub fn snapshot_from_bank(
@@ -1313,8 +1341,33 @@ pub fn snapshot_from_bank(
     bank: &crate::stream::CommittedBank,
     timestamp_ms: u64,
 ) -> Result<Snapshot> {
+    decode_bank_scope(ch, bank, timestamp_ms, true)
+}
+
+pub(crate) fn snapshot_from_archived_bank(
+    ch: &Chain,
+    bank: &crate::stream::CommittedBank,
+    timestamp_ms: u64,
+) -> Result<Snapshot> {
+    decode_bank_scope(ch, bank, timestamp_ms, false)
+}
+
+fn decode_bank_scope(
+    ch: &Chain,
+    bank: &crate::stream::CommittedBank,
+    timestamp_ms: u64,
+    exact_scope: bool,
+) -> Result<Snapshot> {
     let required = required_scope(ch)?;
-    let values=bank.accounts.iter().map(|(id,a)| (bs58::encode(id).into_string(),json!({"owner":bs58::encode(a.owner).into_string(),"lamports":a.lamports,"executable":a.executable,"rentEpoch":a.rent_epoch,"data":[STANDARD.encode(&a.data),"base64"]}))).collect::<BTreeMap<_,_>>();
+    let values = bank
+        .accounts
+        .iter()
+        .filter_map(|(id, account)| {
+            let address = bs58::encode(id).into_string();
+            (exact_scope || required.contains(&address))
+                .then(|| (address, bank_account_value(account)))
+        })
+        .collect::<BTreeMap<_, _>>();
     if !required.iter().eq(values.keys()) {
         return Err(err("BANK_SCOPE_INCOMPLETE"));
     }

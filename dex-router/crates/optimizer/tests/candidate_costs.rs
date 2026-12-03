@@ -1,12 +1,13 @@
 use num_bigint::BigUint;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use xone_domain::{err, Amount, Pool, Snapshot};
-use xone_optimizer::{Allocation, OptimizationExecution, OptimizationLimits};
+use xone_optimizer::cost_scoring::CandidateCost;
+use xone_optimizer::{Allocation, OptimizationExecution, OptimizationLimits, RefinementExecution};
 use xone_routing::{Budget, Graph, PathQuote};
 
 fn amount(n: u128) -> Amount {
@@ -53,6 +54,275 @@ fn execution() -> OptimizationExecution<'static> {
     OptimizationExecution {
         budget: None,
         funds: None,
+    }
+}
+
+#[test]
+fn over_subdivided_atomic_orders_score_every_distinct_allocation_once() {
+    let pools = [
+        pool("a", "A", "C", 10_000, 45_000),
+        pool("b", "A", "C", 10_000, 40_000),
+        pool("c", "A", "C", 10_000, 35_000),
+    ];
+    let target = amount(3);
+    let budget = limits(16, 3, 21);
+    let exact_in = paths(&pools, 3, 16);
+    let exact_out = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        "A",
+        "C",
+        &target,
+        Budget {
+            split_parts: 16,
+            max_hops: 1,
+            max_candidates: 8,
+            max_expansions: 100,
+        },
+        xone_routing::SearchExecution {
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap()
+    .candidates;
+    let mut seen_in = BTreeSet::new();
+    let selected_in = xone_optimizer::optimize_with_costs(
+        &pools,
+        &exact_in,
+        &target,
+        budget,
+        execution(),
+        &mut |allocation| {
+            let ordered_atoms = allocation
+                .routes
+                .iter()
+                .map(|route| {
+                    (
+                        route.path.edges[0].pool_id.clone(),
+                        route.amount_in.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(seen_in.insert(ordered_atoms));
+            Ok(Some(Amount::zero()))
+        },
+    )
+    .unwrap();
+    let mut seen_out = BTreeSet::new();
+    let selected_out = xone_optimizer::exact_out::optimize_with_costs(
+        &pools,
+        &exact_out,
+        &target,
+        &amount(50),
+        budget,
+        execution(),
+        &mut |allocation| {
+            let ordered_atoms = allocation
+                .routes
+                .iter()
+                .map(|route| {
+                    (
+                        route.edges[0].pool_id.clone(),
+                        route.output_target().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(seen_out.insert(ordered_atoms));
+            Ok(Some(Amount::zero()))
+        },
+    )
+    .unwrap();
+    // Three single routes, two cuts for each of six pairs, and six triples.
+    assert_eq!(seen_in, seen_out);
+    assert_eq!(seen_in.len(), 21);
+    assert_eq!(selected_in.optimization.evaluations, 21);
+    assert_eq!(selected_out.optimization.evaluations, 21);
+    assert!(selected_in.optimization.grid_exhaustive);
+    assert!(selected_out.optimization.grid_exhaustive);
+}
+
+#[test]
+fn exact_in_seeded_splits_are_scored_only_once_within_the_bounded_search() {
+    let pools = [
+        pool("a", "A", "C", 1_000, 3_000),
+        pool("b", "A", "C", 1_000, 2_900),
+        pool("c", "A", "C", 1_000, 2_800),
+    ];
+    let mut seen = BTreeSet::new();
+    let result = xone_optimizer::optimize_with_costs(
+        &pools,
+        &paths(&pools, 1_000, 10),
+        &amount(1_000),
+        limits(10, 3, 270),
+        execution(),
+        &mut |allocation| {
+            let ordered_atoms = allocation
+                .routes
+                .iter()
+                .map(|route| {
+                    (
+                        route.path.edges[0].pool_id.clone(),
+                        route.amount_in.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(seen.insert(ordered_atoms));
+            Ok(Some(Amount::zero()))
+        },
+    )
+    .unwrap();
+    assert!(result.optimization.budget_exhausted);
+    assert!(seen.iter().any(|candidate| candidate.len() == 3));
+    assert_eq!(result.ranking.evaluated_candidates, seen.len());
+}
+
+#[test]
+fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
+    let pools = [
+        pool("a", "A", "C", 10_000, 15_000),
+        pool("b", "A", "C", 10_000, 12_000),
+    ];
+    let input = amount(101);
+    let output = amount(100);
+    let exact_in = paths(&pools, 101, 2);
+    let exact_out = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        "A",
+        "C",
+        &output,
+        Budget {
+            split_parts: 2,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 16,
+        },
+        xone_routing::SearchExecution {
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap()
+    .candidates;
+    let refinement = || RefinementExecution {
+        execution: execution(),
+        refine_until: Instant::now() + Duration::from_secs(10),
+    };
+    let limits = limits(2, 1, 16);
+    for priced in [false, true] {
+        let assess = |pool_id: &str| {
+            if pool_id == "a" {
+                CandidateCost::ExecutionRejected
+            } else if priced {
+                CandidateCost::Priced(amount(3))
+            } else {
+                CandidateCost::Unavailable
+            }
+        };
+        let result_in = xone_optimizer::optimize_with_candidate_checks(
+            &pools,
+            &exact_in,
+            &input,
+            limits,
+            refinement(),
+            &mut |a| Ok(assess(&a.routes[0].path.edges[0].pool_id)),
+        )
+        .unwrap();
+        let result_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
+            &pools,
+            &exact_out,
+            &output,
+            &amount(300),
+            limits,
+            refinement(),
+            &mut |a| Ok(assess(&a.routes[0].edges[0].pool_id)),
+        )
+        .unwrap();
+        assert_eq!(
+            result_in.optimization.allocation.routes[0].path.edges[0].pool_id,
+            "b"
+        );
+        assert_eq!(
+            result_out.optimization.allocation.routes[0].edges[0].pool_id,
+            "b"
+        );
+        assert_eq!(
+            result_in.optimization.single_route_baseline.unwrap().routes[0]
+                .path
+                .edges[0]
+                .pool_id,
+            "b"
+        );
+        assert_eq!(
+            result_out
+                .optimization
+                .single_route_baseline
+                .unwrap()
+                .routes[0]
+                .edges[0]
+                .pool_id,
+            "b"
+        );
+        for ranking in [&result_in.ranking, &result_out.ranking] {
+            assert_eq!(ranking.evaluated_candidates, 2);
+            assert_eq!(ranking.execution_rejected_candidates, 1);
+            assert_eq!(ranking.priced_candidates, usize::from(priced));
+            assert_eq!(ranking.unavailable_candidates, usize::from(!priced));
+            assert_eq!(ranking.cost_adjustment_applied, priced);
+        }
+    }
+    let rejected_in = xone_optimizer::optimize_with_candidate_checks(
+        &pools,
+        &exact_in,
+        &input,
+        limits,
+        refinement(),
+        &mut |_| Ok(CandidateCost::ExecutionRejected),
+    );
+    let rejected_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
+        &pools,
+        &exact_out,
+        &output,
+        &amount(300),
+        limits,
+        refinement(),
+        &mut |_| Ok(CandidateCost::ExecutionRejected),
+    );
+    assert_eq!(rejected_in.err().unwrap().0, "SIMULATION_FAILED");
+    assert_eq!(rejected_out.err().unwrap().0, "SIMULATION_FAILED");
+}
+
+#[test]
+fn priced_refinement_cutoff_preserves_the_completed_candidate_and_cost_scope() {
+    let pools = [
+        pool("a", "A", "C", 1_000, 1_500),
+        pool("b", "A", "C", 1_000, 1_200),
+    ];
+    let paths = paths(&pools, 101, 4);
+    let cutoff = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    for price in [Some(amount(3)), None] {
+        let costed = xone_optimizer::optimize_with_costs_and_refinement(
+            &pools,
+            &paths,
+            &amount(101),
+            limits(4, 2, 32),
+            RefinementExecution {
+                execution: OptimizationExecution {
+                    budget: Some((&cancelled, cutoff + Duration::from_secs(10))),
+                    funds: None,
+                },
+                refine_until: cutoff,
+            },
+            &mut |_| Ok(price.clone()),
+        )
+        .unwrap();
+        assert!(costed.optimization.refinement_deadline_hit);
+        assert_eq!(costed.optimization.allocation.sell_amount, amount(101));
+        assert_eq!(costed.ranking.evaluated_candidates, 1);
+        assert_eq!(costed.ranking.cost_adjustment_applied, price.is_some());
+        assert_eq!(costed.ranking.selected_cost_token_units, price);
     }
 }
 fn number(a: &Amount) -> u128 {

@@ -21,7 +21,7 @@ def audit_shared_suffix(quote, pools, exact_out=False):
     require(evidence['scope'] == 'SNAPSHOT_SHARED_V2_SUFFIX_REPLAY'
             and evidence['basisPlanHash'] == quote['planHash']
             and evidence['candidateHash'] == digest([
-                'xone-shared-v2-suffix/1', quote['planHash'], candidate
+                'xone-shared-v2-suffix/2', quote['planHash'], candidate
             ]), 'Shared suffix was detached from the selected snapshot plan')
     state = {pool['pool_id']: [int(pool['reserve0']), int(pool['reserve1'])]
              for pool in pools}
@@ -56,7 +56,6 @@ def audit_shared_suffix(quote, pools, exact_out=False):
     branches, suffix = steps[:-1], steps[-1]
     require(len(branches) == len(quote['routes']), 'Shared suffix branch count changed')
     intermediate = input_total = 0
-    weight = 0
     last_step = {}
     if exact_out:
         output = int(quote['buyAmount'])
@@ -71,18 +70,17 @@ def audit_shared_suffix(quote, pools, exact_out=False):
         for edge in edges:
             last_step[edge['pool_id']] = index
         if exact_out:
-            weight += int(route['amount_out'])
-            result = suffix_input * weight // output - intermediate
+            result = int(branch['amountOut'])
             amount = exact_out_path(edges, result)
         else:
-            amount = int(route['amount_in'])
+            amount = int(branch['amountIn'])
             result = swap_path(edges, amount)
         require(branch['amountIn'] == str(amount), 'Shared prefix input differs from replay')
         require(branch['amountOut'] == str(result), 'Shared prefix output differs from replay')
         input_total += amount
         intermediate += result
     if exact_out:
-        require(intermediate == suffix_input and output == weight and input_total <= int(quote['inputBudget']),
+        require(intermediate == suffix_input and input_total <= int(quote['inputBudget']),
                 'ExactOut funding or target mismatch')
         expected_input = str(input_total)
     else:
@@ -437,10 +435,11 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             if flow == 'suffix':
                 audit_shared_suffix(quote, report['binding']['pools'], exact_out)
             else:
+                version = {'prefix': '2', 'dag': '3'}[flow]
                 require(candidate['executionSupported'] == (mode != 'missing-executor')
                         and candidate['basisPlanHash'] == quote['planHash']
                         and candidate['candidateHash'] == digest([
-                            f'xone-shared-v2-{flow}/1', quote['planHash'], candidate['candidate']
+                            f'xone-shared-v2-{flow}/{version}', quote['planHash'], candidate['candidate']
                         ]), f'{flow} evidence or execution availability mismatch')
                 steps = candidate['candidate']['steps']
                 if flow == 'prefix':
@@ -489,10 +488,11 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             int(row['feeAtoms']) == fee and int(row['objectiveAtoms']) == objective and
                             row['input'] == actual['actual_input_consumed'] and row['output'] == actual['actual_buy_amount'],
                             'candidate comparison fee or amount mismatch')
-                    objectives.append(objective)
+                    objectives.append((-objective, -int(actual['actual_input_consumed']), int(actual['actual_buy_amount']))
+                                      if exact_out else (objective, int(actual['actual_buy_amount'])))
                 ordered_objective, shared_objective = objectives
                 preferred = ('TIED' if ordered_objective == shared_objective else f'SHARED_{flow.upper()}'
-                             if (shared_objective < ordered_objective) == exact_out else 'ORDERED_SPLIT')
+                             if shared_objective > ordered_objective else 'ORDERED_SPLIT')
                 require(comparison['preferred'] == preferred, 'candidate comparison did not select the best objective')
                 choice = ranking.get('executionSelection')
                 if preferred == f'SHARED_{flow.upper()}':

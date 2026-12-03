@@ -64,6 +64,11 @@ simulation-integration-test:
 	python3 tools/acceptance/gate.py WP15
 benchmark:
 	python3 tools/acceptance/gate.py WP17 WP22
+.PHONY: joint-quote-window joint-quote-window-unit
+joint-quote-window:
+	python3.11 -B tools/acceptance/joint_quote_window.py --plan "$(JOINT_QUOTE_PLAN)" --output "$(JOINT_QUOTE_OUTPUT)"
+joint-quote-window-unit:
+	python3.11 -B -m unittest discover -s tools/acceptance/tests -p test_joint_quote_window.py
 log-schema-test: fixture-test
 	python3 tools/ci/log-schema.py
 acceptance-report: check fixture-test

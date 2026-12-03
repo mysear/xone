@@ -109,19 +109,22 @@ type Routing struct {
 	TTL            uint64        `json:"quote_ttl_ms"`
 }
 type Simulation struct {
-	CandidateCostMaxPlans uint64                 `json:"candidate_cost_max_plans,omitempty"`
-	NativeValuation       *NativeValuationConfig `json:"native_valuation,omitempty"`
-	Backend               string                 `json:"backend"`
-	RPCURL                string                 `json:"rpc_url"`
-	MaxGas                uint64                 `json:"max_gas"`
-	MaxReads              uint64                 `json:"max_state_reads"`
-	TimeoutMS             uint64                 `json:"timeout_ms"`
-	AllowedTargets        []string               `json:"allowed_targets"`
-	StateFile             string                 `json:"state_file,omitempty"`
-	MaxStateBytes         uint64                 `json:"max_state_bytes,omitempty"`
-	MaxInstructions       uint64                 `json:"max_instructions,omitempty"`
-	MaxMemoryBytes        uint64                 `json:"max_memory_bytes,omitempty"`
-	Concurrency           uint64                 `json:"concurrency,omitempty"`
+	CandidateCostMaxPlans       uint64                 `json:"candidate_cost_max_plans,omitempty"`
+	SolanaCandidateCostMaxPlans uint64                 `json:"solana_candidate_cost_max_plans,omitempty"`
+	NativeValuation             *NativeValuationConfig `json:"native_valuation,omitempty"`
+	Backend                     string                 `json:"backend"`
+	RPCURL                      string                 `json:"rpc_url"`
+	MaxGas                      uint64                 `json:"max_gas"`
+	MaxReads                    uint64                 `json:"max_state_reads"`
+	TimeoutMS                   uint64                 `json:"timeout_ms"`
+	AllowedTargets              []string               `json:"allowed_targets"`
+	StateFile                   string                 `json:"state_file,omitempty"`
+	MaxStateBytes               uint64                 `json:"max_state_bytes,omitempty"`
+	MaxInstructions             uint64                 `json:"max_instructions,omitempty"`
+	MaxMemoryBytes              uint64                 `json:"max_memory_bytes,omitempty"`
+	Concurrency                 uint64                 `json:"concurrency,omitempty"`
+
+	SolanaNativeValuation *SolanaNativeValuationConfig `json:"solana_native_valuation,omitempty"`
 }
 type V3PoolConfig struct {
 	ExpectedImplementation           string `json:"expected_implementation,omitempty"`
@@ -335,35 +338,44 @@ type RPCRateLimitConfig struct {
 }
 
 type Chain struct {
-	OPOrigin           *OPOriginConfig       `json:"op_l1_origin,omitempty"`
-	ProofRPCURL        string                `json:"proof_rpc_url,omitempty"`
-	RPCRetry           *RPCRetryConfig       `json:"rpc_retry,omitempty"`
-	RPCRateLimit       *RPCRateLimitConfig   `json:"rpc_rate_limit,omitempty"`
-	BeaconFinality     *BeaconFinalityConfig `json:"beacon_finality,omitempty"`
-	ParliaFinality     *ParliaFinalityConfig `json:"parlia_finality,omitempty"`
-	NativeProof        *NativeProofConfig    `json:"native_proof,omitempty"`
-	ReceiptsMode       string                `json:"receipts_mode,omitempty"`
-	ProviderProbe      *ProviderProbeConfig  `json:"provider_probe,omitempty"`
-	DynamicCatalog     *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`
-	BlockIntegrity     string                `json:"block_integrity,omitempty"`
-	V2CompleteJournal  bool                  `json:"uniswap_v2_complete_journal,omitempty"`
-	UniswapV3Journal   bool                  `json:"uniswap_v3_journal,omitempty"`
-	OPStackSwapJournal bool                  `json:"op_stack_swap_journal,omitempty"`
-	SlipstreamJournal  bool                  `json:"slipstream_journal,omitempty"`
-	SushiV2Journal     bool                  `json:"sushiswap_v2_journal,omitempty"`
-	LfjV21Journal      bool                  `json:"lfj_v21_journal,omitempty"`
-	PancakeV3Journal   bool                  `json:"pancake_v3_journal,omitempty"`
-	BlockStageWorkers  uint8                 `json:"block_stage_workers,omitempty"`
-	Websocket          *WebsocketConfig      `json:"websocket,omitempty"`
-	Key                string                `json:"key"`
-	Owner              string                `json:"owner_service"`
-	Assignment         uint64                `json:"assignment_version"`
-	Genesis            string                `json:"genesis_hash"`
-	RPCURLs            []string              `json:"rpc_urls"`
-	AnalysisIntervalMS uint64                `json:"analysis_interval_ms,omitempty"`
-	Pools              []PoolConfig          `json:"pools"`
-	Confirmation       string                `json:"confirmation_tag"`
-	ReorgWindow        uint64                `json:"auto_reorg_window"`
+	OPOrigin               *OPOriginConfig       `json:"op_l1_origin,omitempty"`
+	ProofRPCURL            string                `json:"proof_rpc_url,omitempty"`
+	RPCRetry               *RPCRetryConfig       `json:"rpc_retry,omitempty"`
+	RPCRateLimit           *RPCRateLimitConfig   `json:"rpc_rate_limit,omitempty"`
+	BeaconFinality         *BeaconFinalityConfig `json:"beacon_finality,omitempty"`
+	ParliaFinality         *ParliaFinalityConfig `json:"parlia_finality,omitempty"`
+	NativeProof            *NativeProofConfig    `json:"native_proof,omitempty"`
+	ReceiptsMode           string                `json:"receipts_mode,omitempty"`
+	ProviderProbe          *ProviderProbeConfig  `json:"provider_probe,omitempty"`
+	DynamicCatalog         *DynamicCatalogConfig `json:"dynamic_catalog,omitempty"`
+	BlockIntegrity         string                `json:"block_integrity,omitempty"`
+	V2CompleteJournal      bool                  `json:"uniswap_v2_complete_journal,omitempty"`
+	UniswapV2StateProof    bool                  `json:"uniswap_v2_state_proof,omitempty"`
+	PancakeV2StateProof    bool                  `json:"pancake_v2_state_proof,omitempty"`
+	UniswapV3Journal       bool                  `json:"uniswap_v3_journal,omitempty"`
+	UniswapV3StateProof    bool                  `json:"uniswap_v3_state_proof,omitempty"`
+	PancakeV3StateProof    bool                  `json:"pancake_v3_state_proof,omitempty"`
+	PancakeBscLmStateProof bool                  `json:"pancake_bsc_lm_state_proof,omitempty"`
+	OPStackV2StateProof    bool                  `json:"op_stack_v2_state_proof,omitempty"`
+	LFJV21StateProof       bool                  `json:"lfj_v21_state_proof,omitempty"`
+	OPStackSwapJournal     bool                  `json:"op_stack_swap_journal,omitempty"`
+	SlipstreamJournal      bool                  `json:"slipstream_journal,omitempty"`
+	SlipstreamStateProof   bool                  `json:"slipstream_state_proof,omitempty"`
+	SushiV2Journal         bool                  `json:"sushiswap_v2_journal,omitempty"`
+	SushiV2StateProof      bool                  `json:"sushiswap_v2_state_proof,omitempty"`
+	LfjV21Journal          bool                  `json:"lfj_v21_journal,omitempty"`
+	PancakeV3Journal       bool                  `json:"pancake_v3_journal,omitempty"`
+	BlockStageWorkers      uint8                 `json:"block_stage_workers,omitempty"`
+	Websocket              *WebsocketConfig      `json:"websocket,omitempty"`
+	Key                    string                `json:"key"`
+	Owner                  string                `json:"owner_service"`
+	Assignment             uint64                `json:"assignment_version"`
+	Genesis                string                `json:"genesis_hash"`
+	RPCURLs                []string              `json:"rpc_urls"`
+	AnalysisIntervalMS     uint64                `json:"analysis_interval_ms,omitempty"`
+	Pools                  []PoolConfig          `json:"pools"`
+	Confirmation           string                `json:"confirmation_tag"`
+	ReorgWindow            uint64                `json:"auto_reorg_window"`
 
 	SolanaRPCAccountBatchSize *int `json:"solana_rpc_account_batch_size,omitempty"`
 }
@@ -646,7 +658,22 @@ func (c Config) Validate(expected string) error {
 	if sim.CandidateCostMaxPlans > 0 && (expected != "dex-router" || sim.Backend != "revm-fixture" || sim.NativeValuation == nil || sim.CandidateCostMaxPlans > 16 || c.Routing.MaxSplits > 2) {
 		return invalid()
 	}
+	if sim.SolanaCandidateCostMaxPlans > 0 {
+		var hasSolanaRPC bool
+		for _, chain := range c.Chains {
+			if strings.HasPrefix(chain.Key, "solana:") && len(chain.RPCURLs) > 0 {
+				hasSolanaRPC = true
+				break
+			}
+		}
+		if expected != "dex-router" || sim.SolanaCandidateCostMaxPlans > 16 || c.API.SolanaRuntimeManifest == "" || len(c.Journal.Sources) == 0 || !hasSolanaRPC {
+			return invalid()
+		}
+	}
 	if sim.NativeValuation != nil && (expected != "dex-router" || sim.Backend != "revm-fixture" || !sim.NativeValuation.valid(c.Chains)) {
+		return invalid()
+	}
+	if sim.SolanaNativeValuation != nil && (expected != "dex-router" || sim.SolanaCandidateCostMaxPlans == 0 || !sim.SolanaNativeValuation.valid(c.Chains)) {
 		return invalid()
 	}
 	if sim.Backend == "revm-fixture" {
@@ -701,14 +728,41 @@ func (c Config) Validate(expected string) error {
 		if ch.V2CompleteJournal && (ch.Key != "evm:1" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_UNISWAP_V2_COMPLETE_JOURNAL")
 		}
+		if ch.UniswapV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validUniswapV2StateProof()) {
+			return errors.New("CONFIG_UNISWAP_V2_STATE_PROOF")
+		}
+		if ch.PancakeV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validPancakeV2StateProof()) {
+			return errors.New("CONFIG_PANCAKE_V2_STATE_PROOF")
+		}
+		if ch.SushiV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validSushiV2StateProof()) {
+			return errors.New("CONFIG_SUSHISWAP_V2_STATE_PROOF")
+		}
 		if ch.UniswapV3Journal && (!domain.NativeUniswapV3FactChain(ch.Key) || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_UNISWAP_V3_JOURNAL")
+		}
+		if ch.UniswapV3StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validV3StateProof("uniswap-v3", OfficialUniswapV3Pool076)) {
+			return errors.New("CONFIG_UNISWAP_V3_STATE_PROOF")
+		}
+		if ch.PancakeV3StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validV3StateProof("pancake-v3", OfficialPancakeV3BSCPool076)) {
+			return errors.New("CONFIG_PANCAKE_V3_STATE_PROOF")
+		}
+		if ch.PancakeBscLmStateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validPancakeBscLmStateProof()) {
+			return errors.New("CONFIG_PANCAKE_BSC_LM_STATE_PROOF")
+		}
+		if ch.OPStackV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validOPStackV2StateProof()) {
+			return errors.New("CONFIG_OP_STACK_V2_STATE_PROOF")
+		}
+		if ch.LFJV21StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validLFJV21StateProof()) {
+			return errors.New("CONFIG_LFJ_V21_STATE_PROOF")
 		}
 		if ch.OPStackSwapJournal && (!domain.NativeOPStackSwapChain(ch.Key) || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_OP_STACK_SWAP_JOURNAL")
 		}
 		if ch.SlipstreamJournal && (ch.Key != "evm:8453" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_SLIPSTREAM_JOURNAL")
+		}
+		if ch.SlipstreamStateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validSlipstreamStateProof()) {
+			return errors.New("CONFIG_SLIPSTREAM_STATE_PROOF")
 		}
 		if ch.SushiV2Journal && (ch.Key != "evm:42161" || expected != "chain-parser-go" || ch.BlockIntegrity != "known-evm-native-commitments-v2") {
 			return errors.New("CONFIG_SUSHISWAP_V2_JOURNAL")

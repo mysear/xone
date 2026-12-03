@@ -89,20 +89,31 @@ pub fn canonical_hex(s: &str, bytes: usize) -> bool {
 pub fn block_hash(s: &str) -> bool {
     s.strip_prefix("0x").is_some_and(|h| canonical_hex(h, 32))
 }
+pub fn chain_hash(chain: &str, s: &str) -> bool {
+    if chain.starts_with("solana:") {
+        s.len() <= 44 && crate::raydium::validate_pubkey(s).is_ok()
+    } else {
+        chain.starts_with("evm:") && block_hash(s)
+    }
+}
 impl PricePolicy {
     pub fn validate(&self) -> Result<()> {
         validate_chain(&self.chain_key)?;
-        validate_address(&self.token)?;
+        let valid_asset = if self.chain_key.starts_with("solana:") {
+            self.token.len() <= 44 && crate::raydium::validate_pubkey(&self.token).is_ok()
+        } else {
+            validate_address(&self.token)?;
+            self.token != format!("0x{}", "0".repeat(40))
+        };
         let name = |s: &str| {
             !s.is_empty()
                 && s.len() <= 128
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_/.:".contains(&b))
         };
-        if !self.chain_key.starts_with("evm:")
-            || !block_hash(&self.genesis_hash)
+        if !chain_hash(&self.chain_key, &self.genesis_hash)
             || self.genesis_hash == format!("0x{}", "0".repeat(64))
-            || self.token == format!("0x{}", "0".repeat(40))
+            || !valid_asset
             || !name(&self.source_id)
             || !(2..=16).contains(&self.signers.len())
             || !(2..=self.signers.len()).contains(&self.threshold)
@@ -136,27 +147,46 @@ pub struct NativeValuationConfig {
 }
 impl NativeValuationConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.observations_file.is_empty()
-            || self.observations_file.len() > 4096
-            || self.observations_file.contains('\0')
-            || self.publication_journal.as_ref().is_some_and(|path| {
-                path.is_empty()
-                    || path.len() > 4096
-                    || path.contains('\0')
-                    || path == &self.observations_file
-            })
-            || self.policies.is_empty()
-            || self.policies.len() > 128
+        if self.publication_journal.as_ref().is_some_and(|path| {
+            path.is_empty()
+                || path.len() > 4096
+                || path.contains('\0')
+                || path == &self.observations_file
+        }) {
+            return Err(err("NATIVE_VALUATION_POLICY"));
+        }
+        validate_book(&self.observations_file, &self.policies, "evm:")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaNativeValuationConfig {
+    pub observations_file: String,
+    pub policies: Vec<PricePolicy>,
+}
+impl SolanaNativeValuationConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_book(&self.observations_file, &self.policies, "solana:")
+    }
+}
+
+fn validate_book(path: &str, policies: &[PricePolicy], chain_prefix: &str) -> Result<()> {
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains('\0')
+        || !(1..=128).contains(&policies.len())
+    {
+        return Err(err("NATIVE_VALUATION_POLICY"));
+    }
+    let mut pairs = BTreeSet::new();
+    for policy in policies {
+        policy.validate()?;
+        if !policy.chain_key.starts_with(chain_prefix)
+            || !pairs.insert((&policy.chain_key, &policy.genesis_hash, &policy.token))
         {
             return Err(err("NATIVE_VALUATION_POLICY"));
         }
-        let mut pairs = BTreeSet::new();
-        for policy in &self.policies {
-            policy.validate()?;
-            if !pairs.insert((&policy.chain_key, &policy.genesis_hash, &policy.token)) {
-                return Err(err("NATIVE_VALUATION_POLICY"));
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }

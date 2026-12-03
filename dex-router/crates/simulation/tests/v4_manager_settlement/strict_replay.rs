@@ -376,6 +376,7 @@ pub(super) fn verify(
                 deadline_ms: 2_000_000,
             };
             let edge = Edge {
+                orca_two_hop: false,
                 from_token: None,
                 protocol: pool.protocol.clone(),
                 pool_id: pool.pool_id.clone(),

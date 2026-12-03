@@ -54,6 +54,9 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	}
 	after, e := a.recheckBlock(ctx, b)
 	if e != nil {
+		if errors.Is(e, errNativeAnchorReorged) {
+			return empty, nil, errors.New("HISTORY_ANCHOR_CHANGED")
+		}
 		return empty, nil, e
 	}
 	if !sameReceiptAnchor(b, after) {

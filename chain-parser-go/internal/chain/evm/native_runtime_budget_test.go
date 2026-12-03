@@ -57,6 +57,16 @@ func TestNativeWitnessBusinessScopeCheckedOnEveryProvider(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "RECEIPT_BUSINESS_SYSTEM_EVENTS_UNPROVEN") {
 					t.Fatalf("witness business scope was not enforced: %v", err)
 				}
+				firstReads, secondReads := primary.fullReads.Load(), secondary.fullReads.Load()
+				if _, _, retryErr := a.ReadQualifiedReceipts(ctx, b, false); retryErr == nil || retryErr.Error() != "NATIVE_RUNTIME_SESSION_REJECTED" {
+					t.Fatalf("failed witness left the proof session reusable: %v", retryErr)
+				}
+				if recheckErr := a.RecheckQualifiedBlock(ctx, b); recheckErr == nil || recheckErr.Error() != "NATIVE_RUNTIME_SESSION_REJECTED" {
+					t.Fatalf("failed witness still permitted a final anchor check: %v", recheckErr)
+				}
+				if primary.fullReads.Load() != firstReads || secondary.fullReads.Load() != secondReads {
+					t.Fatal("a rejected proof session sent additional body requests")
+				}
 			} else if err != nil {
 				t.Fatal("unrelated system observations stopped canonical business scope", err)
 			}
@@ -81,6 +91,18 @@ func TestNativeOwnHeaderReplayChargesEvidenceAndFinalAnchor(t *testing.T) {
 	}
 	if verified.ProofBytesUsed <= 0 {
 		t.Fatal("own-header replay dropped local verification cost")
+	}
+	corrupted := *verified.Evidence
+	corrupted.SchemaVersion = 0
+	replay, err := a.Block(ctx, f.target.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.RecheckNativeReceiptEvidence(ctx, replay, corrupted); err == nil || err.Error() != "NATIVE_EVIDENCE_IDENTITY" {
+		t.Fatalf("corrupted archive passed recheck: %v", err)
+	}
+	if err = a.RecheckNativeReceiptEvidence(ctx, replay, *verified.Evidence); err == nil || err.Error() != "NATIVE_RUNTIME_SESSION_REJECTED" {
+		t.Fatalf("invalid archive left the same body session reusable: %v", err)
 	}
 	limits := *a.Chain.NativeProof
 	limits.MaxBytes = 2*b.NativeBodyProof.ProofBytesUsed + 1

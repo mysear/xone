@@ -17,6 +17,83 @@ function original(name) {
   assert.equal(hash(bytes), pins.find(p => p.path === file).sha256);
   return JSON.parse(bytes);
 }
+
+function isqrt(n) {
+  if (n < 2n) return n;
+  let current = 1n << BigInt(Math.ceil(n.toString(2).length / 2));
+  for (;;) {
+    const next = (current + n / current) / 2n;
+    if (next >= current) return current;
+    current = next;
+  }
+}
+
+function curveSplitSeeds(pools, routes, amount, exactOut) {
+  const curves = routes.map(route => {
+    let a = 1n, b = 1n, c = 0n;
+    const tokens = route.map(token => token.toLowerCase());
+    for (let i = 1; i < tokens.length; i++) {
+      const [from, to] = tokens.slice(i - 1, i + 1);
+      const pool = pools.find(p => p.token0 === from && p.token1 === to || p.token1 === from && p.token0 === to);
+      assert.ok(pool);
+      const in0 = pool.token0 === from;
+      const x = BigInt(in0 ? pool.reserve0 : pool.reserve1) * 1000n;
+      const y = BigInt(in0 ? pool.reserve1 : pool.reserve0) * 997n;
+      c = x * c + 997n * a;
+      a *= y;
+      b *= x;
+    }
+    return {a, b, c};
+  });
+  const [first, second] = curves;
+  const best = first.a * second.b > second.a * first.b ? first : second;
+  let low = 0n, high = 1n << 20n;
+  const denominator = best.b * high;
+  function weights(slope) {
+    return curves.map(({a, b, c}) => {
+      const root = isqrt(a * b * denominator / (best.a * slope));
+      const x = root > b ? (root - b) / c : 0n;
+      return exactOut ? a * x / (b + c * x) : x;
+    });
+  }
+  while (high - low > 1n) {
+    const mid = (low + high) / 2n;
+    const [x, y] = weights(mid);
+    if (x + y >= amount) low = mid;
+    else high = mid;
+  }
+  return [low, high].filter(slope => slope > 0n).flatMap(slope => {
+    const [x, y] = weights(slope);
+    return x > 0n && y > 0n ? [amount * x / (x + y)] : [];
+  });
+}
+
+// Use the same discrete candidates as the binding fixture. The original
+// Router scores them and the mined executor transaction verifies the result.
+async function bestSharedSplit(router, pools, routes, total, original, exactOut) {
+  const amount = total.toBigInt();
+  const parts = amount <= 128n ? amount : 32n;
+  const candidates = new Set([original.toBigInt()]);
+  if (amount > 128n) for (const seed of curveSplitSeeds(pools, routes, amount, exactOut)) candidates.add(seed);
+  for (let i = 1n; i < parts; i++) candidates.add(amount * i / parts);
+  let selected = original, best;
+  for (const first of candidates) {
+    if (first <= 0n || first >= amount) continue;
+    const amounts = [first, amount - first];
+    const quotes = await Promise.all(routes.map((route, i) => exactOut
+      ? router.getAmountsIn(amounts[i], route)
+      : router.getAmountsOut(amounts[i], route)));
+    const [a, b] = quotes.map(values => exactOut ? values[0] : values.at(-1));
+    if (a.isZero() || b.isZero()) continue;
+    const score = a.add(b);
+    if (best === undefined || (exactOut ? score.lt(best) : score.gt(best))) {
+      best = score;
+      selected = ethers.BigNumber.from(first);
+    }
+  }
+  return selected;
+}
+
 async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag, opRouteComparison) {
   assert.equal(solc.version(), '0.8.26+commit.8a97fa7a.Emscripten.clang');
   const sources = {'OrderedV2Split.sol': {content: src}};
@@ -155,23 +232,8 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       const required = async (edge, output) => (await router.getAmountsIn(output, pairsToDeploy[edge].map(address)))[0];
       const longBranch = [1, 2, 3].map(address);
       const directBranch = [1, 3].map(address);
-      async function bestSplit(amount) {
-        const proportional = amount.mul(legs[0].amount).div(requested);
-        const ratios = [proportional, ...Array.from({length:31}, (_, i) => amount.mul(i + 1).div(32))];
-        let selected = proportional, best;
-        for (const long of ratios) {
-          const direct = amount.sub(long);
-          const within = exactOut
-            ? await Promise.all([router.getAmountsIn(long, longBranch), router.getAmountsIn(direct, directBranch)])
-            : await Promise.all([router.getAmountsOut(long, longBranch), router.getAmountsOut(direct, directBranch)]);
-          const score = exactOut ? within[0][0].add(within[1][0]) : within[0].at(-1).add(within[1].at(-1));
-          if (best === undefined || (exactOut ? score.lt(best) : score.gt(best))) {
-            best = score;
-            selected = long;
-          }
-        }
-        return selected;
-      }
+      const bestSplit = amount => bestSharedSplit(router, pools, [longBranch, directBranch], amount,
+        amount.mul(legs[0].amount).div(requested), exactOut);
       if (exactOut) {
         const join = await required(4, requested);
         const long = await bestSplit(join);
@@ -251,13 +313,16 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       let intermediate;
       let branches;
       if (exactOut) {
+        const first = await bestSharedSplit(router, pools, paths, requested, amounts[0], exactOut);
+        const targets = [first, requested.sub(first)];
         branches = await Promise.all(paths.map(async (route, i) => [
-          (await router.getAmountsIn(amounts[i], route))[0], amounts[i], route
+          (await router.getAmountsIn(targets[i], route))[0], targets[i], route
         ]));
         intermediate = branches[0][0].add(branches[1][0]);
       } else {
         intermediate = (await router.getAmountsOut(requested, prefix)).at(-1);
-        const first = intermediate.mul(amounts[0]).div(requested);
+        const first = await bestSharedSplit(router, pools, paths, intermediate,
+          intermediate.mul(amounts[0]).div(requested), exactOut);
         branches = [[first, 0, paths[0]], [intermediate.sub(first), 0, paths[1]]];
       }
       await mined(swap(exactOut, exactOut ? intermediate : requested, prefix, caller));
@@ -322,12 +387,10 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       ];
       if (reverse) legs.reverse();
       const requested = unit('180');
-      let prefixes = legs;
-      if (sharedExactOut) {
-        const requiredJoin = (await router.getAmountsIn(requested, suffix))[0];
-        const first = requiredJoin.mul(legs[0][0]).div(requested);
-        prefixes = [[first, legs[0][1]], [requiredJoin.sub(first), legs[1][1]]];
-      }
+      const branchTotal = sharedExactOut ? (await router.getAmountsIn(requested, suffix))[0] : requested;
+      const first = await bestSharedSplit(router, pools, legs.map(([, route]) => route), branchTotal,
+        branchTotal.mul(legs[0][0]).div(requested), sharedExactOut);
+      const prefixes = [[first, legs[0][1]], [branchTotal.sub(first), legs[1][1]]];
       const before = await state();
       const joinBefore = await balances();
       for (const [amount, route] of prefixes) await mined(originalSwap(amount, route, caller));

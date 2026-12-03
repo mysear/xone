@@ -67,6 +67,7 @@ fn bound(
     let route = AllocatedRoute {
         path: PathQuote {
             edges: vec![Edge {
+                orca_two_hop: false,
                 pool_id: pool.pool_id.clone(),
                 protocol: pool.protocol.clone(),
                 zero_for_one: c["token_in"] == pool.token0,
@@ -1301,6 +1302,7 @@ fn exact_out_valid_multi_pool_binding_still_rejects_unrelated_execution_bank() {
                 })
                 .unwrap();
             Edge {
+                orca_two_hop: false,
                 pool_id: p.pool_id.clone(),
                 protocol: p.protocol.clone(),
                 zero_for_one: p.token0 == from,

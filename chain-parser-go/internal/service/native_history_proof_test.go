@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"testing"
+	"time"
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
@@ -57,6 +61,22 @@ func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
 	if h.adapter.OnHistoryEvidence == nil {
 		t.Fatal("source hook absent")
 	}
+	misbound := envelope.Evidence
+	misbound.Facts.Blocks = append(misbound.Facts.Blocks[:0:0], misbound.Facts.Blocks...)
+	misbound.Facts.Blocks[0].Block.Number++
+	rejectedGroup := &rawCapture{ID: "misbound-facts", Chain: f.chain.Key, Max: 2, Kind: "history"}
+	rejectedContext := context.WithValue(context.Background(), rawCaptureKey{}, rejectedGroup)
+	if err = h.captureNativeHistoryEvidence(rejectedContext, misbound); err == nil || len(rejectedGroup.Pins) != 0 {
+		t.Fatalf("misbound facts reached the archive: %v", err)
+	}
+	duplicate := append([]byte(`{"source_kind":"native-history-proof/v2",`), raw[1:]...)
+	duplicateRef, err := r.options.Archive.Put(ingest.Owner{Chain: f.chain.Key, Height: height, Hash: rawDigest(duplicate), ProviderID: evm.NativeHistoryArchiveKind}, duplicate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = ReplayNativeHistoryEvidence(ctx, r.options.Archive, duplicateRef, f.chain); err == nil || err.Error() != "RECEIPT_JSON_DUPLICATE_FIELD" {
+		t.Fatalf("duplicate archive fields were accepted: %v", err)
+	}
 	// No capture owner, sealed capture, wrong chain and exhausted pin budget must
 	// backpressure before publishing facts, even when network bytes are valid.
 	for _, g := range []*rawCapture{nil, {ID: "sealed", Chain: f.chain.Key, Max: 1, Sealed: true}, {ID: "wrong", Chain: "evm:1", Max: 1}, {ID: "full", Chain: f.chain.Key, Max: 0}} {
@@ -87,5 +107,81 @@ func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
 	h.remaining = h.maxBytes
 	if _, _, err = h.read(ctx, height); err == nil {
 		t.Fatal("history discarded sink failure")
+	}
+}
+
+func TestNativeHistoryFallbackRetainsBothSourcesAndReplaysOffline(t *testing.T) {
+	f := nativeServicePublicFixture(t, "ethereum-factory")
+	peer := nativeServicePublicFixture(t, "ethereum-factory")
+	r := nativeServiceCatalog(t, f)
+	client := rpc.New([]string{f.client.URLs[0], peer.client.URLs[0]}, 10*time.Second, 16<<20)
+	h := &historyPublicSource{adapter: evm.Adapter{Client: client, Chain: f.chain}, recorder: newRawRecorder(f.chain.Key, r.options.Archive), maxBytes: 16 << 20}
+	h.installNativeHistoryEvidence()
+	client.SetHTTPRecorder(h.recordHTTP)
+	f.rejectNextFullRead.Store(true)
+	group := &rawCapture{ID: "native-history-fallback", Chain: f.chain.Key, Max: 64, Kind: "history"}
+	ctx := context.WithValue(context.Background(), rawCaptureKey{}, group)
+	batch, _, err := h.read(ctx, f.height(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proof ingest.RawRef
+	var failedSource string
+	successSources := map[string]bool{}
+	for _, pin := range group.Pins {
+		if pin.Raw.Owner.ProviderID == "native-history-proof/v2" {
+			proof = pin.Raw
+			continue
+		}
+		encoded, err := r.options.Archive.Read(pin.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var observation struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+			Status int             `json:"http_status"`
+		}
+		if err := json.Unmarshal(encoded, &observation); err != nil {
+			t.Fatal(err)
+		}
+		if observation.Method == "eth_getBlockByNumber" && string(observation.Params) == fmt.Sprintf(`[%q,true]`, f.block.Number) {
+			if observation.Status == http.StatusServiceUnavailable {
+				failedSource = pin.Raw.Owner.ProviderID
+			} else if observation.Status == 0 {
+				successSources[pin.Raw.Owner.ProviderID] = true
+			}
+		}
+	}
+	if proof.ID == "" || failedSource == "" || !successSources[failedSource] || len(successSources) < 2 {
+		t.Fatalf("archive omitted the source failure, alternate proof, or recovered witness: failure=%q successes=%d", failedSource, len(successSources))
+	}
+	got, _, err := ReplayNativeHistoryEvidence(context.Background(), r.options.Archive, proof, f.chain)
+	if err != nil || len(got.Blocks) != 1 || len(batch.Blocks) != 1 || got.Blocks[0].Block != batch.Blocks[0].Block {
+		t.Fatalf("offline replay changed the recovered block: %v", err)
+	}
+}
+
+func TestHistoryRawDeduplicationRespectsCaptureOwnership(t *testing.T) {
+	f := nativeServicePublicFixture(t, "ethereum-factory")
+	r := nativeServiceCatalog(t, f)
+	h := &historyPublicSource{recorder: newRawRecorder(f.chain.Key, r.options.Archive), remaining: 4096}
+	record := func(capture *rawCapture) error {
+		ctx := context.WithValue(context.Background(), rawCaptureKey{}, capture)
+		return h.recordHTTP(ctx, "test-provider", "eth_chainId", json.RawMessage(`[]`), []byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`), http.StatusOK)
+	}
+	first := &rawCapture{ID: "first", Chain: f.chain.Key, Max: 2}
+	second := &rawCapture{ID: "second", Chain: f.chain.Key, Max: 2}
+	for _, capture := range []*rawCapture{first, first, second} {
+		if err := record(capture); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(first.Pins) != 1 || len(second.Pins) != 1 || first.Pins[0].Raw.ID == second.Pins[0].Raw.ID {
+		t.Fatal("receipt was not independently pinned to its capture")
+	}
+	first.Sealed = true
+	if err := record(first); err == nil {
+		t.Fatal("deduplicated response was accepted by a sealed capture")
 	}
 }

@@ -7,6 +7,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    cmp::Ordering as RankOrder,
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,9 +18,36 @@ use std::{
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Amount, Result};
 use xone_execution_plan::{exact_out::ExactOutPlan, Context, Plan};
-use xone_optimizer::cost_scoring::{fee_adjusted_objective, CostRanking};
+use xone_optimizer::cost_scoring::{fee_adjusted_objective, CandidateCost, CostRanking};
 use xone_state_replica::QuoteView;
 
+fn candidate_fee_cutoff(
+    now: Instant,
+    allocation_cutoff: Instant,
+    multiple_allocations: bool,
+) -> Instant {
+    let remaining = allocation_cutoff.saturating_duration_since(now);
+    if multiple_allocations {
+        allocation_cutoff - remaining / 4
+    } else {
+        allocation_cutoff
+    }
+}
+
+fn fee_attempt_deadline(
+    now: Instant,
+    cutoff: Instant,
+    timeout: Duration,
+    has_alternative: bool,
+) -> Instant {
+    let remaining = cutoff.saturating_duration_since(now);
+    let allowance = if has_alternative {
+        remaining / 2
+    } else {
+        remaining
+    };
+    cutoff.min(now + allowance.min(timeout))
+}
 #[derive(Default)]
 struct OpFeeReserves {
     attempts: usize,
@@ -31,15 +59,27 @@ struct OpFeeReserves {
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
     backend: Option<Arc<LocalSimulation>>,
+    solana_api: Option<crate::Api>,
+    solana_price: Option<Result<crate::solana_valuation::QuotePrice>>,
+    max_plans: usize,
     view: Arc<QuoteView>,
     runtime: tokio::runtime::Handle,
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
+    fee_cutoff: Instant,
+    multiple_allocations: bool,
+    attempt_deadline_hits: usize,
     attempts: usize,
     unavailable: BTreeMap<String, usize>,
     evidence: BTreeMap<String, Value>,
+    assessed_plans: BTreeMap<String, CandidateCost>,
     op_fee_reserves: Option<OpFeeReserves>,
 }
+
+pub(super) fn solana_enabled(config: &ConfigSnapshot, chain: &str) -> bool {
+    chain.starts_with("solana:") && config.config.simulation.solana_candidate_cost_max_plans > 0
+}
+
 impl Model {
     pub(crate) fn new(
         api: &crate::Api,
@@ -48,6 +88,13 @@ impl Model {
         cancelled: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Self {
+        let simulation = &api.config.config.simulation;
+        let solana = solana_enabled(&api.config, &view.reference.block.chain_key);
+        let max_plans = if solana {
+            simulation.solana_candidate_cost_max_plans
+        } else {
+            simulation.candidate_cost_max_plans
+        };
         let op_fee_reserves = backend
             .as_ref()
             .filter(|backend| backend.has_op_source())
@@ -55,21 +102,90 @@ impl Model {
         Self {
             config: api.config.clone(),
             backend,
+            solana_api: solana.then(|| api.clone()),
+            solana_price: None,
+            max_plans,
             view,
             runtime: tokio::runtime::Handle::current(),
             cancelled,
             deadline,
+            fee_cutoff: deadline,
+            multiple_allocations: false,
+            attempt_deadline_hits: 0,
             attempts: 0,
             unavailable: BTreeMap::new(),
             evidence: BTreeMap::new(),
+            assessed_plans: BTreeMap::new(),
             op_fee_reserves,
         }
     }
-    fn missing(&mut self, reason: &str) -> Result<Option<Amount>> {
+    fn missing(&mut self, reason: &str) -> Result<CandidateCost> {
         *self.unavailable.entry(reason.into()).or_default() += 1;
-        Ok(None)
+        Ok(CandidateCost::Unavailable)
     }
-    pub(crate) fn exact_in(&mut self, plan: Plan) -> Result<Option<Amount>> {
+    pub(crate) fn set_allocation_cutoff(
+        &mut self,
+        until: Instant,
+        path_count: usize,
+        max_evaluations: usize,
+    ) {
+        self.multiple_allocations = path_count > 1 && max_evaluations > 1;
+        self.fee_cutoff = candidate_fee_cutoff(
+            Instant::now(),
+            until.min(self.deadline),
+            self.multiple_allocations,
+        );
+    }
+
+    fn next_fee_deadline(&self, attempts_before: usize) -> Instant {
+        let timeout = self.config.config.simulation.timeout_ms;
+        fee_attempt_deadline(
+            Instant::now(),
+            self.fee_cutoff,
+            Duration::from_millis(if self.solana_api.is_some() {
+                timeout
+            } else {
+                timeout.min(60_000)
+            }),
+            self.multiple_allocations && self.max_plans.saturating_sub(attempts_before) > 1,
+        )
+    }
+
+    fn worker_failure(
+        &mut self,
+        failure: xone_domain::Error,
+        cutoff: Instant,
+    ) -> Result<CandidateCost> {
+        match failure.0.as_str() {
+            "SIMULATION_TIMEOUT" | "SBF_SIMULATION_TIMEOUT" if Instant::now() >= cutoff => {
+                self.attempt_deadline_hits += 1;
+                if cutoff == self.fee_cutoff {
+                    self.missing("SIMULATION_DEADLINE_EXHAUSTED")
+                } else {
+                    self.missing("SIMULATION_ATTEMPT_DEADLINE")
+                }
+            }
+            code if executor_outside_scope(code) || retryable_worker_absence(code) => {
+                self.missing(code)
+            }
+            "SIMULATION_OBSERVATION_UNAVAILABLE" => self.missing(&failure.0),
+            _ => Err(failure),
+        }
+    }
+
+    fn check_request(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(err("CANCELLED"));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        if !self.view.is_valid() {
+            return Err(err("STALE_VIEW"));
+        }
+        Ok(())
+    }
+    pub(crate) fn exact_in(&mut self, plan: Plan) -> Result<CandidateCost> {
         let expected_in = plan.allocation.sell_amount.clone();
         let expected_out = plan.allocation.gross_buy_amount.clone();
         let selection = Selection::ExactIn(Cached {
@@ -85,7 +201,7 @@ impl Model {
         });
         self.evaluate(selection, &expected_in, &expected_out, false)
     }
-    pub(crate) fn exact_out(&mut self, plan: ExactOutPlan) -> Result<Option<Amount>> {
+    pub(crate) fn exact_out(&mut self, plan: ExactOutPlan) -> Result<CandidateCost> {
         let expected_in = plan.allocation.required_input.clone();
         let expected_out = plan.allocation.gross_output().clone();
         let selection = Selection::ExactOut(ExactOutCached {
@@ -107,15 +223,20 @@ impl Model {
         input: &Amount,
         output: &Amount,
         exact_out: bool,
-    ) -> Result<Option<Amount>> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(err("CANCELLED"));
+    ) -> Result<CandidateCost> {
+        self.check_request()?;
+        let plan_hash = match &selection {
+            Selection::ExactIn(c) => &c.plan.plan_hash,
+            Selection::ExactOut(c) => &c.plan.plan_hash,
+        };
+        if let Some(assessment) = self.assessed_plans.get(plan_hash) {
+            return Ok(assessment.clone());
         }
-        if Instant::now() >= self.deadline {
-            return Err(err("BUDGET_EXHAUSTED"));
+        if Instant::now() >= self.fee_cutoff {
+            return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
         }
-        if !self.view.is_valid() {
-            return Err(err("STALE_VIEW"));
+        if let Some(api) = self.solana_api.clone() {
+            return self.evaluate_solana(api, selection, input, output, exact_out);
         }
         let Some(backend) = self.backend.clone() else {
             return self.missing("LOCAL_BACKEND_UNAVAILABLE");
@@ -131,17 +252,19 @@ impl Model {
         if !backend.matches_snapshot(&self.view.reference, genesis) {
             return self.missing("LOCAL_SOURCE_MISMATCH");
         }
-        let plan_hash = match &selection {
-            Selection::ExactIn(c) => &c.plan.plan_hash,
-            Selection::ExactOut(c) => &c.plan.plan_hash,
-        };
-        if let Some(reserves) = &mut self.op_fee_reserves {
+        let template_deadline = self
+            .op_fee_reserves
+            .as_ref()
+            .map(|reserves| self.next_fee_deadline(reserves.attempts));
+        if let (Some(reserves), Some(template_deadline)) =
+            (&mut self.op_fee_reserves, template_deadline)
+        {
             if !reserves.by_plan.contains_key(plan_hash) {
-                if reserves.attempts >= self.config.config.simulation.candidate_cost_max_plans {
+                if reserves.attempts >= self.max_plans {
                     reserves.exhausted = true;
                 } else {
                     reserves.attempts += 1;
-                    match backend.op_template(&self.config, &selection, self.deadline) {
+                    match backend.op_template(&self.config, &selection, template_deadline) {
                         Ok(template) => {
                             reserves.by_plan.insert(
                                 plan_hash.clone(),
@@ -155,37 +278,30 @@ impl Model {
                     }
                 }
             }
-            if self.cancelled.load(Ordering::Acquire) {
-                return Err(err("CANCELLED"));
-            }
-            if Instant::now() >= self.deadline {
-                return Err(err("BUDGET_EXHAUSTED"));
-            }
-            if !self.view.is_valid() {
-                return Err(err("STALE_VIEW"));
+            self.check_request()?;
+            if Instant::now() >= self.fee_cutoff {
+                return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
             }
             return self.missing("OP_SIGNED_ENVELOPE_REQUIRED");
         }
         let binding = match backend.candidate_binding(&self.config, &selection) {
             Ok(binding) => binding,
-            Err(e) if e.0 == "EXECUTION_ADAPTER_UNSUPPORTED" => {
-                return self.missing("EXECUTION_ADAPTER_UNSUPPORTED")
-            }
+            Err(e) if executor_outside_scope(&e.0) => return self.missing(&e.0),
             Err(e) => return Err(e),
         };
-        if self.attempts >= self.config.config.simulation.candidate_cost_max_plans {
+        if self.attempts >= self.max_plans {
             return self.missing("MAX_SIMULATION_PLANS");
+        }
+        let execution_deadline = self.next_fee_deadline(self.attempts);
+        if Instant::now() >= self.fee_cutoff {
+            return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
         }
         self.attempts += 1;
         let plan_hash = plan_hash.clone();
         let context = selection.context().clone();
-        let execution_deadline = self.deadline.min(
-            Instant::now()
-                + Duration::from_millis(self.config.config.simulation.timeout_ms.min(60_000)),
-        );
         let config = self.config.clone();
         let cancelled = self.cancelled.clone();
-        let response = self.runtime.block_on(await_execution(
+        let result = self.runtime.block_on(await_execution(
             async move {
                 backend
                     .execute(config, selection, execution_deadline)
@@ -193,39 +309,179 @@ impl Model {
                     .map_err(|e| err(&e.code))
             },
             cancelled,
-        ))?;
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(err("CANCELLED"));
-        }
-        if !self.view.is_valid() {
-            return Err(err("STALE_VIEW"));
-        }
-        let cost = audited_cost(&response, &binding, &context, input, output, exact_out)?;
-        if cost.is_none() {
+        ));
+        self.check_request()?;
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => return self.worker_failure(error, execution_deadline),
+        };
+        let assessment =
+            assess_evm_execution(&response, &binding, &context, input, output, exact_out)?;
+        if matches!(&assessment, CandidateCost::Unavailable) {
             *self
                 .unavailable
                 .entry("EXECUTION_OR_AUTHORIZED_VALUATION_UNAVAILABLE".into())
                 .or_default() += 1;
         }
-        self.evidence.insert(plan_hash, response);
-        Ok(cost)
+        self.evidence.insert(plan_hash.clone(), response);
+        self.assessed_plans.insert(plan_hash, assessment.clone());
+        Ok(assessment)
     }
+
+    fn evaluate_solana(
+        &mut self,
+        api: crate::Api,
+        selection: Selection,
+        input: &Amount,
+        output: &Amount,
+        exact_out: bool,
+    ) -> Result<CandidateCost> {
+        let context = selection.context().clone();
+        let token = cost_token(&context, exact_out);
+        let needs_price = !solana_fee_uses_native_units(token);
+        if self.attempts >= self.max_plans {
+            return self.missing("MAX_SIMULATION_PLANS");
+        }
+        let until = self.next_fee_deadline(self.attempts);
+        if Instant::now() >= self.fee_cutoff {
+            return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
+        }
+        self.attempts += 1;
+        let plan_hash = match &selection {
+            Selection::ExactIn(c) => c.plan.plan_hash.clone(),
+            Selection::ExactOut(c) => c.plan.plan_hash.clone(),
+        };
+        let evidence = self.runtime.block_on(await_execution(
+            async move {
+                tokio::time::timeout_at(
+                    until.into(),
+                    crate::solana_simulation::candidate_execution(&api, &selection, until),
+                )
+                .await
+                .map_err(|_| err("SIMULATION_TIMEOUT"))?
+            },
+            self.cancelled.clone(),
+        ));
+        self.check_request()?;
+        let mut evidence = match evidence {
+            Ok(value) => value,
+            Err(failure) => match failure.0.as_str() {
+                "SOLANA_CANDIDATE_BANK_UNAVAILABLE"
+                | "SOLANA_CANDIDATE_PREPARATION_UNAVAILABLE"
+                | "SOLANA_CANDIDATE_FEE_BANK_MOVED"
+                | "PREPARATION_SINGLE_POOL_ONLY"
+                | "PREPARATION_TRANSACTION_TOO_LARGE"
+                | "SBF_BANK_NOT_COVERED"
+                | "SBF_VERSIONED_BANK_UNAVAILABLE"
+                | "PREPARATION_RPC_TIMEOUT"
+                | "PREPARATION_RPC_UNAVAILABLE"
+                | "PREPARATION_STALE_RPC"
+                | "PREPARATION_BLOCK_UNAVAILABLE"
+                | "PREPARATION_BLOCKHASH_EXPIRED" => return self.missing(&failure.0),
+                _ => return self.worker_failure(failure, until),
+            },
+        };
+        if !evidence["rejection"].is_null() {
+            if evidence["quoteViewId"] != self.view.view_id {
+                return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
+            }
+            audited_solana_rejection(&evidence, &context, &plan_hash, &self.view.reference)?;
+            self.evidence.insert(plan_hash.clone(), evidence);
+            self.assessed_plans
+                .insert(plan_hash, CandidateCost::ExecutionRejected);
+            return Ok(CandidateCost::ExecutionRejected);
+        }
+        if needs_price {
+            let native = audited_solana_fee(
+                &evidence,
+                &context,
+                &plan_hash,
+                input,
+                output,
+                exact_out,
+                &self.view.reference,
+            )?;
+            if self.solana_price.is_none() {
+                self.solana_price = Some(crate::solana_valuation::QuotePrice::load(
+                    &self.config,
+                    &self.view.reference.block,
+                    token,
+                    self.deadline,
+                ));
+            }
+            if let Some(Err(error)) = self.solana_price.as_ref() {
+                let reason = error.0.clone();
+                return self.missing(&reason);
+            }
+            let price = self
+                .solana_price
+                .as_ref()
+                .and_then(|value| value.as_ref().ok())
+                .ok_or_else(|| err("SOLANA_CANDIDATE_COST_VALUATION_BINDING"))?;
+            evidence["tokenValuation"] = match price.fee_evidence(&native) {
+                Ok(value) => value,
+                Err(error) if error.0 == "AMOUNT_OVERFLOW" => return self.missing(&error.0),
+                Err(error) => return Err(error),
+            };
+            evidence
+                .as_object_mut()
+                .ok_or_else(|| err("SOLANA_CANDIDATE_COST_BINDING"))?
+                .remove("bindingHash");
+            evidence["bindingHash"] = xone_domain::hash(&evidence)?.into();
+        }
+        let fee = audited_solana_cost(
+            &evidence,
+            &context,
+            &plan_hash,
+            input,
+            output,
+            exact_out,
+            &self.view.reference,
+        )?;
+        self.evidence.insert(plan_hash.clone(), evidence);
+        let assessment = CandidateCost::Priced(fee);
+        self.assessed_plans.insert(plan_hash, assessment.clone());
+        Ok(assessment)
+    }
+
     pub(crate) fn finish(self, ranking: &CostRanking, selected_hash: &str) -> Value {
+        let deadline_hit = self
+            .unavailable
+            .contains_key("SIMULATION_DEADLINE_EXHAUSTED");
+        let retryable = self
+            .unavailable
+            .keys()
+            .any(|code| retryable_worker_absence(code));
         let mut value = json!({"version":"xone-local-candidate-execution-costs/1","scope":"LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY",
             "costAdjustmentApplied":ranking.cost_adjustment_applied,
             "objective":ranking.objective,"optimizer":ranking,
             "authority":"PROVIDED_LOCAL_STATE_AND_CONFIGURED_ORACLE_QUORUM",
             "chainFeeCompleteness":if self.evidence.is_empty() {"UNAVAILABLE"} else {"LOCAL_EVM_ONLY"},"completeQuoteCostRanking":false,
             "additionalOperationsIncluded":false,"productionVerified":false,
-            "maxSimulationPlans":self.config.config.simulation.candidate_cost_max_plans,
-            "simulationAttempts":self.attempts,"simulationBudgetExhausted":self.unavailable.contains_key("MAX_SIMULATION_PLANS"),"unavailableReasons":self.unavailable,
+            "maxSimulationPlans":self.max_plans,
+            "simulationAttempts":self.attempts,"simulationAttemptDeadlineHits":self.attempt_deadline_hits,
+            "simulationBudgetExhausted":deadline_hit || self.attempt_deadline_hits > 0 || self.unavailable.contains_key("MAX_SIMULATION_PLANS"),
+            "simulationDeadlineHit":deadline_hit,"simulationRetryable":retryable,"unavailableReasons":self.unavailable,
             "selectedPlanHash":selected_hash,"selectedExecution":self.evidence.get(selected_hash),
             "candidateExecutions":self.evidence});
+        if self.solana_api.is_some() {
+            value["version"] = "xone-solana-candidate-execution-costs/1".into();
+            value["scope"] = "SAME_FINALIZED_BANK_SOLANA_MESSAGE_NETWORK_FEE".into();
+            value["authority"] = "OWNER_QUOTE_ACCOUNTS_AND_CAPTURED_SBF".into();
+            value["quoteCachePolicy"] = "RESIMULATE_MESSAGE_AT_CURRENT_BANK".into();
+            value["chainFeeCompleteness"] =
+                if self.evidence.values().any(|e| e["feeAtoms"].is_string()) {
+                    "PREPARED_MESSAGE_SBF_NETWORK_FEE"
+                } else {
+                    "UNAVAILABLE"
+                }
+                .into();
+        }
         if let Some(reserves) = self.op_fee_reserves {
             value["preSignatureFeeReserves"] = json!({
                 "scope":"HISTORICAL_LOCAL_OP_UNSIGNED_CALL_TEMPLATES",
                 "quoteViewId":self.view.view_id,
-                "maxPlans":self.config.config.simulation.candidate_cost_max_plans,
+                "maxPlans":self.max_plans,
                 "attemptedPlans":reserves.attempts,
                 "budgetExhausted":reserves.exhausted,
                 "unavailableReasons":reserves.unavailable,
@@ -246,13 +502,42 @@ impl Model {
             value["scope"] = "LOCAL_EVM_PLAN_NETWORK_FEES".into();
             value["additionalOperationsIncluded"] = true.into();
         }
-        if let Some((book, revision)) = self.backend.as_ref().and_then(|b| b.price_identity()) {
+        if let Some(Ok(price)) = self.solana_price.as_ref() {
+            value["priceBookHash"] = price.book_hash().into();
+        } else if let Some((book, revision)) =
+            self.backend.as_ref().and_then(|b| b.price_identity())
+        {
             value["priceBookHash"] = book.into();
             value["publicationRevision"] = revision.into();
         }
         value
     }
 }
+
+fn retryable_worker_absence(code: &str) -> bool {
+    matches!(
+        code,
+        "SIMULATION_BUSY"
+            | "SIMULATION_TIMEOUT"
+            | "SIMULATION_ATTEMPT_DEADLINE"
+            | "SIMULATION_WORKER_IO"
+            | "SIMULATION_WORKER_SPAWN"
+            | "SIMULATION_WORKER_EXIT"
+            | "SBF_SIMULATION_BUSY"
+            | "SBF_SIMULATION_TIMEOUT"
+            | "SBF_WORKER_IO"
+            | "SBF_WORKER_START_FAILED"
+            | "SBF_WORKER_FAILED"
+    )
+}
+
+fn executor_outside_scope(code: &str) -> bool {
+    matches!(
+        code,
+        "EXECUTION_ADAPTER_UNSUPPORTED" | "EXECUTION_FACTORY_MISMATCH"
+    )
+}
+
 async fn await_execution(
     execution: impl std::future::Future<Output = Result<Value>>,
     cancelled: Arc<AtomicBool>,
@@ -277,8 +562,13 @@ pub(crate) async fn disclose_shared_comparisons(
 ) -> Result<()> {
     let mut additional_attempts = 0;
     let exact_out = matches!(selected, Selection::ExactOut(_));
+    let ordered_fees_complete =
+        selected.response()["quality"]["costRanking"]["costAdjustmentApplied"] == true;
     let mut best = None;
-    for flow in [SharedFlow::Suffix, SharedFlow::Prefix, SharedFlow::Dag] {
+    let flows = shared_fee_order(&selected.response()["quality"], exact_out)?;
+    let mut shared_attempt_deadline_hits = 0;
+    for (index, &(flow, _)) in flows.iter().enumerate() {
+        let has_alternative = flows[index + 1..].iter().any(|&(_, supported)| supported);
         if let Some(comparison) = compare_shared(
             config,
             backend,
@@ -286,16 +576,35 @@ pub(crate) async fn disclose_shared_comparisons(
             deadline,
             flow,
             additional_attempts,
+            has_alternative,
         )
         .await?
         {
             additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
+            if comparison["status"] == "SIMULATION_BUDGET_EXHAUSTED" {
+                response["quality"]["budgetExhausted"] = true.into();
+                response["quality"]["costRanking"]["sharedSimulationBudgetExhausted"] = true.into();
+            }
+            if comparison["status"] == "SIMULATION_DEADLINE_EXHAUSTED" {
+                response["quality"]["budgetExhausted"] = true.into();
+                response["quality"]["costRanking"]["sharedSimulationDeadlineHit"] = true.into();
+            }
+            if comparison["reason"] == "SIMULATION_ATTEMPT_DEADLINE" {
+                shared_attempt_deadline_hits += 1;
+                response["quality"]["budgetExhausted"] = true.into();
+            }
+            if comparison["reason"]
+                .as_str()
+                .is_some_and(retryable_worker_absence)
+            {
+                response["quality"]["costRanking"]["sharedSimulationRetryable"] = true.into();
+            }
             let (field, kind, quality_field) = match flow {
                 SharedFlow::Suffix => ("sharedSuffixComparison", "SHARED_SUFFIX", "sharedSuffix"),
                 SharedFlow::Prefix => ("sharedPrefixComparison", "SHARED_PREFIX", "sharedPrefix"),
                 SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG", "sharedDag"),
             };
-            if comparison["preferred"] == kind {
+            if ordered_fees_complete && comparison["preferred"] == kind {
                 let shared = &comparison["shared"];
                 let parse_amount = |field: &str| -> Result<Amount> {
                     shared[field]
@@ -303,15 +612,16 @@ pub(crate) async fn disclose_shared_comparisons(
                         .and_then(|value| value.parse().ok())
                         .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))
                 };
-                let amount = parse_amount(if exact_out { "input" } else { "output" })?;
-                let score = fee_adjusted_objective(&amount, &parse_amount("feeAtoms")?, exact_out);
-                if best.as_ref().is_none_or(|(current, _)| {
-                    if exact_out {
-                        &score < current
-                    } else {
-                        &score > current
-                    }
-                }) {
+                let score = SharedObjective::new(
+                    parse_amount("input")?,
+                    parse_amount("output")?,
+                    &parse_amount("feeAtoms")?,
+                    exact_out,
+                );
+                if best
+                    .as_ref()
+                    .is_none_or(|(current, _)| score.compare(current, exact_out).is_gt())
+                {
                     let costs = &shared["execution"]["costs"];
                     let mut choice = json!({
                         "kind":kind,
@@ -337,6 +647,13 @@ pub(crate) async fn disclose_shared_comparisons(
             response["quality"]["costRanking"][field] = comparison;
         }
     }
+    if additional_attempts > 0 {
+        response["quality"]["costRanking"]["sharedSimulationAttempts"] = additional_attempts.into();
+    }
+    if shared_attempt_deadline_hits > 0 {
+        response["quality"]["costRanking"]["sharedSimulationAttemptDeadlineHits"] =
+            shared_attempt_deadline_hits.into();
+    }
     backend.check_current_prices()?;
     if let Some((_, choice)) = best {
         response["quality"]["costRanking"]["executionSelection"] = choice;
@@ -351,6 +668,77 @@ enum SharedFlow {
     Dag,
 }
 
+impl SharedFlow {
+    fn quality_field(self) -> &'static str {
+        match self {
+            Self::Prefix => "sharedPrefix",
+            Self::Suffix => "sharedSuffix",
+            Self::Dag => "sharedDag",
+        }
+    }
+}
+
+struct SharedObjective {
+    net: num_bigint::BigInt,
+    input: Amount,
+    output: Amount,
+}
+
+impl SharedObjective {
+    fn new(input: Amount, output: Amount, fee: &Amount, exact_out: bool) -> Self {
+        let net = fee_adjusted_objective(if exact_out { &input } else { &output }, fee, exact_out);
+        Self { net, input, output }
+    }
+
+    fn compare(&self, other: &Self, exact_out: bool) -> RankOrder {
+        if exact_out {
+            other
+                .net
+                .cmp(&self.net)
+                .then_with(|| other.input.cmp(&self.input))
+                .then_with(|| self.output.cmp(&other.output))
+        } else {
+            self.net
+                .cmp(&other.net)
+                .then_with(|| self.output.cmp(&other.output))
+        }
+    }
+}
+
+fn shared_fee_order(quality: &Value, exact_out: bool) -> Result<Vec<(SharedFlow, bool)>> {
+    let mut candidates = Vec::new();
+    for flow in [SharedFlow::Suffix, SharedFlow::Prefix, SharedFlow::Dag] {
+        let row = &quality[flow.quality_field()];
+        if !row["candidateHash"].is_string() {
+            continue;
+        }
+        let parse_amount = |field: &str| -> Result<Amount> {
+            row["candidate"][field]
+                .as_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))
+        };
+        let score = SharedObjective::new(
+            parse_amount("sellAmount")?,
+            parse_amount("buyAmount")?,
+            &Amount::zero(),
+            exact_out,
+        );
+        candidates.push((flow, row["executionSupported"] != false, score));
+    }
+    // A zero-fee objective bounds every candidate's actual score. Use it to
+    // spend simulation budget, then rank only with audited execution fees.
+    candidates.sort_by(|(_, left_supported, left), (_, right_supported, right)| {
+        right_supported
+            .cmp(left_supported)
+            .then_with(|| right.compare(left, exact_out))
+    });
+    Ok(candidates
+        .into_iter()
+        .map(|(flow, supported, _)| (flow, supported))
+        .collect())
+}
+
 async fn compare_shared(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
@@ -358,14 +746,15 @@ async fn compare_shared(
     deadline: Instant,
     flow: SharedFlow,
     additional_attempts: u64,
+    has_alternative: bool,
 ) -> Result<Option<Value>> {
     let quote = selected.response();
-    let (field, preferred_shared) = match flow {
-        SharedFlow::Prefix => ("sharedPrefix", "SHARED_PREFIX"),
-        SharedFlow::Suffix => ("sharedSuffix", "SHARED_SUFFIX"),
-        SharedFlow::Dag => ("sharedDag", "SHARED_DAG"),
+    let preferred_shared = match flow {
+        SharedFlow::Prefix => "SHARED_PREFIX",
+        SharedFlow::Suffix => "SHARED_SUFFIX",
+        SharedFlow::Dag => "SHARED_DAG",
     };
-    let candidate = &quote["quality"][field];
+    let candidate = &quote["quality"][flow.quality_field()];
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
         return Ok(None);
     };
@@ -375,13 +764,17 @@ async fn compare_shared(
     if ordered["verification"]["success"] != true {
         return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
     }
-    if ranking["simulationAttempts"]
-        .as_u64()
-        .unwrap_or(u64::MAX)
-        .saturating_add(additional_attempts)
-        >= config.config.simulation.candidate_cost_max_plans as u64
-        || Instant::now() >= deadline
-    {
+    if Instant::now() >= deadline {
+        return Ok(Some(status("SIMULATION_DEADLINE_EXHAUSTED")));
+    }
+    let remaining_attempts = (config.config.simulation.candidate_cost_max_plans as u64)
+        .saturating_sub(
+            ranking["simulationAttempts"]
+                .as_u64()
+                .unwrap_or(u64::MAX)
+                .saturating_add(additional_attempts),
+        );
+    if remaining_attempts == 0 {
         return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
     }
     let binding = match flow {
@@ -426,7 +819,7 @@ async fn compare_shared(
                 "{preferred_shared}_EXECUTOR_UNAVAILABLE"
             ))))
         }
-        Err(e) if e.0 == "EXECUTION_ADAPTER_UNSUPPORTED" => {
+        Err(e) if executor_outside_scope(&e.0) => {
             return Ok(Some(status(&format!(
                 "{preferred_shared}_EXECUTOR_UNAVAILABLE"
             ))));
@@ -461,9 +854,15 @@ async fn compare_shared(
     else {
         return Ok(Some(status("ORDERED_VALUATION_UNAVAILABLE")));
     };
-    let execution_deadline = deadline.min(
-        Instant::now() + Duration::from_millis(config.config.simulation.timeout_ms.min(60_000)),
+    let execution_deadline = fee_attempt_deadline(
+        Instant::now(),
+        deadline,
+        Duration::from_millis(config.config.simulation.timeout_ms.min(60_000)),
+        has_alternative && remaining_attempts > 1,
     );
+    if Instant::now() >= deadline {
+        return Ok(Some(status("SIMULATION_DEADLINE_EXHAUSTED")));
+    }
     let candidate = match flow {
         SharedFlow::Prefix => SharedCandidate::Prefix(candidate_hash.into()),
         SharedFlow::Suffix => SharedCandidate::Suffix(candidate_hash.into()),
@@ -480,6 +879,18 @@ async fn compare_shared(
         .await
     {
         Ok(shared) => shared,
+        Err(failure) if failure.code == "SIMULATION_TIMEOUT" && execution_deadline == deadline => {
+            return Ok(Some(
+                json!({"status":"SIMULATION_DEADLINE_EXHAUSTED","candidateHash":candidate_hash,"attempts":1}),
+            ));
+        }
+        Err(failure)
+            if failure.code == "SIMULATION_TIMEOUT" && Instant::now() >= execution_deadline =>
+        {
+            return Ok(Some(
+                json!({"status":format!("{preferred_shared}_EXECUTION_UNAVAILABLE"),"reason":"SIMULATION_ATTEMPT_DEADLINE","candidateHash":candidate_hash,"attempts":1}),
+            ));
+        }
         Err(failure) => {
             return Ok(Some(
                 json!({"status":format!("{preferred_shared}_EXECUTION_UNAVAILABLE"),"reason":failure.code,"candidateHash":candidate_hash,"attempts":1}),
@@ -507,30 +918,22 @@ async fn compare_shared(
     {
         return Err(err("CANDIDATE_COST_VALUATION_BINDING"));
     }
-    let ordered_objective = fee_adjusted_objective(
-        if exact_out {
-            ordered_input
-        } else {
-            ordered_output
-        },
+    let ordered_objective = SharedObjective::new(
+        ordered_input.clone(),
+        ordered_output.clone(),
         &ordered_fee,
         exact_out,
     );
-    let shared_objective = fee_adjusted_objective(
-        if exact_out {
-            &shared_input
-        } else {
-            &shared_output
-        },
+    let shared_objective = SharedObjective::new(
+        shared_input.clone(),
+        shared_output.clone(),
         &shared_fee,
         exact_out,
     );
-    let preferred = if shared_objective == ordered_objective {
-        "TIED"
-    } else if (shared_objective < ordered_objective) == exact_out {
-        preferred_shared
-    } else {
-        "ORDERED_SPLIT"
+    let preferred = match shared_objective.compare(&ordered_objective, exact_out) {
+        RankOrder::Equal => "TIED",
+        RankOrder::Greater => preferred_shared,
+        RankOrder::Less => "ORDERED_SPLIT",
     };
     Ok(Some(json!({
         "status":"COMPARED", "candidateHash":candidate_hash, "basisPlanHash":quote["planHash"],
@@ -538,9 +941,9 @@ async fn compare_shared(
         "preferred":preferred, "priceBookHash":ranking["priceBookHash"],
         "publicationRevision":ranking["publicationRevision"],
         "ordered":{"bindingHash":hash,"input":ordered_input,"output":ordered_output,
-            "feeAtoms":ordered_fee,"objectiveAtoms":ordered_objective.to_string()},
+            "feeAtoms":ordered_fee,"objectiveAtoms":ordered_objective.net.to_string()},
         "shared":{"bindingHash":shared_hash,"input":shared_input,"output":shared_output,
-            "feeAtoms":shared_fee,"objectiveAtoms":shared_objective.to_string(),"execution":shared},
+            "feeAtoms":shared_fee,"objectiveAtoms":shared_objective.net.to_string(),"execution":shared},
     })))
 }
 
@@ -602,6 +1005,9 @@ pub(crate) fn disclose(
     let execution = &ranking["selectedExecution"];
     if execution != &ranking["candidateExecutions"][plan_hash] {
         return Err(bad());
+    }
+    if ranking["version"] == "xone-solana-candidate-execution-costs/1" {
+        return disclose_solana(quote, ranking, context, plan_hash, input, output);
     }
     if execution.is_null() || execution["verification"]["success"] != true {
         if ranking["costAdjustmentApplied"] == true {
@@ -692,6 +1098,239 @@ pub(crate) fn disclose(
     }
     quote["costs"] = costs;
     Ok(())
+}
+
+pub(super) fn bind_solana_fee(identity: &mut Value, ranking: Option<&Value>) -> Result<()> {
+    let Some(ranking) =
+        ranking.filter(|value| value["version"] == "xone-solana-candidate-execution-costs/1")
+    else {
+        return Ok(());
+    };
+    let execution = &ranking["selectedExecution"];
+    if execution.is_null() {
+        return Ok(());
+    }
+    let bad = || err("SOLANA_CANDIDATE_COST_BINDING");
+    let binding = execution["bindingHash"].as_str().ok_or_else(bad)?;
+    let priced = ranking["costAdjustmentApplied"].as_bool().ok_or_else(bad)?;
+    identity["solana_fee_binding"] =
+        json!({"evidence_hash":binding,"cost_adjustment_applied":priced});
+    Ok(())
+}
+
+fn cost_token(context: &Context, exact_out: bool) -> &str {
+    if exact_out {
+        &context.sell_token
+    } else {
+        &context.buy_token
+    }
+}
+
+fn solana_fee_uses_native_units(token: &str) -> bool {
+    matches!(
+        token,
+        xone_domain::pump::NATIVE_SOL | xone_domain::pump_amm::WSOL
+    )
+}
+
+fn audit_solana_binding(
+    evidence: &Value,
+    context: &Context,
+    plan_hash: &str,
+    snapshot: &xone_domain::SnapshotRef,
+) -> Result<()> {
+    let bad = || err("SOLANA_CANDIDATE_COST_BINDING");
+    let mut data = evidence.clone();
+    let seal = data
+        .as_object_mut()
+        .and_then(|obj| obj.remove("bindingHash"))
+        .ok_or_else(bad)?;
+    if seal.as_str() != Some(xone_domain::hash(&data)?.as_str())
+        || evidence["snapshotRef"] != json!(snapshot)
+        || evidence["feeBank"]["slot"].as_u64() != Some(snapshot.block.number_or_slot)
+        || evidence["feeBank"]["blockhash"] != snapshot.block.hash
+        || evidence["quoteBankCoverage"]["authority"] != "OWNER_VERSIONED_QUOTE_ACCOUNTS"
+        || evidence["caller"] != context.caller
+        || evidence["recipient"] != context.recipient
+        || evidence["sellToken"] != context.sell_token
+        || evidence["buyToken"] != context.buy_token
+        || evidence["planHash"] != plan_hash
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn audited_solana_rejection(
+    evidence: &Value,
+    context: &Context,
+    plan_hash: &str,
+    snapshot: &xone_domain::SnapshotRef,
+) -> Result<()> {
+    audit_solana_binding(evidence, context, plan_hash, snapshot)?;
+    let rejection = &evidence["rejection"];
+    let index = rejection["instruction"].as_u64();
+    let native = &rejection["nativeError"]["InstructionError"];
+    if rejection["reason"] != "SBF_TRANSACTION_FAILED"
+        || rejection["sourceBankUnchanged"] != true
+        || rejection["unitsConsumed"]
+            .as_u64()
+            .is_none_or(|units| units == 0)
+        || index.is_none_or(|value| value > u64::from(u8::MAX))
+        || native
+            .as_array()
+            .is_none_or(|rows| rows.len() != 2 || rows[0].as_u64() != index)
+        || !evidence["actualInput"].is_null()
+        || !evidence["actualOutput"].is_null()
+        || !evidence["feeAtoms"].is_null()
+        || !evidence["tokenValuation"].is_null()
+    {
+        return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
+    }
+    Ok(())
+}
+
+fn audited_solana_fee(
+    evidence: &Value,
+    context: &Context,
+    plan_hash: &str,
+    input: &Amount,
+    output: &Amount,
+    exact_out: bool,
+    snapshot: &xone_domain::SnapshotRef,
+) -> Result<Amount> {
+    const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    let bad = || err("SOLANA_CANDIDATE_COST_BINDING");
+    let token = cost_token(context, exact_out);
+    audit_solana_binding(evidence, context, plan_hash, snapshot)?;
+    if !evidence["rejection"].is_null()
+        || evidence["actualInput"] != input.to_string()
+        || evidence["actualOutput"] != output.to_string()
+        || (token == xone_domain::pump_amm::WSOL
+            && evidence[if exact_out {
+                "sourceTokenProgram"
+            } else {
+                "destinationTokenProgram"
+            }] != TOKEN)
+    {
+        return Err(bad());
+    }
+    let value = evidence["feeAtoms"].as_str().ok_or_else(bad)?;
+    let lamports = value.parse::<u64>().map_err(|_| bad())?;
+    if lamports.to_string() != value {
+        return Err(bad());
+    }
+    value.parse()
+}
+
+fn audited_solana_cost(
+    evidence: &Value,
+    context: &Context,
+    plan_hash: &str,
+    input: &Amount,
+    output: &Amount,
+    exact_out: bool,
+    snapshot: &xone_domain::SnapshotRef,
+) -> Result<Amount> {
+    let native = audited_solana_fee(
+        evidence, context, plan_hash, input, output, exact_out, snapshot,
+    )?;
+    let token = cost_token(context, exact_out);
+    if solana_fee_uses_native_units(token) {
+        if !evidence["tokenValuation"].is_null() {
+            return Err(err("SOLANA_CANDIDATE_COST_VALUATION_BINDING"));
+        }
+        return Ok(native);
+    }
+    let genesis = evidence["genesisHash"]
+        .as_str()
+        .ok_or_else(|| err("SOLANA_CANDIDATE_COST_VALUATION_BINDING"))?;
+    crate::solana_valuation::audit(
+        &evidence["tokenValuation"],
+        &native,
+        token,
+        &snapshot.block,
+        genesis,
+    )
+}
+
+fn disclose_solana(
+    quote: &mut Value,
+    ranking: &Value,
+    context: &Context,
+    plan_hash: &str,
+    input: &Amount,
+    output: &Amount,
+) -> Result<()> {
+    let bad = || err("SOLANA_CANDIDATE_COST_BINDING");
+    let evidence = &ranking["selectedExecution"];
+    let applied = ranking["costAdjustmentApplied"] == true;
+    if evidence.is_null() {
+        return if applied { Err(bad()) } else { Ok(()) };
+    }
+    if evidence["quoteViewId"] != quote["quoteViewId"] {
+        return Err(bad());
+    }
+    let snapshot = serde_json::from_value(quote["snapshotRef"].clone()).map_err(|_| bad())?;
+    let exact_out = quote["kind"] == "EXACT_OUT";
+    let fee = audited_solana_cost(
+        evidence, context, plan_hash, input, output, exact_out, &snapshot,
+    )?;
+    let valuation = &evidence["tokenValuation"];
+    if !valuation.is_null() && valuation["priceBookHash"] != ranking["priceBookHash"] {
+        return Err(bad());
+    }
+    let costs = &mut quote["costs"];
+    costs["scope"] = "SELECTED_SOLANA_PREPARED_MESSAGE".into();
+    costs["chainFeeCompleteness"] = ranking["chainFeeCompleteness"].clone();
+    costs["nativeUnit"] = "LAMPORTS".into();
+    costs["networkFeeNative"] = evidence["feeAtoms"].clone();
+    costs["retainedRentDepositNative"] = evidence["retainedRentNative"].clone();
+    costs["selectedPlanHash"] = plan_hash.into();
+    costs["quoteRankingApplied"] = applied.into();
+    costs["completeQuoteCosts"] = false.into();
+    costs["tokenValuationStatus"] = if valuation.is_null() {
+        "NATIVE_UNIT_IDENTITY"
+    } else {
+        "AUTHORIZED_SAME_BANK_ORACLE_RATIO"
+    }
+    .into();
+    costs["sourceEvidence"] = evidence.clone();
+    if applied {
+        let objective =
+            fee_adjusted_objective(if exact_out { input } else { output }, &fee, exact_out)
+                .to_string();
+        if ranking["optimizer"]["selected_cost_token_units"] != fee.to_string()
+            || ranking["optimizer"]["signed_objective_token_units"] != objective
+        {
+            return Err(bad());
+        }
+        costs["rankingObjective"] = json!({"token":cost_token(context, exact_out),"signedAmountAtoms":objective,
+            "feeAtoms":fee,"chainFeeCompleteness":costs["chainFeeCompleteness"]});
+    }
+    Ok(())
+}
+
+fn assess_evm_execution(
+    response: &Value,
+    binding: &str,
+    context: &Context,
+    input: &Amount,
+    output: &Amount,
+    exact_out: bool,
+) -> Result<CandidateCost> {
+    let price = audited_cost(response, binding, context, input, output, exact_out)?;
+    if response["outcome"]["execution"]["status"] == "REVERT" {
+        if response["verification"]["success"] != false
+            || response["outcome"]["matches_plan"] != false
+            || response["outcome"]["actual_input_consumed"] != "0"
+            || response["outcome"]["actual_buy_amount"] != "0"
+        {
+            return Err(err("CANDIDATE_COST_MEASUREMENT"));
+        }
+        return Ok(CandidateCost::ExecutionRejected);
+    }
+    Ok(price.into())
 }
 
 fn audited_cost(
@@ -820,6 +1459,204 @@ fn audit_native_funding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_fee_queue_uses_gross_bounds_and_audited_ties_use_realized_amounts() {
+        let quality = json!({
+            "sharedSuffix":{"candidateHash":"suffix","candidate":{"sellAmount":"90","buyAmount":"100"}},
+            "sharedPrefix":{"candidateHash":"prefix","executionSupported":true,"candidate":{"sellAmount":"100","buyAmount":"110"}},
+            "sharedDag":{"candidateHash":"dag","executionSupported":false,"candidate":{"sellAmount":"80","buyAmount":"120"}}
+        });
+        for (exact_out, expected) in [
+            (false, ["sharedPrefix", "sharedSuffix", "sharedDag"]),
+            (true, ["sharedSuffix", "sharedPrefix", "sharedDag"]),
+        ] {
+            let order = shared_fee_order(&quality, exact_out).unwrap();
+            assert_eq!(
+                order
+                    .into_iter()
+                    .map(|(flow, _)| flow.quality_field())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        let objective = |input: &str, output: &str, fee: &str, exact_out| {
+            SharedObjective::new(
+                input.parse().unwrap(),
+                output.parse().unwrap(),
+                &fee.parse().unwrap(),
+                exact_out,
+            )
+        };
+        assert!(objective("90", "110", "20", false)
+            .compare(&objective("90", "100", "10", false), false)
+            .is_gt());
+        assert!(objective("90", "110", "20", true)
+            .compare(&objective("100", "110", "10", true), true)
+            .is_gt());
+        assert!(objective("90", "110", "20", true)
+            .compare(&objective("90", "109", "20", true), true)
+            .is_gt());
+        assert!(objective("90", "110", "22", true)
+            .compare(&objective("100", "110", "10", true), true)
+            .is_lt());
+    }
+
+    #[test]
+    fn slow_candidate_preserves_later_attempt_and_integer_search_time() {
+        let start = Instant::now();
+        let allocation_cutoff = start + Duration::from_secs(8);
+        let timeout = Duration::from_secs(10);
+        let cutoff = candidate_fee_cutoff(start, allocation_cutoff, true);
+        assert_eq!(cutoff, start + Duration::from_secs(6));
+        let first_deadline = fee_attempt_deadline(start, cutoff, timeout, true);
+        assert_eq!(first_deadline, start + Duration::from_secs(3));
+        let next_deadline = fee_attempt_deadline(first_deadline, cutoff, timeout, false);
+        assert_eq!(next_deadline, cutoff);
+        assert!(next_deadline < allocation_cutoff);
+        assert_eq!(
+            fee_attempt_deadline(start, cutoff, Duration::from_secs(1), true),
+            start + Duration::from_secs(1)
+        );
+        assert_eq!(
+            fee_attempt_deadline(allocation_cutoff, cutoff, timeout, false),
+            cutoff
+        );
+        let only_candidate = candidate_fee_cutoff(start, allocation_cutoff, false);
+        assert_eq!(
+            fee_attempt_deadline(start, only_candidate, timeout, false),
+            allocation_cutoff
+        );
+        assert!(retryable_worker_absence("SIMULATION_ATTEMPT_DEADLINE"));
+    }
+
+    #[test]
+    fn solana_instruction_rejection_binds_snapshot_and_cannot_publish_fees() {
+        let (context, _) = record("4");
+        let snapshot: xone_domain::Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        let reference = &snapshot.reference;
+        let mut evidence = json!({
+            "planHash":"plan","snapshotRef":reference,
+            "caller":context.caller,"recipient":context.recipient,"sellToken":context.sell_token,"buyToken":context.buy_token,
+            "feeBank":{"blockhash":reference.block.hash,"slot":reference.block.number_or_slot},
+            "quoteBankCoverage":{"authority":"OWNER_VERSIONED_QUOTE_ACCOUNTS"},
+            "rejection":{"reason":"SBF_TRANSACTION_FAILED","instruction":1,"unitsConsumed":27,
+                "nativeError":{"InstructionError":[1,{"Custom":17}]},"sourceBankUnchanged":true}
+        });
+        let seal = |evidence: &mut Value| {
+            evidence.as_object_mut().unwrap().remove("bindingHash");
+            evidence["bindingHash"] = xone_domain::hash(evidence).unwrap().into();
+        };
+        seal(&mut evidence);
+        assert!(audited_solana_rejection(&evidence, &context, "plan", reference).is_ok());
+        assert!(audited_solana_rejection(&evidence, &context, "another plan", reference).is_err());
+        evidence["feeAtoms"] = "3".into();
+        seal(&mut evidence);
+        assert!(audited_solana_rejection(&evidence, &context, "plan", reference).is_err());
+    }
+
+    #[test]
+    fn only_bound_execution_reverts_reject_candidates() {
+        let (context, mut response) = record("4");
+        let input: Amount = "12".parse().unwrap();
+        let output: Amount = "10".parse().unwrap();
+        response["verification"]["success"] = false.into();
+        response["outcome"] = json!({"execution":{"status":"HALT"},"matches_plan":false,
+            "actual_input_consumed":"0","actual_buy_amount":"0"});
+        let assess =
+            |v: &Value| assess_evm_execution(v, "binding", &context, &input, &output, false);
+        assert!(matches!(
+            assess(&response).unwrap(),
+            CandidateCost::Unavailable
+        ));
+        response["outcome"]["execution"]["status"] = "REVERT".into();
+        assert!(matches!(
+            assess(&response).unwrap(),
+            CandidateCost::ExecutionRejected
+        ));
+        let mut conflicting = response.clone();
+        conflicting["bindingHash"] = "another plan".into();
+        assert_eq!(
+            assess(&conflicting).err().unwrap().0,
+            "CANDIDATE_COST_BINDING"
+        );
+        conflicting = response;
+        conflicting["outcome"]["actual_buy_amount"] = "1".into();
+        assert_eq!(
+            assess(&conflicting).err().unwrap().0,
+            "CANDIDATE_COST_MEASUREMENT"
+        );
+    }
+
+    #[test]
+    fn wrapped_sol_cost_audits_the_native_identity_and_selected_plan() {
+        use xone_domain::hash;
+
+        let (mut context, _) = record("4");
+        context.chain_key = "solana:test".into();
+        context.buy_token = xone_domain::pump_amm::WSOL.into();
+        let mut snapshot: xone_domain::Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        snapshot.reference.block.chain_key = context.chain_key.clone();
+        let reference = &snapshot.reference;
+        let mut evidence = json!({"planHash":"plan","quoteViewId":"view","snapshotRef":reference,
+            "caller":context.caller,"recipient":context.recipient,"sellToken":context.sell_token,"buyToken":context.buy_token,
+            "feeBank":{"blockhash":reference.block.hash,"slot":reference.block.number_or_slot},
+            "quoteBankCoverage":{"authority":"OWNER_VERSIONED_QUOTE_ACCOUNTS"},"actualInput":"12","actualOutput":"10",
+            "destinationTokenProgram":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","feeAtoms":"11"});
+        evidence["bindingHash"] = xone_domain::hash(&evidence).unwrap().into();
+        let mut quote = json!({"kind":"EXACT_IN","planHash":"plan","quoteViewId":"view","snapshotRef":reference,"costs":{}});
+        let ranking = json!({"version":"xone-solana-candidate-execution-costs/1","selectedPlanHash":"plan",
+            "selectedExecution":evidence,"candidateExecutions":{"plan":evidence},"costAdjustmentApplied":true,
+            "chainFeeCompleteness":"PREPARED_MESSAGE_SBF_NETWORK_FEE",
+            "optimizer":{"selected_cost_token_units":"11","signed_objective_token_units":"-1"}});
+        let identity = json!({"request_hash":"request","plan_hash":"plan","expires":123});
+        let mut priced_identity = identity.clone();
+        bind_solana_fee(&mut priced_identity, Some(&ranking)).unwrap();
+        assert_eq!(
+            priced_identity["solana_fee_binding"]["evidence_hash"],
+            evidence["bindingHash"]
+        );
+        let mut gross_ranking = ranking.clone();
+        gross_ranking["costAdjustmentApplied"] = false.into();
+        let mut gross_identity = identity.clone();
+        bind_solana_fee(&mut gross_identity, Some(&gross_ranking)).unwrap();
+        assert_ne!(
+            hash(&priced_identity).unwrap(),
+            hash(&gross_identity).unwrap()
+        );
+        assert_ne!(hash(&priced_identity).unwrap(), hash(&identity).unwrap());
+        disclose(
+            &mut quote,
+            &ranking,
+            &context,
+            "plan",
+            &"12".parse().unwrap(),
+            &"10".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            quote["costs"]["rankingObjective"]["signedAmountAtoms"],
+            "-1"
+        );
+        let mut other = evidence.clone();
+        other["destinationTokenProgram"] = "token-2022".into();
+        other.as_object_mut().unwrap().remove("bindingHash");
+        other["bindingHash"] = xone_domain::hash(&other).unwrap().into();
+        let err = audited_solana_cost(
+            &other,
+            &context,
+            "plan",
+            &"12".parse().unwrap(),
+            &"10".parse().unwrap(),
+            false,
+            reference,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "SOLANA_CANDIDATE_COST_BINDING");
+    }
+
     fn record(fee: &str) -> (Context, Value) {
         let context = Context {
             chain_key: "evm:31337".into(),

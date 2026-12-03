@@ -20,6 +20,7 @@ fn graph_and_recomputation_deny_mutable_virtual_price_dependency() {
     let p = pools();
     assert!(Graph::build(&p).is_err());
     let edge = Edge {
+        orca_two_hop: false,
         from_token: Some(p[0].token0.clone()),
         protocol: p[0].protocol.clone(),
         pool_id: p[0].pool_id.clone(),

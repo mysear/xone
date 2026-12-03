@@ -33,6 +33,7 @@ pub mod orca;
 pub mod orca_adaptive;
 pub mod orca_adaptive_online;
 pub mod orca_adaptive_swap;
+pub mod orca_two_hop;
 pub mod raydium;
 pub mod raydium_clmm;
 pub mod singleton;

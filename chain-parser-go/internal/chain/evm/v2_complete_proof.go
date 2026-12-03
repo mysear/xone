@@ -72,8 +72,11 @@ func (a *Adapter) verifyNativeV2CompleteState(ctx context.Context, reader *Adapt
 }
 
 func v2CompletePairMapping(first, second string) string {
-	slot := common.BigToHash(big.NewInt(2))
-	outer := crypto.Keccak256(common.LeftPadBytes(common.FromHex(first), 32), slot.Bytes())
+	return v2PairMapping(first, second, 2)
+}
+
+func v2PairMapping(first, second string, mappingSlot uint64) string {
+	outer := crypto.Keccak256(common.LeftPadBytes(common.FromHex(first), 32), evmSlotWord(mappingSlot).Bytes())
 	return crypto.Keccak256Hash(common.LeftPadBytes(common.FromHex(second), 32), outer).Hex()
 }
 

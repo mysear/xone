@@ -114,7 +114,9 @@ impl Api {
         deadline: Instant,
     ) -> Result<Value> {
         self.check_view(&view)?;
-        let cost_backend = if self.config.config.simulation.candidate_cost_max_plans > 0 {
+        let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
+        let evm_costs = !solana_costs && self.config.config.simulation.candidate_cost_max_plans > 0;
+        let cost_backend = if evm_costs {
             self.local_simulation
                 .as_ref()
                 .map(|b| b.pin_prices())
@@ -141,7 +143,10 @@ impl Api {
             cache.retain(|_, c| c.expires > now_ms());
             cache
                 .values()
-                .find(|c| c.request_hash == request_hash)
+                .find(|c| {
+                    c.request_hash == request_hash
+                        && crate::state_policy::can_reuse_quote(&c.response)
+                })
                 .map(|c| {
                     (
                         c.view.clone(),
@@ -184,16 +189,15 @@ impl Api {
         let policy = self.config.economic_hash.clone();
         let worker_view = view.clone();
         let req = request.clone();
-        let mut cost_model =
-            (self.config.config.simulation.candidate_cost_max_plans > 0).then(|| {
-                candidate_costs::Model::new(
-                    self,
-                    cost_backend.clone(),
-                    view.clone(),
-                    cancelled.clone(),
-                    deadline,
-                )
-            });
+        let mut cost_model = (solana_costs || evm_costs).then(|| {
+            candidate_costs::Model::new(
+                self,
+                cost_backend.clone(),
+                view.clone(),
+                cancelled.clone(),
+                deadline,
+            )
+        });
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let max_hops = req
@@ -217,12 +221,11 @@ impl Api {
                 max_candidates: routing.max_candidates,
                 max_expansions: routing.max_expansions,
             };
-            let candidates = xone_routing::exact_out::search(
+            let candidates = xone_routing::exact_out::search_with_refinement_cutoff(
                 &worker_view.graph,
                 &worker_view.pools,
-                &req.sell_token,
-                &req.buy_token,
-                &req.buy_amount,
+                (&req.sell_token, &req.buy_token),
+                (&req.buy_amount, &req.max_sell_amount),
                 search_budget,
                 xone_routing::SearchExecution {
                     control: Some(xone_routing::SearchControl {
@@ -231,6 +234,7 @@ impl Api {
                     }),
                     funds: Some(funds),
                 },
+                crate::state_policy::candidate_refinement_cutoff(deadline),
             )?;
             let expires = now_ms()
                 .checked_add(routing.quote_ttl_ms)
@@ -244,20 +248,30 @@ impl Api {
                 slippage_bps: req.slippage_bps,
                 deadline_ms: expires,
             };
+            let refine_until = crate::state_policy::allocation_refinement_cutoff(deadline);
+            let allocation_limits = xone_optimizer::OptimizationLimits {
+                parts: routing.split_parts,
+                max_splits: routing.max_splits,
+                max_evaluations: routing.max_expansions,
+            };
             let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
-                let scored = xone_optimizer::exact_out::optimize_with_costs(
+                model.set_allocation_cutoff(
+                    refine_until,
+                    candidates.candidates.len(),
+                    allocation_limits.max_evaluations,
+                );
+                let scored = xone_optimizer::exact_out::optimize_with_candidate_checks(
                     &worker_view.pools,
                     &candidates.candidates,
                     &req.buy_amount,
                     &req.max_sell_amount,
-                    xone_optimizer::OptimizationLimits {
-                        parts: routing.split_parts,
-                        max_splits: routing.max_splits,
-                        max_evaluations: routing.max_expansions,
-                    },
-                    xone_optimizer::OptimizationExecution {
-                        budget: Some((&cancelled, deadline)),
-                        funds: Some(funds),
+                    allocation_limits,
+                    xone_optimizer::RefinementExecution {
+                        execution: xone_optimizer::OptimizationExecution {
+                            budget: Some((&cancelled, deadline)),
+                            funds: Some(funds),
+                        },
+                        refine_until,
                     },
                     &mut |allocation| {
                         model.exact_out(plan::build(
@@ -277,18 +291,17 @@ impl Api {
                 let ranking = model.finish(&scored.ranking, &selected.plan_hash);
                 (scored.optimization, Some(ranking))
             } else {
-                let optimized = xone_optimizer::exact_out::optimize(
+                let optimized = xone_optimizer::exact_out::optimize_with_refinement_cutoff(
                     &worker_view.pools,
                     &candidates.candidates,
                     &req.buy_amount,
                     &req.max_sell_amount,
-                    xone_optimizer::OptimizationLimits {
-                        parts: routing.split_parts,
-                        max_splits: routing.max_splits,
-                        max_evaluations: routing.max_expansions,
+                    allocation_limits,
+                    xone_optimizer::OptimizationExecution {
+                        budget: Some((&cancelled, deadline)),
+                        funds: Some(funds),
                     },
-                    funds,
-                    Some((&cancelled, deadline)),
+                    refine_until,
                 )?;
                 (optimized, None)
             };
@@ -309,35 +322,47 @@ impl Api {
                     output: &req.buy_amount,
                     selected_input: &commitment.allocation.required_input,
                 },
-                candidates.budget_exhausted.then_some((
+                (candidates.budget_exhausted && !candidates.refinement_deadline_hit).then_some((
                     search_budget,
                     xone_routing::SearchControl {
                         cancel: &cancelled,
                         deadline,
                     },
                 )),
+                objective_bounds::AllocationBounds {
+                    deadline_hit: optimized.refinement_deadline_hit,
+                    attained: optimized.attained_amount_bound.clone(),
+                    off_grid_evaluations: optimized.off_grid_evaluations,
+                    selected_outside_grid: optimized.selected_outside_grid,
+                },
+                allocation_limits,
             )?;
-            let shared_suffix = xone_optimizer::shared_v2::quote_suffix_exact_out(
-                &worker_view.pools,
-                &commitment.allocation,
-                funds,
-            )
-            .map(|candidate| crate::shared_suffix_evidence(&commitment.plan_hash, candidate))
-            .transpose()?;
-            let shared_prefix = xone_optimizer::shared_v2::quote_prefix_exact_out(
-                &worker_view.pools,
-                &commitment.allocation,
-                funds,
-            )
-            .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
-            .transpose()?;
-            let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_out(
-                &worker_view.pools,
-                &commitment.allocation,
-                funds,
-            )
-            .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
-            .transpose()?;
+            let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
+                (None, None, None)
+            } else {
+                let shared_suffix = xone_optimizer::shared_v2::quote_suffix_exact_out(
+                    &worker_view.pools,
+                    &commitment.allocation,
+                    funds,
+                )
+                .map(|candidate| crate::shared_suffix_evidence(&commitment.plan_hash, candidate))
+                .transpose()?;
+                let shared_prefix = xone_optimizer::shared_v2::quote_prefix_exact_out(
+                    &worker_view.pools,
+                    &commitment.allocation,
+                    funds,
+                )
+                .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
+                .transpose()?;
+                let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_out(
+                    &worker_view.pools,
+                    &commitment.allocation,
+                    funds,
+                )
+                .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
+                .transpose()?;
+                (shared_suffix, shared_prefix, shared_dag)
+            };
             Ok((
                 commitment,
                 candidates,
@@ -365,11 +390,10 @@ impl Api {
             .map_err(|_| err("BUDGET_EXHAUSTED"))?
             .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
-        let quote_id = format!(
-            "xo-{}",
-            hash(&json!({"request_hash": request_hash,
-            "plan_hash": plan.plan_hash, "expires": expires}))?
-        );
+        let mut identity =
+            json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
+        candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
+        let quote_id = format!("xo-{}", hash(&identity)?);
         let path_policy = json!({"uniswap-v2-complete": "SIMPLE_PATH_SINGLE_FACTORY",
                     "pancake-v3-bsc-lm-v4": "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING",
                     "pancake-v3-lm-context": "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING",
@@ -414,10 +438,15 @@ impl Api {
                     .map(|p| p.pool_id.clone()).collect::<Vec<_>>(),
                 "excludedPools": candidates.excluded_pools, "source": view.source, "historyIndependent": true,
                 "historyGaps": view.history_gaps,
-                "optimalityClaim": "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ORDERED_GRID",
+                "optimalityClaim": if optimized.off_grid_evaluations > 0 {
+                    "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ALLOCATIONS"
+                } else {
+                    "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ORDERED_GRID"
+                },
                 "pathPolicy": path_policy,
                 "candidateSearch": {
                     "strategy": search_strategy,
+                    "refinementDeadlineHit": candidates.refinement_deadline_hit,
                     "maxHops": request.constraints.as_ref().map_or(self.config.config.routing.max_hops, |c| c.max_hops),
                     "maxCandidates": self.config.config.routing.max_candidates,
                     "maxExpansions": self.config.config.routing.max_expansions,
@@ -426,10 +455,19 @@ impl Api {
                     "probeParts": if self.config.config.routing.max_splits > 1 { self.config.config.routing.split_parts } else { 1 }
                 },
                 "allocationSearch": {"evaluations": optimized.evaluations, "exhaustiveWithinGrid": optimized.grid_exhaustive,
+                    "refinementDeadlineHit": optimized.refinement_deadline_hit,
+                    "strategy": if optimized.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                     "gridParts": self.config.config.routing.split_parts, "maxSplits": self.config.config.routing.max_splits,
                     "eachCandidateAtMostOnce": true},
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
+        if let Some(baseline) = optimized
+            .single_route_baseline
+            .as_ref()
+            .and_then(objective_bounds::exact_out_baseline)
+        {
+            quality["singleRouteBaseline"] = baseline;
+        }
         if let Some(candidate) = shared_suffix {
             quality["sharedSuffix"] = candidate;
         }
@@ -480,7 +518,11 @@ impl Api {
                 plan.allocation.gross_output(),
             )?;
             response["quality"]["costRanking"] = ranking;
-            response["quality"]["optimalityClaim"] = "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID_OR_UNIFORM_RAW_FALLBACK".into();
+            response["quality"]["optimalityClaim"] = if optimized.off_grid_evaluations > 0 {
+                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS_OR_UNIFORM_RAW_FALLBACK"
+            } else {
+                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID_OR_UNIFORM_RAW_FALLBACK"
+            }.into();
         }
         let mut cached = ExactOutCached {
             view: view.clone(),
@@ -519,7 +561,7 @@ impl Api {
                 &self.config,
                 backend,
                 cached.clone().into(),
-                deadline,
+                crate::state_policy::allocation_refinement_cutoff(deadline),
                 &mut cached.response,
             )
             .await?;

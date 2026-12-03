@@ -33,6 +33,7 @@ pub mod pump;
 pub mod pump_amm;
 pub mod slipstream_context;
 mod slipstream_dependencies;
+mod solana_pool_accounts;
 /// Known unavailable pool IDs for candidate selection; the source bank stays complete.
 pub fn unavailable_pool_reasons<'a>(
     pools: impl IntoIterator<Item = &'a Pool>,
@@ -40,6 +41,7 @@ pub fn unavailable_pool_reasons<'a>(
     let pools = pools.into_iter().collect::<Vec<_>>();
     let mut blocked = managed_v2_dependencies::blocked_pools(pools.iter().copied())?;
     blocked.extend(pump::blocked_pools(pools.iter().copied())?);
+    blocked.extend(solana_pool_accounts::blocked_pools(pools.iter().copied()));
     for pool in pools {
         if let Some(m) = pool
             .pump

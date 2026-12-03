@@ -17,6 +17,7 @@ fn path(pool: &Pool, zero: bool, input: Amount) -> PathQuote {
             vec![pool.token1.clone(), pool.token0.clone()]
         },
         edges: vec![Edge {
+            orca_two_hop: false,
             pool_id: pool.pool_id.clone(),
             protocol: pool.protocol.clone(),
             zero_for_one: zero,

@@ -685,6 +685,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
 
     let catalog_file = output.join("catalog.json");
     let catalog = AdmittedCatalog {
+        capture_execution_accounts: false,
         version: 1,
         revision: 1,
         chain_key: chain.key.clone(),

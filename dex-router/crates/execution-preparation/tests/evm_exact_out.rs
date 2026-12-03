@@ -35,6 +35,7 @@ fn fixture(c: &Value, doc: &Value) -> (ExactOutPlan, Vec<Pool>, ExecutorIdentity
                 })
                 .unwrap();
             Edge {
+                orca_two_hop: false,
                 pool_id: p.pool_id.clone(),
                 protocol: p.protocol.clone(),
                 zero_for_one: p.token0 == from,

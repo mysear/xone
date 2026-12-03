@@ -1,15 +1,87 @@
-use super::{evaluate_allocation_context, AllocatedRoute, Allocation, OptimizationExecution};
-use crate::cost_scoring::{CostOptimization, Scorer};
+use super::{
+    evaluate_allocation_context, AllocatedRoute, Allocation, AllocationExecution,
+    OptimizationExecution, RefinementExecution, REFINEMENT_CUTOFF,
+};
+use crate::constant_product_bound::{self, Bound, Objective};
+use crate::cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer};
+use crate::reserve_curve_bound::Quantity;
 use num_bigint::BigUint;
-use num_traits::Zero;
+use num_traits::{One, ToPrimitive, Zero};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
+    time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
-use xone_routing::PathQuote;
+use xone_routing::{Edge, PathQuote};
 
 pub const MAX_SPLITS: usize = 8;
+pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
+
+fn isolated_pool_accounting(pool: &Pool) -> bool {
+    let family = xone_domain::protocols::protocol(&pool.protocol).map(|profile| profile.family);
+    match family {
+        Some("v2" | "v3" | "aero") => pool.multi_asset.is_none(),
+        Some("raydium") => pool.raydium_cpmm.is_some(),
+        Some("rayclmm") => {
+            pool.raydium_clmm.is_some()
+                && xone_domain::raydium_clmm::supports_classic_profile(&pool.protocol)
+        }
+        Some("orca") => {
+            pool.orca_whirlpool
+                .as_ref()
+                .is_some_and(|state| state.token_2022.is_none())
+                && xone_domain::orca::supports_classic_profile(&pool.protocol)
+        }
+        _ => false,
+    }
+}
+
+/// Pool identities and accounting must both be independent across all paths.
+/// Return false for a different token pair so a grid state can compare amounts
+/// without carrying a separate token-pair dimension.
+pub(super) fn independent_paths<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+) -> bool {
+    let by_id: BTreeMap<_, _> = pools
+        .iter()
+        .map(|pool| (pool.pool_id.as_str(), pool))
+        .collect();
+    if by_id.len() != pools.len() {
+        return false;
+    }
+    let mut physical = BTreeSet::new();
+    let mut endpoints = None;
+    for path in paths {
+        let Some(first) = path.first() else {
+            return false;
+        };
+        let Some(pool) = by_id.get(first.pool_id.as_str()) else {
+            return false;
+        };
+        let start = if first.zero_for_one {
+            &pool.token0
+        } else {
+            &pool.token1
+        };
+        let end = &path[path.len() - 1].to;
+        if endpoints.is_some_and(|pair| pair != (start, end)) {
+            return false;
+        }
+        endpoints = Some((start, end));
+        for edge in path {
+            let Some(pool) = by_id.get(edge.pool_id.as_str()) else {
+                return false;
+            };
+            // Vault wallets, base-pool dependencies and manager accounting
+            // have cross-pool effects and require an ordered replay.
+            if !isolated_pool_accounting(pool) || !physical.insert(edge.pool_id.as_str()) {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct OptimizationLimits {
@@ -19,13 +91,78 @@ pub struct OptimizationLimits {
     pub max_evaluations: usize,
 }
 
+impl OptimizationLimits {
+    /// When parts exceed the amount, cumulative floor visits every integer
+    /// atom and repeats some boundaries. One part per atom represents the
+    /// same grid without those zero-width intervals.
+    pub fn distinct_parts(self, amount: &Amount) -> usize {
+        self.parts.min(amount.0.to_usize().unwrap_or(usize::MAX))
+    }
+}
+
+pub(super) fn on_grid<'a>(
+    total: &Amount,
+    parts: usize,
+    amounts: impl IntoIterator<Item = &'a BigUint>,
+) -> bool {
+    let mut after = BigUint::zero();
+    for amount in amounts {
+        after += amount;
+        // Smallest boundary whose cumulative floor could reach this amount.
+        let index = (&after * parts + &total.0 - BigUint::one()) / &total.0;
+        if &total.0 * index / parts != after {
+            return false;
+        }
+    }
+    after == total.0
+}
+
+pub(super) fn off_grid_proposals<'a>(
+    pools: &[Pool],
+    paths: impl Iterator<Item = &'a [Edge]> + Clone,
+    total: &Amount,
+    limits: OptimizationLimits,
+    quantity: Quantity,
+) -> Vec<Vec<(usize, BigUint)>> {
+    if total.0 <= BigUint::from(limits.parts)
+        || !(2..=MAX_SPLITS).contains(&paths.clone().count())
+        || !independent_paths(pools, paths.clone())
+    {
+        return Vec::new();
+    }
+    constant_product_bound::reserve_split_proposals(
+        pools,
+        paths,
+        total,
+        quantity,
+        limits.max_splits,
+    )
+    .into_iter()
+    .filter(|proposal| {
+        !on_grid(
+            total,
+            limits.parts,
+            proposal.iter().map(|(_, amount)| amount),
+        )
+    })
+    .collect()
+}
+
 pub struct OptimizationResult {
     pub allocation: Allocation,
+    /// Best feasible single route by gross output in this evaluated set.
+    pub single_route_baseline: Option<Allocation>,
     pub evaluations: usize,
     pub budget_exhausted: bool,
+    pub refinement_deadline_hit: bool,
     /// Every ordered allocation on the declared integer grid was considered.
     /// This does not establish an optimum between grid points or outside paths.
     pub grid_exhaustive: bool,
+    pub used_independent_grid: bool,
+    /// Proof of the retained-scope gross objective when it ended refinement.
+    pub attained_amount_bound: Option<Bound>,
+    pub off_grid_evaluations: usize,
+    pub selected_outside_grid: bool,
 }
 
 struct Solver<'a, 's, 'e> {
@@ -34,8 +171,9 @@ struct Solver<'a, 's, 'e> {
     input: &'a Amount,
     cost: &'a Amount,
     limits: OptimizationLimits,
-    execution: OptimizationExecution<'a>,
+    execution: AllocationExecution<'a>,
     evaluations: usize,
+    off_grid_evaluations: usize,
     best: Option<Allocation>,
     exhausted: bool,
     scorer: Option<&'s mut Scorer<'e, Allocation>>,
@@ -43,16 +181,15 @@ struct Solver<'a, 's, 'e> {
 
 impl Solver<'_, '_, '_> {
     fn check_time(&self) -> Result<()> {
-        if self.execution.budget.is_some_and(|(cancel, deadline)| {
-            cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline
-        }) {
-            return Err(err("BUDGET_EXHAUSTED"));
-        }
-        Ok(())
+        self.execution.check(self.best.is_some())
     }
 
     fn evaluate(&mut self, proposals: &[(usize, usize)]) -> Result<Option<Allocation>> {
         self.check_time()?;
+        self.replay(proposals)
+    }
+
+    fn replay(&mut self, proposals: &[(usize, usize)]) -> Result<Option<Allocation>> {
         if self.evaluations >= self.limits.max_evaluations {
             self.exhausted = true;
             return Ok(None);
@@ -74,18 +211,32 @@ impl Solver<'_, '_, '_> {
                 amount_out: Amount::zero(),
             });
         }
-        let Ok(allocation) =
-            evaluate_allocation_context(self.pools, &routes, self.cost, self.execution.funds)
-        else {
+        self.evaluate_routes(&routes, used == self.limits.parts)
+    }
+
+    fn evaluate_routes(
+        &mut self,
+        routes: &[AllocatedRoute],
+        complete: bool,
+    ) -> Result<Option<Allocation>> {
+        let Ok(allocation) = evaluate_allocation_context(
+            self.pools,
+            routes,
+            self.cost,
+            self.execution.runtime.funds,
+        ) else {
             return Ok(None);
         };
-        if used == self.limits.parts {
+        if complete {
             if let Some(scorer) = &mut self.scorer {
-                scorer.consider(&allocation)?;
-                self.check_time()?;
+                let eligible = scorer.consider(&allocation)?;
+                self.execution.check_hard_budget()?;
+                if !eligible {
+                    return Ok(None);
+                }
             }
         }
-        if used == self.limits.parts
+        if complete
             && self.best.as_ref().is_none_or(|best| {
                 allocation.net_buy_amount > best.net_buy_amount
                     || (allocation.net_buy_amount == best.net_buy_amount
@@ -97,44 +248,91 @@ impl Solver<'_, '_, '_> {
         Ok(Some(allocation))
     }
 
-    /// Additive route outputs permit subset dynamic programming only when
-    /// every physical pool is exclusive to a route and has isolated state.
-    /// The subset and cumulative boundary retain execution order and rounding.
-    fn independent_grid(&mut self, splits: usize) -> Result<bool> {
-        if self.paths.len() > 8 || self.limits.parts > 32 {
-            return Ok(false);
-        }
-        let pools = self
-            .pools
-            .iter()
-            .map(|p| (p.pool_id.as_str(), p))
-            .collect::<BTreeMap<_, _>>();
-        let mut physical = BTreeSet::new();
-        for path in self.paths {
-            if path.edges.is_empty() {
-                return Ok(false);
+    fn evaluate_off_grid(&mut self, splits: usize) -> Result<()> {
+        self.check_time()?;
+        let candidates = off_grid_proposals(
+            self.pools,
+            self.paths.iter().map(|path| path.edges.as_slice()),
+            self.input,
+            OptimizationLimits {
+                max_splits: splits,
+                ..self.limits
+            },
+            Quantity::Input,
+        );
+        for proposal in candidates {
+            if self.evaluations == self.limits.max_evaluations {
+                break;
             }
-            for edge in &path.edges {
-                let Some(pool) = pools.get(edge.pool_id.as_str()) else {
-                    return Ok(false);
-                };
-                // Vault wallets, base-pool dependencies and manager accounting
-                // have cross-pool effects and must use the sequential solver.
-                if !xone_domain::protocols::protocol(&pool.protocol)
-                    .is_some_and(|p| matches!(p.family, "v2" | "v3" | "aero"))
-                    || pool.multi_asset.is_some()
-                    || !physical.insert(edge.pool_id.as_str())
-                {
-                    return Ok(false);
-                }
+            self.check_time()?;
+            let routes = proposal
+                .into_iter()
+                .map(|(index, input)| {
+                    Ok(AllocatedRoute {
+                        path: self.paths[index].clone(),
+                        amount_in: Amount::checked(input)?,
+                        amount_out: Amount::zero(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.evaluations += 1;
+            self.off_grid_evaluations += 1;
+            self.evaluate_routes(&routes, true)?;
+        }
+        Ok(())
+    }
+
+    fn seed_single_routes(&mut self) -> Result<()> {
+        if self.execution.refinement_until.is_none() {
+            return self.enumerate(&mut Vec::new(), self.limits.parts, 1, &BTreeSet::new());
+        }
+        let mut order = (0..self.paths.len()).collect::<Vec<_>>();
+        order.sort_by(|&left, &right| {
+            let left = &self.paths[left];
+            let right = &self.paths[right];
+            (right.amount_in == *self.input)
+                .cmp(&(left.amount_in == *self.input))
+                .then_with(|| right.amount_out.cmp(&left.amount_out))
+        });
+        for path in order {
+            self.evaluate(&[(path, self.limits.parts)])?;
+            if self.exhausted {
+                break;
             }
         }
+        Ok(())
+    }
+
+    fn supports_independent_grid(&self) -> bool {
+        self.scorer.is_none()
+            && self.paths.len() <= MAX_SPLITS
+            && self.limits.parts <= MAX_INDEPENDENT_GRID_PARTS
+            && independent_paths(
+                self.pools,
+                self.paths.iter().map(|path| path.edges.as_slice()),
+            )
+    }
+
+    /// The subset and cumulative input boundary retain execution order and rounding.
+    fn independent_grid(
+        &mut self,
+        splits: usize,
+        completed: &mut BTreeSet<Vec<(usize, usize)>>,
+    ) -> Result<bool> {
         #[derive(Clone)]
         struct Cell {
             gross: BigUint,
             previous: Option<(usize, usize, usize)>,
         }
         let width = self.limits.parts + 1;
+        let solana = self
+            .pools
+            .first()
+            .is_some_and(|pool| pool.chain_key.starts_with("solana:"));
+        let amount_bits = if solana { 64 } else { 256 };
+        let boundaries: Vec<_> = (0..width)
+            .map(|part| &self.input.0 * part / self.limits.parts)
+            .collect();
         let count = 1usize << self.paths.len();
         let mut cells: Vec<Option<Cell>> = vec![None; count * width];
         cells[0] = Some(Cell {
@@ -143,79 +341,95 @@ impl Solver<'_, '_, '_> {
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
         let mut best_cell: Option<(BigUint, BigUint, usize)> = None;
-        'states: for mask in 0..count {
-            if mask.count_ones() as usize >= splits {
-                continue;
-            }
-            for used in 0..self.limits.parts {
-                let Some(current) = cells[mask * width + used].clone() else {
+        let mut amount_limit_reached = false;
+        let refinement = (|| {
+            'states: for mask in 0..count {
+                if mask.count_ones() as usize >= splits {
                     continue;
-                };
-                self.check_time()?;
-                for index in 0..self.paths.len() {
-                    if mask & (1 << index) != 0 {
+                }
+                for used in 0..self.limits.parts {
+                    let Some(current) = cells[mask * width + used].clone() else {
                         continue;
-                    }
-                    for end in used + 1..=self.limits.parts {
-                        let input = &self.input.0 * end / self.limits.parts
-                            - &self.input.0 * used / self.limits.parts;
-                        if input.is_zero() {
+                    };
+                    self.execution
+                        .check(self.best.is_some() || best_cell.is_some())?;
+                    for index in 0..self.paths.len() {
+                        if mask & (1 << index) != 0 {
                             continue;
                         }
-                        let key = (index, input.clone());
-                        if !quotes.contains_key(&key) {
-                            self.check_time()?;
-                            if self.evaluations.saturating_add(1) >= self.limits.max_evaluations {
-                                self.exhausted = true;
+                        for end in used + 1..=self.limits.parts {
+                            if mask == 0 && end == self.limits.parts {
+                                continue; // Single routes were already replayed.
+                            }
+                            let input = &boundaries[end] - &boundaries[used];
+                            if input.is_zero() {
+                                continue;
+                            }
+                            let key = (index, input.clone());
+                            if !quotes.contains_key(&key) {
+                                self.execution
+                                    .check(self.best.is_some() || best_cell.is_some())?;
+                                if self.evaluations.saturating_add(1) >= self.limits.max_evaluations
+                                {
+                                    self.exhausted = true;
+                                    break 'states;
+                                }
+                                self.evaluations += 1;
+                                let route = AllocatedRoute {
+                                    path: self.paths[index].clone(),
+                                    amount_in: Amount::checked(input)?,
+                                    amount_out: Amount::zero(),
+                                };
+                                let quote = evaluate_allocation_context(
+                                    self.pools,
+                                    &[route],
+                                    self.cost,
+                                    self.execution.runtime.funds,
+                                )
+                                .ok()
+                                .map(|a| a.gross_buy_amount.0);
+                                quotes.insert(key.clone(), quote);
+                            }
+                            let Some(output) = quotes.get(&key).and_then(|q| q.as_ref()) else {
+                                continue;
+                            };
+                            let gross = &current.gross + output;
+                            if gross.bits() > amount_bits {
+                                // A smaller prefix can still fit the amount bound.
+                                // The one-value-per-cell recurrence cannot prune it.
+                                amount_limit_reached = true;
                                 break 'states;
                             }
-                            self.evaluations += 1;
-                            let route = AllocatedRoute {
-                                path: self.paths[index].clone(),
-                                amount_in: Amount::checked(input)?,
-                                amount_out: Amount::zero(),
-                            };
-                            let quote = evaluate_allocation_context(
-                                self.pools,
-                                &[route],
-                                self.cost,
-                                self.execution.funds,
-                            )
-                            .ok()
-                            .map(|a| a.gross_buy_amount.0);
-                            quotes.insert(key.clone(), quote);
-                        }
-                        let Some(output) = quotes.get(&key).and_then(|q| q.as_ref()) else {
-                            continue;
-                        };
-                        let gross = &current.gross + output;
-                        let next_mask = mask | (1 << index);
-                        let position = next_mask * width + end;
-                        if cells[position].as_ref().is_none_or(|c| gross > c.gross) {
-                            cells[position] = Some(Cell {
-                                gross: gross.clone(),
-                                previous: Some((mask, used, index)),
-                            });
-                            if end == self.limits.parts {
-                                let cost = &self.cost.0 * next_mask.count_ones();
-                                let net = if gross > cost {
-                                    &gross - cost
-                                } else {
-                                    BigUint::zero()
-                                };
-                                if best_cell
-                                    .as_ref()
-                                    .is_none_or(|b| (&net, &gross) > (&b.0, &b.1))
-                                {
-                                    best_cell = Some((net, gross, next_mask));
+                            let next_mask = mask | (1 << index);
+                            let position = next_mask * width + end;
+                            if cells[position].as_ref().is_none_or(|c| gross > c.gross) {
+                                cells[position] = Some(Cell {
+                                    gross: gross.clone(),
+                                    previous: Some((mask, used, index)),
+                                });
+                                if end == self.limits.parts {
+                                    let cost = &self.cost.0 * next_mask.count_ones();
+                                    let net = if gross > cost {
+                                        &gross - cost
+                                    } else {
+                                        BigUint::zero()
+                                    };
+                                    if best_cell
+                                        .as_ref()
+                                        .is_none_or(|b| (&net, &gross) > (&b.0, &b.1))
+                                    {
+                                        best_cell = Some((net, gross, next_mask));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        if let Some((_, _, mut mask)) = best_cell {
+            Ok(())
+        })();
+        let refinement_cutoff = self.execution.finish(refinement)?;
+        if let Some((_, expected, mut mask)) = best_cell {
             let mut used = self.limits.parts;
             let mut proposal = Vec::new();
             while let Some((previous_mask, previous_used, path)) =
@@ -226,9 +440,17 @@ impl Solver<'_, '_, '_> {
                 used = previous_used;
             }
             proposal.reverse();
-            self.evaluate(&proposal)?;
+            if !self.replay(&proposal)?.is_some_and(|allocation| {
+                allocation.gross_buy_amount.0 == expected && allocation.sell_amount == *self.input
+            }) {
+                return Err(err("EXACT_IN_GRID_REPLAY_MISMATCH"));
+            }
+            completed.insert(proposal);
         }
-        Ok(true)
+        if refinement_cutoff {
+            return Err(err(REFINEMENT_CUTOFF));
+        }
+        Ok(!amount_limit_reached)
     }
 
     fn enumerate(
@@ -236,6 +458,7 @@ impl Solver<'_, '_, '_> {
         proposals: &mut Vec<(usize, usize)>,
         remaining: usize,
         depth: usize,
+        completed: &BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<()> {
         self.check_time()?;
         for index in 0..self.paths.len() {
@@ -247,7 +470,9 @@ impl Solver<'_, '_, '_> {
             }
             if depth == 1 {
                 proposals.push((index, remaining));
-                self.evaluate(proposals)?;
+                if !completed.contains(proposals) {
+                    self.evaluate(proposals)?;
+                }
                 proposals.pop();
             } else {
                 // Balanced allocations first, then every positive composition.
@@ -256,7 +481,7 @@ impl Solver<'_, '_, '_> {
                 units.sort_by_key(|u| u.abs_diff(target));
                 for amount in units {
                     proposals.push((index, amount));
-                    self.enumerate(proposals, remaining - amount, depth - 1)?;
+                    self.enumerate(proposals, remaining - amount, depth - 1, completed)?;
                     proposals.pop();
                     if self.exhausted {
                         break;
@@ -269,7 +494,11 @@ impl Solver<'_, '_, '_> {
 
     /// Gives larger splits a share of work before exhaustive pairs can consume
     /// the budget. All seed amounts are grid points, with shared state replayed.
-    fn seed_large_splits(&mut self, max_splits: usize) -> Result<()> {
+    fn seed_large_splits(
+        &mut self,
+        max_splits: usize,
+        completed: &mut BTreeSet<Vec<(usize, usize)>>,
+    ) -> Result<()> {
         let seed_budget = self.limits.max_evaluations / 3;
         for splits in 3..=max_splits {
             let quota = seed_budget / (max_splits - 2);
@@ -296,7 +525,12 @@ impl Solver<'_, '_, '_> {
                         }
                         let mut proposal = prefix.clone();
                         proposal.push((index, units));
-                        if let Some(allocation) = self.evaluate(&proposal)? {
+                        if depth + 1 == splits {
+                            if !completed.contains(&proposal) {
+                                self.evaluate(&proposal)?;
+                                completed.insert(proposal);
+                            }
+                        } else if let Some(allocation) = self.evaluate(&proposal)? {
                             next.push((proposal, allocation.net_buy_amount.0));
                         }
                     }
@@ -317,7 +551,7 @@ impl Solver<'_, '_, '_> {
 }
 
 /// Counts complete grid proposals with saturation at the caller's work limit.
-fn proposal_count(paths: usize, parts: usize, splits: usize, cap: usize) -> usize {
+pub(super) fn proposal_count(paths: usize, parts: usize, splits: usize, cap: usize) -> usize {
     let mut total = 0u128;
     let mut permutations = 1u128;
     let mut compositions = 1u128;
@@ -342,7 +576,43 @@ pub fn optimize_with_limits<'a>(
     limits: OptimizationLimits,
     execution: OptimizationExecution<'a>,
 ) -> Result<OptimizationResult> {
-    optimize_inner(pools, paths, input, cost, limits, execution, None)
+    optimize_inner(
+        pools,
+        paths,
+        input,
+        cost,
+        limits,
+        AllocationExecution {
+            runtime: execution,
+            refinement_until: None,
+        },
+        None,
+    )
+}
+
+/// Stop refining at the optional-work cutoff once a complete allocation exists.
+/// The request's deadline and cancellation still apply to the returned value.
+pub fn optimize_with_refinement_cutoff<'a>(
+    pools: &'a [Pool],
+    paths: &'a [PathQuote],
+    input: &'a Amount,
+    cost: &'a Amount,
+    limits: OptimizationLimits,
+    execution: OptimizationExecution<'a>,
+    refine_until: Instant,
+) -> Result<OptimizationResult> {
+    optimize_inner(
+        pools,
+        paths,
+        input,
+        cost,
+        limits,
+        AllocationExecution {
+            runtime: execution,
+            refinement_until: Some(refine_until),
+        },
+        None,
+    )
 }
 
 /// Score every complete allocation in the evaluated ordered grid. The service
@@ -357,6 +627,61 @@ pub fn optimize_with_costs(
     execution: OptimizationExecution<'_>,
     evaluator: &mut dyn FnMut(&Allocation) -> Result<Option<Amount>>,
 ) -> Result<CostOptimization<OptimizationResult>> {
+    optimize_costed(
+        pools,
+        paths,
+        input,
+        limits,
+        AllocationExecution {
+            runtime: execution,
+            refinement_until: None,
+        },
+        &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+    )
+}
+
+pub fn optimize_with_costs_and_refinement(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    evaluator: &mut dyn FnMut(&Allocation) -> Result<Option<Amount>>,
+) -> Result<CostOptimization<OptimizationResult>> {
+    optimize_with_candidate_checks(pools, paths, input, limits, refinement, &mut |allocation| {
+        evaluator(allocation).map(CandidateCost::from)
+    })
+}
+
+pub fn optimize_with_candidate_checks(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    evaluator: &mut CostEvaluator<'_, Allocation>,
+) -> Result<CostOptimization<OptimizationResult>> {
+    optimize_costed(
+        pools,
+        paths,
+        input,
+        limits,
+        AllocationExecution {
+            runtime: refinement.execution,
+            refinement_until: Some(refinement.refine_until),
+        },
+        evaluator,
+    )
+}
+
+fn optimize_costed(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: &Amount,
+    limits: OptimizationLimits,
+    execution: AllocationExecution<'_>,
+    evaluator: &mut CostEvaluator<'_, Allocation>,
+) -> Result<CostOptimization<OptimizationResult>> {
     let mut scorer = Scorer::new(evaluator);
     let mut optimized = optimize_inner(
         pools,
@@ -368,6 +693,12 @@ pub fn optimize_with_costs(
         Some(&mut scorer),
     )?;
     let (allocation, ranking) = scorer.finish(optimized.allocation);
+    optimized.selected_outside_grid = optimized.off_grid_evaluations > 0
+        && !on_grid(
+            input,
+            limits.distinct_parts(input),
+            allocation.routes.iter().map(|route| &route.amount_in.0),
+        );
     optimized.allocation = allocation;
     Ok(CostOptimization {
         optimization: optimized,
@@ -381,11 +712,18 @@ fn optimize_inner<'a>(
     input: &'a Amount,
     cost: &'a Amount,
     limits: OptimizationLimits,
-    execution: OptimizationExecution<'a>,
+    execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, Allocation>>,
 ) -> Result<OptimizationResult> {
     if paths.is_empty() {
         return Err(err("NO_ROUTE"));
+    }
+    if pools
+        .first()
+        .is_some_and(|p| p.chain_key.starts_with("solana:"))
+        && input.0.bits() > 64
+    {
+        return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
     }
     if !(1..=100).contains(&limits.parts)
         || !(1..=MAX_SPLITS).contains(&limits.max_splits)
@@ -396,6 +734,10 @@ fn optimize_inner<'a>(
     {
         return Err(err("INVALID_OPTIMIZER_BUDGET"));
     }
+    let limits = OptimizationLimits {
+        parts: limits.distinct_parts(input),
+        ..limits
+    };
     let mut solver = Solver {
         pools,
         paths,
@@ -404,28 +746,75 @@ fn optimize_inner<'a>(
         limits,
         execution,
         evaluations: 0,
+        off_grid_evaluations: 0,
         best: None,
         exhausted: false,
         scorer,
     };
     let splits = limits.max_splits.min(paths.len()).min(limits.parts);
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
-    solver.enumerate(&mut Vec::new(), limits.parts, 1)?;
-    let independent = splits == 1
-        || (solver.scorer.is_none() && !solver.exhausted && solver.independent_grid(splits)?);
-    if !independent && count > limits.max_evaluations && splits >= 3 && !solver.exhausted {
-        solver.seed_large_splits(splits)?;
-    }
-    for k in 2..=if independent { 1 } else { splits } {
-        solver.enumerate(&mut Vec::new(), limits.parts, k)?;
-        if solver.exhausted {
-            break;
+    let seeded = solver.seed_single_routes();
+    let single_route_baseline = solver.best.clone();
+    let mut used_independent_grid = false;
+    let mut attained_amount_bound = None;
+    let mut completed = BTreeSet::new();
+    let refinement = seeded.and_then(|()| {
+        if splits == 1 || solver.exhausted {
+            return Ok(());
         }
-    }
-    solver.check_time()?;
+        // All single routes already competed. For a large gross-only grid,
+        // a matching off-grid bound also proves no enumerated split can win.
+        if solver.execution.refinement_until.is_some()
+            && solver.scorer.is_none()
+            && solver.cost.0.is_zero()
+            && count > limits.max_evaluations
+        {
+            if let Some(best) = &solver.best {
+                attained_amount_bound = solver.execution.attained_bound(
+                    pools,
+                    paths.iter().map(|path| path.edges.as_slice()),
+                    Objective::ExactIn {
+                        input,
+                        selected_output: &best.gross_buy_amount,
+                    },
+                )?;
+                if attained_amount_bound.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        if solver.execution.refinement_until.is_some() {
+            solver.evaluate_off_grid(splits)?;
+        }
+        if solver.supports_independent_grid() {
+            used_independent_grid = true;
+            if solver.independent_grid(splits, &mut completed)? {
+                return Ok(());
+            }
+            used_independent_grid = false;
+        }
+        if count > limits.max_evaluations && splits >= 3 {
+            solver.seed_large_splits(splits, &mut completed)?;
+        }
+        for k in 2..=splits {
+            solver.enumerate(&mut Vec::new(), limits.parts, k, &completed)?;
+            if solver.exhausted {
+                break;
+            }
+        }
+        Ok(())
+    });
+    let refinement_deadline_hit = solver.execution.finish(refinement)?;
+    solver.exhausted |= refinement_deadline_hit;
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
+        } else if solver
+            .scorer
+            .as_ref()
+            .is_some_and(|s| s.execution_rejected())
+        {
+            "SIMULATION_FAILED"
         } else {
             "NO_EXECUTABLE_ALLOCATION"
         })
@@ -433,10 +822,22 @@ fn optimize_inner<'a>(
     if allocation.sell_amount != *input {
         return Err(err("INPUT_CONSERVATION"));
     }
+    let selected_outside_grid = solver.off_grid_evaluations > 0
+        && !on_grid(
+            input,
+            limits.parts,
+            allocation.routes.iter().map(|route| &route.amount_in.0),
+        );
     Ok(OptimizationResult {
         allocation,
+        single_route_baseline,
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
-        grid_exhaustive: !solver.exhausted,
+        refinement_deadline_hit,
+        grid_exhaustive: !solver.exhausted && attained_amount_bound.is_none(),
+        used_independent_grid,
+        attained_amount_bound,
+        off_grid_evaluations: solver.off_grid_evaluations,
+        selected_outside_grid,
     })
 }

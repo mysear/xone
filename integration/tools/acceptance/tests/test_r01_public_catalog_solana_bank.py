@@ -16,6 +16,117 @@ from r01_public_catalog_solana_rebuild import VerificationError,b58encode
 RECAPTURE = bank.BASE.relative_to(bank.ROOT) / 'solana-rebuild/recapture-2026-11-28'
 
 
+class NativeArchiveWitnessTests(unittest.TestCase):
+    def test_capture_stops_its_parser_and_selects_latest_sealed_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archives = root / 'archives'
+            parser = root / 'owner'
+            parser.write_text(f'#!{sys.executable}\n' +
+                              'import json, pathlib, signal, sys\n'
+                              'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
+                              'root = pathlib.Path(sys.argv[2]).parent\n'
+                              'stage = root / "staged"\n'
+                              'for name, slot in (("z-old", 100), ("a-new", 110)):\n'
+                              '    segment = stage / name\n'
+                              '    segment.mkdir(parents=True)\n'
+                              '    receipt = {"version": 1, "commit": {"bank": {"slot": slot}}}\n'
+                              '    (segment / "OWNER_SEGMENT.json").write_text(json.dumps(receipt))\n'
+                              'stage.rename(root / "archives")\n'
+                              'signal.pause()\n')
+            parser.chmod(0o700)
+            slot, segment, receipt = bank.capture_sealed_archive(parser, root / 'config.json', archives,
+                                                                 root / 'parser.log', 5)
+            self.assertEqual((slot, segment.name, receipt['commit']['bank']['slot']), (110, 'a-new', 110))
+
+    def test_router_replay_binds_the_exact_request_snapshot(self):
+        rows = [{'kind': 'EXACT_IN', 'chainKey': 'solana:localnet'}]
+        proof = {'archive_checksum': 'a' * 64, 'bank_evidence_sha256': 'b' * 64, 'scope_hash': 'c' * 64}
+        block = {'chain_key': 'solana:localnet', 'number_or_slot': 42}
+        report = {'catalog_identity': 'd' * 64, 'bank_evidence': {'selected': {'block': block}}}
+        verified = {'verification': proof, 'owner_replay': report}
+        result = {'scope': 'OFFLINE_ARCHIVED_SOLANA_BANK_AMOUNT_ESTIMATES', 'evidence_only': True,
+                  'confers_readiness': False, 'execution_supported': False, 'block': block,
+                  'catalog_identity': report['catalog_identity'], 'request_sha256': bank.canonical_json_digest(rows),
+                  'estimates': [dict(rows[0], estimateOnly=True)], **proof}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'requests.json'
+            source.write_text(json.dumps(rows))
+
+            def child(command, *_):
+                copied = Path(command[command.index('--requests') + 1])
+                self.assertNotEqual(copied, source)
+                self.assertEqual(json.loads(copied.read_text()), rows)
+                return result
+
+            with patch.object(bank, 'read_replay_json', side_effect=child):
+                args = (Path('router'), Path('router-config.json'), source, verified)
+                self.assertEqual(bank.replay_archived_quotes(*args)['request_sha256'], result['request_sha256'])
+                result['request_sha256'] = '0' * 64
+                with self.assertRaisesRegex(VerificationError, 'historical-router-replay-binding'):
+                    bank.replay_archived_quotes(*args)
+
+    def test_archived_account_bytes_are_bound_to_native_write(self):
+        address = bytes([1]) * 32
+        owner = bytes([2]) * 32
+        signature = bytes([3]) * 64
+        data = b'\x00native\x00'
+        key = b58encode(address)
+        account = {'owner': b58encode(owner), 'lamports': 11, 'executable': False,
+                   'rentEpoch': 12, 'data': [base64.b64encode(data).decode(), 'base64']}
+        preimage = (b'xone/solana/account-v1\0' + struct.pack('>QQ', 8, 90) + address + owner
+                    + struct.pack('>QBBQQQ', 11, 0, 1, 12, 13, len(data)) + data + b'\x01' + signature)
+        row = {'account': account, 'write_bank': {'slot': 8, 'bank_id': 90}, 'write_version': 13,
+               'is_startup': True, 'transaction_signature': b58encode(signature),
+               'account_sha256': bank.digest(preimage)}
+        selected = {'bank': {'slot': 9, 'bank_id': 91}, 'accounts': {key: row}}
+        self.assertEqual(bank.archived_account_map(selected), {key: account})
+        row['write_version'] += 1
+        with self.assertRaisesRegex(VerificationError, 'historical-native-account-fingerprint'):
+            bank.archived_account_map(selected)
+        row['write_version'] -= 1
+        account['data'][0] = base64.b64encode(data + b'X').decode()
+        with self.assertRaisesRegex(VerificationError, 'historical-native-account-fingerprint'):
+            bank.archived_account_map(selected)
+
+    def test_archive_bank_matches_finalized_header_and_ordered_primary_signatures(self):
+        chain, slot = 'solana:localnet', 105
+        genesis, blockhash, parent = (b58encode(bytes([i]) * 32) for i in (1, 2, 3))
+        signatures = [b58encode(bytes([i]) * 64) for i in (4, 5)]
+        checksum, catalog = '1' * 64, '2' * 64
+        selected = {'bank': {'slot': slot}, 'parent_bank': {'slot': slot - 1},
+                    'block': {'chain_key': chain, 'number_or_slot': slot, 'hash': blockhash,
+                              'parent_hash': parent, 'timestamp_ms': 100001},
+                    'scope_hash': '3' * 64, 'pools': [{'pool_id': 'fixture'}], 'accounts': {'fixture': {}},
+                    'transactions': [{'index': i, 'signature': s} for i, s in enumerate(signatures)]}
+        evidence = {'archive_checksum': checksum, 'catalog_identity': catalog, 'genesis_hash': genesis, 'selected': selected}
+        report = {'scope': 'offline-native-wal-segment', 'evidence_only': True, 'checksum': checksum,
+                  'chain': chain, 'catalog_identity': catalog, 'bank_evidence': evidence,
+                  'bank_evidence_sha256': bank.digest(json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode())}
+
+        def record(method, params, result):
+            response = {'id': 1, 'jsonrpc': '2.0', 'result': result}
+            raw = json.dumps(response).encode()
+            return {'method': method, 'params': params, 'http_status': 200, 'response': response,
+                    'raw_response_sha256': bank.digest(raw), 'raw_response_base64': base64.b64encode(raw).decode()}
+
+        genesis_record = record('getGenesisHash', [], genesis)
+        header = {'blockhash': blockhash, 'previousBlockhash': parent, 'parentSlot': slot - 1,
+                  'blockTime': 100, 'signatures': signatures}
+        params = bank.archive_signature_params(slot)
+        def verify(value):
+            return bank.verify_archived_bank_witness(report, checksum, chain, slot, blockhash,
+                                                     genesis_record, record('getBlock', params, value))
+        self.assertEqual(verify(header)['ordered_primary_signatures'], 2)
+        with self.assertRaisesRegex(VerificationError, 'historical-bank-witness-transactions'):
+            verify(dict(header, signatures=list(reversed(signatures))))
+        with self.assertRaisesRegex(VerificationError, 'historical-bank-witness-header'):
+            verify(dict(header, previousBlockhash=blockhash))
+        selected['accounts'].clear()
+        with self.assertRaisesRegex(VerificationError, 'historical-bank-evidence-binding'):
+            verify(header)
+
+
 class RecapturedBankTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture public Solana pool accounts and replay actual SBF in a native local bank.
+"""Capture Solana state and compare quotes with original SBF in a local bank.
 
 The sourcebank is one RPC getMultipleAccounts observation. Its slot and separate
 getBlock response are NOT a historical original-bank proof. Replay deliberately
@@ -13,19 +13,32 @@ import datetime
 from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
+import secrets
+import stat
 import struct
+import subprocess
 import sys
+import tempfile
+import time
+import urllib.parse
 import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode,bind_programdata,token_delta,programdata_pda,inspect_elf
 from r01_public_catalog_solana_rebuild import find_pda as pda
+from r01_public_catalog_solana_rebuild import canonical_json_digest
 
 TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 TOKEN22='TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 MEMO='MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'
+MEMO_CODE='f520eaf096361abbb9639ea4dc3e5388a87b9330e121f476607b87c46ef67954'
+CLMM_TOKEN22_UPGRADE_SLOT=460497271
+CLMM_TOKEN22_LEGACY_CODE='495e9d7680dd555cb126a6a8e5464af5be9b01f02f2cd70634352722d22e3cad'
+CLMM_TOKEN22_UPGRADE_CODE='15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d'
 CLOCK='SysvarC1ock11111111111111111111111111111111'
 WSOL='So11111111111111111111111111111111111111112'
+COMPUTE_BUDGET='ComputeBudget111111111111111111111111111111'
 GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
 READ_METHODS={'getMultipleAccounts','getBlock','getBlocks','getBlockTime','getGenesisHash','minimumLedgerSlot','getFirstAvailableBlock'}
 DEPS=ROOT/'integration/artifacts/local/r01-solana-rebuild/python'
@@ -223,19 +236,38 @@ def program_payload(address,mapping,bank_slot):
 
 
 def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,exact_out=None,catalog=CATALOG):
-    require(type(amount) is int and 0<amount<=1000000000,'controlled-swap-amount')
+    mapping,binding,clock=validate_capture(manifest,catalog=catalog)
+    return run_native_accounts(manifest, mapping, binding, clock, amount=amount,
+                               minimum_amount_out=minimum_amount_out, a_to_b=a_to_b, exact_out=exact_out)
+
+
+def run_native_accounts(manifest, mapping, binding, clock, *, amount, minimum_amount_out, a_to_b,
+                        exact_out, archived=False):
+    max_amount = 2**64 - 1 if archived else 1000000000
+    require(type(amount) is int and 0 < amount <= max_amount, 'controlled-swap-amount')
     require(type(minimum_amount_out) is int and 0<=minimum_amount_out<2**64,'controlled-minimum-output-u64')
     require(exact_out is None or (type(exact_out) is int and 0<exact_out<2**64),'controlled-exact-output-u64')
+    require(not archived or exact_out is not None or minimum_amount_out < 2**64 - 1,
+            'historical-native-negative-control-width')
     is_exact_in = exact_out is None
-    mapping,binding,clock=validate_capture(manifest,catalog=catalog)
     LiteSVM,Pubkey,Keypair,Instruction,AccountMeta,Transaction,Account,Clock=native_imports()
-    svm=LiteSVM().with_mainnet_features();row=manifest['catalog_row'];pid=Pubkey.from_string(row['address']);pool=manifest['pool'];extras=manifest['extras']
+    svm=LiteSVM().with_mainnet_features();row=manifest['catalog_row'];pid=Pubkey.from_string(row['address']);pool=manifest['pool'];extras=manifest['extras'];protocol=row['protocol']
+    if archived:
+        from solders.compute_budget import ComputeBudget
+        compute_budget = ComputeBudget(True)
+        compute_budget.compute_unit_limit = 1_400_000
+        svm = svm.with_compute_budget(compute_budget)
     payload=account_bytes(mapping[row['upgrade']['programdata']])[45:]
     svm.add_program_with_loader(pid,payload,Pubkey.from_string(LOADER))
     loaded=[{'program':str(pid),'payload_sha256':digest(payload),'payload_bytes':len(payload),'loader':LOADER,'upgrade_slot':binding['upgrade_slot']}]
-    # Replace LiteSVM's bundled token/memo code with the captured actual programs.
-    for address in (TOKEN,MEMO):
-        a=mapping[address];code=program_payload(address,mapping,binding['observed_context_slot'])
+    # Replace LiteSVM's bundled implementations with the captured programs.
+    programs = (TOKEN,)
+    if not archived or protocol == 'raydium-clmm':
+        programs += (MEMO,)
+    if archived and protocol == 'raydium-clmm':
+        programs += (TOKEN22,)
+    for address in programs:
+        code=program_payload(address,mapping,binding['observed_context_slot']);a=mapping[address]
         svm.add_program_with_loader(Pubkey.from_string(address),code,Pubkey.from_string(a['owner']))
         loaded.append({'program':address,'payload_sha256':digest(code),'payload_bytes':len(code),'loader':a['owner']})
     for address,a in mapping.items():
@@ -250,23 +282,29 @@ def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,exact_
     vault_in, vault_out = pool['vault_'+side_in], pool['vault_'+side_out]
     tick_direction = -1 if a_to_b else 1
     overrides=[]
-    for address,mint,owner,quantity in [(user_in,mint_in,payer.pubkey(),1000000000),(user_out,mint_out,recipient,7)]:
+    source_funding = amount if archived else 1000000000
+    for address,mint,owner,quantity in [(user_in,mint_in,payer.pubkey(),source_funding),(user_out,mint_out,recipient,7)]:
         raw=bytearray(165);raw[:32]=b58decode(mint);raw[32:64]=bytes(owner);struct.pack_into('<Q',raw,64,quantity);raw[108]=1;rent=svm.minimum_balance_for_rent_exemption(165);lamports=rent
         if mint==WSOL:struct.pack_into('<IQ',raw,109,1,rent);lamports+=quantity
+        require(lamports < 2**64, 'controlled-funding-lamports')
         a=Account(lamports,bytes(raw),Pubkey.from_string(TOKEN),False,0);svm.set_account(address,a)
         overrides.append({'address':str(address),'purpose':'synthetic-local-input-funding' if address==user_in else 'distinct-recipient-token-account','account':json.loads(a.to_json())})
     def meta(key,writable=False,signer=False):return AccountMeta(Pubkey.from_string(str(key)),signer,writable)
-    protocol=row['protocol']
     if protocol=='raydium-cpmm':
         metas=[meta(payer.pubkey(),True,True),meta(extras['authority']),meta(pool['config']),meta(pool['pool'],True),meta(user_in,True),meta(user_out,True),meta(vault_in,True),meta(vault_out,True),meta(TOKEN),meta(TOKEN),meta(mint_in),meta(mint_out),meta(pool['observation'],True)]
         instruction_name = 'swap_base_input' if is_exact_in else 'swap_base_output'
     elif protocol=='raydium-clmm':
-        metas=[meta(payer.pubkey(),True,True),meta(pool['config']),meta(pool['pool'],True),meta(user_in,True),meta(user_out,True),meta(vault_in,True),meta(vault_out,True),meta(pool['observation'],True),meta(TOKEN),meta(TOKEN22),meta(MEMO),meta(mint_in),meta(mint_out),meta(extras['bitmap'],True)]
-        count=60*pool['tick_spacing'];start=pool['tick_current']//count*count;ticks={x['start']:x['address'] for x in extras['tick_arrays']}
-        for n in range(3):
-            address = ticks.get(start + n * count * tick_direction)
-            if address is not None and mapping.get(address) is not None:
-                metas.append(meta(address, True))
+        metas=[meta(payer.pubkey(),True,True),meta(pool['config']),meta(pool['pool'],True),meta(user_in,True),meta(user_out,True),meta(vault_in,True),meta(vault_out,True),meta(pool['observation'],True),meta(TOKEN),meta(TOKEN22),meta(MEMO),meta(mint_in),meta(mint_out)]
+        if extras.get('bitmap'):
+            metas.append(meta(extras['bitmap'], True))
+        if archived:
+            metas.extend(meta(address, True) for address in extras['swap_tick_arrays'])
+        else:
+            count=60*pool['tick_spacing'];start=pool['tick_current']//count*count;ticks={x['start']:x['address'] for x in extras['tick_arrays']}
+            for n in range(3):
+                address = ticks.get(start + n * count * tick_direction)
+                if address is not None and mapping.get(address) is not None:
+                    metas.append(meta(address, True))
         instruction_name='swap_v2'
     else:
         count=88*pool['tick_spacing'];start=pool['tick_current']//count*count;ticks={x['start']:x['address'] for x in extras['tick_arrays']}
@@ -280,6 +318,8 @@ def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,exact_
     tracked_accounts = (user_in, user_out, vault_in, vault_out, pool['pool'])
     before={str(key):get_state(key) for key in tracked_accounts};cases=[]
     thresholds = (2**64 - 1, minimum_amount_out) if is_exact_in else (0, amount)
+    if archived:
+        thresholds = (minimum_amount_out + 1, minimum_amount_out) if is_exact_in else (amount - 1, amount)
     for label, threshold in zip(('negative-slippage', 'success'), thresholds):
         if is_exact_in:
             args = (amount, threshold)
@@ -319,7 +359,9 @@ def run_native(manifest,amount=1000000,*,minimum_amount_out=1,a_to_b=True,exact_
     logs=cases[1]['native_result'].get('logs',[])
     cpi=any(f'Program {TOKEN} invoke [2]' in x for x in logs)
     library=next((DEPS/'solders').glob('*.so'))
-    return {'schema_version':1,'bank_kind':'local-new-native-LiteSVM-bank','historical_original_bank_verified':False,'consensus_bank_hash_verified':False,'binding':binding,'sourcebank_manifest_sha256':digest(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()),'clock':clock,'native_library':reference(library),'runtime_feature_policy':'solders 0.29.0 LiteSVM mainnet_feature_set; not historical feature reconstruction','loaded_programs':loaded,'payer':str(payer.pubkey()),'recipient':str(recipient),'recipient_is_distinct_from_payer':recipient!=payer.pubkey(),'local_overrides':overrides,'local_payer_funding_lamports':10000000000,'cases':cases,'original_token_cpi_observed':cpi,'controlled_net_recipient_verified':bool(successful and cpi),'qualification_scope':'actual deployed SBF and original classic SPL token in a controlled local bank using one public RPC account snapshot'}
+    scope = ('actual deployed SBF and original classic SPL token in a controlled local bank using owner-archived accounts'
+             if archived else 'actual deployed SBF and original classic SPL token in a controlled local bank using one public RPC account snapshot')
+    return {'schema_version':1,'bank_kind':'local-new-native-LiteSVM-bank','historical_original_bank_verified':False,'consensus_bank_hash_verified':False,'binding':binding,'sourcebank_manifest_sha256':digest(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()),'clock':clock,'native_library':reference(library),'runtime_feature_policy':'solders 0.29.0 LiteSVM mainnet_feature_set; not historical feature reconstruction','loaded_programs':loaded,'payer':str(payer.pubkey()),'recipient':str(recipient),'recipient_is_distinct_from_payer':recipient!=payer.pubkey(),'local_overrides':overrides,'local_payer_funding_lamports':10000000000,'cases':cases,'original_token_cpi_observed':cpi,'controlled_net_recipient_verified':bool(successful and cpi),'qualification_scope':scope}
 
 
 def execution_quantities(manifest,execution):
@@ -373,15 +415,656 @@ def verify_saved_execution(manifest,evidence,*,catalog=CATALOG):
     return {'verified':True,'authority':'fresh-offline-native-execution','controlled_net_recipient_verified':True,'historical_original_bank_verified':False,'evidence_sha256':digest(json.dumps(evidence,sort_keys=True,separators=(',',':')).encode())}
 
 
+def archive_signature_params(slot):
+    return [slot, {'encoding': 'json', 'transactionDetails': 'signatures', 'rewards': False,
+                   'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
+
+
+def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis_record, block_record):
+    require(report.get('scope') == 'offline-native-wal-segment' and report.get('evidence_only') is True
+            and report.get('checksum') == checksum and report.get('chain') == chain, 'historical-bank-owner-segment')
+    evidence = report['bank_evidence']
+    require(canonical_json_digest(evidence) == report['bank_evidence_sha256'] and evidence['archive_checksum'] == checksum
+            and evidence['catalog_identity'] == report['catalog_identity'], 'historical-bank-evidence-binding')
+    selected = evidence['selected']
+    ref = selected['block']
+    require((ref['chain_key'], ref['number_or_slot'], ref['hash']) == (chain, slot, blockhash)
+            and selected['bank']['slot'] == slot and selected['pools'] and selected['accounts'], 'historical-bank-scope')
+    for record, method, expected in [(genesis_record, 'getGenesisHash', []),
+                                     (block_record, 'getBlock', archive_signature_params(slot))]:
+        verify_rpc_record(record)
+        require(record['method'] == method and record['params'] == expected and record['http_status'] == 200
+                and record['response'].get('id') == 1 and record['response'].get('jsonrpc') == '2.0'
+                and record['response'].get('error') is None, 'historical-bank-witness-request')
+    require(genesis_record['response']['result'] == evidence['genesis_hash'], 'historical-bank-witness-genesis')
+    witness = block_record['response']['result']
+    require(isinstance(witness, dict) and type(witness.get('blockTime')) is int
+            and witness['blockhash'] == blockhash and witness['previousBlockhash'] == ref['parent_hash']
+            and witness['parentSlot'] == selected['parent_bank']['slot']
+            and witness['blockTime'] == ref['timestamp_ms'] // 1000, 'historical-bank-witness-header')
+    transactions = selected['transactions']
+    signatures = [transaction['signature'] for transaction in transactions]
+    require([transaction['index'] for transaction in transactions] == list(range(len(transactions)))
+            and witness['signatures'] == signatures and len(signatures) == len(set(signatures)), 'historical-bank-witness-transactions')
+    return {'verified': True, 'scope': 'OWNER_ARCHIVED_BANK_WITH_FINALIZED_RPC_TRANSACTION_WITNESS',
+            'bank_evidence_sha256': report['bank_evidence_sha256'], 'archive_checksum': checksum,
+            'chain': chain, 'slot': slot, 'blockhash': blockhash, 'scope_hash': selected['scope_hash'],
+            'pools': len(selected['pools']), 'scoped_accounts': len(selected['accounts']),
+            'ordered_primary_signatures': len(signatures), 'evidence_only': True}
+
+
+def read_replay_json(command, stage, maximum):
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
+        try:
+            completed = subprocess.run(command, stdout=output, stderr=diagnostics, timeout=45, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise VerificationError(f'{stage}-timeout') from error
+        if completed.returncode != 0:
+            diagnostics.seek(0)
+            code = diagnostics.read(128).strip()
+            if code and all(byte in b'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_' for byte in code):
+                raise VerificationError(code.decode('ascii'))
+            raise VerificationError(f'{stage}-failed')
+        output.seek(0)
+        raw = output.read(maximum + 1)
+        require(len(raw) <= maximum, f'{stage}-output-limit')
+    report = json.loads(raw)
+    require(isinstance(report, dict), f'{stage}-output-shape')
+    return report
+
+
+def read_bounded_json(path, maximum, label):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        metadata = os.fstat(source.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= maximum, label + '-file')
+        raw = source.read(maximum + 1)
+    require(len(raw) <= maximum, label + '-size')
+    try:
+        return json.loads(raw)
+    except (UnicodeError, ValueError) as error:
+        raise VerificationError(label + '-json') from error
+
+
+def archived_quote_requests(path):
+    requests = read_bounded_json(path, 256 << 10, 'historical-router-requests')
+    require(isinstance(requests, list) and 1 <= len(requests) <= 16
+            and all(isinstance(row, dict) for row in requests), 'historical-router-request-count')
+    return requests
+
+
+def verify_native_archive(auditor, config, segment, checksum, chain, slot, blockhash, witness_endpoint):
+    command = [str(auditor.resolve()), '--verify-segment', '--config', str(config), '--chain', chain,
+               '--segment', str(segment), '--checksum', checksum, '--bank', str(slot), '--blockhash', blockhash]
+    report = read_replay_json(command, 'historical-bank-auditor', 32 << 20)
+    genesis = rpc_read(witness_endpoint, 'getGenesisHash', [], timeout=15)
+    block = rpc_read(witness_endpoint, 'getBlock', archive_signature_params(slot), timeout=20)
+    proof = verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis, block)
+    witness_fingerprint = digest(witness_endpoint.encode())
+    for record in (genesis, block):
+        record.pop('endpoint')
+        record['endpoint_fingerprint'] = witness_fingerprint
+    return {'verification': proof, 'owner_replay': report, 'rpc_witness': {'genesis': genesis, 'block': block}}
+
+
+def replay_archived_quotes(binary, config, requests, verified, *, route_authority=None):
+    proof = verified['verification']
+    report = verified['owner_replay']
+    selected = report['bank_evidence']['selected']
+    request_rows = archived_quote_requests(requests)
+    request_digest = canonical_json_digest(request_rows)
+    with tempfile.TemporaryDirectory() as directory:
+        owner_file = Path(directory) / 'owner-bank.json'
+        owner_file.write_text(json.dumps(report, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+        request_file = Path(directory) / 'requests.json'
+        request_file.write_text(json.dumps(request_rows, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+        command = [str(binary.resolve()), '--config', str(config), '--bank-report', str(owner_file),
+                   '--archive-sha256', proof['archive_checksum'], '--evidence-sha256', proof['bank_evidence_sha256'],
+                   '--requests', str(request_file)]
+        if route_authority is not None:
+            authority_file = Path(directory) / 'route-authority.json'
+            authority_file.write_text(json.dumps(route_authority), encoding='utf-8')
+            command.extend(['--route-authority', str(authority_file)])
+        result = read_replay_json(command, 'historical-router-replay', 4 << 20)
+    require(result.get('scope') == 'OFFLINE_ARCHIVED_SOLANA_BANK_AMOUNT_ESTIMATES'
+            and result.get('evidence_only') is True and result.get('confers_readiness') is False
+            and result.get('execution_supported') is False and result.get('archive_checksum') == proof['archive_checksum']
+            and result.get('bank_evidence_sha256') == proof['bank_evidence_sha256']
+            and result.get('catalog_identity') == report['catalog_identity']
+            and result.get('block') == selected['block'] and result.get('scope_hash') == proof['scope_hash']
+            and result.get('request_sha256') == request_digest,
+            'historical-router-replay-binding')
+    estimates = result.get('estimates')
+    live_fields = {'snapshotRef', 'quoteViewId', 'graphVersion', 'protocolViewIds', 'quoteId'}
+    require(isinstance(estimates, list) and len(estimates) == len(request_rows)
+            and all(isinstance(estimate, dict) and estimate.get('estimateOnly') is True
+                    and not live_fields.intersection(estimate) and estimate.get('kind') == request.get('kind')
+                    and estimate.get('chainKey') == request.get('chainKey')
+                    for estimate, request in zip(estimates, request_rows)),
+            'historical-router-replay-estimates')
+    return result
+
+
+def archived_account_map(selected):
+    def raw_key(value, width):
+        require(isinstance(value, str) and 0 < len(value) <= (width * 138) // 100 + 1,
+                'historical-native-account-key')
+        raw = b58decode(value)
+        require(len(raw) == width, 'historical-native-account-key')
+        return raw
+
+    def u64_bytes(value):
+        require(type(value) is int and 0 <= value < 2**64, 'historical-native-account-number')
+        return value.to_bytes(8, 'big')
+
+    mapping = {}
+    for address, row in selected['accounts'].items():
+        account = row['account']
+        write = row['write_bank']
+        require(type(write['slot']) is int and write['slot'] <= selected['bank']['slot']
+                and (write['slot'] < selected['bank']['slot'] or write == selected['bank']),
+                'historical-native-account-bank')
+        require(type(account['executable']) is bool and type(row['is_startup']) is bool,
+                'historical-native-account-flags')
+        data = account_bytes(account)
+        signature = row['transaction_signature']
+        fields = (b'xone/solana/account-v1\0', u64_bytes(write['slot']), u64_bytes(write['bank_id']),
+                  raw_key(address, 32), raw_key(account['owner'], 32), u64_bytes(account['lamports']),
+                  bytes((account['executable'], row['is_startup'])), u64_bytes(account['rentEpoch']),
+                  u64_bytes(row['write_version']), u64_bytes(len(data)), data,
+                  b'\0' if signature is None else b'\1' + raw_key(signature, 64))
+        fingerprint = hashlib.sha256()
+        for field in fields:
+            fingerprint.update(field)
+        require(fingerprint.hexdigest() == row['account_sha256'], 'historical-native-account-fingerprint')
+        mapping[address] = account
+    return mapping
+
+
+def archived_pool_state(pool, clock):
+    profiles = (('raydium-cpmm', 'raydium_cpmm'), ('raydium-clmm', 'raydium_clmm'),
+                ('orca-whirlpools', 'orca_whirlpool'))
+    states = [(protocol, pool[key]) for protocol, key in profiles if pool.get(key) is not None]
+    require(len(states) == 1 and pool['token_behavior'] == 'standard', 'historical-native-pool-profile')
+    protocol, state = states[0]
+    require(state['bank_slot'] == clock['slot'] and state['bank_epoch'] == clock['epoch']
+            and state['bank_unix_timestamp'] == clock['unix_timestamp'],
+            'historical-native-pool-clock')
+    return protocol, state
+
+
+def archived_program_image(address, state, mapping, slot):
+    pd = state['programdata']
+    require(pd == programdata_pda(address) and pd in mapping and mapping.get(address, {}).get('owner') == LOADER,
+            'historical-native-programdata-address')
+    payload = program_payload(address, mapping, slot)
+    require(digest(payload) == state['program_code_sha256']
+            and struct.unpack_from('<Q', account_bytes(mapping[pd]), 4)[0] == state['deployed_slot'],
+            'historical-native-program-binding')
+    return payload
+
+
+def archived_clmm_token_image(mapping, slot):
+    payload = program_payload(TOKEN22, mapping, slot)
+    programdata = mapping.get(programdata_pda(TOKEN22))
+    deployment = struct.unpack_from('<Q', account_bytes(programdata), 4)[0] if programdata else None
+    expected_code = CLMM_TOKEN22_UPGRADE_CODE if deployment == CLMM_TOKEN22_UPGRADE_SLOT else CLMM_TOKEN22_LEGACY_CODE
+    require(digest(payload) == expected_code, 'historical-native-clmm-program-binding')
+    return payload
+
+
+def archived_pool_execution(pool, mapping, clock, a_to_b, bank_evidence_sha256):
+    protocol, state = archived_pool_state(pool, clock)
+    require(not state.get('token_2022'), 'historical-native-classic-token-required')
+    address = state['program_id']
+    pd = state['programdata']
+    payload = archived_program_image(address, state, mapping, clock['slot'])
+    require(digest(program_payload(TOKEN, mapping, clock['slot'])) == state['token_program_code_sha256'],
+            'historical-native-program-binding')
+    require(mapping.get(pool['pool_id'], {}).get('owner') == address, 'historical-native-pool-owner')
+    parsed = parse_pool(protocol, pool['pool_id'], mapping[pool['pool_id']])
+    require((parsed['mint_a'], parsed['mint_b'], parsed['vault_a'], parsed['vault_b'])
+            == (pool['token0'], pool['token1'], state['vault0'], state['vault1']), 'historical-native-pool-binding')
+    for token in (pool['token0'], pool['token1']):
+        require(mapping.get(token, {}).get('owner') == TOKEN, 'historical-native-classic-token-required')
+    extras = pool_extra_keys(parsed, address)
+    if protocol == 'raydium-clmm':
+        archived_clmm_token_image(mapping, clock['slot'])
+        require(digest(program_payload(MEMO, mapping, clock['slot'])) == MEMO_CODE, 'historical-native-memo-program-binding')
+        width = parsed['tick_spacing'] * 60
+        center = (parsed['tick_current'] // width) * width
+        arrays = [row for row in state['tick_arrays']
+                  if (row['start_tick_index'] <= center if a_to_b else row['start_tick_index'] >= center)
+                  and any(tick['liquidity_gross'] != '0'
+                          or any(tick.get('limit_orders', {}).get(field, 0) > 0
+                                 for field in ('orders_amount', 'part_filled_orders_remaining'))
+                          for tick in row['ticks'])]
+        arrays.sort(key=lambda row: row['start_tick_index'], reverse=a_to_b)
+        extras['swap_tick_arrays'] = [row['address'] for row in arrays]
+        require(extras['swap_tick_arrays'], 'historical-native-clmm-tick-window')
+        if not state.get('bitmap_extension'):
+            extras.pop('bitmap')
+    required = [parsed[key] for key in ('vault_a', 'vault_b', 'config')]
+    if protocol != 'orca-whirlpools':
+        required.append(parsed['observation'])
+    if protocol == 'raydium-clmm':
+        required.extend(extras['swap_tick_arrays'])
+        if 'bitmap' in extras:
+            required.append(extras['bitmap'])
+    if protocol == 'orca-whirlpools':
+        span = parsed['tick_spacing'] * 88
+        offset = 0 if a_to_b else parsed['tick_spacing']
+        start = ((parsed['tick_current'] + offset) // span) * span
+        direction = -1 if a_to_b else 1
+        ticks = {row['start']: row['address'] for row in extras['tick_arrays']}
+        required.extend(ticks.get(start + index * span * direction) for index in range(3))
+        required.append(extras['observation'])
+    require(all(key in mapping for key in required), 'historical-native-execution-scope-incomplete')
+    binding = {'program': address, 'programdata': pd, 'upgrade_slot': state['deployed_slot'],
+               'observed_context_slot': clock['slot'], 'payload_sha256': digest(payload),
+               'bank_evidence_sha256': bank_evidence_sha256}
+    manifest = {'catalog_row': {'id': f'{protocol}:{pool["pool_id"]}', 'protocol': protocol,
+                                'address': address, 'upgrade': {'programdata': pd}},
+                'pool': parsed, 'extras': extras, 'binding': binding}
+    return manifest, binding
+
+
+def archived_execution_state(verified):
+    selected = verified['owner_replay']['bank_evidence']['selected']
+    mapping = archived_account_map(selected)
+    require(CLOCK in mapping, 'historical-native-clock-missing')
+    clock = decode_clock(account_bytes(mapping[CLOCK]))
+    require(clock['slot'] == selected['bank']['slot'], 'historical-native-clock-slot')
+    pools = {pool['pool_id']: pool for pool in selected['pools']}
+    return mapping, clock, pools
+
+
+def replay_archived_native_quotes(verified):
+    quotes = verified['router_offline_quotes']
+    evidence_sha = verified['verification']['bank_evidence_sha256']
+    mapping, clock, pools = archived_execution_state(verified)
+    results = []
+    for estimate in quotes['estimates']:
+        kind = estimate['kind']
+        require(kind in ('EXACT_IN', 'EXACT_OUT') and len(estimate['routes']) == 1,
+                'historical-native-single-swap-required')
+        route = estimate['routes'][0]
+        path = route['path'] if kind == 'EXACT_IN' else route
+        require(len(path['edges']) == 1 and len(path['tokens']) == 2, 'historical-native-single-swap-required')
+        edge = path['edges'][0]
+        pool = pools.get(edge['pool_id'])
+        a_to_b = edge['zero_for_one']
+        require(pool is not None and type(a_to_b) is bool and edge['protocol'] == pool['protocol'],
+                'historical-native-quote-pool')
+        expected_tokens = [pool['token0'], pool['token1']]
+        if not a_to_b:
+            expected_tokens.reverse()
+        require(path['tokens'] == expected_tokens and edge['to'] == expected_tokens[1],
+                'historical-native-quote-direction')
+        if kind == 'EXACT_IN':
+            amount = int(estimate['consumedIn'])
+            target = None
+            require(estimate['consumedIn'] == estimate['sellAmount'] == route['amount_in'] == path['amount_in']
+                    and estimate['refund'] == '0', 'historical-native-exact-in-consumption')
+        else:
+            amount = int(estimate['requiredSellAmount'])
+            target = int(estimate['buyAmount'])
+            require(estimate['requiredSellAmount'] == route['amount_in'] and estimate['minBuyAmount'] == estimate['buyAmount'],
+                    'historical-native-exact-out-consumption')
+        gross = int(estimate['grossBuyAmount'])
+        require(gross == int(path['amount_out']), 'historical-native-quote-output')
+        manifest, binding = archived_pool_execution(pool, mapping, clock, a_to_b, evidence_sha)
+        execution = run_native_accounts(manifest, mapping, binding, clock, amount=amount,
+                                        minimum_amount_out=gross, a_to_b=a_to_b, exact_out=target, archived=True)
+        swap = execution['cases'][1]
+        require(execution['controlled_net_recipient_verified'] and swap['net_recipient_raw_delta'] == gross
+                and (target is None or swap['required_input_raw'] == amount), 'historical-native-quote-amount-mismatch')
+        results.append({'estimate_sha256': canonical_json_digest(estimate), 'pool_id': pool['pool_id'],
+                        'kind': kind, 'input': str(amount), 'recipient_token_delta': str(gross), 'execution': execution})
+    return {'scope': 'OWNER_ARCHIVED_ACCOUNT_SBF_SINGLE_SWAP_COMPARISON', 'evidence_only': True,
+            'archive_checksum': quotes['archive_checksum'], 'bank_evidence_sha256': evidence_sha,
+            'request_sha256': quotes['request_sha256'], 'cases': results}
+
+
+def route_authority():
+    _, Pubkey, Keypair, *_ = native_imports()
+    payer = Keypair.from_seed(hashlib.sha256(b'XONE-archived-route-local-payer').digest())
+    recipient = Pubkey.from_bytes(hashlib.sha256(b'XONE-archived-route-local-recipient').digest())
+    return payer, str(recipient)
+
+
+def route_programs(recipe, pools, mapping, clock):
+    slot = clock['slot']
+    token = program_payload(TOKEN, mapping, slot)
+    programs = {TOKEN: token}
+    swap_programs = set()
+    for pool_id in recipe['poolIds']:
+        require(pool_id in pools, 'historical-native-route-pool')
+        protocol, state = archived_pool_state(pools[pool_id], clock)
+        program = state['program_id']
+        programs[program] = archived_program_image(program, state, mapping, slot)
+        swap_programs.add(program)
+        require(digest(token) == state['token_program_code_sha256'], 'historical-native-program-binding')
+        if protocol == 'raydium-clmm':
+            programs[TOKEN22] = archived_clmm_token_image(mapping, slot)
+        if state.get('token_2022'):
+            programs[TOKEN22] = archived_program_image(TOKEN22, state['token_2022'], mapping, slot)
+    instruction_programs = {instruction['programId'] for instruction in recipe['instructions']}
+    require(swap_programs and instruction_programs - {COMPUTE_BUDGET} == swap_programs,
+            'historical-native-route-program')
+    if any(meta['pubkey'] == MEMO for instruction in recipe['instructions'] for meta in instruction['accounts']):
+        memo = program_payload(MEMO, mapping, slot)
+        require(digest(memo) == MEMO_CODE, 'historical-native-memo-program-binding')
+        programs[MEMO] = memo
+    return programs
+
+
+def route_token_balance(account):
+    require(account is not None and not account.executable, 'historical-native-route-token-account')
+    program, data = str(account.owner), bytes(account.data)
+    require(len(data) >= 165 and data[108] == 1, 'historical-native-route-token-layout')
+    withheld = 0
+    if program == TOKEN:
+        require(len(data) == 165, 'historical-native-route-token-layout')
+    else:
+        require(program == TOKEN22 and len(data) in (178, 182) and data[165] == 2,
+                'historical-native-route-token-layout')
+        cursor, extensions = 166, set()
+        while cursor < len(data):
+            kind, size = struct.unpack_from('<HH', data, cursor)
+            cursor += 4
+            require((kind, size) in ((2, 8), (7, 0)) and kind not in extensions and cursor + size <= len(data),
+                    'historical-native-route-token-layout')
+            extensions.add(kind)
+            if kind == 2:
+                withheld = struct.unpack_from('<Q', data, cursor)[0]
+            cursor += size
+        require(2 in extensions, 'historical-native-route-token-layout')
+    identity = (program, b58encode(data[:32]), b58encode(data[32:64]))
+    return identity, struct.unpack_from('<Q', data, 64)[0], withheld
+
+
+def run_archived_route(recipe, block, mapping, clock, pools, payer, recipient):
+    LiteSVM, Pubkey, _, _, _, Transaction, Account, Clock = native_imports()
+    from solders.compute_budget import ComputeBudget
+
+    programs = route_programs(recipe, pools, mapping, clock)
+    compute_budget = ComputeBudget(True)
+    compute_budget.compute_unit_limit = 1_400_000
+    svm = (LiteSVM().with_mainnet_features().with_compute_budget(compute_budget)
+           .with_blockhash_check(False).with_sigverify(True))
+    for program, payload in programs.items():
+        svm.add_program_with_loader(Pubkey.from_string(program), payload, Pubkey.from_string(mapping[program]['owner']))
+    for key, account in mapping.items():
+        svm.set_account(Pubkey.from_string(key), Account(account['lamports'], account_bytes(account),
+                        Pubkey.from_string(account['owner']), account['executable'], account['rentEpoch']))
+    svm.set_clock(Clock(**clock))
+    payer_key = str(payer.pubkey())
+    wallet_specs = recipe['walletAccounts']
+    vault_deltas = recipe['vaultDeltas']
+    require(not ({payer_key, recipient} | set(wallet_specs)).intersection(mapping)
+            and {recipe['sourceTokenAccount'], recipe['destinationTokenAccount']} <= wallet_specs.keys()
+            and vault_deltas.keys() <= mapping.keys(), 'historical-native-route-account-binding')
+    svm.airdrop(payer.pubkey(), 10_000_000_000)
+    for key, spec in wallet_specs.items():
+        program, mint, owner, initial = spec['tokenProgram'], spec['mint'], spec['owner'], int(spec['initial'])
+        require(owner in (payer_key, recipient) and mapping.get(mint, {}).get('owner') == program
+                and program in (TOKEN, TOKEN22) and program in programs, 'historical-native-route-wallet-binding')
+        data = bytearray(165)
+        data[:32] = b58decode(mint)
+        data[32:64] = b58decode(owner)
+        struct.pack_into('<Q', data, 64, initial)
+        data[108] = 1
+        if program == TOKEN22:
+            data.extend(struct.pack('<BHHQHH', 2, 2, 8, 0, 7, 0))
+        rent = svm.minimum_balance_for_rent_exemption(len(data))
+        lamports = rent
+        if mint == WSOL:
+            require(program == TOKEN, 'historical-native-route-wsol-program')
+            struct.pack_into('<IQ', data, 109, 1, rent)
+            lamports += initial
+        require(lamports < 2**64, 'historical-native-route-wallet-lamports')
+        svm.set_account(Pubkey.from_string(key), Account(lamports, bytes(data), Pubkey.from_string(program), False, 0))
+
+    tracked = sorted(set(wallet_specs) | set(vault_deltas))
+    before = {key: route_token_balance(svm.get_account(Pubkey.from_string(key))) for key in tracked}
+    wire = base64.b64decode(recipe['unsignedTransaction'], validate=True)
+    require(len(wire) <= 1232 and wire[:65] == b'\x01' + bytes(64), 'historical-native-route-wire')
+    transaction = Transaction.from_bytes(wire)
+    message = transaction.message
+    keys = [str(key) for key in message.account_keys]
+    require(keys[0] == payer_key and message.header.num_required_signatures == 1
+            and str(message.recent_blockhash) == block['hash']
+            and len(message.instructions) == len(recipe['instructions']), 'historical-native-route-message')
+    for actual, expected in zip(message.instructions, recipe['instructions']):
+        require(keys[actual.program_id_index] == expected['programId']
+                and [keys[index] for index in actual.accounts] == [meta['pubkey'] for meta in expected['accounts']]
+                and bytes(actual.data) == base64.b64decode(expected['dataBase64'], validate=True),
+                'historical-native-route-instruction')
+    transaction.sign([payer], message.recent_blockhash)
+    native = json.loads(svm.send_transaction(transaction).to_json())
+    require('err' not in native, f'historical-native-route-failed:{native.get("err")}')
+    after = {key: route_token_balance(svm.get_account(Pubkey.from_string(key))) for key in tracked}
+    for key, spec in wallet_specs.items():
+        identity, quantity, withheld = after[key]
+        require(identity == before[key][0] == (spec['tokenProgram'], spec['mint'], spec['owner'])
+                and before[key][1:] == (int(spec['initial']), 0) and quantity == int(spec['finalAmount'])
+                and withheld == int(recipe['walletWithheld'].get(key, '0')), 'historical-native-route-wallet-amount')
+    for key, expected in vault_deltas.items():
+        identity, amount, withheld = after[key]
+        require(identity == before[key][0] and amount - before[key][1] == int(expected['balance'])
+                and withheld - before[key][2] == int(expected['withheld']), 'historical-native-route-vault-amount')
+    source, destination = recipe['sourceTokenAccount'], recipe['destinationTokenAccount']
+    sell_amount, buy_amount = before[source][1] - after[source][1], after[destination][1] - before[destination][1]
+    require(sell_amount == int(recipe['inputAmount']) and buy_amount == int(recipe['outputAmount']),
+            'historical-native-route-amount')
+    return {'synthetic_local_funding': True, 'historical_original_bank_verified': False,
+            'input': str(sell_amount), 'recipient_token_delta': str(buy_amount),
+            'wallet_accounts': {key: {'before': str(before[key][1]), 'after': str(after[key][1]),
+                                      'withheld': str(after[key][2])} for key in wallet_specs},
+            'vault_deltas': {key: {'balance': str(after[key][1] - before[key][1]),
+                                   'withheld': str(after[key][2] - before[key][2])} for key in vault_deltas},
+            'transaction_sha256': digest(bytes(transaction)),
+            'runtime_feature_policy': 'pinned LiteSVM mainnet feature set', 'native_result': native,
+            'loaded_programs': {key: digest(payload) for key, payload in programs.items()}}
+
+
+def replay_archived_routes(verified, payer, recipient):
+    quotes = verified['router_offline_quotes']
+    rows = quotes.get('offline_route_replays')
+    estimates = quotes['estimates']
+    require(isinstance(rows, list) and len(rows) == len(estimates), 'historical-native-route-count')
+    mapping, clock, pools = archived_execution_state(verified)
+    cases = []
+    for estimate, row in zip(estimates, rows):
+        expected_input = estimate['consumedIn'] if estimate['kind'] == 'EXACT_IN' else estimate['requiredSellAmount']
+        recipe = row['recipe']
+        require(row['estimate_sha256'] == canonical_json_digest(estimate) and recipe['evidenceOnly'] is True
+                and recipe['inputAmount'] == expected_input and recipe['outputAmount'] == estimate['grossBuyAmount'],
+                'historical-native-route-estimate-binding')
+        result = run_archived_route(recipe, quotes['block'], mapping, clock, pools, payer, recipient)
+        cases.append({'estimate_sha256': row['estimate_sha256'], 'recipe_sha256': canonical_json_digest(recipe),
+                      'kind': estimate['kind'], 'execution': result})
+    return {'scope': 'OWNER_ARCHIVED_ACCOUNT_SBF_ATOMIC_ROUTE_COMPARISON', 'evidence_only': True,
+            'archive_checksum': quotes['archive_checksum'], 'bank_evidence_sha256': quotes['bank_evidence_sha256'],
+            'request_sha256': quotes['request_sha256'], 'cases': cases}
+
+
+def attach_quote_replays(result, binary, config, requests, *, native_route=False, native_single_pool=False):
+    if native_route:
+        payer, recipient = route_authority()
+        result['router_offline_quotes'] = replay_archived_quotes(
+            binary, config, requests, result, route_authority={'payer': str(payer.pubkey()), 'recipient': recipient})
+        result['native_route'] = replay_archived_routes(result, payer, recipient)
+    else:
+        result['router_offline_quotes'] = replay_archived_quotes(binary, config, requests, result)
+        if native_single_pool:
+            result['native_single_pool'] = replay_archived_native_quotes(result)
+
+
+def capture_owner_config(source_file, directory):
+    from configuration import config_for, save_config
+
+    source_file = source_file.resolve(strict=True)
+    source = read_bounded_json(source_file, 64 << 10, 'native-capture-source')
+    require(isinstance(source, dict) and all(isinstance(source.get(field), str) and source[field]
+            for field in ('catalog_file', 'manifest_directory', 'endpoint', 'source_id')), 'native-capture-source-shape')
+    for field in ('catalog_file', 'manifest_directory', 'token_file'):
+        if source.get(field) is not None:
+            source[field] = str((source_file.parent / source[field]).resolve(strict=True))
+    require(Path(source['manifest_directory']).is_dir(), 'native-capture-manifest-directory')
+    catalog = read_bounded_json(source['catalog_file'], 32 << 20, 'native-capture-catalog')
+    require(isinstance(catalog, dict) and catalog.get('version') == 1
+            and catalog.get('capture_execution_accounts') is True
+            and isinstance(catalog.get('chain_key'), str)
+            and isinstance(catalog.get('genesis_hash'), str)
+            and isinstance(catalog.get('pools'), list) and catalog['pools'], 'native-capture-execution-catalog')
+    chain = catalog['chain_key']
+    require(chain.startswith('solana:') and chain[len('solana:'):]
+            and all(char.isascii() and (char.isalnum() or char in '-_') for char in chain[len('solana:'):]),
+            'native-capture-chain')
+    pinned_catalog = directory / 'catalog.json'
+    pinned_catalog.write_text(json.dumps(catalog, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    source['catalog_file'] = str(pinned_catalog)
+    config = config_for('chain-parser-rust', directory, secrets.token_urlsafe(32), 0)
+    config['history']['enabled'] = False
+    config['startup']['max_baseline_age_ms'] = 120_000
+    config['chains'] = [{'key': chain, 'owner_service': 'chain-parser-rust', 'assignment_version': 1,
+                         'genesis_hash': catalog['genesis_hash'], 'rpc_urls': [], 'pools': catalog['pools'],
+                         'confirmation_tag': 'finalized', 'auto_reorg_window': 128}]
+    config['yellowstone'] = {chain: source}
+    archives = directory / 'state' / 'yellowstone' / (chain.replace(':', '-') + '.archives')
+    return save_config(directory, config), archives, source, catalog
+
+
+def sealed_archive_paths(root):
+    if not root.is_dir():
+        return []
+    return [path for path in root.iterdir()
+            if not path.is_symlink() and path.is_dir() and (path / 'OWNER_SEGMENT.json').is_file()]
+
+
+def capture_sealed_archive(parser, config, archives, log, timeout):
+    deadline = time.monotonic() + timeout
+    with log.open('xb') as output:
+        child = subprocess.Popen([str(parser.resolve()), '--config', str(config)],
+                                 stdout=output, stderr=subprocess.STDOUT)
+        try:
+            while not sealed_archive_paths(archives):
+                require(child.poll() is None, 'native-capture-parser-exited')
+                require(time.monotonic() < deadline, 'native-capture-seal-timeout')
+                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        require(child.returncode == 0, 'native-capture-parser-shutdown')
+    candidates = []
+    for segment in sealed_archive_paths(archives):
+        receipt = read_bounded_json(segment / 'OWNER_SEGMENT.json', 4 << 20, 'native-capture-receipt')
+        commit = receipt['commit']
+        slot = commit['bank']['slot']
+        require(receipt.get('version') == 1 and type(slot) is int and slot >= 0,
+                'native-capture-receipt-shape')
+        candidates.append((slot, segment, receipt))
+    require(candidates, 'native-capture-segment-disappeared')
+    return max(candidates, key=lambda row: row[0])
+
+
+def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
+                           requests, directory, timeout):
+    require(1 <= timeout <= 3600, 'native-capture-timeout-range')
+    for executable in (parser, auditor, binary):
+        require(executable.is_file() and os.access(executable, os.X_OK), 'native-capture-binary')
+    require(router_config.is_file(), 'native-capture-router-config')
+    request_rows = archived_quote_requests(requests)
+    native_imports()
+    directory = directory.resolve()
+    directory.mkdir(mode=0o700)
+    config, archives, source, catalog = capture_owner_config(source_file, directory)
+    def authority(url):
+        parsed = urllib.parse.urlsplit(url)
+        require(parsed.scheme in ('https', 'http') and parsed.hostname, 'native-capture-witness-address')
+        return (parsed.hostname.rstrip('.').lower(), parsed.port or (443 if parsed.scheme == 'https' else 80))
+
+    require(authority(witness_endpoint) != authority(source['endpoint']), 'native-capture-witness-address')
+    chain = catalog['chain_key']
+    require(all(row.get('chainKey') == chain for row in request_rows), 'native-capture-request-chain')
+    request_file = directory / 'requests.json'
+    request_file.write_text(json.dumps(request_rows, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    started = time.monotonic()
+    slot, segment, receipt = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout)
+    commit = receipt['commit']
+    require(commit['chain'] == chain and commit['source_id'] == source['source_id'], 'native-capture-owner-identity')
+    capture = {'segment': str(segment.relative_to(directory)), 'chain': chain, 'slot': slot,
+               'blockhash': commit['blockhash'], 'archive_checksum': receipt['checksum'],
+               'source_fingerprint': digest(source['endpoint'].encode()),
+               'request_sha256': canonical_json_digest(request_rows),
+               'duration_ms': round((time.monotonic() - started) * 1000)}
+    # Keep the seal pin even if an RPC witness or the native transaction fails.
+    (directory / 'capture.json').write_text(json.dumps(capture, indent=2) + '\n', encoding='utf-8')
+    result = verify_native_archive(auditor, config, segment, receipt['checksum'], chain,
+                                   slot, commit['blockhash'], witness_endpoint)
+    attach_quote_replays(result, binary, router_config, request_file, native_route=True)
+    require(result['router_offline_quotes']['request_sha256'] == capture['request_sha256'],
+            'native-capture-request-binding')
+    result['capture'] = capture
+    staging = directory / 'evidence.tmp'
+    staging.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    staging.replace(directory / 'evidence.json')
+    return result['verification']
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='command',required=True)
     cap=subs.add_parser('capture');cap.add_argument('--protocol',required=True,choices=['raydium-cpmm','raydium-clmm','orca-whirlpools']);cap.add_argument('--pool',required=True);cap.add_argument('--output',type=Path,required=True);cap.add_argument('--endpoint',default='https://api.mainnet-beta.solana.com')
     run=subs.add_parser('run');run.add_argument('--sourcebank',type=Path,required=True);run.add_argument('--output',type=Path,required=True);run.add_argument('--amount',type=int,default=1000000)
     verify=subs.add_parser('verify');verify.add_argument('--sourcebank',type=Path,required=True);verify.add_argument('--evidence',type=Path,required=True)
+    archive = subs.add_parser('verify-native-archive')
+    for flag in ('auditor', 'config', 'segment', 'output'):
+        archive.add_argument(f'--{flag}', type=Path, required=True)
+    for flag in ('checksum', 'chain', 'blockhash', 'witness-endpoint'):
+        archive.add_argument(f'--{flag}', required=True)
+    archive.add_argument('--slot', type=int, required=True)
+    for flag in ('router-replay', 'router-config', 'quote-requests'):
+        archive.add_argument(f'--{flag}', type=Path)
+    native = archive.add_mutually_exclusive_group()
+    native.add_argument('--native-single-pool', action='store_true',
+                        help='compare each single-swap estimate to original SBF with a slippage negative control')
+    native.add_argument('--native-route', action='store_true',
+                        help='compare each ordered allocation to original SBF in one local atomic transaction')
+    window = subs.add_parser('capture-native-archive',
+                             help='capture a fresh owner-sealed segment and run the RPC and native route checks')
+    for flag in ('parser', 'auditor', 'source', 'router-replay', 'router-config', 'quote-requests', 'output'):
+        window.add_argument(f'--{flag}', type=Path, required=True)
+    window.add_argument('--witness-endpoint', required=True)
+    window.add_argument('--timeout', type=int, default=180, help='seconds to wait for a sealed segment')
     for command in (cap, run, verify):
         command.add_argument('--catalog', type=Path, default=CATALOG,
                              help='trusted catalog with the pinned deployment identity')
     args=parser.parse_args()
+    if args.command == 'capture-native-archive':
+        result = capture_native_archive(args.parser, args.auditor, args.source, args.witness_endpoint,
+                                        args.router_replay, args.router_config, args.quote_requests,
+                                        args.output, args.timeout)
+        print(json.dumps(result, indent=2))
+        return
+    if args.command == 'verify-native-archive':
+        replay_args = (args.router_replay, args.router_config, args.quote_requests)
+        if (any(replay_args) or args.native_single_pool or args.native_route) and not all(replay_args):
+            archive.error('--router-replay, --router-config and --quote-requests must be supplied together')
+        result = verify_native_archive(args.auditor, args.config, args.segment, args.checksum, args.chain,
+                                       args.slot, args.blockhash, args.witness_endpoint)
+        if all(replay_args):
+            attach_quote_replays(result, *replay_args, native_route=args.native_route,
+                                 native_single_pool=args.native_single_pool)
+        args.output.write_text(json.dumps(result, indent=2) + '\n')
+        print(json.dumps(result['verification'], indent=2))
+        return
     if args.command=='verify':print(json.dumps(verify_saved_execution(json.loads(args.sourcebank.read_text()),json.loads(args.evidence.read_text()),catalog=args.catalog),indent=2));return
     if args.command=='capture':result=capture(args.protocol,args.pool,args.output,args.endpoint,catalog=args.catalog);print(json.dumps({'sourcebank':str(args.output/'sourcebank.json'),'binding':result['binding']},indent=2))
     else:

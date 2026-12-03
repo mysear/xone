@@ -76,10 +76,12 @@ func NativeSlipstreamFactPool(pool Pool) bool {
 		pool.Protocol == SlipstreamContextProtocol && pool.SlipstreamContext != nil && pool.SlipstreamContext.Core != nil)
 }
 
+const ArbitrumSushiV2Factory = "0xc35dadb65012ec5796536bd9864ed8773abc74c4"
+const ArbitrumSushiV2PairSHA256 = "fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"
+
 func NativeArbitrumSushiIdentity(chain, protocol, factory, code string) bool {
 	return chain == "evm:42161" && protocol == "sushiswap-v2" &&
-		factory == "0xc35dadb65012ec5796536bd9864ed8773abc74c4" &&
-		code == "fb1fb4a7cf5d2213b95749762d7ab5268880008d5d0bcf1583df2aae021ceed0"
+		factory == ArbitrumSushiV2Factory && code == ArbitrumSushiV2PairSHA256
 }
 
 func NativeArbitrumSushiFactPool(pool Pool) bool {

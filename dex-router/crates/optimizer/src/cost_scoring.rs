@@ -1,8 +1,8 @@
 //! Whole-allocation costs supplied by the service's execution/cost model.
 //! The callback must bind its cost and atomic token unit to this allocation,
 //! source and request. This module does not authenticate a price or a bank.
-//! `None` marks incomplete coverage and disables cost ranking for the entire
-//! evaluated set. Callback errors abort; they are never treated as zero costs.
+//! Unknown costs disable cost ranking for the eligible set. A candidate
+//! rejected by bound execution is excluded even from the raw fallback.
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigInt;
 use serde::Serialize;
@@ -17,10 +17,20 @@ pub struct CostRanking {
     pub evaluated_candidates: usize,
     pub priced_candidates: usize,
     pub unavailable_candidates: usize,
+    pub execution_rejected_candidates: usize,
     pub cost_adjustment_applied: bool,
     /// Signed, full-width comparison value; negative output is never clamped.
     pub signed_objective_token_units: Option<String>,
     pub selected_cost_token_units: Option<Amount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_single_route: Option<SingleRouteCost>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SingleRouteCost {
+    pub signed_objective_token_units: String,
+    pub cost_token_units: Amount,
+    pub pools: Vec<String>,
 }
 
 /// Swap amounts retain their ordinary allocation semantics. Only `ranking`
@@ -28,6 +38,20 @@ pub struct CostRanking {
 pub struct CostOptimization<T> {
     pub optimization: T,
     pub ranking: CostRanking,
+}
+
+/// Assessment of a complete allocation on the quote's execution scope.
+#[derive(Clone)]
+pub enum CandidateCost {
+    Priced(Amount),
+    Unavailable,
+    ExecutionRejected,
+}
+
+impl From<Option<Amount>> for CandidateCost {
+    fn from(value: Option<Amount>) -> Self {
+        value.map_or(Self::Unavailable, Self::Priced)
+    }
 }
 
 /// Score a settled amount against the fee valued in that same token's atoms.
@@ -47,6 +71,7 @@ pub(crate) trait Candidate: Clone {
     fn objective(&self, cost: &Amount) -> BigInt;
     fn compare_score(a: &BigInt, b: &BigInt) -> Ordering;
     fn compare_raw(&self, other: &Self) -> Ordering;
+    fn single_route(&self) -> Option<&[xone_routing::Edge]>;
 }
 impl Candidate for Allocation {
     const OBJECTIVE: &'static str = "MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST";
@@ -59,6 +84,12 @@ impl Candidate for Allocation {
     }
     fn compare_raw(&self, other: &Self) -> Ordering {
         self.gross_buy_amount.cmp(&other.gross_buy_amount)
+    }
+    fn single_route(&self) -> Option<&[xone_routing::Edge]> {
+        match self.routes.as_slice() {
+            [route] => Some(&route.path.edges),
+            _ => None,
+        }
     }
 }
 impl Candidate for ExactOutAllocation {
@@ -77,45 +108,72 @@ impl Candidate for ExactOutAllocation {
             .then_with(|| self.gross_output().cmp(other.gross_output()))
             .then_with(|| other.routes.len().cmp(&self.routes.len()))
     }
+    fn single_route(&self) -> Option<&[xone_routing::Edge]> {
+        match self.routes.as_slice() {
+            [route] => Some(&route.edges),
+            _ => None,
+        }
+    }
 }
 
-pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<Option<Amount>> + 'a;
+pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<CandidateCost> + 'a;
 pub(crate) struct Scorer<'a, A> {
     evaluator: &'a mut CostEvaluator<'a, A>,
     best: Option<(A, BigInt, Amount)>,
+    best_single_route: Option<(A, BigInt, Amount)>,
     evaluated: usize,
     unavailable: usize,
+    rejected: usize,
 }
 impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn new(evaluator: &'a mut CostEvaluator<'a, A>) -> Self {
         Self {
             evaluator,
             best: None,
+            best_single_route: None,
             evaluated: 0,
             unavailable: 0,
+            rejected: 0,
         }
     }
-    pub(crate) fn consider(&mut self, allocation: &A) -> Result<()> {
+    pub(crate) fn execution_rejected(&self) -> bool {
+        self.rejected > 0
+    }
+    pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
         self.evaluated += 1;
-        let Some(cost) = (self.evaluator)(allocation)? else {
-            self.unavailable += 1;
-            return Ok(());
+        let cost = match (self.evaluator)(allocation)? {
+            CandidateCost::Priced(cost) => cost,
+            CandidateCost::Unavailable => {
+                self.unavailable += 1;
+                return Ok(true);
+            }
+            CandidateCost::ExecutionRejected => {
+                self.rejected += 1;
+                return Ok(false);
+            }
         };
         cost.to_be_bytes()?;
         let objective = allocation.objective(&cost);
-        if self.best.as_ref().is_none_or(|(old, score, _)| {
+        let improves = |(old, score, _): &(A, BigInt, Amount)| {
             A::compare_score(&objective, score)
                 .then_with(|| allocation.compare_raw(old))
                 .is_gt()
-        }) {
+        };
+        if allocation.single_route().is_some()
+            && self.best_single_route.as_ref().is_none_or(improves)
+        {
+            self.best_single_route = Some((allocation.clone(), objective.clone(), cost.clone()));
+        }
+        if self.best.as_ref().is_none_or(improves) {
             self.best = Some((allocation.clone(), objective, cost));
         }
-        Ok(())
+        Ok(true)
     }
     pub(crate) fn finish(self, fallback: A) -> (A, CostRanking) {
-        let applied = self.evaluated > 0 && self.unavailable == 0;
+        let priced = self.evaluated - self.unavailable - self.rejected;
+        let applied = priced > 0 && self.unavailable == 0;
         let mut ranking = CostRanking {
-            model_version: "xone-candidate-cost-ranking/1",
+            model_version: "xone-candidate-cost-ranking/2",
             scope: "EVALUATED_COMPLETE_ALLOCATIONS_WITHIN_ORDERED_GRID",
             objective: if applied {
                 A::OBJECTIVE
@@ -123,13 +181,25 @@ impl<'a, A: Candidate> Scorer<'a, A> {
                 A::FALLBACK_OBJECTIVE
             },
             evaluated_candidates: self.evaluated,
-            priced_candidates: self.evaluated - self.unavailable,
+            priced_candidates: priced,
             unavailable_candidates: self.unavailable,
+            execution_rejected_candidates: self.rejected,
             cost_adjustment_applied: applied,
             signed_objective_token_units: None,
             selected_cost_token_units: None,
+            best_single_route: None,
         };
         if applied {
+            ranking.best_single_route =
+                self.best_single_route
+                    .and_then(|(allocation, objective, cost)| {
+                        let edges = allocation.single_route()?;
+                        Some(SingleRouteCost {
+                            signed_objective_token_units: objective.to_string(),
+                            cost_token_units: cost,
+                            pools: edges.iter().map(|edge| edge.pool_id.clone()).collect(),
+                        })
+                    });
             if let Some((allocation, objective, cost)) = self.best {
                 ranking.signed_objective_token_units = Some(objective.to_string());
                 ranking.selected_cost_token_units = Some(cost);

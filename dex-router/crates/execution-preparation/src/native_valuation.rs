@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use xone_domain::{
     err, hash,
-    native_valuation::{block_hash, canonical_hex, PricePolicy},
+    native_valuation::{canonical_hex, chain_hash, PricePolicy},
     Amount, Result,
 };
 
@@ -87,8 +87,8 @@ impl SignedPrice {
             || o.anchor.chain_key != policy.chain_key
             || o.anchor.genesis_hash != policy.genesis_hash
             || o.token != policy.token
-            || !block_hash(&o.anchor.block_hash)
-            || !block_hash(&o.anchor.parent_hash)
+            || !chain_hash(&policy.chain_key, &o.anchor.block_hash)
+            || !chain_hash(&policy.chain_key, &o.anchor.parent_hash)
             || o.anchor.timestamp_ms == 0
             || o.token_atoms == Amount::zero()
             || o.native_atoms == Amount::zero()
@@ -166,15 +166,8 @@ impl AuthorizedPrice {
     /// dust. Only the final representable token amount is limited to uint256.
     pub fn convert_cost(&self, cost: &Amount, anchor: &PriceAnchor, at_ms: u64) -> Result<Amount> {
         self.validate_at(anchor, at_ms)?;
-        cost.to_be_bytes()?;
         let o = &self.observation;
-        let product = &cost.0 * &o.token_atoms.0;
-        let remainder = &product % &o.native_atoms.0;
-        let mut result = product / &o.native_atoms.0;
-        if remainder != Amount::zero().0 {
-            result += 1u8;
-        }
-        Amount::checked(result)
+        convert_ratio_ceil(cost, &o.token_atoms, &o.native_atoms)
     }
     pub fn evidence(&self) -> Value {
         let mut evidence = json!({"modelVersion":VERSION,"authority":"CONFIGURED_ORACLE_SIGNER_QUORUM",
@@ -196,6 +189,27 @@ impl AuthorizedPrice {
     pub fn token(&self) -> &str {
         &self.observation.token
     }
+}
+
+/// Reconcile token-denominated cost with an independently bound atomic ratio.
+pub fn convert_ratio_ceil(
+    cost: &Amount,
+    token_atoms: &Amount,
+    native_atoms: &Amount,
+) -> Result<Amount> {
+    cost.to_be_bytes()?;
+    token_atoms.to_be_bytes()?;
+    native_atoms.to_be_bytes()?;
+    if *token_atoms == Amount::zero() || *native_atoms == Amount::zero() {
+        return Err(err("NATIVE_VALUATION_RATE"));
+    }
+    let product = &cost.0 * &token_atoms.0;
+    let remainder = &product % &native_atoms.0;
+    let mut result = product / &native_atoms.0;
+    if remainder != Amount::zero().0 {
+        result += 1u8;
+    }
+    Amount::checked(result)
 }
 impl PriceBook {
     pub fn authorize(&self, policies: &[PricePolicy]) -> Result<Vec<AuthorizedPrice>> {

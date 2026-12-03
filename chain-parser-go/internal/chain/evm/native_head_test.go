@@ -174,16 +174,15 @@ func TestOnlineNativeHeadSelection(t *testing.T) {
 			defer cancel()
 			if tc.scenario == "byte-limit" {
 				limits := nativeProofTestLimits()
-				reader, err := newNativeProofReader(ctx, a, limits)
+				probe := newNativeHeadProbe(limits, tag, a.OnlineMaxAgeMS)
+				used, err := readNativeProofByProvider(ctx, a, limits, func(reader *nativeProofReader) (int, error) {
+					_, err := probe.selectView(reader, tag)
+					return limits.MaxBytes - reader.budget.remaining, err
+				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = a.selectNativeHead(reader, tag)
-				reader.cancel()
-				if err != nil {
-					t.Fatal(err)
-				}
-				a.Chain.NativeProof.MaxBytes = limits.MaxBytes - reader.budget.remaining - 1
+				a.Chain.NativeProof.MaxBytes = used - 1
 				peer.tagReads.Store(0)
 			}
 			tagCalls := 0
@@ -226,5 +225,85 @@ func TestOnlineNativeHeadSelection(t *testing.T) {
 				t.Fatalf("peer moving-tag reads %d, expected %d", got, tc.peerTags)
 			}
 		})
+	}
+}
+
+func TestNativeReadCompleteUsesAnAlternateMovingHeadAndStillWitnessesTheBody(t *testing.T) {
+	first, second := newNativeHeadEndpoint(), newNativeHeadEndpoint()
+	stamp := time.Now().Unix() - 2
+	number, hash := addHeadTestBlock(t, first, 25000001, common.HexToHash(first.chain.Genesis), stamp)
+	addHeadTestBlock(t, second, 25000001, common.HexToHash(first.chain.Genesis), stamp)
+	first.observed, second.observed = number, number
+	first.unavailableTag = true
+	a := &Adapter{Client: rpc.New([]string{first.serve(t).URL, second.serve(t).URL}, 5*time.Second, 16<<20),
+		Chain: first.chain, OnlineMaxAgeMS: 60000}
+	ref, _, _, err := a.ReadComplete(context.Background(), "finalized")
+	if err != nil || ref.Hash != hash.Hex() || first.tagReads.Load() != 1 || second.tagReads.Load() != 1 {
+		t.Fatalf("moving head = %+v, %v; tag reads %d/%d", ref, err, first.tagReads.Load(), second.tagReads.Load())
+	}
+	if first.fullReads.Load() == 0 || second.fullReads.Load() == 0 {
+		t.Fatalf("publication skipped a source witness: %d/%d", first.fullReads.Load(), second.fullReads.Load())
+	}
+}
+
+func TestNativeMovingProofFailoverPinsTheObservedTarget(t *testing.T) {
+	for _, mode := range []string{"identity", "body", "conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			first, peer := newNativeHeadEndpoint(), newNativeHeadEndpoint()
+			stamp := time.Now().Unix() - 3
+			id, hash := addHeadTestBlock(t, first, 25000001, common.HexToHash(first.chain.Genesis), stamp)
+			addHeadTestBlock(t, peer, 25000001, common.HexToHash(first.chain.Genesis), stamp)
+			later, laterHash := addHeadTestBlock(t, peer, 25000002, hash, stamp+1)
+			first.observed, peer.observed = id, later
+			want := hash
+			var wantPeerTags int32
+			if mode == "identity" {
+				first.unavailableIdentity = true
+				want, wantPeerTags = laterHash, 1
+			} else {
+				first.unavailableBody = 1
+			}
+			if mode == "conflict" {
+				addHeadTestBlock(t, peer, 25000001, common.HexToHash(first.chain.Genesis), stamp-1)
+			}
+			a := &Adapter{Client: rpc.New([]string{first.serve(t).URL, peer.serve(t).URL}, 5*time.Second, 16<<20),
+				Chain: first.chain, OnlineMaxAgeMS: 60000}
+			proof, err := a.ReadNativeSettledBlockProof(context.Background(), "finalized", nativeProofTestLimits())
+			if mode == "conflict" {
+				if err == nil || err.Error() != "NATIVE_HEAD_PROVIDER_DISAGREEMENT" || peer.fullReads.Load() != 0 {
+					t.Fatalf("expected fixed height conflict before body reads, got %v with %d reads", err, peer.fullReads.Load())
+				}
+			} else if err != nil || proof.ObservedHead == nil || proof.ObservedHead.Hash != want.Hex() || proof.Block.Hash != want.Hex() {
+				t.Fatalf("settled proof = %s, %v, want %s", proof.Block.Hash, err, want.Hex())
+			}
+			if peer.tagReads.Load() != wantPeerTags {
+				t.Fatalf("peer moving tag reads = %d, want %d", peer.tagReads.Load(), wantPeerTags)
+			}
+		})
+	}
+}
+
+func TestNativeQuoteHeadFailoverConfirmsThePinnedBankAndTip(t *testing.T) {
+	first, peer := newNativeHeadEndpoint(), newNativeHeadEndpoint()
+	stamp := time.Now().Unix() - 3
+	parent := common.HexToHash(first.chain.Genesis)
+	bankHeight, bankHash := addHeadTestBlock(t, first, 25000001, parent, stamp)
+	tipHeight, tipHash := addHeadTestBlock(t, first, 25000002, bankHash, stamp+1)
+	addHeadTestBlock(t, peer, 25000001, parent, stamp)
+	addHeadTestBlock(t, peer, 25000002, bankHash, stamp+1)
+	peer.observed, _ = addHeadTestBlock(t, peer, 25000003, tipHash, stamp+2)
+	first.observed, first.unavailableHeader = tipHeight, bankHeight
+	var raw RawBlock
+	if err := json.Unmarshal(first.headers[bankHeight], &raw); err != nil {
+		t.Fatal(err)
+	}
+	bank, err := blockReference(first.chain.Key, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Adapter{Client: rpc.New([]string{first.serve(t).URL, peer.serve(t).URL}, 5*time.Second, 16<<20), Chain: first.chain}
+	head, err := a.QuoteHead(context.Background(), bank)
+	if err != nil || head.Hash != tipHash.Hex() || peer.tagReads.Load() != 0 {
+		t.Fatalf("quote head = %+v, %v; peer moving-tag reads %d", head, err, peer.tagReads.Load())
 	}
 }

@@ -29,6 +29,7 @@ fn singleton_capacity_allocation_matches_native_grid() {
         let target: Amount = grid["target"].as_str().unwrap().parse().unwrap();
         let budget: Amount = grid["bestRequiredInput"].as_str().unwrap().parse().unwrap();
         let edge = |p: &Pool| Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: p.protocol.clone(),
             pool_id: p.pool_id.clone(),
@@ -116,6 +117,7 @@ fn repeated_physical_singleton_pool_recomputes_each_ordered_target() {
             .iter()
             .map(|step| ExactOutProposal {
                 edges: vec![Edge {
+                    orca_two_hop: false,
                     pool_id: p.pool_id.clone(),
                     protocol: p.protocol.clone(),
                     from_token: None,

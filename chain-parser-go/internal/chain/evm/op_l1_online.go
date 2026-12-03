@@ -80,7 +80,7 @@ func (a *Adapter) verifyOPBodyOrigin(ctx context.Context, b RawBlock, now func()
 		return nil, err
 	}
 	l1 := Adapter{Client: a.Client, Chain: config.Chain{Key: "evm:1", Genesis: genesis, BlockIntegrity: ChainNativeCommitmentsV2}}
-	reader, err := openNativeProofReader(ctx, &l1, limits, p.L1RPCURL, nil)
+	reader, err := openNativeProofReader(ctx, &l1, limits, p.L1RPCURL)
 	if err != nil {
 		session.reject()
 		return nil, err

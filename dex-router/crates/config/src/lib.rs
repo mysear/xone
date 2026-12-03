@@ -133,8 +133,12 @@ pub struct Simulation {
     pub evm_cancun_verified_rpc_state: bool,
     #[serde(default, skip_serializing_if = "simulation_zero_usize")]
     pub candidate_cost_max_plans: usize,
+    #[serde(default, skip_serializing_if = "simulation_zero_usize")]
+    pub solana_candidate_cost_max_plans: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_valuation: Option<xone_domain::native_valuation::NativeValuationConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_native_valuation: Option<xone_domain::native_valuation::SolanaNativeValuationConfig>,
     pub backend: String,
     pub rpc_url: String,
     pub max_gas: u64,
@@ -1050,6 +1054,18 @@ impl Config {
         {
             return Err(fail());
         }
+        if sim.solana_candidate_cost_max_plans > 0
+            && (expected != "dex-router"
+                || sim.solana_candidate_cost_max_plans > 16
+                || api.solana_runtime_manifest.is_empty()
+                || self.journal.source_urls.is_empty()
+                || !self
+                    .chains
+                    .iter()
+                    .any(|chain| chain.key.starts_with("solana:") && !chain.rpc_urls.is_empty()))
+        {
+            return Err(fail());
+        }
         if sim.evm_cancun_verified_rpc_state && sim.evm_cancun_verified_chain.is_empty() {
             return Err(fail());
         }
@@ -1072,6 +1088,21 @@ impl Config {
                         .chains
                         .iter()
                         .any(|c| c.key == p.chain_key && c.genesis_hash == p.genesis_hash)
+                })
+            {
+                return Err(fail());
+            }
+        }
+        if let Some(valuation) = &sim.solana_native_valuation {
+            valuation.validate()?;
+            if expected != "dex-router"
+                || sim.solana_candidate_cost_max_plans == 0
+                || valuation.policies.iter().any(|p| {
+                    !self.chains.iter().any(|c| {
+                        c.key == p.chain_key
+                            && c.genesis_hash == p.genesis_hash
+                            && !c.rpc_urls.is_empty()
+                    })
                 })
             {
                 return Err(fail());

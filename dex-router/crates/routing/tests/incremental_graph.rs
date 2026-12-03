@@ -80,6 +80,28 @@ fn admission_exclusion_and_restoration_update_all_pool_edges() {
     assert_eq!(restored.adjacency, old.adjacency);
 }
 #[test]
+fn v2_pool_gains_and_loses_both_directions_with_liquidity() {
+    let mut pools = vec![pool("ab", "A", "B"), pool("cd", "C", "D")];
+    pools[0].reserve0 = "0".parse().unwrap();
+    let empty = Graph::build(&pools).unwrap();
+    assert_eq!(empty.excluded_pools["ab"], "V2_NO_LIQUIDITY");
+    assert!(!empty.adjacency.contains_key("A") && !empty.adjacency.contains_key("B"));
+
+    pools[0].reserve0 = "1000000".parse().unwrap();
+    let funded = empty.update(&pools).unwrap().unwrap();
+    matches_full(&funded, &pools);
+    assert_eq!(funded.adjacency["A"][0].to, "B");
+    assert_eq!(funded.adjacency["B"][0].to, "A");
+    assert!(!funded.excluded_pools.contains_key("ab"));
+    assert!(Arc::ptr_eq(&empty.adjacency["C"], &funded.adjacency["C"]));
+
+    pools[0].reserve1 = "0".parse().unwrap();
+    let drained = funded.update(&pools).unwrap().unwrap();
+    matches_full(&drained, &pools);
+    assert_eq!(drained.adjacency, empty.adjacency);
+    assert_eq!(drained.excluded_pools, empty.excluded_pools);
+}
+#[test]
 fn failed_updates_leave_indexes_and_old_edges_usable() {
     let pools = vec![pool("ab", "A", "B"), pool("cd", "C", "D")];
     let graph = Graph::build(&pools).unwrap();

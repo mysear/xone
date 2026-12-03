@@ -146,6 +146,7 @@ async fn http_quotes_match_both_directions_amount_modes_and_fee_tokens() {
 struct RpcBank {
     accounts: Mutex<Value>,
     slot: u64,
+    timestamp: u64,
     genesis: Value,
     blockhash: Value,
 }
@@ -155,6 +156,11 @@ async fn rpc(State(bank): State<Arc<RpcBank>>, Json(call): Json<Value>) -> Json<
     let params = &call["params"];
     let result = match call["method"].as_str().unwrap() {
         "getGenesisHash" => bank.genesis.clone(),
+        "getBlock" => {
+            assert_eq!(params[0], slot);
+            json!({"blockhash":bank.genesis,"previousBlockhash":bank.blockhash,
+                "parentSlot":slot - 1,"blockTime":bank.timestamp})
+        }
         "getMultipleAccounts" => {
             let accounts = bank.accounts.lock().unwrap();
             let values: Vec<_> = params[0]
@@ -184,9 +190,11 @@ async fn deployed_api(
         .as_object_mut()
         .unwrap()
         .extend(bank["shared_accounts"].as_object().unwrap().clone());
+    let state = pool.raydium_clmm.as_ref().unwrap();
     let rpc_bank = Arc::new(RpcBank {
         accounts: Mutex::new(accounts),
-        slot: pool.raydium_clmm.as_ref().unwrap().bank_slot,
+        slot: state.bank_slot,
+        timestamp: state.bank_unix_timestamp,
         genesis: bank["genesis"].clone(),
         blockhash: bank["blockhash"].clone(),
     });

@@ -1,6 +1,6 @@
 //! Message-bound RPC fee estimate and native funding classification. Rent
 //! deposits and swap/wrap principal are not network fees or token valuation.
-use crate::{AccountSnapshot, SolanaQuote};
+use crate::{AccountSnapshot, PreparationBinding};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,11 +29,16 @@ impl FeeObservation {
         {
             return Err(invalid());
         }
+        let fee = match response.get("value") {
+            Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(invalid)?),
+            None => return Err(invalid()),
+        };
         Ok(Self {
             message,
             observed_slot: response["context"]["slot"].as_u64().ok_or_else(invalid)?,
             minimum_slot: params[1]["minContextSlot"].as_u64().ok_or_else(invalid)?,
-            fee: response["value"].as_u64(),
+            fee,
             response_hash: hash(response)?,
         })
     }
@@ -52,7 +57,7 @@ fn number(value: &Value, key: &str) -> Result<u64> {
 }
 pub(crate) fn attach(
     result: &mut Value,
-    s: &SolanaQuote,
+    s: &PreparationBinding<'_>,
     accounts: Option<&AccountSnapshot>,
     observation: Option<&FeeObservation>,
 ) -> Result<()> {
@@ -147,6 +152,7 @@ pub(crate) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SolanaQuote;
     use std::collections::BTreeMap;
     use xone_domain::{Pool, Snapshot};
     use xone_execution_plan::{
@@ -221,7 +227,7 @@ mod tests {
     #[test]
     fn solana_native_cost_binds_rpc_message_and_separates_fee_rent_and_principal() {
         let (s, a, o, mut r) = sample();
-        attach(&mut r, &s, Some(&a), Some(&o)).unwrap();
+        attach(&mut r, &(&s).into(), Some(&a), Some(&o)).unwrap();
         assert_eq!(r["costs"]["nativeKnownSubtotal"], "5000");
         assert_eq!(r["costs"]["nativeFundingRequired"], "2144280");
         assert_eq!(r["costs"]["expectedRetainedRentDepositNative"], "0");
@@ -249,7 +255,10 @@ mod tests {
         ] {
             let (s, a, o, mut r) = sample();
             r[key] = "9999999".into();
-            assert!(attach(&mut r, &s, Some(&a), Some(&o)).is_err(), "{key}");
+            assert!(
+                attach(&mut r, &(&s).into(), Some(&a), Some(&o)).is_err(),
+                "{key}"
+            );
         }
         for mode in 0..6 {
             let (s, mut a, mut o, mut r) = sample();
@@ -261,13 +270,16 @@ mod tests {
                 4 => r["unsignedTransaction"] = STANDARD.encode([0u8; 70]).into(),
                 _ => a.chain_key = "solana:wrong-source".into(),
             }
-            assert!(attach(&mut r, &s, Some(&a), Some(&o)).is_err(), "{mode}");
+            assert!(
+                attach(&mut r, &(&s).into(), Some(&a), Some(&o)).is_err(),
+                "{mode}"
+            );
         }
         let (s, a, o, mut r) = sample();
         r["feeLamports"] = u64::MAX.to_string().into();
-        assert!(attach(&mut r, &s, Some(&a), Some(&o)).is_err());
+        assert!(attach(&mut r, &(&s).into(), Some(&a), Some(&o)).is_err());
         let (s, a, _, mut r) = sample();
-        assert!(attach(&mut r, &s, Some(&a), None).is_err());
+        assert!(attach(&mut r, &(&s).into(), Some(&a), None).is_err());
     }
     #[test]
     fn solana_native_cost_native_input_is_principal_and_blocked_preparation_is_unavailable() {
@@ -275,11 +287,11 @@ mod tests {
         r["sourceNativeSol"] = true.into();
         r["requiredInput"] = "100000".into();
         r["wrapLamports"] = "0".into();
-        attach(&mut r, &s, Some(&a), Some(&o)).unwrap();
+        attach(&mut r, &(&s).into(), Some(&a), Some(&o)).unwrap();
         assert_eq!(r["costs"]["swapOrWrapPrincipalNative"], "100000");
         assert_eq!(r["costs"]["nativeKnownSubtotal"], "5000");
         let mut r = json!({"ready":false,"blockers":["INSUFFICIENT_FEE_BALANCE"]});
-        attach(&mut r, &s, None, None).unwrap();
+        attach(&mut r, &(&s).into(), None, None).unwrap();
         assert_eq!(r["costs"]["status"], "UNAVAILABLE");
         assert!(r["costs"]["networkFeeNative"].is_null());
     }

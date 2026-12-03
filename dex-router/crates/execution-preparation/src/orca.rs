@@ -157,12 +157,16 @@ fn adaptive_oracle_bytes(
     b[126..254].copy_from_slice(&s.reserved);
     Ok(b)
 }
-pub(super) async fn resolve(
-    config: &SolanaRpcConfig,
+pub(super) struct LegAccounts {
+    pub addresses: classic_funding::Addresses,
+    pub ids: Vec<String>,
+}
+
+pub(super) fn leg_accounts(
     s: &SolanaQuote,
-    request: SolanaRequest,
-    capture: Capture,
-) -> Result<Value> {
+    request: &SolanaRequest,
+    using_funding: bool,
+) -> Result<LegAccounts> {
     let p = &s.pool;
     let state = p.orca_whirlpool.as_ref().ok_or_else(bad)?;
     let token_state = state.token_2022.as_ref();
@@ -175,12 +179,7 @@ pub(super) async fn resolve(
     } else {
         ((p.token1.as_str(), program1), (p.token0.as_str(), program0))
     };
-    let addresses = classic_funding::Addresses::with_programs(s, &request, input, output)?;
-    let token2022 = token_state.is_some();
-    let using_funding = request.create_destination_ata
-        || request.wrap_source_sol
-        || request.refund_wrapped_source
-        || request.unwrap_destination_sol;
+    let addresses = classic_funding::Addresses::with_programs(s, request, input, output)?;
     let mut ids = vec![
         p.pool_id.clone(),
         state.whirlpools_config.clone(),
@@ -214,55 +213,42 @@ pub(super) async fn resolve(
     }
     let mut seen = std::collections::BTreeSet::new();
     ids.retain(|id| seen.insert(id.clone()));
-    let rpc = Rpc {
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| bad())?,
-        url: config.url.clone(),
-        capture,
-        chain_key: s.context.chain_key.clone(),
-        genesis_hash: config.genesis_hash.clone(),
-    };
-    if rpc.call("getGenesisHash", json!([])).await?.as_str() != Some(config.genesis_hash.as_str()) {
-        return Err(err("PREPARATION_WRONG_CHAIN"));
-    }
-    let response=rpc.call("getMultipleAccounts",json!([ids,{"encoding":"base64","commitment":"finalized","minContextSlot":state.bank_slot}])).await?;
-    let slot = response["context"]["slot"]
-        .as_u64()
-        .filter(|v| *v >= state.bank_slot)
-        .ok_or_else(|| err("PREPARATION_STALE_RPC"))?;
-    let values = response["value"]
-        .as_array()
-        .filter(|a| a.len() == ids.len())
-        .ok_or_else(bad)?;
-    let bank = ids
-        .iter()
-        .zip(values)
-        .map(|(id, v)| Ok((id.clone(), account(v)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(LegAccounts { addresses, ids })
+}
+
+pub(super) fn verify_leg_bank(
+    s: &SolanaQuote,
+    bank: &BTreeMap<String, Option<Account>>,
+    slot: u64,
+    using_funding: bool,
+) -> Result<()> {
+    let p = &s.pool;
+    let state = p.orca_whirlpool.as_ref().ok_or_else(bad)?;
+    let token_state = state.token_2022.as_ref();
+    let asset0 = token_state.and_then(|t| t.token0.as_ref());
+    let asset1 = token_state.and_then(|t| t.token1.as_ref());
     code(
-        &bank,
+        bank,
         o::PROGRAM_ID,
         &state.program_code_sha256,
         slot,
         Some(state.deployed_slot),
     )?;
-    code(&bank, TOKEN, &state.token_program_code_sha256, slot, None)?;
+    code(bank, TOKEN, &state.token_program_code_sha256, slot, None)?;
     if let Some(t) = token_state {
-        if get(&bank, TOKEN22)?.owner != LOADER || get(&bank, MEMO)?.owner != IMMUTABLE {
+        if get(bank, TOKEN22)?.owner != LOADER || get(bank, MEMO)?.owner != IMMUTABLE {
             return Err(err("PREPARATION_PROGRAM_CHANGED"));
         }
         code(
-            &bank,
+            bank,
             TOKEN22,
             &t.program_code_sha256,
             slot,
             Some(t.deployed_slot),
         )?;
-        code(&bank, MEMO, MEMO_CODE, slot, None)?;
+        code(bank, MEMO, MEMO_CODE, slot, None)?;
     }
-    let budget = get(&bank, COMPUTE_BUDGET)?;
+    let budget = get(bank, COMPUTE_BUDGET)?;
     if !budget.executable
         || budget.owner != "NativeLoader1111111111111111111111111111111"
         || budget.data != b"compute_budget_program"
@@ -270,15 +256,15 @@ pub(super) async fn resolve(
         return Err(err("PREPARATION_PROGRAM_CHANGED"));
     }
     if using_funding {
-        code(&bank, ASSOCIATED, ASSOCIATED_CODE, slot, None)?;
-        let a = get(&bank, SYSTEM)?;
+        code(bank, ASSOCIATED, ASSOCIATED_CODE, slot, None)?;
+        let a = get(bank, SYSTEM)?;
         if !a.executable || a.owner != "NativeLoader1111111111111111111111111111111" {
             return Err(bad());
         }
     }
-    let observed = owned(&bank, &p.pool_id, o::PROGRAM_ID, 653)?;
-    raw(&bank, &p.pool_id, o::PROGRAM_ID, &pool_bytes(p, observed)?)?;
-    let cfg = owned(&bank, &state.whirlpools_config, o::PROGRAM_ID, 108)?;
+    let observed = owned(bank, &p.pool_id, o::PROGRAM_ID, 653)?;
+    raw(bank, &p.pool_id, o::PROGRAM_ID, &pool_bytes(p, observed)?)?;
+    let cfg = owned(bank, &state.whirlpools_config, o::PROGRAM_ID, 108)?;
     if cfg[..8] != m::discriminator("WhirlpoolsConfig")
         || m::u16_at(cfg, 104) > 2500
         || m::u16_at(cfg, 106) & !1 != 0
@@ -302,7 +288,7 @@ pub(super) async fn resolve(
     }
     if let Some(adaptive) = &state.adaptive {
         raw(
-            &bank,
+            bank,
             &state.oracle,
             o::PROGRAM_ID,
             &adaptive_oracle_bytes(adaptive)?,
@@ -312,7 +298,7 @@ pub(super) async fn resolve(
             return Err(err("PREPARATION_ORCA_ORACLE_UNSUPPORTED"));
         }
     }
-    let clock = owned(&bank, xone_domain::raydium::CLOCK, SYSVAR, 40)?;
+    let clock = owned(bank, xone_domain::raydium::CLOCK, SYSVAR, 40)?;
     if slot != state.bank_slot
         || m::u64_at(clock, 0) != slot
         || m::u64_at(clock, 16) != state.bank_epoch
@@ -338,20 +324,20 @@ pub(super) async fn resolve(
     ] {
         if let Some(asset) = asset {
             raw(
-                &bank,
+                bank,
                 mint,
                 TOKEN22,
                 &hex::decode(&asset.mint_data).map_err(|_| bad())?,
             )?;
             raw(
-                &bank,
+                bank,
                 vault,
                 TOKEN22,
                 &hex::decode(&asset.vault_data).map_err(|_| bad())?,
             )?;
             continue;
         }
-        let mint_raw = owned(&bank, mint, TOKEN, 82)?;
+        let mint_raw = owned(bank, mint, TOKEN, 82)?;
         if mint_raw[45] != 1
             || u32::from(mint_raw[44]) != decimals
             || u32::from_le_bytes(mint_raw[..4].try_into().map_err(|_| bad())?) > 1
@@ -359,8 +345,8 @@ pub(super) async fn resolve(
         {
             return Err(bad());
         }
-        let a = get(&bank, vault)?;
-        owned(&bank, vault, TOKEN, 165)?;
+        let a = get(bank, vault)?;
+        owned(bank, vault, TOKEN, 165)?;
         // Vaults can contain an observed unsolicited SOL donation. Swap never
         // syncs it: validate backing without replacing the captured lamports.
         let mut value = Account {
@@ -395,14 +381,23 @@ pub(super) async fn resolve(
             return Err(bad());
         }
         if a.layout == "sparse" {
-            raw(&bank, &a.address, SYSTEM, &[])?;
+            raw(bank, &a.address, SYSTEM, &[])?;
         } else {
-            raw(&bank, &a.address, o::PROGRAM_ID, &array_bytes(p, a)?)?;
+            raw(bank, &a.address, o::PROGRAM_ID, &array_bytes(p, a)?)?;
         }
     }
+    Ok(())
+}
+
+fn swap_tick_arrays(
+    state: &o::OrcaWhirlpoolState,
+    zero: bool,
+    tick: i32,
+    count: i64,
+) -> Result<Vec<String>> {
     let span = i64::from(state.tick_spacing) * 88;
-    let current = (i64::from(state.tick_current_index)
-        + if s.zero {
+    let current = (i64::from(tick)
+        + if zero {
             0
         } else {
             i64::from(state.tick_spacing)
@@ -410,8 +405,8 @@ pub(super) async fn resolve(
     .div_euclid(span)
         * span;
     let mut arrays = Vec::new();
-    for i in 0..3 {
-        let start = current + if s.zero { -i * span } else { i * span };
+    for i in 0..count {
+        let start = current + if zero { -i * span } else { i * span };
         if let Some(a) = state
             .tick_arrays
             .iter()
@@ -432,45 +427,23 @@ pub(super) async fn resolve(
     while arrays.len() < 3 {
         arrays.push(last_array.clone());
     }
-    let required = if s.exact { s.limit } else { s.amount };
-    let mut funding =
-        classic_funding::prepare(&rpc, &bank, s, &request, &addresses, required).await?;
-    if token2022 {
-        let q = if s.exact {
-            xone_protocol_math::orca::quote_exact_out(p, &Amount(s.amount.into()), s.zero)?
-        } else {
-            xone_protocol_math::orca::quote_exact_in(p, &Amount(s.amount.into()), s.zero)?
-        };
-        if q.amount_out != Amount(s.expected_output.into())
-            || q.consumed_in != Amount(s.expected_input.into())
-        {
-            return Err(err("PREPARATION_QUOTE_INVALID"));
-        }
-        let next = q.next_pool.orca_whirlpool.as_ref().ok_or_else(bad)?;
-        let (before, after) = if s.zero {
-            (state.raw_vault1, next.raw_vault1)
-        } else {
-            (state.raw_vault0, next.raw_vault0)
-        };
-        let gross = before.checked_sub(after).ok_or_else(bad)?;
-        let fee = gross.checked_sub(s.expected_output).ok_or_else(bad)?;
-        funding.result["expectedDestinationTransferFee"] = fee.to_string().into();
-        funding.result["expectedOrcaVaults"] = json!([
-            {"amount":next.raw_vault0.to_string(),"token2022Data":next.token_2022.as_ref().and_then(|t| t.token0.as_ref()).map(|a|&a.vault_data)},
-            {"amount":next.raw_vault1.to_string(),"token2022Data":next.token_2022.as_ref().and_then(|t| t.token1.as_ref()).map(|a|&a.vault_data)},
-        ]);
-    }
-    funding.result["observedSlot"] = slot.into();
-    if !funding.result["blockers"]
-        .as_array()
-        .ok_or_else(bad)?
-        .is_empty()
-    {
-        return Ok(funding.result);
-    }
-    let recent_blockhash = rpc.latest_blockhash(slot).await?;
-    let blockhash = recent_blockhash.hash.as_str();
-    let last = recent_blockhash.last_valid_block_height;
+    Ok(arrays)
+}
+
+pub(super) fn swap_instruction(
+    s: &SolanaQuote,
+    addresses: &classic_funding::Addresses,
+    tick: i32,
+) -> Result<Instruction> {
+    let p = &s.pool;
+    let state = p.orca_whirlpool.as_ref().ok_or_else(bad)?;
+    let token2022 = state.token_2022.is_some();
+    let (program0, program1) = if s.zero {
+        (addresses.source_program, addresses.destination_program)
+    } else {
+        (addresses.destination_program, addresses.source_program)
+    };
+    let arrays = swap_tick_arrays(state, s.zero, tick, 3)?;
     let discriminator = if token2022 {
         &b"global:swap_v2"[..]
     } else {
@@ -521,19 +494,180 @@ pub(super) async fn resolve(
     };
     metas.extend(arrays.iter().map(|a| meta(a, false, true)));
     metas.push(meta(&state.oracle, false, state.adaptive.is_some()));
-    let mut limit_data = vec![2];
-    limit_data.extend(COMPUTE_LIMIT.to_le_bytes());
-    let mut instructions = vec![Instruction {
-        program_id: COMPUTE_BUDGET.into(),
-        accounts: Vec::new(),
-        data_base64: STANDARD.encode(limit_data),
-    }];
-    instructions.append(&mut funding.prefix);
-    instructions.push(Instruction {
+    Ok(Instruction {
         program_id: o::PROGRAM_ID.into(),
         accounts: metas,
         data_base64: STANDARD.encode(data),
-    });
+    })
+}
+
+pub(super) fn swap_vaults(s: &SolanaQuote) -> Result<(&str, &str)> {
+    let state = s.pool.orca_whirlpool.as_ref().ok_or_else(bad)?;
+    Ok(if s.zero {
+        (&state.vault0, &state.vault1)
+    } else {
+        (&state.vault1, &state.vault0)
+    })
+}
+
+pub(super) fn two_hop_instruction(
+    (one, first, tick_one): (&SolanaQuote, &classic_funding::Addresses, i32),
+    (two, second, tick_two): (&SolanaQuote, &classic_funding::Addresses, i32),
+) -> Result<Instruction> {
+    let one_state = one.pool.orca_whirlpool.as_ref().ok_or_else(bad)?;
+    let two_state = two.pool.orca_whirlpool.as_ref().ok_or_else(bad)?;
+    let (input, first_intermediate) = swap_vaults(one)?;
+    let (second_intermediate, output) = swap_vaults(two)?;
+    if one.context.caller != two.context.caller
+        || one.exact != two.exact
+        || one.context.buy_token != two.context.sell_token
+        || first.destination != second_intermediate
+        || second.source != second_intermediate
+        || first.destination_program != second.source_program
+    {
+        return Err(bad());
+    }
+    let arrays_one = swap_tick_arrays(one_state, one.zero, tick_one, 6)?;
+    let arrays_two = swap_tick_arrays(two_state, two.zero, tick_two, 6)?;
+    let mut metas = vec![
+        meta(&one.pool.pool_id, false, true),
+        meta(&two.pool.pool_id, false, true),
+        meta(&one.context.sell_token, false, false),
+        meta(&one.context.buy_token, false, false),
+        meta(&two.context.buy_token, false, false),
+        meta(first.source_program, false, false),
+        meta(first.destination_program, false, false),
+        meta(second.destination_program, false, false),
+        meta(&first.source, false, true),
+        meta(input, false, true),
+        meta(first_intermediate, false, true),
+        meta(second_intermediate, false, true),
+        meta(output, false, true),
+        meta(&second.destination, false, true),
+        meta(&one.context.caller, true, false),
+    ];
+    metas.extend(
+        arrays_one[..3]
+            .iter()
+            .chain(&arrays_two[..3])
+            .map(|key| meta(key, false, true)),
+    );
+    metas.extend([
+        meta(&one_state.oracle, false, true),
+        meta(&two_state.oracle, false, true),
+        meta(MEMO, false, false),
+    ]);
+    let (amount, limit) = if one.exact {
+        (two.amount, one.limit)
+    } else {
+        (one.amount, two.limit)
+    };
+    let mut data = Sha256::digest(b"global:two_hop_swap_v2")[..8].to_vec();
+    data.extend(amount.to_le_bytes());
+    data.extend(limit.to_le_bytes());
+    data.extend([u8::from(!one.exact), u8::from(one.zero), u8::from(two.zero)]);
+    data.extend([0; 32]); // Use the original program's default price bounds.
+    let supplemental = [(7, &arrays_one[3..]), (8, &arrays_two[3..])];
+    let count = supplemental
+        .iter()
+        .filter(|(_, arrays)| !arrays.is_empty())
+        .count() as u32;
+    data.push(u8::from(count > 0));
+    if count > 0 {
+        data.extend(count.to_le_bytes());
+        for (kind, arrays) in supplemental
+            .into_iter()
+            .filter(|(_, arrays)| !arrays.is_empty())
+        {
+            data.extend([kind, arrays.len() as u8]);
+            metas.extend(arrays.iter().map(|key| meta(key, false, true)));
+        }
+    }
+    Ok(Instruction {
+        program_id: o::PROGRAM_ID.into(),
+        accounts: metas,
+        data_base64: STANDARD.encode(data),
+    })
+}
+
+pub(super) fn compute_instruction() -> Instruction {
+    let mut data = vec![2];
+    data.extend(COMPUTE_LIMIT.to_le_bytes());
+    Instruction {
+        program_id: COMPUTE_BUDGET.into(),
+        accounts: Vec::new(),
+        data_base64: STANDARD.encode(data),
+    }
+}
+
+pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
+    let p = &s.pool;
+    let state = p.orca_whirlpool.as_ref().ok_or_else(bad)?;
+    let using_funding = request.create_destination_ata
+        || request.wrap_source_sol
+        || request.refund_wrapped_source
+        || request.unwrap_destination_sol;
+    let leg = leg_accounts(s, &request, using_funding)?;
+    let ids = &leg.ids;
+    let addresses = &leg.addresses;
+    let response = rpc.capture_accounts(ids, state.bank_slot).await?;
+    let slot = response["context"]["slot"]
+        .as_u64()
+        .filter(|v| *v >= state.bank_slot)
+        .ok_or_else(|| err("PREPARATION_STALE_RPC"))?;
+    let values = response["value"]
+        .as_array()
+        .filter(|a| a.len() == ids.len())
+        .ok_or_else(bad)?;
+    let bank = ids
+        .iter()
+        .zip(values)
+        .map(|(id, v)| Ok((id.clone(), account(v)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    verify_leg_bank(s, &bank, slot, using_funding)?;
+    let instruction = swap_instruction(s, addresses, state.tick_current_index)?;
+    let required = if s.exact { s.limit } else { s.amount };
+    let mut funding =
+        classic_funding::prepare(rpc, &bank, s, &request, addresses, required).await?;
+    if state.token_2022.is_some() {
+        let q = if s.exact {
+            xone_protocol_math::orca::quote_exact_out(p, &Amount(s.amount.into()), s.zero)?
+        } else {
+            xone_protocol_math::orca::quote_exact_in(p, &Amount(s.amount.into()), s.zero)?
+        };
+        if q.amount_out != Amount(s.expected_output.into())
+            || q.consumed_in != Amount(s.expected_input.into())
+        {
+            return Err(err("PREPARATION_QUOTE_INVALID"));
+        }
+        let next = q.next_pool.orca_whirlpool.as_ref().ok_or_else(bad)?;
+        let (before, after) = if s.zero {
+            (state.raw_vault1, next.raw_vault1)
+        } else {
+            (state.raw_vault0, next.raw_vault0)
+        };
+        let gross = before.checked_sub(after).ok_or_else(bad)?;
+        let fee = gross.checked_sub(s.expected_output).ok_or_else(bad)?;
+        funding.result["expectedDestinationTransferFee"] = fee.to_string().into();
+        funding.result["expectedOrcaVaults"] = json!([
+            {"amount":next.raw_vault0.to_string(),"token2022Data":next.token_2022.as_ref().and_then(|t| t.token0.as_ref()).map(|a|&a.vault_data)},
+            {"amount":next.raw_vault1.to_string(),"token2022Data":next.token_2022.as_ref().and_then(|t| t.token1.as_ref()).map(|a|&a.vault_data)},
+        ]);
+    }
+    funding.result["observedSlot"] = slot.into();
+    if !funding.result["blockers"]
+        .as_array()
+        .ok_or_else(bad)?
+        .is_empty()
+    {
+        return Ok(funding.result);
+    }
+    let recent_blockhash = rpc.latest_blockhash(slot).await?;
+    let blockhash = recent_blockhash.hash.as_str();
+    let last = recent_blockhash.last_valid_block_height;
+    let mut instructions = vec![compute_instruction()];
+    instructions.append(&mut funding.prefix);
+    instructions.push(instruction);
     instructions.append(&mut funding.suffix);
     let message = compile_message_many(&s.context.caller, blockhash, &instructions)?;
     let (cost, fee_slot) = rpc.message_fee(&message, &recent_blockhash).await?;

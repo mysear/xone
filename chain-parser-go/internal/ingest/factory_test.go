@@ -103,6 +103,19 @@ func TestFactorySlipstreamCreationABI(t *testing.T) {
 		}
 	}
 }
+
+func TestFactorySushiV2CreationRetainsItsVenue(t *testing.T) {
+	_, batch, _ := factoryFixture(t)
+	batch.Chain = "evm:42161"
+	log := batch.Receipts[0].Logs[0]
+	source := FactorySource{Chain: batch.Chain, Address: log.Address, Version: SushiV2Factory, ProvenanceID: "original-sushi-factory"}
+	candidate, err := DecodeFactoryEvent(batch, source, log)
+	if err != nil || candidate.Version != SushiV2Factory || candidate.Pool != factoryAddr(20) ||
+		candidate.Token0 != factoryAddr(1) || candidate.Token1 != factoryAddr(2) || candidate.Ordinal != "1" {
+		t.Fatal(candidate, err)
+	}
+}
+
 func TestFactoryRejectsFalseSourcesLocationsVersionsAndRemoved(t *testing.T) {
 	for _, mode := range []string{"source", "provenance", "block-proof", "removed", "blockhash", "receipt-position", "log-position", "conflict", "version", "abi-padding"} {
 		t.Run(mode, func(t *testing.T) {

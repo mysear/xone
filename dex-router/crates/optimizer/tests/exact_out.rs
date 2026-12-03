@@ -1,12 +1,15 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 use xone_domain::{Amount, Pool};
 use xone_optimizer::{
-    exact_out::{evaluate_allocation, optimize, ExactOutProposal},
-    OptimizationLimits,
+    exact_out::{
+        evaluate_allocation, optimize, optimize_with_costs, optimize_with_refinement_cutoff,
+        ExactOutProposal,
+    },
+    OptimizationExecution, OptimizationLimits,
 };
 use xone_routing::{Budget, Edge, Funds, Graph, SearchExecution};
 fn data() -> serde_json::Value {
@@ -27,6 +30,7 @@ fn path_edges(pools: &[Pool], tokens: &serde_json::Value) -> Vec<Edge> {
                 })
                 .unwrap();
             Edge {
+                orca_two_hop: false,
                 pool_id: p.pool_id.clone(),
                 protocol: p.protocol.clone(),
                 zero_for_one: p.token0 == from,
@@ -104,6 +108,152 @@ fn ordered_grid_allocations_match_original_router_transactions_and_all_pair_ledg
     }
     assert_eq!(successful + failed, 39);
     assert!(successful > 0 && failed > 0);
+}
+
+#[test]
+fn exact_out_compares_larger_shared_pool_splits_within_the_work_budget() {
+    let fixture = data();
+    let grid = &fixture["grid"];
+    let reference: Vec<Pool> = serde_json::from_value(grid["pools"].clone()).unwrap();
+    let edges = path_edges(&reference, &grid["paths"][1]);
+    let first = reference
+        .iter()
+        .find(|pool| pool.pool_id == edges[0].pool_id)
+        .unwrap();
+    let last = reference
+        .iter()
+        .find(|pool| pool.pool_id == edges[1].pool_id)
+        .unwrap();
+    let with_balances = |pool: &Pool, value: u64| {
+        let mut pool = pool.clone();
+        let balance = Amount::checked(value.into()).unwrap();
+        pool.reserve0 = balance.clone();
+        pool.reserve1 = balance.clone();
+        let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        swap.raw_balance0 = balance.clone();
+        swap.raw_balance1 = balance;
+        pool
+    };
+    let mut pools = (1..=6)
+        .map(|index| {
+            let mut pool = with_balances(first, 1_000);
+            pool.pool_id = format!("0x{:040x}", 0x1000 + index);
+            pool
+        })
+        .collect::<Vec<_>>();
+    pools.push(with_balances(last, 90_000));
+    let target: Amount = "903".parse().unwrap();
+    let max_input: Amount = "1000000".parse().unwrap();
+    let funds = Funds {
+        sender: grid["context"]["sender"].as_str().unwrap(),
+        recipient: grid["context"]["recipient"].as_str().unwrap(),
+    };
+    let tokens = grid["paths"][1].as_array().unwrap();
+    let paths = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        tokens[0].as_str().unwrap(),
+        tokens[2].as_str().unwrap(),
+        &target,
+        Budget {
+            split_parts: 16,
+            max_hops: 2,
+            max_candidates: 16,
+            max_expansions: 1_000,
+        },
+        SearchExecution {
+            control: None,
+            funds: Some(funds),
+        },
+    )
+    .unwrap()
+    .candidates;
+    assert_eq!(paths.len(), 6);
+    let limits = OptimizationLimits {
+        parts: 16,
+        max_splits: 6,
+        max_evaluations: 300,
+    };
+    let pair = optimize(
+        &pools,
+        &paths,
+        &target,
+        &max_input,
+        OptimizationLimits {
+            max_splits: 2,
+            ..limits
+        },
+        funds,
+        None,
+    )
+    .unwrap();
+    let mut scored = BTreeSet::new();
+    let result = optimize_with_costs(
+        &pools,
+        &paths,
+        &target,
+        &max_input,
+        limits,
+        OptimizationExecution {
+            budget: None,
+            funds: Some(funds),
+        },
+        &mut |allocation| {
+            assert_eq!(allocation.target_output, target);
+            let key = allocation
+                .routes
+                .iter()
+                .map(|route| {
+                    (
+                        route.edges[0].pool_id.clone(),
+                        route.output_target().clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(scored.insert(key));
+            Ok(Some(Amount::zero()))
+        },
+    )
+    .unwrap();
+    assert!(result.optimization.budget_exhausted && !result.optimization.grid_exhaustive);
+    assert_eq!(result.optimization.evaluations, limits.max_evaluations);
+    assert_eq!(result.ranking.evaluated_candidates, scored.len());
+    let winner = result.optimization.allocation;
+    assert!(winner.routes.len() > 2);
+    assert!(winner.required_input < pair.allocation.required_input);
+    let proposals = winner
+        .routes
+        .iter()
+        .map(|route| ExactOutProposal {
+            edges: route.edges.clone(),
+            amount_out: route.output_target().clone(),
+        })
+        .collect::<Vec<_>>();
+    let replay = evaluate_allocation(&pools, &proposals, &target, &max_input, funds).unwrap();
+    assert_eq!(replay.required_input, winner.required_input);
+    assert_eq!(replay.gross_output(), &target);
+
+    // Equal atomic boundaries are a single proposal even when the configured
+    // grid has more parts than the available output atoms.
+    let tiny: Amount = "3".parse().unwrap();
+    let tiny_result = optimize_with_costs(
+        &pools,
+        &paths,
+        &tiny,
+        &max_input,
+        OptimizationLimits {
+            max_splits: 2,
+            ..limits
+        },
+        OptimizationExecution {
+            budget: None,
+            funds: Some(funds),
+        },
+        &mut |_| Ok(Some(Amount::zero())),
+    )
+    .unwrap();
+    assert!(tiny_result.optimization.grid_exhaustive);
+    assert_eq!(tiny_result.ranking.evaluated_candidates, 6 + 2 * 6 * 5);
 }
 #[test]
 fn exact_out_solver_matches_exhaustive_original_grid_and_preserves_a_bounded_fallback() {
@@ -209,4 +359,99 @@ fn exact_out_solver_matches_exhaustive_original_grid_and_preserves_a_bounded_fal
         .0,
         "BUDGET_EXHAUSTED"
     );
+}
+
+#[test]
+fn independent_exact_out_grid_matches_original_router_for_disjoint_paths() {
+    let f = data();
+    let g = &f["grid"];
+    let pools: Vec<Pool> = serde_json::from_value(g["pools"].clone()).unwrap();
+    let target: Amount = g["target_output"].as_str().unwrap().parse().unwrap();
+    let max: Amount = g["max_input"].as_str().unwrap().parse().unwrap();
+    let funds = Funds {
+        sender: g["context"]["sender"].as_str().unwrap(),
+        recipient: g["context"]["recipient"].as_str().unwrap(),
+    };
+    let state: BTreeMap<_, _> = pools
+        .iter()
+        .map(|pool| (pool.pool_id.clone(), pool.clone()))
+        .collect();
+    let paths = [0usize, 1].map(|index| {
+        xone_routing::exact_out::evaluate_path(
+            &mut state.clone(),
+            &path_edges(&pools, &g["paths"][index]),
+            &target,
+            funds,
+        )
+        .unwrap()
+    });
+    let expected = g["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|plan| {
+            plan["feasible"] == true
+                && plan["proposal"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|step| step["path_index"].as_u64().unwrap() < 2)
+        })
+        .map(|plan| {
+            plan["required_input"]
+                .as_str()
+                .unwrap()
+                .parse::<Amount>()
+                .unwrap()
+        })
+        .min()
+        .unwrap();
+    let result = optimize(
+        &pools,
+        &paths,
+        &target,
+        &max,
+        OptimizationLimits {
+            parts: 4,
+            max_splits: 2,
+            max_evaluations: 32,
+        },
+        funds,
+        None,
+    )
+    .unwrap();
+    assert!(result.used_independent_grid && result.grid_exhaustive);
+    assert_eq!(result.allocation.required_input, expected);
+    assert_eq!(result.allocation.gross_output(), &target);
+    assert_eq!(result.allocation.routes.len(), 2);
+    assert_eq!(
+        result.single_route_baseline.unwrap().required_input,
+        paths[0].amount_in
+    );
+
+    let cutoff = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    let bounded = |deadline| {
+        optimize_with_refinement_cutoff(
+            &pools,
+            &paths,
+            &target,
+            &max,
+            OptimizationLimits {
+                parts: 4,
+                max_splits: 2,
+                max_evaluations: 32,
+            },
+            OptimizationExecution {
+                budget: Some((&cancelled, deadline)),
+                funds: Some(funds),
+            },
+            cutoff,
+        )
+    };
+    let early = bounded(cutoff + Duration::from_secs(10)).unwrap();
+    assert!(early.refinement_deadline_hit && early.budget_exhausted && !early.grid_exhaustive);
+    assert_eq!(early.allocation.gross_output(), &target);
+    assert_eq!(early.allocation.required_input, paths[0].amount_in);
+    assert_eq!(bounded(cutoff).unwrap_err().0, "BUDGET_EXHAUSTED");
 }

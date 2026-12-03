@@ -1,5 +1,17 @@
 use crate::{err, Result};
 use serde::{Deserialize, Serialize};
+
+/// Original program used by a supported Solana atomic swap instruction.
+pub fn solana_atomic_swap_program(protocol: &str) -> Option<&'static str> {
+    match protocol {
+        crate::raydium::PROFILE => Some(crate::raydium::PROGRAM_ID),
+        name if crate::orca::supports_swap_profile(name) => Some(crate::orca::PROGRAM_ID),
+        name if crate::raydium_clmm::supports_classic_profile(name) => {
+            Some(crate::raydium_clmm::PROGRAM_ID)
+        }
+        _ => None,
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Profile {
     pub family: &'static str,

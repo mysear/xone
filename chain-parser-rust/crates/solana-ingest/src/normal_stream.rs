@@ -426,29 +426,48 @@ impl Parser {
                             record.frame.source.session_id, bank.slot, bank.bank_id
                         );
                         let path = self.config.resolve(&cfg.manifest_directory).join(filename);
+                        let replay_anchor = !published_in_session && from.is_some();
+                        let (manifest_budget, manifest_timeout) = if replay_anchor {
+                            (cfg.connect_timeout_ms, "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT")
+                        } else {
+                            (cfg.connect_timeout_ms.min(cfg.idle_timeout_ms), "STREAM_NATIVE_MANIFEST_TIMEOUT")
+                        };
                         let manifest_deadline = tokio::time::Instant::now()
-                            + Duration::from_millis(cfg.connect_timeout_ms);
+                            + Duration::from_millis(manifest_budget);
                         let (proof_deadline, proof_timeout) = match finalized_block_deadline {
                             Some(deadline) if deadline <= manifest_deadline => {
                                 (deadline, "STREAM_FINALIZED_BLOCK_DEADLINE")
                             }
-                            _ => (manifest_deadline, "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT"),
+                            _ => (manifest_deadline, manifest_timeout),
                         };
-                        let proof_result = loop {
-                            let result = BankManifest::load(
+                        let mut awaiting = false;
+                        let mut proof = loop {
+                            let proof = match BankManifest::load(
                                 &path, cfg, &target, &catalog, &record.frame.source, &bank,
-                            );
-                            if from.is_none_or(|start| bank.slot.saturating_sub(start) >= cfg.max_replay_slots)
-                                || result.as_ref().err().is_none_or(|e| e.0 != "BANK_AUTHORITY_UNAVAILABLE")
-                            {
-                                break result;
-                            }
-                            // The provider's retained frames can arrive before the native
-                            // observer has re-attested their banks for this new session.
+                            ) {
+                                Ok(proof) => Some(proof),
+                                Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => None,
+                                Err(error) => return Err(error),
+                            };
                             if tokio::time::Instant::now() >= proof_deadline {
                                 return Err(err(proof_timeout));
                             }
-                            self.stream_update(&chain.key, |s| s.phase = "AWAITING_NATIVE_MANIFEST".into());
+                            if let Some(proof) = proof {
+                                break proof;
+                            }
+                            // Keep the same durable frame. A native manifest can arrive
+                            // after either a live finalized frame or a replayed one.
+                            if !awaiting {
+                                self.stream_update(&chain.key, |s| {
+                                    s.phase = "AWAITING_NATIVE_MANIFEST".into();
+                                    s.last_error = "BANK_AUTHORITY_UNAVAILABLE".into();
+                                });
+                                if published_in_session {
+                                    let _actor = self.chain_actors[&chain.key].lock().await;
+                                    self.revoke_scope(&admitted).await?;
+                                }
+                                awaiting = true;
+                            }
                             native_request.refresh()?;
                             tokio::select! {
                                 biased;
@@ -456,12 +475,6 @@ impl Parser {
                                 _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
                                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                             }
-                        };
-                        let mut proof=match proof_result {
-                            Err(error) if assembler.is_none() && error.0=="BANK_AUTHORITY_UNAVAILABLE"=>{
-                                self.stream_update(&chain.key,|s|{s.phase="AWAITING_NATIVE_MANIFEST".into();s.last_error=error.0;});continue;
-                            }
-                            result=>result?,
                         };
                         if proofs
                             .values()

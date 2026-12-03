@@ -29,6 +29,7 @@ fn weighted_non_primary_pair_allocation_matches_original_given_out_grid() {
         let target: Amount = grid["target"].as_str().unwrap().parse().unwrap();
         let budget: Amount = grid["bestRequiredInput"].as_str().unwrap().parse().unwrap();
         let edge = |p: &Pool| Edge {
+            orca_two_hop: false,
             from_token: Some(p.multi_asset.as_ref().unwrap().assets[1].token.clone()),
             protocol: p.protocol.clone(),
             pool_id: p.pool_id.clone(),
@@ -103,6 +104,7 @@ fn repeated_physical_weighted_pool_recomputes_each_ordered_target() {
             .iter()
             .map(|step| ExactOutProposal {
                 edges: vec![Edge {
+                    orca_two_hop: false,
                     pool_id: p.pool_id.clone(),
                     protocol: p.protocol.clone(),
                     from_token: Some(s.assets[1].token.clone()),

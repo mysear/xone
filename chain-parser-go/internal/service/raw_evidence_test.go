@@ -74,3 +74,34 @@ func TestNormalRPCResponseIsArchivedBeforeDecodeFailureAndSurvivesReopen(t *test
 		t.Fatal("DLQ not durable", e, len(letters))
 	}
 }
+
+func TestTransportFailureHasItsOwnRawEvidenceKind(t *testing.T) {
+	archive, err := ingest.OpenArchive(t.TempDir(), ingest.ArchiveLimits{MaxBytes: 100000, MaxRecords: 20, MaxRecordBytes: 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	tracker := newRawRecorder("evm:1", archive)
+	params := json.RawMessage(`["0x0000000000000000000000000000000000000001",[],{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000001","requireCanonical":true}]`)
+	if err := tracker.captureTransportFailure(context.Background(), "rpc-test", "eth_getProof", params,
+		rpc.TransportFailure{Phase: "request", Reason: "timeout"}); err != nil {
+		t.Fatal(err)
+	}
+	ref, ok := tracker.last()
+	if !ok {
+		t.Fatal("missing transport observation")
+	}
+	raw, err := archive.Read(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	if len(row) != 4 || string(row["source_kind"]) != `"raw-json-rpc-transport-failure"` ||
+		string(row["method"]) != `"eth_getProof"` || string(row["params"]) != string(params) ||
+		string(row["transport_failure"]) != `{"phase":"request","reason":"timeout"}` {
+		t.Fatalf("unexpected archived transport observation: %s", raw)
+	}
+}

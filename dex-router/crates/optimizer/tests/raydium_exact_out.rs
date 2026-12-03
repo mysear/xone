@@ -31,6 +31,7 @@ fn raydium_shared_pool_ordered_allocations_match_native_sequential_ledgers() {
             .iter()
             .map(|s| ExactOutProposal {
                 edges: vec![Edge {
+                    orca_two_hop: false,
                     from_token: None,
                     pool_id: pool.pool_id.clone(),
                     protocol: pool.protocol.clone(),

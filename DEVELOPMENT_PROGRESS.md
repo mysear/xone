@@ -8,6 +8,8 @@
 
 第一优先级是首批支持链的区块解析和精确兑换量计算。下单、签名广播与分析功能排在本批验收之后。
 
+2026-12-03 调整开发节奏。区块解析和最佳兑换量按功能批次编写，批次接线完成后统一运行回归、真实数据联验与故障验收，再集中修复、提交和推送。P0 优先级及设计验收标准沿用下文。
+
 <a id="chain-parsing-and-quotes-2026-11-30"></a>
 
 ## 首批链的区块解析与兑换量计算（2026-11-30）
@@ -7077,6 +7079,246 @@ QuickNode 采集、PublicNode 见证的 78.079 秒窗口中，常规 Parser 将 
 
 三协议复跑保留 30 秒单次报价等待和停机拒绝断言，超时诊断新增 HTTP 结果计数及 Router 观察到的 journal 序号。WAL 代次 2 逐槽核对 `53–85` 的 33 个 Bank，槽位 84 的断流写版本 950 和余额均与原生记录匹配。同账本重启后从槽位 170、WAL 代次 4 恢复。初次发布、回放后、重启后各 12 份报价通过，停机中 12 份均返回 `503 CHAIN_NOT_READY`。采样期间观察到 Bank 组装中的报价撤回以及 Bank 完成后恢复，首次超时未复现。
 
+## Solana 历史慢尾块提前交接已读前缀（2026-12-03，P0-1）
+
+上轮主网报告两次出现连续水位停滞而较晚页仍在归档，期间记录 `HISTORY_SOURCE_DEADLINE`。同批前槽读完完整交易和有序主签名后，尾槽最多再等待前槽本批读取耗时与来源预算四分之一中的较大值，并受原读块截止限制。尾槽到期时取消其未完成的读取，重新核对实际前缀的枚举、后继和关闭锚点，再提交覆盖。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+常规 Parser 回归无限期挂起槽位 `99` 的完整交易回执，来源期限设为八秒。旧版在四秒检查窗口内没有提交。新版在约 2.25 秒内完成回归，首次领取即提交 `1–98`，保留 `99` 为下一历史槽位。测试核对后继槽位 `99`、两次 finalized 锚点读取和仍可访问的在线快照。 [前缀回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+同配置主网试跑在 90.531 秒内连续落盘并独立核对 58 槽，finalized 同期推进 417 槽。36 份归档覆盖 `476765103–476765160`，共 160,360,442 字节和 19,121 笔有序交易主签名。起始、补扫中和结束的 12 份免地址双向两跳报价均通过。积压从 153 增至 512 槽，持续追赶判定为 `COMMITTED_RATE_NOT_ABOVE_HEAD`。 [主网复验入口](integration/test/source/deployment-catalog/solana-rebuild/README.md#主网-finalized-交易补扫)
+
+Solana 库和历史运行回归共 125 项通过，另有 3 项独立环境用例跳过。发布构建、定向 Clippy、Rust 格式和进度文档 17 项检查通过。后续报价批次待统一验证。
+
+## 同快照单路径报价基线（2026-12-03，开发中）
+
+ExactIn 和 ExactOut 从本次已评估的候选中分别保留毛输出最高及所需输入最低的可行单路径，并在正常报价中披露池顺序和原子单位金额。具备完整候选费用覆盖时，复用评分阶段保留的单路径给出对应费后目标和费用。该接线已写入优化器和 API，随批次集中验证。 [优化搜索](dex-router/crates/optimizer/src/search.rs) · [报价质量](dex-router/crates/quote-api/src/objective_bounds.rs)
+
+## 同 Bank 的 Raydium CPMM 多跳候选费用（2026-12-03，开发中）
+
+经典 SPL Raydium CPMM 单路径可以为 ExactIn 和 ExactOut 构造一笔有序多跳交易。准备器独立复算各跳金额，按同一个 finalized Bank 一次捕获各池账户，为整笔消息查询一次费用。SBF 核对每条指令、阶段连接、金库变化、中间账户结余及付款人费用。正常报价仅在 owner 的同 Bank 证据齐备后使用这笔费用。报价后的准备和仿真入口共用多跳构造。当前覆盖已有 ATA 的单条 CPMM 路径，混合程序路径、拆单和新增账户的费用仍待开发。增加双向报价模式的消息构造和错槽拒绝用例，随批次运行。 [交易构造](dex-router/crates/execution-preparation/src/raydium_route.rs) · [独立回放](dex-router/crates/simulation/workers/solana_sbf.py)
+
+`xone-execution-preparation`、`xone-simulation` 和 `xone-quote-api` 的测试目标通过编译，Python SBF worker 通过语法检查。端到端 SBF 与主网验收待集中执行。
+
+## Raydium CPMM 拆单候选的整笔费用（2026-12-03，开发中）
+
+经典 SPL CPMM 的 ExactIn 和 ExactOut 拆单按优化器的路径顺序构造一笔交易。共用池复用前一路径已更新的储备与费用状态，准备器独立复算并核对每跳。按累计整数边界把总最低输出或最高输入分派到各路径，原子单位余数计入总限额。SBF 从逐跳 SPL `TransferChecked` 核验实际金额及转账账户，并核对共用金库合计变化、中间余额和整笔消息的费用。报价评分、准备、仿真和钱包校验使用相同的路径边界。回归用例覆盖两条分支共享首池、按旧储备重算被拒绝及两种报价方向的总限额。覆盖范围仍为使用已有 ATA、能够装入一笔 legacy 消息的经典 SPL CPMM 路径。混合程序、建账户费用和主网端到端验收待后续补齐。 [交易构造](dex-router/crates/execution-preparation/src/raydium_route.rs) · [SBF 回放](dex-router/crates/simulation/workers/solana_sbf.py) · [Raydium 转账源码](https://github.com/raydium-io/raydium-cp-swap/blob/f4b9b263/programs/cp-swap/src/utils/token.rs) · [Solders 回执接口](https://kevinheavey.github.io/solders/api_reference/transaction_metadata.html)
+
+相关 Rust 测试目标通过编译，Python worker 通过语法检查，等待本批统一运行功能用例。
+
+## Raydium CPMM 多路径建户与租金押金（2026-12-03，开发中）
+
+经典 SPL CPMM 多跳和拆单可在同一笔交易内为缺失的中间或收款 ATA 建户。按 Bank 内的 Rent sysvar 计算押金，扣除账户预存 lamports，同一地址只加一条 `CreateIdempotent`。付款余额校验包含网络费与押金；候选比较继续使用整笔消息网络费。SBF 核对建户地址、指令及实际押金后再验每跳转账。提交前读取并核对全部中间账户，链上回执按各账户的实际变化记录押金和中间币结余。卖币 ATA 需要已有资金，当前覆盖经典 SPL CPMM，跨协议原子交易仍待补齐。 [交易准备](dex-router/crates/execution-preparation/src/raydium_route.rs) · [SBF 回放](dex-router/crates/simulation/workers/solana_sbf.py) · [Solana ATA 指令](https://solana.com/developers/docs/tokens/basics/create-token-account) · [账户存储押金](https://solana.com/developers/docs/core/accounts/account-structure)
+
+已编译准备器、仿真和报价 API 的测试目标，Python worker 通过语法检查。新增用例覆盖重复建户、预付 lamports、WSOL 初始余额及中间余额和押金冲突，待本批集中运行。
+
+## Raydium CPMM 与 Orca 经典 SPL 的跨协议原子路径（2026-12-03，开发中）
+
+正常 ExactIn 和 ExactOut 可把 Raydium CPMM 与 Orca Whirlpools 的经典 SPL 兑换编入同一笔交易，并与单跳和拆单候选比较整笔消息费用。ExactOut 搜索和计划校验接受支持原子执行的跨程序路径，也接通同协议 CPMM 多跳的可执行入口。准备器一次捕获同 Bank 账户，在共享池按顺序计算后续状态和 Orca tick array 窗口；建户指令、押金及最低输出或最高输入继续绑定同笔消息。SBF 分别核对 CPMM 的 `TransferChecked` 和 Orca 的 `Transfer`，以及各程序部署、每跳账户、总限额与实际余额。新增带付款账户的双向 ExactOut 跨协议构造和错误程序范围拒绝用例。Raydium CLMM、Token-2022 跨协议执行与真实 Bank 端到端验收仍待补齐。 [ExactOut 路由](dex-router/crates/routing/src/exact_out.rs) · [多程序准备](dex-router/crates/execution-preparation/src/raydium_route.rs) · [Orca 原版转账](https://github.com/orca-so/whirlpools/blob/cc683ec92acb5e7606caa3d8e514d9383e9c7c11/programs/whirlpool/src/util/swap_utils.rs)
+
+路由、计划、交易准备、SBF 和报价 API 的 Rust 测试目标通过编译，Python worker 通过语法检查。功能用例随批次统一运行。
+
+## Raydium CLMM 经典 SPL 的跨协议原子路径（2026-12-03，开发中）
+
+经典 SPL Raydium CLMM 接入有序多跳和拆单交易，可以与 Raydium CPMM 和 Orca 共享同一 finalized Bank 及整笔消息的费用。交易准备复用单池的账户和程序校验，并按各跳执行前的池状态选择 tick array 与 bitmap。原子路径使用 `swap_v2` 的零价格参数，要求原程序完整消费指定输入或交付指定输出。SBF 核对每跳账户、方向、限额以及原程序的实际 SPL 转账。钱包提交逐池检查已启用的能力。新增 CPMM 与 CLMM 双向 ExactOut 构造及路径循环拒绝用例，随解析和报价批次统一执行。真实 Bank 混合交易与 Token-2022 资产仍待联验和开发。 [CLMM 交易准备](dex-router/crates/execution-preparation/src/rayclmm.rs) · [独立回放](dex-router/crates/simulation/workers/solana_sbf.py) · [原版 swap_v2](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap_v2.rs)
+
+路由、计划、交易准备、独立仿真和报价 API 的测试目标通过编译，Python worker 通过语法检查。功能回归与主网验收留在本批统一执行。
+
+## Orca Token-2022 转账费的跨池结算（2026-12-03，开发中）
+
+已有 Orca Token-2022 转账费模型接入有序多跳和拆单。两个相邻步骤按相同币种、Token Program 和中间账户连接，上一跳到账净额等于下一跳扣款总额。准备器从逐跳池状态计算进出金库的实际金额及代扣额，同 Bank 的 Rent sysvar 用于经典 SPL 和 Token-2022 ATA 押金。报价按整笔交易取得网络费。SBF 按 epoch 从 mint 还原费率，核对 `swap_v2` 的 Memo 和 `TransferChecked`、金库变化及中间账户的可用和代扣余额。提交前预检核对中间账户代扣增量，交易回执核对 Token Program。新增 Token-2022 ATA 押金和中间账户错扣用例，随本批统一执行。当前用有序 `swap_v2`，每次经过中间账户产生实际的两笔转账费。[原版转账](https://github.com/orca-so/whirlpools/blob/cc683ec92acb5e7606caa3d8e514d9383e9c7c11/programs/whirlpool/src/util/v2/token.rs) · [原版两跳结算](https://github.com/orca-so/whirlpools/blob/cc683ec92acb5e7606caa3d8e514d9383e9c7c11/programs/whirlpool/src/util/v2/swap_utils.rs) · [Router 交易准备](dex-router/crates/execution-preparation/src/raydium_route.rs)
+
+## Orca 原生两跳的整数报价（2026-12-03，开发中）
+
+新增 `two_hop_swap_v2` 的双向 ExactIn 和 ExactOut 金额模型，复用已建模的 Whirlpool 兑换与完整池后状态。ExactIn 把第一池扣除的中间币总额交给第二池计费。ExactOut 从第二池所需的中间币总额逆算第一池净交付目标，再核对两池的实际转账总额一致。中间币仅在第二池金库代扣一次，报价核对两个池的链、槽位、epoch、程序和共享 mint 数据。新增双方向、epoch 切换、顺序两跳费用对照及 Bank 和 mint 不一致的用例。功能回归随批次执行。 [报价实现](dex-router/crates/protocol-math/src/orca_two_hop.rs) · [原版 `two_hop_swap_v2`](https://github.com/orca-so/whirlpools/blob/cc683ec92acb5e7606caa3d8e514d9383e9c7c11/programs/whirlpool/src/instructions/v2/two_hop_swap.rs)
+
+协议数学、路由、优化器和报价 API 的测试目标通过编译，差异检查通过。
+
+## Orca 原生两跳的交易准备与独立结算（2026-12-03，开发中）
+
+有序 Solana 交易准备接受计划中明确标记的相邻 Whirlpool 两跳。两跳按共同快照重算，合成一条 `two_hop_swap_v2`，以两个金库直转中间币。整条路径的最高输入或最低输出进入原指令，补充 tick array 按各池方向及执行前状态列入账户。建户和提交前账户检查只处理实际用户侧账户。SBF 核对原指令、三段 SPL 转账、适用 Memo、两池金库的可用与代扣余额以及整笔网络费。新增双向报价模式下的单指令与端点账户回归，随批次运行。原部署 Bank 联验待本批集中执行。 [路径准备](dex-router/crates/execution-preparation/src/raydium_route.rs) · [独立回放](dex-router/crates/simulation/workers/solana_sbf.py) · [原版指令](https://github.com/orca-so/whirlpools/blob/cc683ec92acb5e7606caa3d8e514d9383e9c7c11/programs/whirlpool/src/instructions/v2/two_hop_swap.rs)
+
+## 常规报价比较 Orca 原生与顺序两跳（2026-12-03，开发中）
+
+ExactIn 正向搜索与 ExactOut 反向搜索可以对同一对相邻 Whirlpool 池保留顺序兑换和原生金库直转两种候选。两者各按实际转账费和后状态参与整单与拆单重算，共用搜索额度。报价计划哈希绑定成对指令的标记，交易准备从选中计划还原原生两跳的指令边界，并继续走同 Bank 仿真和费用路径。新增回归核对带转账费的中间币在两种搜索中的排序、完整重算与缺少第二跳的拒绝。功能回归和原部署 Bank 联验待本批集中执行。 [ExactIn 搜索](dex-router/crates/routing/src/lib.rs) · [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs) · [计划到交易准备](dex-router/crates/quote-api/src/preparation.rs)
+
+路由、优化器、计划、交易准备、独立仿真和报价 API 的测试目标通过编译，差异检查通过。
+
+## 独立池拆单与 EVM 原生证明失败隔离（2026-12-03，开发中）
+
+ExactOut 接入独立池整数网格求解。端点一致、物理池互不重复且协议使用独立会计时，按已使用路径的集合和累计目标保留最低输入。胜出分配按整数边界重建，并用完整快照重算实收和所需输入。共享池与逐计划费用排序继续使用有序重算。两种报价均披露分配策略，ExactIn 的独立池求解也核对重算金额。 [ExactOut 求解](dex-router/crates/optimizer/src/exact_out.rs) · [原交易对照](dex-router/crates/optimizer/tests/exact_out.rs)
+
+Go Parser 将常规 EVM 收据证明、独立见证、归档证明复验及最终锚点复核的失败记入原生块读取会话。失败会话停止后续读取或复核。重试由新的区块证明建立会话，历史入口继续报告原锚点错误。已加入见证失败后重试、归档证据损坏后重试的回归用例，随本批次集中验证。 [原生读取入口](chain-parser-go/internal/chain/evm/native_runtime.go) · [证明预算回归](chain-parser-go/internal/chain/evm/native_runtime_budget_test.go)
+
+## 报价分配截止与固定原生证明备用源（2026-12-03，开发中）
+
+ExactIn、ExactOut 的常规报价和免地址估算在分配阶段预留四分之一的剩余请求时间。已有完整分配时可结束可选搜索，保留满足金额和输入约束的最好方案，披露 `refinementDeadlineHit` 和截断状态。硬截止、取消、快照核验和请求的独立仿真继续约束返回结果。截断的常规报价仍可凭原报价 ID 访问，后续独立请求会重新计算。逐计划费用排序沿用原预算。 [分配预算](dex-router/crates/optimizer/src/lib.rs) · [请求期限](dex-router/crates/quote-api/src/state_policy.rs)
+
+固定高度的 EVM 原生区块与收据证明增加备用来源接续。各来源重新校验链身份并独立重读证明，共用原总字节及期限，失败来源已消耗的工作仍计费。按剩余来源分配尝试时间，只有传输暂不可用、限流或单来源截止触发下一来源。证明冲突、记录失败和超限仍停止。逐来源独立见证沿用原资格规则。代码已接入常规块读取、历史读取及最终锚点复核，新增用例随批次统一运行。 [固定证明读取](chain-parser-go/internal/chain/evm/chain_receipts_rpc.go) · [备用源回归](chain-parser-go/internal/chain/evm/native_runtime_test.go)
+
+同块 EVM 账户与存储证明现与正文及收据复用有界的来源切换。直接物理键与常规合约逻辑键都在原块哈希和状态根下重读并验证，前次消耗计入同一预算。配置专用证明端点时继续由该端点读取。同一池优先复用上次完成证明的端点。归档复演保留来自原端点的账户证明 RPC 不可用响应，按解析器自身策略复演切换。用例覆盖 503、方法缺失、单源超时、损坏的证明和专用端点，随批次统一运行。 [账户证明入口](chain-parser-go/internal/chain/evm/chain_receipts_rpc.go) · [续接回归](chain-parser-go/internal/chain/evm/v2_complete_proof_test.go) · [归档复演](integration/tools/acceptance/replay_beacon_window.py)
+
+原生证明的传输层失败可单独封存端点、请求参数、阶段和原因。常规与历史采集在原读取期限内保留单次超时和连接中断证据，与正常 HTTP 响应采用同一归档预算。离线端点依据归档关闭连接或等待复演客户端自行超时，再由解析器决定是否切换。仅在收到完整响应时归档对应的 HTTP 响应。新增固定块超时取证和无响应复演用例，随批次统一运行。 [RPC 取证](chain-parser-go/internal/rpc/response_recorder.go) · [复演入口](integration/tools/acceptance/current_v2_evidence.py)
+
+## 整单候选收尾与主备历史证据归档（2026-12-03，开发中）
+
+两种报价和免地址估算在候选搜索阶段预留一半剩余时间。ExactIn 须已有消费全部输入的路径，ExactOut 须已有达到目标且未超最大卖出量的路径，才可到时停止扩候选。分配阶段优先重算已证明的整单路径，候选截断独立披露。没有合规整单路径时继续原搜索，硬截止和取消仍生效。 [候选搜索](dex-router/crates/routing/src/lib.rs) · [ExactOut 限额](dex-router/crates/routing/src/exact_out.rs)
+
+Go 历史原始 RPC 按当前采集所有权去重，独立采集各自持有归档引用，已封存采集拒收重复响应。原生证明归档前按离线重放的原生证明字节上限校验，并与网络响应共用预算锁。新增受控用例记录主源 HTTP 503、备用块及主源恢复后的见证，再用归档证明离线恢复同一历史块。用例随批次统一运行。 [归档预算与去重](chain-parser-go/internal/service/history_runtime_source.go) · [离线恢复用例](chain-parser-go/internal/service/native_history_proof_test.go)
+
+## 逐候选费用截止与历史证明写入资格（2026-12-03，开发中）
+
+ExactIn 和 ExactOut 将已绑定 EVM 执行回滚的完整方案从费用排序、原始金额回退和单路径基线排除。费用未知的方案保留原有统一回退规则。回滚带有非零成交金额或绑定冲突时终止请求。已核对结果在同一报价内按计划摘要复用，避免重复候选受剩余费用预算影响。所有已枚举方案都回滚时返回 `SIMULATION_FAILED`，搜索先耗尽时返回 `BUDGET_EXHAUSTED`。新增两种报价方向的回退与全回滚用例。 [候选评估](dex-router/crates/quote-api/src/candidate_costs.rs) · [费用排序](dex-router/crates/optimizer/src/cost_scoring.rs)
+
+`xone-optimizer` 和 `xone-quote-api` 测试目标通过编译。功能回归待本批集中执行。
+
+启用本地费用评估的 ExactIn 和 ExactOut 复用分配阶段截止。已完整评估的全部候选均有费用时，按该范围内的净额排序。若其中一个完整候选的模拟到达阶段截止，记录费用缺失并统一按毛输出或所需输入比较同一批候选。硬截止、取消、视图失效及估值绑定错误仍终止。共享路径费用比较独立披露可选截止，并为最终状态核验留出时间。截断结果保留按原 ID 的访问，后续独立请求可重新计算。 [费用评估](dex-router/crates/quote-api/src/candidate_costs.rs) · [定向用例](dex-router/crates/optimizer/tests/candidate_costs.rs)
+
+EVM 原生历史证明写入前核验已有事实、工厂候选、链身份和语义版本都绑定同一目标。离线重放共用这项校验，再独立复验证明和各投影的摘要。归档解码拒绝大小写别名和重复 JSON 字段，摘要计算错误继续向上返回。新增目标不一致和重复字段用例，随批次集中验证。 [归档格式](chain-parser-go/internal/chain/evm/chain_receipts_history.go) · [写入和重放](chain-parser-go/internal/service/native_history_proof.go)
+
+## Solana 交易准备与费用来源接续（2026-12-03，开发中）
+
+常规 Solana 兑换准备按请求剩余期限和 RPC 数量分配尝试时间。连接失败、可重试 HTTP 状态、过旧视图或过期区块哈希可触发备用来源。每次尝试重新核对链身份和报价状态，重新读取整组账户、区块哈希和费用。请求及读取的响应共用总字节上限。费用字段损坏、链身份冲突和报价状态变化继续终止。独立仿真后的区块哈希核验、提交前复核、单次发送与回执对账沿用准备结果中的配置来源指纹。原有仅一次发送和按签名对账规则继续生效。新增正常 HTTP 用例覆盖首源费用读取遇过期哈希、备用源重新读取账户和费用、以及损坏回执拒绝接续。批次仍待统一验证。 [来源接续](dex-router/crates/execution-preparation/src/lib.rs) · [发送与对账](dex-router/crates/quote-api/src/transaction_lifecycle.rs) · [HTTP 用例](dex-router/crates/quote-api/tests/solana_native_cost.rs)
+
+JSON-RPC 的节点不健康与最低上下文槽位未达到使用 Agave v4.3.0 对应错误码。后者的 HTTP 用例检查切换后仍返回同一账户快照摘要。 [Agave RPC 错误定义](https://github.com/anza-xyz/agave/blob/v4.3.0/rpc-client-api/src/custom_error.rs)
+
+## Solana 交易准备核对 finalized 区块引用（2026-12-03，开发中）
+
+可执行准备结果须从当次账户和费用采集的 RPC 核对报价快照的块哈希、父哈希及时间，并记录账户采集槽的 finalized 块头。两个槽相同时共用一次读取，有直接父子关系时核对父哈希，较远区块仅记录同一来源的观察。`finalizedBlocks` 纳入准备哈希。缺块允许重启完整采集，明确冲突终止并返回 HTTP 409。新增正常 HTTP 用例覆盖同槽、直接父块、缺块接续及块头冲突，随解析和报价批次集中验证。 [准备入口](dex-router/crates/execution-preparation/src/lib.rs) · [HTTP 用例](dex-router/crates/quote-api/tests/solana_native_cost.rs)
+
+## Solana 历史前缀提交后优先换源续扫（2026-12-03，开发中）
+
+实时补扫提交已证明的连续前缀时，若下一槽因来源超时或暂不可读而保留缺口，将该来源指纹与游标一起落盘。下一次领取优先从可用备源读取该槽，原来源仍可接续，且每页重新读取并核对自己的完整证据。并发领取时按各任务的缺口记录分配可用来源。因本地容量或剩余时间估算主动缩页时沿用原来源顺序。历史 RPC 对同时携带结果和错误的回执返回格式错误，拒绝按暂不可读处理。已补主源槽位挂起、前缀提交与备源连续续扫的 Parser 用例，随批次统一运行。 [历史读取](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [游标提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs) · [正常入口回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
+## ExactOut 分配优先级与两种报价的截止收尾（2026-12-03，开发中）
+
+ExactOut 有序枚举先按拆单数量及均衡程度比较。网格超出评估额度时，给三条及以上路线留出一部分评估额度，按有序状态重算比较可行前缀。完成方案只进入一次费用评分，并仍核对目标、实收及最高输入。ExactIn 和 ExactOut 的独立池网格在软截止时保留已找到的最优完整分配，在请求硬期限内重算并核对金额。新增共享池受限预算用例检验较大拆单可进入费用比较、方案只估费一次和胜出计划的整数重放，随批次统一运行。 [ExactOut 分配](dex-router/crates/optimizer/src/exact_out.rs) · [ExactIn 网格](dex-router/crates/optimizer/src/search.rs) · [拆单回归](dex-router/crates/optimizer/tests/exact_out.rs)
+
+## 首批 Solana 池的独立拆单与账户冲突隔离（2026-12-03，开发中）
+
+Raydium CPMM、Raydium CLMM 和经典 SPL Orca 可以使用同一整数网格求解 ExactIn 与 ExactOut。报价图与路径重算会排除不同池共用可写账户的情况，共用只读 mint 和配置仍可入图。胜出方案继续按完整快照重算。ExactIn 明确执行 Solana 聚合金额的原子单位 `u64` 限制，网格遇到可能影响最优性的金额上界时恢复有序枚举。回归用原程序的 Raydium 多 seed 池对照双向整数穷举，另加入 vault 写入与配置读取冲突用例。代码随解析与报价批次统一验证。 [账户检查](dex-router/crates/domain/src/solana_pool_accounts.rs) · [网格求解](dex-router/crates/optimizer/src/search.rs) · [双向与冲突用例](dex-router/crates/optimizer/tests/rayclmm_seed_shared.rs)
+
+## Solana 正常流保留等待原生 Bank 证明的帧（2026-12-03，开发中）
+
+首次启动和已在线的 Yellowstone 解析在原生签名证明迟到时保留已写入 WAL 的帧，在同一会话等待对应 Bank。等待时撤回已发布报价范围，证明到达后在原游标位置恢复组装。连接、空闲及已开始的 finalized 屏障共同限制等待时间，权限、格式与身份错误直接结束。新增首次启动、连续块迟到证明、超时后从已提交水位重放的正常服务用例，随批次统一运行。 [正常流](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [服务用例](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
+## Solana 原生报价账户证明绑定费用结果（2026-12-03，开发中）
+
+Yellowstone 报价的独立仿真从 owner 获取当前区块的版本证据，按准备适配器核对池、vault、mint、配置、程序和适用的 tick 或 bin 账户。必需账户缺失或同槽版本、账户摘要冲突时终止，传输不可用可尝试另一 configured source。证明读取共享绝对期限和响应上限。费用结果披露 `quoteBankCoverage`，绑定原证明摘要并记录已核对和采集数量。候选费用排序、完整历史 Bank 和生产资格仍待相关验收。新增缺 vault 与篡改账户回归，修正受控 Orca 提供端的 finalized 块头及证明夹具。 [费用证据入口](dex-router/crates/quote-api/src/solana_simulation.rs) · [Orca HTTP 用例](dex-router/crates/quote-api/tests/orca_reward.rs)
+
+## 多链联合报价验收采集器（2026-12-03，开发中）
+
+新增 §23.9 的正常服务采集入口。在同一窗口并发记录多链 ExactIn、ExactOut 的 FAST 或 VERIFIED 响应，核对费用目标所用快照、金额守恒、报价年龄及旧代拒绝。固定独立参考文件摘要，只有完整快照、请求和范围相同才计算差值。进程退出前后保持报价采集，记录故障后的首个有效报价、P99、拒绝分类、CPU 与 RSS。门槛由验收计划提供，原始记录附摘要。真实多链高峰、日志、compaction、独立故障域及批准门槛仍待执行验收。 [运行与计划格式](integration/README.md#multi-chain-quote-and-failover-window) · [采集器](integration/tools/acceptance/joint_quote_window.py)
+
+## 报价实际候选与整数网格证据（2026-12-03，开发中）
+
+ExactIn、ExactOut 的正常报价与免地址估算同时披露保留路径顺序摘要、有效拆单上限、整数拆分规则及评估额度。即使搜索截断或协议无适用上界，也保留实际送入分配器的范围。联合采集器从固定的独立参考文件重算路径摘要，并核对快照、请求、网格及费用估值版本。有费用评分时用同一候选评分目标核对单路线基线。新增 HTTP 与采集器用例，随开发批次统一验证。 [报价范围实现](dex-router/crates/quote-api/src/objective_bounds.rs) · [联合采集](integration/tools/acceptance/joint_quote_window.py)
+
+ExactIn 与 ExactOut 在订单原子量小于配置份数时采用一原子一份的等价网格。实际网格份数随报价范围披露。ExactIn 的大拆单预评估和后续枚举共享已评估的完整方案集合。独立池网格复用已核算的整单路径，最终拆单仍在完整快照上重放。新增小额网格双向对照与预评估去重用例，功能回归随批次统一执行。 [ExactIn 分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut 分配](dex-router/crates/optimizer/src/exact_out.rs)
+
+## EVM 常规链头和报价锚点备用源接续（2026-12-03，开发中）
+
+原生 EVM 移动头在初始握手或读取暂不可用时按原期限与字节配额尝试备用来源。若已看到有效头，后续来源须确认其固定高度和哈希。选定移动头后，正文重试继续使用已选头及已结算目标。报价 HEAD 与 Avalanche 结算复核使用同一预算机制。源身份、头部冲突和记录失败仍终止，常规发布保留逐来源正文及回执见证。新增主源标签不可用、正文切源固定目标、报价 Bank 复核以及同高冲突回归，随批次统一运行。 [链头读取](chain-parser-go/internal/chain/evm/native_head.go) · [正文接续](chain-parser-go/internal/chain/evm/chain_receipts_rpc.go) · [用例](chain-parser-go/internal/chain/evm/native_head_test.go)
+
+## 报价搜索复用固定快照校验（2026-12-03，开发中）
+
+ExactIn 和 ExactOut 在同一候选搜索中复用固定池快照的依赖及可用性检查。每次探路只复制一次用于回放的池状态，后续路径从同一原快照开始。分配器对已经推进的池状态继续逐次校验，整条路径回放成功后才提交余额和共享池变化。双向候选与独立逐路径重算的对照随报价批次验证。 [顺向搜索](dex-router/crates/routing/src/lib.rs) · [逆向搜索](dex-router/crates/routing/src/exact_out.rs)
+
+## 官方 Ethereum Uniswap V2 常规报价状态证明（2026-12-03，开发中）
+
+原生 EVM 解析可从同块 Factory 和 Pair 的账户及存储证明直接读取普通 Uniswap V2 池的储备。配置固定 Ethereum genesis、官方 Factory、Pair runtime 和 `3/1000` 费率。静态池与动态池共同核验 runtime 哈希、双向注册、代币顺序和锁状态。功能回归覆盖证明冲突、获取储备的字段切分及 RPC getter 无法影响结果。公开验收增加静态池双向 ExactIn、ExactOut，并沿用动态发现和重启回归。主网验收待集中运行。 [解析入口](chain-parser-go/internal/chain/evm/v2_native_state.go) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+Go 的 `config` 和 `evm` 测试二进制及 Python 验收入口已通过编译检查。功能用例待本批集中执行。
+
+## 官方 Uniswap V3 常规报价状态证明（2026-12-03，开发中）
+
+原生 EVM 解析可对官方 Uniswap V3 静态池和动态池启用同块状态证明。按内置链与 Factory 身份核对双向池注册、费级和 tick spacing，并把报价使用的价格、流动性、协议费、bitmap、初始化位及 tick 流动性绑定到执行状态根和已验证字节码。所有证明共用正常区块预算，读取不同值则拒绝发布。公开连续窗口采集器可启用该模式并留存回放输入。历史槽位对照与配置拒绝用例随批次统一运行。 [常规状态证明](chain-parser-go/internal/chain/evm/v3_native_state.go) · [连续窗口](integration/tools/acceptance/public_evm_window.py)
+
+BNB Smart Chain 的 Pancake V2 静态池和动态池可启用 `pancake_v2_state_proof`。解析器从同块状态根核对 Factory 与 Pair 的原部署代码哈希、双向注册、代币顺序、锁和打包储备，供正常报价使用。以已归档的官方 Solidity 0.5.16 输入重编，Factory 与 Pair 的完整运行时代码摘要均对应原部署，编译器给出的 `getPair`、储备和锁槽分别为 2、8 和 12。连续窗口与工厂发现联验均已接入证明模式。功能回归与真实主网双源联验随批执行。 [原生状态读取](chain-parser-go/internal/chain/evm/v2_native_state.go) · [连续窗口](integration/tools/acceptance/public_evm_window.py) · [工厂发现](integration/tools/acceptance/r02_public_factory_process.py)
+
+BNB Smart Chain 的普通 Pancake V3 池可启用 `pancake_v3_state_proof`。静态池与工厂发现池共用原部署字节码、不可变量及同块状态根校验。按 Solidity 0.7.6 原部署布局核对 Factory 费级、双向池注册、两字打包的 Slot0、流动性、bitmap、初始化 tick 流动性和空 LM 指针。连续窗口及工厂发现验证均可开启该模式，保留合约报价对照。功能回归及主网双源验证随批执行。 [状态证明](chain-parser-go/internal/chain/evm/v3_native_state.go) · [原部署字节码](chain-parser-go/internal/chain/evm/pancake_v3_runtime.go)
+
+## Base 与 OP Mainnet V2 报价状态证明（2026-12-03，开发中）
+
+Base Aerodrome V2 与 OP Mainnet Velodrome V2 的稳定池和波动池可启用 `op_stack_v2_state_proof`。从同块状态根核对官方 Factory、双向池注册、克隆和实现代码，读取储备、精度、曲线、锁状态和费率。原部署 Solidity 0.8.19 布局给出的池储备均在槽 20 和 21，Factory 的注册及自定义费率槽按部署选择。费率覆盖包含显式零费的 420 标记。动态目录用同块注册证明准入，连续窗口与固定块工厂发现保留独立合约报价对照。功能回归及主网双源验证随批执行。 [状态证明](chain-parser-go/internal/chain/evm/op_stack_v2_state.go) · [部署识别](chain-parser-go/internal/config/op_stack_v2_state_proof.go)
+
+## Avalanche LFJ v2.1 报价状态证明（2026-12-03，开发中）
+
+Avalanche 原生区块模式可启用 `lfj_v21_state_proof`。静态池与动态目录复用同块 Factory 注册证明和原部署身份，核对注册的 bin step、池地址和路由标记。两代经核对的 v2.1 池实现使用同一布局，报价直接读取经 Coreth 执行状态根证明的动态费参数、储备、协议费、三层 bin 索引、各 bin 储备与份额及预言机样本。池的实际代币余额由绑定字节码和存储的 `balanceOf` 核对，已核对的 Avalanche USDC 和 USDT 代理每块验证实现指针。固定结算窗口与工厂发现接入证明模式，功能、真实 RPC 预算及主网联验随批执行。 [状态读取](chain-parser-go/internal/chain/evm/lfj_native_state.go) · [代币证明](chain-parser-go/internal/chain/evm/avalanche_token_balance.go)
+
+## Base Aerodrome Slipstream 报价状态证明（2026-12-03，开发中）
+
+原版 Slipstream 可启用 `slipstream_state_proof`。两个报价 profile 共用 Factory 双向登记、克隆和实现代码、价格、流动性、bitmap 和 tick 证明。带费用上下文的池继续校验动态及自定义费用、调用方折扣、Voter、奖励字段和预言机观测。代币余额使用已证明的代码和存储，在所选调用方上下文中执行 `balanceOf`。Base USDC 代理每块核验已审阅的实现指针。固定块发现、重启和连续子块已接入证明模式，功能回归和真实数据联验随批执行。 [状态证明](chain-parser-go/internal/chain/evm/slipstream_native_state.go) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+## Arbitrum SushiSwap V2 的发现与报价状态证明（2026-12-03，开发中）
+
+Arbitrum 原版 Factory 的 `PairCreated` 已接入动态池目录。`sushiswap_v2_state_proof` 同时覆盖静态池与发现池，从同一 Nitro 执行状态根核对 Factory 槽 3 的双向登记，以及池代码、代币顺序、锁和打包储备。V2 池未注入流动性时仍留在目录，Router 从报价图去掉双向边，后续储备恢复时重新加回。验收入口覆盖 `259305679` 的空池发现、现有混合报价和连续块。Tenderly 对两个固定高度的 `eth_getProof` 返回超出证明窗口，固定历史联验可指定归档证明来源。功能回归与真实数据验收随批执行。 [状态证明](chain-parser-go/internal/chain/evm/v2_native_state.go) · [报价图](dex-router/crates/routing/src/lib.rs) · [验收入口](integration/tools/acceptance/r02_public_factory_process.py)
+
+## BNB Smart Chain 第四代 Pancake V3 LM 报价状态证明（2026-12-03，开发中）
+
+`pancake_bsc_lm_state_proof` 接入常规解析与动态发现。原部署布局用于证明池登记、价格、费率、流动性、tick、预言机、实际代币余额，以及 MasterChef 的奖励周期和池权重。第四代 LM 与前三代前置合约各按编译器布局验证同块 tick 数据和适用的迁移标记。触发 LM 指针迁移恢复前，先证明 `0x10008` 的新值。新增可用归档 RPC 复验 `29238255` 与 `29238256` 的入口，区块和回执沿用原留存，账户 proof 仍待取得。功能回归和主网联验随批执行。 [状态证明](chain-parser-go/internal/chain/evm/pancake_bsc_lm_native_state.go) · [历史复验](chain-parser-go/internal/service/catalog_runtime_native_test.go)
+
+## EVM 状态证明的 RPC 参数兼容和归档回放（2026-12-03，开发中）
+
+`eth_getProof` 的区块哈希参数返回 `-32602` 时，可在原预算内改用已验证目标区块的高度。只有通过账户和存储证明校验后，当前批次才复用同一来源的高度参数。校验仍绑定原执行状态根，包括 Avalanche 由后继头结算的目标状态。BSC 两个公开节点将历史证明窗口超限报为 `-32602`，现识别为来源不可用，普通多来源配置可尝试下一来源。归档按原来源和原参数保留响应并复演。新增同高度异根、成功后复用、窗口错误切换和错误响应混入结果的回归。两个 LM 历史固定块仍需可读的归档提供方。 [证明入口](chain-parser-go/internal/chain/evm/chain_receipts_rpc.go) · [归档回放](integration/tools/acceptance/replay_beacon_window.py)
+
+## 储备型 V2 的整数拆单金额界（2026-12-03，开发中）
+
+Uniswap V2、SushiSwap V2 与固定费率 Pancake V2 的金额界保留各条路径的原储备曲率。按共同边际价格构造覆盖所有输入分配的输出上界，ExactOut 用同一上界反推达到目标的最低输入。根号和中间定点数按保守方向取整。保留路径与独立遍历的图范围共用实现，跨方向重复使用同一物理池时继续省略证明。新增双池整数穷举样本，核对费率与储备不等时两种报价的金额界都可收紧至最优整数值。功能回归随批执行。 [金额界](dex-router/crates/optimizer/src/constant_product_bound.rs) · [独立曲线](dex-router/crates/optimizer/src/reserve_curve_bound.rs)
+
+## 已达金额界的报价提前停止整数枚举（2026-12-03，开发中）
+
+正常 ExactIn 和 ExactOut 先让整单候选完成同快照重算。当完整网格超过评估额度，且最佳整单达到覆盖保留路径及网格外拆分的金额界时，纯金额求解可以结束。ExactOut 同时要求精确交付目标数量，保留实收与拆单数量的排序规则。报价与估算披露 `stoppedAtAmountBound`、零差距及实际网格覆盖。带费用评分继续比较候选。另修复 ExactOut 去重把 Orca 原生两跳和顺序两跳误判为同一候选，两种指令现在独立试算和比较。新增功能回归随批运行。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
+
+## 独立储备池的网格外整数拆单（2026-12-03，开发中）
+
+正常报价与估算可用独立储备型 V2 路径的共同边际价格生成网格外候选。ExactIn 分配输入，ExactOut 分配目标输出，累计整数边界守恒原子单位。候选共用原评估次数、截止时间、拆单上限、路径回放及费用排序，固定网格继续按原有策略搜索。结果披露额外评估数量和选中方案是否位于网格外。新增双池回归对照三份固定网格，102 个输入的输出由 191 提高到 192，108 个输出的输入由 57 降到 56，并覆盖只允许 56 个输入时的完整成交。功能回归随批运行。 [候选生成](dex-router/crates/optimizer/src/reserve_curve_bound.rs) · [整数分配回归](dex-router/crates/optimizer/tests/grid_oracle.rs)
+
+## 标准 V2 共享 DAG 的多分支整数拆单（2026-12-03，开发中）
+
+同一分叉与汇合之间最多八条物理池互斥的标准 Uniswap V2 分支可重新分配。整数分配可在预算内穷举时直接求解。大额 ExactIn 分配输入，ExactOut 分配目标输出，使用分支储备曲线补充固定整数网格。分支试算全图共用 256 次预算，最终按原执行顺序重放完整 DAG，并保留比例计划参加比较。新版候选哈希同时用于报价和执行计划重算。两种报价的整数守恒、收益和哈希回归随批执行。 [共享 DAG 求解](dex-router/crates/optimizer/src/shared_v2/dag.rs) · [HTTP 回归](dex-router/crates/quote-api/tests/exact_out.rs)
+
+共用前缀和后缀的四种候选复用同一整数分配器。分支公用物理池时继续按原顺序执行比例方案。新分配须完整重放并改善最终金额才会取代可用的原方案。ExactOut 继续校验最大输入和精确交付。新版候选哈希在报价与执行绑定两侧一致。HTTP 回归覆盖前缀两种金额模式的小额穷举，独立原版 Router 重放脚本按候选分配生成前缀、后缀和 DAG 的链上交易。 [共享流程](dex-router/crates/optimizer/src/shared_v2.rs) · [原版合约重放](integration/tools/ci/ordered-v2-split-replay.cjs)
+
+## 候选费用模拟暂不可用时继续报价（2026-12-03，开发中）
+
+ExactIn 和 ExactOut 将费用模拟器繁忙、临时进程退出或单次模拟超时记为候选费用缺失。只有同批完整候选都有合格费用时才按净额排序。遇到备用协议池所用 Factory 超出本地执行器范围，也可继续进行同快照毛额比较。费用绑定、worker 身份和核算异常仍会拒绝。暂时缺失费用的结果在后续请求中重新计算；逐候选费用覆盖不足时，共享路径的费用对照不会绑定为执行选择。新增两种报价共同使用繁忙 worker 的回归。 [费用分类](dex-router/crates/quote-api/src/candidate_costs.rs) · [缓存资格](dex-router/crates/quote-api/src/state_policy.rs)
+
+Solana 候选费用排序现在保留同 Bank 指令失败证据。SBF 回包绑定原始交易、失败指令、计算量和未修改的源 Bank。ExactIn 与 ExactOut 从净额比较和毛额回退中排除此候选，其余候选继续按同一口径比较。缺少签名价格时仍可识别已证实回滚。账户、交易和计划绑定错误继续终止读取，普通独立模拟保留原有错误接口。新增绑定冲突、预检失败与拒绝结果费用披露用例，随批次统一执行。 [SBF 回包](dex-router/crates/simulation/src/solana_sbf.rs) · [候选排序](dex-router/crates/quote-api/src/candidate_costs.rs)
+
+有多个完整方案可尝试时，费用评估提早结束，给 ExactIn 和 ExactOut 的整数分配留出四分之一的阶段时间。尚有候选和额度时，单次仿真至多使用剩余费用窗口的一半。共享前缀、后缀和 DAG 比较也为后续方案留出时间。单次仿真截止与整体费用截止分别披露，已绑定的回滚仍从同批候选排除，缺费时按同一毛额口径比较。 [仿真预算](dex-router/crates/quote-api/src/candidate_costs.rs)
+
+共享候选先按执行可用性与零费用金额排序，确定有限仿真的尝试次序。最终仍以经审计的同快照、同估值净额比较。净额相同时，ExactIn 优先实收更多的方案，ExactOut 优先扣款更少、再比较实收。报价记录共享候选的额外仿真次数和次数上限触发情况。 [候选比较](dex-router/crates/quote-api/src/candidate_costs.rs)
+
+联合窗口按请求场景记录块高或 slot 的前进次数，从上一阶段沿用已观察的 writer、规范链和在线代次下界。验收可要求阶段内持续前进，并识别重新服务旧权限或同代不同分叉的情况。新增有符号费用目标的独立参考比较，复算费用扣减并核对估值和费用范围，保留全链费的完整性标记。 [联合窗口](integration/tools/acceptance/joint_quote_window.py)
+
+累计代码编译检查通过。Go Parser 完成 `go build ./...`，Solana Parser 和 Router 的报价、路由、优化、执行准备测试目标通过 `cargo check --tests`。该轮修复了 Solana 账户请求的所有权、EVM 独立验证的 RPC 接口和历史测试夹具。功能回归和主网联验待统一执行。
+
+## Solana 同 Bank 候选网络费评分（2026-12-03，开发中）
+
+为正常 ExactIn 与 ExactOut 接入可配置的 Solana 逐候选费用。单池默认消息的账户读取、recent blockhash 和费用观察必须与报价处于同一 finalized Bank，owner 核对报价账户版本，SBF 复算实际输入、到账和消息网络费。SOL 和经典 SPL WSOL 作为比较币种时按同单位算费，留存租金单列。部分候选缺少合格费用时，整批采用毛额排序。当前模型仍需实测同 Bank 主网覆盖率，扩展跨池执行和其他币种估值。 [候选执行](dex-router/crates/quote-api/src/solana_simulation.rs) · [费用排序](dex-router/crates/quote-api/src/candidate_costs.rs)
+
+已编写双向 HTTP 用例，覆盖原 SBF 同 Bank 网络费和费用 slot 前进后回退。Go Parser 构建、Rust Parser 测试目标及 Router 报价和配置测试目标编译通过。HTTP 和主网用例随功能批次统一运行。 [HTTP 用例](dex-router/crates/quote-api/tests/solana_native_economics.rs)
+
+## Solana 候选网络费的签名价格换算（2026-12-03，开发中）
+
+多跳与拆单的费用评估在 SBF 执行前核对准备器生成的逐跳池、币种、整数金额、路径结束位置、Orca 原生两跳标记及整单限额。常规 ExactIn 和 ExactOut 的报价 ID 同时绑定所选 Solana 网络费证据和本次是否按费用调整排序。原生 lamports 计价和签名换算共用该绑定。路径和报价身份回归随本批统一执行。 [逐跳核验](dex-router/crates/quote-api/src/solana_simulation.rs) · [费用证据](dex-router/crates/quote-api/src/candidate_costs.rs)
+
+正常 ExactIn 和 ExactOut 可以用服务端配置的签名价格，把已核对的同 Bank 网络费换算成其他 SPL 币种的原子单位。价格绑定创世哈希、slot、块哈希、父哈希、区块时间和 mint，且必须覆盖本次报价预算窗口。一个请求固定使用同一价格簿。费用乘除用宽整数计算，最后只向上取整一次。报价分别披露实际 lamports、用于排序的币种费用和签名价格证据，换算证据纳入报价 ID。价格缺失、验签失败或时效和锚点不匹配时整批按毛额排序。配置已接入 Go Parser、Rust Parser 和 Router 的共同校验，签名用例覆盖舍入、换父块、时效和阈值。真实价格发布及同 Bank 费用的主网联验仍待执行。 [配置与价格簿](dex-router/README.md) · [换算校验](dex-router/crates/quote-api/src/solana_valuation.rs)
+
+Router 和 Rust Parser 配置的 Rust 测试目标通过编译，Go Parser 配置包通过编译，差异检查通过。
+
+## Solana 历史补扫复用 RPC 名额和已知页边界（2026-12-03，开发中）
+
+历史补扫先读取两槽估算大小，后续波次按剩余字节最多排入四槽。签名或交易响应先完成后，后槽可立即使用空出的 RPC 名额，并仍按 slot 保留连续证据。上一页已持久化后继槽及其父链时，下一页可在打开锚点和精确枚举期间提前读取该槽。首次枚举、块哈希、父哈希及关闭锚点仍须核对。本批新增受控回归，覆盖慢中间槽、并行开页和后继冲突。主网持续追赶速率仍待联验。 [补扫读取](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [持久化边界](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
+`xone-solana-ingest` 测试目标通过编译。功能回归与主网验收待解析和最佳兑换量的剩余代码补齐后集中运行。
+
+## Solana 历史正文超限时保留已读前缀（2026-12-03，开发中）
+
+每次历史 RPC 尝试在原字节预算内为元数据预留八分之一的剩余额度，最多 32 KiB。完整块和签名视图不能占用这部分额度。后段读到单响应或正文合计上限时，已完整读取的连续前缀可以单独核对槽位枚举、后继块和结束锚点后提交。超限出现在首块且没有可提交前缀时，维持原游标并按原规则重试。新增受控用例覆盖较晚槽的完整响应超限及元数据保留额度，功能回归与主网持续追赶验收随批次运行。 [补扫实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
+
+`xone-solana-ingest` 测试目标使用工作区已有的锁定版本 RocksDB 静态库通过编译，差异检查通过。
+
 ## Solana 历史末批交易与后继边界重叠读取（2026-12-03，P0-1）
 
 最后一批交易回执读取期间，有空闲请求名额时即核对完整页的后继块。每页最多四个请求在途，共用原有解码字节与来源期限预算。交易读取缩短页范围时丢弃完整页的后继回执，重新证明实际提交边界。关闭锚点在交易和对应边界回执齐备后读取。 [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#finalized-rpc-history)
@@ -7300,6 +7542,20 @@ Rust 库 81 项、常规历史回补集成 35 项通过，3 项独立环境用�
 常规 Parser 在本地 tonic 和 RocksDB 上完成两次预算触发的旋转。后一封存段包含两代 WAL 的八帧。命令在独立进程中复算槽位 `104–106`，覆盖 v1 与 v2 原生清单，并核对失败连接尾帧及重连首个 ping 的原始哈希。命令结果逐字段匹配进程内复验，归档目录的文件清单和每个文件的 SHA-256 均一致。错误外部摘要、修改后重新给定摘要的错误末 Bank、篡改及缺失原生清单均被拒绝。 [归档回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
 
 Rust 单元回归及普通 Yellowstone 集成回归通过，后者 23 项通过、5 项独立环境用例跳过。本轮封存证据来自受控本地流。Solana 主网同源原生 Bank 回放、持续追赶及独立故障域仍待验收。
+
+## 封存 Solana 原生 Bank 的逐槽证据与 RPC 见证（2026-12-03，开发中）
+
+`source-evidence-rust --verify-segment --bank SLOT --blockhash HASH` 按指定槽位和区块哈希从封存段复原原生 Bank。整段帧链、独立账户清单和末 Bank 均通过核对后，才输出普通解码器得到的范围内池状态、账户写入 Bank 和版本、账户指纹以及有序交易主签名。证据摘要绑定封存校验和与目录身份。集成命令 `verify-native-archive` 从外部 finalized RPC 核对创世哈希、父块、区块时间和完整主签名顺序。新增跨会话选槽、错误槽哈希组合、命令输出一致性及外部见证篡改回归。运行需要真实 owner 封存段及可信清单摘要，主网原生历史 Bank 联验随本批执行。 [离线复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment) · [RPC 见证](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
+Rust Parser、离线工具和测试目标使用仓库现有的 RocksDB 静态库通过编译，Python 验收工具通过语法检查。
+
+`verify-native-archive` 可在 finalized RPC 见证通过后调用 `xone-historical-solana-quote`。该入口将与可信归档摘要及证据摘要绑定的池状态装入进程内副本，复用 Router 正常的金额估算、路由搜索、拆分优化及质量证据。结果包含同一 Bank 的精确输入与精确输出估算，绑定请求和路由策略摘要。归档选槽报告也保留范围内账户的原始字节、所有者、租金时期、余额和写入身份，供后续原程序复验使用。新增回归以 Raydium CPMM 既有执行样本核对两种金额，覆盖证据篡改与钱包请求拒绝。真实主网封存段上的联验、原生执行与持续追赶仍待验收。 [复验入口](dex-router/crates/quote-api/src/historical_quote.rs) · [运行方式](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
+
+新增 `--native-single-pool`，在独立 finalized 见证和 Router 估算完成后，用归档账户、Clock 和原程序在本地复算单次交换。覆盖经典 SPL 的 Raydium CPMM、Raydium CLMM 和 Orca，检查实际扣款、池金库变化和收款到账，并对报价阈值做一最小单位的反例。新目录可声明 `capture_execution_accounts`，源注册、原生 Bank 清单及封存证据共同覆盖执行依赖。封存回执记录发布时的池范围，离线按每份回执复原。复验使用隔离的本地资金和固定运行时，真实主网历史执行、跨池及拆分执行、持续追赶和独立故障域仍随批验收。 [原程序复验入口](integration/tools/acceptance/r01_public_catalog_solana_bank.py) · [归档运行方式](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
+
+`--native-route` 将精确输入、精确输出的多跳和拆分分配交给正常交易构造器。归档复验在同一笔本地交易中按序执行，可复用跨路径的物理池，也可使用 Orca 原生两跳。复验核对实际总扣款、收款、中间账户余额、共享金库变化和 Token-2022 代扣，产物绑定报价与归档证据摘要。共享池拆分和 Orca 原生两跳的现有回归已加入归档交易构造检查。真实主网原程序联验与批量回归待执行。 [交易构造](dex-router/crates/execution-preparation/src/raydium_route.rs) · [归档联验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
+`capture-native-archive` 将正常 Yellowstone Parser、预算触发封存、历史 Bank 复原、独立 finalized RPC 和 Router 原程序差分接入同一入口。在隔离目录启动 Parser，仅从它本次封存的段中选择最新 Bank。复验前记录归档校验和及已固定的报价请求摘要，独立见证或本地执行失败后可复用该封存段。端到端输出在两类验证成功后写出，适用范围由实际选中的路由决定。真实主网运行依赖同源原生 Bank 导出器，目前仍待联验。 [联验命令](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
 
 ## Solana 主网历史冷恢复可重复验收（2026-12-03，P0-1）
 

@@ -67,6 +67,7 @@ fn actual_migrate_created_pool_handoff_replaces_completed_curve_without_a_wrap_e
         let zero = c["kind"] == "sell";
         let amount: Amount = c["amount"].as_str().unwrap().parse().unwrap();
         let edge = Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: amm.protocol.clone(),
             pool_id: amm.pool_id.clone(),

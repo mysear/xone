@@ -97,6 +97,11 @@ async fn common_v2_prefix_replays_once_and_funds_both_branches() {
 }
 
 #[tokio::test]
+async fn common_v2_prefix_finds_the_best_atomic_split_of_two_branches() {
+    assert_shared_v2_flow(false, true).await;
+}
+
+#[tokio::test]
 async fn shared_v2_dag_funds_branches_and_rejoins_before_the_last_swap() {
     assert_shared_v2_flow(true, false).await;
 }
@@ -204,13 +209,17 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             assert_eq!(tail["amountOut"], candidate["buyAmount"]);
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-dag/2", &quote["planHash"], candidate)).unwrap()
+                hash(&("xone-shared-v2-dag/3", &quote["planHash"], candidate)).unwrap()
             );
         } else {
             assert_eq!(steps.len(), 3);
             assert_eq!(
                 amount(&candidate["buyAmount"]),
                 amount(&steps[1]["amountOut"]) + amount(&steps[2]["amountOut"])
+            );
+            assert_eq!(
+                flow["candidateHash"],
+                hash(&("xone-shared-v2-prefix/2", &quote["planHash"], candidate)).unwrap()
             );
         }
         for step in steps {
@@ -245,7 +254,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
         } else {
             assert_eq!(candidate["sellAmount"], total);
         }
-        if dag {
+        if dag || atomic_split {
             // Independent integer oracle using the test bank's reserves.
             let forward =
                 |reserve: u128, input: u128| input * 997 * reserve / (reserve * 1000 + input * 997);
@@ -272,39 +281,53 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             };
             if kind == "EXACT_IN" {
                 let available = forward(10_000_000, sell);
-                let output = grid(available)
-                    .map(|left| {
-                        let a = forward(direct, left);
-                        let b = forward(other, forward(other, available - left));
-                        (a, b)
+                let replay = |left| {
+                    let a = forward(direct, left);
+                    let b = forward(other, forward(other, available - left));
+                    (a > 0 && b > 0).then(|| {
+                        if dag {
+                            forward(10_000_000, a + b)
+                        } else {
+                            a + b
+                        }
                     })
-                    .filter(|(a, b)| *a > 0 && *b > 0)
-                    .map(|(a, b)| forward(10_000_000, a + b))
-                    .max()
-                    .unwrap();
+                };
+                let output = grid(available).filter_map(replay).max().unwrap();
+                let selected = amount(&candidate["buyAmount"]);
                 if atomic_split {
-                    assert_eq!(output, 27);
-                    assert_eq!(candidate["buyAmount"], output.to_string());
+                    assert_eq!(output, if dag { 27 } else { 28 });
+                    assert_eq!(selected, output);
                 } else {
                     assert_eq!(output, 69_191);
-                    assert_eq!(candidate["buyAmount"], output.to_string());
+                    let best = (1..available).filter_map(replay).max().unwrap();
+                    assert!(
+                        selected > output && selected <= best,
+                        "{selected} in ({output}, {best}]"
+                    );
                 }
             } else {
-                let required = reverse(10_000_000, sell).unwrap();
-                let input = grid(required)
-                    .filter_map(|left| {
-                        let a = reverse(direct, left)?;
-                        let b = reverse(other, reverse(other, required - left)?)?;
-                        reverse(10_000_000, a + b)
-                    })
-                    .min()
-                    .unwrap();
+                let required = if dag {
+                    reverse(10_000_000, sell).unwrap()
+                } else {
+                    sell
+                };
+                let replay = |left| {
+                    let a = reverse(direct, left)?;
+                    let b = reverse(other, reverse(other, required - left)?)?;
+                    reverse(10_000_000, a + b)
+                };
+                let input = grid(required).filter_map(replay).min().unwrap();
+                let selected = amount(&candidate["sellAmount"]);
                 if atomic_split {
-                    assert_eq!(input, 75);
-                    assert_eq!(candidate["sellAmount"], input.to_string());
+                    assert_eq!(input, if dag { 75 } else { 73 });
+                    assert_eq!(selected, input);
                 } else {
                     assert_eq!(input, 101_244);
-                    assert_eq!(candidate["sellAmount"], input.to_string());
+                    let best = (1..required).filter_map(replay).min().unwrap();
+                    assert!(
+                        selected < input && selected >= best,
+                        "{selected} in [{best}, {input})"
+                    );
                 }
             }
         }

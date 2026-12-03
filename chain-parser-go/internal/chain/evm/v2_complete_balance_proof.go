@@ -1,6 +1,8 @@
 package evm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -12,6 +14,14 @@ import (
 // universal ERC20 storage layout. This only proves this zero-caller view; token
 // transfer behavior, consensus authority and production execution remain separate.
 func (batch *accountProofBatch) verifyNativeV2Balance(reader *Adapter, token, owner string, expected domain.Amount) error {
+	return batch.verifyProvenTokenBalance(reader, token, owner, expected, "")
+}
+
+func (batch *accountProofBatch) verifyProvenTokenBalance(reader *Adapter, token, owner string, expected domain.Amount, expectedCodeSHA string) error {
+	return batch.verifyProvenTokenBalanceFrom(reader, token, owner, expected, expectedCodeSHA, domain.SingletonZeroAddress, false)
+}
+
+func (batch *accountProofBatch) verifyProvenTokenBalanceFrom(reader *Adapter, token, owner string, expected domain.Amount, expectedCodeSHA, caller string, allowPush0 bool) error {
 	ctx := batch.ctx
 	account, err := batch.read(token, nil)
 	if err != nil {
@@ -24,6 +34,12 @@ func (batch *accountProofBatch) verifyNativeV2Balance(reader *Adapter, token, ow
 	if err != nil {
 		return err
 	}
+	if expectedCodeSHA != "" {
+		digest := sha256.Sum256(code)
+		if hex.EncodeToString(digest[:]) != expectedCodeSHA {
+			return errors.New("STATE_VIEW_TOKEN_CODE")
+		}
+	}
 	var delegate *committedViewDelegate
 	slots := map[common.Hash]common.Hash{}
 	if batch.adapter.Chain.Key == "evm:10" && token == opUSDCAddress {
@@ -31,10 +47,21 @@ func (batch *accountProofBatch) verifyNativeV2Balance(reader *Adapter, token, ow
 		if err != nil {
 			return err
 		}
+	} else if batch.adapter.Chain.Key == "evm:43114" {
+		delegate, err = batch.avalancheTokenDelegate(reader, token, code, slots)
+		if err != nil {
+			return err
+		}
+	} else if batch.adapter.Chain.Key == "evm:8453" && token == baseUSDCAddress {
+		delegate, err = batch.readPinnedTokenDelegate(reader, token, code, slots, baseUSDCProxy)
+		if err != nil {
+			return err
+		}
 	}
 	input := append(common.FromHex("0x70a08231"), common.LeftPadBytes(common.FromHex(owner), 32)...)
 	for round := 0; round <= committedViewSlots; round++ {
-		output, missing, err := executeCommittedViewWithDelegate(ctx, code, common.HexToAddress(token), input, slots, delegate)
+		output, missing, err := executeCommittedViewFrom(ctx, code, common.HexToAddress(token), input, slots, delegate,
+			common.HexToAddress(caller), allowPush0)
 		if missing == nil {
 			if err != nil {
 				return err

@@ -2,8 +2,137 @@ package config
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+
+	"xone/chain-parser-go/internal/domain"
 )
+
+func TestUniswapV2StateProofRequiresOfficialEthereumScope(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.Key = "evm:1"
+	chain.Genesis = officialV3Deployments[chain.Key].Genesis
+	chain.BlockIntegrity = "known-evm-native-commitments-v2"
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	chain.UniswapV2StateProof = true
+	chain.Pools = []PoolConfig{{ID: "0x" + strings.Repeat("3", 40), Protocol: "uniswap-v2", Token0: "0x" + strings.Repeat("1", 40), Token1: "0x" + strings.Repeat("2", 40), FeeNumerator: 3, FeeDenominator: 1000,
+		V2: &V2PoolConfig{ExpectedFactory: EthereumUniswapV2Factory, ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}}
+	if err := c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Chain)
+	}{
+		{"wrong genesis", func(ch *Chain) { ch.Genesis = "0x" + strings.Repeat("1", 64) }},
+		{"legacy block", func(ch *Chain) { ch.BlockIntegrity = "" }},
+		{"unbound pool", func(ch *Chain) { ch.Pools[0].V2 = nil }},
+		{"incorrect fee", func(ch *Chain) { ch.Pools[0].FeeNumerator = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := *chain
+			candidate.Pools = append([]PoolConfig(nil), chain.Pools...)
+			tc.change(&candidate)
+			mutated := c
+			mutated.Chains = []Chain{candidate}
+			if err := mutated.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_UNISWAP_V2_STATE_PROOF" {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestUniswapV3StateProofRequiresPinnedOfficialFactoryAndNativeScope(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.Key = "evm:1"
+	official := officialV3Deployments[chain.Key]
+	chain.Genesis = official.Genesis
+	chain.BlockIntegrity = "known-evm-native-commitments-v2"
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	chain.UniswapV3StateProof = true
+	pool := PoolConfig{ID: "0x" + strings.Repeat("3", 40), Protocol: "uniswap-v3", Token0: "0x" + strings.Repeat("1", 40), Token1: "0x" + strings.Repeat("2", 40), FeeNumerator: 3000, FeeDenominator: 1000000}
+	pool.V3 = &V3PoolConfig{ExpectedFactory: official.Factory, ExpectedFactoryCodeSHA256: official.FactoryCodeSHA256, ExpectedCodeSHA256: strings.Repeat("a", 64), MaxInitializedTicks: 256, MaxSteps: 512}
+	chain.Pools = []PoolConfig{pool}
+	if err = c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Chain)
+	}{
+		{"unbound factory code", func(ch *Chain) { ch.Pools[0].V3.ExpectedFactoryCodeSHA256 = "" }},
+		{"other genesis", func(ch *Chain) { ch.Genesis = "0x" + strings.Repeat("1", 64) }},
+		{"legacy head", func(ch *Chain) { ch.BlockIntegrity = "" }},
+		{"indirect pool", func(ch *Chain) { ch.Pools[0].V3.ExpectedImplementation = pool.ID }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := *chain
+			v3 := *pool.V3
+			candidate.Pools = []PoolConfig{pool}
+			candidate.Pools[0].V3 = &v3
+			tc.change(&candidate)
+			mutated := c
+			mutated.Chains = []Chain{candidate}
+			if err := mutated.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_UNISWAP_V3_STATE_PROOF" {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPancakeV2StateProofRequiresOfficialBNBScope(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.Config
+	chain := &c.Chains[0]
+	chain.Key = "evm:56"
+	chain.Genesis = bnbSmartChainGenesis
+	chain.BlockIntegrity = "known-evm-native-commitments-v2"
+	chain.NativeProof = &NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}
+	chain.PancakeV2StateProof = true
+	chain.Pools = []PoolConfig{{ID: "0x" + strings.Repeat("3", 40), Protocol: "pancake-v2",
+		Token0: "0x" + strings.Repeat("1", 40), Token1: "0x" + strings.Repeat("2", 40), FeeNumerator: 25, FeeDenominator: 10000,
+		V2: &V2PoolConfig{ExpectedFactory: BNBSmartChainPancakeV2Factory, ExpectedCodeSHA256: PancakeV2PairCodeSHA256}}}
+	if err := c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Chain)
+	}{
+		{"wrong chain", func(ch *Chain) { ch.Key = "evm:1" }},
+		{"legacy body", func(ch *Chain) { ch.BlockIntegrity = "" }},
+		{"wrong runtime", func(ch *Chain) { ch.Pools[0].V2.ExpectedCodeSHA256 = domain.V2CompletePairCodeSHA256 }},
+		{"wrong fee", func(ch *Chain) { ch.Pools[0].FeeNumerator = 30 }},
+		{"wrong dynamic factory", func(ch *Chain) {
+			ch.DynamicCatalog = &DynamicCatalogConfig{Sources: []FactoryDeployment{{Version: "pancake-v2", Address: EthereumUniswapV2Factory,
+				FactoryCodeSHA256: PancakeV2FactoryCodeSHA256, PoolCodeSHA256: PancakeV2PairCodeSHA256}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := *chain
+			v2 := *chain.Pools[0].V2
+			candidate.Pools = append([]PoolConfig(nil), chain.Pools...)
+			candidate.Pools[0].V2 = &v2
+			tc.change(&candidate)
+			if candidate.validPancakeV2StateProof() {
+				t.Fatal("contradictory state scope was accepted")
+			}
+		})
+	}
+}
 
 func TestUniswapV3JournalRequiresSupportedNativeChain(t *testing.T) {
 	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")

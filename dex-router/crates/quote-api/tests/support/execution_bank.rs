@@ -12,6 +12,21 @@ use std::{
 use xone_domain::{hash, scope_hash, BlockRef, Pool, Snapshot, SnapshotRef, SCHEMA_VERSION};
 pub const AUTH: &str = "xone-execution-browser-test-only-2026";
 
+fn block_position(pool: &Pool) -> (u64, u64) {
+    if let Some(m) = &pool.meteora {
+        (m.slot, m.timestamp)
+    } else if let Some(r) = &pool.orca_whirlpool {
+        (r.bank_slot, r.bank_unix_timestamp)
+    } else if let Some(r) = &pool.raydium_clmm {
+        (r.bank_slot, r.bank_unix_timestamp)
+    } else if let Some(r) = &pool.raydium_cpmm {
+        (r.bank_slot, r.bank_unix_timestamp)
+    } else {
+        let r = pool.pump.as_ref().unwrap();
+        (r.slot, r.timestamp)
+    }
+}
+
 fn sbf_python() -> tokio::process::Command {
     let executable = std::env::var_os("XONE_SBF_PYTHON").unwrap_or_else(|| "python3.11".into());
     tokio::process::Command::new(executable)
@@ -330,6 +345,15 @@ impl Bank {
         manifest: Option<&str>,
         extra_pool: Option<Pool>,
     ) -> (xone_quote_api::Api, Snapshot) {
+        self.api_with_rpc_sources(&[rpc.into()], manifest, extra_pool)
+    }
+
+    pub fn api_with_rpc_sources(
+        &self,
+        rpc_urls: &[String],
+        manifest: Option<&str>,
+        extra_pool: Option<Pool>,
+    ) -> (xone_quote_api::Api, Snapshot) {
         let mut c = xone_config::load(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
             "dex-router",
@@ -344,7 +368,7 @@ impl Bank {
         c.config.api.requests_per_minute = 10000;
         c.config.chains[1].key = "solana:mainnet-beta".into();
         c.config.chains[1].genesis_hash = self.data["genesis"].as_str().unwrap().into();
-        c.config.chains[1].rpc_urls = vec![rpc.into()];
+        c.config.chains[1].rpc_urls = rpc_urls.to_vec();
         let owner = &c.config.chains[1];
         let owner_service = owner.owner_service.clone();
         let owner_assignment_version = owner.assignment_version;
@@ -362,7 +386,7 @@ impl Bank {
                 c.config.api.transaction_receipt_journal = std::path::Path::new(&directory)
                     .join(format!(
                         "{}.ndjson",
-                        hash(&json!({"bank": &*self.data, "rpc": rpc})).unwrap()
+                        hash(&json!({"bank": &*self.data, "rpc": rpc_urls[0]})).unwrap()
                     ))
                     .to_str()
                     .unwrap()
@@ -374,18 +398,7 @@ impl Bank {
         }
         let api = xone_quote_api::Api::new(c).unwrap();
         let p: Pool = serde_json::from_value(self.data["pool"].clone()).unwrap();
-        let (slot, timestamp) = if let Some(m) = &p.meteora {
-            (m.slot, m.timestamp)
-        } else if let Some(r) = p.orca_whirlpool.as_ref() {
-            (r.bank_slot, r.bank_unix_timestamp)
-        } else if let Some(r) = p.raydium_clmm.as_ref() {
-            (r.bank_slot, r.bank_unix_timestamp)
-        } else if let Some(r) = p.raydium_cpmm.as_ref() {
-            (r.bank_slot, r.bank_unix_timestamp)
-        } else {
-            let r = p.pump.as_ref().unwrap();
-            (r.slot, r.timestamp)
-        };
+        let (slot, timestamp) = block_position(&p);
         let s = Snapshot {
             reference: SnapshotRef {
                 block: BlockRef {
@@ -451,7 +464,54 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
     if mode == "stale" {
         slot -= 1;
     }
+    if mode == "minimum_context_not_reached" && method == "getMultipleAccounts" {
+        return Json(json!({"jsonrpc":"2.0","id":q["id"],"error":{
+            "code":-32016,"message":"Minimum context slot has not been reached",
+            "data":{"contextSlot":slot - 1}
+        }}));
+    }
     let result = match method {
+        "getBlock" => {
+            assert_eq!(q["params"][1]["commitment"], "finalized");
+            assert_eq!(q["params"][1]["transactionDetails"], "none");
+            let pool = serde_json::from_value(d["pool"].clone()).unwrap();
+            let (quote_slot, timestamp) = block_position(&pool);
+            let requested = q["params"][0].as_u64().unwrap();
+            if mode == "missing_finalized_block" {
+                Value::Null
+            } else if requested == quote_slot + 1 {
+                let parent = if mode == "conflicting_account_block" {
+                    &d["blockhash"]
+                } else {
+                    &d["genesis"]
+                };
+                json!({"blockhash":bs58::encode([88;32]).into_string(),"previousBlockhash":parent,
+                    "parentSlot":quote_slot,"blockTime":timestamp + 1})
+            } else {
+                assert_eq!(requested, quote_slot);
+                let candidate_fee = matches!(
+                    mode.as_str(),
+                    "candidate_fee_same_bank" | "candidate_fee_ahead"
+                );
+                let blockhash = if mode == "conflicting_quote_block" {
+                    json!(bs58::encode([88; 32]).into_string())
+                } else {
+                    d[if candidate_fee {
+                        "blockhash"
+                    } else {
+                        "genesis"
+                    }]
+                    .clone()
+                };
+                let parent = &d[if candidate_fee {
+                    "genesis"
+                } else {
+                    "blockhash"
+                }];
+                json!({"blockhash":blockhash,"previousBlockhash":parent,
+                    "parentSlot":quote_slot - 1,"blockTime":timestamp})
+            }
+        }
         "getBlockHeight" => json!(if mode == "expire_after_send"
             && !b.transactions.lock().unwrap().is_empty()
         {
@@ -636,6 +696,10 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
             }
         }
         "getMultipleAccounts" => {
+            let advances = matches!(
+                mode.as_str(),
+                "next_finalized_account_block" | "conflicting_account_block"
+            );
             let values = q["params"][0]
                 .as_array()
                 .unwrap()
@@ -657,6 +721,9 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                     if mode=="temporary_occupied" && id!=&d["pool"]["orca_whirlpool"]["oracle"] && a.is_null() && key!=d["sourceTokenAccount"].as_str().unwrap() && key!=d["destinationTokenAccount"].as_str().unwrap() {a=json!({"owner":"11111111111111111111111111111111","executable":false,"lamports":1,"data":["","base64"]});}
                     if !a.is_null() {
                         let mut raw = STANDARD.decode(a["data"][0].as_str().unwrap()).unwrap();
+                        if advances && key == "SysvarC1ock11111111111111111111111111111111" {
+                            raw[..8].copy_from_slice(&(slot + 1).to_le_bytes());
+                        }
                         if mode == "changed_clock"
                             && key == "SysvarC1ock11111111111111111111111111111111"
                         {
@@ -742,19 +809,26 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
             ) {
                 slot + 1
             } else {
-                slot
+                slot + u64::from(advances)
             };
             json!({"context":{"slot":observed},"value":values})
         }
         "getLatestBlockhash" => {
-            json!({"context":{"slot":slot},"value":{"blockhash":d["blockhash"],"lastValidBlockHeight":999999999}})
+            let advances = matches!(
+                mode.as_str(),
+                "next_finalized_account_block" | "conflicting_account_block"
+            );
+            json!({"context":{"slot":slot + u64::from(advances)},"value":{"blockhash":d["blockhash"],"lastValidBlockHeight":999999999}})
         }
         "getFeeForMessage" => {
             if matches!(mode.as_str(), "preflight_advancing" | "preflight_fee_stale") {
                 assert_eq!(q["params"][1]["minContextSlot"], slot + 2);
             }
             let observed = match mode.as_str() {
-                "fee_context_ahead" => slot + 1,
+                "fee_context_ahead"
+                | "candidate_fee_ahead"
+                | "next_finalized_account_block"
+                | "conflicting_account_block" => slot + 1,
                 "preflight_advancing" => slot + 3,
                 "preflight_account_stale"
                 | "preflight_simulation_stale"

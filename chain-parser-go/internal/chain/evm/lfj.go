@@ -101,17 +101,10 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	split := func(value domain.Amount) (domain.Amount, domain.Amount) {
-		a, _ := domain.ParseAmount(string(value))
-		n := a.Big()
-		mask := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1))
-		lo := new(big.Int).And(new(big.Int).Set(n), mask)
-		hi := new(big.Int).Rsh(n, 128)
-		return domain.Amount(lo.String()), domain.Amount(hi.String())
-	}
-	raw0, raw1 := split(reserves)
-	fee0, fee1 := split(fees)
-	state := &domain.LfjState{CodeSHA256: v.ExpectedCodeSHA256, Implementation: v.ExpectedImplementation, ImplementationCodeSHA256: v.ExpectedImplementationCodeSHA256, Factory: v.ExpectedFactory, FactoryCodeSHA256: v.ExpectedFactoryCodeSHA256, Token0CodeSHA256: v.ExpectedToken0CodeSHA256, Token1CodeSHA256: v.ExpectedToken1CodeSHA256, BlockHash: block.Hash, BlockNumber: block.Number, Timestamp: block.TimestampMS / 1000, BinStep: v.BinStep, Parameters: parameters, RawReserve0: raw0, RawReserve1: raw1, ProtocolFees0: fee0, ProtocolFees1: fee1, Bins: []domain.LfjBin{}, OracleSamples: []domain.LfjOracle{}, MaxBins: v.MaxBins, MaxSteps: v.MaxSteps}
+	pool := assembleLfjPool(a.Chain.Key, p, block, parameters, reserves, fees)
+	state := pool.Lfj
+	raw0, raw1 := state.RawReserve0, state.RawReserve1
+	fee0, fee1 := state.ProtocolFees0, state.ProtocolFees1
 	active, e := scalar(p.ID, "getActiveId()", "", 24)
 	if e != nil {
 		return domain.Pool{}, e
@@ -195,28 +188,58 @@ func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[s
 	if e != nil {
 		return domain.Pool{}, e
 	}
+	state.OracleSamples, e = readLfjOracleSamples(parameters, readSlot)
+	if e != nil {
+		return domain.Pool{}, e
+	}
+	return pool, pool.Validate()
+}
+
+func assembleLfjPool(chain string, p config.PoolConfig, block domain.BlockRef, parameters, reserves, fees domain.Amount) domain.Pool {
+	split := func(value domain.Amount) (domain.Amount, domain.Amount) {
+		var word [32]byte
+		value.Big().FillBytes(word[:])
+		return domain.Amount(new(big.Int).SetBytes(word[16:]).String()),
+			domain.Amount(new(big.Int).SetBytes(word[:16]).String())
+	}
+	v := p.Lfj
+	raw0, raw1 := split(reserves)
+	fee0, fee1 := split(fees)
+	state := &domain.LfjState{
+		CodeSHA256: v.ExpectedCodeSHA256, Implementation: v.ExpectedImplementation,
+		ImplementationCodeSHA256: v.ExpectedImplementationCodeSHA256,
+		Factory:                  v.ExpectedFactory, FactoryCodeSHA256: v.ExpectedFactoryCodeSHA256,
+		Token0CodeSHA256: v.ExpectedToken0CodeSHA256, Token1CodeSHA256: v.ExpectedToken1CodeSHA256,
+		BlockHash: block.Hash, BlockNumber: block.Number, Timestamp: block.TimestampMS / 1000,
+		BinStep: v.BinStep, Parameters: parameters, RawReserve0: raw0, RawReserve1: raw1,
+		ProtocolFees0: fee0, ProtocolFees1: fee1, MaxBins: v.MaxBins, MaxSteps: v.MaxSteps,
+	}
+	return domain.Pool{Lfj: state, ChainKey: chain, PoolID: p.ID, Protocol: domain.LfjProtocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: 0, FeeDenominator: 1000000000000000000, AdapterVersion: domain.LfjAdapter, TokenBehavior: "standard"}
+}
+
+func readLfjOracleSamples(parameters domain.Amount, readSlot func(uint64) (domain.Amount, error)) ([]domain.LfjOracle, error) {
+	samples := make([]domain.LfjOracle, 0, 2)
 	oracle := domain.LfjField(parameters, 216, 16)
 	if oracle != 0 {
 		sample, e := readSlot(11 + oracle - 1)
 		if e != nil {
-			return domain.Pool{}, e
+			return nil, e
 		}
-		state.OracleSamples = append(state.OracleSamples, domain.LfjOracle{Index: uint32(oracle), Data: sample})
+		samples = append(samples, domain.LfjOracle{Index: uint32(oracle), Data: sample})
 		length := domain.LfjField(sample, 0, 16)
 		if length == 0 {
-			return fail("LFJ_ORACLE_LENGTH")
+			return nil, errors.New("LFJ_ORACLE_LENGTH")
 		}
 		next := oracle%length + 1
 		if next != oracle {
 			sample, e := readSlot(11 + next - 1)
 			if e != nil {
-				return domain.Pool{}, e
+				return nil, e
 			}
-			state.OracleSamples = append(state.OracleSamples, domain.LfjOracle{Index: uint32(next), Data: sample})
+			samples = append(samples, domain.LfjOracle{Index: uint32(next), Data: sample})
 		}
 	}
-	pool := domain.Pool{Lfj: state, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: domain.LfjProtocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: 0, FeeDenominator: 1000000000000000000, AdapterVersion: domain.LfjAdapter, TokenBehavior: "standard"}
-	return pool, pool.Validate()
+	return samples, nil
 }
 
 func (a *Adapter) readLfjStorageWord(ctx context.Context, pool, slot string, anchor map[string]any) ([]byte, error) {

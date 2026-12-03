@@ -34,6 +34,7 @@ fn bank(id: &Value) -> Vec<Pool> {
 }
 fn edge(p: &Pool, sell: &str, buy: &str) -> Edge {
     Edge {
+        orca_two_hop: false,
         from_token: Some(sell.into()),
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),
@@ -332,6 +333,7 @@ fn external_v2_bpt_credit_is_carried_into_manager_and_collector_exit_balances() 
             .collect();
         let path = [
             Edge {
+                orca_two_hop: false,
                 from_token: None,
                 protocol: external.protocol.clone(),
                 pool_id: external.pool_id.clone(),
@@ -484,6 +486,7 @@ fn external_v2_self_funding_aliases_reject_without_installing_fake_reserves() {
         .map(|p| (p.pool_id.clone(), p.clone()))
         .collect::<BTreeMap<_, _>>();
     let e = Edge {
+        orca_two_hop: false,
         from_token: None,
         protocol: pair.protocol.clone(),
         pool_id: pair.pool_id.clone(),

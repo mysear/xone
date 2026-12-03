@@ -475,7 +475,7 @@ pub async fn prepare(
     }
     let snapshot = rpc
         .capture
-        .0
+        .accounts
         .lock()
         .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?
         .take()

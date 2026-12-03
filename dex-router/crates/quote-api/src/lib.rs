@@ -10,6 +10,7 @@ mod evm_receipt;
 mod exact_out;
 mod execution_receipts;
 mod failure_fees;
+pub mod historical_quote;
 mod native_economics;
 mod objective_bounds;
 mod preparation;
@@ -17,6 +18,7 @@ pub mod price_publication;
 mod remote_checkpoint;
 mod signed_op_comparison;
 mod solana_simulation;
+mod solana_valuation;
 mod transaction_economics;
 mod transaction_lifecycle;
 mod v4_execution;
@@ -95,6 +97,9 @@ impl QuoteRequest {
     pub fn validate(&self) -> Result<()> {
         if self.kind != "EXACT_IN" {
             return Err(err("QUOTE_KIND_UNSUPPORTED"));
+        }
+        if self.chain_key.starts_with("solana:") && self.sell_amount.0.bits() > 64 {
+            return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
         }
         if self.sell_amount.0.is_zero()
             || self.sell_token.is_empty()
@@ -286,6 +291,13 @@ impl Api {
                 &config.resolve(&config.config.api.solana_runtime_manifest),
             )?))
         };
+        if config.config.simulation.solana_candidate_cost_max_plans > 0
+            && !solana_sbf
+                .as_ref()
+                .is_some_and(|engine| engine.uses_rpc_capture())
+        {
+            return Err(err("SOLANA_CANDIDATE_CAPTURE_REQUIRED"));
+        }
         let receipts = if config.config.api.transaction_receipt_journal.is_empty() {
             None
         } else {
@@ -487,7 +499,9 @@ impl Api {
         deadline: Instant,
     ) -> Result<Value> {
         self.check_view(&view)?;
-        let cost_backend = if self.config.config.simulation.candidate_cost_max_plans > 0 {
+        let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
+        let evm_costs = !solana_costs && self.config.config.simulation.candidate_cost_max_plans > 0;
+        let cost_backend = if evm_costs {
             self.local_simulation
                 .as_ref()
                 .map(|b| b.pin_prices())
@@ -514,7 +528,9 @@ impl Api {
             cache.retain(|_, c| c.expires > now_ms());
             cache
                 .values()
-                .find(|c| c.request_hash == request_hash)
+                .find(|c| {
+                    c.request_hash == request_hash && state_policy::can_reuse_quote(&c.response)
+                })
                 .map(|c| {
                     (
                         c.view.clone(),
@@ -557,16 +573,15 @@ impl Api {
         let policy = self.config.economic_hash.clone();
         let worker_view = view.clone();
         let req = request.clone();
-        let mut cost_model =
-            (self.config.config.simulation.candidate_cost_max_plans > 0).then(|| {
-                candidate_costs::Model::new(
-                    self,
-                    cost_backend.clone(),
-                    view.clone(),
-                    cancelled.clone(),
-                    deadline,
-                )
-            });
+        let mut cost_model = (solana_costs || evm_costs).then(|| {
+            candidate_costs::Model::new(
+                self,
+                cost_backend.clone(),
+                view.clone(),
+                cancelled.clone(),
+                deadline,
+            )
+        });
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if cancelled.load(Ordering::Relaxed) {
@@ -593,11 +608,10 @@ impl Api {
                 max_candidates: routing.max_candidates,
                 max_expansions: routing.max_expansions,
             };
-            let candidates = xone_routing::search_bounded_with_funds(
+            let candidates = xone_routing::search_with_refinement_cutoff(
                 &worker_view.graph,
                 &worker_view.pools,
-                &req.sell_token,
-                &req.buy_token,
+                (&req.sell_token, &req.buy_token),
                 &req.sell_amount,
                 search_budget,
                 xone_routing::SearchExecution {
@@ -607,6 +621,7 @@ impl Api {
                     }),
                     funds: Some(funds),
                 },
+                state_policy::candidate_refinement_cutoff(deadline),
             )?;
             let expires = now_ms()
                 .checked_add(routing.quote_ttl_ms)
@@ -620,19 +635,29 @@ impl Api {
                 slippage_bps: req.slippage_bps,
                 deadline_ms: expires,
             };
+            let refine_until = state_policy::allocation_refinement_cutoff(deadline);
+            let allocation_limits = xone_optimizer::OptimizationLimits {
+                parts: routing.split_parts,
+                max_splits: routing.max_splits,
+                max_evaluations: routing.max_expansions,
+            };
             let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
-                let scored = xone_optimizer::optimize_with_costs(
+                model.set_allocation_cutoff(
+                    refine_until,
+                    candidates.candidates.len(),
+                    allocation_limits.max_evaluations,
+                );
+                let scored = xone_optimizer::optimize_with_candidate_checks(
                     &worker_view.pools,
                     &candidates.candidates,
                     &req.sell_amount,
-                    xone_optimizer::OptimizationLimits {
-                        parts: routing.split_parts,
-                        max_splits: routing.max_splits,
-                        max_evaluations: routing.max_expansions,
-                    },
-                    xone_optimizer::OptimizationExecution {
-                        budget: Some((&cancelled, deadline)),
-                        funds: Some(funds),
+                    allocation_limits,
+                    xone_optimizer::RefinementExecution {
+                        execution: xone_optimizer::OptimizationExecution {
+                            budget: Some((&cancelled, deadline)),
+                            funds: Some(funds),
+                        },
+                        refine_until,
                     },
                     &mut |allocation| {
                         model.exact_in(xone_execution_plan::build(
@@ -652,20 +677,17 @@ impl Api {
                 let ranking = model.finish(&scored.ranking, &selected.plan_hash);
                 (scored.optimization, Some(ranking))
             } else {
-                let optimized = xone_optimizer::optimize_with_limits(
+                let optimized = xone_optimizer::optimize_with_refinement_cutoff(
                     &worker_view.pools,
                     &candidates.candidates,
                     &req.sell_amount,
                     &Amount::zero(),
-                    xone_optimizer::OptimizationLimits {
-                        parts: routing.split_parts,
-                        max_splits: routing.max_splits,
-                        max_evaluations: routing.max_expansions,
-                    },
+                    allocation_limits,
                     xone_optimizer::OptimizationExecution {
                         budget: Some((&cancelled, deadline)),
                         funds: Some(funds),
                     },
+                    refine_until,
                 )?;
                 (optimized, None)
             };
@@ -686,30 +708,43 @@ impl Api {
                     input: &req.sell_amount,
                     selected_output: &plan.allocation.gross_buy_amount,
                 },
-                candidates.budget_exhausted.then_some((
+                (candidates.budget_exhausted && !candidates.refinement_deadline_hit).then_some((
                     search_budget,
                     xone_routing::SearchControl {
                         cancel: &cancelled,
                         deadline,
                     },
                 )),
+                objective_bounds::AllocationBounds {
+                    deadline_hit: optimized.refinement_deadline_hit,
+                    attained: optimized.attained_amount_bound,
+                    off_grid_evaluations: optimized.off_grid_evaluations,
+                    selected_outside_grid: optimized.selected_outside_grid,
+                },
+                allocation_limits,
             )?;
-            let shared_suffix =
-                xone_optimizer::shared_v2::quote_suffix(&worker_view.pools, &plan.allocation)
-                    .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
-                    .transpose()?;
-            let shared_prefix =
-                xone_optimizer::shared_v2::quote_prefix(&worker_view.pools, &plan.allocation)
-                    .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
-                    .transpose()?;
-            let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_in(
-                &worker_view.pools,
-                &plan.allocation,
-            )
-            .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
-            .transpose()?;
+            let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
+                (None, None, None)
+            } else {
+                let shared_suffix =
+                    xone_optimizer::shared_v2::quote_suffix(&worker_view.pools, &plan.allocation)
+                        .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
+                        .transpose()?;
+                let shared_prefix =
+                    xone_optimizer::shared_v2::quote_prefix(&worker_view.pools, &plan.allocation)
+                        .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
+                        .transpose()?;
+                let shared_dag = xone_optimizer::shared_v2::dag::quote_exact_in(
+                    &worker_view.pools,
+                    &plan.allocation,
+                )
+                .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
+                .transpose()?;
+                (shared_suffix, shared_prefix, shared_dag)
+            };
             let candidate_search = json!({
                 "strategy": search_strategy,
+                "refinementDeadlineHit": candidates.refinement_deadline_hit,
                 "maxHops": search_budget.max_hops,
                 "maxCandidates": search_budget.max_candidates,
                 "maxExpansions": search_budget.max_expansions,
@@ -719,6 +754,10 @@ impl Api {
                 "prefixEvaluations": candidates.prefix_evaluations,
                 "pathEvaluations": candidates.evaluations,
             });
+            let single_route_baseline = optimized
+                .single_route_baseline
+                .as_ref()
+                .and_then(objective_bounds::exact_in_baseline);
             Ok((
                 plan,
                 candidates.budget_exhausted || optimized.budget_exhausted,
@@ -726,9 +765,12 @@ impl Api {
                 expires,
                 optimized.evaluations,
                 optimized.grid_exhaustive,
+                optimized.used_independent_grid,
+                optimized.refinement_deadline_hit,
                 cost_ranking,
                 candidate_search,
                 objective_bounds,
+                single_route_baseline,
                 shared_suffix,
                 shared_prefix,
                 shared_dag,
@@ -742,9 +784,12 @@ impl Api {
             expires,
             optimizer_evaluations,
             grid_exhaustive,
+            used_independent_grid,
+            refinement_deadline_hit,
             cost_ranking,
             candidate_search,
             objective_bounds,
+            single_route_baseline,
             shared_suffix,
             shared_prefix,
             shared_dag,
@@ -753,9 +798,10 @@ impl Api {
             .map_err(|_| err("BUDGET_EXHAUSTED"))?
             .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         self.check_view(&view)?;
-        let quote_id = hash(
-            &json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires}),
-        )?;
+        let mut identity =
+            json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
+        candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
+        let quote_id = hash(&identity)?;
         let protocol_view_ids = view.protocol_bindings(
             plan.allocation
                 .routes
@@ -764,7 +810,18 @@ impl Api {
         )?;
         let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"quoteId":quote_id,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":view.pools.iter().filter(|p|!view.graph.excluded_pools.contains_key(&p.pool_id)).map(|p|p.pool_id.clone()).collect::<Vec<_>>(),"excludedPools":view.graph.excluded_pools,"source":view.source,"historyIndependent":true,"historyGaps":view.history_gaps,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"gridParts":self.config.config.routing.split_parts,"maxSplits":self.config.config.routing.max_splits},"expansions":expansions}});
         response["quality"]["candidateSearch"] = candidate_search;
+        response["quality"]["allocationSearch"]["refinementDeadlineHit"] =
+            refinement_deadline_hit.into();
+        response["quality"]["allocationSearch"]["strategy"] = if used_independent_grid {
+            "INDEPENDENT_POOL_INTEGER_GRID_DP_V1"
+        } else {
+            "ORDERED_INTEGER_GRID_V1"
+        }
+        .into();
         objective_bounds.publish(&mut response["quality"]);
+        if let Some(baseline) = single_route_baseline {
+            response["quality"]["singleRouteBaseline"] = baseline;
+        }
         if let Some(candidate) = shared_suffix {
             response["quality"]["sharedSuffix"] = candidate;
         }
@@ -790,7 +847,11 @@ impl Api {
                 &plan.allocation.gross_buy_amount,
             )?;
             response["quality"]["costRanking"] = ranking;
-            response["quality"]["optimalityClaim"] = "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID_OR_UNIFORM_RAW_FALLBACK".into();
+            response["quality"]["optimalityClaim"] = if response["quality"]["allocationSearch"]["offGridEvaluations"].is_number() {
+                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS_OR_UNIFORM_RAW_FALLBACK"
+            } else {
+                "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID_OR_UNIFORM_RAW_FALLBACK"
+            }.into();
         }
         let mut cached = Cached {
             view: view.clone(),
@@ -829,7 +890,7 @@ impl Api {
                 &self.config,
                 backend,
                 cached.clone().into(),
-                deadline,
+                state_policy::allocation_refinement_cutoff(deadline),
                 &mut cached.response,
             )
             .await?;
@@ -1340,6 +1401,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         "CHAIN_NOT_READY"
         | "STATE_TOO_OLD"
         | "QUOTE_HEAD_UNAVAILABLE"
+        | "PREPARATION_BLOCK_UNAVAILABLE"
         | "CHECKPOINT_PEER_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_ACK_UNCERTAIN"
@@ -1350,6 +1412,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "QUOTE_EXPIRED"
         | "QUOTE_STATE_CHANGED"
         | "QUOTE_CLOCK_CHANGED"
+        | "PREPARATION_BLOCK_CONFLICT"
         | "NATIVE_VALUATION_QUOTE_PRICE_CHANGED"
         | "NATIVE_VALUATION_REVISION_ROLLBACK_OR_CONFLICT"
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,

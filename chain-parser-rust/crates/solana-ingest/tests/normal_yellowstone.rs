@@ -27,7 +27,7 @@ use xone_solana_ingest::{
     rpc::Account,
     service::Parser,
     stream::*,
-    verify_archived_segment,
+    verify_archived_bank, verify_archived_segment,
     yellowstone::{RawCodec, SubscribeRequest},
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -175,6 +175,7 @@ impl Harness {
             "max_manifest_bytes":1048576,"max_catalog_pools":16,"manifest_directory":directory.0.join("manifests"),"catalog_file":directory.0.join("catalog.json")})).unwrap();
         cfg.config.yellowstone.insert(chain.key.clone(), stream);
         let catalog = AdmittedCatalog {
+            capture_execution_accounts: false,
             version: 1,
             revision: 1,
             chain_key: chain.key,
@@ -1554,6 +1555,55 @@ async fn replay_manifest_wait_respects_pending_finalized_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_owner_keeps_the_durable_frame_while_a_native_manifest_is_late() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.connect_timeout_ms = 1_500;
+    cfg.idle_timeout_ms = 2_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let c = h.connection().await;
+    let chain = "solana:localnet";
+    for (slot, prior_cursor) in [(100, 0), (101, 2)] {
+        h.send_block(&c, slot, true).await;
+        wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+        let pending = parser.stream_status(chain).unwrap();
+        assert_eq!(pending.session_id, c.session);
+        assert_eq!(pending.captured_cursor, prior_cursor + 1);
+        assert_eq!(pending.committed_cursor, prior_cursor);
+        assert!(!baseline(&url).await.status().is_success());
+
+        h.save_manifest(&h.manifest(&c, slot));
+        wait(&parser, |s| {
+            s.phase == "LIVE" && s.committed_cursor == prior_cursor + 2
+        })
+        .await;
+        let current = parser.stream_status(chain).unwrap();
+        assert_eq!(current.session_id, c.session);
+        assert_eq!(current.wal_generation, pending.wal_generation);
+        assert_eq!(current.captured_cursor, prior_cursor + 2);
+        let snapshot: Value = baseline(&url).await.json().await.unwrap();
+        assert_eq!(snapshot["reference"]["block"]["number_or_slot"], slot);
+    }
+
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+    let next = tokio::time::timeout(Duration::from_secs(3), h.connection())
+        .await
+        .expect("a missing live manifest must expire within the original deadline");
+    assert_ne!(next.session, c.session);
+    assert_eq!(next.request.from_slot, Some(102));
+    assert_eq!(
+        parser.stream_status(chain).unwrap().last_error,
+        "STREAM_NATIVE_MANIFEST_TIMEOUT"
+    );
+    assert!(!baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incomplete_first_replayed_bank_times_out_even_while_heartbeats_arrive() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
@@ -2123,6 +2173,9 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
         serde_json::from_slice(&std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap())
             .unwrap();
     let checksum = manifest["checksum"].as_str().unwrap();
+    for native in manifest["native_refs"].as_array().unwrap() {
+        assert_eq!(native["pool_ids"], json!([h.catalog.pools[0].id]));
+    }
     let archive_files = || {
         [segment.clone(), segment.join("NATIVE_MANIFESTS")]
             .into_iter()
@@ -2156,12 +2209,69 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
     assert_eq!(banks[2]["cursor"], manifest["commit"]["cursor"]);
     assert_eq!(banks[2]["blockhash"], manifest["commit"]["blockhash"]);
     assert_eq!(banks[2]["session_id"], manifest["commit"]["session_id"]);
+    let selected_hash = banks[1]["blockhash"].as_str().unwrap();
+    let historical = verify_archived_bank(
+        &h.cfg,
+        "solana:localnet",
+        &segment,
+        checksum,
+        105,
+        selected_hash,
+    )
+    .unwrap();
+    let evidence = &historical["bank_evidence"];
+    let selected = &evidence["selected"];
+    assert_eq!(selected["bank"]["slot"], 105);
+    assert_eq!(selected["block"]["hash"], selected_hash);
+    assert_eq!(
+        selected["block"]["parent_hash"],
+        banks[1]["parent_blockhash"]
+    );
+    assert_eq!(selected["manifest_sha256"], banks[1]["manifest_sha256"]);
+    assert_eq!(selected["cursor"], banks[1]["cursor"]);
+    assert_eq!(
+        selected["accounts"].as_object().unwrap().len(),
+        h.accounts.len()
+    );
+    for (id, account) in &h.accounts {
+        let saved = &selected["accounts"][id];
+        let data = &saved["account"];
+        assert_eq!(saved["write_bank"], selected["bank"]);
+        assert_eq!(saved["write_version"], 7);
+        assert_eq!(saved["is_startup"], false);
+        assert!(saved["transaction_signature"].is_null());
+        assert_eq!(data["owner"], account.owner);
+        assert_eq!(
+            data["data"],
+            json!([STANDARD.encode(&account.data), "base64"])
+        );
+        assert_eq!(data["executable"], h.executable_accounts.contains(id));
+    }
+    assert!(!selected["pools"].as_array().unwrap().is_empty());
+    assert!(selected.get("snapshot").is_none());
+    assert_eq!(
+        historical["bank_evidence_sha256"],
+        xone_domain::hash(evidence).unwrap()
+    );
+    assert_eq!(
+        verify_archived_bank(
+            &h.cfg,
+            "solana:localnet",
+            &segment,
+            checksum,
+            104,
+            selected_hash
+        )
+        .unwrap_err()
+        .0,
+        "WAL_ARCHIVED_BANK_NOT_FOUND"
+    );
     if let Some(binary) = std::env::var_os("XONE_SOURCE_EVIDENCE_RUST") {
         let config = h.directory.0.join("archive-audit.json");
         write_json(&config, &h.cfg.config);
-        let output = std::process::Command::new(binary)
+        let output = std::process::Command::new(&binary)
             .args(["--verify-segment", "--config"])
-            .arg(config)
+            .arg(&config)
             .args(["--chain", "solana:localnet", "--segment"])
             .arg(&segment)
             .args(["--checksum", checksum])
@@ -2175,6 +2285,26 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             report
+        );
+        let output = std::process::Command::new(binary)
+            .args(["--verify-segment", "--config"])
+            .arg(&config)
+            .args(["--chain", "solana:localnet", "--segment"])
+            .arg(&segment)
+            .args([
+                "--checksum",
+                checksum,
+                "--bank",
+                "105",
+                "--blockhash",
+                selected_hash,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            historical
         );
     }
     assert_eq!(

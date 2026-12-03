@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,13 +25,14 @@ import (
 )
 
 type nativeServiceFixture struct {
-	chain    config.Chain
-	block    evm.RawBlock
-	headers  map[string]json.RawMessage
-	full     map[string]json.RawMessage
-	receipts map[string]json.RawMessage
-	state    map[string]json.RawMessage
-	client   *rpc.Client
+	chain              config.Chain
+	block              evm.RawBlock
+	headers            map[string]json.RawMessage
+	full               map[string]json.RawMessage
+	receipts           map[string]json.RawMessage
+	state              map[string]json.RawMessage
+	client             *rpc.Client
+	rejectNextFullRead atomic.Bool
 }
 
 func (f *nativeServiceFixture) height(t *testing.T) uint64 {
@@ -594,6 +597,11 @@ func serveNativeServiceFixture(t *testing.T, f *nativeServiceFixture) *nativeSer
 			if tag == "0x0" {
 				result = map[string]string{"hash": f.chain.Genesis}
 			} else if full {
+				if tag == f.block.Number && f.rejectNextFullRead.Swap(false) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "error": map[string]int{"code": -32000}})
+					return
+				}
 				result = f.full[tag]
 			} else {
 				result = f.headers[tag]
@@ -849,6 +857,52 @@ func TestNativePancakeBscLmHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestNativePancakeBscLmHistoricalPointerProofs(t *testing.T) {
+	proofRPC := strings.TrimSpace(os.Getenv("XONE_BSC_LM_ARCHIVE_PROOF_RPC"))
+	if proofRPC == "" {
+		t.Skip("requires XONE_BSC_LM_ARCHIVE_PROOF_RPC with historical eth_getProof")
+	}
+	const pool = "0x36696169c63e42cd08ce11f5deebbcebae652050"
+	const poolCode = "0xd7248234db5666b9ac33c1a14bfc68453197ce8708dae5c1306467a43f5da4d8"
+	const slot = "0x0000000000000000000000000000000000000000000000000000000000010008"
+	for _, row := range []struct {
+		height  uint64
+		pointer string
+	}{
+		{29238255, "841382c950a9d3b369520ddba38faa84a2aba24f"},
+		{29238256, "4d67dc640f5327d0e1c7c6537ed8542aaf46cf99"},
+	} {
+		t.Run(fmt.Sprint(row.height), func(t *testing.T) {
+			fixture := readNativeServiceFixture(t, fmt.Sprintf("bsc-pancake-lm-%d", row.height))
+			f := serveNativeServiceFixture(t, nativeServiceFromResults(t, "evm:56", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"]))
+			a := evm.Adapter{Client: f.client, Chain: f.chain}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			block, err := a.Block(ctx, fmt.Sprintf("0x%x", row.height))
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, _, err = a.ReadQualifiedReceipts(ctx, block, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The retained fixture establishes the native body, receipts and state
+			// root. Only the account proof is read from the dedicated archival RPC.
+			a.Chain.ProofRPCURL = proofRPC
+			proof, err := a.ReadNativeContractAccountProof(ctx, block, pool, []string{slot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := proof.StorageValue(slot)
+			if err != nil || !proof.Account.Exists || proof.Account.CodeHash != poolCode ||
+				value != "0x"+row.pointer {
+				t.Fatalf("historical LM pointer proof does not match pool runtime and storage: %s %v", value, err)
+			}
+		})
+	}
+}
+
 func TestNativeFactoryActualPublicRejectsWrongSuccessorAndAffectedSystem(t *testing.T) {
 	for _, name := range []string{"avalanche-current", "avalanche-factory", "polygon-synthetic"} {
 		t.Run(name, func(t *testing.T) {

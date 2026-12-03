@@ -26,9 +26,14 @@ account keys. The native observer generates independent bank manifests; no
 user-authored manifest or private supplier is required for the self-hosted path.
 The first observed frozen bank seeds parent state. Retained immutable native
 banks can be re-attested for a new receipt session. The producer bank/byte window
-must cover validator finality lag and receiver buffering. During initial source
-bootstrap, old raw frames without a native manifest remain durable but cannot
-become ready; the same session waits for a qualified current bank. Pre-observation parent rows
+must cover validator finality lag and receiver buffering. A durable finalized
+frame can arrive ahead of its native manifest during startup, steady-state
+ingestion or replay. The Parser holds the exact frame and suspends any published
+scope while waiting for the matching manifest in the same session. Live waits
+use the smaller of the connection and idle timeouts, and any earlier finalized
+boundary deadline takes precedence. An expired wait requires a new session.
+Proof identity, signature and authority read failures stop the attempt.
+Pre-observation parent rows
 use explicit anchor-state version 0, not a historical native-write claim. Later
 changes require observed native versions and independently matching Bank bytes.
 The native Bank destructor calls `drop_bank(bank_id)` for the precise destroyed
@@ -92,8 +97,13 @@ and transaction receipts.
 
 History fetches the full and signatures-only views for up to two slots per
 page wave, with at most four concurrent RPC requests per page. These requests
-share the page's decoded-response budget. Receipts are retained in slot order, and the
-queue verifies the page before the durable write. New receipts store the exact
+share the page's decoded-response budget. Once the earlier slot has both
+matching views, the later slot may continue for the longer of the earlier
+slot's observed read time and one quarter of the source attempt budget,
+capped by the existing block deadline. If that wait expires, the worker can
+prove and commit the prefix while leaving the later slot pending. Receipts are
+retained in slot order, and the queue verifies the page before the durable
+write. New receipts store the exact
 response bytes as Base64. Readers also accept the numeric-byte arrays stored by
 older versions. The codec streams Base64 into the serialized page and decodes
 each receipt directly to bytes. Transfer limits use decoded bytes and storage
@@ -140,6 +150,20 @@ Internal status counts the closing rounds avoided as
 and its successor lookup can overlap.
 The page keeps the same receipt order for replay, and a changed bound head
 or parent invalidates the page.
+
+The first wave reads two slots to measure their size. If the remaining
+decoded and stored byte estimates allow it, later waves can queue up to four
+slots while still running at most four upstream requests per lease. A later
+slot can use a free RPC permit while an earlier response is still in flight.
+The worker retains evidence in slot order and proves the actual prefix when
+it reaches an unavailable slot or a deadline.
+
+When a stored neighboring page proves the next produced slot and its hash,
+the following lease can start that slot's full and signature reads alongside
+the opening metadata. The exact enumeration must still identify that slot
+first. Its returned identity and parent must match the stored boundary. The
+worker retains the opening, enumeration, block, successor and closing
+receipts for replay in the same page format.
 
 During collection, the worker reads the block identities from both views and
 requires them to agree. During blocking verification of compact pages, the
@@ -264,6 +288,22 @@ It issues a single-slot wave when the remaining byte budget can fit one
 observed block plus the closing metadata. If the next read and closing
 metadata are unlikely to fit the page budget or source deadline, it can
 finish a prefix of the original claim.
+
+When a read stops at a slot that could not be fetched, a successful prefix
+commit also records the source to defer for that job's next slot. The next
+claim tries available alternatives first and can still return to that source
+within its normal deadline and byte budget. The hint is written atomically
+with the prefix cursor when it fits the queue metadata budget and cleared
+once the slot is covered. Each claim independently acquires and verifies all
+RPC evidence at its selected endpoint.
+Shortening for local byte capacity or estimated time headroom leaves the
+source order unchanged.
+
+Each RPC attempt reserves one eighth of its remaining transfer budget, up to
+32 KiB, for metadata. Full block and signature responses cannot consume the
+reserve. If a later transaction view exceeds its response cap or the body
+budget, the worker can close and commit the contiguous prefix it already read.
+The prefix still needs its exact enumeration, successor, and closing head.
 
 When the exact listing contains one produced slot, the worker reads the
 claim's successor evidence alongside that block's transaction and signature
@@ -545,6 +585,83 @@ captured scope requires an archive and configuration that describe that scope.
 
 This command produces historical evidence without opening a transport,
 publishing state or granting online readiness.
+
+Add `--bank SLOT --blockhash HASH` to extract one exact Bank after the entire
+segment passes verification. The offline report includes the ordinary decoded
+pool states for the scope recorded at publication, versioned account data and fingerprints,
+and primary transaction signatures in execution order. Account data uses the
+same base64 representation as the ordinary decoder. The digest binds these
+values to the trusted segment checksum and catalog. The output omits online
+writer and publication state.
+
+The integration command `r01_public_catalog_solana_bank.py verify-native-archive`
+can invoke that replay and cross-check the recovered chain genesis, block header,
+and ordered signatures with a configured finalized RPC witness.
+
+Supply `--router-replay /path/to/xone-historical-solana-quote`,
+`--router-config router.yaml`, and `--quote-requests requests.json` together
+to include Router amount estimates in the verification artifact. Build the
+replay binary with `cargo build --locked -p xone-quote-api --bin xone-historical-solana-quote`
+from `dex-router`. The requests file is a JSON array of up to 16 ordinary
+fundless `FAST` requests for the archived chain. Each `EXACT_IN` request supplies
+`sellAmount`. Each `EXACT_OUT` request supplies `buyAmount` and `maxSellAmount`.
+Include `chainKey`, `sellToken`, `buyToken`, `slippageBps`, `verification`, and
+`kind` in both forms. The replay uses the Router configuration's search and
+split limits. The artifact records the archive, Bank, request, and routing
+policy digests and contains indicative estimates scoped to the archived block.
+The estimate-only binary omits state policy, transaction execution, and online
+quote identifiers.
+
+Add `--native-single-pool` to the integration command to compare each eligible
+single-swap estimate with the original program in the pinned local LiteSVM
+runtime. The tool rehashes the archived account writes, verifies the program
+deployment and classic SPL Token image, and uses the archived Clock. The
+negative control changes the slippage limit by one token base unit at the
+quoted amount. The successful case checks input debit, vault changes and
+recipient credit against the estimate. This comparison supports classic SPL
+Raydium CPMM with creator-fee state, Raydium CLMM and Orca Whirlpools. It uses
+synthetic local funding and the pinned runtime feature set.
+
+Use `--native-route` to compare ordered multi-hop or split allocations in a
+single local transaction. The historical Router reuses its normal preparation
+code for the selected paths, including the Whirlpool vault-to-vault two-hop
+instruction. Each run starts from the verified Bank accounts and uses local
+payer, recipient and intermediate token accounts. It checks the aggregate
+source debit and recipient credit, intermediate balances, vault deltas and
+Token-2022 withheld amounts. The normal atomic leg and packet limits apply.
+The resulting fees and signature belong to the local replay.
+
+For new archives, set `"capture_execution_accounts": true` in the admitted
+Yellowstone catalog before collecting the segment. This includes the Raydium
+CPMM observation PDA and the additional program accounts needed for CLMM and
+Orca execution. The setting is part of the catalog digest and affects the
+original source registration and Bank proof. Replay requires the catalog
+used at capture. Use `constraints.maxHops = 1` and a single-eligible-pool
+request scope for the native comparison.
+
+`capture-native-archive` starts an isolated normal Parser, waits for its WAL
+rotation to publish a sealed segment, stops that Parser, and verifies the
+latest sealed Bank through the finalized RPC witness and `--native-route`
+path. Supply the JSON object for one `yellowstone` source as `--source`.
+Its `catalog_file`, `manifest_directory` and optional `token_file` paths are
+relative to that file. The source's same-node Bank exporter must be running and
+able to see registrations in the configured manifest directory. The witness
+is an independently configured finalized HTTP RPC.
+
+```sh
+python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \
+  --parser /path/to/chain-parser-rust --auditor /path/to/source-evidence-rust \
+  --source /path/to/yellowstone-source.json --witness-endpoint "$FINALIZED_WITNESS_RPC" \
+  --router-replay /path/to/xone-historical-solana-quote --router-config /path/to/router.yaml \
+  --quote-requests /path/to/requests.json --output /path/to/new-native-run --timeout 180
+```
+
+The new output directory contains the isolated owner state, frozen catalog and
+requests, and Parser log. `capture.json` records the sealed archive and its
+checksum before replay, enabling `verify-native-archive` to resume verification
+if the witness or runtime fails. `evidence.json` is published after the witness
+and native route comparisons succeed. Each result covers the actual paths
+selected for the supplied requests.
 
 The `terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations` regression
 creates a sealed archive across two source sessions. Set

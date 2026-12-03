@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode
+from r01_public_catalog_solana_rebuild import canonical_json_digest
 from r01_public_catalog_solana_bank import TOKEN,CLOCK,GENESIS,WSOL,account_bytes,load_reference,verify_rpc_record,validate_capture,verify_saved_execution,execution_quantities,replay_selected_quantities,program_payload
 from r01_public_catalog_solana_bank import CATALOG, parse_pool, rpc_read, run_native
 from solana_finalized_history import (
@@ -284,9 +285,7 @@ def compare_quote(quote,reference):
 
 def plan_hash(plan):
     fields={k:plan[k] for k in ['context','snapshot','allocation','min_buy_amount','economic_policy_hash']}
-    canonical=json.dumps(fields,sort_keys=True,separators=(',',':'),ensure_ascii=False)
-    for old,new in [('<','\\u003c'),('>','\\u003e'),('&','\\u0026'),('\u2028','\\u2028'),('\u2029','\\u2029')]:canonical=canonical.replace(old,new)
-    return digest(canonical.encode())
+    return canonical_json_digest(fields)
 
 
 def selected_plan_quantities(quote,evidence,fixture,native):

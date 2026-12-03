@@ -2,12 +2,35 @@ package evm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 )
+
+const NativeHistoryArchiveKind = "native-history-proof/v2"
+
+type NativeHistoryArchive struct {
+	Kind     string                `json:"source_kind"`
+	Evidence NativeHistoryEvidence `json:"evidence"`
+}
+
+func DecodeNativeHistoryArchive(raw []byte) (NativeHistoryArchive, error) {
+	var archive NativeHistoryArchive
+	if err := rejectDuplicateReceiptKeys(raw); err != nil {
+		return archive, err
+	}
+	if err := json.Unmarshal(raw, &archive); err != nil {
+		return archive, err
+	}
+	if archive.Kind != NativeHistoryArchiveKind {
+		return archive, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
+	}
+	return archive, nil
+}
 
 type NativeHistoryEvidence struct {
 	OPPackedFeeInputs   *OPPackedFeeInputs        `json:"op_packed_fee_inputs,omitempty"`
@@ -20,6 +43,38 @@ type NativeHistoryEvidence struct {
 	Evidence            NativeReceiptEvidence     `json:"evidence"`
 	Facts               domain.FactBatch          `json:"facts"`
 	Candidates          []ingest.FactoryCandidate `json:"candidates"`
+}
+
+// ValidateEnvelope checks the closed history scope and all projected target
+// identities before accepting the serialized artifact. The native proof
+// itself must still be independently verified during replay.
+func (e NativeHistoryEvidence) ValidateEnvelope(chain config.Chain) (domain.BlockRef, error) {
+	var empty domain.BlockRef
+	// Legacy archives keep their original decoder and pool scope.
+	scope, err := historyDatasetID(chain, e.Facts.DecoderVersion)
+	if err != nil || e.SchemaVersion != 1 || scope != e.ScopeDatasetID {
+		return empty, errors.New("HISTORY_NATIVE_SCOPE_MISMATCH")
+	}
+	if e.DatasetID == "" || e.NativeSemanticsID == "" || e.Evidence.NativeSemanticsID != e.NativeSemanticsID ||
+		e.Evidence.ChainKey != chain.Key || !strings.EqualFold(e.Evidence.GenesisHash, chain.Genesis) {
+		return empty, errors.New("HISTORY_NATIVE_DATASET_MISMATCH")
+	}
+	ref, err := blockReference(chain.Key, e.Block)
+	if err != nil {
+		return empty, err
+	}
+	if len(e.Facts.Blocks) != 1 {
+		return empty, errors.New("FACT_BLOCK_REQUIRED")
+	}
+	if err = e.Facts.Validate("BLOCK_COMMIT", ref); err != nil {
+		return empty, err
+	}
+	for _, candidate := range e.Candidates {
+		if candidate.Chain != chain.Key || candidate.Height != ref.Number || !strings.EqualFold(candidate.BlockHash, ref.Hash) {
+			return empty, errors.New("HISTORY_NATIVE_FACTORY_TARGET_MISMATCH")
+		}
+	}
+	return ref, nil
 }
 
 // NativeHistoryDatasetID adds the actual activation/header semantics to the
@@ -63,12 +118,11 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if err != nil {
 		return empty, nil, err
 	}
-	version := e.Facts.DecoderVersion
-	// Legacy evidence keeps its original decoder and pool scope.
-	scope, err := historyDatasetID(chain, version)
-	if err != nil || e.SchemaVersion != 1 || scope != e.ScopeDatasetID {
-		return empty, nil, errors.New("HISTORY_NATIVE_SCOPE_MISMATCH")
+	ref, err := e.ValidateEnvelope(chain)
+	if err != nil {
+		return empty, nil, err
 	}
+	version := e.Facts.DecoderVersion
 	coverage, err := VerifyNativeReceiptEvidence(ctx, chain.Key, e.Block, e.Evidence, limits)
 	if err != nil {
 		return empty, nil, err
@@ -79,26 +133,25 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	// Old archives may omit this additive projection. If present, it must be
 	// recreated from verified raw evidence; serialized trust/amounts do not win.
 	if e.OPRegolithFeeInputs != nil {
-		expected, _ := domain.Hash(coverage.OPRegolithFeeInputs)
-		actual, _ := domain.Hash(e.OPRegolithFeeInputs)
-		if expected != actual {
-			return empty, nil, errors.New("HISTORY_OP_FEE_INPUT_PROJECTION_MISMATCH")
+		if err = verifyHistoryProjection(coverage.OPRegolithFeeInputs, e.OPRegolithFeeInputs, "HISTORY_OP_FEE_INPUT_PROJECTION_MISMATCH"); err != nil {
+			return empty, nil, err
 		}
 	}
 	if e.OPPackedFeeInputs != nil {
-		expected, _ := domain.Hash(coverage.OPPackedFeeInputs)
-		actual, _ := domain.Hash(e.OPPackedFeeInputs)
-		if expected != actual {
-			return empty, nil, errors.New("HISTORY_OP_PACKED_FEE_INPUT_PROJECTION_MISMATCH")
+		if err = verifyHistoryProjection(coverage.OPPackedFeeInputs, e.OPPackedFeeInputs, "HISTORY_OP_PACKED_FEE_INPUT_PROJECTION_MISMATCH"); err != nil {
+			return empty, nil, err
 		}
 	}
 	dataset, err := nativeHistoryDatasetID(chain, coverage, version)
 	if err != nil || dataset != e.DatasetID || coverage.NativeSemanticsID != e.NativeSemanticsID {
 		return empty, nil, errors.New("HISTORY_NATIVE_DATASET_MISMATCH")
 	}
-	ref, err := blockReference(chain.Key, coverage.Block)
+	verifiedRef, err := blockReference(chain.Key, coverage.Block)
 	if err != nil {
 		return empty, nil, err
+	}
+	if verifiedRef != ref {
+		return empty, nil, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
 	}
 	facts, err := decodeSwapFacts(ref, coverage.CanonicalReceipts, chain.Pools, version)
 	if err != nil {
@@ -113,17 +166,28 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if err = batch.Validate("BLOCK_COMMIT", ref); err != nil {
 		return empty, nil, err
 	}
-	expected, _ := domain.Hash(batch)
-	actual, _ := domain.Hash(e.Facts)
-	if expected != actual {
-		return empty, nil, errors.New("HISTORY_NATIVE_FACT_PROJECTION_MISMATCH")
+	if err = verifyHistoryProjection(batch, e.Facts, "HISTORY_NATIVE_FACT_PROJECTION_MISMATCH"); err != nil {
+		return empty, nil, err
 	}
-	expected, _ = domain.Hash(candidates)
-	actual, _ = domain.Hash(e.Candidates)
-	if expected != actual {
-		return empty, nil, errors.New("HISTORY_NATIVE_FACTORY_PROJECTION_MISMATCH")
+	if err = verifyHistoryProjection(candidates, e.Candidates, "HISTORY_NATIVE_FACTORY_PROJECTION_MISMATCH"); err != nil {
+		return empty, nil, err
 	}
 	return batch, candidates, ctx.Err()
+}
+
+func verifyHistoryProjection(expected, recorded any, mismatch string) error {
+	want, err := domain.Hash(expected)
+	if err != nil {
+		return err
+	}
+	got, err := domain.Hash(recorded)
+	if err != nil {
+		return err
+	}
+	if want != got {
+		return errors.New(mismatch)
+	}
+	return nil
 }
 
 func nativeRegistryID(chainKey string) (string, error) {

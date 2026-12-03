@@ -22,7 +22,7 @@ type committedViewStop struct{ err error }
 
 // Only stable, single-account computation is admitted. External calls, account
 // inspection, block/fee input, GAS and all writes are rejected. Caller/origin
-// and value are fixed at zero, matching the parser's declared eth_call shape.
+// are fixed to the declared eth_call sender, and value is fixed at zero.
 // The fixed gas allowance is a resource cap, never an on-chain fee estimate.
 func committedViewOpcode(op byte) bool {
 	return op <= 0x0b || op >= 0x10 && op <= 0x1d || op == 0x20 ||
@@ -43,6 +43,10 @@ type committedViewDelegate struct {
 }
 
 func executeCommittedViewWithDelegate(ctx context.Context, code []byte, address common.Address, input []byte, slots map[common.Hash]common.Hash, delegate *committedViewDelegate) (output []byte, missing *common.Hash, err error) {
+	return executeCommittedViewFrom(ctx, code, address, input, slots, delegate, common.Address{}, false)
+}
+
+func executeCommittedViewFrom(ctx context.Context, code []byte, address common.Address, input []byte, slots map[common.Hash]common.Hash, delegate *committedViewDelegate, caller common.Address, allowPush0 bool) (output []byte, missing *common.Hash, err error) {
 	if e := ctx.Err(); e != nil {
 		return nil, nil, e
 	}
@@ -81,7 +85,7 @@ func executeCommittedViewWithDelegate(ctx context.Context, code []byte, address 
 		if fault != nil {
 			panic(committedViewStop{errors.New("STATE_VIEW_EXECUTION_FAILED")})
 		}
-		permitted := committedViewOpcode(op)
+		permitted := committedViewOpcode(op) || allowPush0 && op == byte(vm.PUSH0)
 		if delegate != nil && depth == 1 {
 			switch vm.OpCode(op) {
 			case vm.GAS:
@@ -114,11 +118,15 @@ func executeCommittedViewWithDelegate(ctx context.Context, code []byte, address 
 			delegateSucceeded = depth == 1 && err == nil && !reverted
 		}
 	}
-	// Berlin's stable arithmetic/memory/SLOAD semantics are sufficient for this
-	// subset. PUSH0 and all environment-dependent instructions are excluded.
-	evm := vm.NewEVM(vm.BlockContext{BlockNumber: big.NewInt(12244000), Time: 1618481223, Difficulty: new(big.Int)}, overlay, params.MainnetChainConfig, vm.Config{Tracer: hooks})
-	evm.SetTxContext(vm.TxContext{GasPrice: new(big.Int)})
-	contract := vm.NewContract(common.Address{}, address, new(uint256.Int), committedViewGas, nil)
+	// Base Slipstream was deployed after Canyon. Its token code can use PUSH0
+	// while all other admitted operations use the existing Berlin subset.
+	vmConfig := vm.Config{Tracer: hooks}
+	if allowPush0 {
+		vmConfig.ExtraEips = []int{3855}
+	}
+	evm := vm.NewEVM(vm.BlockContext{BlockNumber: big.NewInt(12244000), Time: 1618481223, Difficulty: new(big.Int)}, overlay, params.MainnetChainConfig, vmConfig)
+	evm.SetTxContext(vm.TxContext{Origin: caller, GasPrice: new(big.Int)})
+	contract := vm.NewContract(caller, address, new(uint256.Int), committedViewGas, nil)
 	contract.SetCallCode(crypto.Keccak256Hash(code), code)
 	output, err = evm.Run(contract, input, true)
 	if e := ctx.Err(); e != nil {

@@ -10,7 +10,7 @@ use execution_bank::{Bank, AUTH};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
-async fn call(api: &xone_quote_api::Api, path: &str, input: Value) -> Value {
+async fn request(api: &xone_quote_api::Api, path: &str, input: Value) -> (StatusCode, Value) {
     let response = api
         .handler()
         .oneshot(
@@ -27,12 +27,111 @@ async fn call(api: &xone_quote_api::Api, path: &str, input: Value) -> Value {
     let status = response.status();
     let value: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8 << 20).await.unwrap()).unwrap();
+    (status, value)
+}
+async fn call(api: &xone_quote_api::Api, path: &str, input: Value) -> Value {
+    let (status, value) = request(api, path, input).await;
     assert_eq!(status, StatusCode::OK, "{path}: {value}");
     value
 }
 fn number(value: &Value, key: &str) -> u64 {
     value[key].as_str().unwrap().parse().unwrap()
 }
+
+#[tokio::test]
+async fn solana_preparation_restarts_account_and_fee_reads_on_one_backup_source() {
+    let primary = Bank::new();
+    let backup = Bank::new();
+    *primary.mode.lock().unwrap() = "expired_blockhash".into();
+    *backup.mode.lock().unwrap() = "fee_context_ahead".into();
+    let (left, primary_task) = primary.serve().await;
+    let (right, backup_task) = backup.serve().await;
+    let (api, _) = primary.api_with_rpc_sources(&[left, right.clone()], None, None);
+    let quote = call(&api, "/v1/quote-exact-out", primary.request()).await;
+    let path = format!("/v1/quotes/{}/prepare", quote["quoteId"].as_str().unwrap());
+    let mut options = primary.preparation();
+    options["simulate"] = false.into();
+    let prepared = call(&api, &path, options.clone()).await;
+    assert_eq!(prepared["ready"], true);
+    assert_eq!(prepared["rpcSourceSelection"]["selectedSourceIndex"], 1);
+    assert_eq!(prepared["rpcSourceSelection"]["attemptedSources"], 2);
+    assert_eq!(
+        prepared["rpcSourceSelection"]["selectedSourceFingerprint"],
+        xone_execution_preparation::solana_rpc_fingerprint(&right)
+    );
+    assert_eq!(
+        prepared["costs"]["feeObservedSlot"].as_u64().unwrap(),
+        prepared["observedSlot"].as_u64().unwrap() + 1
+    );
+    for bank in [&primary, &backup] {
+        let methods = bank.calls.lock().unwrap();
+        assert!(methods.iter().any(|method| method == "getMultipleAccounts"));
+        assert!(methods.iter().any(|method| method == "getFeeForMessage"));
+    }
+    *primary.mode.lock().unwrap() = "minimum_context_not_reached".into();
+    let after_stale = call(&api, &path, options.clone()).await;
+    assert_eq!(after_stale["rpcSourceSelection"]["selectedSourceIndex"], 1);
+    assert_eq!(
+        after_stale["costs"]["accountSnapshotHash"],
+        prepared["costs"]["accountSnapshotHash"]
+    );
+    let backup_before = backup.calls.lock().unwrap().len();
+    *primary.mode.lock().unwrap() = "preflight_fee_missing".into();
+    let (status, body) = request(&api, &path, options).await;
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(backup.calls.lock().unwrap().len(), backup_before);
+    primary_task.abort();
+    backup_task.abort();
+}
+
+#[tokio::test]
+async fn solana_preparation_binds_finalized_blocks_and_fails_closed_on_conflicts() {
+    let primary = Bank::new();
+    let backup = Bank::new();
+    let (left, primary_task) = primary.serve().await;
+    let (right, backup_task) = backup.serve().await;
+    let (api, snapshot) = primary.api_with_rpc_sources(&[left, right], None, None);
+    let quote = call(&api, "/v1/quote-exact-out", primary.request()).await;
+    let path = format!("/v1/quotes/{}/prepare", quote["quoteId"].as_str().unwrap());
+    let mut options = primary.preparation();
+    options["simulate"] = false.into();
+
+    let block = &snapshot.reference.block;
+    let same_slot = call(&api, &path, options.clone()).await;
+    let blocks = &same_slot["finalizedBlocks"];
+    assert_eq!(blocks["relationship"], "SAME_SLOT");
+    assert_eq!(blocks["quote"], blocks["accounts"]);
+    assert_eq!(blocks["quote"]["slot"], block.number_or_slot);
+    assert_eq!(blocks["quote"]["blockhash"], block.hash);
+    assert_eq!(blocks["quote"]["timestampMs"], block.timestamp_ms);
+
+    *primary.mode.lock().unwrap() = "next_finalized_account_block".into();
+    let next_slot = call(&api, &path, options.clone()).await;
+    let blocks = &next_slot["finalizedBlocks"];
+    assert_eq!(blocks["relationship"], "DIRECT_PARENT");
+    assert_eq!(blocks["accounts"]["slot"], block.number_or_slot + 1);
+    assert_eq!(blocks["accounts"]["previousBlockhash"], block.hash);
+
+    for mode in ["conflicting_quote_block", "conflicting_account_block"] {
+        *primary.mode.lock().unwrap() = mode.into();
+        let (status, body) = request(&api, &path, options.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "PREPARATION_BLOCK_CONFLICT");
+        assert!(backup.calls.lock().unwrap().is_empty());
+    }
+
+    *primary.mode.lock().unwrap() = "missing_finalized_block".into();
+    let restarted = call(&api, &path, options).await;
+    assert_eq!(restarted["rpcSourceSelection"]["selectedSourceIndex"], 1);
+    assert_eq!(restarted["finalizedBlocks"], same_slot["finalizedBlocks"]);
+    assert_eq!(
+        restarted["costs"]["accountSnapshotHash"],
+        same_slot["costs"]["accountSnapshotHash"]
+    );
+    primary_task.abort();
+    backup_task.abort();
+}
+
 #[tokio::test]
 async fn solana_native_cost_actual_http_binds_message_fee_funding_and_original_sbf() {
     let mut banks = vec![

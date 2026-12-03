@@ -1,5 +1,5 @@
 use super::{err, hash, json, Api, Instant, Result, Value};
-use crate::{local_simulation::Failure, transaction_lifecycle::rpc};
+use crate::{local_simulation::Failure, transaction_lifecycle::primary_rpc as rpc};
 use alloy_rlp::{Bytes, Encodable, Header, RlpEncodable};
 use alloy_trie::root::{ordered_trie_root, ordered_trie_root_with_encoder};
 use num_traits::CheckedSub;

@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type rawRecorder struct {
@@ -51,6 +53,26 @@ func (r *rawRecorder) captureHTTP(ctx context.Context, provider, method string, 
 	if e != nil {
 		return errors.New("SOURCE_ARCHIVE_ENCODING")
 	}
+	return r.captureObservation(ctx, provider, data)
+}
+
+func (r *rawRecorder) captureTransportFailure(ctx context.Context, provider, method string, params json.RawMessage, failure rpc.TransportFailure) error {
+	data, err := json.Marshal(struct {
+		Kind    string               `json:"source_kind"`
+		Method  string               `json:"method"`
+		Params  json.RawMessage      `json:"params"`
+		Failure rpc.TransportFailure `json:"transport_failure"`
+	}{"raw-json-rpc-transport-failure", method, params, failure})
+	if err != nil {
+		return errors.New("SOURCE_ARCHIVE_ENCODING")
+	}
+	return r.captureObservation(ctx, provider, data)
+}
+
+func (r *rawRecorder) captureObservation(ctx context.Context, provider string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	hash := sha256.Sum256(data)
 	group, _ := ctx.Value(rawCaptureKey{}).(*rawCapture)
 	r.mu.Lock()
@@ -62,7 +84,10 @@ func (r *rawRecorder) captureHTTP(ctx context.Context, provider, method string, 
 		return errors.New("RAW_CAPTURE_RESPONSIBILITY_REQUIRED")
 	}
 	owner := ingest.Owner{Chain: r.chain, ProviderID: provider, Height: 0, Hash: hex.EncodeToString(hash[:])}
-	var ref ingest.RawRef
+	var (
+		ref ingest.RawRef
+		e   error
+	)
 	if group == nil {
 		// Legacy raw evidence has no maintenance consumer: preserve Put semantics.
 		ref, e = r.archive.Put(owner, data)
@@ -73,9 +98,8 @@ func (r *rawRecorder) captureHTTP(ctx context.Context, provider, method string, 
 			return errors.New("RAW_CAPTURE_CLOSED_OR_BUDGET")
 		}
 		pin := fmt.Sprintf("http-%s-%s-%d", r.boot, group.ID, sequence)
-		// An HTTP observation identity is not a canonical block hash. Give each
-		// actual acquisition its own owner while retaining the exact content digest;
-		// identical responses remain capturable after a previous observation is GC'd.
+		// Each acquisition gets its own owner alongside the exact content digest.
+		// Repeated outcomes remain capturable after an earlier acquisition is GC'd.
 		owner.Hash = rawDigest([]byte(owner.Hash + "/" + group.ID + "/" + fmt.Sprint(sequence)))
 		if maintenance != nil {
 			ref, e = maintenance.putEvidencePinned(ctx, r.chain, owner, data, pin)
@@ -107,5 +131,5 @@ func (r *rawRecorder) quarantine(code, scope string) error {
 	if !ok {
 		return nil
 	}
-	return r.archive.Quarantine(ingest.DeadLetter{Raw: ref, Stage: "source-collection", Code: code, Scope: scope, Message: "Last retained response for failed scope collection; not proof of sole failing input"})
+	return r.archive.Quarantine(ingest.DeadLetter{Raw: ref, Stage: "source-collection", Code: code, Scope: scope, Message: "Last retained RPC observation for failed scope collection"})
 }

@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use xone_domain::{Amount, Pool};
-use xone_optimizer::{evaluate_allocation, AllocatedRoute};
-use xone_routing::{evaluate_path, Graph, PathQuote};
+use xone_optimizer::{
+    evaluate_allocation, exact_out, optimize_with_limits, AllocatedRoute, OptimizationExecution,
+    OptimizationLimits,
+};
+use xone_routing::{evaluate_path, Budget, Graph, PathQuote, SearchExecution};
 #[test]
 fn shared_rayclmm_custom_seed_sequences_preserve_complete_native_post_pool() {
     let f: serde_json::Value = serde_json::from_str(include_str!(
@@ -198,4 +201,175 @@ fn native_multi_seed_scenarios_preserve_untouched_pool_at_every_step() {
         }
     }
     assert_eq!(steps, 12);
+}
+
+#[test]
+fn isolated_rayclmm_pools_match_the_same_integer_grid_in_both_directions() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/rayclmm-seed-quotes.json"
+    ))
+    .unwrap();
+    let pools: Vec<Pool> =
+        serde_json::from_value(fixture["independence_cases"][0]["pools"].clone()).unwrap();
+    let graph = Graph::build(&pools).unwrap();
+    let state = pools
+        .iter()
+        .map(|p| (p.pool_id.clone(), p.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let parts = 4;
+    let limits = OptimizationLimits {
+        parts,
+        max_splits: 2,
+        max_evaluations: 80,
+    };
+    let budget = Budget {
+        max_hops: 1,
+        max_candidates: 2,
+        max_expansions: 32,
+        split_parts: parts,
+    };
+    let execution = || OptimizationExecution {
+        budget: None,
+        funds: None,
+    };
+    let input: Amount = "1000003".parse().unwrap();
+    let output: Amount = "10003".parse().unwrap();
+    let mut proposals = vec![vec![(0, parts)], vec![(1, parts)]];
+    for cut in 1..parts {
+        proposals.push(vec![(0, cut), (1, parts)]);
+        proposals.push(vec![(1, cut), (0, parts)]);
+    }
+    for (sell, buy) in [
+        (&pools[0].token0, &pools[0].token1),
+        (&pools[0].token1, &pools[0].token0),
+    ] {
+        let paths_in = xone_routing::search(&graph, &pools, sell, buy, &input, budget)
+            .unwrap()
+            .candidates;
+        let paths_out = xone_routing::exact_out::search(
+            &graph,
+            &pools,
+            sell,
+            buy,
+            &output,
+            budget,
+            SearchExecution {
+                control: None,
+                funds: None,
+            },
+        )
+        .unwrap()
+        .candidates;
+        assert_eq!(paths_in.len(), 2);
+        assert_eq!(paths_out.len(), 2);
+        let point = |amount: &Amount, part| &amount.0 * part / parts;
+        let best_in = proposals
+            .iter()
+            .filter_map(|plan| {
+                let mut pool_state = state.clone();
+                let mut last = 0;
+                let mut received = Amount::zero();
+                for &(route, end) in plan {
+                    let amount = Amount::checked(point(&input, end) - point(&input, last)).ok()?;
+                    let quote =
+                        evaluate_path(&mut pool_state, &paths_in[route].edges, &amount).ok()?;
+                    received = Amount::checked(received.0 + quote.0).ok()?;
+                    last = end;
+                }
+                Some(received)
+            })
+            .max()
+            .unwrap();
+        let best_out = proposals
+            .iter()
+            .filter_map(|plan| {
+                let mut pool_state = state.clone();
+                let mut last = 0;
+                let mut spent = Amount::zero();
+                for &(route, end) in plan {
+                    let amount =
+                        Amount::checked(point(&output, end) - point(&output, last)).ok()?;
+                    let quote = xone_routing::exact_out::evaluate_path_context(
+                        &mut pool_state,
+                        &paths_out[route].edges,
+                        &amount,
+                        None,
+                    )
+                    .ok()?;
+                    assert_eq!(quote.amount_out, amount);
+                    spent = Amount::checked(spent.0 + quote.amount_in.0).ok()?;
+                    last = end;
+                }
+                Some(spent)
+            })
+            .min()
+            .unwrap();
+        let solved_in = optimize_with_limits(
+            &pools,
+            &paths_in,
+            &input,
+            &Amount::zero(),
+            limits,
+            execution(),
+        )
+        .unwrap();
+        let solved_out = exact_out::optimize_with_limits(
+            &pools,
+            &paths_out,
+            &output,
+            &"1000000000".parse().unwrap(),
+            limits,
+            execution(),
+        )
+        .unwrap();
+        assert!(solved_in.used_independent_grid && solved_in.grid_exhaustive);
+        assert!(solved_out.used_independent_grid && solved_out.grid_exhaustive);
+        assert_eq!(solved_in.allocation.sell_amount, input);
+        assert_eq!(solved_in.allocation.gross_buy_amount, best_in);
+        assert_eq!(solved_out.allocation.required_input, best_out);
+        assert_eq!(solved_out.allocation.gross_output(), &output);
+    }
+}
+
+#[test]
+fn competing_solana_account_views_exclude_only_the_affected_pools() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/rayclmm-seed-quotes.json"
+    ))
+    .unwrap();
+    let fixtures: Vec<Pool> =
+        serde_json::from_value(fixture["independence_cases"][0]["pools"].clone()).unwrap();
+    let bank: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/raydium-execution-bank.json"
+    ))
+    .unwrap();
+    let original: Pool = serde_json::from_value(bank["cases"][0]["pool"].clone()).unwrap();
+    let distinct = |pool: &Pool, fixture: &Pool| {
+        let mut next = pool.clone();
+        next.pool_id = fixture.pool_id.clone();
+        let state = next.raydium_cpmm.as_mut().unwrap();
+        let source = fixture.raydium_clmm.as_ref().unwrap();
+        state.vault0 = source.vault0.clone();
+        state.vault1 = source.vault1.clone();
+        next
+    };
+    let healthy = distinct(&original, &fixtures[1]);
+    let mut write_collision = original.clone();
+    write_collision.pool_id = fixtures[0].pool_id.clone();
+    let mut read_collision = distinct(&original, &fixtures[0]);
+    read_collision.raydium_cpmm.as_mut().unwrap().amm_config =
+        original.raydium_cpmm.as_ref().unwrap().vault0.clone();
+    for conflicting in [write_collision, read_collision] {
+        let pools = [original.clone(), conflicting.clone(), healthy.clone()];
+        let graph = Graph::build(&pools).unwrap();
+        assert_eq!(graph.excluded_pools.len(), 2);
+        for id in [&original.pool_id, &conflicting.pool_id] {
+            assert_eq!(graph.excluded_pools[id], "SOLANA_POOL_ACCOUNT_CONFLICT");
+        }
+        for mint in [&original.token0, &original.token1] {
+            let edges = &graph.adjacency[mint];
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].pool_id, healthy.pool_id);
+        }
+    }
 }

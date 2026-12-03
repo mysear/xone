@@ -629,7 +629,11 @@ func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig,
 		parsed.V3.Tick != -255169 || parsed.V3.Liquidity.Big().Cmp(new(big.Int).SetBytes(common.FromHex(liquidity))) != 0 {
 		t.Fatal("historical parser state differs from the native pool proof")
 	}
-	checkAvalancheHistoricalV3TickProofs(t, parsed, pinned, proof.Account)
+	proofSlots, err := uniswapV3StateLayout.poolSlots(parsed.V3)
+	if err != nil || !proofSlots[0].matches(slot0) || !proofSlots[1].matches(liquidity) {
+		t.Fatal("normal state proof layout disagrees with the historical pool", err)
+	}
+	checkAvalancheHistoricalV3TickProofs(t, parsed, pinned, proof.Account, proofSlots)
 	const wirePath = "../../../test/contracts/avalanche-99661975-v3-state.json"
 	got, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
@@ -641,7 +645,7 @@ func checkAvalancheHistoricalV3ParserState(t *testing.T, pool config.PoolConfig,
 	}
 }
 
-func checkAvalancheHistoricalV3TickProofs(t *testing.T, pool domain.Pool, pinned map[string]any, account VerifiedAccountCommitment) {
+func checkAvalancheHistoricalV3TickProofs(t *testing.T, pool domain.Pool, pinned map[string]any, account VerifiedAccountCommitment, proofSlots []v3ProofSlot) {
 	t.Helper()
 	state := pool.V3
 	if len(state.TickWords) != 1 {
@@ -672,6 +676,10 @@ func checkAvalancheHistoricalV3TickProofs(t *testing.T, pool domain.Pool, pinned
 	if len(expected) != len(keys) || len(capture) != (len(keys)+batchSize-1)/batchSize {
 		t.Fatal("historical tick proof inventory mismatch")
 	}
+	checks := make(map[string]v3ProofSlot, len(proofSlots))
+	for _, check := range proofSlots {
+		checks[check.key.Hex()] = check
+	}
 	anchor := account.StateAnchor
 	genesis, _ := knownBodyGenesis(pool.ChainKey)
 	source := ContractStorageSource{ChainKey: pool.ChainKey, GenesisHash: genesis}
@@ -700,6 +708,9 @@ func checkAvalancheHistoricalV3TickProofs(t *testing.T, pool domain.Pool, pinned
 			value, err := proof.StorageValue(key)
 			if err != nil || common.HexToHash(value) != expected[key] {
 				t.Fatal("historical bitmap or tick liquidity differs from the parent proof", key, err)
+			}
+			if check, ok := checks[key]; !ok || !check.matches(value) {
+				t.Fatal("normal state proof layout disagrees with the historical bitmap or tick", key)
 			}
 		}
 	}

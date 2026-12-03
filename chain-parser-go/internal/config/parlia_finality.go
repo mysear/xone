@@ -12,8 +12,7 @@ type ParliaFinalityConfig struct {
 }
 
 func (p *ParliaFinalityConfig) valid(c Chain, service string) bool {
-	const genesis = "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b"
-	if service != "chain-parser-go" || c.Key != "evm:56" || c.Genesis != genesis ||
+	if service != "chain-parser-go" || c.Key != "evm:56" || c.Genesis != bnbSmartChainGenesis ||
 		c.Confirmation != "finalized" || c.BlockIntegrity != "known-evm-native-commitments-v2" {
 		return false
 	}

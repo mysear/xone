@@ -10,12 +10,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/rpc"
 )
 
 type nativeProofReader struct {
 	fullBodyDigest [32]byte
+	numberedProof  bool
 	ctx            context.Context
 	cancel         context.CancelFunc
 	client         *rpc.Client
@@ -27,39 +30,47 @@ type nativeProofReader struct {
 }
 
 func newNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofLimits) (*nativeProofReader, error) {
-	return openNativeProofReader(ctx, a, limits, "", nil)
+	return openNativeProofReader(ctx, a, limits, "")
 }
 
-// The account batch owns this identity for the duration of a single pool read.
-// ProviderClients rechecks quarantine and binds each new reader to one URL.
-// Every response is still charged to the current proof budget.
+// The batch remembers the last endpoint that proved an account. A subsequent
+// read can prefer it while it is healthy and reuse its checked chain identity.
 type proofEndpointIdentity struct {
 	url, chainKey, genesis string
+	numberedProof          bool
 }
 
-func newNativeProofReaderForEndpoint(ctx context.Context, a *Adapter, limits ReceiptProofLimits, verified *proofEndpointIdentity) (*nativeProofReader, error) {
-	return openNativeProofReader(ctx, a, limits, a.Chain.ProofRPCURL, verified)
-}
-
-func openNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofLimits, proofURL string, verified *proofEndpointIdentity) (*nativeProofReader, error) {
-	if err := limits.validate(); err != nil {
-		return nil, err
-	}
-	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
-		return nil, errors.New("NATIVE_COMMITMENT_PROFILE_REQUIRED")
-	}
-	genesis, err := knownBodyGenesis(a.Chain.Key)
+func openNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofLimits, proofURL string) (*nativeProofReader, error) {
+	r, providers, err := newNativeProofScope(ctx, a, limits, proofURL)
 	if err != nil {
 		return nil, err
 	}
+	if err := r.bindProvider(providers[0], nil); err != nil {
+		r.cancel()
+		return nil, err
+	}
+	return r, nil
+}
+
+func newNativeProofScope(ctx context.Context, a *Adapter, limits ReceiptProofLimits, proofURL string) (*nativeProofReader, []*rpc.Client, error) {
+	if err := limits.validate(); err != nil {
+		return nil, nil, err
+	}
+	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
+		return nil, nil, errors.New("NATIVE_COMMITMENT_PROFILE_REQUIRED")
+	}
+	genesis, err := knownBodyGenesis(a.Chain.Key)
+	if err != nil {
+		return nil, nil, err
+	}
 	if !strings.EqualFold(genesis, a.Chain.Genesis) {
-		return nil, errors.New("BLOCK_BODY_FINGERPRINT")
+		return nil, nil, errors.New("BLOCK_BODY_FINGERPRINT")
 	}
 	if a.Client == nil || a.Client.HTTP == nil || a.Client.HTTP.Timeout <= 0 || a.Client.MaxBytes <= 0 {
-		return nil, errors.New("RECEIPT_PROOF_LIMITS_INVALID")
+		return nil, nil, errors.New("RECEIPT_PROOF_LIMITS_INVALID")
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	var providers []*rpc.Client
@@ -70,14 +81,93 @@ func openNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofL
 	}
 	if len(providers) == 0 {
 		cancel()
-		return nil, errors.New("NO_HEALTHY_PROVIDER")
+		return nil, nil, errors.New("NO_HEALTHY_PROVIDER")
 	}
 	r := &nativeProofReader{ctx: ctx, cancel: cancel, baseMaxBytes: a.Client.MaxBytes, budget: receiptProofBudget{remaining: limits.MaxBytes}, chainKey: a.Chain.Key, genesis: genesis, limits: limits}
-	if err := r.bindProvider(providers[0], verified); err != nil {
-		cancel()
-		return nil, err
+	return r, providers, nil
+}
+
+// Retry proof work on an eligible alternate endpoint within the original scope.
+// Identity, wire payload and verification work all spend the original budget.
+// Positive inconsistent evidence must stop the proof before any fallback.
+func readNativeProofByProvider[T any](ctx context.Context, a *Adapter, limits ReceiptProofLimits, read func(*nativeProofReader) (T, error)) (T, error) {
+	result, _, err := readNativeProofWithBudget(ctx, a, limits, nil, read)
+	return result, err
+}
+
+func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits ReceiptProofLimits, accountEndpoint *proofEndpointIdentity, read func(*nativeProofReader) (T, error)) (_ T, used int, err error) {
+	var empty T
+	proofURL := ""
+	if accountEndpoint != nil {
+		proofURL = a.Chain.ProofRPCURL
 	}
-	return r, nil
+	r, providers, err := newNativeProofScope(ctx, a, limits, proofURL)
+	if err != nil {
+		return empty, 0, err
+	}
+	defer r.cancel()
+	defer func() { used = limits.MaxBytes - r.budget.remaining }()
+	if accountEndpoint != nil && accountEndpoint.url != "" {
+		for index, provider := range providers {
+			if provider.URLs[0] == accountEndpoint.url {
+				copy(providers[1:index+1], providers[:index])
+				providers[0] = provider
+				break
+			}
+		}
+	}
+	scope := r.ctx
+	deadline, _ := scope.Deadline()
+	for index, provider := range providers {
+		if err = scope.Err(); err != nil {
+			return empty, 0, err
+		}
+		attempt, cancel := context.WithTimeout(scope, time.Until(deadline)/time.Duration(len(providers)-index))
+		r.ctx = rpc.WithTransportFailureScope(attempt, scope)
+		r.fullBodyDigest = [32]byte{}
+		var result T
+		var identity *proofEndpointIdentity
+		if accountEndpoint != nil {
+			candidate := *accountEndpoint
+			identity = &candidate
+		}
+		err = r.bindProvider(provider, identity)
+		if err == nil {
+			result, err = read(r)
+		}
+		attemptErr := attempt.Err()
+		cancel()
+		if err == nil && attemptErr == nil {
+			if accountEndpoint != nil {
+				identity.numberedProof = r.numberedProof
+				*accountEndpoint = *identity
+			}
+			return result, 0, nil
+		}
+		if scopeErr := scope.Err(); scopeErr != nil {
+			return empty, 0, scopeErr
+		}
+		if err == nil {
+			err = attemptErr
+		}
+		if err == bootstrap.ErrBaselineTooOld {
+			continue
+		}
+		switch rpc.Classify(err) {
+		case rpc.Unavailable, rpc.Transient, rpc.RateLimited:
+		case rpc.Unsupported:
+			if accountEndpoint == nil {
+				return empty, 0, err
+			}
+		case rpc.Deadline:
+			if !errors.Is(attemptErr, context.DeadlineExceeded) {
+				return empty, 0, err
+			}
+		default:
+			return empty, 0, err
+		}
+	}
+	return empty, 0, err
 }
 
 func (r *nativeProofReader) bindProvider(provider *rpc.Client, verified *proofEndpointIdentity) error {
@@ -90,7 +180,9 @@ func (r *nativeProofReader) bindProvider(provider *rpc.Client, verified *proofEn
 	httpClient.Transport = nativeBudgetTransport{base: transport, budget: &r.budget}
 	r.client.HTTP = &httpClient
 	selected := proofEndpointIdentity{url: r.client.URLs[0], chainKey: r.chainKey, genesis: r.genesis}
-	if verified != nil && *verified == selected {
+	r.numberedProof = false
+	if verified != nil && verified.url == selected.url && verified.chainKey == selected.chainKey && verified.genesis == selected.genesis {
+		r.numberedProof = verified.numberedProof
 		return nil
 	}
 	if err := r.checkProviderIdentity(); err != nil {
@@ -306,13 +398,9 @@ func (a *Adapter) ReadNativeReceiptCoverage(ctx context.Context, target RawBlock
 	return a.readNativeReceiptCoverageCached(ctx, target, mode, limits, nil)
 }
 func (a *Adapter) readNativeReceiptCoverageCached(ctx context.Context, target RawBlock, mode string, limits ReceiptProofLimits, cached *ChainBlockBodyProof) (VerifiedReceiptCoverage, error) {
-	var empty VerifiedReceiptCoverage
-	r, err := newNativeProofReader(ctx, a, limits)
-	if err != nil {
-		return empty, err
-	}
-	defer r.cancel()
-	return r.readReceiptCoverage(target, mode, cached)
+	return readNativeProofByProvider(ctx, a, limits, func(r *nativeProofReader) (VerifiedReceiptCoverage, error) {
+		return r.readReceiptCoverage(target, mode, cached)
+	})
 }
 
 func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, cached *ChainBlockBodyProof) (VerifiedReceiptCoverage, error) {
@@ -507,6 +595,11 @@ func (r *nativeProofReader) accountVerifiedCoverage(coverage VerifiedReceiptCove
 // derived RPC suffix is retained explicitly as an uncommitted observation;
 // CanonicalBlock, not the full RPC list, identifies transactionsRoot members.
 func (a *Adapter) ReadNativeBlockProof(ctx context.Context, tag string, limits ReceiptProofLimits) (ChainBlockBodyProof, error) {
+	if _, err := canonicalIndex(tag); err == nil {
+		return readNativeProofByProvider(ctx, a, limits, func(r *nativeProofReader) (ChainBlockBodyProof, error) {
+			return r.readBlockProof(tag)
+		})
+	}
 	var empty ChainBlockBodyProof
 	r, err := newNativeProofReader(ctx, a, limits)
 	if err != nil {
@@ -611,28 +704,23 @@ func (a *Adapter) ReadNativeAccountProof(ctx context.Context, coverage VerifiedR
 		selected[normalized] = true
 		slots = append(slots, normalized)
 	}
-	r, err := newNativeProofReaderForEndpoint(ctx, a, limits, nil)
-	if err != nil {
-		return empty, err
-	}
-	defer r.cancel()
-	raw, err := r.call("eth_getProof", []any{strings.ToLower(address), slots, map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}})
-	if err != nil {
-		return empty, err
-	}
-	account, err := VerifyExecutionAccountProof(r.ctx, *anchor, raw, r.budget.remaining)
-	if err != nil {
-		return empty, err
-	}
-	if !strings.EqualFold(account.Address, address) || len(account.StorageValues) != len(selected) {
-		return empty, errors.New("STATE_STORAGE_REQUEST_COVERAGE")
-	}
-	for key := range selected {
-		if _, ok := account.StorageValues[key]; !ok {
+	var endpoint proofEndpointIdentity
+	proof, _, err := readNativeProofWithBudget(ctx, a, limits, &endpoint, func(r *nativeProofReader) (VerifiedAccountCommitment, error) {
+		account, err := r.proveExecutionAccount(*anchor, address, slots)
+		if err != nil {
+			return empty, err
+		}
+		if len(account.StorageValues) != len(selected) {
 			return empty, errors.New("STATE_STORAGE_REQUEST_COVERAGE")
 		}
-	}
-	return account, nil
+		for key := range selected {
+			if _, ok := account.StorageValues[key]; !ok {
+				return empty, errors.New("STATE_STORAGE_REQUEST_COVERAGE")
+			}
+		}
+		return account, nil
+	})
+	return proof, err
 }
 
 func validateNativeBlockTag(tag string) error {
@@ -656,31 +744,38 @@ func (a *Adapter) ReadNativeSettledBlockProof(ctx context.Context, tag string, l
 	if err := validateNativeBlockTag(tag); err != nil {
 		return empty, err
 	}
-	r, err := newNativeProofReader(ctx, a, limits)
-	if err != nil {
-		return empty, err
-	}
-	defer r.cancel()
-	view, err := a.selectNativeHead(r, tag)
-	if err != nil {
-		return empty, err
-	}
-	height, _ := canonicalIndex(view.settled.Number)
-	header, body, err := r.fullBlock(height)
-	if err != nil {
-		return empty, err
-	}
-	if header.Block.Hash != view.settled.Hash {
-		return empty, errors.New("NATIVE_PROOF_HEAD_REORG")
-	}
-	proof, err := r.proveBody(header, body)
-	if err != nil {
-		return empty, err
-	}
-	copy := view.tip.Block
-	proof.ObservedHead = &copy
-	proof.ProofBytesUsed = r.limits.MaxBytes - r.budget.remaining
-	return proof, nil
+	probe := newNativeHeadProbe(limits, tag, a.OnlineMaxAgeMS)
+	var pinned *nativeHeadView
+	return readNativeProofByProvider(ctx, a, limits, func(r *nativeProofReader) (ChainBlockBodyProof, error) {
+		if pinned == nil {
+			view, err := probe.selectView(r, tag)
+			if err != nil {
+				return empty, err
+			}
+			pinned = &view
+		} else {
+			probe.reader = r
+			if err := probe.confirm(pinned.tip.Block.Number, pinned.tip.Block.Hash); err != nil {
+				return empty, err
+			}
+		}
+		height, _ := canonicalIndex(pinned.settled.Number)
+		header, body, err := r.fullBlock(height)
+		if err != nil {
+			return empty, err
+		}
+		if header.Block.Hash != pinned.settled.Hash {
+			return empty, errors.New("NATIVE_PROOF_HEAD_REORG")
+		}
+		proof, err := r.proveBody(header, body)
+		if err != nil {
+			return empty, err
+		}
+		observed := pinned.tip.Block
+		proof.ObservedHead = &observed
+		proof.ProofBytesUsed = r.limits.MaxBytes - r.budget.remaining
+		return proof, nil
+	})
 }
 
 // readNativeContractAccountProof uses physical keys on eth_getProof. The MPT
@@ -699,30 +794,52 @@ func (a *Adapter) readNativeContractAccountProof(ctx context.Context, anchor Exe
 	if !receiptHex(address, 20) {
 		return out, 0, errors.New("STATE_PROOF_REQUEST_INVALID")
 	}
-	r, err := newNativeProofReaderForEndpoint(ctx, a, limits, endpoint)
-	if err != nil {
-		return out, 0, err
+	if endpoint == nil {
+		endpoint = &proofEndpointIdentity{}
 	}
-	defer r.cancel()
-	defer func() { used = limits.MaxBytes - r.budget.remaining }()
-	raw, err := r.call("eth_getProof", []any{strings.ToLower(address), plan.physicalKeys, map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}})
+	out, used, err = readNativeProofWithBudget(ctx, a, limits, endpoint, func(r *nativeProofReader) (VerifiedContractAccountCommitment, error) {
+		account, err := r.proveExecutionAccount(anchor, address, plan.physicalKeys)
+		if err != nil {
+			return VerifiedContractAccountCommitment{}, err
+		}
+		return projectContractAccount(r.ctx, plan, account, &r.budget)
+	})
 	if err != nil {
-		return out, 0, err
+		return out, used, err
+	}
+	out.ProofBytesUsed = used
+	return out, used, nil
+}
+
+func (r *nativeProofReader) proveExecutionAccount(anchor ExecutionStateAnchor, address string, physicalKeys []string) (VerifiedAccountCommitment, error) {
+	var empty VerifiedAccountCommitment
+	args := []any{strings.ToLower(address), physicalKeys, map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}}
+	useNumber := r.numberedProof
+	var raw json.RawMessage
+	var err error
+	if !useNumber {
+		raw, err = r.call("eth_getProof", args)
+		useNumber = err != nil && err.Error() == "RPC_ERROR_-32602" && !errors.Is(err, rpc.ErrRecordingFailed)
+	}
+	if useNumber {
+		// The number is a transport selector only. Verification still uses the
+		// committed target state root, including successor settlement on Coreth.
+		args[2] = fmt.Sprintf("0x%x", anchor.Height)
+		raw, err = r.call("eth_getProof", args)
+	}
+	if err != nil {
+		return empty, err
 	}
 	account, err := VerifyExecutionAccountProof(r.ctx, anchor, raw, r.budget.remaining)
 	if err != nil {
-		return out, 0, err
+		return empty, err
 	}
 	if err = r.budget.charge(account.proofBytesUsed); err != nil {
-		return out, 0, err
+		return empty, err
 	}
 	if !strings.EqualFold(account.Address, address) {
-		return out, 0, errors.New("STATE_STORAGE_REQUEST_COVERAGE")
+		return empty, errors.New("STATE_STORAGE_REQUEST_COVERAGE")
 	}
-	out, err = projectContractAccount(r.ctx, plan, account, &r.budget)
-	if err != nil {
-		return out, 0, err
-	}
-	out.ProofBytesUsed = limits.MaxBytes - r.budget.remaining
-	return out, 0, nil
+	r.numberedProof = useNumber
+	return account, nil
 }

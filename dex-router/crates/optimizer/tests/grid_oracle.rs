@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use xone_domain::{Amount, Pool, Snapshot};
 use xone_optimizer::{
-    evaluate_allocation, optimize_with_limits, AllocatedRoute, OptimizationExecution,
-    OptimizationLimits,
+    evaluate_allocation, optimize_with_limits, optimize_with_refinement_cutoff, AllocatedRoute,
+    OptimizationExecution, OptimizationLimits,
 };
 use xone_routing::{Budget, Graph, PathQuote};
 
@@ -41,6 +41,245 @@ fn candidates(pools: &[Pool], input: u64, parts: usize) -> Vec<PathQuote> {
     )
     .unwrap()
     .candidates
+}
+
+#[test]
+fn refinement_cutoff_keeps_a_complete_exact_in_allocation_and_honors_cancellation() {
+    let pools = [
+        pool("a", "A", "C", 1000, 1020),
+        pool("b", "A", "C", 1000, 1010),
+    ];
+    let paths = candidates(&pools, 101, 4);
+    let input = amount(101);
+    let cutoff = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    let deadline = cutoff + Duration::from_secs(10);
+    let limit = OptimizationLimits {
+        parts: 4,
+        max_splits: 2,
+        max_evaluations: 32,
+    };
+    let search = || {
+        optimize_with_refinement_cutoff(
+            &pools,
+            &paths,
+            &input,
+            &Amount::zero(),
+            limit,
+            OptimizationExecution {
+                budget: Some((&cancelled, deadline)),
+                funds: None,
+            },
+            cutoff,
+        )
+    };
+    let result = search().unwrap();
+    assert!(result.refinement_deadline_hit && result.budget_exhausted && !result.grid_exhaustive);
+    assert_eq!(result.allocation.sell_amount, input);
+    assert_eq!(result.allocation.routes.len(), 1);
+    assert_eq!(
+        result.allocation.gross_buy_amount,
+        result.single_route_baseline.unwrap().gross_buy_amount
+    );
+    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(search().err().unwrap().0, "BUDGET_EXHAUSTED");
+}
+
+#[test]
+fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
+    use xone_optimizer::{exact_out, optimize_with_costs_and_refinement, RefinementExecution};
+
+    let pools = [
+        pool("a", "A", "C", 1000, 2000),
+        pool("b", "A", "C", 1000, 1100),
+    ];
+    let input = amount(100);
+    let output = amount(181);
+    let limits = OptimizationLimits {
+        parts: 32,
+        max_splits: 2,
+        max_evaluations: 16,
+    };
+    let start = Instant::now();
+    let cancel = AtomicBool::new(false);
+    let execution = || OptimizationExecution {
+        budget: Some((&cancel, start + Duration::from_secs(10))),
+        funds: None,
+    };
+    let cutoff = start + Duration::from_secs(5);
+    let paths = candidates(&pools, 100, 32);
+    let inside = optimize_with_refinement_cutoff(
+        &pools,
+        &paths,
+        &input,
+        &Amount::zero(),
+        limits,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    assert_eq!(inside.allocation.gross_buy_amount, output);
+    assert!(
+        inside.attained_amount_bound.is_some()
+            && !inside.budget_exhausted
+            && !inside.grid_exhaustive
+    );
+    assert_eq!(inside.evaluations, paths.len());
+
+    let mut compared = 0;
+    let priced = optimize_with_costs_and_refinement(
+        &pools,
+        &paths,
+        &input,
+        limits,
+        RefinementExecution {
+            execution: execution(),
+            refine_until: cutoff,
+        },
+        &mut |_| {
+            compared += 1;
+            Ok(Some(Amount::zero()))
+        },
+    )
+    .unwrap();
+    assert!(priced.optimization.attained_amount_bound.is_none() && compared > paths.len());
+
+    let graph = Graph::build(&pools).unwrap();
+    let reverse = xone_routing::exact_out::search(
+        &graph,
+        &pools,
+        "A",
+        "C",
+        &output,
+        Budget {
+            split_parts: 32,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 16,
+        },
+        xone_routing::SearchExecution {
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    let outside = exact_out::optimize_with_refinement_cutoff(
+        &pools,
+        &reverse.candidates,
+        &output,
+        &amount(1000),
+        limits,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    assert_eq!(outside.allocation.required_input, input);
+    assert_eq!(outside.allocation.gross_output(), &output);
+    assert!(
+        outside.attained_amount_bound.is_some()
+            && !outside.budget_exhausted
+            && !outside.grid_exhaustive
+    );
+    assert_eq!(outside.evaluations, reverse.candidates.len());
+}
+
+#[test]
+fn margin_guided_integer_split_improves_both_grid_objectives() {
+    use xone_optimizer::exact_out;
+
+    let pools = [
+        pool("a", "A", "C", 1000, 2000),
+        pool("b", "A", "C", 1000, 2000),
+    ];
+    let limits = OptimizationLimits {
+        parts: 3,
+        max_splits: 2,
+        max_evaluations: 64,
+    };
+    let start = Instant::now();
+    let cancel = AtomicBool::new(false);
+    let execution = || OptimizationExecution {
+        budget: Some((&cancel, start + Duration::from_secs(10))),
+        funds: None,
+    };
+    let cutoff = start + Duration::from_secs(5);
+    let input = amount(102);
+    let paths = candidates(&pools, 102, limits.parts);
+    let fixed =
+        optimize_with_limits(&pools, &paths, &input, &Amount::zero(), limits, execution()).unwrap();
+    let guided = optimize_with_refinement_cutoff(
+        &pools,
+        &paths,
+        &input,
+        &Amount::zero(),
+        limits,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    assert_eq!(fixed.allocation.gross_buy_amount, amount(191));
+    assert_eq!(guided.allocation.gross_buy_amount, amount(192));
+    assert_eq!(guided.allocation.sell_amount, input);
+    assert!(
+        guided.grid_exhaustive && guided.off_grid_evaluations == 1 && guided.selected_outside_grid
+    );
+    assert!(guided
+        .allocation
+        .routes
+        .iter()
+        .all(|route| route.amount_in == amount(51)));
+
+    let target = amount(108);
+    let graph = Graph::build(&pools).unwrap();
+    let reverse = xone_routing::exact_out::search(
+        &graph,
+        &pools,
+        "A",
+        "C",
+        &target,
+        Budget {
+            split_parts: 3,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 64,
+        },
+        xone_routing::SearchExecution {
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    let cap = amount(56);
+    let fixed = exact_out::optimize_with_limits(
+        &pools,
+        &reverse.candidates,
+        &target,
+        &amount(1000),
+        limits,
+        execution(),
+    )
+    .unwrap();
+    assert_eq!(fixed.allocation.required_input, amount(57));
+    let guided = exact_out::optimize_with_refinement_cutoff(
+        &pools,
+        &reverse.candidates,
+        &target,
+        &cap,
+        limits,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    assert_eq!(guided.allocation.required_input, cap);
+    assert_eq!(guided.allocation.gross_output(), &target);
+    assert!(
+        guided.grid_exhaustive && guided.off_grid_evaluations == 1 && guided.selected_outside_grid
+    );
+    assert!(guided
+        .allocation
+        .routes
+        .iter()
+        .all(|route| *route.output_target() == amount(54)));
 }
 fn optimize(
     pools: &[Pool],

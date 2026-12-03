@@ -6,8 +6,8 @@ pub(super) struct Addresses {
     pub destination: String,
     source_ata: String,
     destination_ata: String,
-    source_program: &'static str,
-    destination_program: &'static str,
+    pub source_program: &'static str,
+    pub destination_program: &'static str,
     pub temporary: Option<String>,
     seed: Option<String>,
 }

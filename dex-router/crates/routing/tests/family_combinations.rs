@@ -25,6 +25,7 @@ fn native_pump_scope_can_coexist_with_wrapped_sol_dex_without_inventing_a_wrap_e
     let before = map.clone();
     let edges = [
         Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: p.protocol.clone(),
             pool_id: p.pool_id.clone(),
@@ -32,6 +33,7 @@ fn native_pump_scope_can_coexist_with_wrapped_sol_dex_without_inventing_a_wrap_e
             to: p.token0.clone(),
         },
         Edge {
+            orca_two_hop: false,
             from_token: None,
             protocol: r.protocol.clone(),
             pool_id: r.pool_id.clone(),

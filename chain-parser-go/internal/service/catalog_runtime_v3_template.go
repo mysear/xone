@@ -18,6 +18,7 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 )
 
 var errV3Template = errors.New("CATALOG_V3_OFFICIAL_TEMPLATE_MISMATCH")
@@ -113,13 +114,11 @@ func v3Address(value string) bool {
 	return err == nil
 }
 func v3MaxLiquidity(spacing int32) (string, error) {
-	if spacing <= 0 || spacing >= 16384 {
+	limit, err := domain.V3MaxLiquidityPerTick(spacing)
+	if err != nil {
 		return "", errV3Template
 	}
-	min, max := (-887272/spacing)*spacing, (887272/spacing)*spacing
-	ticks := uint64((max-min)/spacing) + 1
-	limit := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1))
-	return limit.Div(limit, new(big.Int).SetUint64(ticks)).String(), nil
+	return limit.String(), nil
 }
 func v3BindingsFromStrings(pool, factory, token0, token1, fee, spacing, maximum string) (v3PoolImmutables, error) {
 	f, err := strconv.ParseUint(fee, 10, 24)

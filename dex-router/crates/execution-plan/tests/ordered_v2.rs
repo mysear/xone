@@ -49,6 +49,7 @@ fn fixture_from_bank(bank: &Value, i: usize) -> (SplitPlan, Vec<Pool>, SplitExec
                     })
                     .unwrap();
                 Edge {
+                    orca_two_hop: false,
                     pool_id: pool.pool_id.clone(),
                     protocol: pool.protocol.clone(),
                     zero_for_one: pool.token0 == t[0],

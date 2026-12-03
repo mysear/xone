@@ -119,6 +119,10 @@ pub fn build(
     let mut output = BigUint::from(0u8);
     let mut targeted = BigUint::from(0u8);
     for route in &allocation.routes {
+        xone_routing::validate_orca_two_hop_edges(&route.edges)?;
+        if !solana && route.edges.iter().any(|edge| edge.orca_two_hop) {
+            return Err(err("ORCA_TWO_HOP_PATH"));
+        }
         if native
             && (route.edges.len() != 1
                 || !matches!(
@@ -128,6 +132,15 @@ pub fn build(
         {
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
+        let atomic_programs = if solana && (2..=8).contains(&route.edges.len()) {
+            route
+                .edges
+                .iter()
+                .map(|edge| xone_domain::protocols::solana_atomic_swap_program(&edge.protocol))
+                .collect::<Option<BTreeSet<_>>>()
+        } else {
+            None
+        };
         if route.edges.is_empty()
             || route.tokens.len() != route.edges.len() + 1
             || route.amounts.len() != route.tokens.len()
@@ -234,7 +247,8 @@ pub fn build(
                                     | xone_domain::raydium_clmm::LIMIT_ORDERS_PROFILE
                                     | xone_domain::raydium_clmm::ADVANCED_PROFILE
                             ))
-                            && route.edges.len() != 1)
+                            && route.edges.len() != 1
+                            && atomic_programs.is_none())
                         || (solana
                             != (xone_domain::meteora::supports_profile(&edge.protocol)
                                 || xone_domain::pump::supports_curve_profile(&edge.protocol)
@@ -327,7 +341,32 @@ pub fn build(
             }
             Amount::checked(target.0.clone())?;
         }
-        if solana {
+        if let Some(programs) = &atomic_programs {
+            let expected_factory = if programs.len() == 1 {
+                programs.first().copied().unwrap_or_default()
+            } else {
+                ""
+            };
+            if route.factory != expected_factory
+                || route
+                    .tokens
+                    .iter()
+                    .any(|token| token == xone_domain::pump::NATIVE_SOL)
+                || route.amounts.iter().any(|a| a.0.bits() > 64)
+                || [&context.caller, &context.recipient]
+                    .into_iter()
+                    .any(|account| {
+                        route.tokens.contains(account)
+                            || programs.contains(account.as_str())
+                            || route.edges.iter().any(|edge| &edge.pool_id == account)
+                    })
+            {
+                return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
+            for edge in &route.edges {
+                xone_domain::raydium::validate_pubkey(&edge.pool_id)?;
+            }
+        } else if solana {
             let pump = xone_domain::pump::supports_curve_profile(&route.edges[0].protocol);
             let amm = xone_domain::pump_amm::supports_profile(&route.edges[0].protocol);
             if (if pump {
@@ -384,7 +423,9 @@ pub fn build(
         for token in &route.tokens {
             validate_chain_address(&context.chain_key, token)?;
         }
-        validate_chain_address(&context.chain_key, &route.factory)?;
+        if atomic_programs.is_none() || !route.factory.is_empty() {
+            validate_chain_address(&context.chain_key, &route.factory)?;
+        }
         input += &route.amount_in.0;
         output += &route.amount_out.0;
     }

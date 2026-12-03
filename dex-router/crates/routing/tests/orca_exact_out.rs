@@ -16,6 +16,7 @@ fn corpus() -> Value {
 }
 fn edge(p: &Pool, zero: bool) -> Edge {
     Edge {
+        orca_two_hop: false,
         from_token: None,
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),
@@ -85,7 +86,7 @@ fn orca_route_scope_and_internal_funds_are_explicit_and_atomic() {
             },
         )
         .unwrap_err();
-        assert_eq!(e.0, "EXACT_OUT_ORCA_SINGLE_POOL_ONLY");
+        assert_eq!(e.0, "EXACT_OUT_PATH_CYCLE_UNSUPPORTED");
         assert_eq!(map, before);
         let state = p.orca_whirlpool.as_ref().unwrap();
         for internal in [
@@ -111,4 +112,107 @@ fn orca_route_scope_and_internal_funds_are_explicit_and_atomic() {
             assert_eq!(map, before);
         }
     }
+}
+
+#[test]
+fn orca_native_pair_competes_with_sequential_swaps_in_both_candidate_searches() {
+    use xone_domain::meteora;
+    use xone_routing::{exact_out, Budget, Graph, SearchExecution};
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/orca-adaptive-token2022-wire.json"
+    ))
+    .unwrap();
+    let first: Pool = serde_json::from_value(fixture["snapshot"]["pools"][0].clone()).unwrap();
+    let mut second = first.clone();
+    let key = |byte| meteora::key(&[byte; 32], 0);
+    second.pool_id = key(10);
+    second.token0 = key(1);
+    let state = second.orca_whirlpool.as_mut().unwrap();
+    state
+        .adaptive
+        .as_mut()
+        .unwrap()
+        .whirlpool
+        .clone_from(&second.pool_id);
+    state.oracle = key(11);
+    state.vault0 = key(12);
+    state.vault1 = key(13);
+    for (i, array) in state.tick_arrays.iter_mut().enumerate() {
+        array.address = key(14 + u8::try_from(i).unwrap());
+    }
+    let tokens = state.token_2022.as_mut().unwrap();
+    tokens.token0 = None;
+    let intermediate = tokens.token1.as_mut().unwrap();
+    intermediate
+        .vault_data
+        .replace_range(64..128, &"0a".repeat(32));
+
+    let pools = [first, second];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        split_parts: 1,
+        max_hops: 2,
+        max_candidates: 4,
+        max_expansions: 32,
+    };
+    let (sell, buy) = (&pools[0].token0, &pools[1].token0);
+    let input = Amount(5_000u64.into());
+    let exact_in = xone_routing::search(&graph, &pools, sell, buy, &input, budget).unwrap();
+    assert_eq!(exact_in.candidates.len(), 2);
+    let native = &exact_in.candidates[0];
+    let sequential = &exact_in.candidates[1];
+    assert!(native.edges[0].orca_two_hop && !sequential.edges[0].orca_two_hop);
+    assert!(native.amount_out > sequential.amount_out);
+    assert_eq!(
+        serde_json::to_value(&native.edges[0]).unwrap()["orca_two_hop"],
+        true
+    );
+    assert!(serde_json::to_value(&sequential.edges[0])
+        .unwrap()
+        .get("orca_two_hop")
+        .is_none());
+
+    let target = Amount(3_000u64.into());
+    let funds = Funds {
+        sender: SENDER,
+        recipient: RECIPIENT,
+    };
+    let exact_out = exact_out::search(
+        &graph,
+        &pools,
+        sell,
+        buy,
+        &target,
+        budget,
+        SearchExecution {
+            control: None,
+            funds: Some(funds),
+        },
+    )
+    .unwrap();
+    assert_eq!(exact_out.candidates.len(), 2);
+    let native = &exact_out.candidates[0];
+    let sequential = &exact_out.candidates[1];
+    assert!(native.edges[0].orca_two_hop && !sequential.edges[0].orca_two_hop);
+    assert!(native.amount_in < sequential.amount_in);
+    assert_eq!(native.amount_out, target);
+    let mut state = pools
+        .into_iter()
+        .map(|pool| (pool.pool_id.clone(), pool))
+        .collect::<BTreeMap<_, _>>();
+    let before = state.clone();
+    assert_eq!(
+        evaluate_path(&mut state, &native.edges[..1], &target, funds)
+            .unwrap_err()
+            .0,
+        "ORCA_TWO_HOP_PATH"
+    );
+    assert_eq!(state, before);
+    assert_eq!(
+        evaluate_path(&mut state, &native.edges, &target, funds)
+            .unwrap()
+            .amounts,
+        native.amounts
+    );
 }

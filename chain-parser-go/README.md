@@ -38,9 +38,29 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 开发配置通过 MEV Blocker 和 PublicNode 连接 Ethereum 主网，以 finalized 块锚定 Uniswap V2 DAI/WETH 池，核验正文、回执和状态证明。服务监听本机 8091 端口。测试配置供本地回归使用。生产文件是部署模板：需要填写真实 RPC、Kafka、控制面及认证参数。当前生产 TLS/SASL 能力仍受既有实现范围限制，生产模板缺少部署参数时校验失败。
 
+原生区块模式下，移动链头、Avalanche 已结算头和报价最新头查询遇到暂不可用的 RPC 时，可在同一总期限、响应字节与头部配额内尝试备用来源。已有正向观察时继续核对固定高度和哈希。确认目标后，备用来源按同一高度读取正文及复核，明确冲突立即终止。正常区块发布仍执行收到的正文、回执和来源见证检查。
+
+固定块账户证明遇到主源不可用、限流、单源超时或缺少证明方法时，可在同一执行状态根和剩余预算内改查备用来源。备用来源须自行通过链 ID 与 genesis 检查，验证通过后供同一池的后续账户查询优先使用。配置 `proof_rpc_url` 时由指定来源提供账户证明。
+
 V3 池可通过 `v3.tick_read_batch_size` 批量读取初始化 tick。省略或设为 0、1 时逐条发送，2–16 时把固定于同一块哈希的 `eth_call` 合并为 JSON-RPC 批次。端点需支持批量请求，限流按批次内调用数计费。解析器校验每项响应并按 bitmap 顺序发布完整 tick 列表。
 
 Base 和 Arbitrum 的 Uniswap V3 池可启用 `v3.tick_read_multicall`，同时省略 `tick_read_batch_size`。解析器在同一块哈希核对 Multicall 合约代码摘要，再以每组最多 64 项读取初始化 tick，并验证返回的执行高度与结果顺序。
+
+Ethereum 原生区块模式可启用 `uniswap_v2_state_proof`。该模式从同一区块的 Factory 和 Pair 账户证明直接读取官方 Uniswap V2 普通池的储备，验证原版 runtime 哈希、双向注册、代币顺序和锁状态。静态与动态池使用同一证明入口，费用固定为 `3/1000`。该模式提供储备报价模型的状态证据。完整成交上下文使用已有的 `uniswap-v2-complete`。公开发现与报价验收入口为 `integration/tools/acceptance/r02_public_factory_process.py --case ethereum --uniswap-v2-state-proof --restart-owner`。
+
+在原生区块模式下，`uniswap_v3_state_proof` 为链内所有官方 Uniswap V3 池启用报价状态证明。静态或动态池都须匹配内置官方 Factory 的地址和代码摘要。解析器以固定块 `eth_getProof` 验证 Factory 双向注册、费级对应的 tick spacing，以及池价格、流动性、协议费、bitmap 和初始化 tick 的报价字段。证明与正常区块读取共用预算；缺失或值冲突会使本次状态读取失败。连续采集和归档回放可用 `integration/tools/acceptance/public_evm_window.py --uniswap-v3-state-proof` 采集固定公开池的验收证据。
+
+BNB Smart Chain 原生区块模式支持 `pancake_v2_state_proof` 和 `pancake_v3_state_proof`。Pancake V2 从原部署 Factory 与 Pair 的证明直接读取储备。Pancake V3 绑定内置 Factory 和原版池运行时代码，使用自身存储布局核验普通池的报价字段、锁状态及空 LM 指针。
+
+BNB Smart Chain 的第四代 Pancake V3 LM 池可启用 `pancake_bsc_lm_state_proof`。同块证明覆盖 Pool、Factory、MasterChef、第四代与三代前置 LM 的报价存储，以及两种代币的 `balanceOf`。普通池也使用 Pancake V3 状态证明。配置的 LM 指针变化后，解析器先证明新指针，再触发动态目录重新准入。设置 `XONE_BSC_LM_ARCHIVE_PROOF_RPC` 后，可用 `go test ./internal/service -run '^TestNativePancakeBscLmHistoricalPointerProofs$'` 核验迁移前后的两个固定状态根。
+
+Base 的 Aerodrome V2 和 OP Mainnet 的 Velodrome V2 支持 `op_stack_v2_state_proof`。静态池和发现池从同块 Factory、Pool clone 及实现账户的证明获取储备、精度和费率。启用时须匹配原部署 Factory 和实现，并按各自布局验证注册和费率覆盖。
+
+Base 原版 Aerodrome Slipstream 可启用 `slipstream_state_proof`。常规解析使用同一区块的状态根核验 Factory 登记、池价格、流动性及 tick。带费用上下文的池还核验费用模块、Voter、调用方、预言机、奖励状态和代币余额。USDC 余额核验绑定该块的代理实现。动态发现、重启和连续块验收入口支持 `--slipstream-state-proof`。
+
+Arbitrum One 原版 SushiSwap V2 可启用 `sushiswap_v2_state_proof`。静态池与 `PairCreated` 动态发现共用同块验证，核对 Factory 双向登记、Pair 代码、代币顺序、锁和储备。验收入口支持 `--sushiswap-v2-state-proof`。历史区块超出普通 RPC 的证明窗口时，可通过 `XONE_ARBITRUM_STATE_PROOF_RPC` 为验收进程配置归档证明来源。
+
+原生状态证明优先用 EIP-1898 区块哈希请求 `eth_getProof`。节点明确拒绝该参数时，同一证明批次可改用已验证的目标高度。账户和存储仍以该目标的已验证执行状态根为准。已识别的证明窗口超限响应会触发普通来源之间的切换，归档同样保留请求参数及原始响应。
 
 配置结构、重复键、字段取值检查仍保留。运行中使用的配置/报价上下文指纹为派生业务数据，不是配置包 SHA256 校验；公开指纹不包含 API token。
 

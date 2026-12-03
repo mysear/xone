@@ -244,16 +244,43 @@ async fn orca_dual_token2022_wallet_wire_matches_independent_http_simulation() {
             token_account(sell, caller, 100000, spl_token_2022::PROGRAM, &case["rent"]);
         case["accounts"][ata(recipient, buy)] =
             token_account(buy, recipient, 155, spl_token_2022::PROGRAM, &case["rent"]);
-        let account = &mut case["accounts"][&pool.pool_id];
-        account["rentEpoch"] = json!(u64::MAX);
-        let account_hash = hash(&(
-            &account["owner"],
-            &account["lamports"],
-            &account["executable"],
-            &account["rentEpoch"],
-            &account["data"][0],
-        ))
-        .unwrap();
+        let mut required = vec![
+            pool.pool_id.as_str(),
+            &pool.token0,
+            &pool.token1,
+            &state.vault0,
+            &state.vault1,
+            &state.whirlpools_config,
+            &state.oracle,
+            &state.program_id,
+            &state.programdata,
+            &token_2022.programdata,
+            spl_token_2022::PROGRAM,
+            xone_domain::raydium::TOKEN_PROGRAM,
+            xone_domain::raydium::CLOCK,
+        ];
+        required.extend(state.tick_arrays.iter().map(|array| array.address.as_str()));
+        let mut accounts = serde_json::Map::new();
+        for key in required {
+            let account = &mut case["accounts"][key];
+            assert!(account.is_object(), "fixture missing {key}");
+            if account.get("rentEpoch").is_none() {
+                account["rentEpoch"] = json!(u64::MAX);
+            }
+            let digest = hash(&(
+                &account["owner"],
+                &account["lamports"],
+                &account["executable"],
+                &account["rentEpoch"],
+                &account["data"][0],
+            ))
+            .unwrap();
+            accounts.insert(
+                key.into(),
+                json!({"writeSlot":state.bank_slot,"writeBankId":51,
+                "writeVersion":9,"accountSha256":digest}),
+            );
+        }
         let owner_source =
             json!({"version":1,"kind":"YELLOWSTONE_INDEPENDENT_VERSIONED_BANK","bank_id":51});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -279,8 +306,7 @@ async fn orca_dual_token2022_wallet_wire_matches_independent_http_simulation() {
         );
         let snapshot = api.replica.view(&pool.chain_key).unwrap().reference.clone();
         let proof = json!({"version":1,"snapshotRef":snapshot,"source":owner_source,
-            "accounts":{&pool.pool_id:{"writeSlot":state.bank_slot,"writeBankId":51,
-                "writeVersion":9,"accountSha256":account_hash}}});
+            "accounts":accounts});
         *bank_rpc.versioned_proof.lock().unwrap() = proof.clone();
         let mut request = json!({"chainKey":pool.chain_key,"sellToken":sell,"buyToken":buy,
             "caller":caller,"recipient":recipient,"slippageBps":50,"verification":"FAST"});
@@ -326,6 +352,10 @@ async fn orca_dual_token2022_wallet_wire_matches_independent_http_simulation() {
         assert_eq!(signed["signed"], true);
         assert_eq!(signed["versionedBank"], proof);
         assert_eq!(unsigned["versionedBank"], proof);
+        assert_eq!(
+            signed["costs"]["quoteBankCoverage"]["proofHash"],
+            hash(&proof).unwrap()
+        );
         let slot = prep["costs"]["feeObservedSlot"].as_u64().unwrap();
         assert_eq!(
             signed["blockhashValidity"],
@@ -392,6 +422,19 @@ async fn orca_dual_token2022_wallet_wire_matches_independent_http_simulation() {
             assert_eq!(error["error"], expected, "{error}");
         }
         *bank_rpc.blockhash.lock().unwrap() = BlockhashRpc::Valid;
+        let mut incomplete = proof.clone();
+        incomplete["accounts"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&state.vault0);
+        *bank_rpc.versioned_proof.lock().unwrap() = incomplete;
+        let (status, error) = claim(&api, &path, &Value::Null).await;
+        assert_ne!(status, 200);
+        assert_eq!(
+            error["error"], "SBF_VERSIONED_BANK_SCOPE_INCOMPLETE",
+            "{error}"
+        );
+        *bank_rpc.versioned_proof.lock().unwrap() = proof.clone();
         bank_rpc.versioned_proof.lock().unwrap()["accounts"][&pool.pool_id]["writeBankId"] =
             52.into();
         let (status, error) = claim(&api, &path, &Value::Null).await;
@@ -437,6 +480,11 @@ async fn rpc(State(bank): State<BankRpc>, Json(call): Json<Value>) -> Json<Value
     }
     let result = match method {
         "getGenesisHash" => json!(GENESIS),
+        "getBlock" => {
+            assert_eq!(params[0], slot);
+            json!({"blockhash":GENESIS,"previousBlockhash":case["blockhash"],
+                "parentSlot":slot - 1,"blockTime":case["pool"]["orca_whirlpool"]["bank_unix_timestamp"]})
+        }
         "getBlockHeight" => {
             assert_eq!(params[0]["minContextSlot"], slot + 2);
             json!(if matches!(blockhash, BlockhashRpc::Expired) {

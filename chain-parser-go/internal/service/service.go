@@ -173,6 +173,7 @@ func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error
 				tracker := newRawRecorder(chain.Key, archive)
 				s.rawSources[chain.Key] = tracker
 				s.adapters[chain.Key].Client.SetHTTPRecorder(tracker.captureHTTP)
+				s.adapters[chain.Key].Client.SetTransportFailureRecorder(tracker.captureTransportFailure)
 			}
 		}
 	}

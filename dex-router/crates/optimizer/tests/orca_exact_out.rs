@@ -20,6 +20,7 @@ fn corpus() -> Value {
 }
 fn edge(p: &Pool, zero: bool) -> Edge {
     Edge {
+        orca_two_hop: false,
         from_token: None,
         protocol: p.protocol.clone(),
         pool_id: p.pool_id.clone(),
@@ -30,6 +31,90 @@ fn edge(p: &Pool, zero: bool) -> Edge {
             p.token0.clone()
         },
     }
+}
+
+#[test]
+fn orca_exact_out_compares_native_and_sequential_instructions_for_the_same_pools() {
+    use xone_domain::meteora;
+    use xone_routing::{exact_out, Budget, Graph, SearchExecution};
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/orca-adaptive-token2022-wire.json"
+    ))
+    .unwrap();
+    let first: Pool = serde_json::from_value(fixture["snapshot"]["pools"][0].clone()).unwrap();
+    let mut second = first.clone();
+    let key = |byte| meteora::key(&[byte; 32], 0);
+    second.pool_id = key(10);
+    second.token0 = key(1);
+    let state = second.orca_whirlpool.as_mut().unwrap();
+    state
+        .adaptive
+        .as_mut()
+        .unwrap()
+        .whirlpool
+        .clone_from(&second.pool_id);
+    state.oracle = key(11);
+    state.vault0 = key(12);
+    state.vault1 = key(13);
+    for (i, array) in state.tick_arrays.iter_mut().enumerate() {
+        array.address = key(14 + u8::try_from(i).unwrap());
+    }
+    let tokens = state.token_2022.as_mut().unwrap();
+    tokens.token0 = None;
+    tokens
+        .token1
+        .as_mut()
+        .unwrap()
+        .vault_data
+        .replace_range(64..128, &"0a".repeat(32));
+
+    let pools = [first, second];
+    let graph = Graph::build(&pools).unwrap();
+    let target = Amount(3000u64.into());
+    let funds = Funds {
+        sender: SENDER,
+        recipient: RECIPIENT,
+    };
+    let paths = exact_out::search(
+        &graph,
+        &pools,
+        &pools[0].token0,
+        &pools[1].token0,
+        &target,
+        Budget {
+            split_parts: 1,
+            max_hops: 2,
+            max_candidates: 4,
+            max_expansions: 32,
+        },
+        SearchExecution {
+            control: None,
+            funds: Some(funds),
+        },
+    )
+    .unwrap()
+    .candidates;
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0].edges[0].orca_two_hop && !paths[1].edges[0].orca_two_hop);
+    assert!(paths[0].amount_in < paths[1].amount_in);
+    let best = optimize(
+        &pools,
+        &paths,
+        &target,
+        &paths[1].amount_in,
+        OptimizationLimits {
+            parts: 1,
+            max_splits: 1,
+            max_evaluations: 8,
+        },
+        funds,
+        None,
+    )
+    .unwrap();
+    assert_eq!(best.evaluations, 2);
+    assert_eq!(best.allocation.required_input, paths[0].amount_in);
+    assert!(best.allocation.routes[0].edges[0].orca_two_hop);
 }
 #[test]
 fn orca_two_pool_optimizer_matches_independent_native_allocation_grid() {

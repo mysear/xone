@@ -1,0 +1,228 @@
+use crate::reserve_curve_bound::{self, Curve, Quantity};
+use num_bigint::BigUint;
+use num_traits::{One, ToPrimitive, Zero};
+use std::collections::{BTreeMap, BTreeSet};
+use xone_domain::{Amount, Pool};
+use xone_routing::{evaluate_path, exact_out, Edge, Funds};
+
+pub(super) const BRANCH_EVALUATIONS: usize = 256;
+const LARGE_BRANCH_PARTS: usize = 32;
+
+fn split_count(parts: usize, branches: usize) -> usize {
+    (1..branches).fold(1usize, |count, i| count.saturating_mul(parts - i) / i)
+}
+
+fn integer_splits(amount: &BigUint, parts: usize, branches: usize) -> Vec<Vec<BigUint>> {
+    fn visit(
+        boundaries: &[BigUint],
+        left: usize,
+        start: usize,
+        prefix: &mut Vec<BigUint>,
+        out: &mut Vec<Vec<BigUint>>,
+    ) {
+        let end = boundaries.len() - 1;
+        if left == 1 {
+            prefix.push(&boundaries[end] - &boundaries[start]);
+            out.push(prefix.clone());
+            prefix.pop();
+            return;
+        }
+        for next in start + 1..=end - left + 1 {
+            prefix.push(&boundaries[next] - &boundaries[start]);
+            visit(boundaries, left - 1, next, prefix, out);
+            prefix.pop();
+        }
+    }
+    let boundaries = (0..=parts).map(|i| amount * i / parts).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    visit(
+        &boundaries,
+        branches,
+        0,
+        &mut Vec::with_capacity(branches),
+        &mut out,
+    );
+    out
+}
+
+fn branch_curve(state: &BTreeMap<String, Pool>, edges: &[Edge]) -> Option<Curve> {
+    let mut curve = Curve {
+        output: BigUint::one(),
+        input: BigUint::one(),
+        curvature: BigUint::zero(),
+    };
+    for edge in edges {
+        let pool = state.get(&edge.pool_id)?;
+        let swap = pool.v2.as_ref()?.swap.as_ref()?;
+        if swap.raw_balance0 != pool.reserve0 || swap.raw_balance1 != pool.reserve1 {
+            return None;
+        }
+        let (from, to) = if edge.zero_for_one {
+            (&pool.reserve0.0, &pool.reserve1.0)
+        } else {
+            (&pool.reserve1.0, &pool.reserve0.0)
+        };
+        if from.is_zero() || to.is_zero() {
+            return None;
+        }
+        // These branch paths have already been restricted to standard V2
+        // swap ledgers. Compose each pool's unrounded 997/1000 curve.
+        let denominator = from * 1000u32;
+        curve.curvature = &denominator * &curve.curvature + &curve.output * 997u32;
+        curve.output *= to * 997u32;
+        curve.input *= denominator;
+    }
+    Some(curve)
+}
+
+pub(super) fn refine(
+    amount: &BigUint,
+    original: &[BigUint],
+    branches: &[&[Edge]],
+    state: &BTreeMap<String, Pool>,
+    funds: Option<Funds<'_>>,
+    remaining: &mut usize,
+) -> Option<Vec<BigUint>> {
+    let count = branches.len();
+    if !(2..=crate::MAX_SPLITS).contains(&count)
+        || original.len() != count
+        || *remaining / count < 2
+    {
+        return None;
+    }
+    let mut physical = BTreeSet::new();
+    if branches
+        .iter()
+        .flat_map(|path| path.iter())
+        .any(|edge| !physical.insert(edge.pool_id.as_str()))
+    {
+        return None;
+    }
+    let reverse = funds.is_some();
+    // Only the untouched pools in each isolated branch are needed.
+    let branch_state = |path: &[Edge]| {
+        path.iter()
+            .map(|edge| Some((edge.pool_id.clone(), state.get(&edge.pool_id)?.clone())))
+            .collect::<Option<BTreeMap<_, _>>>()
+    };
+    let branch_states = branches
+        .iter()
+        .map(|path| branch_state(path))
+        .collect::<Option<Vec<_>>>()?;
+    let replay = |pools: &BTreeMap<_, _>, path: &[Edge], units: BigUint| {
+        if units.is_zero() {
+            return None;
+        }
+        let mut pools = pools.clone();
+        let amount = Amount::checked(units).ok()?;
+        if let Some(funds) = funds {
+            let quote = exact_out::evaluate_path(&mut pools, path, &amount, funds).ok()?;
+            (quote.amount_out == amount && quote.target_output.is_none())
+                .then_some(quote.amount_in.0)
+        } else {
+            let output = evaluate_path(&mut pools, path, &amount).ok()?;
+            (!output.0.is_zero()).then_some(output.0)
+        }
+    };
+    let available = *remaining / count - 1;
+    let atom_parts = amount.to_usize().filter(|&n| {
+        (count..=available + count - 1).contains(&n) && split_count(n, count) <= available
+    });
+    let mut proposals = vec![original.to_vec()];
+    if let Some(parts) = atom_parts {
+        proposals.extend(integer_splits(amount, parts, count));
+    } else {
+        let curves = branches
+            .iter()
+            .map(|path| branch_curve(state, path))
+            .collect::<Option<Vec<_>>>();
+        if let Some(curves) = curves {
+            let best = curves
+                .iter()
+                .max_by(|a, b| (&a.output * &b.input).cmp(&(&b.output * &a.input)))?;
+            let quantity = if reverse {
+                Quantity::Output
+            } else {
+                Quantity::Input
+            };
+            proposals.extend(
+                reserve_curve_bound::split_proposals(
+                    &curves,
+                    (&best.output, &best.input),
+                    amount,
+                    quantity,
+                    count,
+                )
+                .into_iter()
+                .filter(|proposal| proposal.len() == count)
+                .map(|proposal| proposal.into_iter().map(|(_, units)| units).collect()),
+            );
+        }
+        // For large amounts, give other fork/join sites a share of the
+        // graph's evaluation budget as well.
+        let grid_budget = (*remaining / count)
+            .saturating_sub(proposals.len())
+            .min(LARGE_BRANCH_PARTS);
+        let max_parts = amount
+            .to_usize()
+            .unwrap_or(usize::MAX)
+            .min(LARGE_BRANCH_PARTS);
+        if let Some(parts) = (count..=max_parts)
+            .rev()
+            .find(|&parts| split_count(parts, count) <= grid_budget)
+        {
+            proposals.extend(integer_splits(amount, parts, count));
+        }
+    }
+
+    let mut best: Option<(Vec<BigUint>, BigUint)> = None;
+    let mut seen = BTreeSet::new();
+    for proposal in proposals {
+        if *remaining < count {
+            break;
+        }
+        if !seen.insert(proposal.clone()) {
+            continue;
+        }
+        *remaining -= count;
+        let Some(objective) = branches
+            .iter()
+            .zip(&branch_states)
+            .zip(&proposal)
+            .map(|((path, branch), units)| replay(branch, path, units.clone()))
+            .sum::<Option<BigUint>>()
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, old)| {
+            if reverse {
+                objective < *old
+            } else {
+                objective > *old
+            }
+        }) {
+            best = Some((proposal, objective));
+        }
+    }
+    let (units, _) = best?;
+    (units != original).then_some(units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_branch_integer_splits_are_positive_unique_and_exhaustive() {
+        let total = BigUint::from(6u32);
+        let actual = integer_splits(&total, 6, 3)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let expected = (1..=4u32)
+            .flat_map(|a| (1..=5 - a).map(move |b| vec![a, b, 6 - a - b]))
+            .map(|parts| parts.into_iter().map(BigUint::from).collect())
+            .collect::<BTreeSet<Vec<_>>>();
+        assert_eq!(split_count(6, 3), expected.len());
+        assert_eq!(actual, expected);
+    }
+}

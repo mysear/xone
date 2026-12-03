@@ -19,8 +19,9 @@ type pancakeRead struct {
 }
 
 type PancakeLmPointerError struct {
-	PoolID string
-	code   string
+	PoolID   string
+	code     string
+	observed string
 }
 
 func (e *PancakeLmPointerError) Error() string { return e.code }
@@ -133,7 +134,7 @@ func (a *Adapter) readPancakeLedger(ctx context.Context, p config.PoolConfig, an
 		return domain.Pool{}, r.err
 	}
 	if lmAddress != c.ExpectedLmPool {
-		return domain.Pool{}, &PancakeLmPointerError{PoolID: p.ID, code: "PANCAKE_LM_POINTER"}
+		return domain.Pool{}, &PancakeLmPointerError{PoolID: p.ID, code: "PANCAKE_LM_POINTER", observed: lmAddress}
 	}
 	lm := domain.PancakeLm{Address: lmAddress, CodeSHA256: c.ExpectedLmPoolCodeSHA256, Pool: r.addr(lmAddress, "pool()", ""), MasterChef: r.addr(lmAddress, "masterChef()", ""), RewardGrowthGlobal: r.amount(lmAddress, "rewardGrowthGlobalX128()", "", 256), Liquidity: r.amount(lmAddress, "lmLiquidity()", "", 128), LastRewardTimestamp: uint32(r.one(lmAddress, "lastRewardTimestamp()", "", 32).Uint64()), Ticks: []domain.PancakeLmTick{}}
 	if r.err != nil {

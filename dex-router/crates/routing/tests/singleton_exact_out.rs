@@ -15,6 +15,7 @@ fn corpus() -> Value {
 fn edge(p: &Pool, i: usize, j: usize) -> Edge {
     let tokens = [&p.token0, &p.token1];
     Edge {
+        orca_two_hop: false,
         pool_id: p.pool_id.clone(),
         protocol: p.protocol.clone(),
         zero_for_one: i == 0 && j == 1,

@@ -20,6 +20,15 @@ type nativeHeadProbe struct {
 	reader      *nativeProofReader
 	headersLeft int
 	maxAgeMS    uint64
+	seen        map[string]string
+	firstStale  *rpc.Client
+}
+
+func newNativeHeadProbe(limits ReceiptProofLimits, tag string, maxAgeMS uint64) *nativeHeadProbe {
+	if !movingHeadTag(tag) {
+		maxAgeMS = 0
+	}
+	return &nativeHeadProbe{headersLeft: limits.MaxHeaders, maxAgeMS: maxAgeMS, seen: map[string]string{}}
 }
 
 func (p *nativeHeadProbe) header(tag string) (ChainHeaderCommitment, error) {
@@ -122,76 +131,56 @@ func (p *nativeHeadProbe) confirm(number, hash string) error {
 	return nil
 }
 
-// Only a verified but stale moving tip can trigger selection of another
-// endpoint's tag. Never replace a signed/numeric target, an invalid proof or
-// a future clock. Before returning a peer's view, confirm it on the
-// original provider.
-func (a *Adapter) selectNativeHead(r *nativeProofReader, tag string) (nativeHeadView, error) {
+// A fresh view must preserve every verified height from an earlier attempt.
+// When moving beyond a stale provider, also confirm the fresh numbered tip
+// on that first stale provider before using it.
+func (p *nativeHeadProbe) selectView(r *nativeProofReader, tag string) (nativeHeadView, error) {
 	var empty nativeHeadView
-	probe := nativeHeadProbe{reader: r, headersLeft: r.limits.MaxHeaders, maxAgeMS: a.OnlineMaxAgeMS}
-	if !movingHeadTag(tag) {
-		probe.maxAgeMS = 0
-	}
-	view, err := probe.observe(tag)
-	if err == nil {
-		return view, nil
-	}
-	if err != bootstrap.ErrBaselineTooOld {
-		return empty, err
-	}
-
-	seen := map[string]string{}
-	if err := view.remember(seen); err != nil {
-		return empty, err
-	}
-	primary := r.client
-	defer func() { r.client = primary }()
-	_, peers := a.Client.ProviderClients()
-	for _, peer := range peers {
-		if peer.URLs[0] == primary.URLs[0] {
-			continue
-		}
-		err = r.bindProvider(peer, nil)
-		if err == nil {
-			view, err = probe.observe(tag)
-		}
-		if err == bootstrap.ErrBaselineTooOld {
-			if err = view.remember(seen); err != nil {
-				return empty, err
+	p.reader = r
+	view, err := p.observe(tag)
+	if err != nil && err != bootstrap.ErrBaselineTooOld {
+		switch rpc.Classify(err) {
+		case rpc.RateLimited, rpc.Transient, rpc.Unavailable, rpc.Deadline:
+			// An Avalanche tip can be valid even if fetching its settled
+			// ancestor failed. Protect that observation on any retry.
+			if view.tip.Block.Number != "" {
+				if conflict := view.remember(p.seen); conflict != nil {
+					return empty, conflict
+				}
 			}
-			continue
 		}
+		return empty, err
+	}
+	known := slices.Sorted(maps.Keys(p.seen))
+	if conflict := view.remember(p.seen); conflict != nil {
+		return empty, conflict
+	}
+	if err == bootstrap.ErrBaselineTooOld {
+		if p.firstStale == nil {
+			p.firstStale = r.client
+		}
+		return empty, err
+	}
+	freshHeight, _ := canonicalIndex(view.tip.Block.Number)
+	for _, height := range known {
+		n, _ := canonicalIndex(height)
+		if n > freshHeight {
+			return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
+		}
+		if err = p.confirm(height, p.seen[height]); err != nil {
+			return empty, err
+		}
+	}
+	if p.firstStale != nil {
+		selected := r.client
+		r.client = p.firstStale
+		err = p.confirm(view.tip.Block.Number, view.tip.Block.Hash)
+		r.client = selected
 		if err != nil {
-			switch rpc.Classify(err) {
-			case rpc.RateLimited, rpc.Transient, rpc.Unavailable:
-				continue
-			}
 			return empty, err
 		}
-		freshHeight, _ := canonicalIndex(view.tip.Block.Number)
-		staleHeights := slices.Sorted(maps.Keys(seen))
-		if err = view.remember(seen); err != nil {
-			return empty, err
-		}
-		for _, height := range staleHeights {
-			n, _ := canonicalIndex(height)
-			if n > freshHeight {
-				return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
-			}
-			if err = probe.confirm(height, seen[height]); err != nil {
-				return empty, err
-			}
-		}
-		r.client = primary
-		if err = probe.confirm(view.tip.Block.Number, view.tip.Block.Hash); err != nil {
-			return empty, err
-		}
-		return view, nil
 	}
-	if err := r.ctx.Err(); err != nil {
-		return empty, err
-	}
-	return empty, bootstrap.ErrBaselineTooOld
+	return view, nil
 }
 
 // A finalized Avalanche poll only needs the settled reference. Settlement
@@ -201,45 +190,62 @@ func (a *Adapter) avalancheFinalizedHeader(ctx context.Context) (domain.BlockRef
 	if err != nil {
 		return domain.BlockRef{}, err
 	}
-	reader, err := newNativeProofReader(ctx, a, limits)
-	if err != nil {
-		return domain.BlockRef{}, err
-	}
-	defer reader.cancel()
-	view, err := a.selectNativeHead(reader, "finalized")
-	if err != nil {
-		return domain.BlockRef{}, err
-	}
-	return blockReference(a.Chain.Key, view.settled)
+	probe := newNativeHeadProbe(limits, "finalized", a.OnlineMaxAgeMS)
+	return readNativeProofByProvider(ctx, a, limits, func(reader *nativeProofReader) (domain.BlockRef, error) {
+		view, err := probe.selectView(reader, "finalized")
+		if err != nil {
+			return domain.BlockRef{}, err
+		}
+		return blockReference(a.Chain.Key, view.settled)
+	})
 }
 
 // QuoteHead reads latest and checks the published block at its fixed height.
 // Native mode verifies both headers with one provider and one proof budget.
 func (a *Adapter) QuoteHead(ctx context.Context, bank domain.BlockRef) (domain.BlockRef, error) {
-	read := func(tag string) (domain.BlockRef, error) { return a.Header(ctx, tag) }
 	if a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		limits, err := NativeRuntimeLimits(a.Chain)
 		if err != nil {
 			return domain.BlockRef{}, err
 		}
-		reader, err := newNativeProofReader(ctx, a, limits)
-		if err != nil {
-			return domain.BlockRef{}, err
-		}
-		defer reader.cancel()
-		probe := nativeHeadProbe{reader: reader, headersLeft: limits.MaxHeaders}
-		read = func(tag string) (domain.BlockRef, error) {
-			header, err := probe.header(tag)
-			if err != nil {
-				return domain.BlockRef{}, err
+		probe := nativeHeadProbe{headersLeft: limits.MaxHeaders}
+		var pinned *domain.BlockRef
+		return readNativeProofByProvider(ctx, a, limits, func(reader *nativeProofReader) (domain.BlockRef, error) {
+			probe.reader = reader
+			read := func(tag string) (domain.BlockRef, error) {
+				header, err := probe.header(tag)
+				if err != nil {
+					return domain.BlockRef{}, err
+				}
+				return blockReference(a.Chain.Key, header.Block)
 			}
-			return blockReference(a.Chain.Key, header.Block)
-		}
+			if pinned == nil {
+				head, err := read("latest")
+				if err != nil {
+					return domain.BlockRef{}, err
+				}
+				pinned = &head
+			} else {
+				observed, err := read(fmt.Sprintf("0x%x", pinned.Number))
+				if err != nil {
+					return domain.BlockRef{}, err
+				}
+				if observed != *pinned {
+					return domain.BlockRef{}, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
+				}
+			}
+			return checkQuoteHeadBank(*pinned, bank, read)
+		})
 	}
+	read := func(tag string) (domain.BlockRef, error) { return a.Header(ctx, tag) }
 	head, err := read("latest")
 	if err != nil {
 		return domain.BlockRef{}, err
 	}
+	return checkQuoteHeadBank(head, bank, read)
+}
+
+func checkQuoteHeadBank(head, bank domain.BlockRef, read func(string) (domain.BlockRef, error)) (domain.BlockRef, error) {
 	if head.ChainKey != bank.ChainKey || head.Number < bank.Number || head.TimestampMS < bank.TimestampMS {
 		return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
 	}
@@ -248,6 +254,7 @@ func (a *Adapter) QuoteHead(ctx context.Context, bank domain.BlockRef) (domain.B
 		if head.Number-bank.Number == 1 && head.ParentHash != bank.Hash {
 			return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
 		}
+		var err error
 		confirmed, err = read(fmt.Sprintf("0x%x", bank.Number))
 		if err != nil {
 			return domain.BlockRef{}, err

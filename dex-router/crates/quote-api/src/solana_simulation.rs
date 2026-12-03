@@ -1,20 +1,38 @@
 //! Quote/preparation commitment around the isolated local SBF worker.
 use super::*;
+use std::collections::BTreeSet;
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub view: Arc<QuoteView>,
     pub context: Context,
     pub pool: xone_domain::Pool,
+    pub route: Vec<xone_domain::Pool>,
     pub result: Value,
     pub evidence: Option<Value>,
     pub accounts: Option<Arc<xone_execution_preparation::AccountSnapshot>>,
     account_bytes: usize,
+}
+
+pub(super) fn bind_account_capture(
+    result: &mut Value,
+    accounts: Option<&xone_execution_preparation::AccountSnapshot>,
+) -> Result<()> {
+    if let Some(accounts) = accounts {
+        result["accountSnapshot"] = accounts.summary()?;
+    }
+    result
+        .as_object_mut()
+        .ok_or_else(|| err("SBF_PREPARATION_INVALID"))?
+        .remove("preparationHash");
+    result["preparationHash"] = hash(result)?.into();
+    Ok(())
 }
 pub(crate) fn store(
     api: &Api,
     view: Arc<QuoteView>,
     context: Context,
     pool: xone_domain::Pool,
+    route: Vec<xone_domain::Pool>,
     result: &Value,
     accounts: Option<xone_execution_preparation::AccountSnapshot>,
 ) -> Result<()> {
@@ -60,6 +78,7 @@ pub(crate) fn store(
             view,
             context,
             pool,
+            route,
             result: result.clone(),
             evidence: previous,
             accounts: accounts.map(Arc::new),
@@ -118,24 +137,110 @@ struct BankAccountVersion {
     account_sha256: String,
 }
 
-fn verify_bank_proof(
-    p: &Prepared,
-    capture: &xone_execution_preparation::AccountSnapshot,
-    source: &Value,
-    proof: VersionedBankProof,
-) -> Result<Value> {
-    let bad = || err("SBF_VERSIONED_BANK_MISMATCH");
-    let bank_id = source["bank_id"].as_u64().ok_or_else(bad)?;
-    let block = &p.view.reference.block;
-    if proof.version != 1
-        || proof.snapshot_ref != p.view.reference
-        || proof.source != *source
-        || capture.observed_slot != block.number_or_slot
-        || !proof.accounts.contains_key(&p.pool.pool_id)
-    {
-        return Err(bad());
+fn quote_bank_accounts(pool: &xone_domain::Pool) -> Result<BTreeSet<String>> {
+    use xone_domain::{meteora, pump, pump_amm, raydium, spl_token_2022};
+    let mut keys = BTreeSet::from([
+        pool.pool_id.clone(),
+        raydium::CLOCK.into(),
+        raydium::TOKEN_PROGRAM.into(),
+    ]);
+    if let Some(state) = &pool.raydium_cpmm {
+        keys.extend([
+            state.vault0.clone(),
+            state.vault1.clone(),
+            state.amm_config.clone(),
+            state.program_id.clone(),
+            state.programdata.clone(),
+        ]);
+    } else if let Some(state) = &pool.raydium_clmm {
+        keys.extend([
+            state.vault0.clone(),
+            state.vault1.clone(),
+            state.amm_config.clone(),
+            state.observation.clone(),
+            state.program_id.clone(),
+            state.programdata.clone(),
+        ]);
+        keys.extend(state.tick_arrays.iter().map(|array| array.address.clone()));
+        keys.extend(
+            state
+                .bitmap_extension
+                .iter()
+                .map(|bitmap| bitmap.address.clone()),
+        );
+    } else if let Some(state) = &pool.orca_whirlpool {
+        keys.extend([
+            state.vault0.clone(),
+            state.vault1.clone(),
+            state.whirlpools_config.clone(),
+            state.program_id.clone(),
+            state.programdata.clone(),
+        ]);
+        keys.extend(state.tick_arrays.iter().map(|array| array.address.clone()));
+        if state.adaptive.is_some() {
+            keys.insert(state.oracle.clone());
+        }
+        if let Some(token) = &state.token_2022 {
+            keys.extend([spl_token_2022::PROGRAM.into(), token.programdata.clone()]);
+        }
+    } else if let Some(state) = &pool.meteora {
+        let pair = state.pair()?;
+        keys.extend([
+            meteora::key(&pair, 152),
+            meteora::key(&pair, 184),
+            meteora::key(&pair, 552),
+            meteora::PROGRAM.into(),
+            state.programdata.clone(),
+        ]);
+        keys.extend(state.bin_arrays.iter().map(|array| array.address.clone()));
+        keys.extend(
+            state
+                .bitmap_extension
+                .iter()
+                .map(|bitmap| bitmap.address.clone()),
+        );
+        if let Some(token) = &state.token2022 {
+            keys.extend([spl_token_2022::PROGRAM.into(), token.programdata.clone()]);
+        }
+    } else if let Some(state) = &pool.pump {
+        let program = if pump_amm::supports_profile(&pool.protocol) {
+            pump_amm::PROGRAM
+        } else {
+            pump::PROGRAM
+        };
+        keys.extend([
+            program.into(),
+            state.programdata.clone(),
+            pump::FEE_PROGRAM.into(),
+            state.fee_programdata.clone(),
+        ]);
+        keys.extend(state.accounts.iter().map(|account| account.address.clone()));
+    } else {
+        return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
-    for (key, version) in &proof.accounts {
+    keys.extend(
+        [&pool.token0, &pool.token1]
+            .into_iter()
+            .filter(|mint| mint.as_str() != pump::NATIVE_SOL)
+            .cloned(),
+    );
+    Ok(keys)
+}
+
+struct BankEvidence {
+    proof: Value,
+    coverage: Value,
+}
+
+fn verify_account_versions(
+    capture: &xone_execution_preparation::AccountSnapshot,
+    required: &BTreeSet<String>,
+    accounts: &BTreeMap<String, BankAccountVersion>,
+    slot: u64,
+    bank_id: u64,
+) -> Result<()> {
+    let bad = || err("SBF_VERSIONED_BANK_MISMATCH");
+    for (key, version) in accounts {
         let account = capture.accounts.get(key).ok_or_else(bad)?;
         let data = account["data"]
             .as_array()
@@ -149,20 +254,56 @@ fn verify_bank_proof(
             account["rentEpoch"].as_u64().ok_or_else(bad)?,
             data,
         ))?;
-        if version.write_slot > block.number_or_slot
-            || (version.write_slot == block.number_or_slot && version.write_bank_id != bank_id)
+        if version.write_slot > slot
+            || (version.write_slot == slot && version.write_bank_id != bank_id)
             || version.account_sha256 != digest
         {
             return Err(bad());
         }
     }
-    Ok(
-        json!({"version":proof.version,"snapshotRef":proof.snapshot_ref,
-        "source":proof.source,"accounts":proof.accounts}),
-    )
+    if required.iter().any(|key| !accounts.contains_key(key)) {
+        return Err(err("SBF_VERSIONED_BANK_SCOPE_INCOMPLETE"));
+    }
+    Ok(())
 }
 
-async fn versioned_bank(api: &Api, p: &Prepared) -> Result<Option<Value>> {
+fn verify_bank_proof(
+    p: &Prepared,
+    capture: &xone_execution_preparation::AccountSnapshot,
+    source: &Value,
+    required: &BTreeSet<String>,
+    proof: VersionedBankProof,
+) -> Result<BankEvidence> {
+    let bad = || err("SBF_VERSIONED_BANK_MISMATCH");
+    let bank_id = source["bank_id"].as_u64().ok_or_else(bad)?;
+    let block = &p.view.reference.block;
+    if proof.version != 1
+        || proof.snapshot_ref != p.view.reference
+        || proof.source != *source
+        || capture.observed_slot != block.number_or_slot
+        || p.result["finalizedBlocks"]["accounts"]["slot"].as_u64() != Some(block.number_or_slot)
+        || p.result["finalizedBlocks"]["accounts"]["blockhash"].as_str()
+            != Some(block.hash.as_str())
+    {
+        return Err(bad());
+    }
+    verify_account_versions(
+        capture,
+        required,
+        &proof.accounts,
+        block.number_or_slot,
+        bank_id,
+    )?;
+    let attested = proof.accounts.len();
+    let proof = json!({"version":proof.version,"snapshotRef":proof.snapshot_ref,
+        "source":proof.source,"accounts":proof.accounts});
+    let coverage = json!({"authority":"OWNER_VERSIONED_QUOTE_ACCOUNTS",
+        "proofHash":hash(&proof)?,"requiredAccountCount":required.len(),
+        "attestedAccountCount":attested,"capturedAccountCount":capture.accounts.len()});
+    Ok(BankEvidence { proof, coverage })
+}
+
+async fn versioned_bank(api: &Api, p: &Prepared) -> Result<Option<BankEvidence>> {
     let Ok(source) = serde_json::from_str::<Value>(&p.view.source) else {
         return Ok(None);
     };
@@ -174,13 +315,31 @@ async fn versioned_bank(api: &Api, p: &Prepared) -> Result<Option<Value>> {
         .as_ref()
         .ok_or_else(|| err("SBF_CAPTURE_REQUIRED"))?;
     let block = &p.view.reference.block;
+    let mut required = quote_bank_accounts(&p.pool)?;
+    for pool in p.route.iter().skip(1) {
+        required.extend(quote_bank_accounts(pool)?);
+    }
+    if required
+        .iter()
+        .any(|key| capture.accounts.get(key).is_none_or(Value::is_null))
+    {
+        return Err(err("SBF_VERSIONED_BANK_SCOPE_INCOMPLETE"));
+    }
     let keys = capture
         .accounts
         .keys()
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(",");
-    let mut failure = err("SBF_VERSIONED_BANK_UNAVAILABLE");
+    let remaining = p
+        .context
+        .deadline_ms
+        .checked_sub(now_ms())
+        .filter(|time| *time > 0)
+        .ok_or_else(|| err("QUOTE_EXPIRED"))?;
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(remaining.min(api.config.config.api.quote_timeout_ms));
+    let response_limit = api.config.config.journal.max_payload_bytes.min(64 << 10);
     for base in &api.config.config.journal.source_urls {
         let Ok(mut url) = reqwest::Url::parse(&format!(
             "{}/internal/chains/{}/execution-bank",
@@ -193,18 +352,225 @@ async fn versioned_bank(api: &Api, p: &Prepared) -> Result<Option<Value>> {
             .append_pair("slot", &block.number_or_slot.to_string())
             .append_pair("blockhash", &block.hash)
             .append_pair("keys", &keys);
-        let Ok(response) = api.fetch(url.as_str()).await else {
-            continue;
+        let response = match tokio::time::timeout_at(
+            deadline,
+            api.fetch_raw_limited(url.as_str(), response_limit),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error))
+                if matches!(
+                    error.0.as_str(),
+                    "STATE_SOURCE_NETWORK" | "STATE_SOURCE_STATUS"
+                ) =>
+            {
+                continue
+            }
+            Ok(Err(_)) => return Err(err("SBF_VERSIONED_BANK_MISMATCH")),
+            Err(_) => return Err(err("SBF_VERSIONED_BANK_UNAVAILABLE")),
         };
-        let proof = serde_json::from_value(response)
-            .map_err(|_| err("SBF_VERSIONED_BANK_MISMATCH"))
-            .and_then(|proof| verify_bank_proof(p, capture, &source, proof));
-        match proof {
-            Ok(proof) => return Ok(Some(proof)),
-            Err(error) => failure = error,
+        if tokio::time::Instant::now() >= deadline {
+            return Err(err("SBF_VERSIONED_BANK_UNAVAILABLE"));
+        }
+        current(api, p)?;
+        let proof =
+            serde_json::from_slice(&response).map_err(|_| err("SBF_VERSIONED_BANK_MISMATCH"))?;
+        return verify_bank_proof(p, capture, &source, &required, proof).map(Some);
+    }
+    Err(err("SBF_VERSIONED_BANK_UNAVAILABLE"))
+}
+
+pub(super) async fn candidate_execution(
+    api: &Api,
+    selection: &local_simulation::Selection,
+    deadline: Instant,
+) -> Result<Value> {
+    let engine = api
+        .solana_sbf
+        .as_ref()
+        .filter(|engine| engine.uses_rpc_capture())
+        .ok_or_else(|| err("SBF_RUNTIME_NOT_CONFIGURED"))?;
+    let context = selection.context();
+    let view = selection.view();
+    let source: Value = serde_json::from_str(&view.source).unwrap_or(Value::Null);
+    if source["kind"] != "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK" {
+        return Err(err("SOLANA_CANDIDATE_BANK_UNAVAILABLE"));
+    }
+    let mut pools = Vec::new();
+    let (pool, prepared) = if let Some(route) = preparation::candidate_route(selection)? {
+        api.check_view(view)?;
+        let prepared = preparation::prepare_route(api, &route, deadline).await?;
+        if prepared.result["ready"] == true {
+            verify_candidate_route(&route, &prepared.result)?;
+        }
+        pools = route.legs.into_iter().map(|leg| leg.pool).collect();
+        let first = pools
+            .first()
+            .ok_or_else(|| err("SBF_PREPARATION_INVALID"))?;
+        (first.clone(), prepared)
+    } else {
+        preparation::candidate_preparation(api, selection, deadline).await?
+    };
+    if prepared.result["ready"] != true {
+        return Err(err("SOLANA_CANDIDATE_PREPARATION_UNAVAILABLE"));
+    }
+    let mut result = prepared.result;
+    let accounts = prepared
+        .accounts
+        .ok_or_else(|| err("SBF_CAPTURE_REQUIRED"))?;
+    if !engine.available(&pool, &accounts.genesis_hash) {
+        return Err(err("SBF_BANK_NOT_COVERED"));
+    }
+    let genesis_hash = accounts.genesis_hash.clone();
+    let block = &view.reference.block;
+    let fee_bank = fee_bank(&result, block)?;
+    bind_account_capture(&mut result, Some(&accounts))?;
+    let p = Prepared {
+        view: view.clone(),
+        context: context.clone(),
+        pool,
+        route: pools,
+        result,
+        evidence: None,
+        accounts: Some(Arc::new(accounts)),
+        account_bytes: 0,
+    };
+    let bank = versioned_bank(api, &p)
+        .await?
+        .ok_or_else(|| err("SOLANA_CANDIDATE_BANK_UNAVAILABLE"))?;
+    let capture = serde_json::to_value(
+        p.accounts
+            .as_deref()
+            .ok_or_else(|| err("SBF_CAPTURE_REQUIRED"))?,
+    )
+    .map_err(|_| err("SBF_CAPTURE_BINDING_INVALID"))?;
+    let replay = engine
+        .simulate_candidate_captured(&p.pool, &p.route, context, &p.result, &capture)
+        .await?;
+    current(api, &p)?;
+    if replay["bankSha256"] != fee_bank["accountSnapshotHash"]
+        || replay["preparationHash"] != p.result["preparationHash"]
+        || replay["planHash"] != p.result["planHash"]
+        || replay["quoteViewId"] != view.view_id
+    {
+        return Err(err("SBF_CAPTURE_BINDING_INVALID"));
+    }
+    let mut evidence = json!({
+        "planHash":p.result["planHash"],"quoteViewId":view.view_id,"snapshotRef":view.reference,"genesisHash":genesis_hash,
+        "caller":context.caller,"recipient":context.recipient,"sellToken":context.sell_token,"buyToken":context.buy_token,
+        "feeBank":fee_bank,"quoteBankCoverage":bank.coverage,
+        "preparationHash":p.result["preparationHash"],"workerEvidenceHash":replay["evidenceHash"],
+        "unsignedTransactionSha256":replay["transactionSha256"],
+        "runtimeManifestSha256":replay["runtimeManifestSha256"],"workerHash":replay["workerSha256"],
+        "sourceTokenProgram":p.result["sourceTokenProgram"],"destinationTokenProgram":p.result["destinationTokenProgram"],
+    });
+    if replay["level"] == "RPC_CAPTURE_SBF_INSTRUCTION_REJECTED" {
+        evidence["rejection"] = json!({"reason":"SBF_TRANSACTION_FAILED",
+            "instruction":replay["failedInstruction"],"nativeError":replay["nativeError"],
+            "unitsConsumed":replay["unitsConsumed"],"sourceBankUnchanged":replay["sourceBankUnchanged"]});
+        evidence["bindingHash"] = hash(&evidence)?.into();
+        return Ok(evidence);
+    }
+    let economics = native_economics::evaluated(
+        context,
+        &p.result,
+        &replay,
+        native_economics::Source::CapturedSbf,
+    )?;
+    evidence["actualInput"] = replay["actualInput"].clone();
+    evidence["actualOutput"] = replay["actualOutput"].clone();
+    evidence["feeAtoms"] = economics["networkFeeNative"].clone();
+    evidence["retainedRentNative"] = economics["retainedRentDepositNative"].clone();
+    if !p.route.is_empty() {
+        evidence["routeLegs"] = replay["routeLegs"].clone();
+        evidence["routePathEnds"] = replay["routePathEnds"].clone();
+        evidence["routeAtaCreations"] = replay["routeAtaCreations"].clone();
+        evidence["routeIntermediateBalancesReconciled"] =
+            replay["routeIntermediateBalancesReconciled"].clone();
+    }
+    evidence["bindingHash"] = hash(&evidence)?.into();
+    Ok(evidence)
+}
+
+fn verify_candidate_route(
+    route: &xone_execution_preparation::SolanaRouteQuote,
+    prepared: &Value,
+) -> Result<()> {
+    let mismatch = || err("SOLANA_CANDIDATE_ROUTE_BINDING");
+    let legs = prepared["routeLegs"].as_array().ok_or_else(mismatch)?;
+    if prepared["planHash"] != route.plan_hash
+        || prepared["quoteViewId"] != route.quote_view_id
+        || prepared["snapshotRef"] != json!(route.snapshot)
+        || prepared["exactOut"] != route.exact_out
+        || prepared["quotedInput"] != route.quoted_input.to_string()
+        || prepared["quotedOutput"] != route.quoted_output.to_string()
+        || prepared["allocationLimit"] != route.limit.to_string()
+        || prepared["routePathEnds"] != json!(route.path_ends)
+        || legs.len() != route.legs.len()
+    {
+        return Err(mismatch());
+    }
+    for (index, (row, leg)) in legs.iter().zip(&route.legs).enumerate() {
+        let (sell, buy) = if leg.zero_for_one {
+            (&leg.pool.token0, &leg.pool.token1)
+        } else {
+            (&leg.pool.token1, &leg.pool.token0)
+        };
+        let two_hop = if route.orca_two_hop_starts.contains(&index) {
+            json!("FIRST")
+        } else if index > 0 && route.orca_two_hop_starts.contains(&(index - 1)) {
+            json!("SECOND")
+        } else {
+            Value::Null
+        };
+        if row["poolId"] != leg.pool.pool_id
+            || row["protocol"] != leg.pool.protocol
+            || row["sellToken"] != *sell
+            || row["buyToken"] != *buy
+            || row["input"] != leg.input.to_string()
+            || row["output"] != leg.output.to_string()
+            || row["orcaTwoHop"] != two_hop
+        {
+            return Err(mismatch());
         }
     }
-    Err(failure)
+    Ok(())
+}
+
+fn fee_bank(result: &Value, block: &xone_domain::BlockRef) -> Result<Value> {
+    let slot = block.number_or_slot;
+    let amounts = &result["costs"];
+    for observed in [
+        &result["observedSlot"],
+        &result["blockhashObservedSlot"],
+        &amounts["feeObservedSlot"],
+        &amounts["feeMinimumContextSlot"],
+    ] {
+        let height = observed
+            .as_u64()
+            .ok_or_else(|| err("SOLANA_CANDIDATE_FEE_BANK_MISMATCH"))?;
+        if height > slot {
+            return Err(err("SOLANA_CANDIDATE_FEE_BANK_MOVED"));
+        }
+        if height < slot {
+            return Err(err("SOLANA_CANDIDATE_FEE_BANK_MISMATCH"));
+        }
+    }
+    let quote = &result["finalizedBlocks"]["quote"];
+    if quote["slot"].as_u64() != Some(slot)
+        || quote["blockhash"] != block.hash
+        || result["finalizedBlocks"]["accounts"] != *quote
+        || result["recentBlockhash"] != block.hash
+        || amounts["status"] != "MESSAGE_BOUND_RPC_ESTIMATE"
+        || amounts["networkFeeNative"] != result["feeLamports"]
+    {
+        return Err(err("SOLANA_CANDIDATE_FEE_BANK_MISMATCH"));
+    }
+    Ok(
+        json!({"slot":slot,"blockhash":block.hash,"messageSha256":amounts["messageSha256"],
+        "feeResponseHash":amounts["feeResponseHash"],"accountSnapshotHash":amounts["accountSnapshotHash"]}),
+    )
 }
 
 #[derive(Default, Deserialize)]
@@ -265,7 +631,19 @@ pub(crate) async fn simulate(
     if bank_proof.is_some() && capture.is_none() {
         return Err(failure(err("SBF_CAPTURE_REQUIRED")));
     }
-    let mut evidence = if let Some(signed) = &request.signed_transaction {
+    let mut evidence = if !p.route.is_empty() {
+        engine
+            .simulate_route_captured(
+                &p.route,
+                &p.context,
+                &p.result,
+                capture
+                    .as_ref()
+                    .ok_or_else(|| failure(err("SBF_CAPTURE_REQUIRED")))?,
+                request.signed_transaction.as_deref(),
+            )
+            .await
+    } else if let Some(signed) = &request.signed_transaction {
         engine
             .simulate_signed(
                 &p.pool,
@@ -303,11 +681,8 @@ pub(crate) async fn simulate(
             .await
     }
     .map_err(failure)?;
-    if let Some(proof) = bank_proof {
-        evidence["versionedBank"] = proof;
-    }
     if request.signed_transaction.is_some() {
-        transaction_lifecycle::genesis(&api, &p.context.chain_key, &chain.genesis_hash)
+        transaction_lifecycle::genesis(&api, &p.context.chain_key, &p.result, &chain.genesis_hash)
             .await
             .map_err(failure)?;
         let observation = transaction_lifecycle::observe_blockhash(&api, &p)
@@ -320,14 +695,23 @@ pub(crate) async fn simulate(
     } else {
         native_economics::Source::LocalSbf
     };
-    let costs = native_economics::evaluated(&p.context, &p.result, &evidence, cost_source)
+    let mut costs = native_economics::evaluated(&p.context, &p.result, &evidence, cost_source)
         .map_err(failure)?;
+    if let Some(bank) = bank_proof {
+        evidence["versionedBank"] = bank.proof;
+        costs["quoteBankCoverage"] = bank.coverage;
+    }
     evidence["costs"] = costs;
     check_current_policy(&api, &p).await.map_err(failure)?;
     evidence["quoteId"] = id.into();
+    let pools = if p.route.is_empty() {
+        std::slice::from_ref(&p.pool)
+    } else {
+        &p.route
+    };
     evidence["protocolViewIds"] = json!(p
         .view
-        .protocol_bindings([p.pool.pool_id.as_str()])
+        .protocol_bindings(pools.iter().map(|pool| pool.pool_id.as_str()))
         .map_err(failure)?);
     evidence
         .as_object_mut()
@@ -347,4 +731,156 @@ pub(crate) async fn simulate(
         }
     }
     Ok(Json(evidence))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_route_fee_binds_each_leg_to_the_selected_allocation() {
+        use xone_execution_preparation::{SolanaRouteLeg, SolanaRouteQuote};
+
+        let bank: Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/raydium-execution-bank.json"
+        ))
+        .unwrap();
+        let pool: xone_domain::Pool =
+            serde_json::from_value(bank["cases"][0]["pool"].clone()).unwrap();
+        let mut second = pool.clone();
+        second.pool_id = "second".into();
+        second.token0 = "destination".into();
+        let snapshot: xone_domain::Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        let route = SolanaRouteQuote {
+            context: Context {
+                chain_key: pool.chain_key.clone(),
+                caller: "caller".into(),
+                recipient: "recipient".into(),
+                sell_token: pool.token0.clone(),
+                buy_token: second.token0.clone(),
+                slippage_bps: 50,
+                deadline_ms: 123,
+            },
+            plan_hash: "plan".into(),
+            quote_view_id: "view".into(),
+            snapshot: snapshot.reference,
+            exact_out: true,
+            limit: 11,
+            quoted_input: 10,
+            quoted_output: 6,
+            legs: vec![
+                SolanaRouteLeg {
+                    pool: pool.clone(),
+                    zero_for_one: true,
+                    input: 10,
+                    output: 8,
+                },
+                SolanaRouteLeg {
+                    pool: second.clone(),
+                    zero_for_one: false,
+                    input: 8,
+                    output: 6,
+                },
+            ],
+            path_ends: vec![2],
+            orca_two_hop_starts: vec![],
+        };
+        let prepared = json!({"planHash":"plan","quoteViewId":"view","snapshotRef":route.snapshot,
+        "exactOut":true,"quotedInput":"10","quotedOutput":"6","allocationLimit":"11","routePathEnds":[2],
+        "routeLegs":[
+            {"poolId":pool.pool_id,"protocol":pool.protocol,"sellToken":pool.token0,"buyToken":pool.token1,"input":"10","output":"8","orcaTwoHop":null},
+            {"poolId":second.pool_id,"protocol":second.protocol,"sellToken":second.token1,"buyToken":second.token0,"input":"8","output":"6","orcaTwoHop":null}
+        ]});
+        verify_candidate_route(&route, &prepared).unwrap();
+        for (field, changed) in [
+            ("/routePathEnds", json!([1, 2])),
+            ("/routeLegs/1/input", json!("9")),
+            ("/routeLegs/1/poolId", json!(pool.pool_id)),
+            ("/routeLegs/1/sellToken", json!(pool.token0)),
+            ("/routeLegs/0/orcaTwoHop", json!("FIRST")),
+        ] {
+            let mut conflicting = prepared.clone();
+            *conflicting.pointer_mut(field).unwrap() = changed;
+            assert_eq!(
+                verify_candidate_route(&route, &conflicting).unwrap_err().0,
+                "SOLANA_CANDIDATE_ROUTE_BINDING",
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_message_fee_scope_requires_one_finalized_bank() {
+        let block = xone_domain::BlockRef {
+            chain_key: "solana:test".into(),
+            number_or_slot: 42,
+            hash: "anchor".into(),
+            parent_hash: "parent".into(),
+            timestamp_ms: 1_000,
+        };
+        let anchor = json!({"slot":42,"blockhash":"anchor"});
+        let result = json!({"observedSlot":42,"blockhashObservedSlot":42,"recentBlockhash":"anchor","feeLamports":"5000",
+            "finalizedBlocks":{"quote":anchor,"accounts":anchor},"costs":{"feeObservedSlot":42,
+                "feeMinimumContextSlot":42,"status":"MESSAGE_BOUND_RPC_ESTIMATE","networkFeeNative":"5000",
+                "messageSha256":"message","feeResponseHash":"fee","accountSnapshotHash":"capture"}});
+        let proof = fee_bank(&result, &block).unwrap();
+        assert_eq!(proof["slot"], 42);
+        assert_eq!(proof["messageSha256"], "message");
+        let mut later = result.clone();
+        later["costs"]["feeObservedSlot"] = 43.into();
+        assert_eq!(
+            fee_bank(&later, &block).unwrap_err().0,
+            "SOLANA_CANDIDATE_FEE_BANK_MOVED"
+        );
+        for (path, value) in [
+            ("/costs/feeObservedSlot", json!(41)),
+            ("/finalizedBlocks/accounts/blockhash", json!("other")),
+            ("/recentBlockhash", json!("other")),
+            ("/costs/networkFeeNative", json!("5001")),
+        ] {
+            let mut bad = result.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert_eq!(
+                fee_bank(&bad, &block).unwrap_err().0,
+                "SOLANA_CANDIDATE_FEE_BANK_MISMATCH"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_attestation_requires_all_quote_accounts_and_rejects_conflicting_bytes() {
+        let account = json!({"owner":"owner","lamports":1,"executable":false,
+            "rentEpoch":0,"data":["AQ==","base64"]});
+        let capture = xone_execution_preparation::AccountSnapshot {
+            schema_version: 1,
+            chain_key: "solana:localnet".into(),
+            genesis_hash: "genesis".into(),
+            observed_slot: 5,
+            accounts: BTreeMap::from([("pool".into(), account.clone()), ("vault".into(), account)]),
+        };
+        let version = || BankAccountVersion {
+            write_slot: 5,
+            write_bank_id: 7,
+            write_version: 9,
+            account_sha256: hash(&("owner", 1u64, false, 0u64, "AQ==")).unwrap(),
+        };
+        let required = BTreeSet::from(["pool".into(), "vault".into()]);
+        let mut proof = BTreeMap::from([("pool".into(), version())]);
+        assert_eq!(
+            verify_account_versions(&capture, &required, &proof, 5, 7)
+                .unwrap_err()
+                .0,
+            "SBF_VERSIONED_BANK_SCOPE_INCOMPLETE"
+        );
+        proof.insert("vault".into(), version());
+        verify_account_versions(&capture, &required, &proof, 5, 7).unwrap();
+        proof.get_mut("vault").unwrap().account_sha256 = "0".repeat(64);
+        assert_eq!(
+            verify_account_versions(&capture, &required, &proof, 5, 7)
+                .unwrap_err()
+                .0,
+            "SBF_VERSIONED_BANK_MISMATCH"
+        );
+    }
 }

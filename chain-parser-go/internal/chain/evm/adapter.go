@@ -346,10 +346,22 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 			}
 		} else if p.Protocol == domain.PancakeBscLmProtocol {
 			pool, e = stateReader.readPancakeBscLm(ctx, p, anchor, ref)
+			if a.Chain.PancakeBscLmStateProof {
+				if e == nil {
+					e = a.verifyNativePancakeBscLm(ctx, stateReader, b, pool)
+				} else if p.PancakeBscLm != nil {
+					e = a.verifyNativePancakeLmChange(ctx, stateReader, b, p.ID, p.PancakeBscLm.Ledger.ExpectedCodeSHA256, e)
+				}
+			}
 		} else if p.Protocol == domain.PancakeLmProtocol {
 			pool, e = stateReader.readPancakeLm(ctx, p, anchor, ref)
 		} else if p.Protocol == domain.SlipstreamContextProtocol {
 			pool, e = stateReader.readSlipstreamContext(ctx, p, anchor, ref)
+			if e == nil && a.Chain.SlipstreamStateProof {
+				e = a.verifyNativeSlipstreamState(ctx, stateReader, b, pool)
+			}
+		} else if p.Protocol == domain.LfjProtocol && a.Chain.LFJV21StateProof {
+			pool, e = a.readNativeLfjState(ctx, stateReader, b, ref, p)
 		} else if p.Protocol == domain.LfjProtocol {
 			pool, e = stateReader.readLfj(ctx, p, anchor, ref)
 		} else if p.Protocol == "curve-metausd-direct" {
@@ -366,15 +378,31 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 			pool, e = stateReader.readSingletonCL(ctx, p, anchor)
 		} else if profile.Family == "weighted" {
 			pool, e = stateReader.readWeighted(ctx, p, anchor, ref.Number)
+		} else if a.Chain.OPStackV2StateProof && profile.Family == "aero" {
+			pool, e = a.readOPStackV2State(ctx, b, p, profile)
 		} else if profile.Family == "aero" || profile.Family == "curve" || profile.Family == "balancer" {
 			pool, e = stateReader.readStable(ctx, p, anchor)
 		} else if profile.Family == "v3" {
 			pool, e = stateReader.readV3Context(ctx, p, anchor, v3ReadContext{height: ref.Number})
+			needsProof := (a.Chain.UniswapV3StateProof && p.Protocol == "uniswap-v3") ||
+				((a.Chain.PancakeV3StateProof || a.Chain.PancakeBscLmStateProof) && p.Protocol == "pancake-v3")
+			if e == nil && needsProof {
+				e = a.verifyNativeV3State(ctx, stateReader, b, pool)
+			} else if e != nil && a.Chain.PancakeBscLmStateProof && p.Protocol == "pancake-v3" && p.V3 != nil {
+				e = a.verifyNativePancakeLmChange(ctx, stateReader, b, p.ID, p.V3.ExpectedCodeSHA256, e)
+			}
+			if e == nil && a.Chain.SlipstreamStateProof && p.Protocol == "aerodrome-slipstream" {
+				e = a.verifyNativeSlipstreamState(ctx, stateReader, b, pool)
+			}
 		} else if p.Protocol == domain.V2CompleteProtocol {
 			pool, e = stateReader.readV2Complete(ctx, p, anchor, ref)
 			if e == nil {
 				e = a.verifyNativeV2CompleteState(ctx, stateReader, b, pool)
 			}
+		} else if (a.Chain.UniswapV2StateProof && p.Protocol == "uniswap-v2") ||
+			(a.Chain.PancakeV2StateProof && p.Protocol == "pancake-v2") ||
+			(a.Chain.SushiV2StateProof && p.Protocol == "sushiswap-v2") {
+			pool, e = a.readNativeV2State(ctx, b, p, profile)
 		} else {
 			pool, e = stateReader.readV2(ctx, p, anchor)
 		}

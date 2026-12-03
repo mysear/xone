@@ -91,6 +91,7 @@ fn lfj_ordered_targets_recompute_shared_bins_and_preserve_every_actual_output() 
         let steps = seq["steps"].as_array().unwrap();
         let zero = steps[0]["zero_for_one"].as_bool().unwrap();
         let e = Edge {
+            orca_two_hop: false,
             pool_id: p.pool_id.clone(),
             protocol: p.protocol.clone(),
             zero_for_one: zero,

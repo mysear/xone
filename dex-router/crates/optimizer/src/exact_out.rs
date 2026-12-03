@@ -1,14 +1,20 @@
 //! Ordered output-target allocation with exact integer conservation.
 use crate::{
-    cost_scoring::{CostOptimization, Scorer},
-    OptimizationExecution, OptimizationLimits, MAX_SPLITS,
+    constant_product_bound::{Bound, Objective},
+    cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
+    reserve_curve_bound::Quantity,
+    search::{
+        independent_paths, off_grid_proposals, on_grid, proposal_count, MAX_INDEPENDENT_GRID_PARTS,
+    },
+    AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
+    MAX_SPLITS, REFINEMENT_CUTOFF,
 };
 use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicBool, Ordering},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    sync::atomic::AtomicBool,
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
@@ -43,9 +49,17 @@ impl ExactOutAllocation {
 #[derive(Clone, Debug)]
 pub struct ExactOutOptimization {
     pub allocation: ExactOutAllocation,
+    /// Best feasible single route by required input in this evaluated set.
+    pub single_route_baseline: Option<ExactOutAllocation>,
     pub evaluations: usize,
     pub budget_exhausted: bool,
+    pub refinement_deadline_hit: bool,
     pub grid_exhaustive: bool,
+    pub used_independent_grid: bool,
+    /// Proof of the retained-scope required input when it ended refinement.
+    pub attained_amount_bound: Option<Bound>,
+    pub off_grid_evaluations: usize,
+    pub selected_outside_grid: bool,
 }
 
 /// The budget is a pull limit; unused budget is not a transferred/refunded asset.
@@ -149,11 +163,13 @@ struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [ExactOutPathQuote],
     output: &'a Amount,
+    boundaries: Vec<BigUint>,
     max_input: &'a Amount,
     funds: Option<Funds<'a>>,
     limits: OptimizationLimits,
-    control: Option<(&'a AtomicBool, Instant)>,
+    execution: AllocationExecution<'a>,
     evaluations: usize,
+    off_grid_evaluations: usize,
     best: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
@@ -161,101 +177,352 @@ struct Solver<'a, 's, 'e> {
 }
 impl Solver<'_, '_, '_> {
     fn check(&self) -> Result<()> {
-        if self.control.is_some_and(|(cancel, deadline)| {
-            cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
-        }) {
-            Err(err("BUDGET_EXHAUSTED"))
-        } else {
-            Ok(())
-        }
+        self.execution.check(self.best.is_some())
     }
-    fn consider(&mut self, proposals: &[ExactOutProposal]) -> Result<()> {
+    fn evaluate(
+        &mut self,
+        proposals: &[ExactOutProposal],
+        target: &Amount,
+    ) -> Result<Option<ExactOutAllocation>> {
         self.check()?;
         if self.evaluations >= self.limits.max_evaluations {
             self.exhausted = true;
-            return Ok(());
+            return Ok(None);
         }
         self.evaluations += 1;
-        match evaluate_allocation_context(
-            self.pools,
-            proposals,
-            self.output,
-            self.max_input,
-            self.funds,
-        ) {
+        let complete = target == self.output;
+        match evaluate_allocation_context(self.pools, proposals, target, self.max_input, self.funds)
+        {
             Ok(candidate) => {
+                if !complete {
+                    return Ok(Some(candidate));
+                }
                 if let Some(scorer) = &mut self.scorer {
-                    scorer.consider(&candidate)?;
-                    self.check()?;
+                    let eligible = scorer.consider(&candidate)?;
+                    self.execution.check_hard_budget()?;
+                    if !eligible {
+                        return Ok(None);
+                    }
                 }
-                if self.best.as_ref().is_none_or(|old| {
-                    candidate.required_input.0 < old.required_input.0
-                        || (candidate.required_input == old.required_input
-                            && (candidate.gross_output().0 > old.gross_output().0
-                                || (candidate.gross_output() == old.gross_output()
-                                    && candidate.routes.len() < old.routes.len())))
-                }) {
-                    self.best = Some(candidate);
-                }
+                self.keep_best(candidate);
+                Ok(None)
             }
             Err(e) => {
-                self.over_budget |= e.0 == "EXACT_OUT_MAX_INPUT";
+                self.over_budget |= complete && e.0 == "EXACT_OUT_MAX_INPUT";
+                Ok(None)
+            }
+        }
+    }
+
+    fn evaluate_grid_plan(
+        &mut self,
+        plan: &[(usize, usize)],
+    ) -> Result<Option<ExactOutAllocation>> {
+        let mut start = 0;
+        let mut proposals = Vec::with_capacity(plan.len());
+        for &(path, end) in plan {
+            let amount = &self.boundaries[end] - &self.boundaries[start];
+            if amount.is_zero() {
+                return Ok(None);
+            }
+            proposals.push(ExactOutProposal {
+                edges: self.paths[path].edges.clone(),
+                amount_out: Amount::checked(amount)?,
+            });
+            start = end;
+        }
+        let target = Amount::checked(self.boundaries[start].clone())?;
+        self.evaluate(&proposals, &target)
+    }
+
+    fn evaluate_off_grid(&mut self) -> Result<()> {
+        self.check()?;
+        let candidates = off_grid_proposals(
+            self.pools,
+            self.paths.iter().map(|path| path.edges.as_slice()),
+            self.output,
+            self.limits,
+            Quantity::Output,
+        );
+        for candidate in candidates {
+            if self.evaluations == self.limits.max_evaluations {
+                break;
+            }
+            let proposals = candidate
+                .into_iter()
+                .map(|(index, output)| {
+                    Ok(ExactOutProposal {
+                        edges: self.paths[index].edges.clone(),
+                        amount_out: Amount::checked(output)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.evaluate(&proposals, self.output)?;
+            self.off_grid_evaluations += 1;
+        }
+        Ok(())
+    }
+
+    fn keep_best(&mut self, candidate: ExactOutAllocation) {
+        if self.best.as_ref().is_none_or(|old| {
+            candidate.required_input < old.required_input
+                || (candidate.required_input == old.required_input
+                    && (candidate.gross_output() > old.gross_output()
+                        || (candidate.gross_output() == old.gross_output()
+                            && candidate.routes.len() < old.routes.len())))
+        }) {
+            self.best = Some(candidate);
+        }
+    }
+
+    fn supports_independent_grid(&self) -> bool {
+        self.scorer.is_none()
+            && self.paths.len() <= MAX_SPLITS
+            && self.limits.parts <= MAX_INDEPENDENT_GRID_PARTS
+            && independent_paths(
+                self.pools,
+                self.paths.iter().map(|path| path.edges.as_slice()),
+            )
+    }
+
+    /// For a given subset and cumulative target, only the smallest input
+    /// can improve a completion when the independent paths settle exactly.
+    fn independent_grid(&mut self, splits: usize) -> Result<()> {
+        #[derive(Clone)]
+        struct Cell {
+            input: BigUint,
+            previous: Option<(usize, usize, usize)>,
+        }
+        let base: BTreeMap<_, _> = self
+            .pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect();
+        let parts = self.limits.parts;
+        let boundaries = &self.boundaries;
+        let width = parts + 1;
+        let count = 1usize << self.paths.len();
+        let mut cells = vec![None; count * width];
+        cells[0] = Some(Cell {
+            input: BigUint::zero(),
+            previous: None,
+        });
+        let mut quotes = BTreeMap::<(usize, BigUint), Option<Amount>>::new();
+        let mut best_mask: Option<usize> = None;
+        let refinement = (|| {
+            'states: for mask in 0..count {
+                if mask.count_ones() as usize >= splits {
+                    continue;
+                }
+                for used in 0..parts {
+                    let Some(current) = cells[mask * width + used].as_ref() else {
+                        continue;
+                    };
+                    self.execution
+                        .check(self.best.is_some() || best_mask.is_some())?;
+                    let current_input = current.input.clone();
+                    for (index, path) in self.paths.iter().enumerate() {
+                        if mask & (1 << index) != 0 {
+                            continue;
+                        }
+                        for end in used + 1..=parts {
+                            if mask == 0 && end == parts {
+                                continue; // Single routes were already replayed.
+                            }
+                            let target = &boundaries[end] - &boundaries[used];
+                            if target.is_zero() {
+                                continue;
+                            }
+                            let quote = match quotes.entry((index, target.clone())) {
+                                Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(entry) => {
+                                    self.execution
+                                        .check(self.best.is_some() || best_mask.is_some())?;
+                                    // Keep an evaluation to replay the winner on the full snapshot.
+                                    if self.evaluations + 1 >= self.limits.max_evaluations {
+                                        self.exhausted = true;
+                                        break 'states;
+                                    }
+                                    self.evaluations += 1;
+                                    let target = Amount::checked(target)?;
+                                    let quote = evaluate_path_context(
+                                        &mut base.clone(),
+                                        &path.edges,
+                                        &target,
+                                        self.funds,
+                                    )
+                                    .ok()
+                                    .filter(|quote| quote.amount_out == target);
+                                    entry.insert(quote.map(|quote| quote.amount_in))
+                                }
+                            };
+                            let Some(quote) = quote.as_ref() else {
+                                continue;
+                            };
+                            let input = &current_input + &quote.0;
+                            if input.bits() > 256 {
+                                continue;
+                            }
+                            let next_mask = mask | (1 << index);
+                            let position = next_mask * width + end;
+                            if cells[position]
+                                .as_ref()
+                                .is_some_and(|cell| cell.input <= input)
+                            {
+                                continue;
+                            }
+                            if end == parts {
+                                if input > self.max_input.0 {
+                                    self.over_budget = true;
+                                } else if best_mask.is_none_or(|best| {
+                                    let best_input = &cells[best * width + parts]
+                                        .as_ref()
+                                        .expect("winning cell")
+                                        .input;
+                                    (&input, next_mask.count_ones())
+                                        < (best_input, best.count_ones())
+                                }) {
+                                    best_mask = Some(next_mask);
+                                }
+                            }
+                            cells[position] = Some(Cell {
+                                input,
+                                previous: Some((mask, used, index)),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let refinement_cutoff = self.execution.finish(refinement)?;
+        if let Some(mut mask) = best_mask {
+            let expected = &cells[mask * width + parts]
+                .as_ref()
+                .expect("winning cell")
+                .input;
+            let mut end = parts;
+            let mut proposals = Vec::new();
+            while let Some((previous, used, path)) = cells[mask * width + end]
+                .as_ref()
+                .and_then(|cell| cell.previous)
+            {
+                proposals.push(ExactOutProposal {
+                    edges: self.paths[path].edges.clone(),
+                    amount_out: Amount::checked(&boundaries[end] - &boundaries[used])?,
+                });
+                mask = previous;
+                end = used;
+            }
+            proposals.reverse();
+            self.evaluations += 1;
+            let allocation = evaluate_allocation_context(
+                self.pools,
+                &proposals,
+                self.output,
+                self.max_input,
+                self.funds,
+            )?;
+            if &allocation.required_input.0 != expected || allocation.gross_output() != self.output
+            {
+                return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
+            }
+            self.keep_best(allocation);
+        }
+        if refinement_cutoff {
+            return Err(err(REFINEMENT_CUTOFF));
+        }
+        Ok(())
+    }
+
+    fn enumerate(
+        &mut self,
+        plan: &mut Vec<(usize, usize)>,
+        start: usize,
+        routes_remaining: usize,
+        seeded: &BTreeSet<Vec<(usize, usize)>>,
+    ) -> Result<()> {
+        self.check()?;
+        let remaining = self.limits.parts - start;
+        let widths = if routes_remaining == 1 {
+            vec![remaining]
+        } else {
+            let balanced = remaining / routes_remaining;
+            let mut widths = (1..=remaining - routes_remaining + 1).collect::<Vec<_>>();
+            widths.sort_by_key(|width| width.abs_diff(balanced));
+            widths
+        };
+        for width in widths {
+            let end = start + width;
+            for index in 0..self.paths.len() {
+                if self.exhausted {
+                    return Ok(());
+                }
+                if plan.iter().any(|&(used, _)| used == index) {
+                    continue;
+                }
+                plan.push((index, end));
+                if routes_remaining > 1 {
+                    self.enumerate(plan, end, routes_remaining - 1, seeded)?;
+                } else if !seeded.contains(plan) {
+                    self.evaluate_grid_plan(plan)?;
+                }
+                plan.pop();
             }
         }
         Ok(())
     }
-    fn enumerate(
-        &mut self,
-        used: &mut BTreeSet<usize>,
-        parts: usize,
-        proposals: &mut Vec<ExactOutProposal>,
-    ) -> Result<()> {
-        self.check()?;
-        if self.exhausted {
-            return Ok(());
-        }
-        if parts == self.limits.parts {
-            // Complete single paths were seeded before enumeration.
-            if proposals.len() > 1 {
-                self.consider(proposals)?;
+
+    /// Reserve some work for higher split counts when exhaustive enumeration
+    /// cannot fit. Partial scores replay the exact prefix on shared pool state.
+    fn seed_large_splits(&mut self, max_splits: usize) -> Result<BTreeSet<Vec<(usize, usize)>>> {
+        let mut complete = BTreeSet::new();
+        let ceiling = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 3;
+        for splits in 3..=max_splits {
+            let remaining_budget = ceiling.saturating_sub(self.evaluations);
+            if remaining_budget < splits {
+                break;
             }
-            return Ok(());
-        }
-        if proposals.len() >= self.limits.max_splits {
-            return Ok(());
-        }
-        let remaining_only = proposals.len() + 1 == self.limits.max_splits;
-        for index in 0..self.paths.len() {
-            if used.contains(&index) {
-                continue;
-            }
-            let start = if remaining_only {
-                self.limits.parts
-            } else {
-                parts + 1
-            };
-            for end in start..=self.limits.parts {
-                self.check()?;
-                if self.exhausted {
-                    return Ok(());
+            let quota = (remaining_budget / (max_splits - splits + 1)).max(splits);
+            let end = self.evaluations + quota;
+            let mut beam = vec![Vec::new()];
+            for depth in 0..splits {
+                let boundary = self.limits.parts * (depth + 1) / splits;
+                let layer_end =
+                    self.evaluations + end.saturating_sub(self.evaluations) / (splits - depth);
+                let mut next = Vec::new();
+                'prefixes: for prefix in beam {
+                    for index in 0..self.paths.len() {
+                        if self.evaluations >= layer_end || self.exhausted {
+                            break 'prefixes;
+                        }
+                        if prefix.iter().any(|&(used, _)| used == index) {
+                            continue;
+                        }
+                        let mut plan = prefix.clone();
+                        plan.push((index, boundary));
+                        let evaluated = self.evaluate_grid_plan(&plan)?;
+                        if depth + 1 == splits {
+                            complete.insert(plan);
+                        } else if let Some(allocation) = evaluated {
+                            let gross = allocation.gross_output().clone();
+                            next.push((plan, allocation.required_input, gross));
+                        }
+                    }
                 }
-                let before = &self.output.0 * parts / self.limits.parts;
-                let after = &self.output.0 * end / self.limits.parts;
-                let amount = after - before;
-                if amount.is_zero() {
-                    continue;
+                if next.is_empty() {
+                    break;
                 }
-                proposals.push(ExactOutProposal {
-                    edges: self.paths[index].edges.clone(),
-                    amount_out: Amount::checked(amount)?,
+                next.sort_by(|a, b| {
+                    a.1.cmp(&b.1)
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| a.0.cmp(&b.0))
                 });
-                used.insert(index);
-                self.enumerate(used, end, proposals)?;
-                used.remove(&index);
-                proposals.pop();
+                next.truncate(8);
+                beam = next.into_iter().map(|(plan, _, _)| plan).collect();
             }
         }
-        Ok(())
+        Ok(complete)
     }
 }
 /// Exhaustiveness covers provided paths, ordered allocation grid, max_splits and
@@ -290,7 +557,42 @@ pub fn optimize_with_limits(
     limits: OptimizationLimits,
     execution: OptimizationExecution<'_>,
 ) -> Result<ExactOutOptimization> {
-    optimize_inner(pools, paths, output, max_input, limits, execution, None)
+    optimize_inner(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        AllocationExecution {
+            runtime: execution,
+            refinement_until: None,
+        },
+        None,
+    )
+}
+
+/// Keep the best complete target allocation when optional refinement runs out.
+pub fn optimize_with_refinement_cutoff(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    execution: OptimizationExecution<'_>,
+    refine_until: Instant,
+) -> Result<ExactOutOptimization> {
+    optimize_inner(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        AllocationExecution {
+            runtime: execution,
+            refinement_until: Some(refine_until),
+        },
+        None,
+    )
 }
 
 /// Cost must be in sell-token atoms for the complete candidate. Unknown costs
@@ -304,6 +606,72 @@ pub fn optimize_with_costs(
     execution: OptimizationExecution<'_>,
     evaluator: &mut dyn FnMut(&ExactOutAllocation) -> Result<Option<Amount>>,
 ) -> Result<CostOptimization<ExactOutOptimization>> {
+    optimize_costed(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        AllocationExecution {
+            runtime: execution,
+            refinement_until: None,
+        },
+        &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+    )
+}
+
+pub fn optimize_with_costs_and_refinement(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    evaluator: &mut dyn FnMut(&ExactOutAllocation) -> Result<Option<Amount>>,
+) -> Result<CostOptimization<ExactOutOptimization>> {
+    optimize_with_candidate_checks(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        refinement,
+        &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+    )
+}
+
+pub fn optimize_with_candidate_checks(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    evaluator: &mut CostEvaluator<'_, ExactOutAllocation>,
+) -> Result<CostOptimization<ExactOutOptimization>> {
+    optimize_costed(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        AllocationExecution {
+            runtime: refinement.execution,
+            refinement_until: Some(refinement.refine_until),
+        },
+        evaluator,
+    )
+}
+
+fn optimize_costed(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    execution: AllocationExecution<'_>,
+    evaluator: &mut CostEvaluator<'_, ExactOutAllocation>,
+) -> Result<CostOptimization<ExactOutOptimization>> {
     let mut scorer = Scorer::new(evaluator);
     let mut optimized = optimize_inner(
         pools,
@@ -315,6 +683,15 @@ pub fn optimize_with_costs(
         Some(&mut scorer),
     )?;
     let (allocation, ranking) = scorer.finish(optimized.allocation);
+    optimized.selected_outside_grid = optimized.off_grid_evaluations > 0
+        && !on_grid(
+            output,
+            limits.distinct_parts(output),
+            allocation
+                .routes
+                .iter()
+                .map(|route| &route.output_target().0),
+        );
     optimized.allocation = allocation;
     Ok(CostOptimization {
         optimization: optimized,
@@ -328,11 +705,10 @@ fn optimize_inner<'a>(
     output: &'a Amount,
     max_input: &'a Amount,
     limits: OptimizationLimits,
-    execution: OptimizationExecution<'a>,
+    execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, ExactOutAllocation>>,
 ) -> Result<ExactOutOptimization> {
-    let funds = execution.funds;
-    let control = execution.budget;
+    let funds = execution.runtime.funds;
     if pools
         .first()
         .is_some_and(|p| p.chain_key.starts_with("solana:"))
@@ -352,8 +728,10 @@ fn optimize_inner<'a>(
     if paths.is_empty() {
         return Err(err("NO_ROUTE"));
     }
+    let parts = limits.distinct_parts(output);
     let limits = OptimizationLimits {
-        max_splits: limits.max_splits.min(paths.len()),
+        max_splits: limits.max_splits.min(paths.len()).min(parts),
+        parts,
         ..limits
     };
     let mut unique = BTreeSet::new();
@@ -363,10 +741,12 @@ fn optimize_inner<'a>(
             .iter()
             .map(|e| {
                 (
-                    e.pool_id.clone(),
-                    e.from_token.clone(),
+                    e.pool_id.as_str(),
+                    e.protocol.as_str(),
+                    e.from_token.as_deref(),
                     e.zero_for_one,
-                    e.to.clone(),
+                    e.to.as_str(),
+                    e.orca_two_hop,
                 )
             })
             .collect::<Vec<_>>();
@@ -378,11 +758,15 @@ fn optimize_inner<'a>(
         pools,
         paths,
         output,
+        boundaries: (0..=limits.parts)
+            .map(|part| &output.0 * part / limits.parts)
+            .collect(),
         max_input,
         funds,
         limits,
-        control,
+        execution,
         evaluations: 0,
+        off_grid_evaluations: 0,
         best: None,
         exhausted: false,
         over_budget: false,
@@ -394,30 +778,108 @@ fn optimize_inner<'a>(
             .cmp(&(a.output_target() == output))
             .then_with(|| a.amount_in.0.cmp(&b.amount_in.0))
     });
-    for path in seeds {
-        solver.consider(&[ExactOutProposal {
-            edges: path.edges.clone(),
-            amount_out: output.clone(),
-        }])?;
-        if solver.exhausted {
-            break;
+    let seeded = (|| {
+        for path in seeds {
+            solver.evaluate(
+                &[ExactOutProposal {
+                    edges: path.edges.clone(),
+                    amount_out: output.clone(),
+                }],
+                output,
+            )?;
+            if solver.exhausted {
+                break;
+            }
         }
-    }
-    solver.enumerate(&mut BTreeSet::new(), 0, &mut Vec::new())?;
-    solver.check()?;
+        Ok(())
+    })();
+    let single_route_baseline = solver.best.clone();
+    let mut used_independent_grid = false;
+    let mut attained_amount_bound = None;
+    let splits = limits.max_splits;
+    let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
+    let refinement = seeded.and_then(|()| {
+        if splits == 1 || solver.exhausted {
+            return Ok(());
+        }
+        if solver.execution.refinement_until.is_some()
+            && solver.scorer.is_none()
+            && count > limits.max_evaluations
+        {
+            if let Some(best) = &solver.best {
+                // A strict-output route cannot improve the gross-output tie
+                // break, and a single route already wins the fewest-routes tie.
+                attained_amount_bound = solver
+                    .execution
+                    .attained_bound(
+                        pools,
+                        paths.iter().map(|path| path.edges.as_slice()),
+                        Objective::ExactOut {
+                            output,
+                            selected_input: &best.required_input,
+                        },
+                    )?
+                    .filter(Bound::has_strict_delivery);
+                if attained_amount_bound.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        if solver.execution.refinement_until.is_some() {
+            solver.evaluate_off_grid()?;
+        }
+        if solver.supports_independent_grid() {
+            used_independent_grid = true;
+            return solver.independent_grid(splits);
+        }
+        let mut seeds = BTreeSet::new();
+        if splits >= 3 && count > limits.max_evaluations {
+            seeds = solver.seed_large_splits(splits)?;
+        }
+        for depth in 2..=splits {
+            if solver.exhausted {
+                break;
+            }
+            solver.enumerate(&mut Vec::new(), 0, depth, &seeds)?;
+        }
+        Ok(())
+    });
+    let refinement_deadline_hit = solver.execution.finish(refinement)?;
+    solver.exhausted |= refinement_deadline_hit;
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
+        } else if solver
+            .scorer
+            .as_ref()
+            .is_some_and(|s| s.execution_rejected())
+        {
+            "SIMULATION_FAILED"
         } else if solver.over_budget {
             "EXACT_OUT_MAX_INPUT"
         } else {
             "NO_ROUTE"
         })
     })?;
+    let selected_outside_grid = solver.off_grid_evaluations > 0
+        && !on_grid(
+            output,
+            limits.parts,
+            allocation
+                .routes
+                .iter()
+                .map(|route| &route.output_target().0),
+        );
     Ok(ExactOutOptimization {
         allocation,
+        single_route_baseline,
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
-        grid_exhaustive: !solver.exhausted,
+        refinement_deadline_hit,
+        grid_exhaustive: !solver.exhausted && attained_amount_bound.is_none(),
+        used_independent_grid,
+        attained_amount_bound,
+        off_grid_evaluations: solver.off_grid_evaluations,
+        selected_outside_grid,
     })
 }

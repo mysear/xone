@@ -1,14 +1,12 @@
-use super::{prefix_step, validated_state, FlowStep, SharedFlowQuote};
+use super::{preferred_flow, prefix_step, split, validated_state, FlowStep, SharedFlowQuote};
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigUint;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::Zero;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use xone_domain::{Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
-pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/2";
-const BRANCH_EVALUATIONS: usize = 256;
-const LARGE_BRANCH_PARTS: usize = 32;
+pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/3";
 
 struct Arc<'a> {
     from: &'a str,
@@ -162,84 +160,43 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn refine_two_branches(
+    fn refine_branches(
         &self,
         amount: &Amount,
         shares: &mut [(usize, BigUint)],
         state: &BTreeMap<String, Pool>,
         funds: Option<Funds<'_>>,
         remaining: &mut usize,
-    ) -> Option<bool> {
-        let [(left, left_share), (right, right_share)] = shares else {
-            return None;
-        };
-        let parts = amount
-            .0
-            .to_usize()
-            .filter(|n| *n <= *remaining / 2)
-            .unwrap_or_else(|| LARGE_BRANCH_PARTS.min(*remaining / 2));
-        if parts < 2 {
-            return None;
+    ) -> bool {
+        if shares.len() < 2 || *remaining / shares.len() < 2 {
+            return false;
         }
-        let reverse = funds.is_some();
-        let (end, left_path) = self.branch(*left, reverse);
-        let (other_end, right_path) = self.branch(*right, reverse);
-        if end != other_end {
-            return None;
-        }
-        // Only the untouched pools in each isolated branch are needed.
-        let branch_state = |path: &[Edge]| {
-            path.iter()
-                .map(|edge| Some((edge.pool_id.clone(), state.get(&edge.pool_id)?.clone())))
-                .collect::<Option<BTreeMap<_, _>>>()
+        let branches = shares
+            .iter()
+            .map(|(index, _)| self.branch(*index, funds.is_some()))
+            .collect::<Vec<_>>();
+        let Some((join, _)) = branches.first() else {
+            return false;
         };
-        let left_state = branch_state(&left_path)?;
-        let right_state = branch_state(&right_path)?;
-        // Include the original split. Small amounts use one part per
-        // atom; larger amounts use a bounded grid on the same integer total.
-        *remaining -= 2 * parts;
-        let replay = |pools: &BTreeMap<_, _>, path: &[Edge], units: BigUint| {
-            if units.is_zero() {
-                return None;
-            }
-            let mut pools = pools.clone();
-            let amount = Amount::checked(units).ok()?;
-            if let Some(funds) = funds {
-                let quote = exact_out::evaluate_path(&mut pools, path, &amount, funds).ok()?;
-                (quote.amount_out == amount && quote.target_output.is_none())
-                    .then_some(quote.amount_in.0)
-            } else {
-                let output = evaluate_path(&mut pools, path, &amount).ok()?;
-                (!output.0.is_zero()).then_some(output.0)
-            }
-        };
-        let mut best: Option<(BigUint, BigUint)> = None;
-        let grid = (1..parts)
-            .map(|i| &amount.0 * i / parts)
-            .filter(|units| units != left_share);
-        for units in std::iter::once(left_share.clone()).chain(grid) {
-            let (Some(a), Some(b)) = (
-                replay(&left_state, &left_path, units.clone()),
-                replay(&right_state, &right_path, &amount.0 - &units),
-            ) else {
-                continue;
-            };
-            let objective = a + b;
-            if best.as_ref().is_none_or(|(_, old)| {
-                if reverse {
-                    objective < *old
-                } else {
-                    objective > *old
-                }
-            }) {
-                best = Some((units, objective));
-            }
+        if branches.iter().any(|(end, _)| end != join) {
+            return false;
         }
-        let (units, _) = best?;
-        let changed = *left_share != units;
-        *right_share = &amount.0 - &units;
-        *left_share = units;
-        Some(changed)
+        let paths = branches
+            .iter()
+            .map(|(_, path)| path.as_slice())
+            .collect::<Vec<_>>();
+        let original = shares
+            .iter()
+            .map(|(_, units)| units.clone())
+            .collect::<Vec<_>>();
+        let Some(units) = split::refine(&amount.0, &original, &paths, state, funds, remaining)
+        else {
+            return false;
+        };
+        for ((_, share), units) in shares.iter_mut().zip(units) {
+            *share = units;
+        }
+        true
     }
 
     fn finish(
@@ -270,20 +227,16 @@ impl<'a> Graph<'a> {
 
 fn select_flow(
     replay: impl Fn(usize, &mut bool) -> Option<SharedFlowQuote>,
-    better: impl Fn(&SharedFlowQuote, &SharedFlowQuote) -> bool,
+    exact_out: bool,
 ) -> Option<SharedFlowQuote> {
     let mut changed = false;
-    let adjusted = replay(BRANCH_EVALUATIONS, &mut changed);
+    let adjusted = replay(split::BRANCH_EVALUATIONS, &mut changed);
     if !changed {
         return adjusted;
     }
     // Rounding or an execution limit elsewhere in the graph can erase
     // a local gain. Keep the better complete, executable flow.
-    let proportional = replay(0, &mut changed);
-    match (adjusted, proportional) {
-        (Some(adjusted), Some(proportional)) if better(&adjusted, &proportional) => Some(adjusted),
-        (adjusted, proportional) => proportional.or(adjusted),
-    }
+    preferred_flow(replay(0, &mut changed), adjusted, exact_out)
 }
 
 pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
@@ -314,7 +267,7 @@ pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedF
                 changed,
             )
         },
-        |a, b| a.buy_amount > b.buy_amount,
+        false,
     )
 }
 
@@ -332,9 +285,7 @@ fn replay_exact_in(
         let mut shares: Vec<_> = graph
             .partition(&input, &graph.nodes[token].outgoing)
             .collect();
-        *changed |= graph
-            .refine_two_branches(&input, &mut shares, &state, None, &mut budget)
-            .unwrap_or(false);
+        *changed |= graph.refine_branches(&input, &mut shares, &state, None, &mut budget);
         for (index, share) in shares {
             let edge = graph.arcs[index].edge;
             let edges = std::slice::from_ref(edge);
@@ -390,7 +341,7 @@ pub fn quote_exact_out(
                 changed,
             )
         },
-        |a, b| a.sell_amount < b.sell_amount,
+        true,
     )
 }
 
@@ -409,9 +360,7 @@ fn replay_exact_out(
         let mut shares: Vec<_> = graph
             .partition(&wanted, &graph.nodes[token].incoming)
             .collect();
-        *changed |= graph
-            .refine_two_branches(&wanted, &mut shares, &state, Some(funds), &mut budget)
-            .unwrap_or(false);
+        *changed |= graph.refine_branches(&wanted, &mut shares, &state, Some(funds), &mut budget);
         for (index, share) in shares {
             let arc = &graph.arcs[index];
             let edges = std::slice::from_ref(arc.edge);
@@ -439,6 +388,7 @@ mod tests {
         let edges = tokens
             .windows(2)
             .map(|pair| Edge {
+                orca_two_hop: false,
                 pool_id: format!("{}-{}", pair[0], pair[1]),
                 protocol: "uniswap-v2-complete".into(),
                 zero_for_one: true,
@@ -489,7 +439,7 @@ mod tests {
                         steps: Vec::new(),
                     })
                 },
-                |a, b| a.buy_amount > b.buy_amount,
+                false,
             )
             .unwrap();
             assert_eq!(selected.buy_amount.to_string(), expected.to_string());

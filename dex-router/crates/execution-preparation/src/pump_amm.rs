@@ -1,12 +1,7 @@
 //! Pinned canonical and boost PumpSwap classic-SPL instruction/account adapter.
 use super::*;
 use xone_domain::{pump, pump_amm as a};
-pub(super) async fn resolve(
-    config: &SolanaRpcConfig,
-    s: &SolanaQuote,
-    request: SolanaRequest,
-    capture: Capture,
-) -> Result<Value> {
+pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
     let p = &s.pool;
     let state = p.pump.as_ref().ok_or_else(bad)?;
     if s.context.caller != state.user || s.context.recipient != state.user {
@@ -66,25 +61,7 @@ pub(super) async fn resolve(
     if ids.len() > 100 {
         return Err(err("PREPARATION_ACCOUNT_LIMIT"));
     }
-    let rpc = Rpc {
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| bad())?,
-        url: config.url.clone(),
-        capture,
-        chain_key: s.context.chain_key.clone(),
-        genesis_hash: config.genesis_hash.clone(),
-    };
-    if rpc.call("getGenesisHash", json!([])).await?.as_str() != Some(config.genesis_hash.as_str()) {
-        return Err(err("PREPARATION_WRONG_CHAIN"));
-    }
-    let response = rpc
-        .call(
-            "getMultipleAccounts",
-            json!([ids,{"encoding":"base64","commitment":"finalized","minContextSlot":state.slot}]),
-        )
-        .await?;
+    let response = rpc.capture_accounts(&ids, state.slot).await?;
     let slot = response["context"]["slot"].as_u64().ok_or_else(bad)?;
     if slot < state.slot {
         return Err(err("PREPARATION_STALE_RPC"));
@@ -145,7 +122,7 @@ pub(super) async fn resolve(
         s.expected_input
     };
     let mut funding =
-        classic_funding::prepare(&rpc, &bank, s, &request, &addresses, required).await?;
+        classic_funding::prepare(rpc, &bank, s, &request, &addresses, required).await?;
     funding.result["observedSlot"] = slot.into();
     if !funding.result["blockers"]
         .as_array()

@@ -1,4 +1,5 @@
 import copy
+from http.client import HTTPConnection, RemoteDisconnected
 import json
 import sys
 import tempfile
@@ -7,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from current_v2_evidence import TransportFailure, rpc_observation, sha
 from replay_beacon_window import ArchiveRPC, BATCH_METHOD, STAGED_V1, STAGED_V2, check_rows, provider_id, read_window
 
 
@@ -92,6 +94,65 @@ class HistoricalWindow(unittest.TestCase):
             source.add(Path('success.raw'), BATCH_METHOD, calls, success)
             observation.return_value = (BATCH_METHOD, calls, success, 200)
             self.assertEqual(source.dispatch(calls), success)
+
+    def test_account_proof_fallback_replays_original_provider_response(self):
+        method = 'eth_getProof'
+        params = ['0x' + '01' * 20, [], dict(blockHash='0x' + '02' * 32, requireCanonical=True)]
+        for outcome in (dict(error=dict(code=-32601)), dict(error=dict(code=-32602)),
+                        dict(error=dict(code=-32005)), dict(result=None)):
+            with self.subTest(outcome=outcome):
+                primary, backup = ArchiveRPC('primary'), ArchiveRPC('backup')
+                reply = json.dumps(dict(outcome, jsonrpc='2.0', id=1)).encode()
+                primary.add(Path('primary.raw'), method, params, reply)
+                with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'primary'}, b'', {})), +                        patch('replay_beacon_window.rpc_observation', return_value=(method, params, reply, 200)):
+                    self.assertEqual(primary.response(method, params), reply)
+                    with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+                        backup.response(method, params)
+                    with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+                        primary.response(method, [*params[:2], dict(params[2], requireCanonical=False)])
+
+    def test_numbered_account_proof_window_failure_replays_its_original_request(self):
+        method = 'eth_getProof'
+        params = ['0x' + '01' * 20, [], '0x1']
+        source = ArchiveRPC('source')
+        invalid = json.dumps(dict(jsonrpc='2.0', id=1, error=dict(code=-32602, message='invalid argument'))).encode()
+        source.add(Path('invalid.raw'), method, params, invalid)
+        with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+            source.response(method, params)
+        raw = json.dumps(dict(jsonrpc='2.0', id=1,
+                              error=dict(code=-32602, message='distance to target block exceeds maximum proof window'))).encode()
+        source.add(Path('window.raw'), method, params, raw)
+        with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'source'}, b'', {})), \
+                patch('replay_beacon_window.rpc_observation', return_value=(method, params, raw, 200)):
+            self.assertEqual(source.response(method, params), raw)
+            with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
+                source.response(method, [*params[:2], '0x2'])
+
+    def test_transport_record_replays_without_an_http_response(self):
+        endpoint = provider_id('https://source.example')
+        source = ArchiveRPC(endpoint)
+        method = 'eth_getProof'
+        params = ['0x' + '01' * 20, [], dict(blockHash='0x' + '02' * 32, requireCanonical=True)]
+        observation = dict(source_kind='raw-json-rpc-transport-failure', method=method, params=params,
+                           transport_failure=dict(phase='request', reason='network'))
+        data = json.dumps(observation).encode()
+        identity = dict(data_sha256=sha(data))
+        owner = dict(Height=0, Hash=sha(data), ProviderID=endpoint)
+        parsed = rpc_observation(owner, data, identity, {method})
+        self.assertEqual(parsed, (method, params, b'', TransportFailure('request', 'network')))
+        source.add(Path('network.raw'), *parsed)
+        with patch('replay_beacon_window.sealed_payload', return_value=(owner, data, identity)):
+            source.start()
+            self.addCleanup(source.close)
+            connection = HTTPConnection('127.0.0.1', source.server.server_port, timeout=2)
+            self.addCleanup(connection.close)
+            connection.request('POST', '/', json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params)))
+            with self.assertRaises(RemoteDisconnected):
+                connection.getresponse()
+            self.assertEqual(source.served, 1)
+        invalid = json.dumps(dict(observation, http_status=503)).encode()
+        with self.assertRaisesRegex(ValueError, 'CAPTURE_METHOD'):
+            rpc_observation(dict(owner, Hash=sha(invalid)), invalid, dict(data_sha256=sha(invalid)), {method})
 
     def test_sealed_empty_reply_preserves_failover_and_prefers_success(self):
         source = ArchiveRPC('source')

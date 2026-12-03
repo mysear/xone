@@ -19,6 +19,7 @@ fn legacy_lm_ordered_exact_output_allocations_recompute_reused_physical_pool() {
     for seq in f["sequences"].as_array().unwrap() {
         let p: Pool = serde_json::from_value(seq["pool"].clone()).unwrap();
         let e = Edge {
+            orca_two_hop: false,
             pool_id: p.pool_id.clone(),
             protocol: p.protocol.clone(),
             zero_for_one: true,

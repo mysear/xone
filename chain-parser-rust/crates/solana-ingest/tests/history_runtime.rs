@@ -161,6 +161,7 @@ impl Harness {
             "max_manifest_bytes":1048576,"max_catalog_pools":16,"manifest_directory":directory.0.join("manifests"),"catalog_file":directory.0.join("catalog.json")})).unwrap();
         cfg.config.yellowstone.insert(chain.key.clone(), stream);
         let catalog = AdmittedCatalog {
+            capture_execution_accounts: false,
             version: 1,
             revision: 1,
             chain_key: chain.key,
@@ -406,7 +407,7 @@ async fn public_history_rpc(
     s.calls.lock().unwrap().push(body.clone());
     let mode = s.mode.load(Ordering::SeqCst);
     let method = body["method"].as_str().unwrap();
-    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58 | 64..=67);
+    let consecutive = matches!(mode, 45 | 46 | 48..=50 | 55 | 56 | 58 | 64..=67 | 72..=74);
     let last_parallel_slot = match mode {
         45 | 46 | 58 => 3,
         55 => 17,
@@ -491,7 +492,14 @@ async fn public_history_rpc(
         "getBlocks" => {
             let from = body["params"][0].as_u64().unwrap();
             let to = body["params"][1].as_u64().unwrap();
-            if mode == 50 && from == 3 {
+            if matches!(mode, 73 | 74) && from == 129 {
+                s.pending
+                    .subscribe()
+                    .wait_for(|started| *started)
+                    .await
+                    .unwrap();
+            }
+            if mode == 50 && from == 2 {
                 return (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":503}})),
@@ -708,6 +716,18 @@ async fn public_history_rpc(
             if mode == 27 && details == "full" {
                 tokio::time::sleep(Duration::from_millis(550)).await;
             }
+            if mode == 71 && slot == 99 && details == "full" {
+                s.pending.send_replace(true);
+                std::future::pending::<()>().await;
+            }
+            if mode == 72 && slot == 3 && details == "full" {
+                s.release_first_page.acquire().await.unwrap().forget();
+            }
+            if details == "full"
+                && ((mode == 72 && slot == 5) || (matches!(mode, 73 | 74) && slot == 129))
+            {
+                s.pending.send_replace(true);
+            }
             if details == "full"
                 && ((matches!(mode, 28 | 30 | 31) && slot == 99)
                     || (matches!(mode, 29 | 40) && slot == 98))
@@ -764,7 +784,7 @@ async fn public_history_rpc(
             if mode == 3 && slot == 98 {
                 Value::Null
             } else {
-                let parent = if matches!(mode, 45 | 46) {
+                let parent = if matches!(mode, 45 | 46 | 72..=74) {
                     slot - 1
                 } else if slot == 98
                     || (matches!(mode, 61 | 62 | 68) && slot == 128)
@@ -782,7 +802,7 @@ async fn public_history_rpc(
                 };
                 let mut transactions = if slot == 98
                     || (matches!(mode, 25 | 26 | 57) && slot >= 98)
-                    || (matches!(mode, 51 | 52) && slot == 99)
+                    || (matches!(mode, 51 | 52 | 75) && slot == 99)
                     || (matches!(mode, 64 | 65) && (2..=4).contains(&slot))
                     || (mode == 66 && (1..=4).contains(&slot))
                 {
@@ -799,6 +819,9 @@ async fn public_history_rpc(
                     json!([])
                 };
                 if mode == 24 && slot == 98 && details == "full" {
+                    transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
+                }
+                if mode == 75 && slot == 99 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
                 }
                 if matches!(mode, 25 | 26 | 57) && slot >= 98 && details == "full" {
@@ -824,7 +847,13 @@ async fn public_history_rpc(
                 } else {
                     blockhash(parent)
                 };
-                let mut block = json!({"blockhash":blockhash(slot), "previousBlockhash":previous,
+                let hash = if mode == 74 && slot == 129 && matches!(details, "full" | "signatures")
+                {
+                    blockhash(77)
+                } else {
+                    blockhash(slot)
+                };
+                let mut block = json!({"blockhash":hash, "previousBlockhash":previous,
                        "parentSlot":parent, "blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0}});
                 match details {
                     "full" => {
@@ -3067,7 +3096,7 @@ async fn parallel_history_pages_use_distinct_available_sources_and_can_fall_back
             starts.sort_unstable();
             starts
         };
-        assert_eq!(page_starts(&backup), [3]);
+        assert_eq!(page_starts(&backup), [2]);
         let genesis_reads = |source: &PublicHistoryRpc| {
             source
                 .calls
@@ -3078,12 +3107,11 @@ async fn parallel_history_pages_use_distinct_available_sources_and_can_fall_back
                 .count()
         };
         let shared = status["shared_closing_head_reads"].as_u64().unwrap() as usize;
-        let last_url = if backup_mode == 49 {
-            assert_eq!(page_starts(&primary), [2]);
+        if backup_mode == 49 {
+            assert_eq!(page_starts(&primary), [3]);
             assert_eq!(shared, 0);
             assert_eq!(genesis_reads(&primary), 4);
             assert_eq!(genesis_reads(&backup), 2);
-            &backup_url
         } else {
             assert_eq!(page_starts(&primary), [2, 3]);
             // Both pages can share the close once the backup retries on
@@ -3091,11 +3119,10 @@ async fn parallel_history_pages_use_distinct_available_sources_and_can_fall_back
             assert!(shared <= 1);
             assert_eq!(genesis_reads(&primary) + shared, 5);
             assert_eq!(genesis_reads(&backup), 1);
-            &primary_url
-        };
+        }
         assert_eq!(
             status["queue"]["last_rpc_source_fingerprint"],
-            xone_domain::hash(&("public-solana-rpc-history-v1", last_url)).unwrap()
+            xone_domain::hash(&("public-solana-rpc-history-v1", &primary_url)).unwrap()
         );
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
@@ -3211,6 +3238,212 @@ async fn history_proves_the_retained_prefix_when_the_unused_tail_is_unavailable(
     parser.close().await;
     http.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_pipelines_within_a_wave_and_across_a_committed_boundary() {
+    for (mode, head) in [(72, 103), (73, 130), (74, 130)] {
+        let (mut h, source, server) = setup(mode).await;
+        source.head.store(head, Ordering::SeqCst);
+        h.cfg.config.history.solana_archive_max_pages = Some(if mode == 72 { 1 } else { 2 });
+        h.cfg.config.history.solana_rpc_read_timeout_ms = Some(8000);
+        h.cfg.config.startup.max_baseline_age_ms = 15000;
+        h.cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .idle_timeout_ms = 15000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let c = h.connection().await;
+        h.save_manifest(&h.manifest(&c, head));
+        h.send_block(&c, head, true).await;
+        wait(&parser, |s| s.phase == "LIVE").await;
+        let (url, http) = api(&parser).await;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            source.pending.subscribe().wait_for(|started| *started),
+        )
+        .await
+        .expect("a later slot must start while the earlier read is held")
+        .unwrap();
+        source.release_first_page.add_permits(1);
+        let state = wait_history(&url, |sample| {
+            let q = &sample["queue"];
+            match mode {
+                72 => q["records"] == 1,
+                73 => q["records"] == 2,
+                _ => q["last_error"] == "HISTORY_ADJACENT_PAGE_CONFLICT",
+            }
+        })
+        .await;
+        let queue = &state["queue"];
+        let covered = &queue["covered_ranges"][0];
+        assert_eq!(covered["from"], 1);
+        assert_eq!(
+            covered["to"],
+            match mode {
+                72 => 102,
+                73 => 129,
+                _ => 128,
+            }
+        );
+        let reads = source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| {
+                call["method"] == "getBlock"
+                    && call["params"][1]["transactionDetails"] == "full"
+                    && call["params"][0] == (if mode == 72 { 5 } else { 129 })
+            })
+            .count();
+        assert_eq!(
+            reads, 1,
+            "one downloaded block should serve the verified page"
+        );
+        assert!(baseline(&url).await.status().is_success());
+        parser.close().await;
+        http.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_commits_the_proven_prefix_before_a_stalled_tail_uses_the_read_deadline() {
+    let (mut h, source, server) = setup(71).await;
+    source.head.store(103, Ordering::SeqCst);
+    h.cfg.config.history.solana_archive_max_pages = Some(1);
+    h.cfg.config.history.solana_rpc_read_timeout_ms = Some(8000);
+    h.cfg.config.startup.max_baseline_age_ms = 10000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 10000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 103));
+    h.send_block(&c, 103, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        source.pending.subscribe().wait_for(|started| *started),
+    )
+    .await
+    .expect("the tail block request must start")
+    .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(4), async {
+        wait_history(&url, |snapshot| snapshot["queue"]["records"] == 1).await
+    })
+    .await
+    .expect("the verified prefix must commit before the tail's full read deadline");
+    let queue = &state["queue"];
+    assert_eq!(queue["covered_ranges"][0]["from"], 1);
+    assert_eq!(queue["covered_ranges"][0]["to"], 98);
+    assert_eq!(queue["jobs"][0]["next"], 99);
+    assert_eq!(queue["jobs"][0]["attempt"], 1);
+    {
+        let calls = source.calls.lock().unwrap();
+        assert!(calls
+            .iter()
+            .any(|call| call["method"] == "getBlocksWithLimit" && call["params"][0] == 99));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call["method"] == "getBlock"
+                    && call["params"][0] == 103
+                    && call["params"][1]["transactionDetails"] == "none")
+                .count(),
+            2
+        );
+    }
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_retries_the_first_unread_slot_on_the_backup_after_committing_a_prefix() {
+    let (mut h, primary, primary_task) = setup(71).await;
+    let chain = &h.cfg.config.chains[0];
+    let primary_url = chain.rpc_urls[0].clone();
+    let (backup_url, backup, backup_task) = history_rpc(&chain.genesis_hash, "backup", 63).await;
+    h.cfg.config.history.solana_rpc_urls.insert(
+        chain.key.clone(),
+        vec![primary_url.clone(), backup_url.clone()],
+    );
+    for source in [&primary, &backup] {
+        source.head.store(103, Ordering::SeqCst);
+    }
+    h.cfg.config.history.solana_archive_max_pages = Some(2);
+    h.cfg.config.history.solana_rpc_read_timeout_ms = Some(8000);
+    h.cfg.config.startup.max_baseline_age_ms = 15000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 15000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 103));
+    h.send_block(&c, 103, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+
+    let source_hash = |url| xone_domain::hash(&("public-solana-rpc-history-v1", url)).unwrap();
+    let first = wait_history(&url, |state| state["queue"]["records"] == 1).await;
+    assert_eq!(first["queue"]["covered_ranges"][0]["to"], 98);
+    assert_eq!(first["queue"]["jobs"][0]["next"], 99);
+    assert_eq!(
+        first["queue"]["jobs"][0]["deferred_rpc_source_fingerprint"],
+        source_hash(&primary_url)
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        backup.pending.subscribe().wait_for(|listed| *listed),
+    )
+    .await
+    .expect("the next claim should start its enumeration on the backup")
+    .unwrap();
+    backup.release_first_page.add_permits(1);
+
+    let final_state = wait_history(&url, |state| state["queue"]["records"] == 2).await;
+    assert_eq!(final_state["queue"]["covered_ranges"][0]["to"], 102);
+    assert_eq!(
+        final_state["queue"]["last_rpc_source_fingerprint"],
+        source_hash(&backup_url)
+    );
+    assert!(final_state["queue"]["jobs"][0]["deferred_rpc_source_fingerprint"].is_null());
+    let full_reads_at_gap = |source: &PublicHistoryRpc| {
+        source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request["method"] == "getBlock"
+                    && request["params"][0] == 99
+                    && request["params"][1]["transactionDetails"] == "full"
+            })
+            .count()
+    };
+    assert_eq!(full_reads_at_gap(&primary), 1);
+    assert_eq!(full_reads_at_gap(&backup), 1);
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.abort();
+    primary_task.abort();
+    backup_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3338,10 +3571,13 @@ async fn history_preserves_only_the_proven_prefix_on_parallel_read_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_history_wave_keeps_the_first_block_without_replaying_it() {
-    for mode in [51, 52] {
+    for mode in [51, 52, 75] {
         let (mut h, source, server) = setup(mode).await;
         h.cfg.config.history.solana_archive_max_pages = Some(1);
         h.cfg.config.journal.request_timeout_ms = 5000;
+        if mode == 75 {
+            h.cfg.config.journal.max_payload_bytes = 4 << 20;
+        }
         h.cfg
             .config
             .yellowstone
@@ -3358,6 +3594,7 @@ async fn oversized_history_wave_keeps_the_first_block_without_replaying_it() {
         let status = wait_history_within(&url, Duration::from_secs(8), |status| {
             status["queue"]["records"] == 1
                 || status["queue"]["last_error"] == "HISTORY_PAGE_BUDGET"
+                || status["queue"]["last_error"] == "HISTORY_RESPONSE_BUDGET"
         })
         .await;
         let queue = &status["queue"];
@@ -3392,7 +3629,7 @@ async fn oversized_history_wave_keeps_the_first_block_without_replaying_it() {
                     && request["params"][1]["transactionDetails"] == "none"
             })
             .count();
-        assert_eq!(opening_and_closing_heads, if mode == 51 { 2 } else { 3 });
+        assert_eq!(opening_and_closing_heads, if mode == 52 { 3 } else { 2 });
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
         http.abort();

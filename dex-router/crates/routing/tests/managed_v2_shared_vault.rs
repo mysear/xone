@@ -74,6 +74,7 @@ fn edge(map: &Map, c: &Value) -> Edge {
         .find(|p| p.multi_asset.as_ref().unwrap().pool_id == e["pool_id"].as_str().unwrap())
         .unwrap();
     Edge {
+        orca_two_hop: false,
         pool_id: p.pool_id.clone(),
         protocol: p.protocol.clone(),
         from_token: Some(e["token_in"].as_str().unwrap().into()),
@@ -902,6 +903,7 @@ fn mixed_vault_is_explicitly_excluded_without_blocking_unrelated_routes() {
         .all(|edge| !graph.excluded_pools.contains_key(&edge.pool_id)));
     let saved = map.clone();
     let ordinary = Edge {
+        orca_two_hop: false,
         pool_id: id.clone(),
         protocol: map[&id].protocol.clone(),
         from_token: None,
@@ -915,6 +917,7 @@ fn mixed_vault_is_explicitly_excluded_without_blocking_unrelated_routes() {
         }
     }
     let blocked = Edge {
+        orca_two_hop: false,
         pool_id: mixed.clone(),
         protocol: map[&mixed].protocol.clone(),
         from_token: Some(sell),

@@ -24,6 +24,12 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易回补的实时进度由 Parser 的 `history-status` 接口提供。
 
+正常报价和免地址估算的 `quality.retainedAllocationScope` 披露进入分配器的路径顺序摘要、路径数量、整数网格、有效拆单上限及评估额度。路径摘要使用域内 JSON 哈希计算 `["xone-retained-path-order/1", orderedCandidateEdges]`，方向和代币连续性一并纳入。报价质量中的截断标志说明这次计算是否完成该网格的评估。
+
+整单候选的毛输出或所需输入达到保留路径的金额界，并且完整整数枚举超过评估额度时，纯金额排序可提前结束。`quality.allocationSearch.stoppedAtAmountBound` 标记此情形，`quality.objectiveBound` 给出该金额界和零差距。费用评分仍继续比较可行方案。
+
+对相互独立的储备型 V2 路径，限时求解器还会按共同边际价格生成少量网格外整数分配，并通过通常的金额回放和费用评估。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。
+
 新报价计算中若恰遇正常快照前进，Router 可在原请求期限内用新视图完整重算一次。重算需要相同的链、解析权威、writer epoch、canonical epoch、池范围和适配器版本，并核对区块和日志水位前进。相邻区块还须核对父哈希。回滚、下线及权威切换沿用原拒绝语义。`/metrics` 的 `xone_quote_refresh_retries_total` 统计触发的重算次数。
 
 VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}/build在先校验有效期/重组后拒绝缺少独立仿真的计划。GET /internal/quotes/{id}/evidence可查看计划与版本证据。不能将该接口用于真实资金可执行报价。
@@ -60,6 +66,14 @@ VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}
 ## 前端能力与只读执行准备
 
 `GET /v1/quote-options`返回当前可报价图、池、交易方向、ExactIn/ExactOut能力及不可用原因。`POST /v1/quotes/{id}/prepare`为限定Meteora单池模板检查已有执行账户并生成待签名Solana交易；RPC仅取本服务配置，不接受请求指定节点。该入口不签名、不广播，缺失账户返回blockers，仍需独立模拟。
+
+Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 核对报价区块和账户采集区块的 finalized 块头，并将 `finalizedBlocks` 纳入 `preparationHash`。同槽复用一次读块，有直接父子关系时核对父哈希，较远区块只记录同一来源的 finalized 观察。来源暂缺块时可在原期限和字节额度内重启采集。确认的快照冲突返回 `409 PREPARATION_BLOCK_CONFLICT`。这份块头证据用于准备阶段，独立历史 Bank 验证由原生证据流程提供。
+
+报价来自 Yellowstone 原生 Bank 时，Solana 独立仿真核对对应适配器的报价账户版本，包括池、vault、mint、池配置及适用的 tick 或 bin 账户。费用结果中的 `quoteBankCoverage` 绑定 owner 证明摘要，同时报告必需、已核对和采集的账户数量。程序和交易账户以各自实际证据接受核对，手续费仍由独立执行或链上回执提供。
+
+配置 `simulation.solana_candidate_cost_max_plans` 可在正常 ExactIn 和 ExactOut 中启用 Solana 候选的网络费评分。该选项需要支持 RPC 捕获的 SBF 运行时、可读取原生 Bank 证明的 Parser 和链 RPC。账户读取、recent blockhash 与费用读取须匹配报价的 finalized Bank，SBF 须复算相同成交量和消息网络费。ExactIn 的输出币或 ExactOut 的输入币为 SOL 或经典 SPL WSOL 时，网络费按同单位计算，留存租金单列。只有完成比较的全部候选费用齐备时，`costs.rankingObjective` 才用于选路。其他场景采用同批候选的毛额目标。
+
+可以另配 `simulation.solana_native_valuation` 的 `observations_file` 和 `policies`，用配置的 Ed25519 签名人法定人数核验其他 SPL 币种的价格。每条策略指定 Solana 链、创世哈希、mint、公钥、阈值和时效。价格簿复用 `PriceBook` 签名格式，以原子单位表示 `token_atoms / native_atoms`，必须绑定到当前待报价的 finalized slot、块哈希、父哈希和区块时间。报价在有效窗口内固定该簿，先复算 lamports 网络费，再按有界整数比例向上取整。响应披露原费用、所选价格簿摘要和用于排序的币种费用。找不到合格价格时整批按毛额排序。价格发布方应原子替换配置指定的观察文件。
 
 前端目录位于根目录`frontend/`。`api.cors_allowed_origins`允许明确的HTTP(S) origin；缺省只允许本机5173端口。完整限制和测试方式见`../frontend/README.md`。
 

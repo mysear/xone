@@ -64,6 +64,12 @@ done
 
 ### BSC 近期块证明
 
+在 `public_evm_window.py` 上使用 `--chain bsc --pancake-v2-state-proof`，可在常规连续窗口使用 Pancake V2 Factory 和 Pair 的同块账户与存储证明。`--quote-binary` 检查双向报价，`--require-swaps` 核对已观察的 Swap 事实。离线复演读取保留的配置、RPC 归档和见证。工厂发现复验的 `r02_public_factory_process.py --case bsc --pancake-v2-state-proof --restart-owner` 同时启用静态与新发现池的状态证明，沿用该用例的归档见证端点设置。
+
+普通 Pancake V3 静态池的连续窗口使用 `public_evm_window.py --chain bsc --pool-protocol pancake-v3 --pancake-v3-state-proof`。工厂发现使用 `r02_public_factory_process.py --case bsc-v3 --pancake-v3-state-proof --restart-owner`，沿用归档见证设置。两处都核对报价状态与原生执行状态根，报价对照沿用链上的 QuoterV2。
+
+Aerodrome V2 和 Velodrome V2 的连续窗口使用 `public_evm_window.py --op-stack-v2-state-proof`，搭配 `--chain base --pool-protocol aerodrome-v2-volatile` 或 `--chain optimism --pool-protocol velodrome-v2-volatile`。工厂发现使用 `r02_public_factory_process.py --op-stack-v2-state-proof --restart-owner`，可选 `aerodrome-v2` 和 `velodrome-v2` 发现用例，也可选 `base-aerodrome-stable-uniswap` 和 `optimism-velodrome-stable-uniswap` 联合报价用例。
+
 若公共 RPC 仅在 `latest` 保留证明，使用前一轮 BSC 原池执行目录推导账户与存储键，包括新 callback 地址对应的余额及授权键。工具保留批量原始响应，验证账户和存储证明与同一块的根一致。原池执行后再核对实际读取集，并从独立 RPC 保存后续 finalized 观测和同高度块头。
 
 ```sh
@@ -299,6 +305,8 @@ python3 -B integration/tools/acceptance/r01_getter_proofs.py \
 从仓库根目录展开 `evidence/avalanche-lfj-v21-101598757.tar.gz`，SHA-256 为 `f654014552fc0a2bad187beff4fd9adc111d40423b274b3201cd427a3bf87c35`。按前述步骤准备编译器，使用 `evm-continuation-v2/avalanche-lfj-anchor.EbsiIkbo` 复验状态承诺、原池执行和 Go 回执根。目标块 101,598,757 的状态根与回执根由块 101,598,759 提交。
 
 常规报价使用 `evm-normal-v4/avalanche-lfj-proof.no6DPSRo/input.json`，运行前述 getter 和常规报价命令，后者可传入 `--timeout-seconds 150`。原运行时共执行 4,848 次 getter，双向遍历全部 1,209 个非空 bin，验证储备、份额及代币余额。此样本的预言机索引为零。Router 返回 HTTP 200，池级输出与原池收款均为 134 个原子单位。移除 `proof-005.json` 的引用时，重放检测到缺失的 MPT 存储节点。
+
+常规原生证明窗口使用 `r02_public_factory_process.py --case avalanche-lfj-settled-window --lfj-v21-state-proof`。动态池发现与恢复使用 `--case avalanche-lfj-follow --lfj-v21-state-proof --restart-owner`。Parser 从同块状态根获取报价状态，合约报价对照继续使用独立 RPC。
 
 ### BSC Pancake V3 LM 固定块报价
 

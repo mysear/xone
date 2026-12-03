@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{poll_fn, Future},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -23,6 +24,7 @@ use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
 const HISTORY_PAGE_RPC_CONCURRENCY: usize = 4;
+const MAX_PAGE_PROOF_RESERVE_BYTES: usize = 32 << 10;
 const PAGE_VERIFICATION: &str = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2";
 const CLOSING_HEAD_COLLECTION_TIME: Duration = Duration::from_millis(5);
 const RESTORE_MAX_PAGES: usize = 8;
@@ -285,16 +287,36 @@ fn value(r: &RpcReceipt) -> Result<Value> {
 }
 
 fn rpc_result(mut v: Value) -> Result<Value> {
-    if v["jsonrpc"] == "2.0"
-        && v["id"] == 1
-        && (v["error"]["code"].as_i64().is_some() || v.get("result").is_some_and(Value::is_null))
-    {
-        return Err(err("HISTORY_RPC_UNAVAILABLE"));
-    }
-    if v["jsonrpc"] != "2.0" || v["id"] != 1 || !v["error"].is_null() || v["result"].is_null() {
+    if v["jsonrpc"] != "2.0" || v["id"] != 1 {
         return Err(err("HISTORY_RPC_UNKNOWN"));
     }
-    Ok(v["result"].take())
+    if !v["error"].is_null() {
+        let reason = if v.get("result").is_none() && v["error"]["code"].as_i64().is_some() {
+            "HISTORY_RPC_UNAVAILABLE"
+        } else {
+            "HISTORY_RPC_UNKNOWN"
+        };
+        return Err(err(reason));
+    }
+    match v.get_mut("result") {
+        Some(Value::Null) => Err(err("HISTORY_RPC_UNAVAILABLE")),
+        Some(result) => Ok(result.take()),
+        None => Err(err("HISTORY_RPC_UNKNOWN")),
+    }
+}
+
+#[test]
+fn a_history_rpc_error_cannot_override_a_result() {
+    let mut reply = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32004}});
+    assert!(source_read_unavailable(
+        &rpc_result(reply.clone()).unwrap_err()
+    ));
+    for result in [Value::Null, json!({"blockhash":"conflicting"})] {
+        reply["result"] = result;
+        let error = rpc_result(reply.clone()).unwrap_err();
+        assert_eq!(error.0, "HISTORY_RPC_UNKNOWN");
+        assert!(!source_read_unavailable(&error));
+    }
 }
 
 fn source_read_unavailable(error: &xone_domain::Error) -> bool {
@@ -306,6 +328,10 @@ fn source_read_unavailable(error: &xone_domain::Error) -> bool {
             | "HISTORY_HTTP_STATUS"
             | "HISTORY_RPC_UNAVAILABLE"
     )
+}
+
+fn can_shorten_transaction_read(error: &xone_domain::Error) -> bool {
+    source_read_unavailable(error) || error.0 == "HISTORY_RESPONSE_BUDGET"
 }
 
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
@@ -861,6 +887,7 @@ struct PublicSource {
     source: HistorySource,
     limits: HistoryLimits,
     remaining: Arc<AtomicUsize>,
+    proof_reserve: usize,
     rpc_permits: Semaphore,
 }
 
@@ -1032,6 +1059,8 @@ async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
             timestamp_ms: 1000,
         },
         last_rpc_source_fingerprint: None,
+        deferred_rpc_source_fingerprint: None,
+        first_block_hint: None,
     };
     let source = || PublicSource {
         http: reqwest::Client::new(),
@@ -1042,6 +1071,7 @@ async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
         },
         limits: HistoryLimits::default(),
         remaining: Arc::new(AtomicUsize::new(4096)),
+        proof_reserve: 0,
         rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
     };
     let (first, sibling, late) = (source(), source(), source());
@@ -1099,6 +1129,7 @@ async fn service_unavailable_with_a_retry_date_defers_further_requests() {
         },
         limits: HistoryLimits::default(),
         remaining: Arc::new(AtomicUsize::new(1024)),
+        proof_reserve: 0,
         rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
     };
     assert_eq!(
@@ -1128,6 +1159,13 @@ struct BlockEvidence {
     receipts: [RpcReceipt; 2],
 }
 
+type BlockRead<'a> = Pin<Box<dyn Future<Output = Result<Option<BlockEvidence>>> + Send + 'a>>;
+
+struct ReadHistoryPage {
+    page: HistoryPage,
+    deferred_slot: Option<u64>,
+}
+
 impl PublicSource {
     fn charge(&self, bytes: usize) -> Result<()> {
         self.remaining
@@ -1136,6 +1174,23 @@ impl PublicSource {
             })
             .map(|_| ())
             .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))
+    }
+
+    fn charge_transactions(&self, bytes: usize) -> Result<()> {
+        // Block bodies and their signature views share the transfer budget,
+        // while only boundary requests may spend the proof reserve. Count
+        // a final oversized chunk up to that reserve before dropping it.
+        let previous = self
+            .remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                let available = remaining.saturating_sub(self.proof_reserve);
+                Some(remaining - bytes.min(available))
+            })
+            .map_err(|_| err("HISTORY_RESPONSE_BUDGET"))?;
+        if bytes > previous.saturating_sub(self.proof_reserve) {
+            return Err(err("HISTORY_RESPONSE_BUDGET"));
+        }
+        Ok(())
     }
 
     async fn receipt(&self, method: &str, params: Value) -> Result<RpcReceipt> {
@@ -1148,7 +1203,19 @@ impl PublicSource {
             return Err(err("HISTORY_HTTP_RETRY_AFTER"));
         }
         let maximum = self.limits.response_limit(method, &params);
-        self.charge(request_bytes(&params)?)?;
+        let transaction_view = method == "getBlock"
+            && matches!(
+                params[1]["transactionDetails"].as_str(),
+                Some("full" | "signatures")
+            );
+        let charge = |bytes| {
+            if transaction_view {
+                self.charge_transactions(bytes)
+            } else {
+                self.charge(bytes)
+            }
+        };
+        charge(request_bytes(&params)?)?;
         let mut response = self
             .http
             .post(&self.source.url)
@@ -1183,6 +1250,7 @@ impl PublicSource {
             .await
             .map_err(|_| err("HISTORY_SOURCE_UNREACHABLE"))?
         {
+            charge(chunk.len())?;
             if bytes
                 .len()
                 .checked_add(chunk.len())
@@ -1190,7 +1258,6 @@ impl PublicSource {
             {
                 return Err(err("HISTORY_RESPONSE_BUDGET"));
             }
-            self.charge(chunk.len())?;
             bytes.extend(chunk);
         }
         Ok(RpcReceipt {
@@ -1238,6 +1305,86 @@ impl PublicSource {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
         Ok(Some(BlockEvidence { block, receipts }))
+    }
+
+    async fn block_wave_before(
+        &self,
+        batch: &[u64],
+        deadline: tokio::time::Instant,
+        minimum_tail_wait: Duration,
+        mut first_read: Option<BlockRead<'_>>,
+    ) -> Result<Vec<BlockEvidence>> {
+        let started = tokio::time::Instant::now();
+        let mut reads = stream::FuturesUnordered::new();
+        for (index, &slot) in batch.iter().enumerate() {
+            let started = first_read.take();
+            reads
+                .push(async move { (index, self.await_block_read(slot, deadline, started).await) });
+        }
+        let mut ready = BTreeMap::new();
+        let mut prefix = Vec::with_capacity(batch.len());
+        let mut first_missing = batch.len();
+        let mut until = deadline;
+        while prefix.len() < first_missing {
+            let Ok(Some((index, result))) = tokio::time::timeout_at(until, reads.next()).await
+            else {
+                break;
+            };
+            match result {
+                Ok(Some(block)) => {
+                    ready.insert(index, block);
+                }
+                Ok(None) => first_missing = first_missing.min(index),
+                Err(error) if index > 0 && can_shorten_transaction_read(&error) => {
+                    first_missing = first_missing.min(index);
+                }
+                Err(error) => return Err(error),
+            }
+            let first_arrived = prefix.is_empty() && ready.contains_key(&0);
+            while prefix.len() < first_missing {
+                let Some(block) = ready.remove(&prefix.len()) else {
+                    break;
+                };
+                prefix.push(block);
+            }
+            if first_arrived {
+                let now = tokio::time::Instant::now();
+                until = (now + (now - started).max(minimum_tail_wait)).min(deadline);
+            }
+        }
+        Ok(prefix)
+    }
+
+    async fn await_block_read(
+        &self,
+        slot: u64,
+        deadline: tokio::time::Instant,
+        started: Option<BlockRead<'_>>,
+    ) -> Result<Option<BlockEvidence>> {
+        if let Some(started) = started {
+            return tokio::time::timeout_at(deadline, started)
+                .await
+                .unwrap_or(Ok(None));
+        }
+        self.block_evidence_before(slot, deadline).await
+    }
+
+    async fn hinted_block(
+        &self,
+        slot: u64,
+        hash: &str,
+        edge: &HistoryEdge,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<BlockEvidence>> {
+        let result = self.block_evidence_before(slot, deadline).await?;
+        if result.as_ref().is_some_and(|read| {
+            read.block.hash != hash
+                || read.block.parent_slot != edge.predecessor.0
+                || read.block.parent_hash != edge.predecessor.1
+        }) {
+            return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+        }
+        Ok(result)
     }
 
     async fn head_receipts(&self, c: &HistoryClaim) -> Result<HeadEvidence> {
@@ -1398,31 +1545,65 @@ impl PublicSource {
     }
 
     async fn fetch(
-        self,
+        mut self,
         c: &HistoryClaim,
         deadline: tokio::time::Instant,
         heads: Option<&BatchHeads<'_>>,
-    ) -> Result<HistoryPage> {
+    ) -> Result<ReadHistoryPage> {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
-        let ((mut opening, head_parent), initial_listing) = {
+        self.proof_reserve = (initial_budget / 8).min(MAX_PAGE_PROOF_RESERVE_BYTES);
+        let hint = c.first_block_hint.as_ref().and_then(|edge| {
+            edge.successor
+                .as_ref()
+                .map(|(slot, hash)| (edge, *slot, hash.as_str()))
+        });
+        let mut first_read: Option<BlockRead<'_>> = hint.map(|(edge, slot, hash)| {
+            Box::pin(self.hinted_block(slot, hash, edge, deadline)) as BlockRead<'_>
+        });
+        let mut open = std::pin::pin!(async {
             let mut head = std::pin::pin!(self.check_head(c, heads, HeadReadPhase::Opening));
             let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
             // Hold the listing until the pinned head has passed verification.
-            tokio::select! {
+            Ok::<_, xone_domain::Error>(tokio::select! {
                 result = &mut head => (result?, listing.await?),
                 result = &mut listing => (head.await?, result?),
+            })
+        });
+        let ((mut opening, head_parent), initial_listing) = if let Some(read) = first_read.as_mut()
+        {
+            tokio::select! {
+                biased;
+                metadata = &mut open => metadata,
+                result = read => {
+                    first_read = Some(Box::pin(std::future::ready(result)));
+                    open.await
+                }
             }
-        };
+        } else {
+            open.await
+        }?;
         let slots = self.enumerated_slots(c.from, c.to, &initial_listing)?;
+        if let Some((_, expected, _)) = hint {
+            match slots.first() {
+                Some(slot) if *slot == expected => {}
+                None => return Err(err("HISTORY_COVERAGE_UNKNOWN")),
+                Some(_) => return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT")),
+            }
+        }
         // A shortened page needs a range proof and then a second head check.
         // Use two metadata rounds at the observed opening pace as an estimate.
         let metadata_reserve = start
             .elapsed()
             .saturating_mul(2)
             .max(deadline.duration_since(start) / 10);
-        let metadata_bytes =
-            (initial_budget - self.remaining.load(Ordering::Relaxed)).saturating_mul(2);
+        let metadata_bytes = opening
+            .iter()
+            .chain([&initial_listing])
+            .map(|receipt| receipt.response.len())
+            .sum::<usize>()
+            .saturating_mul(2);
+        let minimum_tail_wait = deadline.duration_since(start) / 4;
         let mut produced = Vec::with_capacity(slots.len());
         let mut block_evidence = Vec::with_capacity(2 * slots.len());
         let mut retained_body_bytes = opening
@@ -1434,7 +1615,9 @@ impl PublicSource {
         let mut full_successor = None;
         let mut pending_successor = None;
         let mut wave_limit = 2;
-        // Read up to two slots together and retain RPC evidence in slot order.
+        let mut deferred_slot = None;
+        // Start with two slots to measure the response size. A wider wave can
+        // queue the next slot's RPCs as soon as any request releases a permit.
         'waves: while produced.len() < slots.len() {
             let tail = &slots[produced.len()..];
             let batch = &tail[..wave_limit.min(tail.len())];
@@ -1447,66 +1630,59 @@ impl PublicSource {
             } else {
                 deadline
             };
-            let first = self.block_evidence_before(batch[0], block_deadline);
-            let reads = if slots.len() == 1 {
-                // The exact listing has fixed the boundary of any successful
-                // page. Prove it during the block read, then recheck the head.
-                let (block, successor) =
-                    tokio::try_join!(first, self.successor_receipts(c, c.to, head_parent, None),)?;
-                full_successor = Some(Ok(successor));
-                Ok((block, None))
-            } else {
-                let mut reads = std::pin::pin!(async {
-                    tokio::try_join!(first, async {
-                        match batch.get(1) {
-                            Some(&slot) => {
-                                let read = self.block_evidence_before(slot, block_deadline).await;
-                                // Let the earlier slot finish even if the later
-                                // slot has already failed at the source.
-                                match read {
-                                    Err(error) if source_read_unavailable(&error) => Ok(None),
-                                    _ => read,
-                                }
-                            }
-                            None => Ok(None),
-                        }
-                    })
-                });
-                if batch.len() == tail.len() && head_parent > c.to {
-                    let successor = pending_successor.insert(Box::pin(self.successor_receipts(
-                        c,
-                        c.to,
-                        head_parent,
-                        None,
-                    )));
-                    tokio::select! {
-                        biased;
-                        // Start the block reads first. The successor can use
-                        // a permit as soon as one response finishes.
-                        result = &mut reads => result,
-                        proof = successor => {
-                            full_successor = Some(proof);
-                            reads.await
-                        }
-                    }
+            let reads =
+                if slots.len() == 1 {
+                    // The exact listing has fixed the boundary of any successful
+                    // page. Prove it during the block read, then recheck the head.
+                    let (block, successor) = tokio::try_join!(
+                        self.await_block_read(batch[0], block_deadline, first_read.take()),
+                        self.successor_receipts(c, c.to, head_parent, None),
+                    )?;
+                    full_successor = Some(Ok(successor));
+                    Ok(block.into_iter().collect())
                 } else {
-                    reads.await
-                }
-            };
-            let (first, second) = match reads {
+                    let mut reads = std::pin::pin!(self.block_wave_before(
+                        batch,
+                        block_deadline,
+                        minimum_tail_wait,
+                        first_read.take(),
+                    ));
+                    if batch.len() == tail.len() && head_parent > c.to {
+                        let successor = pending_successor.insert(Box::pin(
+                            self.successor_receipts(c, c.to, head_parent, None),
+                        ));
+                        tokio::select! {
+                            biased;
+                            // Start the block reads first. The successor can use
+                            // a permit as soon as one response finishes.
+                            result = &mut reads => result,
+                            proof = successor => {
+                                full_successor = Some(proof);
+                                reads.await
+                            }
+                        }
+                    } else {
+                        reads.await
+                    }
+                };
+            let wave = match reads {
                 Ok(receipts) => receipts,
-                Err(error) if !produced.is_empty() && source_read_unavailable(&error) => break,
+                Err(error) if !produced.is_empty() && can_shorten_transaction_read(&error) => {
+                    deferred_slot = Some(batch[0]);
+                    break;
+                }
                 Err(error) => return Err(error),
             };
-            let Some(first) = first else {
+            if wave.is_empty() {
                 if produced.is_empty() {
                     return Err(err("HISTORY_SOURCE_DEADLINE"));
                 }
+                deferred_slot = Some(batch[0]);
                 break;
-            };
+            }
             longest_wave = longest_wave.max(wave_started.elapsed());
-            let incomplete_wave = batch.len() > 1 && second.is_none();
-            for BlockEvidence { block, receipts } in std::iter::once(first).chain(second) {
+            deferred_slot = batch.get(wave.len()).copied();
+            for BlockEvidence { block, receipts } in wave {
                 retained_body_bytes += receipts
                     .iter()
                     .map(RpcReceipt::encoded_body_len)
@@ -1530,9 +1706,14 @@ impl PublicSource {
             let remaining = self.remaining.load(Ordering::Relaxed);
             let page_left =
                 (self.limits.max_batch_bytes / 4 * 3).saturating_sub(initial_budget - remaining);
-            let available = remaining.min(page_left).saturating_sub(metadata_bytes);
-            wave_limit = available.checked_div(largest_block).unwrap_or(2).min(2);
-            if incomplete_wave
+            let available = remaining
+                .saturating_sub(self.proof_reserve)
+                .min(page_left.saturating_sub(metadata_bytes));
+            wave_limit = available
+                .checked_div(largest_block)
+                .unwrap_or(HISTORY_PAGE_RPC_CONCURRENCY)
+                .min(HISTORY_PAGE_RPC_CONCURRENCY);
+            if deferred_slot.is_some()
                 || wave_limit == 0
                 || longest_wave + metadata_reserve
                     >= deadline.saturating_duration_since(tokio::time::Instant::now())
@@ -1628,7 +1809,10 @@ impl PublicSource {
             page.raw.extend(block_evidence);
             page.raw.extend(successor);
             page.raw.extend(closing.into_iter().rev());
-            return Ok(page);
+            return Ok(ReadHistoryPage {
+                page,
+                deferred_slot,
+            });
         }
     }
 }
@@ -1647,7 +1831,7 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
         );
         axum::serve(listener, app).await.unwrap();
     });
-    let source = PublicSource {
+    let mut source = PublicSource {
         http: reqwest::Client::new(),
         source: HistorySource {
             url,
@@ -1660,17 +1844,21 @@ async fn parallel_block_receipts_share_the_decoded_response_budget() {
             ..HistoryLimits::default()
         },
         remaining: Arc::new(AtomicUsize::new(1024)),
+        proof_reserve: 0,
         rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
     };
     let [full, signatures] = source.block_receipts(123).await.unwrap();
     assert_eq!(full.response, signatures.response);
     assert!(full.response.len() + signatures.response.len() > 640);
+    source.proof_reserve = 256;
     source.remaining.store(640, Ordering::Relaxed);
     let budget_error = tokio::time::timeout(Duration::from_secs(2), source.block_receipts(123))
         .await
         .unwrap()
         .unwrap_err();
     assert_eq!(budget_error.0, "HISTORY_RESPONSE_BUDGET");
+    assert_eq!(source.remaining.load(Ordering::Relaxed), 256);
+    assert!(source.charge(128).is_ok());
     server.abort();
 }
 
@@ -1929,7 +2117,7 @@ pub struct HistoryRuntime {
 }
 
 enum HistoryRead {
-    Page(Box<HistoryPage>),
+    Page(Box<ReadHistoryPage>),
     RetentionFloor(u64),
 }
 
@@ -2161,16 +2349,22 @@ impl HistoryRuntime {
         &'a self,
         key: &str,
         preferred: Option<&str>,
+        deferred: Option<&str>,
     ) -> impl Iterator<Item = &'a HistorySource> + 'a {
         let sources = &self.sources[key];
-        let preferred = preferred.and_then(|fingerprint| {
+        let index = |fingerprint: &str| {
             sources
                 .iter()
                 .position(|source| source.fingerprint == fingerprint)
-        });
+        };
+        let deferred = deferred.and_then(index);
+        let preferred = preferred.and_then(index).filter(|i| Some(*i) != deferred);
         preferred
             .into_iter()
-            .chain((0..sources.len()).filter(move |i| Some(*i) != preferred))
+            .chain(
+                (0..sources.len()).filter(move |i| Some(*i) != preferred && Some(*i) != deferred),
+            )
+            .chain(deferred)
             .map(|i| &sources[i])
     }
 
@@ -2178,6 +2372,7 @@ impl HistoryRuntime {
         &self,
         key: &str,
         preferred: Option<&str>,
+        deferred: Option<&str>,
         deadline: tokio::time::Instant,
         remaining: &Arc<AtomicUsize>,
         read: impl Fn(PublicSource, tokio::time::Instant) -> Read,
@@ -2185,7 +2380,9 @@ impl HistoryRuntime {
     where
         Read: Future<Output = Result<T>> + Send,
     {
-        let mut untried = self.source_order(key, preferred).collect::<Vec<_>>();
+        let mut untried = self
+            .source_order(key, preferred, deferred)
+            .collect::<Vec<_>>();
         let mut last = err(if untried.is_empty() {
             "HISTORY_SOURCE_UNREACHABLE"
         } else {
@@ -2212,6 +2409,7 @@ impl HistoryRuntime {
                 source: source.clone(),
                 limits: self.limits.clone(),
                 remaining: remaining.clone(),
+                proof_reserve: 0,
                 rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
             };
             match tokio::time::timeout_at(end, read(reader, end)).await {
@@ -2244,10 +2442,16 @@ impl HistoryRuntime {
         heads: Option<&BatchHeads<'_>>,
     ) -> Result<HistoryRead> {
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
+        let deferred = claim.deferred_rpc_source_fingerprint.as_deref();
         match self
-            .try_sources(key, preferred, deadline, &remaining, |source, end| {
-                source.fetch(claim, end, heads)
-            })
+            .try_sources(
+                key,
+                preferred,
+                deferred,
+                deadline,
+                &remaining,
+                |source, end| source.fetch(claim, end, heads),
+            )
             .await
         {
             Ok(page) => Ok(HistoryRead::Page(Box::new(page))),
@@ -2257,9 +2461,14 @@ impl HistoryRuntime {
                     "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN"
                 ) && tokio::time::Instant::now() < deadline =>
             {
-                self.try_sources(key, preferred, deadline, &remaining, |source, _| {
-                    source.retention_floor(claim)
-                })
+                self.try_sources(
+                    key,
+                    preferred,
+                    deferred,
+                    deadline,
+                    &remaining,
+                    |source, _| source.retention_floor(claim),
+                )
                 .await
                 .map(HistoryRead::RetentionFloor)
                 .map_err(|_| cause)
@@ -2416,53 +2625,60 @@ impl HistoryRuntime {
         }
         let anchors = &anchors;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
-        self.try_sources(key, None, deadline, &remaining, |source, _| async move {
-            if source.call("getGenesisHash", json!([])).await?.as_str()
-                != Some(&target.dataset.genesis_hash)
-            {
-                return Err(err("HISTORY_GENESIS_MISMATCH"));
-            }
-            if source
-                .call("getSlot", json!([{"commitment":"finalized"}]))
-                .await?
-                .as_u64()
-                .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
-                < target.head.slot
-            {
-                return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
-            }
-            let mut checks = Vec::with_capacity(anchors.len());
-            for (&slot, expected) in anchors {
-                let source = &source;
-                checks.push(async move {
-                    let receipt = source.header_receipt(slot).await?;
-                    let (observed, parent, previous) =
-                        header(slot, &value(&receipt)?, xone_observability::now_ms())?;
-                    if expected.iter().any(|(block, parent_slot, parent_hash)| {
-                        observed != *block
-                            || previous != *parent_hash
-                            || parent_slot.is_some_and(|slot| slot != parent)
-                    }) {
-                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                    }
-                    Ok(())
-                });
-            }
-            let reads = stream::iter(checks).buffer_unordered(RESTORE_PARALLEL_READS);
-            tokio::pin!(reads);
-            let mut unavailable = None;
-            while let Some(result) = reads.next().await {
-                if let Err(error) = result {
-                    // A conflicting reply must reject the import even if a
-                    // sibling request has already reported unavailability.
-                    if !source_read_unavailable(&error) {
-                        return Err(error);
-                    }
-                    unavailable.get_or_insert(error);
+        self.try_sources(
+            key,
+            None,
+            None,
+            deadline,
+            &remaining,
+            |source, _| async move {
+                if source.call("getGenesisHash", json!([])).await?.as_str()
+                    != Some(&target.dataset.genesis_hash)
+                {
+                    return Err(err("HISTORY_GENESIS_MISMATCH"));
                 }
-            }
-            unavailable.map_or(Ok(()), Err)
-        })
+                if source
+                    .call("getSlot", json!([{"commitment":"finalized"}]))
+                    .await?
+                    .as_u64()
+                    .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
+                    < target.head.slot
+                {
+                    return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
+                }
+                let mut checks = Vec::with_capacity(anchors.len());
+                for (&slot, expected) in anchors {
+                    let source = &source;
+                    checks.push(async move {
+                        let receipt = source.header_receipt(slot).await?;
+                        let (observed, parent, previous) =
+                            header(slot, &value(&receipt)?, xone_observability::now_ms())?;
+                        if expected.iter().any(|(block, parent_slot, parent_hash)| {
+                            observed != *block
+                                || previous != *parent_hash
+                                || parent_slot.is_some_and(|slot| slot != parent)
+                        }) {
+                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                        }
+                        Ok(())
+                    });
+                }
+                let reads = stream::iter(checks).buffer_unordered(RESTORE_PARALLEL_READS);
+                tokio::pin!(reads);
+                let mut unavailable = None;
+                while let Some(result) = reads.next().await {
+                    if let Err(error) = result {
+                        // A conflicting reply must reject the import even if a
+                        // sibling request has already reported unavailability.
+                        if !source_read_unavailable(&error) {
+                            return Err(error);
+                        }
+                        unavailable.get_or_insert(error);
+                    }
+                }
+                unavailable.map_or(Ok(()), Err)
+            },
+        )
         .await?;
         pages.sort_unstable_by_key(|p| p.receipt.manifest.from);
         Ok(pages)
@@ -2674,13 +2890,12 @@ impl HistoryRuntime {
             return Ok(false);
         };
         let now = tokio::time::Instant::now();
-        let mut sources = self
-            .source_order(key, first.last_rpc_source_fingerprint.as_deref())
+        let sources = self
+            .source_order(key, first.last_rpc_source_fingerprint.as_deref(), None)
             .filter(|source| !source.cooling(now))
             .map(|source| source.fingerprint.as_str())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .cycle();
+            .collect::<Vec<_>>();
+        let mut unassigned = sources.clone();
         let stop = &*stop;
         let changes = &*changes;
         // Single-page turns leave their page for the next turn, where its
@@ -2690,7 +2905,18 @@ impl HistoryRuntime {
             .then(|| BatchHeads::new(&self.workers[key].shared_closing_head_reads));
         let heads = heads.as_ref();
         let reads = claims.into_iter().map(|claim| {
-            let preferred = sources.next();
+            if unassigned.is_empty() {
+                unassigned.clone_from(&sources);
+            }
+            let preferred = if unassigned.is_empty() {
+                None
+            } else {
+                let deferred = claim.deferred_rpc_source_fingerprint.as_deref();
+                let index = unassigned
+                    .iter()
+                    .position(|source| Some(*source) != deferred);
+                Some(unassigned.remove(index.unwrap_or(0)))
+            };
             async move {
                 let outcome = self
                     .fetch_claim(
@@ -2777,7 +3003,7 @@ impl HistoryRuntime {
         fetched: FetchedHistory,
         meter: Option<&HistoryTurnWork>,
     ) -> Result<PreparedHistoryRead> {
-        let page = match fetched.read {
+        let read = match fetched.read {
             HistoryRead::RetentionFloor(floor) => {
                 return Ok(PreparedHistoryRead::RetentionFloor(floor))
             }
@@ -2788,12 +3014,17 @@ impl HistoryRuntime {
         let source_has_headroom = fetched.source_has_headroom;
         let (prepared, work) = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
+            let ReadHistoryPage {
+                page,
+                deferred_slot,
+            } = *read;
             let prepared = owner.prepare_page(
                 &claim,
-                *page,
+                page,
                 xone_observability::now_ms(),
                 HistoryPageOrigin::Rpc {
                     source_has_headroom,
+                    deferred_slot,
                 },
             );
             (prepared, started.elapsed())

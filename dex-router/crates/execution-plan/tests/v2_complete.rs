@@ -26,6 +26,7 @@ fn fixture(c: &Value) -> (Plan, Vec<Pool>, ExecutorIdentity) {
     let route = AllocatedRoute {
         path: PathQuote {
             edges: vec![Edge {
+                orca_two_hop: false,
                 pool_id: pool.pool_id.clone(),
                 protocol: pool.protocol.clone(),
                 zero_for_one: c["token_in"] == pool.token0,
