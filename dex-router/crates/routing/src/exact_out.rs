@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V6";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V7";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -897,7 +897,6 @@ fn search_candidates_inner(
     let chain = Some(graph.chain_key.as_str());
     let probe_path = |edges: &[Edge], amount: &Amount| {
         replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
-            .ok()
             .map(|(quote, _)| quote)
     };
     let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()])]);
@@ -987,7 +986,11 @@ fn search_candidates_inner(
                     expansions += 1;
                 }
                 evaluations += 1;
-                let full = probe_path(&next_edges, output);
+                let full = match probe_path(&next_edges, output) {
+                    Ok(quote) => Some(quote),
+                    Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => continue,
+                    Err(_) => None,
+                };
                 let stop_after_full = from == sell && cutoff_reached(full.as_ref());
                 let mut proposed = full.clone();
                 if !stop_after_full {
@@ -1013,24 +1016,27 @@ fn search_candidates_inner(
                             break;
                         }
                         evaluations += 1;
-                        if let Some(partial) = probe_path(&next_edges, target) {
-                            if from == sell
-                                && refinement
-                                    .is_some_and(|(_, max_input)| &partial.amount_in > max_input)
-                            {
-                                // A valid quote can still exceed the order's funding cap.
-                                // Keep looking for a smaller executable allocation.
-                                continue;
-                            }
-                            if !full_is_usable
-                                || proposed.as_ref().is_none_or(|best| {
-                                    compare_input_rates(&partial, best).is_lt()
-                                })
-                            {
-                                proposed = Some(partial);
-                            }
-                            break;
+                        let partial = match probe_path(&next_edges, target) {
+                            Ok(quote) => quote,
+                            Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => break,
+                            Err(_) => continue,
+                        };
+                        if from == sell
+                            && refinement
+                                .is_some_and(|(_, max_input)| &partial.amount_in > max_input)
+                        {
+                            // A valid quote can still exceed the order's funding cap.
+                            // Keep looking for a smaller executable allocation.
+                            continue;
                         }
+                        if !full_is_usable
+                            || proposed.as_ref().is_none_or(|best| {
+                                compare_input_rates(&partial, best).is_lt()
+                            })
+                        {
+                            proposed = Some(partial);
+                        }
+                        break;
                     }
                 }
                 if from == sell {

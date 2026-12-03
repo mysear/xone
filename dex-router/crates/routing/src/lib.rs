@@ -372,7 +372,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V2";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V3";
 
 /// Keep price ordering when the leading probes have enough aggregate volume.
 /// Otherwise retain larger probes first so truncation leaves the allocator
@@ -1213,7 +1213,6 @@ fn search_candidates_inner(
                                     "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED",
                                     "ORCA_ADAPTIVE_PARTIAL_FILL_UNSUPPORTED",
                                     "ORCA_TWO_HOP_PARTIAL_FILL",
-                                    "TRAVERSAL_BUDGET_EXHAUSTED",
                                     "INSUFFICIENT_OUTPUT",
                                 ]
                                 .contains(&e.0.as_str())
@@ -1277,18 +1276,21 @@ fn search_candidates_inner(
                             break;
                         }
                         prefix_evaluations += 1;
-                        if let Ok(output) = probe_path(&prefix.edges, amount, prefix_funds) {
-                            if amount == input {
-                                full_order_output = Some(output.clone());
-                            }
-                            if rate.as_ref().is_none_or(|(out, input)| {
-                                compare_output_rates((&output, amount), (out, input)).is_lt()
-                            }) {
-                                rate = Some((output, amount));
-                            }
-                            if *amount != *input {
-                                break;
-                            }
+                        let output = match probe_path(&prefix.edges, amount, prefix_funds) {
+                            Ok(output) => output,
+                            Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => break,
+                            Err(_) => continue,
+                        };
+                        if amount == input {
+                            full_order_output = Some(output.clone());
+                        }
+                        if rate.as_ref().is_none_or(|(out, input)| {
+                            compare_output_rates((&output, amount), (out, input)).is_lt()
+                        }) {
+                            rate = Some((output, amount));
+                        }
+                        if *amount != *input {
+                            break;
                         }
                     }
                     scored.push((prefix, rate, full_order_output));
