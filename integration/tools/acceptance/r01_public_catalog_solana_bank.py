@@ -601,6 +601,15 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                             and amount.isascii() and amount.isdecimal()
                             for amount in [*amounts, total]), label)
                 require(sum(map(int, amounts)) == int(total), label)
+            if not exact_in:
+                targets = [route.get('target_output', route['amount_out']) for route in routes]
+                target = estimate.get('buyAmount')
+                require(all(isinstance(amount, str) and 0 < len(amount) <= 78
+                            and amount.isascii() and amount.isdecimal()
+                            for amount in [*targets, target]), label)
+                require(sum(map(int, targets)) == int(target)
+                        and all(0 < int(target) <= int(route['amount_out'])
+                                for target, route in zip(targets, routes)), label)
         quality = estimate.get('quality')
         if not isinstance(quality, dict):
             continue
