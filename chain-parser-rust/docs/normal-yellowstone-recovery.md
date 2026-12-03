@@ -667,8 +667,10 @@ is an independently configured finalized HTTP RPC.
 Supply `--live-router /path/to/dex-router` to also require the normal Router
 to serve the supplied ExactIn and ExactOut requests at two increasing Parser
 published Bank references before ending capture. The live observations are
-saved in `live-router-quotes.json`. The sealed Bank still goes through the
-independent RPC witness and archived transaction replay.
+saved in `live-router-quotes.json`. The archive auditor selects an observed
+Bank by exact slot and hash. After the independent RPC witness, the replay
+compares wallet-free live and historical amounts using the live Router's
+configuration, then checks the archived transaction on that same Bank.
 
 ```sh
 python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \
