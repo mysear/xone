@@ -279,11 +279,25 @@ pub struct Metrics {
     pub simulation_busy: AtomicU64,
 }
 type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Cursor)>>>;
+
+#[derive(Default)]
+struct ChainSync {
+    lock: AsyncMutex<()>,
+    applying_barrier: AtomicBool,
+}
+
+struct JournalBatchFence<'a>(&'a AtomicBool);
+
+impl Drop for JournalBatchFence<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 #[derive(Clone)]
 pub struct Api {
     constructed_at: Instant,
     readers: Arc<Mutex<BTreeMap<String, Reader>>>,
-    sync_locks: Arc<BTreeMap<String, AsyncMutex<()>>>,
+    chain_sync: Arc<BTreeMap<String, ChainSync>>,
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
     pub replica: Arc<Replica>,
@@ -334,11 +348,11 @@ impl Api {
             .map(|c| (c.key.clone(), c.owner_service.clone(), c.assignment_version))
             .collect();
         let concurrency = config.config.api.quote_concurrency;
-        let sync_locks = config
+        let chain_sync = config
             .config
             .chains
             .iter()
-            .map(|chain| (chain.key.clone(), AsyncMutex::new(())))
+            .map(|chain| (chain.key.clone(), ChainSync::default()))
             .collect();
         let flights = config
             .config
@@ -363,7 +377,7 @@ impl Api {
         Ok(Self {
             constructed_at: Instant::now(),
             readers: Arc::new(Mutex::new(BTreeMap::new())),
-            sync_locks: Arc::new(sync_locks),
+            chain_sync: Arc::new(chain_sync),
             applied_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             config: Arc::new(config),
             replica: Arc::new(Replica::new(owners)),
@@ -468,6 +482,14 @@ impl Api {
         let age = now.saturating_sub(timestamp);
         if age > self.config.config.routing.max_state_age_ms {
             return Err(err("STATE_TOO_OLD"));
+        }
+        if self.chain_sync.get(&v.reference.block.chain_key).is_some_and(|state| {
+            state.applying_barrier.load(Ordering::Acquire)
+        }) {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        if !v.is_valid() {
+            return Err(err("SNAPSHOT_REORGED"));
         }
         self.observe_qualified_view(v);
         Ok(())
@@ -1166,10 +1188,10 @@ impl Api {
             .await;
     }
     async fn sync_chain(&self, chain: &str) {
-        let Some(lock) = self.sync_locks.get(chain) else {
+        let Some(state) = self.chain_sync.get(chain) else {
             return;
         };
-        let Ok(_sync) = lock.try_lock() else {
+        let Ok(_sync) = state.lock.try_lock() else {
             return;
         };
         if self.config.config.journal.transport == "kafka" {
@@ -1178,6 +1200,18 @@ impl Api {
             self.sync_http(chain).await;
         }
         self.observe_ready_view(chain);
+    }
+    fn fence_journal_batch<'a, 'b>(
+        &'a self,
+        chain: &str,
+        mut kinds: impl Iterator<Item = &'b str>,
+    ) -> Option<JournalBatchFence<'a>> {
+        let state = self.chain_sync.get(chain)?;
+        if !kinds.any(|kind| matches!(kind, "REORG_BEGIN" | "ONLINE_SCOPE_REVOKED")) {
+            return None;
+        }
+        state.applying_barrier.store(true, Ordering::Release);
+        Some(JournalBatchFence(&state.applying_barrier))
     }
     async fn sync_http(&self, chain: &str) {
         for source in &self.config.config.journal.source_urls {
@@ -1225,6 +1259,8 @@ impl Api {
         let mut restored = false;
         match poll {
             Ok(Ok(Some((reader, units)))) => {
+                let _fence =
+                    self.fence_journal_batch(chain, units.iter().map(|(unit, _)| unit.kind.as_str()));
                 let mut ok = true;
                 for (u, cursor) in units {
                     let reference = u.snapshot.reference.clone();
@@ -1537,6 +1573,8 @@ impl Api {
                     .await?,
                 )
                 .map_err(|_| err("JOURNAL_SCHEMA"))?;
+                let _fence =
+                    self.fence_journal_batch(chain, records.iter().map(|record| record.kind.as_str()));
                 let target = snapshot.reference.journal_seq;
                 let mut checkpoint = Some(snapshot);
                 for record in records {
