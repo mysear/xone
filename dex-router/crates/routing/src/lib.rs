@@ -310,6 +310,7 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    pub pool_limit_hit: bool,
     pub candidates: Vec<PathQuote>,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
@@ -1241,8 +1242,10 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(SearchResult {
+        pool_limit_hit,
         candidates: found.into_iter().map(|p| p.0).collect(),
-        budget_exhausted: exhausted || pool_limit_hit
+        budget_exhausted: exhausted
+            || pool_limit_hit
             || prefix_budget_exhausted
             || dropped_labels > 0
             || refinement_deadline_hit,
