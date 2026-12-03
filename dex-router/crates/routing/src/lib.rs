@@ -871,6 +871,35 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refine_until: Option<Instant>,
 ) -> Result<SearchResult> {
+    let remaining = xone_protocol_math::work_budget::traversal_usage()
+        .map_or(u64::MAX, |usage| usage.limit.saturating_sub(usage.consumed));
+    let (result, usage) =
+        xone_protocol_math::work_budget::with_traversal_phase(remaining / 2, || {
+            search_candidates_inner(
+                graph,
+                pools,
+                (sell, buy),
+                input,
+                budget,
+                execution,
+                refine_until,
+            )
+        });
+    result.map(|mut result| {
+        result.budget_exhausted |= usage.is_some_and(|usage| usage.exhausted);
+        result
+    })
+}
+
+fn search_candidates_inner(
+    graph: &Graph,
+    pools: &[Pool],
+    (sell, buy): (&str, &str),
+    input: &Amount,
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refine_until: Option<Instant>,
+) -> Result<SearchResult> {
     let funds = execution.funds;
     if graph.chain_key.starts_with("solana:") && input.0.bits() > 64 {
         return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));

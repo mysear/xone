@@ -2499,6 +2499,7 @@ async fn quote_options(
             "maxExpansions": config.routing.max_expansions,
             "maxTouchedTicks": config.routing.max_touched_ticks,
             "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
+            "candidateTraversalPolicy": "HALF_REMAINING_STEPS_V1",
             "splitParts": config.routing.split_parts,
             "quoteTimeoutMs": config.api.quote_timeout_ms,
             "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
