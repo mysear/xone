@@ -64,6 +64,43 @@ pub fn traversal_usage() -> Option<TraversalUsage> {
     ACTIVE.with(Cell::get)
 }
 
+struct RestoreCeiling(TraversalUsage);
+
+impl Drop for RestoreCeiling {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| {
+            let current = active.get().expect("active traversal phase");
+            active.set(Some(TraversalUsage {
+                limit: self.0.limit,
+                consumed: current.consumed,
+                exhausted: self.0.exhausted || (current.exhausted && current.limit == self.0.limit),
+            }));
+        });
+    }
+}
+
+/// Limit additional work in a phase while retaining all consumed work in
+/// the enclosing request. Restores the enclosing ceiling even on unwind.
+pub fn with_traversal_phase<T>(
+    additional_steps: u64,
+    calculate: impl FnOnce() -> T,
+) -> (T, Option<TraversalUsage>) {
+    ACTIVE.with(|active| {
+        let Some(previous) = active.get() else {
+            return (calculate(), None);
+        };
+        let _restore = RestoreCeiling(previous);
+        active.set(Some(TraversalUsage {
+            limit: previous
+                .limit
+                .min(previous.consumed.saturating_add(additional_steps)),
+            ..previous
+        }));
+        let result = calculate();
+        (result, active.get())
+    })
+}
+
 pub fn check_traversal_budget() -> Result<()> {
     if traversal_usage().is_some_and(|usage| usage.exhausted) {
         return Err(err("TRAVERSAL_BUDGET_EXHAUSTED"));
