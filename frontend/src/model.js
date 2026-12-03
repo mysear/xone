@@ -10,10 +10,11 @@ export function boundedInteger(value, min, max, label) {
   }
   return Number(value);
 }
-export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit) {
+export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funded = false} = {}) {
   const destinations = new Map();
   for (const pool of pools) {
     if (!pool.available) continue;
+    if (funded && pool.estimateOnlyQuoteModes?.includes(kind)) continue;
     for (const direction of pool.directions || []) {
       if (!direction.quoteModes?.includes(kind)) continue;
       const targets = destinations.get(direction.sellToken) || [];

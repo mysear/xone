@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-capabilities';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=funded-quote-feedback';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -315,7 +315,17 @@ $('prepareButton').addEventListener('click',async()=>{
     $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
   } catch(e) {
     if (current()) {
-      const message=e.name==='AbortError'?'获取交易报价超时':e.message;
+      let message=e.name==='AbortError'?'获取交易报价超时':e.message;
+      if (e.message==='NO_ROUTE') {
+        const pools = chain()?.pools || [];
+        const sell = $('sellToken').value, buy = $('buyToken').value;
+        const kind = $('quoteKind').value, limit = Number(maxHopsInput.value);
+        const estimateHops = minimumQuoteHops(pools, sell, buy, kind, limit);
+        const fundedHops = minimumQuoteHops(pools, sell, buy, kind, limit, {funded: true});
+        if (estimateHops !== null && fundedHops === null) {
+          message = '当前币对在所选跳数内仅支持免地址估算。';
+        }
+      }
       if (/QUOTE_|PROGRAM_CHANGED/.test(message)) invalidateExecution(message);
       else $('preparation').textContent=message;
     }
