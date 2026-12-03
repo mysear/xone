@@ -153,6 +153,54 @@ impl<'a> SimplePaths<'a> {
         interrupted(&self.control)
     }
 
+    fn examine_edge(&mut self) -> bool {
+        if self.examined_edges == self.max_examined_edges || self.interrupted() {
+            return false;
+        }
+        self.examined_edges += 1;
+        true
+    }
+
+    fn visit_two_hops_from_target(
+        &mut self,
+        from: &str,
+        tokens: &[&str],
+        prefix: &[&Edge],
+    ) -> bool {
+        let graph = self.graph;
+        for (middle, last) in graph.incoming_edges(self.buy) {
+            if !self.examine_edge() {
+                return false;
+            }
+            if prefix.iter().any(|edge| edge.pool_id == last.pool_id) {
+                continue;
+            }
+            if middle == from {
+                self.paths
+                    .push(prefix.iter().copied().chain([last]).cloned().collect());
+            } else if middle != self.buy && !tokens.contains(&middle) {
+                for first in graph.edges_between(from, middle) {
+                    if !self.examine_edge() {
+                        return false;
+                    }
+                    if first.pool_id != last.pool_id
+                        && prefix.iter().all(|edge| edge.pool_id != first.pool_id)
+                    {
+                        self.paths.push(
+                            prefix
+                                .iter()
+                                .copied()
+                                .chain([first, last])
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn visit(
         &mut self,
         from: &'a str,
@@ -162,16 +210,24 @@ impl<'a> SimplePaths<'a> {
     ) -> bool {
         if remaining_hops == 1 {
             for edge in self.graph.edges_between(from, self.buy) {
-                if self.examined_edges == self.max_examined_edges || self.interrupted() {
+                if !self.examine_edge() {
                     return false;
                 }
-                self.examined_edges += 1;
                 if prefix.iter().all(|prior| prior.pool_id != edge.pool_id) {
                     self.paths
                         .push(prefix.iter().copied().chain([edge]).cloned().collect());
                 }
             }
             return true;
+        }
+        if remaining_hops == 2
+            && self
+                .graph
+                .adjacency
+                .get(from)
+                .is_some_and(|edges| edges.len() > self.max_examined_edges - self.examined_edges)
+        {
+            return self.visit_two_hops_from_target(from, tokens, prefix);
         }
         for edge in self
             .graph
@@ -180,10 +236,9 @@ impl<'a> SimplePaths<'a> {
             .into_iter()
             .flat_map(|edges| edges.iter())
         {
-            if self.examined_edges == self.max_examined_edges || self.interrupted() {
+            if !self.examine_edge() {
                 return false;
             }
-            self.examined_edges += 1;
             if tokens.contains(&edge.to.as_str())
                 || prefix.iter().any(|p| p.pool_id == edge.pool_id)
             {
@@ -1064,6 +1119,18 @@ mod tests {
             pools.push(pool);
         }
         assert_eq!(scan(&pools, 2, 8, deadline).unwrap().examined_edges, 4);
+        let template = pools[0].clone();
+        for n in 0..130 {
+            let mut pool = template.clone();
+            pool.pool_id = format!("dead-end-{n}");
+            pool.token0 = "a".into();
+            pool.token1 = format!("dead-end-token-{n}");
+            pools.push(pool);
+        }
+        let indexed = scan(&pools, 2, 4, deadline).unwrap();
+        assert_eq!(indexed.bound.candidate_paths, 2);
+        assert_eq!(indexed.examined_edges, 4);
+        assert!(scan(&pools, 2, 3, deadline).is_none());
     }
 
     #[test]

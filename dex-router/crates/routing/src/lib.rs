@@ -173,6 +173,15 @@ impl Graph {
         let end = incoming.partition_point(|(source, _)| source.as_str() <= from);
         incoming[start..end].iter().map(|(_, edge)| edge)
     }
+
+    /// Incoming edges ordered by source token, then pool order.
+    pub fn incoming_edges(&self, to: &str) -> impl Iterator<Item = (&str, &Edge)> {
+        self.incoming
+            .get(to)
+            .into_iter()
+            .flat_map(|edges| edges.iter())
+            .map(|(source, edge)| (source.as_str(), edge))
+    }
     /// Validate a complete bank, then copy only adjacency buckets touched by
     /// changed physical pools. None means the existing graph can be reused.
     /// Admission is recomputed for the complete bank because a dependency or a
