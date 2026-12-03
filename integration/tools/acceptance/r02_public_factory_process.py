@@ -942,6 +942,38 @@ def check_static_pool_quotes(router, token, case, snapshot, reference):
     return dict(forward=forward, reverse=reverse, exact_out=exact_out)
 
 
+def write_window_report(out, report):
+    """Index the concrete pool profiles used by the verified quote responses."""
+    coverage = set()
+
+    def visit(value, location=()):
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, (*location, str(index)))
+            return
+        if not isinstance(value, dict):
+            return
+        kind = value.get('kind')
+        snapshot = value.get('snapshotRef')
+        if kind in ('EXACT_IN', 'EXACT_OUT') and isinstance(snapshot, dict) and value.get('routes'):
+            block = snapshot['block']
+            for route in value['routes']:
+                path = route['path'] if kind == 'EXACT_IN' else route
+                for edge in path['edges']:
+                    coverage.add((block['chain_key'], block['number_or_slot'], block['hash'],
+                                  edge['pool_id'], edge['protocol'], kind, edge['zero_for_one'],
+                                  len(path['edges']), '/'.join(location)))
+            return
+        for name, item in value.items():
+            visit(item, (*location, name))
+
+    visit(report)
+    fields = ('chain', 'height', 'blockhash', 'pool_id', 'protocol', 'quote_kind',
+              'zero_for_one', 'route_hops', 'report_location')
+    report['observed_quote_coverage'] = [dict(zip(fields, row)) for row in sorted(coverage)]
+    (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+
+
 def volatile_required_input(call, pool, output, sell):
     reserves = call(pool['id'], '0x0902f1ac')
     require(isinstance(reserves, str) and len(reserves) == 194, 'VOLATILE_POOL_RESERVES')
@@ -1555,7 +1587,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
                 report['successors'].append(dict(snapshot=current, facts=batch, ready_seconds=ready_seconds,
                                                  initialized_bins=len(pool['lfj']['bins']), **current_quotes))
                 previous = current
-        (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+        write_window_report(out, report)
 
 
 def checked_reference(case, sources, reference):
@@ -1713,7 +1745,7 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
         report['sushiswap_v2_state_proof'] = True
         report['dedicated_proof_rpc'] = bool(proof_rpc)
         report['proof_rpc_block_number'] = proof_rpc_block_number
-    (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+    write_window_report(out, report)
 
 
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None,
@@ -2039,7 +2071,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 current = publish_successor(successor, current)
                 quotes = check_funded_quotes(successor, witness, current)
                 report['successors'].append(dict(snapshot=current, **quotes))
-            (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            write_window_report(out, report)
             return
         options = wait(quote_process, options_url, token, lambda state: ready_on_block(open_scope(state)))
         if case.expect_empty:
@@ -2064,7 +2096,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 report['sushiswap_v2_state_proof'] = True
                 report['dedicated_proof_rpc'] = bool(proof_rpc)
                 report['proof_rpc_block_number'] = proof_rpc_block_number
-            (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            write_window_report(out, report)
             return
         forward = quote(router, token, case, case.base_token, case.new_token, case.sell_amount, forward_amount)
         reverse = quote(router, token, case, case.new_token, case.base_token, forward['grossBuyAmount'], reverse_amount)
@@ -2162,7 +2194,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 )
             report['successors'].append(verified)
             current = next_ref
-        (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+        write_window_report(out, report)
 
 
 if __name__ == '__main__':
