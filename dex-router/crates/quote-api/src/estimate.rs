@@ -272,6 +272,11 @@ fn calculate_inner(
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "optimalityClaim": "HEURISTIC_WITHIN_SCOPE",
+                    "candidateScope": view.pools.iter()
+                        .filter(|pool| !view.graph.excluded_pools.contains_key(&pool.pool_id))
+                        .map(|pool| &pool.pool_id)
+                        .collect::<Vec<_>>(),
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -392,6 +397,11 @@ fn calculate_inner(
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
+                    "optimalityClaim": "HEURISTIC_WITHIN_SCOPE",
+                    "candidateScope": view.pools.iter()
+                        .filter(|pool| !candidates.excluded_pools.contains_key(&pool.pool_id))
+                        .map(|pool| &pool.pool_id)
+                        .collect::<Vec<_>>(),
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
