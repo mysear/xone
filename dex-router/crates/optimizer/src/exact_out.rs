@@ -342,7 +342,11 @@ impl Solver<'_, '_, '_> {
 
     /// For a given subset and cumulative target, only the smallest input
     /// can improve a completion when the independent paths settle exactly.
-    fn independent_grid(&mut self, splits: usize) -> Result<bool> {
+    fn independent_grid(
+        &mut self,
+        splits: usize,
+        completed: &mut BTreeSet<Vec<(usize, usize)>>,
+    ) -> Result<bool> {
         #[derive(Clone)]
         struct Cell {
             input: BigUint,
@@ -470,6 +474,7 @@ impl Solver<'_, '_, '_> {
                 .input;
             let mut end = parts;
             let mut proposals = Vec::new();
+            let mut plan = Vec::new();
             while let Some((previous, used, path)) = cells[mask * width + end]
                 .as_ref()
                 .and_then(|cell| cell.previous)
@@ -478,10 +483,12 @@ impl Solver<'_, '_, '_> {
                     edges: self.paths[path].edges.clone(),
                     amount_out: Amount::checked(&boundaries[end] - &boundaries[used])?,
                 });
+                plan.push((path, end));
                 mask = previous;
                 end = used;
             }
             proposals.reverse();
+            plan.reverse();
             self.evaluations += 1;
             let allocation = evaluate_allocation_context(
                 self.pools,
@@ -495,6 +502,7 @@ impl Solver<'_, '_, '_> {
                 return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
             }
             self.keep_best(allocation);
+            completed.insert(plan);
         }
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
@@ -542,9 +550,13 @@ impl Solver<'_, '_, '_> {
 
     /// Reserve some work for higher split counts when exhaustive enumeration
     /// cannot fit. Partial scores replay the exact prefix on shared pool state.
-    fn seed_large_splits(&mut self, max_splits: usize) -> Result<BTreeSet<Vec<(usize, usize)>>> {
-        let mut complete = BTreeSet::new();
+    fn seed_large_splits(
+        &mut self,
+        max_splits: usize,
+        completed: &mut BTreeSet<Vec<(usize, usize)>>,
+    ) -> Result<()> {
         let ceiling = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 3;
+        let mut scored_prefixes = BTreeMap::new();
         for splits in 3..=max_splits {
             let remaining_budget = ceiling.saturating_sub(self.evaluations);
             if remaining_budget < splits {
@@ -568,12 +580,24 @@ impl Solver<'_, '_, '_> {
                         }
                         let mut plan = prefix.clone();
                         plan.push((index, boundary));
-                        let evaluated = self.evaluate_grid_plan(&plan)?;
                         if depth + 1 == splits {
-                            complete.insert(plan);
-                        } else if let Some(allocation) = evaluated {
-                            let gross = allocation.gross_output().clone();
-                            next.push((plan, allocation.required_input, gross));
+                            if !completed.contains(&plan) {
+                                self.evaluate_grid_plan(&plan)?;
+                                completed.insert(plan);
+                            }
+                        } else {
+                            let score = match scored_prefixes.entry(plan.clone()) {
+                                Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(entry) => {
+                                    entry.insert(self.evaluate_grid_plan(&plan)?.map(|allocation| {
+                                        let gross = allocation.gross_output().clone();
+                                        (allocation.required_input, gross)
+                                    }))
+                                }
+                            };
+                            if let Some((input, gross)) = score {
+                                next.push((plan, input.clone(), gross.clone()));
+                            }
                         }
                     }
                 }
@@ -589,7 +613,7 @@ impl Solver<'_, '_, '_> {
                 beam = next.into_iter().map(|(plan, _, _)| plan).collect();
             }
         }
-        Ok(complete)
+        Ok(())
     }
 }
 /// Exhaustiveness covers provided paths, ordered allocation grid, max_splits and
@@ -870,6 +894,7 @@ fn optimize_inner<'a>(
     let mut used_independent_grid = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
+    let mut completed = BTreeSet::new();
     let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -916,20 +941,19 @@ fn optimize_inner<'a>(
         }
         if off_grid.len() == 0 && solver.supports_independent_grid() {
             used_independent_grid = true;
-            if solver.independent_grid(splits)? {
+            if solver.independent_grid(splits, &mut completed)? {
                 return Ok(());
             }
             used_independent_grid = false;
         }
-        let mut seeds = BTreeSet::new();
         if splits >= 3 && count > limits.max_evaluations {
-            seeds = solver.seed_large_splits(splits)?;
+            solver.seed_large_splits(splits, &mut completed)?;
         }
         for depth in 2..=splits {
             if solver.exhausted {
                 break;
             }
-            solver.enumerate(&mut Vec::new(), 0, depth, &seeds)?;
+            solver.enumerate(&mut Vec::new(), 0, depth, &completed)?;
         }
         if off_grid.len() != 0 && !solver.exhausted {
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
