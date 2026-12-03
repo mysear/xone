@@ -158,6 +158,7 @@ pub(super) fn capacity_seeds<'a>(
     target: &'a Amount,
     max_splits: usize,
     input_limit: Option<&'a Amount>,
+    allow_shrunk_final: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
     let attempts = std::iter::once(None).chain((0..4).map(Some));
@@ -166,6 +167,7 @@ pub(super) fn capacity_seeds<'a>(
             target,
             max_splits,
             input_limit,
+            allow_shrunk_final,
             probes.clone().enumerate().filter_map(|(rank, probe)| {
                 (skip != Some(rank)).then_some(probe)
             }),
@@ -177,6 +179,7 @@ fn greedy_capacity_seed<'a>(
     target: &Amount,
     max_splits: usize,
     input_limit: Option<&Amount>,
+    allow_shrunk_final: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
 ) -> Option<Vec<(usize, BigUint)>> {
     let mut used_pools = BTreeSet::new();
@@ -192,7 +195,9 @@ fn greedy_capacity_seed<'a>(
         }
         if let Some(limit) = input_limit {
             let next_input = &used_input + &input.0;
-            if next_input > limit.0 {
+            if next_input > limit.0
+                && !(allow_shrunk_final && capacity.0 > remaining && used_input < limit.0)
+            {
                 continue;
             }
             used_input = next_input;
@@ -224,7 +229,7 @@ fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
     let paths = [vec![edge("a"), edge("b")], vec![edge("a")], vec![edge("b")]];
     let half: Amount = "5".parse().unwrap();
     let target: Amount = "10".parse().unwrap();
-    let seed = capacity_seeds(&target, 2, Some(&target), paths.iter().enumerate().map(
+    let seed = capacity_seeds(&target, 2, Some(&target), false, paths.iter().enumerate().map(
         |(index, path)| (index, &half, &half, path.as_slice()),
     )).next();
     assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
@@ -1064,7 +1069,7 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
-            let seeds = capacity_seeds(input, splits, None, paths.iter().enumerate().map(|(index, path)| {
+            let seeds = capacity_seeds(input, splits, None, false, paths.iter().enumerate().map(|(index, path)| {
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
             for seed in seeds {

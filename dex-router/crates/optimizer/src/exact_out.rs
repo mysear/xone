@@ -914,8 +914,9 @@ fn optimize_inner<'a>(
             // First try a combination already inside the total input cap.
             // An oversized probe may still fill the last, smaller shard.
             // Full replay enforces the input cap on the actual shard sizes.
-            let seeds = capacity_seeds(output, splits, Some(max_input), probes())
-                .chain(capacity_seeds(output, splits, None, probes().chain(oversized_probes)));
+            let seeds = capacity_seeds(output, splits, Some(max_input), false, probes()).chain(
+                capacity_seeds(output, splits, Some(max_input), true, probes().chain(oversized_probes)),
+            );
             for seed in seeds {
                 if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
                     break;
