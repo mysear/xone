@@ -10,6 +10,7 @@ import sys
 
 from configuration import ROOT
 from quote_window_coverage import MAX_REPORT_BYTES, observed_quote_coverage, summarize
+from r02_public_factory_process import CASES
 
 
 EVM_CASES = (
@@ -46,15 +47,36 @@ def run_case(command, log_path, timeout):
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
 
 
-def execute_window(name, command, directory, report_name, timeout):
+def window_coverage(report, chain):
+    block = None
+    if chain.startswith('solana:'):
+        block = report['owner_replay']['bank_evidence']['selected']['block']
+        if block['chain_key'] != chain:
+            raise ValueError('archived Bank chain does not match the window')
+        banks = [bank for bank in report['live_router_quotes']
+                 if bank['snapshot_ref']['block'] == block]
+        if len(banks) != 1:
+            raise ValueError('expected one live quote bank matching the archived Bank')
+        report = {'live_router_quotes': report['live_router_quotes']}
+    rows = observed_quote_coverage(report)
+    if block is not None:
+        rows = [row for row in rows if
+                (row['height'], row['blockhash']) == (block['number_or_slot'], block['hash'])]
+    if not rows or any(row['chain'] != chain for row in rows):
+        raise ValueError('missing quote coverage or quote chain does not match the window')
+    return rows
+
+
+def execute_window(name, command, directory, report_name, timeout, *, chain):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
         outcome = run_case(command, log, timeout)
     except OSError as error:
-        return {'case': name, 'log': log.name, 'status': 'START_FAILED', 'error': str(error)}, []
+        return {'case': name, 'chain': chain, 'log': log.name, 'status': 'START_FAILED',
+                'error': str(error)}, []
     report_path = evidence / report_name
-    outcome.update(case=name, log=log.name)
+    outcome.update(case=name, chain=chain, log=log.name)
     if outcome['status'] != 'PASSED':
         return outcome, []
     try:
@@ -62,7 +84,7 @@ def execute_window(name, command, directory, report_name, timeout):
             data = artifact.read(MAX_REPORT_BYTES + 1)
         if len(data) > MAX_REPORT_BYTES:
             raise ValueError('report size limit')
-        rows = observed_quote_coverage(json.loads(data))
+        rows = window_coverage(json.loads(data), chain)
     except (OSError, ValueError, KeyError, TypeError) as error:
         outcome.update(status='INVALID_REPORT', report_error=str(error))
         return outcome, []
@@ -91,7 +113,8 @@ def main():
                    '--case', case, '--parser-bin', str(args.evm_parser.resolve()),
                    '--router-bin', str(args.router.resolve()), '--restart-owner',
                    '--capture-directory', str(directory / case)]
-        outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout)
+        outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
+                                       chain=CASES[case].chain)
         outcomes.append(outcome)
         observations.extend(rows)
     command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
@@ -101,7 +124,8 @@ def main():
                '--quote-requests', str(args.solana_requests.resolve()), '--live-router', str(args.router.resolve()),
                '--witness-transaction-metadata',
                '--output', str(directory / 'solana'), '--timeout', str(args.solana_capture_timeout)]
-    outcome, rows = execute_window('solana', command, directory, 'evidence.json', args.case_timeout)
+    outcome, rows = execute_window('solana', command, directory, 'evidence.json', args.case_timeout,
+                                   chain='solana:mainnet-beta')
     outcomes.append(outcome)
     observations.extend(rows)
     targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
