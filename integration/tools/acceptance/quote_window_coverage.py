@@ -72,7 +72,15 @@ def missing_directions(observations, *, minimum_hops=1):
             for kind, direction in QUOTE_DIRECTIONS if (kind, direction) not in observed]
 
 
+def protocol_family(profile):
+    return next((family for family in (*PROFILE_FAMILIES, *SOLANA_FAMILIES)
+                 if matches_profile(family, profile)), profile)
+
+
 def summarize(targets, observations):
+    cross_protocol = [row for row in observations
+                      if len({protocol_family(profile)
+                              for profile in row.get('route_protocols', ())}) > 1]
     rows = []
     for target in targets.values():
         chain = target['chain_key']
@@ -82,6 +90,8 @@ def summarize(targets, observations):
         for family in target['planned_protocols']:
             rows_for_family = [row for row in observations if row['chain'] == chain
                                and matches_profile(family, row['protocol'])]
+            cross_protocol_rows = [row for row in cross_protocol if row['chain'] == chain
+                                   and matches_profile(family, row['protocol'])]
             configured_for_family = {profile for profile in configured_profiles
                                      if matches_profile(family, profile)}
             observed_profiles = {row['protocol'] for row in rows_for_family}
@@ -94,6 +104,9 @@ def summarize(targets, observations):
                     'distinct_banks': len({(row['height'], row['blockhash']) for row in profile_rows}),
                     'missing_directions': missing_directions(profile_rows),
                     'missing_multihop_directions': missing_directions(profile_rows, minimum_hops=2),
+                    'missing_cross_protocol_directions': missing_directions(
+                        [row for row in cross_protocol_rows if row['protocol'] == profile],
+                        minimum_hops=2),
                     'directions': [
                         {'kind': kind, 'zero_for_one': zero_for_one,
                          'route_hops': sorted({row['route_hops'] for row in profile_rows
@@ -104,6 +117,8 @@ def summarize(targets, observations):
             rows.append({'chain': chain, 'planned_protocol': family, 'profiles': profiles,
                          'unobserved_public_probe_profiles': sorted(configured_for_family - observed_profiles),
                          'missing_directions': missing_directions(rows_for_family),
+                         'missing_cross_protocol_directions': missing_directions(
+                             cross_protocol_rows, minimum_hops=2),
                          'missing_multihop_directions': missing_directions(rows_for_family, minimum_hops=2)})
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
             'bidirectional_coverage_complete': bool(rows)
