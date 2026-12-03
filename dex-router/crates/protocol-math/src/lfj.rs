@@ -118,6 +118,7 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<Swap> {
         if steps > state.max_steps {
             return Err(err("LFJ_MAX_STEPS"));
         }
+        crate::work_budget::charge_traversal()?;
         if let Ok(index) = state.bins.binary_search_by_key(&active, |b| b.id) {
             let available = if zero {
                 &state.bins[index].reserve1.0
@@ -220,6 +221,7 @@ pub fn input_for_target(pool: &Pool, output: &Amount, zero: bool) -> Result<(Amo
         if steps > state.max_steps {
             return Err(err("LFJ_MAX_STEPS"));
         }
+        crate::work_budget::charge_traversal()?;
         if let Ok(index) = state.bins.binary_search_by_key(&active, |b| b.id) {
             let available = if zero {
                 &state.bins[index].reserve1.0

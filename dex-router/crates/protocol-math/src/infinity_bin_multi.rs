@@ -115,6 +115,7 @@ pub fn quote_exact_in_with_active(
         if steps >= state.max_steps {
             return Err(err("INFINITY_BIN_STEP_BUDGET"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         let id = next.active_id;
         let current = if id == state.active_id && detached.is_some() {

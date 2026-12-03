@@ -375,6 +375,7 @@ fn quote_mode(pool: &Pool, input: &Amount, left: bool, exact_in: bool) -> Result
         if steps >= state.max_steps {
             return Err(err("ORCA_STEP_BUDGET"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         let (found_array, found_tick) = next_tick(state, &order, sequence_index, tick, left)?;
         let target = as_u128(sqrt_price_from_tick(found_tick)?)?;

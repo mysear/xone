@@ -147,6 +147,7 @@ fn quote_core_exact_out(
         if steps >= state.max_steps {
             return Err(err("SINGLETON_MAX_STEPS"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         let start = sqrt.clone();
         let (next, initialized) = next_tick(state, tick, zero)?;

@@ -168,6 +168,7 @@ fn quote(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swa
         if steps >= state.max_steps {
             return Err(err("METEORA_STEP_BUDGET"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         if active < i32_at(&d, 24) || active > i32_at(&d, 28) {
             return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));
@@ -415,6 +416,7 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
         if steps >= state.max_steps {
             return Err(err("METEORA_STEP_BUDGET"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         if active < i32_at(&d, 24) || active > i32_at(&d, 28) {
             return Err(err("METEORA_LIQUIDITY_EXHAUSTED"));

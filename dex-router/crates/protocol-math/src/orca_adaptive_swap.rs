@@ -488,6 +488,7 @@ fn quote_internal(
             if steps.len() >= p.max_steps as usize {
                 return Err(err("ORCA_ADAPTIVE_SWAP_STEP_BUDGET"));
             }
+            crate::work_budget::charge_traversal()?;
             manager.update_volatility_accumulator()?;
             let fee_rate = manager.get_total_fee_rate();
             let group = manager.tick_group_index();

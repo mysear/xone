@@ -695,6 +695,7 @@ fn quote_mode(pool: &Pool, input: &Amount, left: bool, exact_in: bool) -> Result
             if steps >= state.max_steps {
                 return Err(err("RAYCLMM_STEP_BUDGET"));
             }
+            crate::work_budget::charge_traversal()?;
             steps += 1;
             let (fee, skipped, bounded_price, bounded_tick) = if let Some(d) = &mut dynamic {
                 d.update_volatility()?;
