@@ -81,6 +81,7 @@ fn bracket_slopes(
         let numerator = max_rate.0 * mid;
         let total = curves
             .iter()
+            .filter(|curve| !curve.curvature.is_zero())
             .map(|curve| quantity.at_slope(curve, &numerator, &denominator))
             .sum::<BigUint>();
         if total >= *amount {
@@ -99,24 +100,36 @@ fn envelopes(
     quantity: Quantity,
     can_continue: impl Fn() -> bool,
 ) -> Vec<Envelope> {
+    if curves.iter().all(|curve| curve.curvature.is_zero()) {
+        return Vec::new();
+    }
     let Some((denominator, slopes)) =
         bracket_slopes(curves, max_rate, amount, quantity, &can_continue)
     else {
         return Vec::new();
     };
+    // A linear path contributes zero intercept only when the envelope's
+    // slope is at least that path's rate.
+    let linear_floor = curves
+        .iter()
+        .filter(|curve| curve.curvature.is_zero())
+        .max_by(|a, b| (&a.output * &b.input).cmp(&(&b.output * &a.input)));
     slopes
         .into_iter()
-        .take_while(|_| can_continue())
         .filter(|&slope| slope > 0)
-        .map(|slope| {
-            let numerator = max_rate.0 * slope;
+        .map(|slope| (max_rate.0 * slope, denominator.clone()))
+        .chain(linear_floor.map(|curve| (curve.output.clone(), curve.input.clone())))
+        .take_while(|_| can_continue())
+        .filter(|(n, d)| linear_floor.is_none_or(|curve| n * &curve.input >= d * &curve.output))
+        .map(|(numerator, denominator)| {
             let intercept = curves
                 .iter()
+                .filter(|curve| !curve.curvature.is_zero())
                 .map(|curve| curve.intercept_upper(&numerator, &denominator))
                 .sum();
             Envelope {
                 numerator,
-                denominator: denominator.clone(),
+                denominator,
                 intercept,
             }
         })
@@ -134,7 +147,10 @@ pub(super) fn split_proposals(
     max_splits: usize,
     can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
-    if !(2..=MAX_CURVES).contains(&curves.len()) || max_splits < 2 {
+    if !(2..=MAX_CURVES).contains(&curves.len())
+        || max_splits < 2
+        || curves.iter().any(|curve| curve.curvature.is_zero())
+    {
         return Vec::new();
     }
     let Some((denominator, slopes)) =

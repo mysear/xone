@@ -486,28 +486,26 @@ fn max_path_rate<'a>(
             if *prior_edge != edge {
                 return None;
             }
-            if effective_input_reserve.is_some() {
-                // Compose with a linear upper bound for hops without a
-                // finite reserve model. Linear hops preserve the curvature
-                // already contributed by any preceding reserve hop.
-                curvature *= &*denominator;
-                if matches!(
-                    *edge_scope,
-                    Scope::StandardUniswapV2 | Scope::WithReserveV2 | Scope::WithPancakeV2
-                ) {
-                    // Coalescing same-direction fills at the starting reserves
-                    // can only improve output: sequential fills keep fees in
-                    // the input reserve and intermediate integer rounding
-                    // reduces amounts passed to later hops.
-                    // Composition of A*x/(B+C*x) with this hop gives
-                    // (numerator*A)*x/(denominator*B+(denominator*C+fee_factor*A)*x).
-                    let fee_factor = if *edge_scope == Scope::StandardUniswapV2 {
-                        997
-                    } else {
-                        pool.fee_denominator - pool.fee_numerator
-                    };
-                    curvature += &output_rate * fee_factor;
-                }
+            // Compose with a linear upper bound for hops without a
+            // finite reserve model. Linear hops preserve the curvature
+            // already contributed by any preceding reserve hop.
+            curvature *= &*denominator;
+            if matches!(
+                *edge_scope,
+                Scope::StandardUniswapV2 | Scope::WithReserveV2 | Scope::WithPancakeV2
+            ) {
+                // Coalescing same-direction fills at the starting reserves
+                // can only improve output: sequential fills keep fees in
+                // the input reserve and intermediate integer rounding
+                // reduces amounts passed to later hops.
+                // Composition of A*x/(B+C*x) with this hop gives
+                // (numerator*A)*x/(denominator*B+(denominator*C+fee_factor*A)*x).
+                let fee_factor = if *edge_scope == Scope::StandardUniswapV2 {
+                    997
+                } else {
+                    pool.fee_denominator - pool.fee_numerator
+                };
+                curvature += &output_rate * fee_factor;
             }
             output_rate *= &*numerator;
             input_rate *= &*denominator;
@@ -516,16 +514,15 @@ fn max_path_rate<'a>(
         if curvature.is_zero() {
             // A completely linear path has no finite effective reserve.
             effective_input_reserve = None;
-            curves.clear();
         } else if let Some(reserve) = &mut effective_input_reserve {
             // Rounding B/C up relaxes this path's finite-size curve.
             *reserve += (&input_rate + &curvature - BigUint::one()) / &curvature;
-            curves.push(Curve {
-                output: output_rate.clone(),
-                input: input_rate.clone(),
-                curvature,
-            });
         }
+        curves.push(Curve {
+            output: output_rate.clone(),
+            input: input_rate.clone(),
+            curvature,
+        });
         if best
             .as_ref()
             .is_none_or(|(out, input)| &output_rate * input > out * &input_rate)
@@ -1650,7 +1647,12 @@ mod tests {
                             "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
                         );
                         assert_eq!(graph_bound.bound.candidate_paths, 2);
-                        assert_eq!(graph_bound.bound.limit_atoms, expected.to_string());
+                        let limit = graph_bound.bound.limit_atoms.parse::<BigUint>().unwrap();
+                        if exact_out {
+                            assert!(expected <= limit && limit <= selected.0);
+                        } else {
+                            assert!(selected.0 <= limit && limit <= expected);
+                        }
                     }
                 }
             }
