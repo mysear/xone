@@ -97,7 +97,7 @@ def window_coverage(report, chain):
 
 
 def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None,
-                   consecutive_blocks=False):
+                   consecutive_blocks=False, slipstream_bound=False):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
@@ -115,6 +115,33 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
         if len(data) > MAX_REPORT_BYTES:
             raise ValueError('report size limit')
         report_data = json.loads(data)
+        if slipstream_bound:
+            bound_path = evidence / 'bound-report.json'
+            quoter_path = evidence / 'slipstream-quoter-observations.json'
+            with bound_path.open('rb') as artifact:
+                bound_bytes = artifact.read(MAX_REPORT_BYTES + 1)
+            if len(bound_bytes) > MAX_REPORT_BYTES:
+                raise ValueError('bound report size limit')
+            bound = json.loads(bound_bytes)
+            with quoter_path.open('rb') as artifact:
+                quoter_bytes = artifact.read(MAX_REPORT_BYTES + 1)
+            if len(quoter_bytes) > MAX_REPORT_BYTES:
+                raise ValueError('QuoterV2 evidence size limit')
+            for field, path, payload in (
+                ('normal_process_report', report_path, data),
+                ('slipstream_quoter_observations', quoter_path, quoter_bytes),
+            ):
+                reference = bound[field]
+                if (reference['path'] != str(path.relative_to(ROOT))
+                        or reference['sha256'] != hashlib.sha256(payload).hexdigest()):
+                    raise ValueError(f'invalid static Slipstream {field} binding')
+            if bound['id'] != 'base-aerodrome-slipstream' or bound['remaining']:
+                raise ValueError('static Slipstream replay is not qualified')
+            outcome.update(bound_report=str(bound_path.relative_to(directory)),
+                           bound_report_sha256=hashlib.sha256(bound_bytes).hexdigest(),
+                           quoter_report=str(quoter_path.relative_to(directory)),
+                           quoter_report_sha256=hashlib.sha256(quoter_bytes).hexdigest(),
+                           quoter_hash_pinned=bound['slipstream_quoter_hash_pinned'])
         if consecutive_blocks and not report_data.get('consecutive_windows'):
             raise ValueError('missing consecutive pinned quote evidence')
         rows = window_coverage(report_data, chain)
@@ -220,7 +247,7 @@ def main():
             for url in args.slipstream_quoter_rpc_url:
                 command.extend(('--slipstream-quoter-rpc-url', url))
         outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
-                                       chain='evm:8453', required_profile='aerodrome-slipstream')
+                                       chain='evm:8453', required_profile='aerodrome-slipstream', slipstream_bound=True)
         outcomes.append(outcome)
         observations.extend(rows)
     command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
