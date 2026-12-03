@@ -1361,7 +1361,12 @@ struct PublicSource {
     rpc_permits: Semaphore,
 }
 
-type HeadEvidence = ([RpcReceipt; 3], u64);
+#[derive(Clone, Debug)]
+struct HeadEvidence {
+    receipts: [RpcReceipt; 3],
+    parent: u64,
+    time_and_height: BlockTimeAndHeight,
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct HeadReadKey {
@@ -1442,7 +1447,7 @@ impl<'a> BatchHeads<'a> {
         if !charged {
             // Each page retains these exact bytes, so charge both the raw
             // replies and their request parameters even when no HTTP was needed.
-            for receipt in &evidence.0 {
+            for receipt in &evidence.receipts {
                 source.charge(request_bytes(&receipt.params)? + receipt.response.len())?;
             }
             if matches!(phase, HeadReadPhase::Closing) {
@@ -1562,7 +1567,7 @@ async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
     })
     .await
     .expect("a late page must start its own head read while the first is held");
-    assert_eq!(one.unwrap().0[2].response, two.unwrap().0[2].response);
+    assert_eq!(one.unwrap().receipts[2].response, two.unwrap().receipts[2].response);
     assert_eq!(three.unwrap_err().0, "HISTORY_CANONICAL_HEAD_CHANGED");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(shared.load(Ordering::Relaxed), 1);
@@ -1878,12 +1883,18 @@ impl PublicSource {
         {
             return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
         }
+        let block_value = value(&block)?;
+        let time_and_height = block_time_and_height(&block_value);
         let (hash, parent, previous) =
-            header(c.head.slot, &value(&block)?, xone_observability::now_ms())?;
+            header(c.head.slot, &block_value, xone_observability::now_ms())?;
         if hash != c.head.hash || previous != c.head.parent_hash {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
-        Ok(([genesis, finalized, block], parent))
+        Ok(HeadEvidence {
+            receipts: [genesis, finalized, block],
+            parent,
+            time_and_height,
+        })
     }
 
     async fn check_head(
@@ -1914,17 +1925,17 @@ impl PublicSource {
         // result only after checking the source's chain and finalized head.
         let mut head = std::pin::pin!(self.head_receipts(c));
         let mut floor = std::pin::pin!(self.call("getFirstAvailableBlock", json!([])));
-        let ((_, head_parent), floor) = tokio::select! {
+        let (head, floor) = tokio::select! {
             result = &mut head => (result?, floor.await?),
             result = &mut floor => (head.await?, result?),
         };
         let floor = floor
             .as_u64()
-            .filter(|slot| c.from < *slot && *slot <= head_parent)
+            .filter(|slot| c.from < *slot && *slot <= head.parent)
             .ok_or_else(|| err("HISTORY_RETENTION_UNKNOWN"))?;
         let block = value(&self.header_receipt(floor).await?)?;
         let (hash, _, _) = header(floor, &block, xone_observability::now_ms())?;
-        if floor == head_parent && hash != c.head.parent_hash {
+        if floor == head.parent && hash != c.head.parent_hash {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
         Ok(floor)
@@ -2061,7 +2072,7 @@ impl PublicSource {
                 result = &mut listing => (head.await?, result?),
             })
         });
-        let ((mut opening, head_parent), initial_listing) = if let Some(read) = first_read.as_mut()
+        let (opening, initial_listing) = if let Some(read) = first_read.as_mut()
         {
             tokio::select! {
                 biased;
@@ -2074,6 +2085,9 @@ impl PublicSource {
         } else {
             open.await
         }?;
+        let head_parent = opening.parent;
+        let head_time_and_height = opening.time_and_height;
+        let mut opening = opening.receipts;
         let slots = self.enumerated_slots(c.from, c.to, &initial_listing)?;
         if let Some((_, expected, _)) = hint {
             match slots.first() {
@@ -2273,11 +2287,11 @@ impl PublicSource {
                 return Err(err("HISTORY_COVERAGE_UNKNOWN"));
             }
             page.skipped = skipped_ranges(c.from, page.to, retained);
-            let (mut closing, closing_parent) =
-                self.check_head(c, heads, HeadReadPhase::Closing).await?;
-            if head_parent != closing_parent {
+            let closing = self.check_head(c, heads, HeadReadPhase::Closing).await?;
+            if head_parent != closing.parent || head_time_and_height != closing.time_and_height {
                 return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
             }
+            let mut closing = closing.receipts;
             let raw_len = opening
                 .iter_mut()
                 .chain([&mut enumeration])
