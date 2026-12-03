@@ -779,6 +779,9 @@ impl Api {
                     .single_route_baseline
                     .as_ref()
                     .and_then(objective_bounds::exact_in_baseline);
+                if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    return Err(err("BUDGET_EXHAUSTED"));
+                }
                 Ok((
                     plan,
                     candidates.budget_exhausted || optimized.budget_exhausted,

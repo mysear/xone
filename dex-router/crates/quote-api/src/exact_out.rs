@@ -385,6 +385,9 @@ impl Api {
                     .transpose()?;
                     (shared_suffix, shared_prefix, shared_dag)
                 };
+                if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    return Err(err("BUDGET_EXHAUSTED"));
+                }
                 Ok((
                     commitment,
                     candidates,
