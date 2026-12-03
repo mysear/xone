@@ -120,12 +120,14 @@ impl<'a> Graph<'a> {
         &'b self,
         amount: &'b Amount,
         indexes: &'b [usize],
+        weights: Option<&'b [BigUint]>,
     ) -> impl Iterator<Item = (usize, BigUint)> + 'b {
-        let total: BigUint = indexes.iter().map(|&i| &self.arcs[i].weight).sum();
+        let weight = move |index: usize| weights.map_or(&self.arcs[index].weight, |w| &w[index]);
+        let total: BigUint = indexes.iter().map(|&i| weight(i)).sum();
         let mut cumulative = BigUint::zero();
         let mut assigned = BigUint::zero();
         indexes.iter().map(move |&index| {
-            cumulative += &self.arcs[index].weight;
+            cumulative += weight(index);
             let next = &amount.0 * &cumulative / &total;
             let share = &next - &assigned;
             assigned = next;
@@ -247,6 +249,61 @@ fn select_flow(
     preferred_flow(replay(0, &mut changed), adjusted, exact_out)
 }
 
+// Reprice the entire graph after transferring one atom between incident
+// arcs. All other nodes retain their incumbent proportions as amounts change.
+fn refine_flow(
+    graph: &Graph<'_>,
+    incumbent: SharedFlowQuote,
+    exact_out: bool,
+    can_continue: &impl Fn() -> bool,
+    replay: impl Fn(&[BigUint]) -> Option<SharedFlowQuote>,
+) -> Option<SharedFlowQuote> {
+    const MAX_REPLAYS: usize = 32;
+    let indexes = graph
+        .order
+        .iter()
+        .flat_map(|token| &graph.nodes[token].outgoing);
+    let mut weights = vec![BigUint::zero(); graph.arcs.len()];
+    for (&index, step) in indexes.zip(&incumbent.steps) {
+        weights[index] = if exact_out {
+            &step.amount_out
+        } else {
+            &step.amount_in
+        }
+        .0
+        .clone();
+    }
+
+    let atom = BigUint::from(1u8);
+    let mut best = Some(incumbent);
+    let mut remaining = MAX_REPLAYS;
+    for token in &graph.order {
+        let node = &graph.nodes[token];
+        let indexes = if exact_out {
+            &node.incoming
+        } else {
+            &node.outgoing
+        };
+        for &donor in indexes {
+            if weights[donor] <= atom {
+                continue;
+            }
+            for &receiver in indexes.iter().filter(|&&index| index != donor) {
+                if remaining == 0 || !can_continue() {
+                    return best;
+                }
+                remaining -= 1;
+                weights[donor] -= &atom;
+                weights[receiver] += &atom;
+                best = preferred_flow(best, replay(&weights), exact_out);
+                weights[donor] += &atom;
+                weights[receiver] -= &atom;
+            }
+        }
+    }
+    best
+}
+
 pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
     quote_exact_in_with_budget(pools, allocation, &|| true)
 }
@@ -276,19 +333,32 @@ pub fn quote_exact_in_with_budget(
         return None;
     }
     let graph = Graph::new(&paths, &weights)?;
-    select_flow(
+    let state = validated_state(pools, &paths)?;
+    let incumbent = select_flow(
         |budget, changed| {
             replay_exact_in(
                 &graph,
-                validated_state(pools, &paths)?,
+                state.clone(),
                 allocation,
                 budget,
                 changed,
+                None,
                 can_continue,
             )
         },
         false,
-    )
+    )?;
+    refine_flow(&graph, incumbent, false, can_continue, |weights| {
+        replay_exact_in(
+            &graph,
+            state.clone(),
+            allocation,
+            0,
+            &mut false,
+            Some(weights),
+            can_continue,
+        )
+    })
 }
 
 fn replay_exact_in(
@@ -297,6 +367,7 @@ fn replay_exact_in(
     allocation: &Allocation,
     mut budget: usize,
     changed: &mut bool,
+    weights: Option<&[BigUint]>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
     let mut steps = (0..graph.arcs.len()).map(|_| None).collect::<Vec<_>>();
@@ -304,7 +375,7 @@ fn replay_exact_in(
     for &token in &graph.order[..graph.order.len() - 1] {
         let input = Amount::checked(balances.remove(token)?).ok()?;
         let mut shares: Vec<_> = graph
-            .partition(&input, &graph.nodes[token].outgoing)
+            .partition(&input, &graph.nodes[token].outgoing, weights)
             .collect();
         *changed |=
             graph.refine_branches(&input, &mut shares, &state, None, &mut budget, can_continue);
@@ -367,20 +438,34 @@ pub fn quote_exact_out_with_budget(
         return None;
     }
     let graph = Graph::new(&paths, &weights)?;
-    select_flow(
+    let state = validated_state(pools, &paths)?;
+    let incumbent = select_flow(
         |budget, changed| {
             replay_exact_out(
                 &graph,
-                validated_state(pools, &paths)?,
+                state.clone(),
                 allocation,
                 funds,
                 budget,
                 changed,
+                None,
                 can_continue,
             )
         },
         true,
-    )
+    )?;
+    refine_flow(&graph, incumbent, true, can_continue, |weights| {
+        replay_exact_out(
+            &graph,
+            state.clone(),
+            allocation,
+            funds,
+            0,
+            &mut false,
+            Some(weights),
+            can_continue,
+        )
+    })
 }
 
 fn replay_exact_out(
@@ -390,6 +475,7 @@ fn replay_exact_out(
     funds: Funds<'_>,
     mut budget: usize,
     changed: &mut bool,
+    weights: Option<&[BigUint]>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
     let mut steps = (0..graph.arcs.len()).map(|_| None).collect::<Vec<_>>();
@@ -397,7 +483,7 @@ fn replay_exact_out(
     for &token in graph.order[1..].iter().rev() {
         let wanted = Amount::checked(demand.remove(token)?).ok()?;
         let mut shares: Vec<_> = graph
-            .partition(&wanted, &graph.nodes[token].incoming)
+            .partition(&wanted, &graph.nodes[token].incoming, weights)
             .collect();
         *changed |= graph.refine_branches(
             &wanted,
