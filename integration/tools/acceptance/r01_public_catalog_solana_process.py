@@ -944,7 +944,8 @@ def live_history_read(url, token, *, allow_missing=False, body=None):
 
 def observe_live_history(parser_url, token, initial, qualified, archive_root, archive_url,
                          minimum_pages, witness_endpoint, capacity_seconds=None, *,
-                         capacity_backlog_slots=None, sample_processes=None, outage_gap=None):
+                         capacity_backlog_slots=None, sample_processes=None, outage_gap=None,
+                         transaction_metadata=False):
     path = f'{parser_url}/internal/chains/{CHAIN}'
 
     def status(*, pause=None):
@@ -1081,7 +1082,8 @@ def observe_live_history(parser_url, token, initial, qualified, archive_root, ar
     pages = []
     if archived_prefix:
         pages = verify_archived_pages(archive_root, archive_url, lambda a, b: receipt_for(queue, a, b),
-                                      queue, start, archived_prefix, witness_endpoint)
+                                      queue, start, archived_prefix, witness_endpoint,
+                                      transaction_metadata=transaction_metadata)
     require(head > start and 0 <= prefix_slots <= covered <= head - start
             and (not pages or pages[-1]['to'] < next_slot and pages[-1]['to'] < start + prefix_slots),
             'live-history-receipts-outside-covered-prefix')
@@ -1273,6 +1275,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                    history_pages=0, history_endpoints=(), history_parallel_pages=1,
                    history_capacity_seconds=None, history_rpc_read_timeout_ms=None,
                    history_archive_max_bytes=None, history_capacity_backlog_slots=None,
+                   history_witness_transaction_metadata=False,
                    history_dedicated_rpc_pacing=False, verify_history_restore=False, offline_seconds=0):
     validate_outage_options(endpoint, fallback_endpoint, witness_endpoint, offline_seconds, history_endpoints)
     require(not verify_history_restore or history_pages, 'live-history-restore-requires-archives')
@@ -1567,6 +1570,7 @@ def run_live_quote(endpoint, parser_bin, router_bin, *, bank_directory, catalog,
                 capacity_backlog_slots=history_capacity_backlog_slots,
                 sample_processes=(lambda: sample_capacity_processes(children)) if capacity_binaries is not None else None,
                 outage_gap=outage_gap,
+                transaction_metadata=history_witness_transaction_metadata,
             )
             if capacity_binaries is not None:
                 require({alias: capacity_binary(path) for alias, path in binaries.items()} == capacity_binaries,
@@ -1750,6 +1754,8 @@ def main():
                       help='set the local byte quota for Solana history pages and archive receipts')
     live.add_argument('--history-capacity-seconds', type=int, choices=range(30, 301), metavar='30..300',
                       help='require independently verified backlog clearance faster than the finalized head')
+    live.add_argument('--history-witness-transaction-metadata', action='store_true',
+                      help='independently verify archived transaction messages and execution metadata')
     live.add_argument('--history-capacity-backlog-slots', type=int, choices=range(1, 1001), metavar='1..1000',
                       help='pause historical replay until at least this many finalized slots are pending')
     live.add_argument('--history-rpc-read-timeout-ms', type=int, metavar='1..15000',
@@ -1800,6 +1806,8 @@ def main():
                 live.error('--history-archive-max-bytes must be between 1 and 4294967296')
         if args.history_capacity_seconds is not None and not args.history_pages:
             live.error('--history-capacity-seconds requires --history-pages')
+        if args.history_witness_transaction_metadata and not args.history_pages:
+            live.error('--history-witness-transaction-metadata requires --history-pages')
         if args.history_capacity_backlog_slots is not None and args.history_capacity_seconds is None:
             live.error('--history-capacity-backlog-slots requires --history-capacity-seconds')
         if args.history_rpc_read_timeout_ms is not None:
@@ -1825,6 +1833,7 @@ def main():
                                     history_dedicated_rpc_pacing=args.history_dedicated_rpc_pacing,
                                     history_capacity_seconds=args.history_capacity_seconds,
                                     history_capacity_backlog_slots=args.history_capacity_backlog_slots,
+                                    history_witness_transaction_metadata=args.history_witness_transaction_metadata,
                                     history_rpc_read_timeout_ms=args.history_rpc_read_timeout_ms,
                                     history_archive_max_bytes=args.history_archive_max_bytes,
                                     verify_history_restore=args.verify_history_restore,

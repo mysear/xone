@@ -11,7 +11,7 @@ import threading
 import time
 from urllib.error import HTTPError
 
-from r01_public_catalog_solana_bank import rpc_read
+from r01_public_catalog_solana_bank import rpc_read, rpc_transaction_projection_sha256
 from r01_public_catalog_solana_rebuild import digest, require
 
 PAGE_BYTES = 16 << 20
@@ -150,7 +150,7 @@ def read_witness(endpoint, method, params):
     return rpc_result(read_witness_record(endpoint, method, params)['response'])
 
 
-def witness_page(page, endpoint):
+def witness_page(page, endpoint, *, transaction_metadata=False):
     def read(method, params):
         return read_witness(endpoint, method, params)
 
@@ -213,16 +213,29 @@ def witness_page(page, endpoint):
         slot = entry['slot']
         full = receipts[slot, 'full']
         signatures = receipts[slot, 'signatures']
-        witness = read('getBlock', block_params(slot, 'signatures'))
+        witness = read('getBlock', block_params(slot, 'full' if transaction_metadata else 'signatures'))
         require(identity(full) == identity(signatures) == identity(witness)
                 == (entry['hash'], entry['parent_slot'], entry['parent_hash']),
                 'live-history-witness-block')
         check_header_observations(full, signatures)
         check_header_observations(full, witness)
-        primary = [tx['transaction']['signatures'][0] for tx in full['transactions']]
-        require(primary == signatures['signatures'] == witness['signatures']
+        transactions = full['transactions']
+        primary = [tx['transaction']['signatures'][0] for tx in transactions]
+        witnessed = ([tx['transaction']['signatures'][0] for tx in witness['transactions']]
+                     if transaction_metadata else witness['signatures'])
+        require(primary == signatures['signatures'] == witnessed
                 and len(primary) == len(set(primary)), 'live-history-witness-signatures')
-        evidence.append({'slot': slot, 'hash': entry['hash'], 'transactions': len(primary)})
+        result = {'slot': slot, 'hash': entry['hash'], 'transactions': len(primary)}
+        if transaction_metadata:
+            for archived, observed in zip(transactions, witness['transactions'], strict=True):
+                for field in ('err', 'fee', 'computeUnitsConsumed', 'costUnits'):
+                    left, right = archived['meta'].get(field), observed['meta'].get(field)
+                    require(type(left) is type(right) and left == right, 'live-history-witness-transaction-metadata')
+                require(rpc_transaction_projection_sha256(archived['transaction'], archived['meta'], archived.get('version'))
+                        == rpc_transaction_projection_sha256(observed['transaction'], observed['meta'], observed.get('version')),
+                        'live-history-witness-transaction-projection')
+            result['transaction_metadata_verified'] = True
+        evidence.append(result)
     following = None
     if successor is not None and successor != head['slot']:
         require(set(boundary_headers) == {successor}, 'live-history-witness-successor-header')
@@ -261,7 +274,7 @@ def archive_prefix(root, queue, start, count):
     return prefix
 
 
-def verify_archived_pages(root, archive_url, receipt_for, queue, start, count, endpoint):
+def verify_archived_pages(root, archive_url, receipt_for, queue, start, count, endpoint, *, transaction_metadata=False):
     genesis = read_witness(endpoint, 'getGenesisHash', [])
     require(genesis == queue['dataset']['genesis_hash'], 'live-history-witness-genesis')
     prefix = archive_prefix(root, queue, start, count)
@@ -289,5 +302,5 @@ def verify_archived_pages(root, archive_url, receipt_for, queue, start, count, e
                       'manifest_sha256': receipt['manifest_sha256'],
                       'canonical_revision': manifest['canonical_revision'],
                       'rpc_source_fingerprint': page['rpc_source_fingerprint'],
-                      'produced': witness_page(page, endpoint)})
+                      'produced': witness_page(page, endpoint, transaction_metadata=transaction_metadata)})
     return pages
