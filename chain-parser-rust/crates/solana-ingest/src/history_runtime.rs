@@ -966,6 +966,7 @@ fn validate_page_evidence_with_cancel(
     let mut identities = 0;
     let mut heads = 0;
     let mut head_parent = None;
+    let mut head_time_and_height = None;
     let mut slots = 0;
     let mut enumeration = None;
     let mut successor_slot = None;
@@ -1064,13 +1065,16 @@ fn validate_page_evidence_with_cancel(
                 }
                 let (h, parent, previous) = header(slot, &v, now)?;
                 if slot == p.head.slot && r.params[1]["transactionDetails"] == "none" {
+                    let time_and_height = block_time_and_height(&v);
                     if h != p.head.hash
                         || previous != p.head.parent_hash
                         || head_parent.is_some_and(|p| p != parent)
+                        || head_time_and_height.is_some_and(|facts| facts != time_and_height)
                     {
                         return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
                     }
                     head_parent = Some(parent);
+                    head_time_and_height = Some(time_and_height);
                     heads += 1;
                 } else if slot > p.to
                     && slot < p.head.slot
@@ -1177,7 +1181,7 @@ fn validate_page_evidence_with_cancel(
             successor: Some((p.head.slot, p.head.hash.clone())),
         }
     };
-    let mut previous: Option<&HistoryBlock> = None;
+    let mut previous: Option<(&HistoryBlock, Option<u64>)> = None;
     for (provided, slot) in p.produced.iter().zip(enumerated) {
         let (block_time_and_height, b) = &blocks[&slot];
         let (hash, parent_slot, parent_hash, witness_time_and_height, signatures) =
@@ -1201,14 +1205,19 @@ fn validate_page_evidence_with_cancel(
         {
             return Err(err("HISTORY_FACT_MISMATCH"));
         }
-        if let Some(parent) = previous {
+        if let Some((parent, parent_height)) = previous {
             if b.parent_slot != parent.slot || b.parent_hash != parent.hash {
                 return Err(err("HISTORY_PARENT_CONFLICT"));
+            }
+            if let (Some(parent_height), Some(height)) = (parent_height, block_time_and_height.1) {
+                if parent_height.checked_add(1) != Some(height) {
+                    return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
+                }
             }
         } else if b.slot != 0 && b.parent_slot >= p.from {
             return Err(err("HISTORY_ENUMERATION_PARENT_MISSING"));
         }
-        previous = Some(b);
+        previous = Some((b, block_time_and_height.1));
     }
     let left = p
         .produced
