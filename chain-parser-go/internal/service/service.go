@@ -644,9 +644,12 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return nil
 		}
 	}
-	if head.Number > current.Reference.Block.Number && head.Number-current.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
-		// Publish the old barrier before replacing a bank that is beyond the
-		// bounded tail. The new baseline selects its own admitted pool identities.
+	reanchorHead := func() error {
+		if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+			return e
+		}
+		// Revoke the old scope before admitting a new baseline. Reanchor
+		// distinguishes a canonical gap from a fork at the old anchor.
 		if e := s.revokeScope(ctx, ch, current); e != nil {
 			return e
 		}
@@ -654,6 +657,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return s.reanchorScopeAt(ctx, ch, false, nil, &head)
 		}
 		return s.reanchor(ctx, ch, false)
+	}
+	if head.Number > current.Reference.Block.Number && head.Number-current.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
+		return reanchorHead()
 	}
 	if beaconView != nil {
 		tailCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
@@ -682,6 +688,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return nil
 	}
 	recoverRead := func(cause error) error {
+		if errors.Is(cause, bootstrap.ErrBaselineTooOld) && head.Number > current.Reference.Block.Number {
+			return reanchorHead()
+		}
 		// Recheck the latest committed block before treating the failed
 		// read as a transient source or catalog problem.
 		anchor, check := s.readObservedHeader(ctx, ch, a, fmt.Sprintf("0x%x", current.Reference.Block.Number))
@@ -731,7 +740,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		next.Reference.JournalSeq++
 		next.Pools = pools
 		if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
-			return e
+			return recoverRead(e)
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
 			NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)}
