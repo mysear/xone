@@ -246,6 +246,22 @@ impl AllocationExecution<'_> {
         }
     }
 }
+
+pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
+
+// Leave traversal work for replaying the grid winner against the full
+// snapshot. The phase charges failed probes but restores the request ceiling.
+fn with_grid_traversal_budget<T>(calculate: impl FnOnce() -> T) -> (T, bool) {
+    use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase};
+
+    let Some(usage) = traversal_usage() else {
+        return (calculate(), false);
+    };
+    let remaining = usage.limit.saturating_sub(usage.consumed);
+    let (result, phase) = with_traversal_phase(remaining / 2, calculate);
+    (result, phase.is_some_and(|usage| usage.exhausted))
+}
+
 pub fn optimize_bounded(
     pools: &[Pool],
     paths: &[PathQuote],

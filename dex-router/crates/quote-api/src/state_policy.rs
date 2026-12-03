@@ -23,6 +23,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "maxTouchedTicks": config.routing.max_touched_ticks,
         "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
         "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
+        "independentGridTraversalPolicy": xone_optimizer::GRID_TRAVERSAL_POLICY,
         "splitParts": config.routing.split_parts,
         "quoteTimeoutMs": config.api.quote_timeout_ms,
         "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,

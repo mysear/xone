@@ -493,7 +493,7 @@ impl Solver<'_, '_, '_> {
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
         let mut best_cell: Option<(BigUint, BigUint, usize)> = None;
         let mut amount_limit_reached = false;
-        let refinement = (|| {
+        let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
             'states: for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
                     continue;
@@ -576,7 +576,8 @@ impl Solver<'_, '_, '_> {
                 }
             }
             Ok(())
-        })();
+        });
+        self.exhausted |= grid_traversal_exhausted;
         let refinement_cutoff = self.execution.finish(refinement)?;
         if let Some((_, expected, mut mask)) = best_cell {
             let mut used = self.limits.parts;
