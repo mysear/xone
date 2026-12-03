@@ -152,6 +152,7 @@ fn quote_inner(
         if steps >= state.max_steps {
             return Err(err("V3_MAX_STEPS"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         let start_sqrt = sqrt.clone();
         let (next, initialized) = next_tick(state, tick, zero)?;
@@ -333,6 +334,7 @@ pub fn quote_exact_out_with_trace(
         if steps >= state.max_steps {
             return Err(err("V3_MAX_STEPS"));
         }
+        crate::work_budget::charge_traversal()?;
         steps += 1;
         let start_sqrt = sqrt.clone();
         let (next, initialized) = next_tick(state, tick, zero)?;

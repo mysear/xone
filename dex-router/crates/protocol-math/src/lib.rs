@@ -39,6 +39,7 @@ pub mod raydium_clmm;
 pub mod singleton;
 pub mod v2_complete;
 pub mod v3;
+pub mod work_budget;
 use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
