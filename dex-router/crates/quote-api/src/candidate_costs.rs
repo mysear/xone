@@ -282,6 +282,10 @@ impl Model {
             if Instant::now() >= self.fee_cutoff {
                 return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
             }
+            // The same allocation can be encountered in multiple search phases.
+            // A failed template attempt must consume budget only once per plan.
+            self.assessed_plans
+                .insert(plan_hash.clone(), CandidateCost::Unavailable);
             return self.missing("OP_SIGNED_ENVELOPE_REQUIRED");
         }
         let binding = match backend.candidate_binding(&self.config, &selection) {
@@ -478,6 +482,9 @@ impl Model {
                 .into();
         }
         if let Some(reserves) = self.op_fee_reserves {
+            if reserves.exhausted {
+                value["simulationBudgetExhausted"] = true.into();
+            }
             value["preSignatureFeeReserves"] = json!({
                 "scope":"HISTORICAL_LOCAL_OP_UNSIGNED_CALL_TEMPLATES",
                 "quoteViewId":self.view.view_id,
