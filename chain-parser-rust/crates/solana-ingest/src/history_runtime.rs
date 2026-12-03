@@ -2722,7 +2722,7 @@ pub struct HistoryRuntime {
     rpc_read_timeout: Duration,
     limits: HistoryLimits,
     archive: Option<Remote>,
-    restore_gate: tokio::sync::Mutex<()>,
+    restore_gate: Arc<tokio::sync::Mutex<()>>,
     closed: AtomicBool,
     started: AtomicBool,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2900,7 +2900,7 @@ impl HistoryRuntime {
             rpc_read_timeout,
             limits,
             archive,
-            restore_gate: tokio::sync::Mutex::new(()),
+            restore_gate: Arc::default(),
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
             task: tokio::sync::Mutex::new(None),
@@ -3138,9 +3138,10 @@ impl HistoryRuntime {
         key: &str,
         pins: Vec<HistoryArchivePin>,
     ) -> Result<HistoryRestoreResult> {
-        let _gate = self
+        let gate = self
             .restore_gate
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| err("HISTORY_RESTORE_BUSY"))?;
         if pins.is_empty() || pins.len() > RESTORE_MAX_PAGES {
             return Err(err("HISTORY_RESTORE_LIMIT"));
@@ -3179,9 +3180,13 @@ impl HistoryRuntime {
         if self.closed.load(Ordering::SeqCst) {
             return Err(err("HISTORY_RESTORE_STALE"));
         }
+        let (_request_lifetime, active) = watch::channel(());
         tokio::task::spawn_blocking(move || {
+            // Keep the gate until the blocking write exits, including when
+            // the request future is dropped while the write is queued.
+            let _gate = gate;
             queue.restore_archives(&target, pages, xone_observability::now_ms(), || {
-                tokio::time::Instant::now() >= deadline
+                tokio::time::Instant::now() >= deadline || active.has_changed().is_err()
             })
         })
         .await
