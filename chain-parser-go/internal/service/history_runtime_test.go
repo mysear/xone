@@ -541,7 +541,7 @@ func TestHistoryCommitEvidenceSurvivesInterruptedPinCleanup(t *testing.T) {
 	}
 }
 
-func TestHistoryReview32RecordNormalSourceSixStepsHaveNoActivePins(t *testing.T) {
+func TestHistoryPaginatesRawRecoveryWithoutInterruptingBlockReads(t *testing.T) {
 	cfg, e := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if e != nil {
 		t.Fatal(e)
@@ -587,10 +587,11 @@ func TestHistoryReview32RecordNormalSourceSixStepsHaveNoActivePins(t *testing.T)
 		t.Fatal(e)
 	}
 	defer h.Close()
-	if e = h.Enqueue(context.Background(), []domain.Gap{{From: 1, To: 6}}); e != nil {
+	const blocks = 20
+	if e = h.Enqueue(context.Background(), []domain.Gap{{From: 1, To: blocks}}); e != nil {
 		t.Fatal(e)
 	}
-	for n := 1; n <= 6; n++ {
+	for n := 1; n <= blocks; n++ {
 		h.scheduler.mu.Lock()
 		h.scheduler.next = time.Time{}
 		h.scheduler.mu.Unlock()
@@ -608,7 +609,7 @@ func TestHistoryReview32RecordNormalSourceSixStepsHaveNoActivePins(t *testing.T)
 		}
 	}
 	st, e := h.SourceStatus(context.Background())
-	if e != nil || st.Queue.FactBlocks != 6 || !st.Queue.Complete {
+	if e != nil || st.Queue.FactBlocks != blocks || !st.Queue.Complete {
 		t.Fatal(st, e)
 	}
 }

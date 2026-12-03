@@ -211,11 +211,11 @@ func (r *HistoryRuntime) Tick(ctx context.Context) (bool, error) {
 	return r.work(step)
 }
 func (r *HistoryRuntime) work(ctx context.Context) (bool, error) {
-	if more, e := r.RecoverRawPins(ctx, 16); e != nil {
+	// Progress the maintenance cursor without making each block wait for a
+	// full scan of all earlier receipts.
+	if _, e := r.RecoverRawPins(ctx, 16); e != nil {
 		r.setError("HISTORY_RAW_RECOVERY_RETRY")
 		return false, e
-	} else if more {
-		return false, nil
 	}
 	claim, e := r.sink.Claim(ctx, time.Now())
 	if errors.Is(e, reducer.ErrHistoryIdle) {
@@ -396,6 +396,10 @@ func (r *HistoryRuntime) releaseRawGroup(ctx context.Context, group string) erro
 	if e != nil {
 		return e
 	}
+	return r.releaseRawReceipt(ctx, proof)
+}
+
+func (r *HistoryRuntime) releaseRawReceipt(ctx context.Context, proof reducer.HistoryRawReceipt) error {
 	if r.options.RawArchive == nil {
 		return errors.New("HISTORY_RAW_ARCHIVE_REQUIRED")
 	}
@@ -403,7 +407,7 @@ func (r *HistoryRuntime) releaseRawGroup(ctx context.Context, group string) erro
 		if e := ctx.Err(); e != nil {
 			return e
 		}
-		if e = r.options.RawArchive.ReleaseRaw(pin.Raw, pin.Reference); e != nil {
+		if e := r.options.RawArchive.ReleaseRaw(pin.Raw, pin.Reference); e != nil {
 			return e
 		}
 	}
@@ -425,7 +429,7 @@ func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (bool, e
 		return false, e
 	}
 	for _, p := range pending {
-		if e = r.releaseRawGroup(ctx, p.Group); e != nil {
+		if e = r.releaseRawReceipt(ctx, p); e != nil {
 			return false, e
 		}
 	}
