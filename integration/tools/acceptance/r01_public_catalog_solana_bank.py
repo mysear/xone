@@ -638,6 +638,13 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                             and (not paired or (not previous_paired and index + 1 < len(edges))),
                             'historical-router-replay-orca-two-hop')
                     previous_paired = paired
+                    if paired:
+                        profiles = ('orca-whirlpools-static', 'orca-whirlpools-rewards',
+                                    'orca-whirlpools-adaptive', 'orca-whirlpools-adaptive-dynamic',
+                                    'orca-whirlpools-adaptive-rewards', 'orca-whirlpools-adaptive-token2022')
+                        require(all(hop.get('protocol') in profiles and hop.get('from_token') is None
+                                    for hop in edges[index:index + 2]),
+                                'historical-router-replay-orca-two-hop')
                     pool_id = edge.get('pool_id')
                     pool = archived_pools.get(pool_id) if isinstance(pool_id, str) else None
                     require(pool is not None and edge.get('protocol') == pool['protocol'],
