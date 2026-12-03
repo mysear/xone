@@ -9,6 +9,7 @@ No RPC transaction submission exists in this tool.
 import argparse
 import base64
 import copy
+from contextlib import contextmanager
 import datetime
 from functools import lru_cache
 import hashlib
@@ -1101,7 +1102,7 @@ def attach_quote_replays(result, binary, config, requests, *, native_route=False
             result['native_single_pool'] = replay_archived_native_quotes(result)
 
 
-def capture_owner_config(source_file, directory):
+def capture_owner_config(source_file, directory, port=0):
     from configuration import config_for, save_config
 
     source_file = source_file.resolve(strict=True)
@@ -1125,7 +1126,7 @@ def capture_owner_config(source_file, directory):
     pinned_catalog = directory / 'catalog.json'
     pinned_catalog.write_text(json.dumps(catalog, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     source['catalog_file'] = str(pinned_catalog)
-    config = config_for('chain-parser-rust', directory, secrets.token_urlsafe(32), 0)
+    config = config_for('chain-parser-rust', directory, secrets.token_urlsafe(32), port)
     config['history']['enabled'] = False
     config['startup']['max_baseline_age_ms'] = 120_000
     config['chains'] = [{'key': chain, 'owner_service': 'chain-parser-rust', 'assignment_version': 1,
@@ -1143,16 +1144,13 @@ def sealed_archive_paths(root):
             if not path.is_symlink() and path.is_dir() and (path / 'OWNER_SEGMENT.json').is_file()]
 
 
-def capture_sealed_archive(parser, config, archives, log, timeout):
-    deadline = time.monotonic() + timeout
+@contextmanager
+def capture_process(binary, config, log):
     with log.open('xb') as output:
-        child = subprocess.Popen([str(parser.resolve()), '--config', str(config)],
+        child = subprocess.Popen([str(binary.resolve()), '--config', str(config)],
                                  stdout=output, stderr=subprocess.STDOUT)
         try:
-            while not sealed_archive_paths(archives):
-                require(child.poll() is None, 'native-capture-parser-exited')
-                require(time.monotonic() < deadline, 'native-capture-seal-timeout')
-                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            yield child
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -1161,7 +1159,19 @@ def capture_sealed_archive(parser, config, archives, log, timeout):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
-        require(child.returncode == 0, 'native-capture-parser-shutdown')
+        require(child.returncode == 0, 'native-capture-service-shutdown')
+
+
+def capture_sealed_archive(parser, config, archives, log, timeout, observe=None):
+    deadline = time.monotonic() + timeout
+    with capture_process(parser, config, log) as child:
+        while True:
+            require(child.poll() is None, 'native-capture-parser-exited')
+            require(time.monotonic() < deadline, 'native-capture-seal-timeout')
+            observed = observe is None or observe(deadline)
+            if observed and sealed_archive_paths(archives):
+                break
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
     candidates = []
     for segment in sealed_archive_paths(archives):
         receipt = read_bounded_json(segment / 'OWNER_SEGMENT.json', 4 << 20, 'native-capture-receipt')
@@ -1174,17 +1184,79 @@ def capture_sealed_archive(parser, config, archives, log, timeout):
     return max(candidates, key=lambda row: row[0])
 
 
+def capture_with_live_router(parser, config, archives, router, directory, requests, timeout):
+    from configuration import config_for, save_config
+    from r01_public_catalog_solana_process import free_port, read_http
+
+    owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
+    chain = owner['chains'][0]
+    token = owner['api']['auth_token']
+    owner_url = 'http://' + owner['api']['listen']
+    root = directory / 'live-router'
+    router_config = config_for('dex-router', root, token, free_port())
+    router_config['chains'] = [dict(chain, pools=[])]
+    router_config['journal'].update(transport='http-development', source_urls=[owner_url],
+                                    poll_interval_ms=200, max_payload_bytes=32 << 20)
+    router_config['routing']['max_state_age_ms'] = owner['startup']['max_baseline_age_ms']
+    router_url = 'http://' + router_config['api']['listen']
+    observations = []
+
+    with capture_process(router, save_config(root, router_config), root / 'router.log') as child:
+        def observe(deadline):
+            require(child.poll() is None, 'native-capture-router-exited')
+            if len(observations) >= 2:
+                return True
+
+            def read(url, request=None):
+                remaining = deadline - time.monotonic()
+                return read_http(url, token, request, timeout=min(remaining, 3)) if remaining > 0 else {}
+
+            baseline = read(f'{owner_url}/internal/chains/{chain["key"]}/baseline')
+            if baseline.get('http_status') != 200:
+                return False
+            reference = baseline['body']['reference']
+            if observations and reference['block']['number_or_slot'] <= observations[-1]['snapshot_ref']['block']['number_or_slot']:
+                return False
+            quotes = []
+            for request in requests:
+                path = '/v1/quote' if request['kind'] == 'EXACT_IN' else '/v1/quote-exact-out'
+                response = read(router_url + path, request)
+                quote = response.get('body') or {}
+                if response.get('http_status') != 200 or quote.get('snapshotRef') != reference:
+                    return False
+                require(quote.get('estimateOnly') is True and quote.get('kind') == request['kind'],
+                        'native-capture-router-quote-binding')
+                if request['kind'] == 'EXACT_IN':
+                    require(quote.get('consumedIn') == request['sellAmount'] and quote.get('refund') == '0',
+                            'native-capture-router-input-binding')
+                else:
+                    require(quote.get('buyAmount') == request['buyAmount']
+                            and archived_quote_amount(quote.get('requiredSellAmount'), 'native-capture-router-input')
+                            <= archived_quote_amount(request['maxSellAmount'], 'native-capture-router-input-cap'),
+                            'native-capture-router-output-binding')
+                quotes.append(quote)
+            observations.append({'snapshot_ref': reference, 'quotes': quotes})
+            return len(observations) >= 2
+
+        sealed = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout, observe)
+    return sealed, observations
+
+
 def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
-                           requests, directory, timeout):
+                           requests, directory, timeout, live_router=None):
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
-    for executable in (parser, auditor, binary):
+    for executable in (parser, auditor, binary, *([live_router] if live_router is not None else [])):
         require(executable.is_file() and os.access(executable, os.X_OK), 'native-capture-binary')
     require(router_config.is_file(), 'native-capture-router-config')
     request_rows = archived_quote_requests(requests)
     native_imports()
     directory = directory.resolve()
     directory.mkdir(mode=0o700)
-    config, archives, source, catalog = capture_owner_config(source_file, directory)
+    port = 0
+    if live_router is not None:
+        from r01_public_catalog_solana_process import free_port
+        port = free_port()
+    config, archives, source, catalog = capture_owner_config(source_file, directory, port)
     def authority(url):
         parsed = urllib.parse.urlsplit(url)
         require(parsed.scheme in ('https', 'http') and parsed.hostname, 'native-capture-witness-address')
@@ -1196,7 +1268,14 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     request_file = directory / 'requests.json'
     request_file.write_text(json.dumps(request_rows, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     started = time.monotonic()
-    slot, segment, receipt = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout)
+    observations = None
+    if live_router is None:
+        slot, segment, receipt = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout)
+    else:
+        require({row.get('kind') for row in request_rows} == {'EXACT_IN', 'EXACT_OUT'},
+                'native-capture-live-router-requires-both-quote-kinds')
+        (slot, segment, receipt), observations = capture_with_live_router(
+            parser, config, archives, live_router, directory, request_rows, timeout)
     commit = receipt['commit']
     require(commit['chain'] == chain and commit['source_id'] == source['source_id'], 'native-capture-owner-identity')
     capture = {'segment': str(segment.relative_to(directory)), 'chain': chain, 'slot': slot,
@@ -1206,12 +1285,18 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
                'duration_ms': round((time.monotonic() - started) * 1000)}
     # Keep the seal pin even if an RPC witness or the native transaction fails.
     (directory / 'capture.json').write_text(json.dumps(capture, indent=2) + '\n', encoding='utf-8')
+    if observations is not None:
+        (directory / 'live-router-quotes.json').write_text(
+            json.dumps({'request_sha256': capture['request_sha256'], 'banks': observations}, indent=2) + '\n',
+            encoding='utf-8')
     result = verify_native_archive(auditor, config, segment, receipt['checksum'], chain,
                                    slot, commit['blockhash'], witness_endpoint)
     attach_quote_replays(result, binary, router_config, request_file, native_route=True)
     require(result['router_offline_quotes']['request_sha256'] == capture['request_sha256'],
             'native-capture-request-binding')
     result['capture'] = capture
+    if observations is not None:
+        result['live_router_quotes'] = observations
     staging = directory / 'evidence.tmp'
     staging.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     staging.replace(directory / 'evidence.json')
@@ -1242,6 +1327,7 @@ def main():
         window.add_argument(f'--{flag}', type=Path, required=True)
     window.add_argument('--witness-endpoint', required=True)
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for a sealed segment')
+    window.add_argument('--live-router', type=Path, help='also verify normal Router quotes at two published banks')
     for command in (cap, run, verify):
         command.add_argument('--catalog', type=Path, default=CATALOG,
                              help='trusted catalog with the pinned deployment identity')
@@ -1249,7 +1335,7 @@ def main():
     if args.command == 'capture-native-archive':
         result = capture_native_archive(args.parser, args.auditor, args.source, args.witness_endpoint,
                                         args.router_replay, args.router_config, args.quote_requests,
-                                        args.output, args.timeout)
+                                        args.output, args.timeout, args.live_router)
         print(json.dumps(result, indent=2))
         return
     if args.command == 'verify-native-archive':

@@ -664,6 +664,12 @@ relative to that file. The source's same-node Bank exporter must be running and
 able to see registrations in the configured manifest directory. The witness
 is an independently configured finalized HTTP RPC.
 
+Supply `--live-router /path/to/dex-router` to also require the normal Router
+to serve the supplied ExactIn and ExactOut requests at two increasing Parser
+published Bank references before ending capture. The live observations are
+saved in `live-router-quotes.json`. The sealed Bank still goes through the
+independent RPC witness and archived transaction replay.
+
 ```sh
 python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \
   --parser /path/to/chain-parser-rust --auditor /path/to/source-evidence-rust \
