@@ -121,7 +121,7 @@ func VerifyBorReceiptCoverage(ctx context.Context, target RawBlock, receipts []R
 	if !sameReceiptAnchor(target, header.Block) {
 		return out, errors.New("BOR_PROOF_TARGET_IDENTITY")
 	}
-	if err = ValidateReceipts(target, receipts); err != nil {
+	if err = validateReceiptsContext(ctx, target, receipts); err != nil {
 		return out, err
 	}
 	if len(receipts) > limits.MaxTransactions {

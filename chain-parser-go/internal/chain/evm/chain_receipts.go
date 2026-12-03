@@ -80,7 +80,7 @@ func VerifyChainReceiptRoot(ctx context.Context, chainKey string, block RawBlock
 }
 
 func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile, block RawBlock, receipts []Receipt) (encodedChainReceipts, error) {
-	if err := ValidateReceipts(block, receipts); err != nil {
+	if err := validateReceiptsContext(ctx, block, receipts); err != nil {
 		return nil, err
 	}
 	if !receiptHex(block.ReceiptsRoot, 32) {

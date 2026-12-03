@@ -75,7 +75,7 @@ func VerifyReceiptRoot(ctx context.Context, block RawBlock, receipts []Receipt) 
 	if ctx.Err() != nil {
 		return errors.New("RPC_DEADLINE")
 	}
-	if err := ValidateReceipts(block, receipts); err != nil {
+	if err := validateReceiptsContext(ctx, block, receipts); err != nil {
 		return err
 	}
 	if !receiptHex(block.ReceiptsRoot, 32) {

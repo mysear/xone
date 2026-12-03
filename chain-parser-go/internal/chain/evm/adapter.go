@@ -136,6 +136,13 @@ func validateReceiptLogEncoding(log Log) error {
 }
 
 func ValidateReceipts(b RawBlock, receipts []Receipt) error {
+	return validateReceiptsContext(context.Background(), b, receipts)
+}
+
+func validateReceiptsContext(ctx context.Context, b RawBlock, receipts []Receipt) error {
+	if ctx.Err() != nil {
+		return errors.New("RPC_DEADLINE")
+	}
 	if err := validateBlockTransactions(b); err != nil {
 		return err
 	}
@@ -145,6 +152,9 @@ func ValidateReceipts(b RawBlock, receipts []Receipt) error {
 	seen := map[uint64]bool{}
 	ordered := make([]*Receipt, len(receipts))
 	for i := range receipts {
+		if ctx.Err() != nil {
+			return errors.New("RPC_DEADLINE")
+		}
 		r := &receipts[i]
 		idx, e := canonicalIndex(r.TxIndex)
 		if e != nil || idx >= uint64(len(b.Transactions)) || r.TxHash != b.Transactions[idx] || r.BlockHash != b.Hash || ordered[idx] != nil {
@@ -158,6 +168,9 @@ func ValidateReceipts(b RawBlock, receipts []Receipt) error {
 		}
 		ordered[idx] = r
 		for _, l := range r.Logs {
+			if ctx.Err() != nil {
+				return errors.New("RPC_DEADLINE")
+			}
 			tx, e := canonicalIndex(l.TxIndex)
 			if e != nil || l.BlockHash != b.Hash || l.TxHash != r.TxHash || tx != idx || l.Removed {
 				return errors.New("LOG_IDENTITY")
@@ -189,6 +202,9 @@ func ValidateReceipts(b RawBlock, receipts []Receipt) error {
 			return errors.New("INCOMPLETE_RECEIPTS")
 		}
 		for _, l := range r.Logs {
+			if ctx.Err() != nil {
+				return errors.New("RPC_DEADLINE")
+			}
 			index, _ := canonicalIndex(l.Index) // validated above
 			if index != next {
 				return errors.New("LOG_INDEX_GAP")
