@@ -277,8 +277,11 @@ pub async fn prepare_solana_single_with_budget(
     {
         return Err(err("PREPARATION_QUOTE_INVALID"));
     }
-    // Transfer-fee projections depend on the immutable quote snapshot.
-    // Compute them once so RPC failover cannot repeat the same math.
+    if now_ms() >= s.context.deadline_ms {
+        return Err(err("QUOTE_EXPIRED"));
+    }
+    // Check the amounts against the immutable quote snapshot once before RPC
+    // failover. Keep the post-swap state only for transfer-fee projections.
     let next_pool = replay_for_preparation(deadline, max_touched_ticks, || {
         let pool = &s.pool;
         let orca_transfer_fees = pool
@@ -287,9 +290,6 @@ pub async fn prepare_solana_single_with_budget(
             .is_some_and(|state| state.token_2022.is_some());
         let meteora_output_fee = !s.zero
             && pool.meteora.as_ref().is_some_and(|state| state.token2022.is_some());
-        if !orca_transfer_fees && !meteora_output_fee {
-            return Ok(None);
-        }
         let amount = Amount(s.amount.into());
         let (input, output, next) = if s.exact {
             let swap = xone_protocol_math::exact_out::quote_exact_out(pool, &amount, s.zero)?;
@@ -301,7 +301,7 @@ pub async fn prepare_solana_single_with_budget(
         if input != Amount(s.expected_input.into()) || output != Amount(s.expected_output.into()) {
             return Err(err("PREPARATION_QUOTE_INVALID"));
         }
-        Ok(Some(next))
+        Ok((orca_transfer_fees || meteora_output_fee).then_some(next))
     })?;
     prepare_from_sources(
         urls,

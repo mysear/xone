@@ -43,7 +43,7 @@ async fn resolver_rejects_mismatched_quote_contract_before_any_rpc() {
         url: "not-an-rpc-url".into(),
         genesis_hash: "not-used".into(),
     };
-    for mutation in 0..5 {
+    for mutation in 0..6 {
         let mut q = quote();
         match mutation {
             0 => q.context.buy_token = q.context.sell_token.clone(),
@@ -51,6 +51,7 @@ async fn resolver_rejects_mismatched_quote_contract_before_any_rpc() {
             2 => q.snapshot.block.chain_key = "evm:1".into(),
             3 => q.amount = 999,
             4 => q.limit = 698,
+            5 => q.expected_input += 1,
             _ => unreachable!(),
         }
         assert_eq!(
