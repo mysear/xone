@@ -2405,19 +2405,18 @@ async fn quote_options(
                     .filter_map(Value::as_str)
                     .collect::<std::collections::BTreeSet<_>>();
                 let available = !directions.is_empty();
-                let reason = if !ready {
-                    Some("CHAIN_NOT_READY")
-                } else {
-                    v.graph
-                        .excluded_pools
-                        .get(&pool.pool_id)
-                        .map(String::as_str)
-                        .or(if available {
-                            None
-                        } else {
-                            Some("NO_SEARCHABLE_EDGE")
-                        })
-                };
+                let reason = v
+                    .graph
+                    .excluded_pools
+                    .get(&pool.pool_id)
+                    .map(String::as_str)
+                    .or(if !ready {
+                        Some("CHAIN_NOT_READY")
+                    } else if !available {
+                        Some("NO_SEARCHABLE_EDGE")
+                    } else {
+                        None
+                    });
                 let protocol_view = v
                     .protocol_views
                     .get(&format!("{}@{}", pool.protocol, pool.adapter_version))
