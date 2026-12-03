@@ -204,7 +204,7 @@ def read_http(url,token,body=None):
     except (OSError,ValueError) as e:return {'status':None,'error':str(e)}
 
 def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=None,freshness_ms=FRESHNESS,
-        reverse_expected_amount=None):
+        reverse_expected_amount=None, check_slipstream_exact_out=False):
     capture_=load_json(directory/'capture.json');row=capture_['catalog_row'];source=ROOT/row['directory'];native=load_json(source/'fork-execution.json');case=next(c for c in native['cases'] if c['catalog_deployment_id']==row['id']);require(not output.exists(),'NEW_NORMAL_PROCESS_OUTPUT_REQUIRED');output.mkdir(parents=True)
     fixture=(rpc_factory or FixedRPC)(source,captured_calls(capture_),capture_['public_batches']);require(fixture.genesis['hash']==row['genesis_hash'],'NORMAL_GENESIS_CHAIN_FINGERPRINT');server=fixture.serve();processes=[];streams=[];result={'schema_version':1,'id':row['id'],'chain':row['chain'],'profile':capture_['profile'],'fixed_H':row['anchor'],'capture':reference(directory/'capture.json'),'normal_parser_router_quote_observed':False,'pool_gross_equals_original_VM_recipient_delta':False,'original_VM_recipient_delta':case['actual_net_recipient'],'original_VM_reference':reference(source/'fork-execution.json'),'network_requests_during_process_replay':0,'additional_public_ABI_results_MPT_proven':False,'production_build_executed':False,'Go_SPEC3_claimed':False,'PG_Kafka_claimed':False,'current_quote_freshness_claimed':False,'authority':'actual public ABI bytes -> normal Go state decoder -> existing HTTP development journal -> normal Rust Router; finite one-pool exact-input differential'}
     try:
@@ -258,6 +258,30 @@ def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=
                         routes[0]['path']['tokens']==[reverse_request['sellToken'],reverse_request['buyToken']],
                         'NORMAL_REVERSE_QUOTE_POOL_SCOPE')
                 require(str(reverse['grossBuyAmount'])==reverse_expected_amount, 'NORMAL_REVERSE_QUOTE_AMOUNT')
+            if check_slipstream_exact_out:
+                target_output = str(case['actual_net_recipient'])
+                exact_out_request = {
+                    'chainKey': chain,
+                    'kind': 'EXACT_OUT',
+                    'sellToken': request['sellToken'],
+                    'buyToken': request['buyToken'],
+                    'buyAmount': target_output,
+                    'maxSellAmount': request['sellAmount'],
+                    'slippageBps': 0,
+                    'verification': 'FAST',
+                }
+                exact_out = read_http(router+'/v1/quote', token, exact_out_request)
+                result['slipstream_exact_out'] = {'request': exact_out_request, 'reply': exact_out}
+                require(exact_out['status'] == 200, 'NORMAL_SLIPSTREAM_EXACT_OUT_REJECTED')
+                body = exact_out['body']
+                require(body['snapshotRef'] == q['snapshotRef'] and body['estimateOnly'] is True
+                        and body['kind'] == 'EXACT_OUT', 'NORMAL_SLIPSTREAM_EXACT_OUT_BINDING')
+                route, = body['routes']
+                require([edge['pool_id'] for edge in route['edges']] == [row['pool']],
+                        'NORMAL_SLIPSTREAM_EXACT_OUT_POOL_SCOPE')
+                require(0 < int(body['requiredSellAmount']) <= int(request['sellAmount'])
+                        and int(body['grossBuyAmount']) >= int(target_output),
+                        'NORMAL_SLIPSTREAM_EXACT_OUT_SEALED_INPUT_BOUND')
         result['parser_status']=read_http(parser+'/internal/chains/'+chain+'/status',token)
     except Exception as e:result.update(error_type=type(e).__name__,error=str(e))
     finally:

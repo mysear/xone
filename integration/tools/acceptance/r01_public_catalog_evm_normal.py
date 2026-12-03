@@ -143,7 +143,7 @@ class StageFixedRPC(FixedRPC):
         return super().dispatch(method,params)
 
 def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
-            *, reverse_expected_amount=None, getter_timeout_seconds=180):
+            *, reverse_expected_amount=None, getter_timeout_seconds=180, check_slipstream_exact_out=False):
     require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 180,'NORMAL_PROCESS_TIMEOUT_BUDGET')
     require(type(getter_timeout_seconds) is int and 1 <= getter_timeout_seconds <= 600,
             'NORMAL_GETTER_TIMEOUT_BUDGET')
@@ -165,10 +165,14 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
     storage = actual.get('storage_reads', [])
     require(actual['calls']==probe['calls'] and actual['anchor']==probe['anchor'] and storage==probe.get('storage_reads', []),'NORMAL_GETTER_REPLAY_BYTES_CHANGED');validate_cache(capture,actual)
     row=capture['catalog_row'];original=json.loads(read_blob(ROOT,capture['original_execution']));case=next(c for c in original['cases'] if c['catalog_deployment_id']==row['id']);wall_ms=int(time.time()*1000);header_ms=original['anchor']['timestamp']*1000;require(header_ms<=wall_ms+30000,'NORMAL_FUTURE_ORIGINAL_HEADER');freshness=max(60000,wall_ms-header_ms+120000)
+    if check_slipstream_exact_out:
+        require(row['id'] == 'base-aerodrome-slipstream' and not permit_getter_rejection,
+                'NORMAL_SLIPSTREAM_EXACT_OUT_SCOPE')
     result = normal_run(
         directory, output, timeout_seconds, parser_bin, router_bin,
         rpc_factory=lambda source, calls, refs: StageFixedRPC(source, calls, refs, directory, storage),
         freshness_ms=freshness, reverse_expected_amount=reverse_expected_amount,
+        check_slipstream_exact_out=check_slipstream_exact_out,
     )
     q = result.get('quote', {}).get('body', {})
     gross=q.get('grossBuyAmount');quoted=result['normal_parser_router_quote_observed'];delta=int(case['recipient_after'])-int(case['recipient_before']);exact=not permit_getter_rejection and quoted and int(gross)==delta==int(case['actual_net_recipient'])
@@ -198,13 +202,16 @@ def main():
     parser.add_argument('--record-getter-rejection', action='store_true')
     parser.add_argument('--timeout-seconds', type=int, default=35)
     parser.add_argument('--reverse-expected-amount', help='Expected reverse output in atomic units, for the forward output as input')
+    parser.add_argument('--check-slipstream-exact-out', action='store_true',
+                        help='Check the wallet-free quote against the sealed exact-input upper bound')
     args = parser.parse_args()
     output = args.out.resolve()
     require(output.is_relative_to((ROOT/'integration/artifacts/local').resolve()) and output.name.startswith('r01-public-'),
             'OWNED_NORMAL_OUTPUT')
     report = execute(args.case_directory.resolve(), args.probe.resolve(), output, args.parser_bin,
                      args.router_bin, args.record_getter_rejection, args.timeout_seconds,
-                     reverse_expected_amount=args.reverse_expected_amount)
-    if args.reverse_expected_amount is not None and report['remaining']:
+                     reverse_expected_amount=args.reverse_expected_amount,
+                     check_slipstream_exact_out=args.check_slipstream_exact_out)
+    if (args.reverse_expected_amount is not None or args.check_slipstream_exact_out) and report['remaining']:
         raise SystemExit(1)
 if __name__=='__main__':main()
