@@ -77,7 +77,11 @@ impl Visitor<'_> for Key {
             (Meta, "fee") => ("fee", Full),
             (Message, "transactionConfig") => ("transactionConfig", Shape),
             (Message, "header") => ("header", Header),
+            (Message, "accountKeys") => ("accountKeys", Full),
+            (Message, "recentBlockhash") => ("recentBlockhash", Full),
             (Header, "numRequiredSignatures") => ("numRequiredSignatures", Full),
+            (Header, "numReadonlySignedAccounts") => ("numReadonlySignedAccounts", Full),
+            (Header, "numReadonlyUnsignedAccounts") => ("numReadonlyUnsignedAccounts", Full),
             _ => return Ok(None),
         }))
     }

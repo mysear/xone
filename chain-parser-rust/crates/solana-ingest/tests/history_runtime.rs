@@ -810,8 +810,10 @@ async fn public_history_rpc(
                         "version": if mode == 9 { 2 } else { 1 },
                         "transaction": {
                             "signatures": [bs58::encode([9u8; 64]).into_string()],
-                            "message": {"accountKeys":[], "instructions":[], "recentBlockhash":blockhash(0),
-                                        "header":{"numRequiredSignatures":1},
+                            "message": {"accountKeys":[blockhash(1)], "instructions":[], "recentBlockhash":blockhash(0),
+                                        "header":{"numRequiredSignatures":1,
+                                                  "numReadonlySignedAccounts":0,
+                                                  "numReadonlyUnsignedAccounts":0},
                                         "transactionConfig":{"computeUnitLimit":300000}}
                         },
                         "meta": {"fee":5000,"err":null}

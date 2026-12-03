@@ -172,7 +172,10 @@ mod transaction_version_tests {
             "version": 1,
             "transaction": {
                 "message": {
-                    "header": {"numRequiredSignatures": 1},
+                    "header": {"numRequiredSignatures": 1, "numReadonlySignedAccounts": 0,
+                               "numReadonlyUnsignedAccounts": 0},
+                    "accountKeys": [bs58::encode([1u8; 32]).into_string()],
+                    "recentBlockhash": bs58::encode([2u8; 32]).into_string(),
                     "transactionConfig": {"computeUnitLimit": 300000},
                 },
                 "signatures": [signature],
@@ -190,6 +193,10 @@ mod transaction_version_tests {
             ("/transaction/signatures", json!([])),
             ("/transaction/signatures/0", json!("too short")),
             ("/transaction/message/header/numRequiredSignatures", json!(2)),
+            ("/transaction/message/header/numReadonlySignedAccounts", json!(1)),
+            ("/transaction/message/header/numReadonlyUnsignedAccounts", json!(1)),
+            ("/transaction/message/accountKeys/0", json!("invalid")),
+            ("/transaction/message/recentBlockhash", json!("invalid")),
             ("/meta", Value::Null),
             ("/meta/fee", json!("5000")),
         ] {
@@ -257,17 +264,7 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
                 || !t["transaction"].is_object()
                 || t["meta"].get("err").is_none()
                 || t["meta"]["fee"].as_u64().is_none()
-                || !t["transaction"]["message"].is_object()
-                || t["transaction"]["signatures"].as_array().is_none_or(|s| {
-                    let required = t["transaction"]["message"]["header"]["numRequiredSignatures"]
-                        .as_u64();
-                    s.is_empty()
-                        || s.len() > u8::MAX as usize
-                        || required != Some(s.len() as u64)
-                        || s.iter().any(|v| {
-                            v.as_str().is_none_or(|s| !fixed_base58::<64>(s, 88))
-                        })
-                })
+                || !valid_transaction_message(&t["transaction"])
         })
     {
         return Err(err("HISTORY_TRANSACTIONS_UNKNOWN"));
@@ -279,6 +276,37 @@ fn block_transactions<'a>(options: &Value, block: &'a Value) -> Result<&'a [Valu
         return Err(err("HISTORY_TRANSACTION_VERSION"));
     }
     Ok(tx)
+}
+
+fn valid_transaction_message(transaction: &Value) -> bool {
+    let message = &transaction["message"];
+    let header = &message["header"];
+    let (Some(signatures), Some(keys)) = (
+        transaction["signatures"].as_array(),
+        message["accountKeys"].as_array(),
+    ) else {
+        return false;
+    };
+    let signers = signatures.len();
+    signers > 0
+        && signers <= u8::MAX as usize
+        && signers <= keys.len()
+        && keys.len() <= 256
+        && header["numRequiredSignatures"].as_u64() == Some(signers as u64)
+        // The first signed account pays the fee and must be writable.
+        && header["numReadonlySignedAccounts"]
+            .as_u64()
+            .is_some_and(|count| count < signers as u64)
+        && header["numReadonlyUnsignedAccounts"]
+            .as_u64()
+            .is_some_and(|count| count <= (keys.len() - signers) as u64)
+        && message["recentBlockhash"].as_str().is_some_and(hash32)
+        && keys.iter().all(|key| key.as_str().is_some_and(hash32))
+        && signatures.iter().all(|signature| {
+            signature
+                .as_str()
+                .is_some_and(|s| fixed_base58::<64>(s, 88))
+        })
 }
 
 fn verify_block_signatures(transactions: &[Value], witness: &Value) -> Result<()> {
