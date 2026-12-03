@@ -46,6 +46,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
         "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
         "independentGridTraversalPolicy": xone_optimizer::GRID_TRAVERSAL_POLICY,
+        "splitEvaluationPolicy": xone_optimizer::SPLIT_EVALUATION_POLICY,
         "splitParts": config.routing.split_parts,
         "quoteTimeoutMs": config.api.quote_timeout_ms,
         "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,
@@ -57,7 +58,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/28",
+        "version": "quote-search-policy/29",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
