@@ -837,6 +837,14 @@ fn prune_completed(s: &mut State, limits: &HistoryLimits) {
 }
 fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()> {
     if gaps.len() as u64 > limits.max_records.saturating_add(limits.max_jobs as u64) {
+        if let Some(from) = gaps
+            .iter()
+            .filter(|gap| gap.from <= gap.to && gap.to < s.head.slot)
+            .map(|gap| gap.from)
+            .min()
+        {
+            s.tail_from = s.tail_from.min(from);
+        }
         return Err(err("HISTORY_QUEUE_BUDGET"));
     }
     let mut ranges = Vec::new();
@@ -910,7 +918,9 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
                     .min_by_key(|j| j.from)
                     .map(|j| j.id.clone())
                 else {
-                    s.tail_from = s.tail_from.min(from);
+                    // Earlier ranges in this ordered pass are already
+                    // represented by a queued job or durable coverage.
+                    s.tail_from = from;
                     return Err(err("HISTORY_QUEUE_BUDGET"));
                 };
                 s.jobs.remove(&id);
@@ -1122,16 +1132,6 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
         }
         if let Err(e) = add_ranges(&mut state, &ranges, &reg.limits) {
             state.gap_sync_pending = true;
-            if e.0 == "HISTORY_QUEUE_BUDGET" {
-                if let Some(from) = ranges
-                    .iter()
-                    .filter(|r| r.from <= r.to && r.to < state.head.slot)
-                    .map(|r| r.from)
-                    .min()
-                {
-                    state.tail_from = state.tail_from.min(from);
-                }
-            }
             state.last_error = e.0;
         }
     }
