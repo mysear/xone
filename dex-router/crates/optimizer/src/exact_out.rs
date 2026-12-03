@@ -971,25 +971,21 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if off_grid.len() == 0
-            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
+        if limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
             && solver.supports_independent_grid()
         {
-            used_independent_grid = true;
-            if solver.independent_grid(splits, &mut completed)? {
-                grid_exhaustive = !seed_limited && !solver.exhausted;
-                return Ok(());
-            }
-            used_independent_grid = false;
+            used_independent_grid = solver.independent_grid(splits, &mut completed)?;
         }
-        if splits >= 3 && count > limits.max_evaluations {
-            solver.seed_large_splits(splits, &mut completed)?;
-        }
-        for depth in 2..=splits {
-            if solver.exhausted {
-                break;
+        if !used_independent_grid && !solver.exhausted {
+            if splits >= 3 && count > limits.max_evaluations {
+                solver.seed_large_splits(splits, &mut completed)?;
             }
-            solver.enumerate(&mut Vec::new(), 0, depth, &completed)?;
+            for depth in 2..=splits {
+                if solver.exhausted {
+                    break;
+                }
+                solver.enumerate(&mut Vec::new(), 0, depth, &completed)?;
+            }
         }
         grid_exhaustive = !seed_limited && !solver.exhausted;
         if off_grid.len() != 0 && !solver.exhausted {
