@@ -148,11 +148,15 @@ func (r *CatalogRuntime) DiscoverHeight(ctx context.Context, ns ingest.CatalogNa
 	if err = r.check(ctx, revision); err != nil {
 		return nil, err
 	}
-	block.Raw, err = r.options.Archive.PutPinned(ingest.Owner{Chain: block.Chain, Height: height, Hash: header.Hash, ProviderID: client.Providers()[0].ID}, raw, r.pinReference(ns, header.Hash))
-	if err != nil {
-		return nil, err
-	}
-	return r.discover(ctx, ns, block, revision)
+	owner := ingest.Owner{Chain: block.Chain, Height: height, Hash: header.Hash, ProviderID: client.Providers()[0].ID}
+	var candidates []ingest.FactoryCandidate
+	err = r.options.Archive.WithRaw(owner, raw, func(ref ingest.RawRef) error {
+		block.Raw = ref
+		found, err := r.discover(ctx, ns, block, revision)
+		candidates = found
+		return err
+	})
+	return candidates, err
 }
 
 // observesFactoryCreation limits retained proofs to the configured deployment

@@ -390,6 +390,30 @@ func (a *Archive) PutPinned(owner Owner, data []byte, reference string) (RawRef,
 	return ref, nil
 }
 
+// WithRaw keeps a newly captured object available while the caller verifies it
+// and decides whether to give it a durable owner pin.
+func (a *Archive) WithRaw(owner Owner, data []byte, use func(RawRef) error) error {
+	a.mu.Lock()
+	ref, err := a.put(owner, data)
+	if err == nil {
+		if _, gone := a.reclaimed[ref.ID]; gone {
+			err = ErrRawReclaimed
+		} else {
+			a.active[ref.ID]++
+		}
+	}
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		a.mu.Lock()
+		a.active[ref.ID]--
+		a.mu.Unlock()
+	}()
+	return use(ref)
+}
+
 // ArchivedManifest makes external raw recovery discoverable after local GC and
 // restart. Verification is still mandatory against the configured trusted sink.
 func (a *Archive) ArchivedManifest(ref RawRef) (ArchiveManifest, error) {
