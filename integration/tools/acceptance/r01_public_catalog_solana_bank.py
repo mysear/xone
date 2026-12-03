@@ -576,8 +576,13 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                     and type(traversal.get('consumedSteps')) is int
                     and 0 <= traversal['consumedSteps'] <= traversal['maxTouchedTicks']
                     and type(traversal.get('budgetExhausted')) is bool
-                    and (not traversal['budgetExhausted'] or quality.get('budgetExhausted') is True),
+                    and (not traversal['budgetExhausted']
+                         or (traversal['consumedSteps'] == traversal['maxTouchedTicks']
+                             and quality.get('budgetExhausted') is True)),
                     'historical-router-replay-traversal-budget')
+        if isinstance(search, dict) and search.get('traversalLimitHit') is True:
+            require(traversal is not None,
+                    'historical-router-replay-traversal-limit-binding')
     return result
 
 
