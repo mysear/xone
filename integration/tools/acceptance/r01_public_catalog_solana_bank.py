@@ -767,6 +767,12 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
                     and estimate.get('chainKey') == request.get('chainKey')
                     for estimate, request in zip(estimates, request_rows)),
             'historical-router-replay-estimates')
+    if 'economic_policy_hash' in result:
+        economic_policy = result['economic_policy_hash']
+        require(isinstance(economic_policy, str) and len(economic_policy) == 64
+                and all(char in '0123456789abcdef' for char in economic_policy)
+                and all(estimate.get('economicPolicyHash') == economic_policy for estimate in estimates),
+                'historical-router-replay-economic-policy-binding')
     if 'quote_timeout_ms' in result:
         timeout_ms = result['quote_timeout_ms']
         require(type(timeout_ms) is int and timeout_ms > 0

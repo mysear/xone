@@ -192,6 +192,7 @@ pub fn replay_with_authority(
             }),
         )?;
         value["requestSha256"] = json!(hash(&request)?);
+        value["economicPolicyHash"] = json!(config.economic_hash);
         value["searchPolicyHash"] = json!(search_policy_hash);
         value["quality"]["quoteTimeoutMs"] = config.config.api.quote_timeout_ms.into();
         let result = value.as_object_mut().ok_or_else(bad)?;
@@ -221,6 +222,7 @@ pub fn replay_with_authority(
         "archive_checksum":archive_checksum,"bank_evidence_sha256":bank_evidence_sha256,
         "catalog_identity":report.catalog_identity,"block":block,"scope_hash":view.reference.scope_hash,
         "request_sha256":request_hash,"routing_policy_hash":hash(&config.config.routing)?,
+        "economic_policy_hash":config.economic_hash,
         "search_policy_hash":search_policy_hash,
         "search_policy_limits":crate::state_policy::search_policy_limits(config),
         "quote_timeout_ms":config.config.api.quote_timeout_ms,"estimate_request_binding_version":1,
