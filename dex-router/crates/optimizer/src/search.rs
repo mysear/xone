@@ -115,10 +115,10 @@ impl OptimizationLimits {
         splits: usize,
         has_full_probe: bool,
     ) -> usize {
-        if splits > 1 && !has_full_probe && path_count >= self.max_evaluations {
-            // The entire budget could go to full-amount replays even though
-            // the search found only partial routes. Leave room for splits.
-            self.max_evaluations / 2
+        if splits > 1 && path_count > 1 && !has_full_probe {
+            // With only partial probes, leave room to price multiple legs and
+            // replay a split even if there is enough budget to seed every path.
+            path_count.min(self.max_evaluations / 2)
         } else {
             path_count
         }
