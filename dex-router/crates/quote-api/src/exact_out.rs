@@ -337,6 +337,9 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
+                let can_refine_shared = || {
+                    !cancelled.load(Ordering::Relaxed) && Instant::now() < evidence_cutoff
+                };
                 let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
                     (None, None, None)
                 } else {
@@ -344,8 +347,8 @@ impl Api {
                         &cancelled,
                         evidence_cutoff,
                         || {
-                            xone_optimizer::shared_v2::quote_suffix_exact_out(
-                                &worker_view.pools, &commitment.allocation, funds,
+                            xone_optimizer::shared_v2::quote_suffix_exact_out_with_budget(
+                                &worker_view.pools, &commitment.allocation, funds, &can_refine_shared,
                             )
                             .map(|candidate| crate::shared_suffix_evidence(&commitment.plan_hash, candidate))
                             .transpose()
@@ -355,8 +358,8 @@ impl Api {
                         &cancelled,
                         evidence_cutoff,
                         || {
-                            xone_optimizer::shared_v2::quote_prefix_exact_out(
-                                &worker_view.pools, &commitment.allocation, funds,
+                            xone_optimizer::shared_v2::quote_prefix_exact_out_with_budget(
+                                &worker_view.pools, &commitment.allocation, funds, &can_refine_shared,
                             )
                             .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
                             .transpose()
@@ -366,8 +369,8 @@ impl Api {
                         &cancelled,
                         evidence_cutoff,
                         || {
-                            xone_optimizer::shared_v2::dag::quote_exact_out(
-                                &worker_view.pools, &commitment.allocation, funds,
+                            xone_optimizer::shared_v2::dag::quote_exact_out_with_budget(
+                                &worker_view.pools, &commitment.allocation, funds, &can_refine_shared,
                             )
                             .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
                             .transpose()

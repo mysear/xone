@@ -717,21 +717,30 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
+                let can_refine_shared = || {
+                    !cancelled.load(Ordering::Relaxed) && Instant::now() < evidence_cutoff
+                };
                 let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
                     (None, None, None)
                 } else {
                     let shared_suffix = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                        xone_optimizer::shared_v2::quote_suffix(&worker_view.pools, &plan.allocation)
+                        xone_optimizer::shared_v2::quote_suffix_with_budget(
+                            &worker_view.pools, &plan.allocation, &can_refine_shared,
+                        )
                             .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
                             .transpose()
                     })?;
                     let shared_prefix = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                        xone_optimizer::shared_v2::quote_prefix(&worker_view.pools, &plan.allocation)
+                        xone_optimizer::shared_v2::quote_prefix_with_budget(
+                            &worker_view.pools, &plan.allocation, &can_refine_shared,
+                        )
                             .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
                             .transpose()
                     })?;
                     let shared_dag = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                        xone_optimizer::shared_v2::dag::quote_exact_in(&worker_view.pools, &plan.allocation)
+                        xone_optimizer::shared_v2::dag::quote_exact_in_with_budget(
+                            &worker_view.pools, &plan.allocation, &can_refine_shared,
+                        )
                             .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
                             .transpose()
                     })?;

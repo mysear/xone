@@ -37,6 +37,17 @@ pub type SharedSuffixQuote = SharedFlowQuote;
 /// once by the suffix, and any prefix pools used more than once advance in
 /// route order. The suffix only moves across operations on different pools.
 pub fn quote_suffix(pools: &[Pool], allocation: &Allocation) -> Option<SharedSuffixQuote> {
+    quote_suffix_with_budget(pools, allocation, &|| true)
+}
+
+pub fn quote_suffix_with_budget(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+) -> Option<SharedSuffixQuote> {
+    if !can_continue() {
+        return None;
+    }
     let routes = &allocation.routes;
     if routes.len() < 2 || !allocation.refund.0.is_zero() {
         return None;
@@ -60,6 +71,7 @@ pub fn quote_suffix(pools: &[Pool], allocation: &Allocation) -> Option<SharedSuf
         &allocation.sell_amount,
         &original,
         None,
+        can_continue,
         |mut state, shares| {
             let mut merged_input = BigUint::zero();
             let mut steps = Vec::with_capacity(branches.len() + 1);
@@ -88,6 +100,18 @@ pub fn quote_suffix_exact_out(
     allocation: &ExactOutAllocation,
     funds: Funds<'_>,
 ) -> Option<SharedSuffixQuote> {
+    quote_suffix_exact_out_with_budget(pools, allocation, funds, &|| true)
+}
+
+pub fn quote_suffix_exact_out_with_budget(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+) -> Option<SharedSuffixQuote> {
+    if !can_continue() {
+        return None;
+    }
     if allocation.routes.len() < 2
         || allocation.target_output.0.is_zero()
         || allocation.gross_buy_amount.is_some()
@@ -124,6 +148,7 @@ pub fn quote_suffix_exact_out(
         &tail.amount_in,
         &original,
         Some(funds),
+        can_continue,
         |mut state, shares| {
             let mut used = BigUint::zero();
             let mut steps = Vec::with_capacity(branches.len() + 1);
@@ -155,6 +180,17 @@ pub fn quote_suffix_exact_out(
 
 /// Spend the total input on the common prefix once, then split its output.
 pub fn quote_prefix(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
+    quote_prefix_with_budget(pools, allocation, &|| true)
+}
+
+pub fn quote_prefix_with_budget(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+) -> Option<SharedFlowQuote> {
+    if !can_continue() {
+        return None;
+    }
     let routes = &allocation.routes;
     if routes.len() < 2 || !allocation.refund.0.is_zero() || allocation.sell_amount.0.is_zero() {
         return None;
@@ -180,6 +216,7 @@ pub fn quote_prefix(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlo
         &prefix_output,
         &original,
         None,
+        can_continue,
         |mut state, shares| {
             let mut steps = vec![prefix_step(
                 prefix,
@@ -210,6 +247,18 @@ pub fn quote_prefix_exact_out(
     allocation: &ExactOutAllocation,
     funds: Funds<'_>,
 ) -> Option<SharedFlowQuote> {
+    quote_prefix_exact_out_with_budget(pools, allocation, funds, &|| true)
+}
+
+pub fn quote_prefix_exact_out_with_budget(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+) -> Option<SharedFlowQuote> {
+    if !can_continue() {
+        return None;
+    }
     if allocation.routes.len() < 2
         || allocation.target_output.0.is_zero()
         || allocation.gross_buy_amount.is_some()
@@ -241,6 +290,7 @@ pub fn quote_prefix_exact_out(
         &allocation.target_output,
         &original,
         Some(funds),
+        can_continue,
         |mut state, shares| {
             let mut branch_input = BigUint::zero();
             let mut steps = Vec::with_capacity(branches.len() + 1);
@@ -298,17 +348,28 @@ fn select_split(
     amount: &Amount,
     original: &[BigUint],
     funds: Option<Funds<'_>>,
+    can_continue: &impl Fn() -> bool,
     replay: impl Fn(BTreeMap<String, Pool>, &[BigUint]) -> Option<SharedFlowQuote>,
 ) -> Option<SharedFlowQuote> {
     if original.iter().sum::<BigUint>() != amount.0 {
         return None;
     }
     let mut remaining = split::BRANCH_EVALUATIONS;
-    let Some(refined) = split::refine(&amount.0, original, branches, &state, funds, &mut remaining)
-    else {
-        return replay(state, original);
+    let Some(refined) = split::refine(
+        &amount.0,
+        original,
+        branches,
+        &state,
+        funds,
+        &mut remaining,
+        can_continue,
+    ) else {
+        return can_continue().then(|| replay(state, original)).flatten();
     };
     let basis = replay(state.clone(), original);
+    if !can_continue() {
+        return None;
+    }
     let adjusted = replay(state, &refined);
     preferred_flow(basis, adjusted, funds.is_some())
 }

@@ -167,6 +167,7 @@ impl<'a> Graph<'a> {
         state: &BTreeMap<String, Pool>,
         funds: Option<Funds<'_>>,
         remaining: &mut usize,
+        can_continue: &impl Fn() -> bool,
     ) -> bool {
         if shares.len() < 2 || *remaining / shares.len() < 2 {
             return false;
@@ -189,8 +190,15 @@ impl<'a> Graph<'a> {
             .iter()
             .map(|(_, units)| units.clone())
             .collect::<Vec<_>>();
-        let Some(units) = split::refine(&amount.0, &original, &paths, state, funds, remaining)
-        else {
+        let Some(units) = split::refine(
+            &amount.0,
+            &original,
+            &paths,
+            state,
+            funds,
+            remaining,
+            can_continue,
+        ) else {
             return false;
         };
         for ((_, share), units) in shares.iter_mut().zip(units) {
@@ -240,6 +248,17 @@ fn select_flow(
 }
 
 pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
+    quote_exact_in_with_budget(pools, allocation, &|| true)
+}
+
+pub fn quote_exact_in_with_budget(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+) -> Option<SharedFlowQuote> {
+    if !can_continue() {
+        return None;
+    }
     if allocation.routes.len() < 2 || !allocation.refund.0.is_zero() {
         return None;
     }
@@ -265,6 +284,7 @@ pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedF
                 allocation,
                 budget,
                 changed,
+                can_continue,
             )
         },
         false,
@@ -277,6 +297,7 @@ fn replay_exact_in(
     allocation: &Allocation,
     mut budget: usize,
     changed: &mut bool,
+    can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
     let mut steps = (0..graph.arcs.len()).map(|_| None).collect::<Vec<_>>();
     let mut balances = BTreeMap::from([(graph.sell, allocation.sell_amount.0.clone())]);
@@ -285,7 +306,11 @@ fn replay_exact_in(
         let mut shares: Vec<_> = graph
             .partition(&input, &graph.nodes[token].outgoing)
             .collect();
-        *changed |= graph.refine_branches(&input, &mut shares, &state, None, &mut budget);
+        *changed |=
+            graph.refine_branches(&input, &mut shares, &state, None, &mut budget, can_continue);
+        if !can_continue() {
+            return None;
+        }
         for (index, share) in shares {
             let edge = graph.arcs[index].edge;
             let edges = std::slice::from_ref(edge);
@@ -307,6 +332,18 @@ pub fn quote_exact_out(
     allocation: &ExactOutAllocation,
     funds: Funds<'_>,
 ) -> Option<SharedFlowQuote> {
+    quote_exact_out_with_budget(pools, allocation, funds, &|| true)
+}
+
+pub fn quote_exact_out_with_budget(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+) -> Option<SharedFlowQuote> {
+    if !can_continue() {
+        return None;
+    }
     if allocation.routes.len() < 2
         || allocation.gross_buy_amount.is_some()
         || allocation
@@ -339,6 +376,7 @@ pub fn quote_exact_out(
                 funds,
                 budget,
                 changed,
+                can_continue,
             )
         },
         true,
@@ -352,6 +390,7 @@ fn replay_exact_out(
     funds: Funds<'_>,
     mut budget: usize,
     changed: &mut bool,
+    can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
     let mut steps = (0..graph.arcs.len()).map(|_| None).collect::<Vec<_>>();
     let mut demand = BTreeMap::from([(graph.buy, allocation.target_output.0.clone())]);
@@ -360,7 +399,17 @@ fn replay_exact_out(
         let mut shares: Vec<_> = graph
             .partition(&wanted, &graph.nodes[token].incoming)
             .collect();
-        *changed |= graph.refine_branches(&wanted, &mut shares, &state, Some(funds), &mut budget);
+        *changed |= graph.refine_branches(
+            &wanted,
+            &mut shares,
+            &state,
+            Some(funds),
+            &mut budget,
+            can_continue,
+        );
+        if !can_continue() {
+            return None;
+        }
         for (index, share) in shares {
             let arc = &graph.arcs[index];
             let edges = std::slice::from_ref(arc.edge);

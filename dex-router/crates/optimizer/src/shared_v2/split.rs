@@ -82,9 +82,11 @@ pub(super) fn refine(
     state: &BTreeMap<String, Pool>,
     funds: Option<Funds<'_>>,
     remaining: &mut usize,
+    can_continue: &impl Fn() -> bool,
 ) -> Option<Vec<BigUint>> {
     let count = branches.len();
-    if !(2..=crate::MAX_SPLITS).contains(&count)
+    if !can_continue()
+        || !(2..=crate::MAX_SPLITS).contains(&count)
         || original.len() != count
         || *remaining / count < 2
     {
@@ -152,7 +154,7 @@ pub(super) fn refine(
                     amount,
                     quantity,
                     count,
-                    || true,
+                    can_continue,
                 )
                 .into_iter()
                 .filter(|proposal| proposal.len() == count)
@@ -179,6 +181,9 @@ pub(super) fn refine(
     let mut best: Option<(Vec<BigUint>, BigUint)> = None;
     let mut seen = BTreeSet::new();
     for proposal in proposals {
+        if !can_continue() {
+            return None;
+        }
         if *remaining < count {
             break;
         }
