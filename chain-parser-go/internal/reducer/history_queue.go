@@ -609,12 +609,10 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 			active++
 			return nil
 		}
-		for _, j := range d.Jobs {
+		first := sort.Search(len(d.Jobs), func(i int) bool { return d.Jobs[i].To >= cursor })
+		for _, j := range d.Jobs[first:] {
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			if j.To < cursor {
-				continue
 			}
 			if j.From > g.To {
 				break

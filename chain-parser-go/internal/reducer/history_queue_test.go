@@ -428,6 +428,38 @@ func TestHistoryQueueExtendsCompletedAdjacentRangeAtJobLimit(t *testing.T) {
 	}
 }
 
+func TestHistoryQueueRegistersDisjointBaselineRangesWithOneActiveSlot(t *testing.T) {
+	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	snapshot := historyBaseline(t)
+	snapshot.HistoryGaps = []domain.Gap{
+		{From: 1, To: 1, Reason: "HEAD_FIRST_HISTORY_DECOUPLED"},
+		{From: 3, To: 3, Reason: "HEAD_FIRST_HISTORY_DECOUPLED"},
+	}
+	if err = store.InstallBaseline(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	queue := historyQueue(t, store, 1)
+	ctx := context.Background()
+	for _, height := range []uint64{1, 3, snapshot.Reference.Block.Number} {
+		claim, err := queue.Claim(ctx, time.Now())
+		if err != nil || claim.Height != height {
+			t.Fatalf("claim for block %d: %+v, error: %v", height, claim, err)
+		}
+		if err = queue.Complete(ctx, claim, historyBatch(height), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, err := queue.Status(ctx)
+	if err != nil || !status.Complete || status.ActiveJobs != 0 || len(status.Covered) != 3 ||
+		status.PendingBaseline != nil || status.BacklogBlocks != 0 {
+		t.Fatalf("status after completing disjoint ranges: %+v, error: %v", status, err)
+	}
+}
+
 func checkUnregisteredBaselineAfterHeadAdvance(t *testing.T, replaceEpoch bool) {
 	t.Helper()
 	dir := t.TempDir()
