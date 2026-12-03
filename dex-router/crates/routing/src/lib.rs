@@ -602,22 +602,23 @@ fn retain_unique_ranked_routes<T>(
     edges: impl Fn(&T) -> &[Edge],
     capacity: impl Fn(&T) -> Option<&Amount>,
 ) {
-    let keep = {
+    let representatives = {
         let mut best_by_route = BTreeMap::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            let best: &mut usize = best_by_route.entry(edges(candidate)).or_insert(index);
-            // Keep the largest usable probe so the later capacity pass can
-            // combine shards using their demonstrated integer amounts.
+            let (_, best) = best_by_route.entry(edges(candidate)).or_insert((index, index));
             if capacity(candidate) > capacity(&candidates[*best]) {
                 *best = index;
             }
         }
-        let mut keep = vec![false; candidates.len()];
-        for index in best_by_route.into_values() {
-            keep[index] = true;
-        }
-        keep
+        best_by_route.into_values().collect::<Vec<_>>()
     };
+    let mut keep = vec![false; candidates.len()];
+    for (rank, largest_probe) in representatives {
+        // Keep the route's best observed rate for truncation and its largest
+        // usable probe for the later split-capacity pass.
+        candidates.swap(rank, largest_probe);
+        keep[rank] = true;
+    }
     let mut keep = keep.into_iter();
     candidates.retain(|_| keep.next() == Some(true));
 }
