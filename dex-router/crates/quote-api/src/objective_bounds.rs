@@ -89,6 +89,7 @@ pub(super) struct QuoteBounds {
     retained_mismatch: bool,
     graph: Option<GraphBoundEvaluation>,
     stopped_at_bound: bool,
+    single_route_evaluations: usize,
     off_grid_evaluations: usize,
     off_grid_pending: usize,
     selected_outside_grid: bool,
@@ -97,6 +98,7 @@ pub(super) struct QuoteBounds {
 pub(super) struct AllocationBounds {
     pub(super) deadline_hit: bool,
     pub(super) attained: Option<Bound>,
+    pub(super) single_route_evaluations: usize,
     pub(super) off_grid_evaluations: usize,
     pub(super) off_grid_pending: usize,
     pub(super) selected_outside_grid: bool,
@@ -155,6 +157,14 @@ impl QuoteBounds {
         if self.stopped_at_bound {
             quality["allocationSearch"]["stoppedAtAmountBound"] = true.into();
         }
+        let allocation = &mut quality["allocationSearch"];
+        allocation["singleRouteEvaluations"] = self.single_route_evaluations.into();
+        if let Some(total) = allocation["evaluations"].as_u64() {
+            allocation["gridRefinementEvaluations"] = total
+                .saturating_sub(self.single_route_evaluations as u64)
+                .saturating_sub(self.off_grid_evaluations as u64)
+                .into();
+        }
         if self.off_grid_pending > 0 {
             quality["allocationSearch"]["offGridPending"] = self.off_grid_pending.into();
         }
@@ -192,6 +202,7 @@ pub(super) fn evaluate<'a>(
             "eachCandidateAtMostOnce": true,
         }),
         stopped_at_bound: allocation.attained.is_some(),
+        single_route_evaluations: allocation.single_route_evaluations,
         off_grid_evaluations: allocation.off_grid_evaluations,
         off_grid_pending: allocation.off_grid_pending,
         selected_outside_grid: allocation.selected_outside_grid,
