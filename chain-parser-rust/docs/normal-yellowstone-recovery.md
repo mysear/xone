@@ -132,6 +132,19 @@ the number of claims, rounded down. Two full batches of durably committed
 pages raise the limit by one, up to the configured share. The internal
 status exposes this limit as `replay_parallel_pages`; `parallel_pages`
 still reports the configured per-chain limit for replay and archiving.
+Status also exposes `process_parallel_pages`, the shared replay ceiling,
+and `available_process_pages`, the currently unreserved capacity. The
+available count is sampled when status is read and can change immediately
+as another chain starts or finishes a batch. An idle chain's configured
+share remains its own per-batch ceiling.
+
+Queue admission returns unused page reservations immediately. Waiting for
+a reservation happens before leases are created. Stop and control changes
+are checked before RPC reads, blocking page preparation and archive upload.
+An archive upload uses the time left after page preparation within the
+same operation deadline. Blocking preparation is awaited to completion,
+so a slow storage operation can exceed that deadline before its result
+is checked. Owner-lock retries stop after their bounded wait expires.
 
 Full `getBlock` responses can use up to three quarters of the 16 MiB page
 budget before Base64 encoding, subject to `journal.max_payload_bytes`. The
