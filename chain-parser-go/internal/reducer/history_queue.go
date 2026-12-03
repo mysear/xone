@@ -971,20 +971,38 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 			st.BacklogBlocks = addHistoryRangeCount(st.BacklogBlocks, from, to)
 			st.LagBlocks = max(st.LagBlocks, head.Block.Number-from)
 		}
-		cursor := pending.Block.Number
-		for _, job := range d.Jobs {
-			if job.From > head.Block.Number || cursor > head.Block.Number {
-				break
-			}
-			if job.From > cursor {
-				addUnqueued(cursor, job.From-1)
-			}
-			if job.To >= cursor {
+		// The pending marker also gates registration of the owner's declared
+		// gaps. Count them once, even when they overlap the baseline interval.
+		ranges := append([]domain.Gap(nil), q.store.durableGaps...)
+		ranges = append(ranges, *st.PendingBaseline)
+		sort.Slice(ranges, func(i, j int) bool { return ranges[i].From < ranges[j].From })
+		var cursor uint64
+		jobIndex := 0
+		for _, gap := range ranges {
+			cursor = max(cursor, gap.From)
+			end := min(gap.To, head.Block.Number)
+			for cursor <= end && jobIndex < len(d.Jobs) {
+				job := d.Jobs[jobIndex]
+				if job.From > end {
+					break
+				}
+				if job.To < cursor {
+					jobIndex++
+					continue
+				}
+				if job.From > cursor {
+					addUnqueued(cursor, job.From-1)
+				}
 				cursor = job.To + 1
+				jobIndex++
 			}
-		}
-		if cursor <= head.Block.Number {
-			addUnqueued(cursor, head.Block.Number)
+			if cursor <= end {
+				addUnqueued(cursor, end)
+				if end == math.MaxUint64 {
+					break
+				}
+				cursor = end + 1
+			}
 		}
 	}
 	st.Declared = len(st.Jobs) > 0 || st.PendingBaseline != nil
