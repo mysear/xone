@@ -57,13 +57,14 @@ fn run() -> Result<()> {
         [flag, file] if flag == "--route-authority" => Some(read(Path::new(file), 1024)?),
         _ => return Err(usage()),
     };
+    let requests = read(Path::new(requests), 256 << 10)?;
     let config = xone_config::load(path, "dex-router")?;
     let result = xone_quote_api::historical_quote::replay_with_authority(
         &config,
         read(Path::new(report), 32 << 20)?,
         archive,
         evidence,
-        read(Path::new(requests), 256 << 10)?,
+        requests,
         authority,
     )?;
     println!("{result}");
