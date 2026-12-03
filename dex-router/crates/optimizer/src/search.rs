@@ -458,7 +458,8 @@ impl Solver<'_, '_, '_> {
                                 if self.evaluations.saturating_add(1) >= self.limits.max_evaluations
                                 {
                                     self.exhausted = true;
-                                    break 'states;
+                                    // Cached shard prices can still form a complete split.
+                                    continue;
                                 }
                                 self.evaluations += 1;
                                 let amount = Amount::checked(input)?;

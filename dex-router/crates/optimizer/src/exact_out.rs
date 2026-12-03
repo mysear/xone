@@ -325,7 +325,7 @@ impl Solver<'_, '_, '_> {
         let mut quotes = BTreeMap::<(usize, BigUint), Option<Amount>>::new();
         let mut best_mask: Option<usize> = None;
         let refinement = (|| {
-            'states: for mask in 0..count {
+            for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
                     continue;
                 }
@@ -364,7 +364,8 @@ impl Solver<'_, '_, '_> {
                                     // Keep an evaluation to replay the winner on the full snapshot.
                                     if self.evaluations + 1 >= self.limits.max_evaluations {
                                         self.exhausted = true;
-                                        break 'states;
+                                        // Cached shard prices can still form a complete split.
+                                        continue;
                                     }
                                     self.evaluations += 1;
                                     let target = Amount::checked(target)?;
