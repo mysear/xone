@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V31";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V32";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1094,7 +1094,7 @@ fn search_candidates_inner(
                         {
                             proposed = Some(partial);
                         }
-                        if from == sell && !full_is_usable && evaluations < budget.max_expansions
+                        if !full_is_usable && evaluations < budget.max_expansions
                             && !cutoff_reached(fallback.as_ref())
                         {
                             // A balanced shard establishes feasibility. One
@@ -1105,12 +1105,21 @@ fn search_candidates_inner(
                                 execution.check_deadline()?;
                                 evaluations += 1;
                                 if let Ok(quote) = probe_path(&next_edges, larger) {
-                                    if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) {
-                                        if proposed.as_ref().is_some_and(|smaller| {
-                                            compare_input_rates(smaller, &quote).is_lt()
-                                        }) {
-                                            rate_probe = proposed.take();
+                                    let smaller_has_better_rate = proposed.as_ref().is_some_and(|smaller| {
+                                        compare_input_rates(smaller, &quote).is_lt()
+                                    });
+                                    if from == sell {
+                                        if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) {
+                                            if smaller_has_better_rate {
+                                                rate_probe = proposed.take();
+                                            }
+                                            proposed = Some(quote);
                                         }
+                                    } else if !smaller_has_better_rate {
+                                        // A suffix competes with other paths
+                                        // from this intermediate token by rate.
+                                        // The sell-token input cap applies only
+                                        // after the remaining hops are added.
                                         proposed = Some(quote);
                                     }
                                 }
