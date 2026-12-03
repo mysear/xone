@@ -270,6 +270,27 @@ pub(super) fn split_proposals(
             proposals.push(proposal);
         }
     }
+    if let Some(center) = proposals.first().cloned() {
+        // Integer settlement can favor a nearby split even when the smooth
+        // model favors the center. Move one atom without dropping a leg.
+        let atom = BigUint::one();
+        'neighbors: for (donor, (_, amount)) in center.iter().enumerate() {
+            if amount <= &atom {
+                continue;
+            }
+            for receiver in (0..center.len()).filter(|&receiver| receiver != donor) {
+                if !can_continue() {
+                    break 'neighbors;
+                }
+                let mut neighbor = center.clone();
+                neighbor[donor].1 -= &atom;
+                neighbor[receiver].1 += &atom;
+                if !proposals.contains(&neighbor) {
+                    proposals.push(neighbor);
+                }
+            }
+        }
+    }
     proposals
 }
 
