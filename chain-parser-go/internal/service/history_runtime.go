@@ -345,11 +345,21 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		return true, nil
 	}
 	code := "HISTORY_SOURCE_RETRY"
-	if errors.Is(e, reducer.ErrHistoryCapacity) {
-		code = "HISTORY_CAPACITY_RETRY"
-	}
-	if ctx.Err() != nil {
+	switch {
+	case ctx.Err() != nil:
 		code = "HISTORY_CANCELED_RETRY"
+	case errors.Is(e, reducer.ErrHistoryCapacity):
+		code = "HISTORY_CAPACITY_RETRY"
+	case errors.Is(e, reducer.ErrHistoryParentDiscontinuity):
+		code = reducer.ErrHistoryParentDiscontinuity.Error()
+	case errors.Is(e, reducer.ErrHistoryTimestampDiscontinuity):
+		code = reducer.ErrHistoryTimestampDiscontinuity.Error()
+	case errors.Is(e, reducer.ErrHistoryBaselineAnchor):
+		code = reducer.ErrHistoryBaselineAnchor.Error()
+	case errors.Is(e, reducer.ErrHistoryRevision):
+		code = reducer.ErrHistoryRevision.Error()
+	case errors.Is(e, reducer.ErrHistoryDataset):
+		code = reducer.ErrHistoryDataset.Error()
 	}
 	// Releasing a claim is local durable cleanup, independent of source cancel.
 	// No source request, private-data escalation or online callback occurs here.

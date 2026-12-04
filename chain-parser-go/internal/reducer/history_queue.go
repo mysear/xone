@@ -21,12 +21,15 @@ import (
 )
 
 var (
-	ErrHistoryCapacity = errors.New("HISTORY_CAPACITY")
-	ErrHistoryClaim    = errors.New("HISTORY_CLAIM_REVOKED")
-	ErrHistoryIdle     = errors.New("HISTORY_IDLE")
-	ErrHistoryRevision = errors.New("HISTORY_CANONICAL_REVISION_CHANGED")
-	ErrHistoryDataset  = errors.New("HISTORY_DATASET_SCOPE_CHANGED")
-	ErrHistoryState    = errors.New("HISTORY_QUEUE_STATE")
+	ErrHistoryCapacity               = errors.New("HISTORY_CAPACITY")
+	ErrHistoryClaim                  = errors.New("HISTORY_CLAIM_REVOKED")
+	ErrHistoryIdle                   = errors.New("HISTORY_IDLE")
+	ErrHistoryRevision               = errors.New("HISTORY_CANONICAL_REVISION_CHANGED")
+	ErrHistoryDataset                = errors.New("HISTORY_DATASET_SCOPE_CHANGED")
+	ErrHistoryState                  = errors.New("HISTORY_QUEUE_STATE")
+	ErrHistoryParentDiscontinuity    = errors.New("HISTORY_PARENT_DISCONTINUITY")
+	ErrHistoryTimestampDiscontinuity = errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+	ErrHistoryBaselineAnchor         = errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
 )
 var historyQueueKey = []byte("history/jobs/v1")
 
@@ -888,7 +891,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	}
 	block := f.Blocks[0].Block
 	if j.LastHash != "" && block.ParentHash != j.LastHash {
-		return errors.New("HISTORY_PARENT_DISCONTINUITY")
+		return ErrHistoryParentDiscontinuity
 	}
 	if e = checkHistoryAnchor(block, j.Baseline); e != nil {
 		return e
@@ -1171,10 +1174,10 @@ func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef)
 			parent, child = neighbor, block
 		}
 		if child.ParentHash != parent.Hash {
-			return errors.New("HISTORY_PARENT_DISCONTINUITY")
+			return ErrHistoryParentDiscontinuity
 		}
 		if child.TimestampMS < parent.TimestampMS {
-			return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+			return ErrHistoryTimestampDiscontinuity
 		}
 	}
 	return nil
@@ -1228,20 +1231,20 @@ func checkHistoryAnchor(block, anchor domain.BlockRef) error {
 	}
 	if block.ChainKey != anchor.ChainKey ||
 		((block.Number == anchor.Number || block.Hash == anchor.Hash) && block != anchor) {
-		return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+		return ErrHistoryBaselineAnchor
 	}
 	if (block.Number < anchor.Number && block.TimestampMS > anchor.TimestampMS) ||
 		(block.Number > anchor.Number && block.TimestampMS < anchor.TimestampMS) {
-		return errors.New("HISTORY_TIMESTAMP_DISCONTINUITY")
+		return ErrHistoryTimestampDiscontinuity
 	}
 	if anchor.Number > 0 && block.Number == anchor.Number-1 {
 		if block.Hash != anchor.ParentHash {
-			return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+			return ErrHistoryBaselineAnchor
 		}
 	}
 	if block.Number > 0 && block.Number-1 == anchor.Number {
 		if block.ParentHash != anchor.Hash {
-			return errors.New("HISTORY_BASELINE_ANCHOR_MISMATCH")
+			return ErrHistoryBaselineAnchor
 		}
 	}
 	return nil
