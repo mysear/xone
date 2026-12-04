@@ -16,6 +16,35 @@ pub fn supports_classic_profile(protocol: &str) -> bool {
 pub fn supports_swap_profile(protocol: &str) -> bool {
     supports_classic_profile(protocol) || protocol == crate::orca_token_2022::PROFILE
 }
+
+pub(super) fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
+    let mut programs = std::collections::BTreeMap::new();
+    for pool in pools {
+        let Some(state) = &pool.orca_whirlpool else {
+            continue;
+        };
+        let key = (
+            pool.chain_key.as_str(),
+            state.bank_slot,
+            state.program_id.as_str(),
+        );
+        // Different Whirlpool profiles can share one deployed program.
+        let identity = (
+            state.programdata.as_str(),
+            state.deployed_slot,
+            state.program_code_sha256.as_str(),
+            state.token_program_code_sha256.as_str(),
+        );
+        if programs
+            .insert(key, identity)
+            .is_some_and(|old| old != identity)
+        {
+            return Err(err("ORCA_SHARED_PROGRAM_VERSION_CONFLICT"));
+        }
+    }
+    Ok(())
+}
+
 pub const PROGRAM_DATA: &str = "CtXfPzz36dH5Ws4UYKZvrQ1Xqzn42ecDW6y8NKuiN8nD";
 pub const PROGRAM_ID: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 pub const MIN_TICK: i32 = -443636;

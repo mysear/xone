@@ -16,6 +16,7 @@ pub fn validate_pool_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>)
     spl_token_2022::validate_pool_banks(&rows)?;
     pump::validate_dependencies(rows.iter().copied())?;
     raydium::validate_dependencies(rows.iter().copied())?;
+    orca::validate_dependencies(rows.iter().copied())?;
     infinity_bin::validate_dependencies(rows.iter().copied())?;
     trident::validate_dependencies(rows.iter().copied())
 }
