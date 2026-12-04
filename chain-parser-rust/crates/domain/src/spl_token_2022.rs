@@ -140,12 +140,13 @@ impl TransferFeeAccount {
     }
 }
 
-/// Bind executable identity, mint ownership, and known decimals across
-/// Solana pools from the same bank.
+/// Bind the clock, executable identity, mint ownership, and known decimals
+/// across Solana pools from the same bank.
 pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
     use std::collections::BTreeMap;
 
     let mut banks = BTreeMap::new();
+    let mut clocks = BTreeMap::new();
     let mut mints = BTreeMap::new();
     let mut mint_decimals = BTreeMap::new();
     for pool in pools {
@@ -153,6 +154,7 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
             let token = state.token2022.as_ref();
             (
                 state.slot,
+                (state.timestamp, token.map(|token| token.bank_epoch)),
                 token.map(|token| {
                     (
                         token.bank_epoch,
@@ -169,6 +171,7 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
             let token = state.token_2022.as_ref();
             (
                 state.bank_slot,
+                (state.bank_unix_timestamp, Some(state.bank_epoch)),
                 token.map(|token| {
                     (
                         state.bank_epoch,
@@ -187,15 +190,32 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
         let raydium = pool
             .raydium_cpmm
             .as_ref()
-            .map(|state| (state.bank_slot, state.mint0_decimals, state.mint1_decimals))
-            .or_else(|| {
-                pool.raydium_clmm
-                    .as_ref()
-                    .map(|state| (state.bank_slot, state.mint0_decimals, state.mint1_decimals))
+            .map(|state| {
+                (
+                    state.bank_slot,
+                    (state.bank_unix_timestamp, Some(state.bank_epoch)),
+                    [Some(state.mint0_decimals), Some(state.mint1_decimals)],
+                )
             })
-            .map(|(slot, first, second)| (slot, None, [None, None], [Some(first), Some(second)]));
-        for (slot, identity, assets, decimals) in [meteora, orca, raydium].into_iter().flatten() {
+            .or_else(|| {
+                pool.raydium_clmm.as_ref().map(|state| {
+                    (
+                        state.bank_slot,
+                        (state.bank_unix_timestamp, Some(state.bank_epoch)),
+                        [Some(state.mint0_decimals), Some(state.mint1_decimals)],
+                    )
+                })
+            })
+            .map(|(slot, clock, decimals)| (slot, clock, None, [None, None], decimals));
+        for (slot, clock, identity, assets, decimals) in
+            [meteora, orca, raydium].into_iter().flatten()
+        {
             let bank = (&pool.chain_key, slot);
+            let (timestamp, epoch) = clocks.entry(bank).or_insert(clock);
+            if *timestamp != clock.0 || matches!((*epoch, clock.1), (Some(a), Some(b)) if a != b) {
+                return Err(err("SOLANA_SNAPSHOT_CLOCK_CONFLICT"));
+            }
+            *epoch = epoch.or(clock.1);
             if let Some(identity) = identity {
                 if banks
                     .insert(bank, identity)
