@@ -356,7 +356,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 	revision := q.revision()
 	changed := d.Version != 2 || d.DatasetID != dataset || d.Revision != revision
 	if changed {
-		if len(d.Jobs) > 0 || d.FactBlocks > 0 {
+		if d.FactBlocks > 0 {
 			old, e := json.Marshal(d)
 			if e != nil {
 				return e
@@ -413,6 +413,9 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 		}
 		d.Jobs = jobs
 		d.FactBlocks = 0
+		if e := q.restoreHistoryCoverage(d, dataset, revision); e != nil {
+			return e
+		}
 	}
 	if changed || d.OwnerScope != q.store.durable.ScopeHash || d.OwnerGeneration != q.store.durable.OnlineGeneration {
 		for i := range d.Jobs {
@@ -426,6 +429,64 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 	d.OwnerScope = q.store.durable.ScopeHash
 	d.OwnerGeneration = q.store.durable.OnlineGeneration
 	d.CanonicalEpoch = q.store.durable.CanonicalEpoch
+	return nil
+}
+
+// Restore only the contiguous prefix of each requested interval, and only
+// from a manifest of the exact dataset and canonical revision.
+func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revision string) error {
+	var saved historyQueueDisk
+	err := q.readLocked([]byte("history/manifests/"+dataset+"/"+revision), &saved)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if saved.DatasetID != dataset || saved.Revision != revision || saved.Chain != d.Chain ||
+		saved.Owner != d.Owner || saved.Assignment > q.store.assignment {
+		return ErrHistoryState
+	}
+	if err = validateHistoryDisk(saved); err != nil {
+		return err
+	}
+	for i := range d.Jobs {
+		job := &d.Jobs[i]
+		first := sort.Search(len(saved.Jobs), func(i int) bool {
+			return saved.Jobs[i].To >= job.From
+		})
+		for _, archived := range saved.Jobs[first:] {
+			if archived.From > job.Next || archived.Next <= job.Next {
+				break
+			}
+			job.Next = min(job.To+1, archived.Next)
+			if job.Next == archived.Next {
+				job.LastHash = archived.LastHash
+			} else {
+				job.LastHash = ""
+			}
+			if job.Next > job.To {
+				break
+			}
+		}
+		if job.Next == job.From {
+			continue
+		}
+		if job.LastHash == "" {
+			var fact domain.FactBatch
+			if err = q.readLocked(historyFactKey(dataset, revision, job.Next-1), &fact); err != nil {
+				return err
+			}
+			if len(fact.Blocks) != 1 || fact.Blocks[0].Block.ChainKey != d.Chain ||
+				fact.Blocks[0].Block.Number != job.Next-1 {
+				return ErrHistoryState
+			}
+			job.LastHash = fact.Blocks[0].Block.Hash
+		}
+		job.Done = job.Next > job.To
+		d.FactBlocks += job.Next - job.From
+	}
+	compactCompletedHistoryJobs(d)
 	return nil
 }
 
