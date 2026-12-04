@@ -891,7 +891,8 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	}
 	registered := false
 	registrationBlocked := false
-	if pending.Block.ChainKey != "" {
+	if pending.Block.ChainKey != "" && (pending.Block.ChainKey != d.Chain ||
+		pending.Block.Number <= q.store.durable.Block.Number) {
 		ref := q.store.durable
 		previousJobs := append([]HistoryJob(nil), d.Jobs...)
 		e = q.registerBaseline(ctx, &d, ref, q.store.durableGaps, b)
@@ -1220,8 +1221,8 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		return HistoryQueueStatus{}, e
 	}
 	head := q.store.durable
-	if pending.Block.ChainKey == d.Chain && pending.Block.Number <= head.Block.Number {
-		st.PendingBaseline = &domain.Gap{From: pending.Block.Number, To: head.Block.Number, Reason: HistoryBaselineFactsGap}
+	if pending.Block.ChainKey == d.Chain {
+		st.PendingBaseline = &domain.Gap{From: pending.Block.Number, To: max(pending.Block.Number, head.Block.Number), Reason: HistoryBaselineFactsGap}
 		addUnqueued := func(from, to uint64) {
 			st.UnqueuedBlocks = addHistoryRangeCount(st.UnqueuedBlocks, from, to)
 			st.BacklogBlocks = addHistoryRangeCount(st.BacklogBlocks, from, to)
@@ -1230,7 +1231,9 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		// The pending marker also gates registration of the owner's declared
 		// gaps. Count them once, even when they overlap the baseline interval.
 		ranges := append(slices.Clone(pending.Gaps), q.store.durableGaps...)
-		ranges = append(ranges, *st.PendingBaseline)
+		if pending.Block.Number <= head.Block.Number {
+			ranges = append(ranges, *st.PendingBaseline)
+		}
 		sort.Slice(ranges, func(i, j int) bool { return ranges[i].From < ranges[j].From })
 		var cursor uint64
 		jobIndex := 0
