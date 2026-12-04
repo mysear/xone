@@ -318,6 +318,9 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		batch, candidates, err = adapter.ReadFactsAndCatalog(ctx, fmt.Sprintf("0x%x", height))
 	}
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return domain.FactBatch{}, nil, err
+		}
 		// Persist only a fixed, non-sensitive code; recorder/DLQ never touch online.
 		if e := h.recorder.quarantine("HISTORY_SOURCE_RETRY", "history"); e != nil {
 			err = errors.Join(err, e)

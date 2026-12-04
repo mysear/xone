@@ -533,6 +533,11 @@ func (c *Client) verifyEVMEndpoints(ctx context.Context, chain, genesis string, 
 		if errors.Is(e, ErrRecordingFailed) {
 			return nil, e
 		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// The caller withdrew the read. Preserve the last identity
+			// observation rather than quarantining an interrupted endpoint.
+			return verified, ctx.Err()
+		}
 		class := Classify(e)
 		s := c.state(url)
 		c.mu.Lock()
