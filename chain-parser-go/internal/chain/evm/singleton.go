@@ -268,23 +268,47 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 		return call(singletonSelector("extsload(bytes32)")+hex.EncodeToString(slot), 1)
 	}
 	var price, tick, protocolFee, lpFee *big.Int
+	var fee0, fee1 uint32
 	var liquidityRaw []byte
+	validateSlot := func() error {
+		if tick.Int64() < int64(domain.MinV3Tick) || tick.Int64() >= int64(domain.MaxV3Tick) {
+			return errors.New("SINGLETON_TICK_RANGE")
+		}
+		if (advanced == nil && (lpFee.Uint64() != uint64(v.LPFee) || lpFee.Uint64() >= 1000000)) ||
+			(advanced != nil && (lpFee.Uint64() > 1000000 || v.LPFee != domain.SingletonDynamicFeeFlag && lpFee.Uint64() != uint64(v.LPFee))) {
+			return errors.New("SINGLETON_LP_FEE_MISMATCH")
+		}
+		fee0, fee1 = uint32(protocolFee.Uint64())&0xfff, uint32(protocolFee.Uint64())>>12
+		maxProtocolFee := uint32(1000)
+		if p.Protocol == "pancake-infinity-cl" {
+			maxProtocolFee = 4000
+		}
+		if fee0 > maxProtocolFee || fee1 > maxProtocolFee {
+			return errors.New("SINGLETON_PROTOCOL_FEE_RANGE")
+		}
+		if domain.ValidateV3PriceTick(price, int32(tick.Int64())) != nil {
+			return errors.New("SINGLETON_PRICE_TICK_MISMATCH")
+		}
+		return nil
+	}
 	if p.Protocol == "uniswap-v4" {
-		slot, e := extsload(base)
+		_, e := callValidated(singletonSelector("extsload(bytes32)")+hex.EncodeToString(base), 1, func(slot []byte) error {
+			// The high 24 reserved bits of Slot0 must remain zero for this version.
+			if slot[0] != 0 || slot[1] != 0 || slot[2] != 0 {
+				return errors.New("SINGLETON_SLOT0_RESERVED")
+			}
+			price = new(big.Int).SetBytes(slot[12:])
+			tick = new(big.Int).SetBytes(slot[9:12])
+			if slot[9]&128 != 0 {
+				tick.Sub(tick, big.NewInt(1<<24))
+			}
+			protocolFee = new(big.Int).SetBytes(slot[6:9])
+			lpFee = new(big.Int).SetBytes(slot[3:6])
+			return validateSlot()
+		})
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		// The high 24 reserved bits of Slot0 must remain zero for this version.
-		if slot[0] != 0 || slot[1] != 0 || slot[2] != 0 {
-			return fail("SINGLETON_SLOT0_RESERVED")
-		}
-		price = new(big.Int).SetBytes(slot[12:])
-		tick = new(big.Int).SetBytes(slot[9:12])
-		if slot[9]&128 != 0 {
-			tick.Sub(tick, big.NewInt(1<<24))
-		}
-		protocolFee = new(big.Int).SetBytes(slot[6:9])
-		lpFee = new(big.Int).SetBytes(slot[3:6])
 		liquidityRaw, err = extsload(singletonSlotOffset(base, 3))
 	} else {
 		paused, e := call(singletonSelector("paused()"), 1)
@@ -325,25 +349,28 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 		if e != nil || fee.Uint64() != uint64(v.LPFee) || "0x"+hex.EncodeToString(key[160:192]) != v.Parameters {
 			return fail("SINGLETON_RETURNED_KEY_PARAMETERS")
 		}
-		slot, e := call(singletonSelector("getSlot0(bytes32)")+rawID[2:], 4)
+		_, e = callValidated(singletonSelector("getSlot0(bytes32)")+rawID[2:], 4, func(slot []byte) error {
+			var err error
+			price, err = wordUint(slot[:32], 160)
+			if err != nil {
+				return errors.New("SINGLETON_PRICE_WIDTH")
+			}
+			tick, err = wordInt(slot[32:64], 24)
+			if err != nil {
+				return errors.New("SINGLETON_TICK_WIDTH")
+			}
+			protocolFee, err = wordUint(slot[64:96], 24)
+			if err != nil {
+				return errors.New("SINGLETON_PROTOCOL_FEE_WIDTH")
+			}
+			lpFee, err = wordUint(slot[96:128], 24)
+			if err != nil {
+				return errors.New("SINGLETON_LP_FEE_WIDTH")
+			}
+			return validateSlot()
+		})
 		if e != nil {
 			return domain.Pool{}, e
-		}
-		price, e = wordUint(slot[:32], 160)
-		if e != nil {
-			return fail("SINGLETON_PRICE_WIDTH")
-		}
-		tick, e = wordInt(slot[32:64], 24)
-		if e != nil {
-			return fail("SINGLETON_TICK_WIDTH")
-		}
-		protocolFee, e = wordUint(slot[64:96], 24)
-		if e != nil {
-			return fail("SINGLETON_PROTOCOL_FEE_WIDTH")
-		}
-		lpFee, e = wordUint(slot[96:128], 24)
-		if e != nil {
-			return fail("SINGLETON_LP_FEE_WIDTH")
 		}
 		liquidityRaw, err = call(singletonSelector("getLiquidity(bytes32)")+rawID[2:], 1)
 	}
@@ -354,30 +381,7 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 	if err != nil {
 		return fail("SINGLETON_LIQUIDITY_WIDTH")
 	}
-	if tick.Int64() < int64(domain.MinV3Tick) || tick.Int64() >= int64(domain.MaxV3Tick) {
-		return fail("SINGLETON_TICK_RANGE")
-	}
-	if (advanced == nil && (lpFee.Uint64() != uint64(v.LPFee) || lpFee.Uint64() >= 1000000)) ||
-		(advanced != nil && (lpFee.Uint64() > 1000000 || v.LPFee != domain.SingletonDynamicFeeFlag && lpFee.Uint64() != uint64(v.LPFee))) {
-		return fail("SINGLETON_LP_FEE_MISMATCH")
-	}
-	fee0, fee1 := uint32(protocolFee.Uint64())&0xfff, uint32(protocolFee.Uint64())>>12
-	maxProtocolFee := uint32(1000)
-	if p.Protocol == "pancake-infinity-cl" {
-		maxProtocolFee = 4000
-	}
-	if fee0 > maxProtocolFee || fee1 > maxProtocolFee {
-		return fail("SINGLETON_PROTOCOL_FEE_RANGE")
-	}
 	core := domain.ConcentratedState{SqrtPriceX96: domain.Amount(price.String()), Tick: int32(tick.Int64()), Liquidity: domain.Amount(liquidity.String()), TickSpacing: v.TickSpacing, MaxSteps: v.MaxSteps, TickWords: []domain.V3BitmapWord{}, Ticks: []domain.V3Tick{}}
-	// Validate price/tick before deriving the bounded bitmap window.
-	low, _ := domain.SqrtRatioAtTick(core.Tick)
-	high, _ := domain.SqrtRatioAtTick(core.Tick + 1)
-	min, _ := domain.SqrtRatioAtTick(domain.MinV3Tick)
-	max, _ := domain.SqrtRatioAtTick(domain.MaxV3Tick)
-	if price.Sign() == 0 || price.Cmp(low) < 0 || price.Cmp(high) > 0 || price.Cmp(min) < 0 || price.Cmp(max) >= 0 {
-		return fail("SINGLETON_PRICE_TICK_MISMATCH")
-	}
 	center := floorDiv(floorDiv(core.Tick, v.TickSpacing), 256)
 	lower, upper := center-int32(v.TickWordRadius), center+int32(v.TickWordRadius)
 	minWord := floorDiv(floorDiv(domain.MinV3Tick, v.TickSpacing), 256)
