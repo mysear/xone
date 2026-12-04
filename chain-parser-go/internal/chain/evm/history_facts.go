@@ -178,20 +178,18 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 		return "", errors.New("HISTORY_SCOPE_LIMIT")
 	}
 	current := HistorySwapDecoderVersion(chain)
-	if version != current {
-		current = strings.TrimSuffix(current, domain.CLLiquidityDecoderSuffix)
-		if version != current {
-			current = strings.TrimSuffix(current, domain.PairLiquidityDecoderSuffix)
+	withoutCL := strings.TrimSuffix(current, domain.CLLiquidityDecoderSuffix)
+	withoutLiquidity := strings.TrimSuffix(withoutCL, domain.PairLiquidityDecoderSuffix)
+	base, trident := strings.CutSuffix(withoutLiquidity, domain.TridentLiquidityDecoderSuffix)
+	supported := version == domain.LegacyV2SwapDecoder ||
+		trident && version == base+domain.TridentShareDecoderSuffix
+	for _, decoder := range []string{current, withoutCL, withoutLiquidity} {
+		supported = supported || version == decoder
+		if base == domain.AvalancheLFJHistoryDecoder {
+			supported = supported || version == domain.AvalancheLFJLegacyHistoryDecoder+strings.TrimPrefix(decoder, base)
 		}
 	}
-	base, addsLiquidity := strings.CutSuffix(current, domain.TridentLiquidityDecoderSuffix)
-	priorTrident := addsLiquidity && version == base+domain.TridentShareDecoderSuffix
-	currentBase, _ := domain.SplitTridentSwapDecoder(current)
-	requestedBase, _ := domain.SplitTridentSwapDecoder(version)
-	priorLFJ := currentBase == domain.AvalancheLFJHistoryDecoder &&
-		requestedBase == domain.AvalancheLFJLegacyHistoryDecoder &&
-		strings.TrimPrefix(version, requestedBase) == strings.TrimPrefix(current, currentBase)
-	if version != domain.LegacyV2SwapDecoder && version != current && !priorTrident && !priorLFJ {
+	if !supported {
 		// Replay each prior decoder against its original pool coverage.
 		previous := chain
 		switch version {

@@ -75,6 +75,7 @@ Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一�
 普通读取与原生结算窗口共用 LFJ V2.1 回执对账。关闭 LFJ 事件发布时，已配置池的 Swap 日志仍参与窗口末端活跃价格档校验。
 
 Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在线结算使用 avalanche-lfj-v21-settled-swaps/2，两者均在每条逐 bin Swap 中保留 lfj_bin_id。旧版仍按原字段读取。在线结算将整个提交窗口内最后一次成交的 bin 与执行锚点的活跃 bin 核对。
+历史归档回放按记录中的 LFJ 解码版本及流动性后缀选择事实范围，并用该原始版本计算数据集标识。
 
 EVM 在线完整区块将 V3、Pancake V3 及 Slipstream 池最后一次 Swap 的平方根价格和 tick 与块末状态对账。活跃流动性仍取块末状态，因为 Swap 之后的 Mint 或 Burn 也能改变该值。
 
