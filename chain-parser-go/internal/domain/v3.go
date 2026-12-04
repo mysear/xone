@@ -182,6 +182,7 @@ func (v V3State) Validate() error {
 	if e != nil {
 		return e
 	}
+	var prefix, activePrefix, minPrefix, maxPrefix big.Int
 	for i, t := range v.Ticks {
 		if t.Tick != expected[i] {
 			return errors.New("V3_INCOMPLETE_TICKS")
@@ -197,6 +198,24 @@ func (v V3State) Validate() error {
 		if new(big.Int).Abs(net).Cmp(gross.Big()) > 0 {
 			return errors.New("V3_TICK_NET")
 		}
+		prefix.Add(&prefix, net)
+		if t.Tick <= v.Tick {
+			activePrefix.Set(&prefix)
+		}
+		if prefix.Cmp(&minPrefix) < 0 {
+			minPrefix.Set(&prefix)
+		}
+		if prefix.Cmp(&maxPrefix) > 0 {
+			maxPrefix.Set(&prefix)
+		}
+	}
+	// The active tick includes all initialized ticks at or below it.
+	// Bound every interval in the window using its cumulative net liquidity.
+	base := new(big.Int).Sub(liquidity.Big(), &activePrefix)
+	minPrefix.Add(&minPrefix, base)
+	maxPrefix.Add(&maxPrefix, base)
+	if minPrefix.Sign() < 0 || maxPrefix.BitLen() > 128 {
+		return errors.New("V3_WINDOW_LIQUIDITY")
 	}
 	return nil
 }

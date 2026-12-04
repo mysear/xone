@@ -1,5 +1,5 @@
 use crate::{err, wire, Amount, Result};
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -197,6 +197,10 @@ impl V3State {
         let num_ticks = MAX_TICK / self.tick_spacing - MIN_TICK / self.tick_spacing + 1;
         let max_gross =
             ((BigUint::one() << 128usize) - BigUint::one()) / BigUint::from(num_ticks as u32);
+        let mut prefix = BigInt::zero();
+        let mut active_prefix = BigInt::zero();
+        let mut min_prefix = BigInt::zero();
+        let mut max_prefix = BigInt::zero();
         for (i, t) in self.ticks.iter().enumerate() {
             if t.tick != expected[i] {
                 return Err(err("V3_INCOMPLETE_TICKS"));
@@ -208,6 +212,20 @@ impl V3State {
             if BigUint::from(net.unsigned_abs()) > t.liquidity_gross.0 {
                 return Err(err("V3_TICK_NET"));
             }
+            prefix += net;
+            if t.tick <= self.tick {
+                active_prefix.clone_from(&prefix);
+            }
+            if prefix < min_prefix {
+                min_prefix.clone_from(&prefix);
+            }
+            if prefix > max_prefix {
+                max_prefix.clone_from(&prefix);
+            }
+        }
+        let base = BigInt::from(self.liquidity.0.clone()) - active_prefix;
+        if (min_prefix + &base).sign() == Sign::Minus || (max_prefix + base).bits() > 128 {
+            return Err(err("V3_WINDOW_LIQUIDITY"));
         }
         Ok(())
     }
