@@ -1311,8 +1311,15 @@ func (q *HistoryQueue) CurrentFacts(ctx context.Context, n uint64) (HistoryFactV
 		return view, ErrHistoryRevision
 	}
 	view.DatasetID, view.Revision = d.DatasetID, d.Revision
-	e = q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &view.Facts)
-	return view, e
+	facts, e := q.readFactsLocked(d.DatasetID, d.Revision, n)
+	if e != nil {
+		return view, e
+	}
+	if q.options.DecoderVersion != "" && facts.DecoderVersion != q.options.DecoderVersion {
+		return view, ErrHistoryDataset
+	}
+	view.Facts = facts
+	return view, nil
 }
 func (q *HistoryQueue) FactsAt(ctx context.Context, dataset, revision string, n uint64) (domain.FactBatch, error) {
 	var f domain.FactBatch
@@ -1327,8 +1334,22 @@ func (q *HistoryQueue) FactsAt(ctx context.Context, dataset, revision string, n 
 	if _, e := q.load(true); e != nil {
 		return f, e
 	}
-	e := q.readLocked(historyFactKey(dataset, revision, n), &f)
-	return f, e
+	return q.readFactsLocked(dataset, revision, n)
+}
+
+func (q *HistoryQueue) readFactsLocked(dataset, revision string, height uint64) (domain.FactBatch, error) {
+	var facts domain.FactBatch
+	if err := q.readLocked(historyFactKey(dataset, revision, height), &facts); err != nil {
+		return domain.FactBatch{}, err
+	}
+	if len(facts.Blocks) != 1 || facts.Blocks[0].Block.Number != height ||
+		facts.Blocks[0].Block.ChainKey != q.options.Chain {
+		return domain.FactBatch{}, errors.New("HISTORY_FACT_POSITION")
+	}
+	if err := facts.Validate("BLOCK_COMMIT", facts.Blocks[0].Block); err != nil {
+		return domain.FactBatch{}, err
+	}
+	return facts, nil
 }
 func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandidate, error) {
 	var out []HistoryCandidate
