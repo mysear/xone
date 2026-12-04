@@ -177,8 +177,9 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 }
 
 // One source is entered by at most one scheduler worker. All successful response
-// bodies, including VerifyEVM and witnesses, share an aggregate transfer budget
-// of 4*MaxResponseBytes (<=16MiB). Per-response RPC buffers are <=4MiB; receipt
+// bodies and response-limit prefixes, including VerifyEVM and witnesses, share
+// an aggregate transfer budget of 4*MaxResponseBytes (<=16MiB).
+// Per-response RPC buffers are <=4MiB plus the overflow byte; receipt
 // collections are separately bounded by that same per-response cap, with primary
 // and one witness live at once. JSON/Go object overhead and transient copy cost
 // are bounded by these byte/item limits, not a promise of exact process RSS.
@@ -255,6 +256,10 @@ func (h *historyPublicSource) recordTransportFailure(ctx context.Context, provid
 	h.recordMu.Lock()
 	defer h.recordMu.Unlock()
 	cost := len(params) + len(failure.Phase) + len(failure.Reason)
+	if failure.ResponseLimit > 0 {
+		// The client reads one byte past the cap to establish overflow.
+		cost += failure.ResponseLimit + 1
+	}
 	if cost > h.remaining {
 		return errors.New("HISTORY_SOURCE_BUFFER_BUDGET")
 	}
@@ -263,6 +268,7 @@ func (h *historyPublicSource) recordTransportFailure(ctx context.Context, provid
 }
 
 func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.FactBatch, []reducer.HistoryCandidate, error) {
+	ctx = rpc.WithTransportFailureScope(ctx, ctx)
 	h.recordMu.Lock()
 	h.remaining = h.maxBytes
 	h.seen = nil
