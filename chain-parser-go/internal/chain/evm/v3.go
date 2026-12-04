@@ -27,13 +27,12 @@ var (
 // active liquidity without changing either of these fields.
 func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
 	type priceState struct {
-		core            *domain.V3State
-		topic           string
-		replayLiquidity bool
+		core  *domain.V3State
+		topic string
 	}
 	scope := make(map[string]priceState)
 	for _, pool := range pools {
-		state := priceState{core: pool.V3, topic: v3SwapTopic, replayLiquidity: pool.Protocol == "uniswap-v3"}
+		state := priceState{core: pool.V3, topic: v3SwapTopic}
 		switch {
 		case pool.PancakeBscLm != nil:
 			state = priceState{core: pool.PancakeBscLm.Ledger.Core, topic: pancakeV3SwapTopic}
@@ -97,20 +96,18 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 		if domain.Amount(price.String()) != state.core.SqrtPriceX96 || int32(tick.Int64()) != state.core.Tick {
 			return errors.New("V3_PRICE_EVENT_MISMATCH")
 		}
-		if state.replayLiquidity {
-			index, err := quantity(log.Index)
+		index, err := quantity(log.Index)
+		if err != nil {
+			return err
+		}
+		liquidity := new(big.Int)
+		if size != 64 {
+			liquidity, err = wordUint(raw[96:128], 128)
 			if err != nil {
 				return err
 			}
-			liquidity := new(big.Int)
-			if size != 64 {
-				liquidity, err = wordUint(raw[96:128], 128)
-				if err != nil {
-					return err
-				}
-			}
-			replays[id] = liquidityReplay{index: index, value: liquidity}
 		}
+		replays[id] = liquidityReplay{index: index, value: liquidity}
 	}
 	if len(replays) == 0 {
 		return nil
