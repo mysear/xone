@@ -13,13 +13,27 @@ use xone_execution_plan::{
     Context, ExecutorIdentity, Transaction,
 };
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TridentObservation {
+    pub allowance: Amount,
+    pub balance: Amount,
+    pub simulation: Option<TridentSimulation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TridentSimulation {
+    pub spent: Amount,
+    pub received: Amount,
+}
+
 pub async fn verify_trident_executor(
     url: &str,
     genesis_hash: &str,
     snapshot: &SnapshotRef,
     bound: &xone_execution_plan::trident::BoundTridentSwap,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<TridentObservation> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
@@ -28,7 +42,7 @@ pub async fn verify_trident_executor(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls: 8 + bound.code_dependencies.len(),
+        max_calls: 13 + bound.code_dependencies.len(),
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash":snapshot.block.hash,"requireCanonical":true}),
         caller: bound.transaction.from.clone(),
@@ -48,6 +62,25 @@ pub async fn verify_trident_executor(
             }
             rpc.header(snapshot).await?;
             let executor = &bound.executor;
+            let caller = word_address(&bound.transaction.from)?;
+            let spender = word_address(&executor.contract.address)?;
+            let allowance_data = format!("0xdd62ed3e{caller}{spender}");
+            let mut random = [0; 32];
+            SystemRandom::new()
+                .fill(&mut random)
+                .map_err(|_| err("EVM_RPC_CONTROL_ENTROPY"))?;
+            let control = json!({"blockHash":format!("0x{}",hex::encode(random)),"requireCanonical":true});
+            for (method, params) in [
+                ("eth_getCode", json!([executor.contract.address, control])),
+                (
+                    "eth_call",
+                    json!([{"from":bound.transaction.from,"to":bound.sell_token,"data":allowance_data}, control]),
+                ),
+            ] {
+                if rpc.exchange(method, params).await?.is_ok() {
+                    return Err(err("EVM_RPC_HASH_SELECTOR_IGNORED"));
+                }
+            }
             let raw = rpc
                 .call(
                     "eth_getCode",
@@ -100,8 +133,33 @@ pub async fn verify_trident_executor(
             for (address, digest) in &bound.code_dependencies {
                 rpc.code(address, digest, false).await?;
             }
+            let allowance = Amount::from_be_bytes(&data(
+                &rpc.contract(&bound.sell_token, &allowance_data).await?,
+                Some(32),
+            )?)?;
+            let balance = Amount::from_be_bytes(&data(
+                &rpc.contract(&bound.sell_token, &format!("0x70a08231{caller}")).await?,
+                Some(32),
+            )?)?;
+            let simulation = if allowance >= bound.input && balance >= bound.input {
+                let output = rpc
+                    .contract(&bound.transaction.to, &bound.transaction.data)
+                    .await?;
+                let output = data(&output, Some(if bound.exact_out { 64 } else { 32 }))?;
+                let (spent, received) = if bound.exact_out {
+                    (Amount::from_be_bytes(&output[..32])?, Amount::from_be_bytes(&output[32..])?)
+                } else {
+                    (bound.input.clone(), Amount::from_be_bytes(&output)?)
+                };
+                if spent == Amount::zero() || spent > bound.input || received < bound.min_output {
+                    return Err(err("TRIDENT_SIMULATION_AMOUNT_MISMATCH"));
+                }
+                Some(TridentSimulation { spent, received })
+            } else {
+                None
+            };
             rpc.header(snapshot).await?;
-            Ok(())
+            Ok(TridentObservation { allowance, balance, simulation })
         },
     )
     .await

@@ -17,6 +17,7 @@ pub use xone_domain::trident::Executor;
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundTridentSwap {
     pub transaction: Transaction,
+    pub sell_token: String,
     pub executor: Executor,
     pub pool_state_hashes: Vec<String>,
     pub code_dependencies: BTreeMap<String, String>,
@@ -202,6 +203,7 @@ fn bind(
             value: Amount::zero(),
         },
         executor: executor.clone(),
+        sell_token: context.sell_token.clone(),
         pool_state_hashes,
         code_dependencies,
         input: input.clone(),

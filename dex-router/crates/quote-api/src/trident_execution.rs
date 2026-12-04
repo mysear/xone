@@ -168,7 +168,7 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
     let [url] = chain.rpc_urls.as_slice() else {
         return Err(err("TRIDENT_EXECUTION_CONFIG"));
     };
-    {
+    let observation = {
         let _permit = api
             .permits
             .clone()
@@ -181,8 +181,8 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
             &bound,
             deadline,
         )
-        .await?;
-    }
+        .await?
+    };
     api.check_cached_state_policy(view, response, deadline)
         .await?;
     check()?;
@@ -193,11 +193,16 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
         spender: bound.executor.contract.address.clone(),
         input: bound.input.clone(),
     }
-    .disclose(None, binding_hash, "QUOTE_PLAN");
+    .disclose(
+        Some(&observation.allowance),
+        binding_hash,
+        "BLOCK_HASH_PINNED_RPC",
+    );
     let mut result = json!({
         "quoteId": id, "quoteViewId": view.view_id, "quoteKind": if bound.exact_out { "EXACT_OUT" } else { "EXACT_IN" },
         "planHash": plan_hash, "snapshotRef": view.reference, "bindingHash": binding_hash,
         "binding": bound, "transaction": bound.transaction, "callerApproval": approval,
+        "nodeObservation": observation,
         "independentExecutionVerified": false, "productionReady": false,
     });
     result["buildHash"] = hash(&result)?.into();
