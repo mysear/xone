@@ -56,6 +56,32 @@ def run_case(command, log_path, timeout):
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
 
 
+def verify_bsc_lm_migration(verifier, source, directory, timeout):
+    report = directory / 'bsc-lm-migration-proof.json'
+    try:
+        outcome = run_case([str(verifier.resolve()), '--verify-bsc-lm-migration', str(source.resolve())],
+                           report, timeout)
+    except OSError as error:
+        return {'status': 'START_FAILED', 'error': str(error)}
+    outcome['report'] = report.name
+    if outcome['status'] != 'PASSED':
+        return outcome
+    try:
+        with report.open('rb') as artifact:
+            payload = artifact.read(4097)
+        if len(payload) > 4096:
+            raise ValueError('BSC LM proof report exceeds size limit')
+        evidence = json.loads(payload)
+        if (evidence['scope'] != 'PINNED_BSC_LM_MIGRATION_STATE_ROOTS'
+                or [row['height'] for row in evidence['rows']] != [29238255, 29238256]):
+            raise ValueError('BSC LM proof report does not cover both migration heights')
+        outcome.update(report_sha256=hashlib.sha256(payload).hexdigest(),
+                       input_sha256=evidence['input_sha256'], verified_rows=evidence['rows'])
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        outcome.update(status='INVALID_REPORT', report_error=str(error))
+    return outcome
+
+
 def verify_solana_native_cases(report, wallet_free):
     funded = report['router_offline_quotes']
     native = report['native_route']
@@ -307,6 +333,8 @@ def main():
     parser.add_argument('--evm-window-replay', type=Path,
                         default=ROOT / 'chain-parser-go/bin/replay-beacon-window',
                         help='offline EVM window verifier used for configured deployment coverage')
+    parser.add_argument('--bsc-lm-migration-proofs', type=Path,
+                        help='also verify retained BSC LM state proofs at both migration heights')
     parser.add_argument('--require-bidirectional-multihop-coverage', action='store_true',
                         help='require both directions and modes on multi-hop quotes for every planned combination')
     parser.add_argument('--require-bidirectional-cross-protocol-coverage', action='store_true',
@@ -350,6 +378,10 @@ def main():
         pinned_archives[name, protocol] = (Path(source).resolve(), probe)
     directory.mkdir(mode=0o700)
     outcomes, observations = [], []
+    lm_migration = None
+    if args.bsc_lm_migration_proofs is not None:
+        lm_migration = verify_bsc_lm_migration(
+            args.evm_window_replay, args.bsc_lm_migration_proofs, directory, args.case_timeout)
     for case in EVM_CASES:
         command = [sys.executable, str(TOOLS / 'r02_public_factory_process.py'),
                    '--case', case, '--parser-bin', str(args.evm_parser.resolve()),
@@ -454,6 +486,8 @@ def main():
         observations.extend(rows)
     result = summarize(targets, observations)
     result['windows'] = outcomes
+    if lm_migration is not None:
+        result['bsc_lm_migration_proofs'] = lm_migration
     evidence_index = directory / 'quote-coverage.jsonl'
     with evidence_index.open('x', encoding='utf-8') as index:
         for row in observations:
@@ -476,7 +510,8 @@ def main():
                              or result['bidirectional_cross_protocol_coverage_complete'])
     solana_native_passed = (not args.require_solana_native_route_coverage
                             or result['solana_native_route_coverage_complete'])
-    return 0 if all((windows_passed, coverage_passed, deployments_passed, multihop_passed,
+    lm_passed = lm_migration is None or lm_migration['status'] == 'PASSED'
+    return 0 if all((windows_passed, lm_passed, coverage_passed, deployments_passed, multihop_passed,
                      cross_protocol_passed, solana_native_passed)) else 1
 
 
