@@ -61,7 +61,7 @@ pub fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std:
 }
 
 pub fn estimate_only_protocol(protocol: &str) -> bool {
-    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream" | xone_domain::trident::PROFILE)
+    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream")
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
@@ -510,7 +510,10 @@ fn replay_exact_out(
         });
     let meteora_estimate = funds.is_none()
         && edges.iter().all(|edge| xone_domain::meteora::supports_profile(&edge.protocol));
-    let trident_estimate = funds.is_none() && edges.len() > 1
+    if let Some(funds) = funds {
+        crate::validate_funded_trident_path(&pools, edges, funds)?;
+    }
+    let trident_share_path = edges.len() > 1
         && pools.get(&edges[0].pool_id).and_then(|pool| pool.trident_constant_product.as_ref())
             .is_some_and(|first| edges.iter().all(|edge| {
                 pools.get(&edge.pool_id).and_then(|pool| pool.trident_constant_product.as_ref())
@@ -532,7 +535,7 @@ fn replay_exact_out(
         if funds.is_some() && estimate_only_protocol(&pool.protocol) {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if pool.trident_constant_product.is_some() && edges.len() != 1 && !trident_estimate {
+        if pool.trident_constant_product.is_some() && edges.len() != 1 && !trident_share_path {
             return Err(err("TRIDENT_EXACT_OUT_SINGLE_POOL_ONLY"));
         }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
@@ -683,7 +686,7 @@ fn replay_exact_out(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if factory.is_some_and(|f| f != current) {
-            if !aerodrome_estimate && !launch_evm_estimate && !launch_solana_estimate && !atomic_solana && !trident_estimate
+            if !aerodrome_estimate && !launch_evm_estimate && !launch_solana_estimate && !atomic_solana && !trident_share_path
             {
                 return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
             }
@@ -692,7 +695,7 @@ fn replay_exact_out(
             factory = Some(current);
         }
     }
-    if trident_estimate {
+    if trident_share_path {
         use xone_protocol_math::trident_constant_product::{required_hop_input, Settlement};
         let mut input = output.clone();
         for (index, edge) in edges.iter().enumerate().rev() {
@@ -708,7 +711,7 @@ fn replay_exact_out(
         let factory = factory.unwrap_or_default().to_owned();
         let mut candidate = pools.into_owned();
         let mut amounts = vec![input.clone()];
-        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, None, Some(&mut amounts))?;
+        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, funds, Some(&mut amounts))?;
         if &delivered < output {
             return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
         }

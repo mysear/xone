@@ -107,6 +107,11 @@ fn evaluate_allocation_context(
     {
         return Err(err("EXACT_OUT_INVALID_ALLOCATION"));
     }
+    if funds.is_some() && proposals.len() > 1 && proposals.iter().any(|proposal| {
+        proposal.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    }) {
+        return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
+    }
     let mut state = pools
         .iter()
         .map(|p| (p.pool_id.clone(), p.clone()))

@@ -20,75 +20,144 @@ pub(super) fn quote_pool_enabled(
     pool: &Pool,
     request: &super::QuoteRequest,
 ) -> bool {
+    quote_mode_enabled(
+        config,
+        pool,
+        &request.verification,
+        &request.caller,
+        &request.recipient,
+        false,
+    )
+}
+
+pub(super) fn quote_mode_enabled(
+    config: &xone_config::Api,
+    pool: &Pool,
+    verification: &str,
+    caller: &str,
+    recipient: &str,
+    exact_out: bool,
+) -> bool {
     if pool.protocol != xone_domain::trident::PROFILE {
         return true;
     }
-    request.verification == "FAST"
+    verification == "FAST"
         && executor(config, pool).is_some_and(|executor| {
-            executor.contract.address != request.caller
-                && executor.contract.address != request.recipient
+            (!exact_out || executor.exact_out)
+                && executor.contract.address != caller
+                && executor.contract.address != recipient
                 && executor.contract.address != pool.pool_id
         })
+}
+
+fn route_executor<'a>(
+    api: &'a Api,
+    pools: &[Pool],
+    edges: &[xone_routing::Edge],
+) -> Option<&'a trident::Executor> {
+    let first = edges.first()?;
+    let pool = pools.iter().find(|pool| pool.pool_id == first.pool_id)?;
+    executor(&api.config.config.api, pool)
 }
 
 pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Option<Value>> {
     if api.config.config.api.trident_execution.is_empty() {
         return Ok(None);
     }
-    let Some(quote) = api
+    let exact_in = api
         .cache
         .lock()
         .map_err(|_| err("CACHE_LOCK"))?
         .get(id)
-        .cloned()
-    else {
+        .cloned();
+    let exact_out = api
+        .exact_out_cache
+        .lock()
+        .map_err(|_| err("CACHE_LOCK"))?
+        .get(id)
+        .cloned();
+    let (view, context, response, expires, plan_hash, bound) = if let Some(quote) = &exact_in {
+        let [route] = quote.plan.allocation.routes.as_slice() else {
+            return Ok(None);
+        };
+        let Some(executor) = route_executor(api, &quote.view.pools, &route.path.edges) else {
+            return Ok(None);
+        };
+        let bound = api.replay_for_build(deadline, || {
+            let allocation = xone_optimizer::evaluate_allocation(
+                &quote.view.pools,
+                std::slice::from_ref(route),
+                &xone_domain::Amount::zero(),
+            )?;
+            if allocation.gross_buy_amount != quote.plan.allocation.gross_buy_amount {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
+            trident::bind_exact_in(&quote.plan, &quote.view.pools, executor)
+        })?;
+        (
+            &quote.view,
+            &quote.plan.context,
+            &quote.response,
+            quote.expires,
+            &quote.plan.plan_hash,
+            bound,
+        )
+    } else if let Some(quote) = &exact_out {
+        let allocation = &quote.plan.allocation;
+        let [route] = allocation.routes.as_slice() else {
+            return Ok(None);
+        };
+        let Some(executor) = route_executor(api, &quote.view.pools, &route.edges)
+            .filter(|executor| executor.exact_out)
+        else {
+            return Ok(None);
+        };
+        let context = &quote.plan.context;
+        let bound = api.replay_for_build(deadline, || {
+            let replay = xone_optimizer::exact_out::evaluate_allocation(
+                &quote.view.pools,
+                &[xone_optimizer::exact_out::ExactOutProposal {
+                    edges: route.edges.clone(),
+                    amount_out: route.output_target().clone(),
+                }],
+                &allocation.target_output,
+                &allocation.input_budget,
+                xone_routing::Funds {
+                    sender: &context.caller,
+                    recipient: &context.recipient,
+                },
+            )?;
+            if hash(&replay)? != hash(allocation)? {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
+            trident::bind_exact_out(&quote.plan, &quote.view.pools, executor)
+        })?;
+        (
+            &quote.view,
+            context,
+            &quote.response,
+            quote.expires,
+            &quote.plan.plan_hash,
+            bound,
+        )
+    } else {
         return Ok(None);
     };
-    let [route] = quote.plan.allocation.routes.as_slice() else {
-        return Ok(None);
-    };
-    let Some(edge) = route.path.edges.first() else {
-        return Ok(None);
-    };
-    let Some(pool) = quote
-        .view
-        .pools
-        .iter()
-        .find(|pool| pool.pool_id == edge.pool_id)
-    else {
-        return Ok(None);
-    };
-    let Some(executor) = executor(&api.config.config.api, pool) else {
-        return Ok(None);
-    };
-    let context = &quote.plan.context;
-    let view = &quote.view;
     let check = || -> Result<()> {
         let now = now_ms();
-        if quote.expires <= now || context.deadline_ms / 1000 <= now / 1000 {
+        if expires <= now || context.deadline_ms / 1000 <= now / 1000 {
             return Err(err("QUOTE_EXPIRED"));
         }
         api.check_view(view)?;
-        api.check_quote_prices(&quote.response)?;
+        api.check_quote_prices(response)?;
         if api.replica.view(&context.chain_key)?.view_id != view.view_id {
             return Err(err("QUOTE_STATE_CHANGED"));
         }
         Ok(())
     };
     check()?;
-    api.check_cached_state_policy(view, &quote.response, deadline)
+    api.check_cached_state_policy(view, response, deadline)
         .await?;
-    let bound = api.replay_for_build(deadline, || {
-        let allocation = xone_optimizer::evaluate_allocation(
-            &view.pools,
-            std::slice::from_ref(route),
-            &xone_domain::Amount::zero(),
-        )?;
-        if allocation.gross_buy_amount != quote.plan.allocation.gross_buy_amount {
-            return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-        }
-        trident::bind_exact_in(&quote.plan, &view.pools, executor)
-    })?;
     let chain = api
         .config
         .config
@@ -114,20 +183,20 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
         )
         .await?;
     }
-    api.check_cached_state_policy(view, &quote.response, deadline)
+    api.check_cached_state_policy(view, response, deadline)
         .await?;
     check()?;
     let binding_hash = &bound.binding_hash;
     let approval = super::evm_approval::Requirement {
         token: context.sell_token.clone(),
         owner: context.caller.clone(),
-        spender: executor.contract.address.clone(),
+        spender: bound.executor.contract.address.clone(),
         input: bound.input.clone(),
     }
     .disclose(None, binding_hash, "QUOTE_PLAN");
     let mut result = json!({
-        "quoteId": id, "quoteViewId": view.view_id, "quoteKind": "EXACT_IN",
-        "planHash": quote.plan.plan_hash, "snapshotRef": view.reference, "bindingHash": binding_hash,
+        "quoteId": id, "quoteViewId": view.view_id, "quoteKind": if bound.exact_out { "EXACT_OUT" } else { "EXACT_IN" },
+        "planHash": plan_hash, "snapshotRef": view.reference, "bindingHash": binding_hash,
         "binding": bound, "transaction": bound.transaction, "callerApproval": approval,
         "independentExecutionVerified": false, "productionReady": false,
     });

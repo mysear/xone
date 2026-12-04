@@ -199,6 +199,7 @@ impl Api {
         let policy = self.config.economic_hash.clone();
         let worker_view = view.clone();
         let req = request.clone();
+        let quote_config = self.config.clone();
         let mut cost_model = (solana_costs || evm_costs).then(|| {
             candidate_costs::Model::new(
                 self,
@@ -219,8 +220,23 @@ impl Api {
                     sender: &req.caller,
                     recipient: &req.recipient,
                 };
+                let excluded_trident: Vec<_> = worker_view.pools.iter()
+                    .filter(|pool| !crate::trident_execution::quote_mode_enabled(
+                        &quote_config.config.api, pool, &req.verification, &req.caller, &req.recipient, true,
+                    ))
+                    .collect();
+                let filtered_graph = if excluded_trident.is_empty() {
+                    None
+                } else {
+                    let mut graph = worker_view.graph.as_ref().clone();
+                    for pool in excluded_trident {
+                        graph.excluded_pools.entry(pool.pool_id.clone())
+                            .or_insert_with(|| "TRIDENT_EXACT_OUT_EXECUTION_UNAVAILABLE".into());
+                    }
+                    Some(graph)
+                };
                 let candidates = xone_routing::exact_out::search_with_refinement_cutoff(
-                    &worker_view.graph,
+                    filtered_graph.as_ref().unwrap_or(&worker_view.graph),
                     &worker_view.pools,
                     (&req.sell_token, &req.buy_token),
                     (&req.buy_amount, &req.max_sell_amount),
@@ -472,6 +488,7 @@ impl Api {
             ("orca-whirlpools-adaptive-dynamic", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT"),
             ("orca-whirlpools-adaptive-token2022", "SINGLE_POOL_TOKEN2022_NET_EXACT_OUTPUT"),
             ("lfj-lb-v21", "SINGLE_POOL_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
+            (xone_domain::trident::PROFILE, "BENTO_SHARE_PATH_MINIMUM_TARGET"),
         ]);
         let mut quality = json!({"costRanking":cost_fallback::ranking(true),"budgetExhausted": candidates.budget_exhausted || optimized.budget_exhausted,
                 "candidateScope": view.pools.iter().filter(|p| !candidates.excluded_pools.contains_key(&p.pool_id))

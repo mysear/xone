@@ -61,10 +61,14 @@ pub fn bind_exact_out(
     executor: &Executor,
 ) -> Result<BoundTridentSwap> {
     exact_out::verify(plan)?;
+    if !executor.exact_out {
+        return Err(err("TRIDENT_EXACT_OUT_EXECUTOR_REQUIRED"));
+    }
     let [route] = plan.allocation.routes.as_slice() else {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
     };
     if route.amount_in != plan.allocation.required_input
+        || route.factory != executor.factory.address
         || route.output_target() != &plan.allocation.target_output
         || route.amount_out < plan.allocation.target_output
         || plan.max_sell_amount < route.amount_in

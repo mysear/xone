@@ -2656,7 +2656,10 @@ async fn quote_options(
                     .filter_map(Value::as_str)
                     .collect::<std::collections::BTreeSet<_>>();
                 let estimate_only_quote_modes = if quote_modes.contains("EXACT_OUT")
-                    && xone_routing::exact_out::estimate_only_protocol(&pool.protocol)
+                    && (xone_routing::exact_out::estimate_only_protocol(&pool.protocol)
+                        || (pool.protocol == xone_domain::trident::PROFILE
+                            && !trident_execution::executor(&api.config.config.api, pool)
+                                .is_some_and(|executor| executor.exact_out)))
                 {
                     &["EXACT_OUT"][..]
                 } else {

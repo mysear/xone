@@ -120,6 +120,28 @@ pub fn build(
     let mut output = BigUint::from(0u8);
     let mut targeted = BigUint::from(0u8);
     for route in &allocation.routes {
+        let trident = route
+            .edges
+            .iter()
+            .any(|edge| edge.protocol == xone_domain::trident::PROFILE);
+        if trident
+            && (solana
+                || allocation.routes.len() != 1
+                || route.edges.len() > 8
+                || route.edges.iter().any(|edge| edge.protocol != xone_domain::trident::PROFILE)
+                || (route.edges.len() > 1
+                    && (route.amount_units.len() != route.edges.len() + 1
+                        || route.amount_units.iter().enumerate().any(|(i, unit)| {
+                            let expected = if i == 0 || i == route.edges.len() {
+                                "token-atom"
+                            } else {
+                                "bentobox-share"
+                            };
+                            unit != expected
+                        }))))
+        {
+            return Err(err("EXACT_OUT_INVALID_PLAN"));
+        }
         xone_routing::validate_orca_two_hop_edges(&route.edges)?;
         if !solana && route.edges.iter().any(|edge| edge.orca_two_hop) {
             return Err(err("ORCA_TWO_HOP_PATH"));
@@ -171,6 +193,7 @@ pub fn build(
                         || matches!(
                             edge.protocol.as_str(),
                             v2_swap::PROFILE
+                                | xone_domain::trident::PROFILE
                                 | "pancake-infinity-bin"
                                 | "uniswap-v4"
                                 | "pancake-infinity-cl"
@@ -332,11 +355,12 @@ pub fn build(
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
         if let Some(target) = &route.target_output {
-            if route.edges.len() != 1
-                || !(route.edges[0].protocol == xone_domain::lfj::PROFILE
+            let single_pool_surplus = route.edges.len() == 1
+                && (route.edges[0].protocol == xone_domain::lfj::PROFILE
                     || ((xone_domain::pump::supports_curve_profile(&route.edges[0].protocol)
                         || xone_domain::pump_amm::supports_profile(&route.edges[0].protocol))
-                        && route.edges[0].zero_for_one))
+                        && route.edges[0].zero_for_one));
+            if !(trident || single_pool_surplus)
                 || *target == Amount::zero()
                 || target.0 >= route.amount_out.0
             {

@@ -21,6 +21,8 @@ pub struct Executor {
     pub factory: ContractIdentity,
     pub master_deployer: ContractIdentity,
     pub bento_box: ContractIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_out: bool,
 }
 
 impl Executor {
