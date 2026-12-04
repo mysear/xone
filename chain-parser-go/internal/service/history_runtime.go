@@ -554,11 +554,18 @@ func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (more bo
 	var releaseErr error
 	for _, p := range pending {
 		if e = ctx.Err(); e != nil {
-			return false, errors.Join(releaseErr, e)
+			return true, errors.Join(releaseErr, e)
 		}
 		if e = r.releaseRawReceipt(ctx, p); e != nil {
 			releaseErr = errors.Join(releaseErr, e)
+			if ctx.Err() != nil {
+				// Revisit the interrupted receipt on the next step. Previously
+				// visited receipts are already behind the cursor.
+				return true, releaseErr
+			}
 		}
+		// Failed receipts remain unacknowledged and are revisited next pass.
+		r.recoveryCursor = p.Group
 	}
 	r.recoveryCursor = next
 	return next != "", releaseErr

@@ -1306,6 +1306,9 @@ func (q *HistoryQueue) RawReceiptPage(ctx context.Context, after string, limit i
 func (q *HistoryQueue) AcknowledgeRaw(ctx context.Context, p HistoryRawReceipt) error {
 	q.store.mu.Lock()
 	defer q.store.mu.Unlock()
+	if e := ctx.Err(); e != nil {
+		return e
+	}
 	if _, e := q.load(true); e != nil {
 		return e
 	}
