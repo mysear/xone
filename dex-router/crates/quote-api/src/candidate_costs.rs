@@ -286,9 +286,12 @@ impl Model {
         }
         let plan_hash = plan_hash.clone();
         let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
-        if !matches!(&assessment, CandidateCost::BudgetExhausted) {
-            // Repeated plans share their completed assessment for this quote,
-            // including unavailable costs after a bounded attempt.
+        if !matches!(
+            &assessment,
+            CandidateCost::BudgetExhausted | CandidateCost::Interrupted
+        ) {
+            // Repeated plans share completed assessments. A per-attempt
+            // timeout leaves eligibility open while the quote has budget.
             self.assessed_plans.insert(plan_hash, assessment.clone());
         }
         Ok(assessment)
