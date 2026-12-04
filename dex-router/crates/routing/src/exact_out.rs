@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V48";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V49";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -546,14 +546,7 @@ fn replay_exact_out(
             .iter()
             .enumerate()
             .filter(|(_, edge)| xone_domain::protocols::curve_exact_out(&edge.protocol));
-        let mut changed_base = false;
         for (index, edge) in curve_edges {
-            // Reverse quoting reads pre-swap state. A direct MetaUSD hop
-            // also reads virtual price, so it must precede any 3pool write.
-            if changed_base && edge.protocol == "curve-metausd-direct" {
-                return false;
-            }
-            changed_base |= curve_meta_underlying_edge(edge);
             // External rate dependencies are pinned at the snapshot. Only
             // the first hop is guaranteed to see them before any swap.
             if index != 0
@@ -891,6 +884,8 @@ fn replay_exact_out(
             || (edge.zero_for_one
                 && (xone_domain::pump::supports_curve_profile(&p.protocol) && edges.len() == 1
                     || xone_domain::pump_amm::supports_profile(&p.protocol)));
+        // A shared Curve base may change after reverse pricing. Only accept
+        // the proposal if replay on the updated state verifies its integers.
         if q.amount_in != amounts[i]
             || (if surplus_template {
                 q.amount_out.0 < amounts[i + 1].0
@@ -1151,13 +1146,6 @@ fn search_candidates_inner(
                 && (from != sell || (funds.is_some() && !edges.is_empty()))
             {
                 // A reverse suffix using external rates cannot take a prefix.
-                continue;
-            }
-            if curve_meta_underlying_edge(edge)
-                && edges.iter().any(|suffix| suffix.protocol == "curve-metausd-direct")
-            {
-                // Reversing this suffix would price its base dependency before
-                // the prepended underlying swap has updated it.
                 continue;
             }
             if expansions >= budget.max_expansions {
