@@ -178,6 +178,9 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 		return "", errors.New("HISTORY_SCOPE_LIMIT")
 	}
 	current := HistorySwapDecoderVersion(chain)
+	if version != current {
+		current = strings.TrimSuffix(current, domain.PairLiquidityHistorySuffix)
+	}
 	base, addsLiquidity := strings.CutSuffix(current, domain.TridentLiquidityDecoderSuffix)
 	priorTrident := addsLiquidity && version == base+domain.TridentShareDecoderSuffix
 	currentBase, _ := domain.SplitTridentSwapDecoder(current)
@@ -196,7 +199,7 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 		default:
 			return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
 		}
-		if version != HistorySwapDecoderVersion(previous) {
+		if version != historySwapDecoderBase(previous) {
 			return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
 		}
 	}

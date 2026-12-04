@@ -108,6 +108,8 @@ type SwapFact struct {
 }
 
 const BentoBoxShareAmountUnit = "bentobox-share"
+const TokenAtomAmountUnit = "token-atom"
+const PairLiquidityHistorySuffix = "+pair-liquidity/1"
 const TridentShareDecoderSuffix = "+trident-shares/1"
 const TridentLiquidityDecoderSuffix = "+trident-shares/2"
 
@@ -157,7 +159,8 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	version, trident := SplitTridentSwapDecoder(f.DecoderVersion)
+	decoder, pairLiquidity := strings.CutSuffix(f.DecoderVersion, PairLiquidityHistorySuffix)
+	version, trident := SplitTridentSwapDecoder(decoder)
 	nativeBNB := (version == NativeBNBV2SwapDecoder || version == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
 	nativeEthereum := version == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
 	nativeUniswapV3 := version == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
@@ -215,8 +218,9 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 		}
 		for j, event := range b.Liquidity {
 			id := SwapEventID(b.Block, event.TxIndex, event.LogIndex)
-			if !strings.HasSuffix(f.DecoderVersion, TridentLiquidityDecoderSuffix) ||
-				event.AmountUnit != BentoBoxShareAmountUnit || event.EventID != id ||
+			pair := pairLiquidity && event.AmountUnit == TokenAtomAmountUnit
+			tridentEvent := strings.HasSuffix(decoder, TridentLiquidityDecoderSuffix) && event.AmountUnit == BentoBoxShareAmountUnit
+			if (!pair && !tridentEvent) || event.EventID != id ||
 				seen[id] || indices[event.LogIndex] || !rawEVMHash(event.TxHash) || event.Token0 >= event.Token1 {
 				return errors.New("FACT_LIQUIDITY_IDENTITY")
 			}
@@ -230,7 +234,11 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			}
 			switch event.Kind {
 			case "MINT", "BURN":
-				if ValidateEVMAddress(event.Sender) != nil || ValidateEVMAddress(event.Recipient) != nil {
+				recipientValid := ValidateEVMAddress(event.Recipient) == nil
+				if pair && event.Kind == "MINT" {
+					recipientValid = event.Recipient == ""
+				}
+				if ValidateEVMAddress(event.Sender) != nil || !recipientValid {
 					return errors.New("FACT_LIQUIDITY_PARTY")
 				}
 			case "SYNC":
@@ -242,7 +250,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			}
 			for _, raw := range []Amount{event.Amount0, event.Amount1} {
 				amount, err := ParseAmount(string(raw))
-				if err != nil || event.Kind == "SYNC" && amount.Big().BitLen() > 112 {
+				if err != nil || tridentEvent && event.Kind == "SYNC" && amount.Big().BitLen() > 112 {
 					return errors.New("FACT_LIQUIDITY_AMOUNT")
 				}
 			}

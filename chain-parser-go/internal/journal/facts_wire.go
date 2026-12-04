@@ -149,7 +149,8 @@ func (u Unit) ValidateFacts() error {
 		return nil
 	}
 	version, trident := domain.SplitTridentSwapDecoder(u.NormalizedFacts.DecoderVersion)
-	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
+	if strings.HasSuffix(version, domain.PairLiquidityHistorySuffix) ||
+		version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
 		version == domain.AvalancheLFJLegacyHistoryDecoder {
 		return errors.New("FACT_POOL_SCOPE")
 	}

@@ -41,6 +41,8 @@ EVM 在线完整区块对已准入的 V2 池解码 Sync(uint112,uint112)，将�
 
 Aerodrome 和 Velodrome 的稳定池、波动池也执行块末储备对账，按各自的 Sync(uint256,uint256) 事件保留完整的 256 位储备。
 
+EVM 历史补扫在已准入的 V2、Aerodrome 和 Velodrome 池范围发布 Mint、Burn、Sync，金额单位为 token-atom。新历史数据集以 +pair-liquidity/1 标识，可通过现有流动性分页读取，旧归档仍使用原解码器复核。
+
 Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一条日志的价格档与块末参数中的活跃价格档对账。
 
 Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在线结算使用 avalanche-lfj-v21-settled-swaps/2，两者均在每条逐 bin Swap 中保留 lfj_bin_id。旧版仍按原字段读取。在线结算将整个提交窗口内最后一次成交的 bin 与执行锚点的活跃 bin 核对。

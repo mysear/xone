@@ -112,6 +112,16 @@ func baseSwapDecoderVersion(chain config.Chain) string {
 
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
+	version := historySwapDecoderBase(chain)
+	for _, pool := range chain.Pools {
+		if pairLiquidityPool(chain.Key, pool, version) {
+			return version + domain.PairLiquidityHistorySuffix
+		}
+	}
+	return version
+}
+
+func historySwapDecoderBase(chain config.Chain) string {
 	if AvalancheSettlementSwapDecoder(chain) == domain.AvalancheLFJSettlementDecoder {
 		return withTridentDecoder(chain, domain.AvalancheLFJHistoryDecoder, domain.TridentLiquidityDecoderSuffix)
 	}
@@ -194,6 +204,7 @@ func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 }
 
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
+	version = strings.TrimSuffix(version, domain.PairLiquidityHistorySuffix)
 	version, trident := domain.SplitTridentSwapDecoder(version)
 	if pool.Protocol == domain.TridentProtocol {
 		return trident && pool.TridentConstantProduct != nil
@@ -318,11 +329,22 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
+	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityHistorySuffix)
 	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version)
 	if err == nil {
 		if strings.HasSuffix(version, domain.TridentLiquidityDecoderSuffix) {
 			facts.Liquidity, err = DecodeTridentLiquidityFacts(ctx, block, receipts, pools)
 		}
+	}
+	if err == nil && pairLiquidity {
+		pairs, decodeErr := decodePairLiquidity(ctx, block, receipts, pools, version)
+		if decodeErr != nil {
+			return facts, decodeErr
+		}
+		facts.Liquidity = append(facts.Liquidity, pairs...)
+		sort.Slice(facts.Liquidity, func(i, j int) bool {
+			return facts.Liquidity[i].LogIndex < facts.Liquidity[j].LogIndex
+		})
 	}
 	return facts, err
 }
