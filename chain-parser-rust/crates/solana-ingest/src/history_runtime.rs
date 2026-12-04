@@ -3744,6 +3744,31 @@ impl HistoryRuntime {
             verified_pages.push(page);
         }
         verified_pages.sort_unstable_by_key(|(_, _, page)| page.receipt.manifest.from);
+        // Carry heights observed at the end of a contiguous run back through
+        // any preceding pages whose receipts omit them.
+        for index in (1..verified_pages.len()).rev() {
+            let (earlier, later) = verified_pages.split_at_mut(index);
+            let (_, produced, page) = &mut earlier[index - 1];
+            let next = &later[0].2;
+            if page.receipt.manifest.to.checked_add(1) != Some(next.receipt.manifest.from) {
+                continue;
+            }
+            if page.right.successor != next.left.successor
+                || page.right.predecessor != next.left.predecessor
+            {
+                return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+            }
+            if let Some(height) = next.left.successor_height {
+                let start = height
+                    .checked_sub(*produced as u64)
+                    .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?;
+                let mut observed = Some((0, start));
+                verify_block_height(&mut observed, 0, page.left.successor_height)?;
+                verify_block_height(&mut observed, *produced, page.right.successor_height)?;
+                page.left.successor_height = Some(start);
+                page.right.successor_height = Some(height);
+            }
+        }
         for ((head, verified_head), produced, mut restored) in verified_pages {
             if let Some(previous) = pages.last() {
                 if previous.receipt.manifest.to.checked_add(1) == Some(restored.receipt.manifest.from)
