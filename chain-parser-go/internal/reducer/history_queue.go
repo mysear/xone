@@ -452,8 +452,12 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 	}
 	for i := range d.Jobs {
 		job := &d.Jobs[i]
+		if job.Done || job.Token != "" {
+			continue
+		}
+		start := job.Next
 		first := sort.Search(len(saved.Jobs), func(i int) bool {
-			return saved.Jobs[i].To >= job.From
+			return saved.Jobs[i].To >= start
 		})
 		for _, archived := range saved.Jobs[first:] {
 			if archived.From > job.Next || archived.Next <= job.Next {
@@ -469,7 +473,7 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 				break
 			}
 		}
-		if job.Next == job.From {
+		if job.Next == start {
 			continue
 		}
 		if job.LastHash == "" {
@@ -484,7 +488,7 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 			job.LastHash = fact.Blocks[0].Block.Hash
 		}
 		job.Done = job.Next > job.To
-		d.FactBlocks += job.Next - job.From
+		d.FactBlocks += job.Next - start
 	}
 	compactCompletedHistoryJobs(d)
 	return nil
@@ -1037,7 +1041,8 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 			return e
 		}
 	}
-	if e = q.checkNeighbors(d, block); e != nil {
+	hasSuccessor, e := q.checkNeighbors(d, block)
+	if e != nil {
 		return e
 	}
 	b := q.store.db.NewBatch()
@@ -1073,7 +1078,11 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	j.Next++
 	d.FactBlocks++
 	d.Bytes += addedBytes
-	if j.Done {
+	if hasSuccessor && !j.Done {
+		if e = q.restoreHistoryCoverage(&d, d.DatasetID, d.Revision); e != nil {
+			return e
+		}
+	} else if j.Done {
 		compactCompletedHistoryJobs(&d)
 	}
 	return q.save(ctx, d, b)
@@ -1280,7 +1289,8 @@ func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandi
 	e = q.readLocked(historyCandidateKey(d.DatasetID, d.Revision, n), &out)
 	return out, e
 }
-func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef) error {
+func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef) (bool, error) {
+	hasSuccessor := false
 	heights := make([]uint64, 0, 2)
 	if block.Number < ^uint64(0) {
 		heights = append(heights, block.Number+1)
@@ -1299,27 +1309,28 @@ func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef)
 			continue
 		}
 		if e != nil {
-			return e
+			return false, e
 		}
 		if len(saved.Blocks) != 1 {
-			return errors.New("HISTORY_FACT_CORRUPT")
+			return false, errors.New("HISTORY_FACT_CORRUPT")
 		}
 		neighbor := saved.Blocks[0].Block
 		if neighbor.Number != n || neighbor.ChainKey != block.ChainKey {
-			return errors.New("HISTORY_FACT_CORRUPT")
+			return false, errors.New("HISTORY_FACT_CORRUPT")
 		}
 		parent, child := block, neighbor
 		if n < block.Number {
 			parent, child = neighbor, block
 		}
 		if child.ParentHash != parent.Hash {
-			return ErrHistoryParentDiscontinuity
+			return false, ErrHistoryParentDiscontinuity
 		}
 		if child.TimestampMS < parent.TimestampMS {
-			return ErrHistoryTimestampDiscontinuity
+			return false, ErrHistoryTimestampDiscontinuity
 		}
+		hasSuccessor = hasSuccessor || n > block.Number
 	}
-	return nil
+	return hasSuccessor, nil
 }
 func (q *HistoryQueue) rawReceiptLocked(group string) (HistoryRawReceipt, error) {
 	var p HistoryRawReceipt
