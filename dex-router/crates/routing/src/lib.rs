@@ -425,7 +425,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V25";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V26";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -930,6 +930,23 @@ fn exact_in_unavailable(pools: &BTreeMap<String, Pool>) -> Result<BTreeMap<Strin
     Ok(blocked)
 }
 
+fn solana_mixed_estimate_path(path: &[Edge]) -> bool {
+    path.len() <= 8
+        && path
+            .iter()
+            .filter(|edge| xone_domain::pump_amm::supports_profile(&edge.protocol))
+            .count()
+            <= 1
+        && path.iter().all(|edge| {
+            let protocol = &edge.protocol;
+            xone_domain::raydium::adapter(protocol).is_some()
+                || xone_protocol_math::orca::supports_profile(protocol)
+                || xone_protocol_math::raydium_clmm::supports_profile(protocol)
+                || xone_domain::meteora::supports_profile(protocol)
+                || xone_domain::pump_amm::supports_profile(protocol)
+        })
+}
+
 fn replay_exact_in(
     pools: Cow<'_, BTreeMap<String, Pool>>,
     blocked: &BTreeMap<String, String>,
@@ -972,7 +989,13 @@ fn replay_exact_in(
         .iter()
         .any(|e| pools.get(&e.pool_id).is_some_and(|p| p.pump.is_some()))
     {
-        if path.len() != 1 {
+        if path.len() != 1
+            && (funds.is_some()
+                || !pools
+                    .get(&path[0].pool_id)
+                    .is_some_and(|pool| pool.chain_key.starts_with("solana:"))
+                || !solana_mixed_estimate_path(path))
+        {
             return Err(err("PUMP_SINGLE_POOL_TEMPLATE"));
         }
         if let Some(funds) = funds {

@@ -49,6 +49,8 @@ Solana 部分可以全部使用已封存窗口，省略实时采集的 Parser、
 
 Solana 免地址 ExactOut 估算可将已准入的 Meteora DLMM 配置与 Raydium、Orca 组合。混合路线继续使用同一 Bank 的依赖校验与有序结算，真实原程序差分待统一验收。
 
+Solana 免地址 ExactIn 和 ExactOut 共用 PumpSwap 混合路线准入。每条路线可包含一个 PumpSwap 池及 Raydium、Orca 或 Meteora 池。固定买入量中 PumpSwap 整数盈余单列，原程序复算待统一验收。
+
 首发链联验可用 `--archived-evm-window CHAIN PROTOCOL CAPTURE_DIRECTORY` 替换指定部署的实时固定池采集。入口先重放封存区块、日志和报价见证，再在新输出目录生成覆盖报告。首发链的实时工厂窗口仍按原配置采集。
 
 本批报价开发已接入整单回退与分片候选的预算预留、容量探测组合和网格评估去重。固定 EVM 池的验收入口可以采集相邻区块上的四种报价，并校验父哈希及同块金额。Base 静态 Slipstream 的固定块验收可以采集双源 QuoterV2 原始响应，也可以复用留存证据离线运行。统一回归、主网联验和性能验收尚未执行。

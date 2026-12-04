@@ -533,18 +533,7 @@ fn replay_exact_out(
         });
     let launch_solana_estimate = funds.is_none()
         && chain.is_some_and(|key| key.starts_with("solana:"))
-        && edges.len() <= 8
-        && edges
-            .iter()
-            .filter(|edge| xone_domain::pump_amm::supports_profile(&edge.protocol))
-            .count()
-            <= 1
-        && edges.iter().all(|edge| {
-            xone_domain::raydium::adapter(&edge.protocol).is_some()
-                || solana_concentrated(&edge.protocol)
-                || xone_domain::meteora::supports_profile(&edge.protocol)
-                || xone_domain::pump_amm::supports_profile(&edge.protocol)
-        });
+        && crate::solana_mixed_estimate_path(edges);
     // Wallet-free estimates replay within one manager family. The factory
     // check below still requires all of its legs to use the same manager.
     let singleton_estimate = funds.is_none()
