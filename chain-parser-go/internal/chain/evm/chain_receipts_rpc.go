@@ -366,6 +366,11 @@ func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, er
 			if receipts == nil || len(receipts) != len(block.Transactions) {
 				return nil, errors.New("INCOMPLETE_RECEIPTS")
 			}
+			for i := range receipts {
+				if err := r.prepareReceipt(&receipts[i]); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if err != nil {
 			mode = "per-tx"
@@ -382,16 +387,24 @@ func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, er
 			if json.Unmarshal(raw, &receipt) != nil {
 				return nil, errors.New("RPC_RESULT_INVALID")
 			}
+			if err := r.prepareReceipt(&receipt); err != nil {
+				return nil, err
+			}
 			receipts = append(receipts, receipt)
 		}
 	}
-	for i := range receipts {
-		if !chargeReceipt(&r.budget.remaining, receipts[i]) {
-			return nil, errors.New("RECEIPT_PROOF_BUDGET")
-		}
-		canonicalizeReadReceipt(&receipts[i])
-	}
 	return receipts, nil
+}
+
+func (r *nativeProofReader) prepareReceipt(receipt *Receipt) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if !chargeReceipt(&r.budget.remaining, *receipt) {
+		return errors.New("RECEIPT_PROOF_BUDGET")
+	}
+	canonicalizeReadReceipt(receipt)
+	return nil
 }
 
 // ReadNativeReceiptCoverage is the explicit V2 path for complete native
