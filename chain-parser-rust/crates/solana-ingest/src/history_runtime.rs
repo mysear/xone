@@ -1097,24 +1097,32 @@ pub(crate) fn validate_page(
     }
     let (mut left, mut right, bytes, _) = validate_page_evidence_with_cancel(p, l, now, cancelled)?;
     if let Some(hint) = &c.first_block_hint {
-        if hint.successor != left.successor || hint.predecessor != left.predecessor {
-            return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
-        }
-        if let Some(height) = hint.successor_height {
-            // The committed left edge and verified parent chain fix both
-            // boundaries even when every RPC in this page omits height.
-            let mut observed = Some((0, height));
-            verify_block_height(&mut observed, 0, left.successor_height)?;
-            verify_block_height(&mut observed, p.produced.len(), right.successor_height)?;
-            left.successor_height = Some(height);
-            right.successor_height = Some(
-                height
-                    .checked_add(p.produced.len() as u64)
-                    .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?,
-            );
-        }
+        extend_boundary_height(hint, &mut left, &mut right, p.produced.len())?;
     }
     Ok((left, right, bytes))
+}
+
+fn extend_boundary_height(
+    prior: &HistoryEdge,
+    left: &mut HistoryEdge,
+    right: &mut HistoryEdge,
+    produced: usize,
+) -> Result<()> {
+    if prior.successor != left.successor || prior.predecessor != left.predecessor {
+        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+    }
+    if let Some(height) = prior.successor_height {
+        let mut observed = Some((0, height));
+        verify_block_height(&mut observed, 0, left.successor_height)?;
+        verify_block_height(&mut observed, produced, right.successor_height)?;
+        left.successor_height = Some(height);
+        right.successor_height = Some(
+            height
+                .checked_add(produced as u64)
+                .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?,
+        );
+    }
+    Ok(())
 }
 
 fn validate_page_evidence_with_cancel(
@@ -3658,7 +3666,7 @@ impl HistoryRuntime {
         {
             return Err(err("HISTORY_ARCHIVE_OVERLAP"));
         }
-        let mut pages = Vec::with_capacity(pins.len());
+        let mut pages: Vec<RestorePage> = Vec::with_capacity(pins.len());
         let mut anchors = BTreeMap::from([(
             target.head.slot,
             RestoreAnchor {
@@ -3715,6 +3723,7 @@ impl HistoryRuntime {
                     })?;
                     Ok((
                         (page.head, verified_head),
+                        page.produced.len(),
                         RestorePage {
                             receipt,
                             left,
@@ -3730,7 +3739,23 @@ impl HistoryRuntime {
             .map(verify)
             .buffer_unordered(RESTORE_PARALLEL_READS);
         tokio::pin!(verified);
-        while let Some(((head, verified_head), restored)) = verified.try_next().await? {
+        let mut verified_pages = Vec::new();
+        while let Some(page) = verified.try_next().await? {
+            verified_pages.push(page);
+        }
+        verified_pages.sort_unstable_by_key(|(_, _, page)| page.receipt.manifest.from);
+        for ((head, verified_head), produced, mut restored) in verified_pages {
+            if let Some(previous) = pages.last() {
+                if previous.receipt.manifest.to.checked_add(1) == Some(restored.receipt.manifest.from)
+                {
+                    extend_boundary_height(
+                        &previous.right,
+                        &mut restored.left,
+                        &mut restored.right,
+                        produced,
+                    )?;
+                }
+            }
             add_restore_anchor(
                 &mut anchors,
                 head.slot,
@@ -3879,7 +3904,6 @@ impl HistoryRuntime {
             },
         )
         .await?;
-        pages.sort_unstable_by_key(|p| p.receipt.manifest.from);
         Ok(pages)
     }
     pub async fn pause(&self, key: &str, paused: bool) -> Result<()> {
