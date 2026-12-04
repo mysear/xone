@@ -1282,7 +1282,26 @@ def verify_window_quotes(chain, online, result):
         ]
 
 
-def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia=None, quote_binary=None):
+def verified_quote_report(chain, online, result):
+    require('quotes' in online and 'quote_checks' in result, 'PUBLIC_WINDOW_QUOTE_COVERAGE')
+    verified = {
+        'snapshot_ref': online['records'][-1]['reference'],
+        'pool_id': chain['pools'][0]['id'],
+        'quotes': online['quotes'],
+    }
+    if 'quote_windows' in online:
+        verified['consecutive_windows'] = [
+            dict(snapshot_ref=batch['snapshot_ref'], quotes=batch['quotes'],
+                 quote_checks=check['quote_checks'],
+                 quoter_source_count=len(check.get('quoter_rpc_urls', [])),
+                 quoter_hash_pinned=check.get('quoter_hash_pinned', False))
+            for batch, check in zip(online['quote_windows'], result['consecutive_quote_checks'], strict=True)
+        ]
+    return verified
+
+
+def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia=None, quote_binary=None,
+                    include_quote_report=False):
     config_path = directory / 'config-dev.yaml'
     require(config_path.stat().st_size <= 1 << 20, 'PUBLIC_WINDOW_CONFIG_FILE_BUDGET')
     config = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
@@ -1385,6 +1404,8 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         if quote_binary is not None:
             require(op_stack, 'PUBLIC_WINDOW_ROUTER_REPLAY_SCOPE')
             result['replayed_router'] = replay_op_stack_v2_router(quote_binary, target, config, online)
+        if include_quote_report:
+            result['verified_quote_report'] = verified_quote_report(chain, online, result)
         return result
 
 
@@ -1424,6 +1445,8 @@ def main(argv=None):
                       help='retain the online journal and raw evidence in a new private directory')
     mode.add_argument('--replay-directory', type=Path,
                       help='replay a retained online window without contacting upstream RPC')
+    parser.add_argument('--replay-quote-report', type=Path,
+                        help='write a quote coverage report after verifying a retained window')
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     parser.add_argument('--quote-binary', type=Path,
@@ -1437,6 +1460,8 @@ def main(argv=None):
     parser.add_argument('--parlia-headers', type=Path, help='verify retained BSC replay blocks against this signed NDJSON window')
     parser.add_argument('--parlia-anchor', help='independently pinned epoch hash for --parlia-headers')
     args = parser.parse_args(argv)
+    if args.replay_quote_report is not None and args.replay_directory is None:
+        parser.error('--replay-quote-report requires --replay-directory')
     if args.avalanche_node is not None and (args.chain != 'avalanche' or args.rpc_urls is not None
                                            or args.replay_directory is not None):
         parser.error('--avalanche-node requires a live Avalanche capture')
@@ -1485,7 +1510,8 @@ def main(argv=None):
                 parser.error('--replay-directory uses the retained capture configuration')
             quote_binary = args.quote_binary.resolve() if args.quote_binary is not None else None
             result = replay_retained(args.replay_binary.resolve(), args.replay_directory.resolve(),
-                                     target, args.commits, args.require_swaps, parlia=parlia, quote_binary=quote_binary)
+                                     target, args.commits, args.require_swaps, parlia=parlia, quote_binary=quote_binary,
+                                     include_quote_report=args.replay_quote_report is not None)
             batches = result.get('consecutive_quote_checks', [])
             if args.quote_blocks > 1:
                 require(len(batches) >= args.quote_blocks, 'PUBLIC_WINDOW_CONSECUTIVE_QUOTE_COUNT')
@@ -1495,6 +1521,9 @@ def main(argv=None):
                 if quote_scope[1] in V3_PROBE_PROTOCOLS:
                     require(all(batch.get('quoter_hash_pinned') is True for batch in batches or [result]),
                             'PUBLIC_WINDOW_QUOTER_ANCHOR')
+            if args.replay_quote_report is not None:
+                with args.replay_quote_report.open('x', encoding='utf-8') as output:
+                    json.dump(result.pop('verified_quote_report'), output)
             print(json.dumps(result), flush=True)
             return 0
         node_rpc_url = avalanche_node_rpc(args.avalanche_node) if args.avalanche_node is not None else None
@@ -1577,21 +1606,8 @@ def main(argv=None):
                         json.dump(online, output)
             result = replay_report(args.replay_binary.resolve(), directory, config, chain, online, ancestry=ancestry)
             if retained is not None and 'quotes' in online:
-                verified = {
-                    'snapshot_ref': online['records'][-1]['reference'],
-                    'pool_id': chain['pools'][0]['id'],
-                    'quotes': online['quotes'],
-                }
-                if 'quote_windows' in online:
-                    verified['consecutive_windows'] = [
-                        dict(snapshot_ref=batch['snapshot_ref'], quotes=batch['quotes'],
-                             quote_checks=check['quote_checks'],
-                             quoter_source_count=len(check.get('quoter_rpc_urls', [])),
-                             quoter_hash_pinned=check.get('quoter_hash_pinned', False))
-                        for batch, check in zip(online['quote_windows'], result['consecutive_quote_checks'], strict=True)
-                    ]
                 with (directory / 'verified-quotes.json').open('x', encoding='utf-8') as output:
-                    json.dump(verified, output)
+                    json.dump(verified_quote_report(chain, online, result), output)
             print(json.dumps(result), flush=True)
     except (KeyError, TypeError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'{args.chain} public EVM window FAILED {error}', file=sys.stderr, flush=True)

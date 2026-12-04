@@ -248,6 +248,9 @@ def main():
     parser.add_argument('--archived-solana-window', nargs=2, type=Path, action='append', default=[],
                         metavar=('CAPTURE_DIRECTORY', 'ROUTER_CONFIG'),
                         help='reverify a sealed live Solana window and merge its quote coverage')
+    parser.add_argument('--archived-evm-window', nargs=3, action='append', default=[],
+                        metavar=('CHAIN', 'PROTOCOL', 'CAPTURE_DIRECTORY'),
+                        help='reverify a retained fixed-pool EVM window in place of its live pinned capture')
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--solana-capture-timeout', type=int, default=300)
     parser.add_argument('--slipstream-static-case', type=Path,
@@ -295,8 +298,16 @@ def main():
             parser.error('static Slipstream requires the capture, getter evidence and either a retained report or two distinct HTTPS RPC hosts')
         if not directory.is_relative_to((ROOT / 'integration/artifacts/local').resolve()):
             parser.error('static Slipstream requires output under integration/artifacts/local')
-    directory.mkdir(mode=0o700)
     targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
+    pinned_archives = {}
+    for name, protocol, source in args.archived_evm_window:
+        target = targets.get(name, {})
+        probes = [target.get('public_pool_probe', {}), *target.get('additional_public_pool_probes', {}).values()]
+        probe = next((probe for probe in probes if probe.get('protocol') == protocol), None)
+        if target.get('family') != 'evm' or probe is None or (name, protocol) in pinned_archives:
+            parser.error(f'expected a unique configured EVM probe for {name}/{protocol}')
+        pinned_archives[name, protocol] = (Path(source).resolve(), probe)
+    directory.mkdir(mode=0o700)
     outcomes, observations = [], []
     for case in EVM_CASES:
         command = [sys.executable, str(TOOLS / 'r02_public_factory_process.py'),
@@ -307,6 +318,24 @@ def main():
                                        chain=CASES[case].chain)
         outcomes.append(outcome)
         observations.extend(rows)
+    for (name, protocol), (source, probe) in pinned_archives.items():
+        case = f'archived-pinned-{name}-{protocol}'
+        evidence = directory / case
+        evidence.mkdir(mode=0o700)
+        command = [sys.executable, str(TOOLS / 'public_evm_window.py'),
+                   '--chain', name, '--pool-protocol', protocol, '--quote-blocks', '2',
+                   '--replay-binary', str(args.evm_window_replay.resolve()),
+                   '--replay-directory', str(source),
+                   '--replay-quote-report', str(evidence / 'verified-quotes.json')]
+        if protocol in V3_PROBE_PROTOCOLS:
+            command.append('--require-dual-quoter')
+        outcome, rows = execute_window(
+            case, command, directory, 'verified-quotes.json', args.case_timeout,
+            chain=targets[name]['chain_key'], required_profile=protocol, required_pool=probe['pool'],
+            consecutive_blocks=True,
+        )
+        outcomes.append(outcome)
+        observations.extend(rows)
     if args.require_configured_deployment_coverage or args.require_bidirectional_coverage:
         for name, target in targets.items():
             if target['family'] != 'evm' or 'public_pool_probe' not in target:
@@ -314,6 +343,8 @@ def main():
             probes = (target['public_pool_probe'], *target.get('additional_public_pool_probes', {}).values())
             for probe in sorted(probes, key=lambda probe: probe['protocol']):
                 protocol = probe['protocol']
+                if (name, protocol) in pinned_archives:
+                    continue
                 if not args.require_configured_deployment_coverage and not any(
                     matches_profile(family, protocol) and missing_directions(
                         row for row in observations if row['chain'] == target['chain_key']
