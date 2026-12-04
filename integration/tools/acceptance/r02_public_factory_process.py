@@ -797,7 +797,7 @@ def exact_in(router, token, case, sell, buy, amount, hops):
     return read_http(router + '/v1/quote', token, body)
 
 
-def quote(router, token, case, sell, buy, amount, expected, pool_path=None):
+def quote(router, token, case, sell, buy, amount, expected, pool_path=None, *, intermediate=None):
     pool_path = [case.new_pool] if pool_path is None else pool_path
     response = exact_in(router, token, case, sell, buy, amount, len(pool_path))
     require(response['status'] == 200, f'FACTORY_QUOTE_FAILED: {str(response)[:500]}')
@@ -806,6 +806,13 @@ def quote(router, token, case, sell, buy, amount, expected, pool_path=None):
     require(result['estimateOnly'] and len(routes) == 1
             and [edge['pool_id'] for edge in routes[0]['path']['edges']] == pool_path
             and result['grossBuyAmount'] == expected, 'FACTORY_QUOTE_AMOUNT_OR_ROUTE_MISMATCH')
+    if intermediate is not None:
+        settlement, = result.get('routeSettlements', [])
+        middle_token, middle_amount = intermediate
+        require(settlement == dict(routeIndex=0, tokens=[sell, middle_token, buy],
+                                   amounts=[amount, str(middle_amount), expected],
+                                   amountUnits=['token-atom'] * 3),
+                'FACTORY_EXACT_IN_INTERMEDIATE_SETTLEMENT_MISMATCH')
     return result
 
 
@@ -1090,8 +1097,10 @@ def check_cross_dex(router, token, case, snapshot, amounts, static_token, revers
     require(limited['status'] == 404 and limited['body']['error'] == 'NO_ROUTE', 'CROSS_DEX_HOP_LIMIT')
     first = quote(router, token, case, static_token, case.base_token, forward_input, str(forward_mid), routes[:1])
     last = quote(router, token, case, case.new_token, case.base_token, reverse_input, str(reverse_mid))
-    forward = quote(router, token, case, static_token, case.new_token, forward_input, str(forward_out), routes)
-    reverse = quote(router, token, case, case.new_token, static_token, reverse_input, str(reverse_out), routes[::-1])
+    forward = quote(router, token, case, static_token, case.new_token, forward_input, str(forward_out), routes,
+                    intermediate=(case.base_token, forward_mid))
+    reverse = quote(router, token, case, case.new_token, static_token, reverse_input, str(reverse_out), routes[::-1],
+                    intermediate=(case.base_token, reverse_mid))
     require(all(quote_result['snapshotRef'] == snapshot for quote_result in (first, last, forward, reverse)),
             'CROSS_DEX_SNAPSHOT_CHANGED')
     return dict(forward=forward, reverse=reverse, one_hop=limited,
@@ -1433,7 +1442,8 @@ def check_lfj_quotes(router, token, case, references):
     quotes, orders = [], []
     for sell, buy, exact_in_amounts, exact_out_amounts, path in references:
         amount, *_, output = map(str, exact_in_amounts)
-        result = quote(router, token, case, sell, buy, amount, output, path)
+        intermediate = (case.static_pool['token1'], exact_in_amounts[1]) if len(path) > 1 else None
+        result = quote(router, token, case, sell, buy, amount, output, path, intermediate=intermediate)
         if len(path) > 1:
             first = quote(router, token, case, sell, case.static_pool['token1'], amount,
                           str(exact_in_amounts[1]), path[:1])
