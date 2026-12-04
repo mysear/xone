@@ -3425,6 +3425,10 @@ impl HistoryRuntime {
     ) -> Result<HistoryRead> {
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         let deferred = claim.deferred_rpc_source_fingerprint.as_deref();
+        // A later transfer-limit error can take precedence over a pruning
+        // response in try_sources. Keep that evidence for the floor probe.
+        let retention_hint = AtomicBool::new(false);
+        let hint = &retention_hint;
         match self
             .try_sources(
                 key,
@@ -3432,13 +3436,23 @@ impl HistoryRuntime {
                 deferred,
                 deadline,
                 &remaining,
-                |source, end| source.fetch(claim, end, heads),
+                |source, end| async move {
+                    let result = source.fetch(claim, end, heads).await;
+                    if result.as_ref().is_err_and(can_probe_retention) {
+                        hint.store(true, Ordering::Relaxed);
+                    }
+                    result
+                },
             )
             .await
         {
             Ok(page) => Ok(HistoryRead::Page(Box::new(page))),
             Err(cause)
-                if can_probe_retention(&cause) && tokio::time::Instant::now() < deadline =>
+                if (can_probe_retention(&cause)
+                    || source_budget_or_availability_error(&cause)
+                        && retention_hint.load(Ordering::Relaxed))
+                    && remaining.load(Ordering::Relaxed) > 0
+                    && tokio::time::Instant::now() < deadline =>
             {
                 // A source pruned beyond this whole claim has no suffix to
                 // recover. Keep its floor as a fallback, and let other
@@ -3454,7 +3468,14 @@ impl HistoryRuntime {
                     |source, _| async move {
                         let floor = source.retention_floor(claim).await?;
                         if floor.slot > claim.to {
-                            *fallback.lock().map_err(|_| err("HISTORY_WORKER_LOCK"))? = Some(floor);
+                            let mut observed =
+                                fallback.lock().map_err(|_| err("HISTORY_WORKER_LOCK"))?;
+                            if observed
+                                .as_ref()
+                                .is_none_or(|prior: &RetentionObservation| floor.slot < prior.slot)
+                            {
+                                *observed = Some(floor);
+                            }
                             return Err(err("HISTORY_RETENTION_UNKNOWN"));
                         }
                         Ok(floor)
@@ -3463,7 +3484,7 @@ impl HistoryRuntime {
                 .await;
                 match floor {
                     Ok(floor) => Ok(HistoryRead::RetentionFloor(floor)),
-                    Err(error) if source_read_unavailable(&error)
+                    Err(error) if source_budget_or_availability_error(&error)
                         || matches!(
                             error.0.as_str(),
                             "HISTORY_RETENTION_UNKNOWN" | "HISTORY_FINALIZED_HEAD_UNKNOWN"
