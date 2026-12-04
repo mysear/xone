@@ -765,12 +765,16 @@ impl Snapshot {
             }
             if p.raydium_clmm
                 .as_ref()
-                .is_some_and(|s| s.bank_slot != r.block.number_or_slot)
+                .is_some_and(|s| {
+                    s.bank_slot != r.block.number_or_slot
+                        || s.bank_unix_timestamp != r.block.timestamp_ms / 1000
+                })
             {
                 return Err(err("RAYCLMM_SNAPSHOT_BANK"));
             }
             if p.orca_whirlpool.as_ref().is_some_and(|o| {
                 o.bank_slot != r.block.number_or_slot
+                    || o.bank_unix_timestamp != r.block.timestamp_ms / 1000
                     || o.adaptive.is_some()
                         && o.bank_unix_timestamp.checked_mul(1000) != Some(r.block.timestamp_ms)
             }) {
@@ -778,7 +782,10 @@ impl Snapshot {
             }
             if p.raydium_cpmm
                 .as_ref()
-                .is_some_and(|s| s.bank_slot != r.block.number_or_slot)
+                .is_some_and(|s| {
+                    s.bank_slot != r.block.number_or_slot
+                        || s.bank_unix_timestamp != r.block.timestamp_ms / 1000
+                })
             {
                 return Err(err("RAYDIUM_SNAPSHOT_BANK"));
             }
