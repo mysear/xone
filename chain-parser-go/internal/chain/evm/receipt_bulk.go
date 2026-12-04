@@ -36,36 +36,49 @@ func (a *Adapter) ReadReceiptsWithMode(ctx context.Context, block RawBlock, mode
 	if a.Client.MaxBytes < 0 || len(block.Transactions) > a.Client.MaxBytes/128 {
 		return nil, errors.New("RECEIPT_BLOCK_BUDGET")
 	}
-	var receipts []Receipt
-	var err error
 	if mode == ReceiptsModeBulkAuto {
 		// A hash selector pins this request to the exact anchor. Invalid params is
 		// not evidence of unsupported methods and must not trigger fallback.
-		err = a.Client.Call(ctx, "eth_getBlockReceipts", []any{block.Hash}, &receipts)
+		var receipts []Receipt
+		var validationErr error
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockReceipts", []any{block.Hash}, &receipts, func(candidate *[]Receipt) (err error) {
+			defer func() {
+				if err != nil {
+					validationErr = err
+				}
+			}()
+			rows := *candidate
+			if len(rows) != len(block.Transactions) {
+				return &receiptValidationError{cause: errors.New("INCOMPLETE_RECEIPTS")}
+			}
+			remaining := a.Client.MaxBytes
+			for i := range rows {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !chargeReceipt(&remaining, rows[i]) {
+					return errors.New("RECEIPT_BLOCK_BUDGET")
+				}
+				canonicalizeReadReceipt(&rows[i])
+			}
+			if err := VerifyChainReceiptRoot(ctx, a.Chain.Key, block, rows); err != nil {
+				return &receiptValidationError{cause: err}
+			}
+			return nil
+		})
 		if err != nil && rpc.Classify(err) != rpc.Unsupported {
 			return nil, err
 		}
 		if err == nil {
-			if len(receipts) != len(block.Transactions) {
-				return nil, &receiptValidationError{cause: errors.New("INCOMPLETE_RECEIPTS")}
-			}
-			remaining := a.Client.MaxBytes
-			for i := range receipts {
-				if ctx.Err() != nil {
-					return nil, errors.New("RPC_DEADLINE")
-				}
-				if !chargeReceipt(&remaining, receipts[i]) {
-					return nil, errors.New("RECEIPT_BLOCK_BUDGET")
-				}
-				canonicalizeReadReceipt(&receipts[i])
-			}
+			return receipts, nil
+		}
+		if validationErr != nil {
+			return nil, validationErr
 		}
 	}
-	if mode != ReceiptsModeBulkAuto || err != nil {
-		receipts, err = a.readReceipts(ctx, block)
-		if err != nil {
-			return nil, err
-		}
+	receipts, err := a.readReceipts(ctx, block)
+	if err != nil {
+		return nil, err
 	}
 	if err = VerifyChainReceiptRoot(ctx, a.Chain.Key, block, receipts); err != nil {
 		return nil, &receiptValidationError{cause: err}

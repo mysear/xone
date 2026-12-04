@@ -110,9 +110,6 @@ func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, req
 		if err != nil {
 			return block, nil, err
 		}
-		if err = VerifyChainReceiptRoot(ctx, a.Chain.Key, block, receipts); err != nil {
-			return block, nil, err
-		}
 		if err = a.verifyReceiptWitnesses(ctx, block, receipts); err != nil {
 			return block, nil, err
 		}
