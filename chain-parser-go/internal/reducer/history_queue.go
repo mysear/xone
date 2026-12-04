@@ -1076,21 +1076,34 @@ func (q *HistoryQueue) readLocked(key []byte, out any) error {
 	return json.Unmarshal(b, out)
 }
 func (q *HistoryQueue) Facts(ctx context.Context, n uint64) (domain.FactBatch, error) {
-	var f domain.FactBatch
+	view, err := q.CurrentFacts(ctx, n)
+	return view.Facts, err
+}
+
+type HistoryFactView struct {
+	DatasetID string
+	Revision  string
+	Facts     domain.FactBatch
+}
+
+// CurrentFacts reads the block and its revision under the same store lock.
+func (q *HistoryQueue) CurrentFacts(ctx context.Context, n uint64) (HistoryFactView, error) {
+	var view HistoryFactView
 	if e := ctx.Err(); e != nil {
-		return f, e
+		return view, e
 	}
 	q.store.mu.RLock()
 	defer q.store.mu.RUnlock()
 	d, e := q.load(true)
 	if e != nil {
-		return f, e
+		return view, e
 	}
 	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
-		return f, ErrHistoryRevision
+		return view, ErrHistoryRevision
 	}
-	e = q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &f)
-	return f, e
+	view.DatasetID, view.Revision = d.DatasetID, d.Revision
+	e = q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &view.Facts)
+	return view, e
 }
 func (q *HistoryQueue) FactsAt(ctx context.Context, dataset, revision string, n uint64) (domain.FactBatch, error) {
 	var f domain.FactBatch
