@@ -33,15 +33,8 @@ func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools
 	}
 	scope := make(map[string]priceState)
 	for _, pool := range pools {
-		state := priceState{core: pool.V3, topic: v3SwapTopic}
-		switch {
-		case pool.PancakeBscLm != nil:
-			state = priceState{core: pool.PancakeBscLm.Ledger.Core, topic: pancakeV3SwapTopic}
-		case pool.PancakeLm != nil:
-			state = priceState{core: pool.PancakeLm.Core, topic: pancakeV3SwapTopic}
-		case pool.SlipstreamContext != nil:
-			state.core = pool.SlipstreamContext.Core
-		case pool.Protocol == "pancake-v3":
+		state := priceState{core: pool.ConcentratedCore(), topic: v3SwapTopic}
+		if pool.PancakeBscLm != nil || pool.PancakeLm != nil || pool.Protocol == "pancake-v3" {
 			state.topic = pancakeV3SwapTopic
 		}
 		if state.core != nil {

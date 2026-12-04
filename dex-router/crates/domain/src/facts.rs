@@ -2,6 +2,16 @@ use crate::{err, wire, Amount, BlockRef, Pool, Result, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+impl Pool {
+    pub fn concentrated_core(&self) -> Option<&crate::v3::V3State> {
+        self.v3
+            .as_ref()
+            .or_else(|| self.pancake_bsc_lm.as_ref().map(|state| &state.ledger.core))
+            .or_else(|| self.pancake_lm.as_ref().map(|state| &state.core))
+            .or_else(|| self.slipstream_context.as_ref().map(|state| &state.core))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SwapFact {
@@ -280,6 +290,13 @@ impl FactBatch {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
                 if let Some(change) = &event.concentrated {
+                    if !pool.concentrated_core().is_some_and(|core| {
+                        core.tick_spacing > 0
+                            && change.tick_lower % core.tick_spacing == 0
+                            && change.tick_upper % core.tick_spacing == 0
+                    }) {
+                        return Err(err("FACT_CL_TICK_SPACING"));
+                    }
                     let sender_valid = match event.kind.as_str() {
                         "MINT" => crate::protocols::validate_address(&event.sender).is_ok(),
                         "BURN" => event.sender.is_empty(),

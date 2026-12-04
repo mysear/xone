@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use xone_domain::{err, facts::FactBatch, v3::V3State, Pool, Result};
+use xone_domain::{err, facts::FactBatch, Pool, Result};
 
 /// Reconcile position changes against the parent when no swap changed the
 /// pool's price or tick. A settlement batch may cover several executed blocks.
@@ -22,7 +22,10 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
         .collect::<BTreeSet<_>>();
     let before = parent
         .iter()
-        .filter_map(|pool| core(pool).map(|state| (pool.pool_id.as_str(), state)))
+        .filter_map(|pool| {
+            pool.concentrated_core()
+                .map(|state| (pool.pool_id.as_str(), state))
+        })
         .collect::<BTreeMap<_, _>>();
     let mut active = BTreeMap::new();
     for (event, change) in positions() {
@@ -51,7 +54,9 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
         let id = pool.pool_id.as_str();
         if let Some(amount) = active.get(id) {
             let prior = before[id];
-            let next = core(pool).ok_or_else(|| err("V3_PARENT_LIQUIDITY_MISMATCH"))?;
+            let next = pool
+                .concentrated_core()
+                .ok_or_else(|| err("V3_PARENT_LIQUIDITY_MISMATCH"))?;
             if next.tick != prior.tick
                 || next.sqrt_price_x96 != prior.sqrt_price_x96
                 || &next.liquidity.0 != amount
@@ -61,12 +66,4 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
         }
     }
     Ok(())
-}
-
-fn core(pool: &Pool) -> Option<&V3State> {
-    pool.v3
-        .as_ref()
-        .or_else(|| pool.pancake_bsc_lm.as_ref().map(|state| &state.ledger.core))
-        .or_else(|| pool.pancake_lm.as_ref().map(|state| &state.core))
-        .or_else(|| pool.slipstream_context.as_ref().map(|state| &state.core))
 }

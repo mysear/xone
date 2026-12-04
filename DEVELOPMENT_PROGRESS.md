@@ -82,6 +82,7 @@ EVM 在线完整区块将 V3、Pancake V3 及 Slipstream 池最后一次 Swap �
 
 Uniswap V3、Pancake V3（含 LM 池）和 Slipstream 从最后一次 Swap 或 Initialize 的活跃流动性出发，按回执顺序累加当前 tick 范围内的 Mint、扣减 Burn，并与块末状态比较。该对账要求区块内存在明确的起始事件，比较的是池的活跃流动性。
 普通在线区块、启动基线与 Avalanche 结算窗口按池快照的 tick spacing 校验全部 V3 类 Mint、Burn 边界。没有 Swap 或 Initialize 的区块也执行边界校验。
+Go 日志写入与 Rust 报价副本在接收 V3 类仓位事实时，也按随日志带入的池状态复核 tick spacing。
 
 以太坊免地址 ExactOut 估算支持已准入的 Curve 池与 Uniswap V2/V3 组合，也支持可独立反推的多个 Curve 池。候选搜索和分配复用有序状态重放，MetaUSD 底层兑换的取整盈余继续按跳记录。依赖外部费率或重基准余额的 StableSwap NG 可作为首跳使用固定快照，在前序交易可能改变其依赖时仍需补齐依赖重放。
 

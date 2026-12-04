@@ -232,6 +232,13 @@ func (u Unit) ValidateFacts() error {
 				p.ChainKey != b.Block.ChainKey || p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")
 			}
+			if change := f.Concentrated; change != nil {
+				core := p.ConcentratedCore()
+				if core == nil || core.TickSpacing <= 0 ||
+					change.TickLower%core.TickSpacing != 0 || change.TickUpper%core.TickSpacing != 0 {
+					return errors.New("FACT_CL_TICK_SPACING")
+				}
+			}
 			if f.Kind == "SYNC" && !opPair && (f.Amount0.Big().BitLen() > 112 || f.Amount1.Big().BitLen() > 112) {
 				return errors.New("FACT_LIQUIDITY_AMOUNT")
 			}

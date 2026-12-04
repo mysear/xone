@@ -27,7 +27,7 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 	}
 	before := make(map[string]*domain.V3State)
 	for _, pool := range parent.Pools {
-		if core := concentratedCore(pool); core != nil && !swapped[pool.PoolID] {
+		if core := pool.ConcentratedCore(); core != nil && !swapped[pool.PoolID] {
 			before[pool.PoolID] = core
 		}
 	}
@@ -59,7 +59,7 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 	}
 	for _, pool := range child.Pools {
 		if value := active[pool.PoolID]; value != nil {
-			core, prior := concentratedCore(pool), before[pool.PoolID]
+			core, prior := pool.ConcentratedCore(), before[pool.PoolID]
 			if core == nil || core.Tick != prior.Tick || core.SqrtPriceX96 != prior.SqrtPriceX96 ||
 				core.Liquidity != domain.Amount(value.String()) {
 				return errors.New("V3_PARENT_LIQUIDITY_MISMATCH")
@@ -67,17 +67,4 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 		}
 	}
 	return nil
-}
-
-func concentratedCore(pool domain.Pool) *domain.V3State {
-	switch {
-	case pool.PancakeBscLm != nil:
-		return pool.PancakeBscLm.Ledger.Core
-	case pool.PancakeLm != nil:
-		return pool.PancakeLm.Core
-	case pool.SlipstreamContext != nil:
-		return pool.SlipstreamContext.Core
-	default:
-		return pool.V3
-	}
 }
