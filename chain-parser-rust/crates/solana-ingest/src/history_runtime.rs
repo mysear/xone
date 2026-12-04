@@ -2041,19 +2041,21 @@ impl PublicSource {
                     ready.insert(index, block);
                 }
                 Ok(None) => first_missing = first_missing.min(index),
-                Err(error) if index > 0 && can_shorten_transaction_read(&error) => {
+                Err(error) if index > 0 && source_budget_or_availability_error(&error) => {
                     first_missing = first_missing.min(index);
                 }
                 Err(error) => return Err(error),
             }
-            let first_arrived = prefix.is_empty() && ready.contains_key(&0);
+            let retained = prefix.len();
             while prefix.len() < first_missing {
                 let Some(block) = ready.remove(&prefix.len()) else {
                     break;
                 };
                 prefix.push(block);
             }
-            if first_arrived {
+            if prefix.len() > retained {
+                // Keep a progressing prefix alive within the original
+                // block budget, which already reserves time for its proof.
                 let now = tokio::time::Instant::now();
                 until = (now + (now - started).max(minimum_tail_wait)).min(deadline);
             }
@@ -2452,7 +2454,7 @@ impl PublicSource {
                 };
             let wave = match reads {
                 Ok(receipts) => receipts,
-                Err(error) if !produced.is_empty() && can_shorten_transaction_read(&error) => {
+                Err(error) if !produced.is_empty() && source_budget_or_availability_error(&error) => {
                     deferred_slot = Some(batch[0]);
                     break;
                 }
