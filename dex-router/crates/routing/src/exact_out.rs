@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V45";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V46";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,11 +94,17 @@ pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
             )
             | ("evm:43114", xone_domain::lfj::PROFILE | "uniswap-v3")
     ) || (chain == "evm:1"
-        && (xone_domain::protocols::curve_exact_out(protocol) || fixed_weighted_pair(protocol)))
+        && (xone_domain::protocols::curve_exact_out(protocol) || balancer_static_estimate(protocol)))
 }
 
-fn fixed_weighted_pair(protocol: &str) -> bool {
-    matches!(protocol, "balancer-v2-weighted2-equal" | "balancer-v2-weighted2-static")
+fn balancer_static_estimate(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        "balancer-v2-weighted2-equal"
+            | "balancer-v2-weighted2-static"
+            | "balancer-v2-weighted-multi"
+            | "balancer-v2-stable2"
+    )
 }
 
 pub fn estimate_only_protocol(protocol: &str) -> bool {
@@ -605,13 +611,11 @@ fn replay_exact_out(
         let singleton = singleton_family(&pool.protocol).is_some();
         let single_pool_evm = matches!(
             pool.protocol.as_str(),
-            "balancer-v2-stable2"
-                | "balancer-v2-weighted-multi"
-                | "balancer-v2-managed-snapshot"
+            "balancer-v2-managed-snapshot"
                 | "balancer-v2-managed-fees"
                 | "balancer-v2-composable-regular"
                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
-        ) || (fixed_weighted_pair(&pool.protocol) && !launch_evm_estimate)
+        ) || (balancer_static_estimate(&pool.protocol) && !launch_evm_estimate)
             || (singleton && !singleton_estimate)
             || curve_single_pool
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
