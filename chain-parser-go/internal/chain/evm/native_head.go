@@ -157,6 +157,7 @@ func (p *nativeHeadProbe) selectView(r *nativeProofReader, tag string) (nativeHe
 	known := slices.Sorted(maps.Keys(p.seen))
 	tipHeight, _ := canonicalIndex(view.tip.Block.Number)
 	tipTime, _ := checkedEVMTimestampMS(view.tip.Block.Timestamp)
+	readAnchors := false
 	for _, height := range known {
 		n, _ := canonicalIndex(height)
 		if n > tipHeight {
@@ -173,9 +174,24 @@ func (p *nativeHeadProbe) selectView(r *nativeProofReader, tag string) (nativeHe
 			return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
 		}
 		if tipHeight != n {
+			readAnchors = true
 			if err = p.confirm(height, anchor.Hash); err != nil {
 				return empty, err
 			}
+		}
+	}
+	if readAnchors {
+		if err = p.confirm(view.tip.Block.Number, view.tip.Block.Hash); err != nil {
+			return empty, err
+		}
+	}
+	if !stale && p.firstStale != nil {
+		selected := r.client
+		r.client = p.firstStale
+		err = p.confirm(view.tip.Block.Number, view.tip.Block.Hash)
+		r.client = selected
+		if err != nil {
+			return empty, err
 		}
 	}
 	if conflict := view.remember(p.seen); conflict != nil {
@@ -186,15 +202,6 @@ func (p *nativeHeadProbe) selectView(r *nativeProofReader, tag string) (nativeHe
 			p.firstStale = r.client
 		}
 		return empty, bootstrap.ErrBaselineTooOld
-	}
-	if p.firstStale != nil {
-		selected := r.client
-		r.client = p.firstStale
-		err = p.confirm(view.tip.Block.Number, view.tip.Block.Hash)
-		r.client = selected
-		if err != nil {
-			return empty, err
-		}
 	}
 	return view, nil
 }
