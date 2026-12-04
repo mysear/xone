@@ -194,7 +194,7 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, digest string, runtime []byte, expected *domain.TridentContractIdentity) error {
 	// The pinned runtime reads this slot both for implementation() and for
 	// the delegatecall target. Its legacy implementation slot is still populated.
-	const implementationSlot = "0xbaab7dbf64751104133af04abc7d9979f0fda3b059a322a8333f533d3f32bf7f"
+	const implementationSlot = domain.TridentPolygonUSDCEImplementationSlot
 	if block.ChainKey != "evm:137" || token != domain.TridentPolygonUSDCE {
 		if expected != nil {
 			return errors.New("TRIDENT_TOKEN_PROXY_UNSUPPORTED")

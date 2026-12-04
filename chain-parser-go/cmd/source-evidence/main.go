@@ -67,9 +67,14 @@ func run() error {
 	tridentPool := flag.String("trident-pool", "", "Trident pool configuration JSON for a fixed-block state capture")
 	tridentReferences := flag.Bool("trident-reference-quotes", false, "capture original Trident share quotes and BentoBox conversions")
 	tridentReplayAccounts := flag.String("trident-replay-accounts", "", "JSON array of EVM replay accounts and storage slots to prove")
+	tridentFixtureTemplate := flag.String("trident-fixture-template", "", "declared H+1 environment and caller for verified Trident evidence")
+	tridentFixtureOut := flag.String("trident-fixture-out", "", "new Router simulation bundle output after offline Trident evidence verification")
 	expectedBlockHash := flag.String("expected-block-hash", "", "expected canonical block hash for a Trident capture")
 	genesisHash := flag.String("genesis-hash", "", "expected genesis hash for a Trident capture")
 	flag.Parse()
+	if (*tridentFixtureTemplate == "") != (*tridentFixtureOut == "") || (*tridentFixtureTemplate != "" && *verify == "") {
+		return errors.New("EVIDENCE_TRIDENT_FIXTURE_ARGUMENTS")
+	}
 	if *updates != "" && *finality == "" || *finality != "" && *bootstrap == "" || (*beaconRoot == "") != (*bootstrap == "") || *bootstrap != "" && *verify == "" && *finality == "" {
 		return errors.New("EVIDENCE_BEACON_ARGUMENTS")
 	}
@@ -103,7 +108,10 @@ func run() error {
 			if *bootstrap != "" {
 				return errors.New("EVIDENCE_TRIDENT_ARGUMENTS")
 			}
-			return verifyTrident(data)
+			return verifyTrident(data, *tridentFixtureTemplate, *tridentFixtureOut)
+		}
+		if *tridentFixtureTemplate != "" {
+			return errors.New("EVIDENCE_TRIDENT_FIXTURE_ARGUMENTS")
 		}
 		var evidence provenance.Evidence
 		decoder := json.NewDecoder(bytes.NewReader(data))

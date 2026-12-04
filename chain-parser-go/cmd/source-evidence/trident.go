@@ -229,7 +229,7 @@ func (t *tridentReplayTransport) RoundTrip(req *http.Request) (*http.Response, e
 	}, nil
 }
 
-func verifyTrident(data []byte) error {
+func verifyTrident(data []byte, templatePath, fixtureOut string) error {
 	var evidence tridentEvidence
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -292,6 +292,11 @@ func verifyTrident(data []byte) error {
 		}
 		if transport.next != len(transport.observations) || observed != evidence.Block || digest != expected {
 			return errors.New("EVIDENCE_TRIDENT_REPLAY_MISMATCH")
+		}
+	}
+	if templatePath != "" {
+		if err := exportTridentFixture(evidence, templatePath, fixtureOut); err != nil {
+			return err
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
