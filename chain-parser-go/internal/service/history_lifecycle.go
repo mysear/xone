@@ -36,8 +36,15 @@ func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chai
 	if lifetime == nil || scheduler == nil {
 		return
 	}
+	// A capacity retry can follow many ordinary block commits. Those commits
+	// advance the enqueue anchor, but they do not change the bound dataset.
+	ref := snapshot.Reference
+	rebind := history == nil || !retry || bound.ScopeHash == "" ||
+		bound.ScopeHash != ref.ScopeHash || bound.AdapterSetHash != ref.AdapterSetHash ||
+		bound.SchemaVersion != ref.SchemaVersion || bound.OwnerService != ref.OwnerService ||
+		runtimeFence(bound) != runtimeFence(ref)
 	var scope config.Chain
-	if history == nil || !retry || bound != snapshot.Reference {
+	if rebind {
 		var err error
 		scope, err = s.historyScopeForCommit(chain, snapshot)
 		if err != nil {
@@ -61,7 +68,7 @@ func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chai
 		s.historyRuntime[chain.Key] = opened
 		s.historyMu.Unlock()
 		history = opened
-	} else if !retry || bound != snapshot.Reference {
+	} else if rebind {
 		if err := history.UpdateScope(ctx, scope, snapshot.Reference); err != nil {
 			s.historyMu.Lock()
 			delete(s.historyBoundScope, chain.Key)
