@@ -2184,6 +2184,23 @@ impl PublicSource {
         if floor == head.parent && hash != c.head.parent_hash {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
+        let (_, floor_height) = block_time_and_height(&block);
+        if let (Some(floor_height), Some(head_height)) = (floor_height, head.time_and_height.1) {
+            // Block height counts produced blocks, while slot distance also
+            // includes skipped slots. The bound head's parent is exactly
+            // one produced block behind it.
+            let distance = if floor == head.parent {
+                1..=1
+            } else {
+                2..=c.head.slot - floor
+            };
+            if !head_height
+                .checked_sub(floor_height)
+                .is_some_and(|height| distance.contains(&height))
+            {
+                return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
+            }
+        }
         // Splitting the durable queue depends on this observation. Close
         // the read on the same source after checking its retained block.
         let closing = self.head_receipts(c).await?;
