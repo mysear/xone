@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        capacity_grid_plan, capacity_seeds, independent_paths, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
+        capacity_grid_plan, capacity_seeds, independent_paths, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -425,34 +425,7 @@ impl Solver<'_, '_, '_> {
                 .ok_or_else(|| err("EXACT_OUT_REFINEMENT_PATH_MISSING"))?;
             Ok((index, route.output_target().0.clone()))
         }).collect::<Result<Vec<_>>>()?;
-        seen.insert(plan.clone());
-        let atom = BigUint::from(1u8);
-        let half_cell = &self.output.0 / self.limits.parts / 2u8;
-        let mut candidates = Vec::new();
-        for step in [atom, half_cell] {
-            if step.is_zero() {
-                continue;
-            }
-            for (donor, (_, amount)) in plan.iter().enumerate() {
-                if amount <= &step {
-                    continue;
-                }
-                for recipient in 0..plan.len() {
-                    if donor == recipient {
-                        continue;
-                    }
-                    let mut candidate = plan.clone();
-                    candidate[donor].1 -= &step;
-                    candidate[recipient].1 += &step;
-                    if !on_grid(self.output, self.limits.parts, candidate.iter().map(|(_, n)| n))
-                        && seen.insert(candidate.clone())
-                    {
-                        candidates.push(candidate);
-                    }
-                }
-            }
-        }
-        Ok(candidates)
+        Ok(integer_split_neighbors(self.output, self.limits.parts, &plan, seen))
     }
 
     fn keep_best(&mut self, candidate: ExactOutAllocation) {

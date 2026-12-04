@@ -360,6 +360,42 @@ pub(super) fn capacity_grid_plan(
         .collect()
 }
 
+pub(super) fn integer_split_neighbors(
+    total: &Amount,
+    parts: usize,
+    plan: &[(usize, BigUint)],
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+) -> Vec<Vec<(usize, BigUint)>> {
+    seen.insert(plan.to_vec());
+    let atom = BigUint::from(1u8);
+    let half_cell = &total.0 / parts / 2u8;
+    let mut candidates = Vec::new();
+    for step in [atom, half_cell] {
+        if step.is_zero() {
+            continue;
+        }
+        for (donor, (_, amount)) in plan.iter().enumerate() {
+            if amount <= &step {
+                continue;
+            }
+            for recipient in 0..plan.len() {
+                if donor == recipient {
+                    continue;
+                }
+                let mut candidate = plan.to_vec();
+                candidate[donor].1 -= &step;
+                candidate[recipient].1 += &step;
+                if !on_grid(total, parts, candidate.iter().map(|(_, n)| n))
+                    && seen.insert(candidate.clone())
+                {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    candidates
+}
+
 pub(super) fn off_grid_proposals<'a>(
     pools: &[Pool],
     paths: impl Iterator<Item = &'a [Edge]>,
@@ -657,6 +693,25 @@ impl Solver<'_, '_, '_> {
                 .then_with(|| right.amount_out.cmp(&left.amount_out))
         });
         order
+    }
+
+    fn local_off_grid_candidates(
+        &self,
+        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    ) -> Result<Vec<Vec<(usize, BigUint)>>> {
+        let Some(best) = &self.best else {
+            return Ok(Vec::new());
+        };
+        if best.routes.len() < 2 || self.input.0 <= BigUint::from(self.limits.parts) {
+            return Ok(Vec::new());
+        }
+        self.check_time()?;
+        let plan = best.routes.iter().map(|route| {
+            let index = self.paths.iter().position(|path| path.edges == route.path.edges)
+                .ok_or_else(|| err("EXACT_IN_REFINEMENT_PATH_MISSING"))?;
+            Ok((index, route.amount_in.0.clone()))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(integer_split_neighbors(self.input, self.limits.parts, &plan, seen))
     }
 
     fn supports_independent_grid(&self) -> bool {
@@ -1265,6 +1320,7 @@ fn optimize_inner<'a>(
             };
             let mut proposals = solver.off_grid_candidates(splits)?;
             proposals.retain(|proposal| !off_grid_seeds.contains(proposal));
+            off_grid_seeds.extend(proposals.iter().cloned());
             off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
             if can_prove
@@ -1324,6 +1380,13 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        if solver.execution.refinement_until.is_some()
+            && off_grid.len() == 0
+            && solver.evaluations < limits.max_evaluations
+        {
+            off_grid = solver.local_off_grid_candidates(&mut off_grid_seeds)?.into_iter();
+            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        }
         Ok(())
     });
     let (refinement_deadline_hit, work_exhausted) = solver
