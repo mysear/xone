@@ -420,41 +420,49 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 	numTicks := domain.MaxV3Tick/v.TickSpacing - floorDiv(domain.MinV3Tick, v.TickSpacing) + 1
 	maxGross := new(big.Int).Quo(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)), big.NewInt(int64(numTicks)))
 	for _, index := range initialized {
-		var gross, net *big.Int
-		if p.Protocol == "uniswap-v4" {
+		isV4 := p.Protocol == "uniswap-v4"
+		data := singletonSelector("getPoolTickInfo(bytes32,int24)") + rawID[2:] + signedArg(index)
+		words := 4
+		if isV4 {
 			key, _ := hex.DecodeString(signedArg(index))
-			b, e := extsload(singletonMappingSlot(key, singletonSlotOffset(base, 4)))
-			if e != nil {
-				return domain.Pool{}, e
-			}
-			gross = new(big.Int).SetBytes(b[16:])
-			net = new(big.Int).SetBytes(b[:16])
-			if b[0]&128 != 0 {
-				net.Sub(net, new(big.Int).Lsh(big.NewInt(1), 128))
-			}
-		} else {
-			b, e := call(singletonSelector("getPoolTickInfo(bytes32,int24)")+rawID[2:]+signedArg(index), 4)
-			if e != nil {
-				return domain.Pool{}, e
-			}
-			gross, e = wordUint(b[:32], 128)
-			if e != nil {
-				return fail("SINGLETON_TICK_GROSS_WIDTH")
-			}
-			net, e = wordInt(b[32:64], 128)
-			if e != nil {
-				return fail("SINGLETON_TICK_NET_WIDTH")
-			}
-			// Fee-growth words are uint256 and carry no additional width restrictions.
+			slot := singletonMappingSlot(key, singletonSlotOffset(base, 4))
+			data = singletonSelector("extsload(bytes32)") + hex.EncodeToString(slot)
+			words = 1
 		}
-		if gross.Sign() == 0 || gross.Cmp(maxGross) > 0 {
-			return fail("SINGLETON_TICK_GROSS")
-		}
-		if new(big.Int).Abs(net).Cmp(gross) > 0 {
-			return fail("SINGLETON_TICK_NET")
+		var gross, net *big.Int
+		_, err := callValidated(data, words, func(b []byte) error {
+			if isV4 {
+				gross = new(big.Int).SetBytes(b[16:])
+				net = new(big.Int).SetBytes(b[:16])
+				if b[0]&128 != 0 {
+					net.Sub(net, new(big.Int).Lsh(big.NewInt(1), 128))
+				}
+			} else {
+				var err error
+				gross, err = wordUint(b[:32], 128)
+				if err != nil {
+					return errors.New("SINGLETON_TICK_GROSS_WIDTH")
+				}
+				net, err = wordInt(b[32:64], 128)
+				if err != nil {
+					return errors.New("SINGLETON_TICK_NET_WIDTH")
+				}
+				// Fee-growth words are uint256.
+			}
+			if gross.Sign() == 0 || gross.Cmp(maxGross) > 0 {
+				return errors.New("SINGLETON_TICK_GROSS")
+			}
+			if new(big.Int).Abs(net).Cmp(gross) > 0 {
+				return errors.New("SINGLETON_TICK_NET")
+			}
+			return nil
+		})
+		if err != nil {
+			return domain.Pool{}, err
 		}
 		core.Ticks = append(core.Ticks, domain.V3Tick{Tick: index, LiquidityGross: domain.Amount(gross.String()), LiquidityNet: net.String()})
 	}
+
 	state := &domain.SingletonCLState{Manager: v.Manager, ManagerCodeSHA256: v.ExpectedManagerCodeSHA256, PoolID: rawID, Hooks: hooks, Parameters: v.Parameters, LPFee: uint32(lpFee.Uint64()), ProtocolFee0: fee0, ProtocolFee1: fee1, Core: core}
 	pool := domain.Pool{ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: uint64(v.LPFee), FeeDenominator: 1000000, AdapterVersion: profile.AdapterVersion, TokenBehavior: "standard", SingletonCL: state}
 	if advanced == nil {
