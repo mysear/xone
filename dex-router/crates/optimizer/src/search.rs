@@ -184,14 +184,20 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
 }
 
 pub(super) fn capacity_seeds<'a>(
+    pools: &'a [Pool],
     target: &'a Amount,
     max_splits: usize,
     input_limit: Option<&'a Amount>,
     allow_shrunk_final: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
-    let (complete, first) =
-        greedy_capacity_seed(target, max_splits, input_limit, allow_shrunk_final, probes.clone());
+    let by_id = pools
+        .iter()
+        .map(|pool| (pool.pool_id.as_str(), pool))
+        .collect::<BTreeMap<_, _>>();
+    let (complete, first) = greedy_capacity_seed(
+        &by_id, target, max_splits, input_limit, allow_shrunk_final, probes.clone(),
+    );
     // Spend alternate attempts on routes that actually consumed capacity
     // or occupied pools in the first attempt.
     let skipped = first
@@ -201,6 +207,7 @@ pub(super) fn capacity_seeds<'a>(
         .collect::<Vec<_>>();
     let alternatives = skipped.into_iter().filter_map(move |skip| {
         let (complete, proposal) = greedy_capacity_seed(
+            &by_id,
             target,
             max_splits,
             input_limit,
@@ -213,13 +220,14 @@ pub(super) fn capacity_seeds<'a>(
 }
 
 fn greedy_capacity_seed<'a>(
+    pools: &BTreeMap<&str, &'a Pool>,
     target: &Amount,
     max_splits: usize,
     input_limit: Option<&Amount>,
     allow_shrunk_final: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
 ) -> (bool, Vec<(usize, BigUint)>) {
-    let mut used_pools = BTreeSet::new();
+    let mut used_resources = BTreeMap::new();
     let mut remaining = target.0.clone();
     let mut used_input = BigUint::zero();
     let mut proposal = Vec::new();
@@ -227,8 +235,11 @@ fn greedy_capacity_seed<'a>(
         if capacity.0.is_zero()
             || (proposal.is_empty() && capacity >= target)
             || (proposal.len() + 1 == max_splits && capacity.0 < remaining)
-            || edges.iter().any(|edge| used_pools.contains(edge.pool_id.as_str()))
         {
+            continue;
+        }
+        let resources = xone_routing::route_state_access(edges, |id| pools.get(id).copied());
+        if xone_routing::route_state_conflicts(&resources, &used_resources) {
             continue;
         }
         if let Some(limit) = input_limit {
@@ -249,7 +260,7 @@ fn greedy_capacity_seed<'a>(
         if proposal.len() == max_splits {
             break;
         }
-        used_pools.extend(edges.iter().map(|edge| edge.pool_id.as_str()));
+        used_resources.extend(resources);
     }
     (false, proposal)
 }
@@ -267,7 +278,7 @@ fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
     let paths = [vec![edge("a"), edge("b")], vec![edge("a")], vec![edge("b")]];
     let half: Amount = "5".parse().unwrap();
     let target: Amount = "10".parse().unwrap();
-    let seed = capacity_seeds(&target, 2, Some(&target), false, paths.iter().enumerate().map(
+    let seed = capacity_seeds(&[], &target, 2, Some(&target), false, paths.iter().enumerate().map(
         |(index, path)| (index, &half, &half, path.as_slice()),
     )).next();
     assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
@@ -284,7 +295,7 @@ fn capacity_seed_keeps_the_last_slot_for_a_shard_that_can_finish() {
     let probes = paths.iter().zip(&amounts).enumerate().map(|(index, (path, amount))| {
         (index, amount, amount, path.as_slice())
     });
-    let seed = capacity_seeds(&target, 2, None, false, probes).next();
+    let seed = capacity_seeds(&[], &target, 2, None, false, probes).next();
     assert_eq!(seed, Some(vec![(0, 4u32.into()), (3, 6u32.into())]));
 }
 
@@ -1155,7 +1166,7 @@ fn optimize_inner<'a>(
             // while preserving work for grid and off-grid refinement.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
-            let seeds = capacity_seeds(input, splits, None, false, paths.iter().enumerate().map(|(index, path)| {
+            let seeds = capacity_seeds(pools, input, splits, None, false, paths.iter().enumerate().map(|(index, path)| {
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
             for seed in seeds {
