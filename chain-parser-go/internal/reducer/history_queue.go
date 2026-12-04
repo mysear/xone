@@ -982,6 +982,9 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	}
 	return q.save(ctx, d, b)
 }
+
+const HistoryCanceledRetry = "HISTORY_CANCELED_RETRY"
+
 func (q *HistoryQueue) Retry(ctx context.Context, c HistoryClaim, at time.Time, code string) error {
 	if e := ctx.Err(); e != nil {
 		return e
@@ -999,7 +1002,7 @@ func (q *HistoryQueue) Retry(ctx context.Context, c HistoryClaim, at time.Time, 
 	if e != nil {
 		return e
 	}
-	if j.Attempts < math.MaxUint64 {
+	if code != HistoryCanceledRetry && j.Attempts < math.MaxUint64 {
 		j.Attempts++
 	}
 	j.RetryAt = at

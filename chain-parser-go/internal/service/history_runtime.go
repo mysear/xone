@@ -346,8 +346,10 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	}
 	code := "HISTORY_SOURCE_RETRY"
 	switch {
-	case ctx.Err() != nil:
-		code = "HISTORY_CANCELED_RETRY"
+	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(e, context.Canceled):
+		code = reducer.HistoryCanceledRetry
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		code = "HISTORY_SOURCE_DEADLINE"
 	case errors.Is(e, reducer.ErrHistoryCapacity):
 		code = "HISTORY_CAPACITY_RETRY"
 	case errors.Is(e, reducer.ErrHistoryParentDiscontinuity):
@@ -380,7 +382,12 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	if retry > r.options.RetryMax {
 		retry = r.options.RetryMax
 	}
-	releaseErr := r.sink.Retry(cleanup, claim, time.Now().Add(retry), code)
+	retryAt := time.Now().Add(retry)
+	if code == reducer.HistoryCanceledRetry {
+		// Administrative cancellation did not consume a source attempt.
+		retryAt = time.Time{}
+	}
+	releaseErr := r.sink.Retry(cleanup, claim, retryAt, code)
 	r.setError(code)
 	return true, errors.Join(e, releaseErr)
 }
