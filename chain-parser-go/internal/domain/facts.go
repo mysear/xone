@@ -110,6 +110,7 @@ type SwapFact struct {
 const BentoBoxShareAmountUnit = "bentobox-share"
 const TokenAtomAmountUnit = "token-atom"
 const PairLiquidityDecoderSuffix = "+pair-liquidity/1"
+const CLLiquidityHistorySuffix = "+cl-liquidity/1"
 const TridentShareDecoderSuffix = "+trident-shares/1"
 const TridentLiquidityDecoderSuffix = "+trident-shares/2"
 
@@ -127,19 +128,27 @@ type FactBlock struct {
 }
 
 type LiquidityFact struct {
-	EventID    string `json:"event_id"`
-	TxHash     string `json:"tx_hash"`
-	TxIndex    uint64 `json:"tx_index"`
-	LogIndex   uint64 `json:"log_index"`
-	PoolID     string `json:"pool_id"`
-	Token0     string `json:"token0"`
-	Token1     string `json:"token1"`
-	Kind       string `json:"kind"`
-	Sender     string `json:"sender,omitempty"`
-	Recipient  string `json:"recipient,omitempty"`
-	Amount0    Amount `json:"amount0"`
-	Amount1    Amount `json:"amount1"`
-	AmountUnit string `json:"amount_unit"`
+	Concentrated *ConcentratedLiquidityChange `json:"concentrated,omitempty"`
+	EventID      string                       `json:"event_id"`
+	TxHash       string                       `json:"tx_hash"`
+	TxIndex      uint64                       `json:"tx_index"`
+	LogIndex     uint64                       `json:"log_index"`
+	PoolID       string                       `json:"pool_id"`
+	Token0       string                       `json:"token0"`
+	Token1       string                       `json:"token1"`
+	Kind         string                       `json:"kind"`
+	Sender       string                       `json:"sender,omitempty"`
+	Recipient    string                       `json:"recipient,omitempty"`
+	Amount0      Amount                       `json:"amount0"`
+	Amount1      Amount                       `json:"amount1"`
+	AmountUnit   string                       `json:"amount_unit"`
+}
+
+type ConcentratedLiquidityChange struct {
+	Owner     string `json:"owner"`
+	TickLower int32  `json:"tick_lower"`
+	TickUpper int32  `json:"tick_upper"`
+	Liquidity Amount `json:"liquidity"`
 }
 type FactBatch struct {
 	SchemaVersion  uint32      `json:"schema_version"`
@@ -159,7 +168,8 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoder, pairLiquidity := strings.CutSuffix(f.DecoderVersion, PairLiquidityDecoderSuffix)
+	decoder, clLiquidity := strings.CutSuffix(f.DecoderVersion, CLLiquidityHistorySuffix)
+	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)
 	nativeBNB := (version == NativeBNBV2SwapDecoder || version == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
 	nativeEthereum := version == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
@@ -218,9 +228,11 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 		}
 		for j, event := range b.Liquidity {
 			id := SwapEventID(b.Block, event.TxIndex, event.LogIndex)
-			pair := pairLiquidity && event.AmountUnit == TokenAtomAmountUnit
+			position := event.Concentrated
+			cl := clLiquidity && position != nil && event.AmountUnit == TokenAtomAmountUnit
+			pair := position == nil && pairLiquidity && event.AmountUnit == TokenAtomAmountUnit
 			tridentEvent := strings.HasSuffix(decoder, TridentLiquidityDecoderSuffix) && event.AmountUnit == BentoBoxShareAmountUnit
-			if (!pair && !tridentEvent) || event.EventID != id ||
+			if (!pair && !tridentEvent && !cl) || position != nil && !cl || event.EventID != id ||
 				seen[id] || indices[event.LogIndex] || !rawEVMHash(event.TxHash) || event.Token0 >= event.Token1 {
 				return errors.New("FACT_LIQUIDITY_IDENTITY")
 			}
@@ -232,21 +244,32 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			if j > 0 && (event.LogIndex <= b.Liquidity[j-1].LogIndex || event.TxIndex < b.Liquidity[j-1].TxIndex) {
 				return errors.New("FACT_EVENT_SEQUENCE")
 			}
-			switch event.Kind {
-			case "MINT", "BURN":
-				recipientValid := ValidateEVMAddress(event.Recipient) == nil
-				if pair && event.Kind == "MINT" {
-					recipientValid = event.Recipient == ""
+			if cl {
+				liquidity, err := ParseAmount(string(position.Liquidity))
+				validSender := event.Kind == "MINT" && ValidateEVMAddress(event.Sender) == nil ||
+					event.Kind == "BURN" && event.Sender == ""
+				if err != nil || liquidity.Big().BitLen() > 128 || !validSender || event.Recipient != "" ||
+					ValidateEVMAddress(position.Owner) != nil || position.TickLower < MinV3Tick ||
+					position.TickUpper > MaxV3Tick || position.TickLower >= position.TickUpper {
+					return errors.New("FACT_CL_LIQUIDITY")
 				}
-				if ValidateEVMAddress(event.Sender) != nil || !recipientValid {
-					return errors.New("FACT_LIQUIDITY_PARTY")
+			} else {
+				switch event.Kind {
+				case "MINT", "BURN":
+					recipientValid := ValidateEVMAddress(event.Recipient) == nil
+					if pair && event.Kind == "MINT" {
+						recipientValid = event.Recipient == ""
+					}
+					if ValidateEVMAddress(event.Sender) != nil || !recipientValid {
+						return errors.New("FACT_LIQUIDITY_PARTY")
+					}
+				case "SYNC":
+					if event.Sender != "" || event.Recipient != "" {
+						return errors.New("FACT_LIQUIDITY_PARTY")
+					}
+				default:
+					return errors.New("FACT_LIQUIDITY_KIND")
 				}
-			case "SYNC":
-				if event.Sender != "" || event.Recipient != "" {
-					return errors.New("FACT_LIQUIDITY_PARTY")
-				}
-			default:
-				return errors.New("FACT_LIQUIDITY_KIND")
 			}
 			for _, raw := range []Amount{event.Amount0, event.Amount1} {
 				amount, err := ParseAmount(string(raw))

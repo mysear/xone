@@ -672,6 +672,17 @@ pub struct SwapFact {
     pub lfj_bin_id: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ConcentratedLiquidityChange {
+    #[prost(string, tag = "1")]
+    pub owner: ::prost::alloc::string::String,
+    #[prost(sint32, tag = "2")]
+    pub tick_lower: i32,
+    #[prost(sint32, tag = "3")]
+    pub tick_upper: i32,
+    #[prost(message, optional, tag = "4")]
+    pub liquidity: ::core::option::Option<Amount>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LiquidityFact {
     #[prost(string, tag = "1")]
     pub event_id: ::prost::alloc::string::String,
@@ -699,6 +710,8 @@ pub struct LiquidityFact {
     pub amount1: ::core::option::Option<Amount>,
     #[prost(string, tag = "13")]
     pub amount_unit: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "20")]
+    pub concentrated: ::core::option::Option<ConcentratedLiquidityChange>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FactBlock {

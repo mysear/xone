@@ -145,35 +145,40 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 	return nil
 }
 
-func applyV3LiquidityEvent(log Log, mint bool, tick int32, liquidity *big.Int) error {
+func decodeV3LiquidityWords(log Log, mint bool) ([2]int32, []byte, *big.Int, error) {
+	var bounds [2]int32
 	offset := 0
 	if mint {
 		offset = 32 // Mint has a non-indexed sender before the liquidity amount.
 	}
 	if len(log.Topics) != 4 || !singletonHex(log.Topics[2], 32) ||
 		!singletonHex(log.Topics[3], 32) || !singletonHex(log.Data, offset+96) {
-		return errors.New("V3_LIQUIDITY_EVENT_ABI")
+		return bounds, nil, nil, errors.New("V3_LIQUIDITY_EVENT_ABI")
 	}
-	var bounds [2]int32
 	for i := range bounds {
 		raw, err := hex.DecodeString(log.Topics[i+2][2:])
 		if err != nil {
-			return err
+			return bounds, nil, nil, err
 		}
 		value, err := wordInt(raw, 24)
 		if err != nil {
-			return err
+			return bounds, nil, nil, err
 		}
 		bounds[i] = int32(value.Int64())
 	}
 	if bounds[0] < domain.MinV3Tick || bounds[1] > domain.MaxV3Tick || bounds[0] >= bounds[1] {
-		return errors.New("V3_LIQUIDITY_EVENT_RANGE")
+		return bounds, nil, nil, errors.New("V3_LIQUIDITY_EVENT_RANGE")
 	}
 	raw, err := hex.DecodeString(log.Data[2:])
 	if err != nil {
-		return err
+		return bounds, nil, nil, err
 	}
 	amount, err := wordUint(raw[offset:offset+32], 128)
+	return bounds, raw, amount, err
+}
+
+func applyV3LiquidityEvent(log Log, mint bool, tick int32, liquidity *big.Int) error {
+	bounds, _, amount, err := decodeV3LiquidityWords(log, mint)
 	if err != nil {
 		return err
 	}

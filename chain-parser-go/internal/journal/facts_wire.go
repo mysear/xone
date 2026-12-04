@@ -64,11 +64,21 @@ func factsToProto(f *domain.FactBatch) (*pb.FactBatch, error) {
 			if err != nil {
 				return nil, err
 			}
+			var concentrated *pb.ConcentratedLiquidityChange
+			if change := event.Concentrated; change != nil {
+				raw, err := change.Liquidity.Bytes()
+				if err != nil {
+					return nil, err
+				}
+				concentrated = &pb.ConcentratedLiquidityChange{Owner: change.Owner,
+					TickLower: change.TickLower, TickUpper: change.TickUpper, Liquidity: &pb.Amount{Uint256Be: raw}}
+			}
 			entry.Liquidity = append(entry.Liquidity, &pb.LiquidityFact{
 				EventId: event.EventID, TxHash: tx, TxIndex: event.TxIndex, LogIndex: event.LogIndex,
 				PoolId: event.PoolID, Token0: event.Token0, Token1: event.Token1, Kind: event.Kind,
 				Sender: event.Sender, Recipient: event.Recipient, AmountUnit: event.AmountUnit,
 				Amount0: &pb.Amount{Uint256Be: amount0}, Amount1: &pb.Amount{Uint256Be: amount1},
+				Concentrated: concentrated,
 			})
 		}
 		out.Blocks = append(out.Blocks, entry)
@@ -125,12 +135,25 @@ func factsFromProto(f *pb.FactBatch) (*domain.FactBatch, error) {
 			if err != nil {
 				return nil, err
 			}
+			var concentrated *domain.ConcentratedLiquidityChange
+			if change := event.Concentrated; change != nil {
+				if change.Liquidity == nil {
+					return nil, errors.New("FACT_AMOUNT_REQUIRED")
+				}
+				amount, err := domain.AmountFromBytes(change.Liquidity.Uint256Be)
+				if err != nil {
+					return nil, err
+				}
+				concentrated = &domain.ConcentratedLiquidityChange{Owner: change.Owner,
+					TickLower: change.TickLower, TickUpper: change.TickUpper, Liquidity: amount}
+			}
 			entry.Liquidity = append(entry.Liquidity, domain.LiquidityFact{
 				EventID: event.EventId, TxHash: "0x" + hex.EncodeToString(event.TxHash),
 				TxIndex: event.TxIndex, LogIndex: event.LogIndex, PoolID: event.PoolId,
 				Token0: event.Token0, Token1: event.Token1, Kind: event.Kind,
 				Sender: event.Sender, Recipient: event.Recipient, AmountUnit: event.AmountUnit,
 				Amount0: amount0, Amount1: amount1,
+				Concentrated: concentrated,
 			})
 		}
 		out.Blocks = append(out.Blocks, entry)
@@ -189,6 +212,9 @@ func (u Unit) ValidateFacts() error {
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Liquidity {
+			if f.Concentrated != nil {
+				return errors.New("FACT_POOL_SCOPE")
+			}
 			p, ok := pools[f.PoolID]
 			opPair := (opStack || slipstream) && domain.NativeOPStackV2FactPool(p)
 			pair := p.Protocol == "uniswap-v2" || opPair ||

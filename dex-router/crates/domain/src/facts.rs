@@ -31,7 +31,17 @@ pub struct FactBlock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct ConcentratedLiquidityChange {
+    pub owner: String,
+    pub tick_lower: i32,
+    pub tick_upper: i32,
+    pub liquidity: Amount,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct LiquidityFact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentrated: Option<ConcentratedLiquidityChange>,
     pub event_id: String,
     pub tx_hash: String,
     pub tx_index: u64,
@@ -216,7 +226,8 @@ impl FactBatch {
                 );
                 let pair_event = pair_decoder.is_some() && event.amount_unit == "token-atom";
                 let trident_event = liquidity_decoder.is_some() && event.amount_unit == "bentobox-share";
-                if (!pair_event && !trident_event)
+                if event.concentrated.is_some()
+                    || (!pair_event && !trident_event)
                     || event.event_id != id
                     || !seen.insert(&event.event_id)
                     || !indices.insert(event.log_index)
@@ -470,6 +481,14 @@ impl FactBatch {
 impl LiquidityFact {
     fn to_proto(&self) -> Result<wire::LiquidityFact> {
         Ok(wire::LiquidityFact {
+            concentrated: self.concentrated.as_ref().map(|change| {
+                Ok::<_, crate::Error>(wire::ConcentratedLiquidityChange {
+                    owner: change.owner.clone(),
+                    tick_lower: change.tick_lower,
+                    tick_upper: change.tick_upper,
+                    liquidity: Some(to_amount(&change.liquidity)?),
+                })
+            }).transpose()?,
             event_id: self.event_id.clone(),
             tx_hash: hex::decode(self.tx_hash.trim_start_matches("0x"))
                 .map_err(|_| err("FACT_TX_WIDTH"))?,
@@ -492,6 +511,14 @@ impl LiquidityFact {
             return Err(err("FACT_TX_WIDTH"));
         }
         Ok(Self {
+            concentrated: value.concentrated.map(|change| {
+                Ok::<_, crate::Error>(ConcentratedLiquidityChange {
+                    owner: change.owner,
+                    tick_lower: change.tick_lower,
+                    tick_upper: change.tick_upper,
+                    liquidity: from_amount(change.liquidity)?,
+                })
+            }).transpose()?,
             event_id: value.event_id,
             tx_hash: format!("0x{}", hex::encode(value.tx_hash)),
             tx_index: value.tx_index,

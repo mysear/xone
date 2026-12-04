@@ -113,7 +113,13 @@ func baseSwapDecoderVersion(chain config.Chain) string {
 
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
-	return withPairLiquidityDecoder(chain, historySwapDecoderBase(chain))
+	version := withPairLiquidityDecoder(chain, historySwapDecoderBase(chain))
+	for _, pool := range chain.Pools {
+		if clLiquidityPool(chain.Key, pool, version) {
+			return version + domain.CLLiquidityHistorySuffix
+		}
+	}
+	return version
 }
 
 func withPairLiquidityDecoder(chain config.Chain, version string) string {
@@ -208,6 +214,7 @@ func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 }
 
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
+	version = strings.TrimSuffix(version, domain.CLLiquidityHistorySuffix)
 	version = strings.TrimSuffix(version, domain.PairLiquidityDecoderSuffix)
 	version, trident := domain.SplitTridentSwapDecoder(version)
 	if pool.Protocol == domain.TridentProtocol {
@@ -348,6 +355,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
+	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityHistorySuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
 	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version)
 	if err == nil {
@@ -361,6 +369,15 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 			return facts, decodeErr
 		}
 		facts.Liquidity = append(facts.Liquidity, pairs...)
+	}
+	if err == nil && clLiquidity {
+		positions, decodeErr := decodeCLLiquidity(ctx, block, receipts, pools, version)
+		if decodeErr != nil {
+			return facts, decodeErr
+		}
+		facts.Liquidity = append(facts.Liquidity, positions...)
+	}
+	if pairLiquidity || clLiquidity {
 		sort.Slice(facts.Liquidity, func(i, j int) bool {
 			return facts.Liquidity[i].LogIndex < facts.Liquidity[j].LogIndex
 		})

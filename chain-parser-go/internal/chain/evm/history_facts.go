@@ -179,7 +179,10 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 	}
 	current := HistorySwapDecoderVersion(chain)
 	if version != current {
-		current = strings.TrimSuffix(current, domain.PairLiquidityDecoderSuffix)
+		current = strings.TrimSuffix(current, domain.CLLiquidityHistorySuffix)
+		if version != current {
+			current = strings.TrimSuffix(current, domain.PairLiquidityDecoderSuffix)
+		}
 	}
 	base, addsLiquidity := strings.CutSuffix(current, domain.TridentLiquidityDecoderSuffix)
 	priorTrident := addsLiquidity && version == base+domain.TridentShareDecoderSuffix
