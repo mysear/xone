@@ -130,11 +130,8 @@ func verifyRawBodyCommitment(ctx context.Context, chainKey string, header ChainH
 		if err != nil {
 			return err
 		}
-		if chainKey == "evm:42161" && payload[0] == 0x78 {
-			return errors.New("ARBITRUM_CLASSIC_TX_ID_AUTHORITY_REQUIRED")
-		}
-		if !receiptHex(header.Block.Transactions[i], 32) || crypto.Keccak256Hash(payload) != common.HexToHash(header.Block.Transactions[i]) {
-			return errors.New("BLOCK_INTEGRITY_TRANSACTION_HASH")
+		if err := verifyRawTransactionHash(chainKey, header.Block.Transactions[i], payload); err != nil {
+			return err
 		}
 		encoded = append(encoded, payload)
 	}
@@ -143,6 +140,19 @@ func verifyRawBodyCommitment(ctx context.Context, chainKey string, header ChainH
 	}
 	if chainKey == "evm:1" {
 		return provenance.VerifyMainnetRawBlobGas(header.ethBlobGasUsed, encoded)
+	}
+	return nil
+}
+
+func verifyRawTransactionHash(chainKey, hash string, payload []byte) error {
+	if len(payload) == 0 {
+		return errors.New("BLOCK_INTEGRITY_TRANSACTION_ENCODING")
+	}
+	if chainKey == "evm:42161" && payload[0] == 0x78 {
+		return errors.New("ARBITRUM_CLASSIC_TX_ID_AUTHORITY_REQUIRED")
+	}
+	if !receiptHex(hash, 32) || crypto.Keccak256Hash(payload) != common.HexToHash(hash) {
+		return errors.New("BLOCK_INTEGRITY_TRANSACTION_HASH")
 	}
 	return nil
 }

@@ -394,6 +394,16 @@ func (r *nativeProofReader) readRawTransaction(hash string) (string, error) {
 	if json.Unmarshal(reply, &raw) != nil || !receiptHex(raw, -1) || len(raw) <= 2 {
 		return "", errors.New("NATIVE_TRANSACTION_RAW_UNAVAILABLE")
 	}
+	if err := r.budget.charge((len(raw)-2)/2 + 128); err != nil {
+		return "", err
+	}
+	payload, err := hex.DecodeString(raw[2:])
+	if err != nil {
+		return "", err
+	}
+	if err := verifyRawTransactionHash(r.chainKey, hash, payload); err != nil {
+		return "", err
+	}
 	return raw, nil
 }
 func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, error) {
