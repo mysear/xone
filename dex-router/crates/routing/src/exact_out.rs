@@ -467,6 +467,16 @@ fn replay_exact_out(
         use xone_protocol_math::aerodrome::{
             STABLE_PROFILE, VELODROME_STABLE_PROFILE, VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE,
         };
+        // Reverse quoting uses the original snapshot. A second Curve pool
+        // could read the shared 3pool state changed by the first.
+        if edges
+            .iter()
+            .filter(|edge| curve_meta_underlying_edge(edge))
+            .count()
+            > 1
+        {
+            return false;
+        }
         // Wallet-free estimates replay each pool against the same snapshot.
         // Funding-specific execution templates still enforce their own path rules.
         edges.iter().all(|edge| {
@@ -493,7 +503,7 @@ fn replay_exact_out(
                         VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE | "uniswap-v3"
                     )
                     | ("evm:43114", xone_domain::lfj::PROFILE | "uniswap-v3")
-            )
+            ) || (chain == "evm:1" && curve_meta_underlying_edge(edge))
         })
     });
     let solana_concentrated = |protocol: &str| {
@@ -551,10 +561,10 @@ fn replay_exact_out(
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
         let curve_single_pool = curve
             && (funds.is_some()
-                || matches!(
+                || (matches!(
                     pool.protocol.as_str(),
                     "curve-plain2-basic" | "curve-metausd-direct"
-                ));
+                ) && !(launch_evm_estimate && curve_meta_underlying_edge(edge))));
         // The callback-funded CL templates have only been admitted for one
         // physical pool. It cannot silently become a V2 or mixed multi-hop route.
         let singleton = singleton_family(&pool.protocol).is_some();
@@ -666,7 +676,7 @@ fn replay_exact_out(
                 .vault
         } else if let Some(state) = &pool.weighted {
             &state.vault
-        } else if curve && edges.len() == 1 {
+        } else if curve && (edges.len() == 1 || launch_evm_estimate) {
             &pool.pool_id
         } else if let Some(state) = &pool.multi_asset {
             &state.vault
