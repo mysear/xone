@@ -203,6 +203,7 @@ fn evaluate_allocation_context(
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [ExactOutPathQuote],
+    requires_first_route: Vec<bool>,
     output: &'a Amount,
     boundaries: Vec<BigUint>,
     max_input: &'a Amount,
@@ -271,6 +272,9 @@ impl Solver<'_, '_, '_> {
         &mut self,
         plan: &[(usize, usize)],
     ) -> Result<Option<ExactOutAllocation>> {
+        if plan.iter().skip(1).any(|&(path, _)| self.requires_first_route[path]) {
+            return Ok(None);
+        }
         let mut start = 0;
         let mut proposals = Vec::with_capacity(plan.len());
         for &(path, end) in plan {
@@ -307,7 +311,7 @@ impl Solver<'_, '_, '_> {
 
     fn off_grid_candidates(&self) -> Result<Vec<Vec<(usize, BigUint)>>> {
         self.check()?;
-        let candidates = off_grid_proposals(
+        let mut candidates = off_grid_proposals(
             self.pools,
             self.paths.iter().map(|path| path.edges.as_slice()),
             self.output,
@@ -315,6 +319,21 @@ impl Solver<'_, '_, '_> {
             Quantity::Output,
             || self.check().is_ok(),
         );
+        candidates.retain_mut(|plan| {
+            let mut required = plan
+                .iter()
+                .enumerate()
+                .filter(|(_, (path, _))| self.requires_first_route[*path]);
+            if let Some((position, _)) = required.next() {
+                if required.next().is_some() {
+                    return false;
+                }
+                plan[..=position].rotate_right(1);
+            }
+            true
+        });
+        let mut unique = BTreeSet::new();
+        candidates.retain(|plan| unique.insert(plan.clone()));
         self.check()?;
         Ok(candidates)
     }
@@ -592,7 +611,9 @@ impl Solver<'_, '_, '_> {
                 if self.exhausted {
                     return Ok(());
                 }
-                if plan.iter().any(|&(used, _)| used == index) {
+                if (!plan.is_empty() && self.requires_first_route[index])
+                    || plan.iter().any(|&(used, _)| used == index)
+                {
                     continue;
                 }
                 plan.push((index, end));
@@ -634,7 +655,9 @@ impl Solver<'_, '_, '_> {
                         if self.evaluations >= layer_end || self.exhausted {
                             break 'prefixes;
                         }
-                        if prefix.iter().any(|&(used, _)| used == index) {
+                        if (depth != 0 && self.requires_first_route[index])
+                            || prefix.iter().any(|&(used, _)| used == index)
+                        {
                             continue;
                         }
                         let mut plan = prefix.clone();
@@ -899,9 +922,22 @@ fn optimize_inner<'a>(
         pools,
         paths.iter().map(|path| (path.edges.as_slice(), path.tokens.as_slice())),
     )?;
+    let external_state_pools = pools
+        .iter()
+        .filter(|pool| curve_ng_uses_external_state(pool))
+        .map(|pool| pool.pool_id.as_str())
+        .collect::<BTreeSet<_>>();
     let mut solver = Solver {
         pools,
         paths,
+        requires_first_route: paths
+            .iter()
+            .map(|path| {
+                path.edges
+                    .iter()
+                    .any(|edge| external_state_pools.contains(edge.pool_id.as_str()))
+            })
+            .collect(),
         output,
         boundaries: (0..=limits.parts)
             .map(|part| &output.0 * part / limits.parts)
