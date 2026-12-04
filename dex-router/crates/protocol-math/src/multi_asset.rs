@@ -166,6 +166,31 @@ struct MetaUnderlyingState {
     base: crate::curve_multi::BaseLiquidityState,
 }
 
+fn validate_curve_meta_virtual_price(
+    meta: &xone_domain::curve_meta_state::CurveMetaState,
+) -> Result<()> {
+    use xone_domain::curve_meta_state::BASE_RUNTIME_SHA256;
+    let Some(base) = meta
+        .base_pool_state
+        .as_ref()
+        .filter(|_| meta.base_pool_code_sha256 == BASE_RUNTIME_SHA256)
+    else {
+        return Ok(());
+    };
+    let balances: Vec<_> = base.balances.iter().map(|balance| balance.0.clone()).collect();
+    let rates: Vec<_> = base.rates.iter().map(|rate| rate.0.clone()).collect();
+    let derived = crate::curve_multi::base_virtual_price(
+        &balances,
+        &rates,
+        &base.amplification.0,
+        &base.total_supply.0,
+    )?;
+    if derived != meta.base_virtual_price.0 {
+        return Err(err("CURVE_META_BASE_VIRTUAL_PRICE_MISMATCH"));
+    }
+    Ok(())
+}
+
 fn meta_underlying_states(pool: &Pool) -> Result<MetaUnderlyingState> {
     pool.validate()?;
     if pool.protocol != "curve-metausd-direct" {
@@ -179,6 +204,7 @@ fn meta_underlying_states(pool: &Pool) -> Result<MetaUnderlyingState> {
         .curve_meta
         .as_ref()
         .ok_or_else(|| err("CURVE_META_STATE_REQUIRED"))?;
+    validate_curve_meta_virtual_price(m)?;
     let base = m
         .base_pool_state
         .as_ref()
@@ -538,6 +564,7 @@ pub fn quote_exact_in_tokens(
                 .curve_meta
                 .as_ref()
                 .ok_or_else(|| err("CURVE_META_STATE_REQUIRED"))?;
+            validate_curve_meta_virtual_price(m)?;
             let q = crate::curve_multi::quote_meta_exact_in(
                 &balances,
                 &s.amplification.0,
@@ -957,6 +984,7 @@ pub fn quote_exact_out_tokens(
             .curve_meta
             .as_ref()
             .ok_or_else(|| err("CURVE_META_STATE_REQUIRED"))?;
+        validate_curve_meta_virtual_price(m)?;
         let q = crate::curve_multi::quote_meta_exact_out(
             &balances,
             &s.amplification.0,
