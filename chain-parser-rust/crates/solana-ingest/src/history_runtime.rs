@@ -1095,8 +1095,26 @@ pub(crate) fn validate_page(
     if require_transactions && p.produced.iter().any(|block| block.transactions.is_null()) {
         return Err(err("HISTORY_FACT_MISMATCH"));
     }
-    validate_page_evidence_with_cancel(p, l, now, cancelled)
-        .map(|(left, right, bytes, _)| (left, right, bytes))
+    let (mut left, mut right, bytes, _) = validate_page_evidence_with_cancel(p, l, now, cancelled)?;
+    if let Some(hint) = &c.first_block_hint {
+        if hint.successor != left.successor || hint.predecessor != left.predecessor {
+            return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+        }
+        if let Some(height) = hint.successor_height {
+            // The committed left edge and verified parent chain fix both
+            // boundaries even when every RPC in this page omits height.
+            let mut observed = Some((0, height));
+            verify_block_height(&mut observed, 0, left.successor_height)?;
+            verify_block_height(&mut observed, p.produced.len(), right.successor_height)?;
+            left.successor_height = Some(height);
+            right.successor_height = Some(
+                height
+                    .checked_add(p.produced.len() as u64)
+                    .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?,
+            );
+        }
+    }
+    Ok((left, right, bytes))
 }
 
 fn validate_page_evidence_with_cancel(
