@@ -25,6 +25,7 @@ pub fn validate_pool_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>)
     curve_meta_state::validate_meta_dependencies(rows.iter().copied())?;
     curve_crypto_state::validate_crypto_dependencies(rows.iter().copied())?;
     meteora::validate_dependencies(rows.iter().copied())?;
+    spl_token_2022::validate_pool_banks(&rows)?;
     pump::validate_dependencies(rows.iter().copied())?;
     raydium::validate_dependencies(rows.iter().copied())?;
     infinity_bin::validate_dependencies(rows.iter().copied())?;

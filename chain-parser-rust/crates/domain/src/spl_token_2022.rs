@@ -140,6 +140,63 @@ impl TransferFeeAccount {
     }
 }
 
+/// Bind executable and mint bytes to the same slot across Solana adapters.
+pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let mut banks = BTreeMap::new();
+    let mut mints = BTreeMap::new();
+    for pool in pools {
+        let meteora = pool.meteora.as_ref().and_then(|state| {
+            state.token2022.as_ref().map(|token| {
+                (
+                    state.slot,
+                    (
+                        token.bank_epoch,
+                        &token.programdata,
+                        token.deployed_slot,
+                        &token.program_code_sha256,
+                    ),
+                    [Some(&token.mint_data), None],
+                )
+            })
+        });
+        let orca = pool.orca_whirlpool.as_ref().and_then(|state| {
+            state.token_2022.as_ref().map(|token| {
+                (
+                    state.bank_slot,
+                    (
+                        state.bank_epoch,
+                        &token.programdata,
+                        token.deployed_slot,
+                        &token.program_code_sha256,
+                    ),
+                    [&token.token0, &token.token1]
+                        .map(|asset| asset.as_ref().map(|asset| &asset.mint_data)),
+                )
+            })
+        });
+        for (slot, identity, assets) in [meteora, orca].into_iter().flatten() {
+            let bank = (&pool.chain_key, slot);
+            if banks
+                .insert(bank, identity)
+                .is_some_and(|old| old != identity)
+            {
+                return Err(err("SOLANA_TOKEN2022_SHARED_BANK_STATE"));
+            }
+            for (mint, data) in [&pool.token0, &pool.token1].into_iter().zip(assets) {
+                if mints
+                    .insert((bank, mint), data)
+                    .is_some_and(|old| old != data)
+                {
+                    return Err(err("SOLANA_TOKEN2022_SHARED_MINT_STATE"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
