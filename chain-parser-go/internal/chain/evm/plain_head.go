@@ -73,12 +73,21 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 	if err != nil {
 		return RawBlock{}, domain.BlockRef{}, err
 	}
-	if err := bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); err != nil {
-		return RawBlock{}, ref, err
+	freshnessErr := bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS)
+	if freshnessErr != nil && !errors.Is(freshnessErr, bootstrap.ErrBaselineTooOld) {
+		return RawBlock{}, domain.BlockRef{}, freshnessErr
+	}
+	if err := ctx.Err(); err != nil {
+		return RawBlock{}, domain.BlockRef{}, err
 	}
 	for _, anchor := range anchors {
 		if ref.Number < anchor.Number {
 			return RawBlock{}, domain.BlockRef{}, bootstrap.ErrBaselineTooOld
+		}
+		if ref.Number > anchor.Number &&
+			(ref.TimestampMS < anchor.TimestampMS ||
+				(ref.Number-anchor.Number == 1 && !rpc.SameEVMHash(ref.ParentHash, anchor.Hash))) {
+			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
 		}
 		confirmed := ref
 		if ref.Number > anchor.Number {
@@ -91,6 +100,11 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 			!rpc.SameEVMHash(confirmed.Hash, anchor.Hash) || !rpc.SameEVMHash(confirmed.ParentHash, anchor.ParentHash) {
 			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
 		}
+	}
+	if freshnessErr != nil {
+		// A stale peer can constrain later peers only after recognizing all
+		// prior anchors. Its head must not introduce an unrelated fork.
+		return RawBlock{}, ref, freshnessErr
 	}
 	return block, domain.BlockRef{}, nil
 }
