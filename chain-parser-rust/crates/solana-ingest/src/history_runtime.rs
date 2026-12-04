@@ -754,13 +754,13 @@ fn source_retry_priority(error: &xone_domain::Error) -> u8 {
 }
 
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
-    let mut missing = BTreeMap::new();
+    let mut blocks = BTreeMap::new();
     for block in &mut page.produced {
-        if block.transactions.is_null() && missing.insert(block.slot, block).is_some() {
+        if blocks.insert(block.slot, block).is_some() {
             return Err(err("HISTORY_DUPLICATE_BLOCK"));
         }
     }
-    if missing.is_empty() {
+    if blocks.is_empty() {
         return Ok(());
     }
     let mut full = BTreeMap::new();
@@ -778,11 +778,11 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
         let slot = receipt.params[0]
             .as_u64()
             .ok_or_else(|| err("HISTORY_CORRUPT"))?;
-        if missing.contains_key(&slot) && destination.insert(slot, receipt).is_some() {
+        if blocks.contains_key(&slot) && destination.insert(slot, receipt).is_some() {
             return Err(err("HISTORY_DUPLICATE_BLOCK"));
         }
     }
-    for (slot, block) in missing {
+    for (slot, block) in blocks {
         let receipt = full
             .remove(&slot)
             .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?;
@@ -805,7 +805,11 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
         verify_block_signatures(transactions, &signatures["signatures"])?;
-        block.transactions = body["transactions"].take();
+        if block.transactions.is_null() {
+            block.transactions = body["transactions"].take();
+        } else if block.transactions != body["transactions"] {
+            return Err(err("HISTORY_FACT_MISMATCH"));
+        }
     }
     Ok(())
 }

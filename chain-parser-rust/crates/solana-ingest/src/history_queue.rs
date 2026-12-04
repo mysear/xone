@@ -344,8 +344,8 @@ impl HistoryPage {
         }))
     }
 
-    /// Decode a stored page and reconstruct any omitted transaction arrays
-    /// from the retained full-block RPC responses.
+    /// Decode a stored page and check its transaction arrays against the
+    /// retained full-block and signature responses, reconstructing omitted arrays.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_HISTORY_BATCH_BYTES {
             return Err(err("HISTORY_READ_BUDGET"));
