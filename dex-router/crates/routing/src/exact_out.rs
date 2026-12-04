@@ -506,17 +506,19 @@ fn replay_exact_out(
         }
         let curve_edges = edges
             .iter()
-            .filter(|edge| xone_domain::protocols::curve_exact_out(&edge.protocol));
-        let multiple_curve_pools = curve_edges.clone().nth(1).is_some();
+            .enumerate()
+            .filter(|(_, edge)| xone_domain::protocols::curve_exact_out(&edge.protocol));
         let mut changed_base = false;
-        for edge in curve_edges {
+        for (index, edge) in curve_edges {
             // Reverse quoting reads pre-swap state. A direct MetaUSD hop
             // also reads virtual price, so it must precede any 3pool write.
             if changed_base && edge.protocol == "curve-metausd-direct" {
                 return false;
             }
             changed_base |= curve_meta_underlying_edge(edge);
-            if multiple_curve_pools
+            // External rate dependencies are pinned at the snapshot. Only
+            // the first hop is guaranteed to see them before any swap.
+            if index != 0
                 && pools
                     .get(&edge.pool_id)
                     .and_then(|pool| pool.multi_asset.as_ref())
