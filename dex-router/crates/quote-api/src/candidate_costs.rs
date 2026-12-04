@@ -62,6 +62,7 @@ pub(crate) struct Model {
     solana_api: Option<crate::Api>,
     solana_price: Option<Result<crate::solana_valuation::QuotePrice>>,
     max_plans: usize,
+    shared_plan_reserve: usize,
     view: Arc<QuoteView>,
     runtime: tokio::runtime::Handle,
     cancelled: Arc<AtomicBool>,
@@ -113,6 +114,7 @@ impl Model {
             solana_api: solana.then(|| api.clone()),
             solana_price: None,
             max_plans,
+            shared_plan_reserve: 0,
             view,
             runtime: tokio::runtime::Handle::current(),
             cancelled,
@@ -149,6 +151,36 @@ impl Model {
         );
     }
 
+    pub(crate) fn reserve_shared_attempt<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a [xone_routing::Edge]>,
+        max_splits: usize,
+    ) {
+        if self.max_plans < 3
+            || max_splits < 2
+            || self.op_fee_reserves.is_some()
+            || !self
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.has_shared_executor())
+        {
+            return;
+        }
+        let mut pools = std::collections::BTreeSet::new();
+        for path in paths {
+            if path
+                .iter()
+                .all(|edge| edge.protocol == xone_domain::v2_swap::PROFILE)
+                && path
+                    .iter()
+                    .any(|edge| !pools.insert((edge.pool_id.as_str(), edge.zero_for_one)))
+            {
+                self.shared_plan_reserve = 1;
+                return;
+            }
+        }
+    }
+
     fn next_fee_deadline(&self, attempts_before: usize) -> Instant {
         fee_attempt_deadline(
             Instant::now(),
@@ -157,7 +189,8 @@ impl Model {
                 &self.config.config.simulation,
                 self.solana_api.is_some(),
             )),
-            self.multiple_allocations && self.max_plans.saturating_sub(attempts_before) > 1,
+            self.multiple_allocations
+                && self.max_plans.saturating_sub(self.shared_plan_reserve + attempts_before) > 1,
         )
     }
 
@@ -326,7 +359,7 @@ impl Model {
             Err(e) if executor_outside_scope(&e.0) => return self.missing(&e.0),
             Err(e) => return Err(e),
         };
-        if self.attempts >= self.max_plans {
+        if self.attempts >= self.max_plans - self.shared_plan_reserve {
             return self.budget_exhausted("MAX_SIMULATION_PLANS");
         }
         let execution_deadline = self.next_fee_deadline(self.attempts);
@@ -501,6 +534,7 @@ impl Model {
             "chainFeeCompleteness":if self.evidence.is_empty() {"UNAVAILABLE"} else {"LOCAL_EVM_ONLY"},"completeQuoteCostRanking":false,
             "additionalOperationsIncluded":false,"productionVerified":false,
             "maxSimulationPlans":self.max_plans,
+            "sharedSimulationPlansReserved":self.shared_plan_reserve,
             "simulationAttempts":self.attempts,"simulationAttemptDeadlineHits":self.attempt_deadline_hits,
             "simulationBudgetExhausted":deadline_hit || self.attempt_deadline_hits > 0 || self.unavailable.contains_key("MAX_SIMULATION_PLANS"),
             "simulationDeadlineHit":deadline_hit,"simulationRetryable":retryable,"unavailableReasons":self.unavailable,

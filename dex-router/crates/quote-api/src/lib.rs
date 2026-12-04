@@ -764,6 +764,10 @@ impl Api {
                 };
                 let refine_until = state_policy::allocation_refinement_cutoff(deadline);
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
+                    model.reserve_shared_attempt(
+                        candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                        allocation_limits.max_splits,
+                    );
                     model.set_allocation_cutoff(
                         refine_until,
                         candidates.candidates.len(),
