@@ -249,15 +249,38 @@ pub fn ordered_grid_plan_count<'a>(
     amount: &Amount,
     limits: OptimizationLimits,
 ) -> (usize, bool) {
+    let (count, exact, _) = ordered_grid_scope(pools, paths, amount, limits);
+    (count, exact)
+}
+
+/// Return the grid count and the split limit before imposing grid widths.
+pub fn ordered_grid_scope<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+    amount: &Amount,
+    limits: OptimizationLimits,
+) -> (usize, bool, usize) {
     let requirements = first_route_requirements(pools, paths);
+    let first_only = requirements.iter().filter(|&&required| required).count();
+    let splits = settlement_split_limit(limits, amount, requirements.len(), first_only);
     let count = proposal_count(
         requirements.len(),
-        requirements.iter().filter(|&&required| required).count(),
+        first_only,
         limits.distinct_parts(amount),
-        limits.max_splits,
+        splits,
         limits.max_evaluations,
     );
-    (count, count <= limits.max_evaluations)
+    (count, count <= limits.max_evaluations, splits)
+}
+
+fn settlement_split_limit(
+    limits: OptimizationLimits,
+    amount: &Amount,
+    paths: usize,
+    first_only: usize,
+) -> usize {
+    // At most one route may require the first execution position.
+    limits.off_grid_split_limit(amount, paths).min(paths - first_only + 1)
 }
 
 impl Solver<'_, '_, '_> {
@@ -1014,7 +1037,7 @@ fn optimize_inner<'a>(
         scorer,
     };
     let first_only = solver.requires_first_route.iter().filter(|&&required| required).count();
-    let splits = limits.max_splits.min(paths.len() - first_only + 1);
+    let splits = settlement_split_limit(limits, output, paths.len(), first_only);
     let grid_splits = splits.min(limits.parts);
     let is_fundable_full_probe = |path: &ExactOutPathQuote| {
         path.output_target() == output && &path.amount_in <= max_input

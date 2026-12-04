@@ -215,11 +215,12 @@ pub(super) fn evaluate<'a>(
         Objective::ExactOut { output, .. } => *output,
     };
     let parts = limits.distinct_parts(amount);
-    let (plan_count, exact_count) = match &objective {
+    let (plan_count, exact_count, max_off_grid_splits) = match &objective {
         Objective::ExactIn { .. } => {
-            xone_optimizer::ordered_grid_plan_count(paths.len(), amount, limits)
+            let (count, exact) = xone_optimizer::ordered_grid_plan_count(paths.len(), amount, limits);
+            (count, exact, limits.off_grid_split_limit(amount, paths.len()))
         }
-        Objective::ExactOut { .. } => xone_optimizer::exact_out::ordered_grid_plan_count(
+        Objective::ExactOut { .. } => xone_optimizer::exact_out::ordered_grid_scope(
             &view.pools,
             paths.iter().copied(),
             amount,
@@ -269,8 +270,8 @@ pub(super) fn evaluate<'a>(
             "pathOrderSha256": hash(&("xone-retained-path-order/1", &paths))?,
             "pathCount": paths.len(),
             "gridParts": parts,
-            "maxSplits": limits.max_splits.min(paths.len()).min(parts),
-            "maxOffGridSplits": limits.off_grid_split_limit(amount, paths.len()),
+            "maxSplits": max_off_grid_splits.min(parts),
+            "maxOffGridSplits": max_off_grid_splits,
             "maxEvaluations": limits.max_evaluations,
             "rounding": "CUMULATIVE_FLOOR_ATOMIC_UNITS",
             "eachCandidateAtMostOnce": true,
