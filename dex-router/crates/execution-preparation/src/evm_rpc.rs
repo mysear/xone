@@ -55,27 +55,46 @@ pub async fn verify_trident_executor(
                 )
                 .await?;
             // solc 0.8.19, optimizer enabled with 200 runs, TridentShareSwap.sol.
-            let mut runtime = data(&raw, Some(5442))?;
+            let mut runtime = data(&raw, None)?;
             if format!("{:x}", Sha256::digest(&runtime)) != executor.contract.code_sha256 {
                 return Err(err("EVM_RPC_CODE_CHANGED"));
             }
-            for (dependency, offsets) in [
-                (&executor.master_deployer, &[226, 3573, 4147][..]),
-                (
-                    &executor.bento_box,
-                    &[124, 439, 1991, 2141, 2541, 2760, 3166, 3319, 3989],
+            let (expected, offsets): (&str, [&[usize]; 3]) = match runtime.len() {
+                5442 if !bound.exact_out => (
+                    "2dea848b0d7fb42702ec368f80c902bb96eca6d490fb9a0c83ffc46acef7c418",
+                    [
+                        &[226, 3573, 4147],
+                        &[124, 439, 1991, 2141, 2541, 2760, 3166, 3319, 3989],
+                        &[187, 4315],
+                    ],
                 ),
-                (&executor.factory, &[187, 4315]),
-            ] {
+                6833 => (
+                    "bee7fbd69166796cb497cd37a5a628c20963485ee81331525434450644ba5bed",
+                    [
+                        &[277, 3059, 3633],
+                        &[
+                            175, 395, 718, 1140, 3475, 4471, 4621, 5021, 5240, 5646, 5799,
+                        ],
+                        &[238, 3801],
+                    ],
+                ),
+                _ => return Err(err("TRIDENT_EXECUTOR_RUNTIME")),
+            };
+            for (dependency, offsets) in [
+                &executor.master_deployer,
+                &executor.bento_box,
+                &executor.factory,
+            ]
+            .into_iter()
+            .zip(offsets)
+            {
                 let word = hex::decode(word_address(&dependency.address)?)
                     .map_err(|_| err("EVM_RPC_DATA"))?;
                 normalize_executor(&mut runtime, &word, offsets)?;
                 rpc.code(&dependency.address, &dependency.code_sha256, false)
                     .await?;
             }
-            if format!("{:x}", Sha256::digest(&runtime))
-                != "2dea848b0d7fb42702ec368f80c902bb96eca6d490fb9a0c83ffc46acef7c418"
-            {
+            if format!("{:x}", Sha256::digest(&runtime)) != expected {
                 return Err(err("TRIDENT_EXECUTOR_RUNTIME"));
             }
             for (address, digest) in &bound.code_dependencies {

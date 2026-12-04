@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use xone_domain::{err, hash, Amount, Pool, Result};
+use xone_domain::{err, hash, Amount, Pool, Result, SnapshotRef};
+use xone_routing::Edge;
 
 use crate::{
-    address, bound_v2::nonzero_address, bound_v2_exact_out::validate_evm_scope, verify_plan_hash,
-    Plan, Transaction,
+    address,
+    bound_v2::nonzero_address,
+    bound_v2_exact_out::validate_evm_scope,
+    exact_out::{self, ExactOutPlan},
+    verify_plan_hash, Context, Plan, Transaction,
 };
 
 pub use xone_domain::trident::Executor;
@@ -18,6 +22,8 @@ pub struct BoundTridentSwap {
     pub code_dependencies: BTreeMap<String, String>,
     pub input: Amount,
     pub min_output: Amount,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exact_out: bool,
     pub binding_hash: String,
 }
 
@@ -33,14 +39,66 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
         || route.amount_out != plan.allocation.gross_buy_amount
         || plan.allocation.refund != Amount::zero()
         || minimum > &route.amount_out
-        || input == &Amount::zero()
-        || minimum == &Amount::zero()
-        || !(1..=8).contains(&edges.len())
     {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
     }
-    let context = &plan.context;
-    let snapshot = &plan.snapshot;
+    bind(
+        &plan.context,
+        &plan.snapshot,
+        &plan.plan_hash,
+        pools,
+        edges,
+        executor,
+        input,
+        minimum,
+        false,
+    )
+}
+
+pub fn bind_exact_out(
+    plan: &ExactOutPlan,
+    pools: &[Pool],
+    executor: &Executor,
+) -> Result<BoundTridentSwap> {
+    exact_out::verify(plan)?;
+    let [route] = plan.allocation.routes.as_slice() else {
+        return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
+    };
+    if route.amount_in != plan.allocation.required_input
+        || route.output_target() != &plan.allocation.target_output
+        || route.amount_out < plan.allocation.target_output
+        || plan.max_sell_amount < route.amount_in
+    {
+        return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
+    }
+    bind(
+        &plan.context,
+        &plan.snapshot,
+        &plan.plan_hash,
+        pools,
+        &route.edges,
+        executor,
+        &plan.max_sell_amount,
+        &plan.allocation.target_output,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind(
+    context: &Context,
+    snapshot: &SnapshotRef,
+    plan_hash: &str,
+    pools: &[Pool],
+    edges: &[Edge],
+    executor: &Executor,
+    input: &Amount,
+    minimum: &Amount,
+    exact_out: bool,
+) -> Result<BoundTridentSwap> {
+    if input == &Amount::zero() || minimum == &Amount::zero() || !(1..=8).contains(&edges.len()) {
+        return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
+    }
     validate_evm_scope(snapshot, pools, context)?;
     executor.validate()?;
     let identities = [
@@ -60,8 +118,12 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
         return Err(err("INVALID_EXECUTION_DEADLINE"));
     }
 
-    // execute((address,bool)[],address,address,uint256,uint256,address,uint256)
-    let mut data = vec![0x31, 0x32, 0x6e, 0xda];
+    // Both entry points use the same argument layout.
+    let mut data = if exact_out {
+        vec![0x2c, 0x12, 0xea, 0x13]
+    } else {
+        vec![0x31, 0x32, 0x6e, 0xda]
+    };
     for field in [
         word(7 * 32),
         address_word(&context.sell_token)?,
@@ -140,9 +202,10 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
         code_dependencies,
         input: input.clone(),
         min_output: minimum.clone(),
+        exact_out,
         binding_hash: String::new(),
     };
-    bound.binding_hash = hash(&(&plan.plan_hash, &bound))?;
+    bound.binding_hash = hash(&(plan_hash, &bound))?;
     Ok(bound)
 }
 

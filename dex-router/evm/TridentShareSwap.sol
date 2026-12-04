@@ -9,6 +9,8 @@ interface TridentWalletToken {
 }
 
 interface TridentBento {
+    function toShare(address token, uint256 amount, bool roundUp) external view returns (uint256);
+    function toAmount(address token, uint256 shares, bool roundUp) external view returns (uint256);
     function deposit(address token, address from, address to, uint256 amount, uint256 shares)
         external returns (uint256 amountOut, uint256 sharesOut);
 }
@@ -28,6 +30,7 @@ interface TridentConstantProductPool {
     function token0() external view returns (address);
     function token1() external view returns (address);
     function swapFee() external view returns (uint256);
+    function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 timestamp);
     function bento() external view returns (address);
     function masterDeployer() external view returns (address);
     function swap(bytes calldata data) external returns (uint256 outputShares);
@@ -61,17 +64,54 @@ contract TridentShareSwap {
     function execute(Hop[] calldata path, address sell, address buy, uint256 input, uint256 minimum,
         address recipient, uint256 deadline) external returns (uint256 received)
     {
+        begin(path.length, sell, buy, input, minimum, recipient, deadline);
+        address[] memory tokens = validatePath(path, sell, buy, recipient);
+        return settle(path, tokens, input, minimum, recipient);
+    }
+
+    function executeExactOut(Hop[] calldata path, address sell, address buy, uint256 maximum, uint256 target,
+        address recipient, uint256 deadline) external returns (uint256 spent, uint256 received)
+    {
+        begin(path.length, sell, buy, maximum, target, recipient, deadline);
+        address[] memory tokens = validatePath(path, sell, buy, recipient);
+        uint256 shares = bento.toShare(buy, target, true);
+        for (uint256 i = path.length; i != 0; --i) {
+            shares = requiredShares(path[i - 1].pool, tokens[i - 1] < tokens[i], shares);
+        }
+        spent = bento.toAmount(sell, shares, true);
+        if (spent == 0 || spent > maximum) revert AmountMismatch();
+        received = settle(path, tokens, spent, target, recipient);
+    }
+
+    function requiredShares(address poolAddress, bool zeroForOne, uint256 target) private view returns (uint256) {
+        TridentConstantProductPool pool = TridentConstantProductPool(poolAddress);
+        (uint112 reserve0, uint112 reserve1,) = pool.getReserves();
+        (uint256 reserveIn, uint256 reserveOut) = zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
+        uint256 fee = pool.swapFee();
+        if (reserveIn == 0 || target == 0 || target >= reserveOut || fee >= 10_000) revert AmountMismatch();
+        uint256 input = reserveIn * target * 10_000 / ((reserveOut - target) * (10_000 - fee)) + 1;
+        if (input > type(uint112).max - reserveIn) revert AmountMismatch();
+        return input;
+    }
+
+    function begin(uint256 pathLength, address sell, address buy, uint256 input, uint256 minimum,
+        address recipient, uint256 deadline) private
+    {
         if (active) revert ReentrantSwap();
-        if (path.length == 0 || path.length > 8 || sell == buy || input == 0 || minimum == 0 ||
+        if (pathLength == 0 || pathLength > 8 || sell == buy || input == 0 || minimum == 0 ||
             sell.code.length == 0 || buy.code.length == 0 || recipient == address(0) ||
             recipient == address(this) || recipient == address(bento) || block.timestamp > deadline) {
             revert InvalidSwap();
         }
         active = true;
-        address[] memory tokens = validatePath(path, sell, buy, recipient);
-        TridentWalletToken outputToken = TridentWalletToken(buy);
+    }
+
+    function settle(Hop[] calldata path, address[] memory tokens, uint256 input, uint256 minimum,
+        address recipient) private returns (uint256 received)
+    {
+        TridentWalletToken outputToken = TridentWalletToken(tokens[path.length]);
         uint256 recipientBefore = outputToken.balanceOf(recipient);
-        deposit(sell, path[0].pool, input);
+        deposit(tokens[0], path[0].pool, input);
 
         for (uint256 i; i < path.length; ++i) {
             bool last = i + 1 == path.length;
