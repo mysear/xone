@@ -2404,20 +2404,31 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         let mut stored_bytes = bytes.len() as u64;
-        // A concurrent predecessor can commit after preparation and supply
-        // the starting height that was missing from this page's RPC evidence.
+        // Either neighbor may commit first and supply a height missing
+        // from this page's RPC evidence.
         if left.successor_height.is_none() {
-            let left_key = format!("history_boundary/v1/{dataset_revision}/{:020}", c.from);
-            if let Some(raw) = db
-                .db
-                .get_pinned(left_key.as_bytes())
-                .map_err(|_| err("HISTORY_READ"))?
-            {
-                let prior: history_runtime::HistoryEdge =
+            for (boundary, predecessor) in [(c.from, true), (to + 1, false)] {
+                let key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
+                let Some(raw) = db
+                    .db
+                    .get_pinned(key.as_bytes())
+                    .map_err(|_| err("HISTORY_READ"))?
+                else {
+                    continue;
+                };
+                let anchor: history_runtime::HistoryEdge =
                     serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if prior.successor.is_some() && prior.successor_height.is_some() {
-                    history_runtime::extend_boundary_height(&prior, &mut left, &mut right, produced)?;
+                if anchor.successor.is_none() || anchor.successor_height.is_none() {
+                    continue;
                 }
+                if predecessor {
+                    history_runtime::extend_boundary_height(&anchor, &mut left, &mut right, produced)?;
+                } else {
+                    history_runtime::backfill_boundary_height(
+                        &anchor, &mut left, &mut right, produced,
+                    )?;
+                }
+                break;
             }
         }
         for (boundary, edge, previous_page) in [(c.from, &left, true), (to + 1, &right, false)] {

@@ -1125,6 +1125,28 @@ pub(crate) fn extend_boundary_height(
     Ok(())
 }
 
+pub(crate) fn backfill_boundary_height(
+    next: &HistoryEdge,
+    left: &mut HistoryEdge,
+    right: &mut HistoryEdge,
+    produced: usize,
+) -> Result<()> {
+    if right.successor != next.successor || right.predecessor != next.predecessor {
+        return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+    }
+    if let Some(height) = next.successor_height {
+        let start = height
+            .checked_sub(produced as u64)
+            .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?;
+        let mut observed = Some((0, start));
+        verify_block_height(&mut observed, 0, left.successor_height)?;
+        verify_block_height(&mut observed, produced, right.successor_height)?;
+        left.successor_height = Some(start);
+        right.successor_height = Some(height);
+    }
+    Ok(())
+}
+
 fn validate_page_evidence_with_cancel(
     p: &HistoryPage,
     l: &HistoryLimits,
@@ -3753,21 +3775,7 @@ impl HistoryRuntime {
             if page.receipt.manifest.to.checked_add(1) != Some(next.receipt.manifest.from) {
                 continue;
             }
-            if page.right.successor != next.left.successor
-                || page.right.predecessor != next.left.predecessor
-            {
-                return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
-            }
-            if let Some(height) = next.left.successor_height {
-                let start = height
-                    .checked_sub(*produced as u64)
-                    .ok_or_else(|| err("HISTORY_BLOCK_HEIGHT_CONFLICT"))?;
-                let mut observed = Some((0, start));
-                verify_block_height(&mut observed, 0, page.left.successor_height)?;
-                verify_block_height(&mut observed, *produced, page.right.successor_height)?;
-                page.left.successor_height = Some(start);
-                page.right.successor_height = Some(height);
-            }
+            backfill_boundary_height(&next.left, &mut page.left, &mut page.right, *produced)?;
         }
         for ((head, verified_head), produced, mut restored) in verified_pages {
             if let Some(previous) = pages.last() {
