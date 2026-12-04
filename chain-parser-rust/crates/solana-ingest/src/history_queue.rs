@@ -1565,7 +1565,7 @@ impl HistoryQueue {
             );
             let key = format!("{ARCHIVE_PREFIX}{suffix}");
             let bytes = serde_json::to_vec(&page.receipt).map_err(|_| err("HISTORY_ENCODING"))?;
-            if let Some(row) = db
+            let already_archived = if let Some(row) = db
                 .db
                 .get_pinned(key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?
@@ -1578,12 +1578,12 @@ impl HistoryQueue {
                 {
                     return Err(err("HISTORY_ARCHIVE_CONFLICT"));
                 }
-                continue;
-            }
-            if state
-                .covered
-                .iter()
-                .any(|r| r.from <= manifest.to && r.to >= manifest.from)
+                true
+            } else {
+                false
+            };
+            if !already_archived
+                && state.covered.iter().any(|r| r.from <= manifest.to && r.to >= manifest.from)
             {
                 return Err(err("HISTORY_ARCHIVE_OVERLAP"));
             }
@@ -1636,7 +1636,9 @@ impl HistoryQueue {
                 staged_edges.insert(boundary, (edge, encoded.len()));
                 batch.put(edge_key, encoded);
             }
-            added_bytes += bytes.len() as u64;
+            if !already_archived {
+                added_bytes += bytes.len() as u64;
+            }
             if state
                 .bytes
                 .checked_add(added_bytes)
@@ -1644,19 +1646,16 @@ impl HistoryQueue {
             {
                 return Err(err("HISTORY_FACT_BUDGET"));
             }
-            batch.put(key, bytes);
-            merge_covered(&mut state.covered, manifest.from, manifest.to);
-            restored_ranges.push((manifest.from, manifest.to));
-            restored += 1;
+            if !already_archived {
+                batch.put(key, bytes);
+                merge_covered(&mut state.covered, manifest.from, manifest.to);
+                restored_ranges.push((manifest.from, manifest.to));
+                restored += 1;
+            }
         }
         if restored != 0 {
             let same_revision = state.canonical_revision == revision;
             state.canonical_revision = revision;
-            state.bytes = state
-                .bytes
-                .checked_add(added_bytes)
-                .filter(|bytes| *bytes <= limits.max_history_bytes)
-                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
             state.records = state
                 .records
                 .checked_add(restored as u64)
@@ -1704,6 +1703,13 @@ impl HistoryQueue {
                 "solana-history-archive-restore/1",
                 state.records,
             ))?;
+        }
+        if !batch.is_empty() {
+            state.bytes = state
+                .bytes
+                .checked_add(added_bytes)
+                .filter(|bytes| *bytes <= limits.max_history_bytes)
+                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
             batch.put(KEY, encode(&state, limits)?);
             if expired() {
                 return Err(err("HISTORY_RESTORE_DEADLINE"));
