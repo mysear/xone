@@ -161,18 +161,26 @@ pub(super) fn capacity_seeds<'a>(
     allow_shrunk_final: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
-    let attempts = std::iter::once(None).chain((0..4).map(Some));
-    attempts.filter_map(move |skip| {
-        greedy_capacity_seed(
+    let (complete, first) =
+        greedy_capacity_seed(target, max_splits, input_limit, allow_shrunk_final, probes.clone());
+    // Spend alternate attempts on routes that actually consumed capacity
+    // or occupied pools in the first attempt.
+    let skipped = first
+        .iter()
+        .take(4)
+        .map(|(index, _)| *index)
+        .collect::<Vec<_>>();
+    let alternatives = skipped.into_iter().filter_map(move |skip| {
+        let (complete, proposal) = greedy_capacity_seed(
             target,
             max_splits,
             input_limit,
             allow_shrunk_final,
-            probes.clone().enumerate().filter_map(|(rank, probe)| {
-                (skip != Some(rank)).then_some(probe)
-            }),
-        )
-    })
+            probes.clone().filter(|(index, _, _, _)| *index != skip),
+        );
+        complete.then_some(proposal)
+    });
+    complete.then_some(first).into_iter().chain(alternatives)
 }
 
 fn greedy_capacity_seed<'a>(
@@ -181,7 +189,7 @@ fn greedy_capacity_seed<'a>(
     input_limit: Option<&Amount>,
     allow_shrunk_final: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
-) -> Option<Vec<(usize, BigUint)>> {
+) -> (bool, Vec<(usize, BigUint)>) {
     let mut used_pools = BTreeSet::new();
     let mut remaining = target.0.clone();
     let mut used_input = BigUint::zero();
@@ -207,14 +215,14 @@ fn greedy_capacity_seed<'a>(
         remaining -= &quantity;
         proposal.push((index, quantity));
         if remaining.is_zero() {
-            return (proposal.len() > 1).then_some(proposal);
+            return (proposal.len() > 1, proposal);
         }
         if proposal.len() == max_splits {
             break;
         }
         used_pools.extend(edges.iter().map(|edge| edge.pool_id.as_str()));
     }
-    None
+    (false, proposal)
 }
 
 #[test]
