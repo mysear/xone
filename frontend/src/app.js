@@ -296,7 +296,7 @@ function renderQuote(q) {
   $('result').className='';
   $('result').innerHTML=`<div class="metric-grid"><div class="metric"><span>${q.estimateOnly?'预计买入数量':'买入数量'}（最小单位）</span><strong data-testid="buy-amount">${esc(q.grossBuyAmount||q.buyAmount||'—')}</strong></div><div class="metric"><span>${q.estimateOnly?'预计卖出数量':'报价消耗输入'}（最小单位）</span><strong data-testid="sell-amount">${esc(q.requiredSellAmount||q.consumedIn||'—')}</strong></div></div><h3>本次报价路线（${routes.length} 条）</h3>${routes.map((r,i)=>{const settlement=q.routeSettlements?.find(entry=>entry.routeIndex===i);
     const v=routeView(r,settlement);
-    const trace=v.settlements?.map(({amount,unit})=>`${esc(amount)} ${unit==='bentobox-share'?'BentoBox 份额':'最小单位'}`).join(' → ');
+    const trace=v.settlements?.map(({amount,unit,surplus})=>`${esc(amount)}${surplus? `（另余 ${esc(surplus)}）`:''} ${unit==='bentobox-share'?'BentoBox 份额':'最小单位'}`).join(' → ');
     return `<div class="route"><strong>#${i+1} ${esc(v.protocols.join(' / '))}</strong><br><small>${esc(v.tokens.join(' → '))}<br>Pool: ${esc(v.pools.join(' → '))}<br>input ${esc(v.input)} · output ${esc(v.output)}${trace?`<br>逐跳金额：${trace}`:''}</small></div>`;}).join('')}<div class="details">${details.map(([k,v])=>`<div><b>${esc(k)}：</b>${esc(v??'—')}</div>`).join('')}</div>`;
 }
 $('quoteForm').addEventListener('submit',async event=>{

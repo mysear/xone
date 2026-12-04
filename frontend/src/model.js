@@ -42,7 +42,11 @@ export function routeView(route, settlement) {
   const path = route.path || route;
   const tokens = path.tokens || [];
   const amounts = settlement?.amounts ?? path.amounts;
-  const units = settlement?.amountUnits ?? path.amount_units;
+  const suppliedUnits = settlement?.amountUnits ?? path.amount_units;
+  const units = Array.isArray(amounts) && (suppliedUnits == null
+    || (Array.isArray(suppliedUnits) && suppliedUnits.length === 0))
+    ? amounts.map(() => 'token-atom')
+    : suppliedUnits;
   const hasTrace = Array.isArray(amounts) && Array.isArray(units) && tokens.length === amounts.length
     && tokens.length === units.length && units.every(unit => ['token-atom', 'bentobox-share'].includes(unit));
   return {
@@ -51,7 +55,10 @@ export function routeView(route, settlement) {
     protocols: [...new Set((path.edges || []).map(e => e.protocol))],
     input: route.amount_in ?? route.amountIn ?? path.amount_in ?? '—',
     output: route.amount_out ?? route.amountOut ?? path.amount_out ?? '—',
-    ...(hasTrace ? {settlements: amounts.map((amount, i) => ({amount, unit: units[i]}))} : {}),
+    ...(hasTrace ? {settlements: amounts.map((amount, i) => {
+      const surplus = i > 0 && i + 1 < tokens.length ? path.intermediate_surplus?.[tokens[i]] : undefined;
+      return {amount, unit: units[i], ...(surplus === undefined ? {} : {surplus})};
+    })} : {}),
   };
 }
 
