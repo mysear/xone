@@ -164,6 +164,14 @@ func (r *nativeProofReader) recheckWitnessBody(canonical RawBlock, verifiedRPCBo
 		return next.CanonicalBlock, err
 	}
 	raw, err := r.call("eth_getBlockByNumber", []any{tag, true})
+	if errors.Is(err, rpc.ErrResponseLimit) {
+		header, body, err := r.blockHashList(tag)
+		if err != nil {
+			return RawBlock{}, err
+		}
+		next, err := r.proveBody(header, body)
+		return next.CanonicalBlock, err
+	}
 	if err != nil {
 		return RawBlock{}, err
 	}

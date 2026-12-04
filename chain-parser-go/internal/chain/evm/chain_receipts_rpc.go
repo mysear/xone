@@ -279,30 +279,39 @@ func (r *nativeProofReader) fullBlock(height uint64) (ChainHeaderCommitment, Exe
 func (r *nativeProofReader) fullBlockTag(tag string) (ChainHeaderCommitment, ExecutionReceiptBlock, error) {
 	raw, err := r.call("eth_getBlockByNumber", []any{tag, true})
 	if errors.Is(err, rpc.ErrResponseLimit) {
-		r.fullBodyDigest = [32]byte{}
-		raw, err = r.call("eth_getBlockByNumber", []any{tag, false})
-		if err != nil {
-			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
-		}
-		header, err := VerifyChainHeaderJSON(r.ctx, r.chainKey, raw)
-		if err != nil {
-			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
-		}
-		if strings.HasPrefix(tag, "0x") && header.Block.Number != tag {
-			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, errors.New("NATIVE_PROOF_HEIGHT")
-		}
-		if len(header.Block.Transactions) > r.limits.MaxTransactions {
-			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
-		}
-		if err := validateBlockTransactions(header.Block); err != nil {
-			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
-		}
-		return header, ExecutionReceiptBlock{Header: raw}, nil
+		return r.blockHashList(tag)
 	}
 	if err != nil {
 		return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
 	}
 	return r.decodeFullBlock(tag, raw)
+}
+
+func (r *nativeProofReader) blockHashList(tag string) (ChainHeaderCommitment, ExecutionReceiptBlock, error) {
+	var empty ChainHeaderCommitment
+	var body ExecutionReceiptBlock
+	r.fullBodyDigest = [32]byte{}
+	raw, err := r.call("eth_getBlockByNumber", []any{tag, false})
+	if err != nil {
+		return empty, body, err
+	}
+	if err := r.budget.charge(len(raw) + 128); err != nil {
+		return empty, body, err
+	}
+	header, err := VerifyChainHeaderJSON(r.ctx, r.chainKey, raw)
+	if err != nil {
+		return empty, body, err
+	}
+	if strings.HasPrefix(tag, "0x") && header.Block.Number != tag {
+		return empty, body, errors.New("NATIVE_PROOF_HEIGHT")
+	}
+	if len(header.Block.Transactions) > r.limits.MaxTransactions {
+		return empty, body, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
+	}
+	if err := validateBlockTransactions(header.Block); err != nil {
+		return empty, body, err
+	}
+	return header, ExecutionReceiptBlock{Header: raw}, nil
 }
 
 func (r *nativeProofReader) decodeFullBlock(tag string, raw json.RawMessage) (ChainHeaderCommitment, ExecutionReceiptBlock, error) {
