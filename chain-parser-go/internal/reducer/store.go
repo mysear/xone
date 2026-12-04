@@ -232,7 +232,7 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 		return e
 	}
 	if kind == "ONLINE_BASELINE_COMMIT" || kind == "REORG_COMMIT" {
-		if e = s.stageHistoryBaseline(batch, snapshot.Reference); e != nil {
+		if e = s.stageHistoryBaseline(batch, snapshot.Reference, snapshot.HistoryGaps); e != nil {
 			return e
 		}
 	}

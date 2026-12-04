@@ -39,8 +39,13 @@ var historyPendingBaselineKey = []byte("history/pending-baseline")
 
 const maxHistoryJobRecords = 4096
 
-func (s *Store) pendingHistoryBaseline() (domain.SnapshotRef, error) {
-	var ref domain.SnapshotRef
+type pendingHistoryBaseline struct {
+	domain.SnapshotRef
+	Gaps []domain.Gap `json:"pending_gaps,omitempty"`
+}
+
+func (s *Store) pendingHistoryBaseline() (pendingHistoryBaseline, error) {
+	var ref pendingHistoryBaseline
 	raw, closer, err := s.db.Get(historyPendingBaselineKey)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return ref, nil
@@ -53,17 +58,46 @@ func (s *Store) pendingHistoryBaseline() (domain.SnapshotRef, error) {
 	return ref, err
 }
 
-func (s *Store) stageHistoryBaseline(batch *pebble.Batch, ref domain.SnapshotRef) error {
+func (s *Store) stageHistoryBaseline(batch *pebble.Batch, ref domain.SnapshotRef, gaps []domain.Gap) error {
 	pending, err := s.pendingHistoryBaseline()
 	if err != nil {
 		return err
 	}
+	gaps = slices.Clone(gaps)
 	// The marker declares a height, so a reorg retains the outstanding
 	// range below the new head. The new queue binds it to the new branch.
-	if pending.Block.ChainKey == ref.Block.ChainKey && pending.Block.Number <= ref.Block.Number {
-		return nil
+	if pending.Block.ChainKey == ref.Block.ChainKey {
+		if pending.Block.Number <= ref.Block.Number {
+			ref = pending.SnapshotRef
+		}
+		gaps = append(gaps, pending.Gaps...)
 	}
-	raw, err := json.Marshal(ref)
+	// Only holes below the earliest baseline need explicit retention.
+	// The pending baseline interval already covers every later height.
+	sort.SliceStable(gaps, func(i, j int) bool { return gaps[i].From < gaps[j].From })
+	retained := make([]domain.Gap, 0, len(gaps))
+	for _, gap := range gaps {
+		if gap.From >= ref.Block.Number {
+			break
+		}
+		gap.To = min(gap.To, ref.Block.Number-1)
+		if len(retained) > 0 && gap.From <= retained[len(retained)-1].To {
+			last := &retained[len(retained)-1]
+			if gap.To <= last.To {
+				continue
+			}
+			gap.From = last.To + 1
+		}
+		if len(retained) > 0 {
+			last := &retained[len(retained)-1]
+			if last.To+1 == gap.From && last.Reason == gap.Reason {
+				last.To = gap.To
+				continue
+			}
+		}
+		retained = append(retained, gap)
+	}
+	raw, err := json.Marshal(pendingHistoryBaseline{SnapshotRef: ref, Gaps: retained})
 	if err != nil {
 		return err
 	}
@@ -234,7 +268,7 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 			}
 			// Keep the queue inspectable and runnable. Older owners may
 			// have committed this baseline before durable markers existed.
-			if e = s.stageHistoryBaseline(batch, saved); e != nil {
+			if e = s.stageHistoryBaseline(batch, saved, s.durableGaps); e != nil {
 				return nil, e
 			}
 		}
@@ -475,7 +509,8 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 			return errors.New("HISTORY_BASELINE_RANGE")
 		}
 	}
-	declarations := append(slices.Clone(gaps), domain.Gap{
+	declarations := append(slices.Clone(pending.Gaps), gaps...)
+	declarations = append(declarations, domain.Gap{
 		From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap,
 	})
 	// Scheduling from low to high lets adjacent ranges extend their
@@ -526,7 +561,7 @@ func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) e
 	}
 	if e = q.registerBaseline(ctx, &d, s.Reference, s.HistoryGaps, b); e != nil {
 		if errors.Is(e, ErrHistoryCapacity) {
-			if markErr := q.store.stageHistoryBaseline(b, s.Reference); markErr != nil {
+			if markErr := q.store.stageHistoryBaseline(b, s.Reference, s.HistoryGaps); markErr != nil {
 				return markErr
 			}
 			if saveErr := q.save(ctx, d, b); saveErr != nil {
@@ -1069,7 +1104,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		}
 		// The pending marker also gates registration of the owner's declared
 		// gaps. Count them once, even when they overlap the baseline interval.
-		ranges := append([]domain.Gap(nil), q.store.durableGaps...)
+		ranges := append(slices.Clone(pending.Gaps), q.store.durableGaps...)
 		ranges = append(ranges, *st.PendingBaseline)
 		sort.Slice(ranges, func(i, j int) bool { return ranges[i].From < ranges[j].From })
 		var cursor uint64
