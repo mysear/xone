@@ -299,6 +299,15 @@ impl Engine {
     pub fn uses_rpc_capture(&self) -> bool {
         self.manifest.rpc_capture
     }
+    pub fn available_for_allocation(&self, pool: &Pool, route: &[Pool], genesis: &str) -> bool {
+        if route.is_empty() {
+            return self.available(pool, genesis);
+        }
+        self.uses_rpc_capture()
+            && (2..=8).contains(&route.len())
+            && route.first() == Some(pool)
+            && route.iter().all(|pool| self.available(pool, genesis))
+    }
     pub async fn simulate(
         &self,
         pool: &Pool,

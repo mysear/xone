@@ -419,7 +419,7 @@ pub(super) async fn candidate_execution(
     let accounts = prepared
         .accounts
         .ok_or_else(|| err("SBF_CAPTURE_REQUIRED"))?;
-    if !engine.available(&pool, &accounts.genesis_hash) {
+    if !engine.available_for_allocation(&pool, &pools, &accounts.genesis_hash) {
         return Err(err("SBF_BANK_NOT_COVERED"));
     }
     let genesis_hash = accounts.genesis_hash.clone();
@@ -612,7 +612,7 @@ pub(crate) async fn simulate(
         .iter()
         .find(|c| c.key == p.context.chain_key)
         .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
-    if !engine.available(&p.pool, &chain.genesis_hash) {
+    if !engine.available_for_allocation(&p.pool, &p.route, &chain.genesis_hash) {
         return Err(failure(err("SBF_BANK_NOT_COVERED")));
     }
     let capture = if engine.uses_rpc_capture() {

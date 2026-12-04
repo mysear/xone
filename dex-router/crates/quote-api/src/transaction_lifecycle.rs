@@ -163,7 +163,7 @@ fn signed(
         .iter()
         .find(|c| c.key == p.context.chain_key)
         .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-    if !engine.available(&p.pool, &chain.genesis_hash) {
+    if !engine.available_for_allocation(&p.pool, &p.route, &chain.genesis_hash) {
         return Err(err("SBF_BANK_NOT_COVERED"));
     }
     let evidence = p

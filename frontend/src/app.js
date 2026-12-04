@@ -564,7 +564,11 @@ state.timer=setInterval(()=>{const now=Date.now(); if(now>=nextPoll){nextPoll=no
 function resetWalletSigning(){
   walletState.signed=null;$('confirmSubmission').checked=false;$('confirmSubmission').disabled=true;$('walletSign').disabled=true;$('walletSubmit').disabled=true;
 }
-function submissionAvailable(){return (chain()?.pools||[]).some(p=>p.execution?.walletSubmission&&(state.quote?.routes||[]).some(r=>(r.path?.edges||r.edges||[]).some(e=>e.pool_id===p.poolId)));}
+function submissionAvailable(){
+  const edges=(state.quote?.routes||[]).flatMap(route=>route.path?.edges||route.edges||[]);
+  return edges.length>0 && edges.every(edge=>(chain()?.pools||[]).some(pool=>
+    pool.poolId===edge.pool_id && pool.protocol===edge.protocol && pool.execution?.walletSubmission===true));
+}
 function refreshWalletActions(){
   const connected=walletState.connection,q=state.quote,p=state.preparation;
   const valid=Boolean(q&&p?.ready&&state.independent?.success&&Date.now()<q.validity.expiresAtMs&&connected?.account.address===$('caller').value.trim()&&submissionAvailable());
