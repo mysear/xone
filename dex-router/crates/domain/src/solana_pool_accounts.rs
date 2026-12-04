@@ -114,6 +114,20 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
     })
 }
 
+pub(crate) fn quote_accounts(pool: &Pool) -> crate::Result<Vec<String>> {
+    if let Some(state) = &pool.meteora {
+        return state.internal_accounts(pool);
+    }
+    Ok(pool_accounts(pool).map_or_else(Vec::new, |accounts| {
+        accounts
+            .writable
+            .into_iter()
+            .chain(accounts.read_only)
+            .map(str::to_owned)
+            .collect()
+    }))
+}
+
 /// These adapters model each writable account through its owning pool.
 /// Shared read-only inputs are allowed, including mints and program config.
 pub(crate) fn blocked_pools<'a>(

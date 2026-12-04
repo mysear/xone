@@ -395,9 +395,10 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
 pub fn blocked_pools<'a>(
     pools: impl IntoIterator<Item = &'a Pool>,
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    let pools = pools.into_iter().collect::<Vec<_>>();
     let mut owners =
         std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-    for p in pools {
+    for &p in &pools {
         if let Some(s) = &p.pump {
             p.validate()?;
             if supports_curve_profile(&p.protocol) && s.data(&p.pool_id, 166)?[48] != 0 {
@@ -416,6 +417,15 @@ pub fn blocked_pools<'a>(
             }
             for id in ids {
                 owners.entry(id).or_default().insert(p.pool_id.clone());
+            }
+        }
+    }
+    if !owners.is_empty() {
+        for pool in pools.into_iter().filter(|pool| pool.pump.is_none()) {
+            for account in crate::solana_pool_accounts::quote_accounts(pool)? {
+                if let Some(ids) = owners.get_mut(&account) {
+                    ids.insert(pool.pool_id.clone());
+                }
             }
         }
     }
