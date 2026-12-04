@@ -75,6 +75,7 @@ pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
             "evm:1" | "evm:137",
             "uniswap-v2" | xone_domain::v2_swap::PROFILE | "uniswap-v3"
         )
+            | ("evm:137", xone_domain::trident::PROFILE)
             | (
                 "evm:56",
                 "pancake-v2" | "pancake-v3"
@@ -499,6 +500,10 @@ fn replay_exact_out(
             )
         });
     let launch_evm_estimate = funds.is_none() && chain.is_some_and(|chain| {
+        // Multiple Trident legs must use the dedicated BentoBox share path.
+        if edges.iter().filter(|edge| edge.protocol == xone_domain::trident::PROFILE).nth(1).is_some() {
+            return false;
+        }
         let curve_edges = edges
             .iter()
             .filter(|edge| xone_domain::protocols::curve_exact_out(&edge.protocol));
@@ -574,7 +579,11 @@ fn replay_exact_out(
         if funds.is_some() && estimate_only_protocol(&pool.protocol) {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if pool.trident_constant_product.is_some() && edges.len() != 1 && !trident_share_path {
+        if pool.trident_constant_product.is_some()
+            && edges.len() != 1
+            && !trident_share_path
+            && !launch_evm_estimate
+        {
             return Err(err("TRIDENT_EXACT_OUT_SINGLE_POOL_ONLY"));
         }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
