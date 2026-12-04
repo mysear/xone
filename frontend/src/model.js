@@ -135,6 +135,19 @@ export function singlePreparationPool(quote,chain) {
   return (chain?.pools||[]).find(pool=>pool.available&&pool.poolId===edges[0].pool_id&&pool.protocol===edges[0].protocol)||null;
 }
 
+export function solanaAtomicPreparationAvailable(quote, chain) {
+  if (!quote?.chainKey?.startsWith('solana:') || quote.chainKey !== chain?.chainKey) return false;
+  const paths = (quote.routes || []).map(route => route.path?.edges || route.edges || []);
+  const edges = paths.flat();
+  if (paths.some(path => !path.length) || edges.length < 2 || edges.length > 8) return false;
+  if (quote.kind === 'EXACT_OUT' && (quote.routes.some(route =>
+    route.target_output != null || Object.keys(route.intermediate_surplus || {}).length) ||
+    (quote.buyAmount != null && quote.grossBuyAmount !== quote.buyAmount))) return false;
+  return edges.every(edge => (chain.pools || []).some(pool => pool.available &&
+    pool.poolId === edge.pool_id && pool.protocol === edge.protocol &&
+    pool.execution?.solanaAtomicRoutePreparation === true));
+}
+
 
 export function evmPreparationPools(quote, chain) {
   if (!quote?.chainKey?.startsWith('evm:') || quote.chainKey !== chain?.chainKey || quote.routes?.length !== 1) return [];

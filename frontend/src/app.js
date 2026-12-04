@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=trident-execution';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-atomic-route';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -87,8 +87,9 @@ function renderPools() {
 }
 function modes() {
   const evm=chain()?.chainKey?.startsWith('evm:')===true;
+  const atomic=solanaAtomicPreparationAvailable(state.quote||state.estimate,chain());
   $('evmFeeOptions').hidden=!evm;
-  for(const id of ['sourceAccount','destinationAccount','createDestinationAta','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','simulatePreparation']) $(id).closest('label').hidden=evm;
+  for(const id of ['sourceAccount','destinationAccount','createDestinationAta','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','simulatePreparation']) $(id).closest('label').hidden=evm||atomic;
   document.querySelector('.wallet-panel').hidden=evm;
   const c=chain(); const exactOut=(c?.pools||[]).some(p=>p.available && (p.quoteModes||[]).includes('EXACT_OUT'));
   const exactOption=$('quoteKind').querySelector('option[value="EXACT_OUT"]'); exactOption.disabled=!exactOut;
@@ -185,7 +186,10 @@ function makeRequest() {
   else body.sellAmount=positiveInteger($('amount').value,'卖出数量');
   return body;
 }
-function preparationAvailable(q=state.quote) {return Boolean(q&&(evmPreparationPools(q,chain()).length || singlePreparationPool(q,chain())?.execution?.preparation));}
+function preparationAvailable(q=state.quote) {
+  return Boolean(q&&(evmPreparationPools(q,chain()).length ||
+    solanaAtomicPreparationAvailable(q,chain()) || singlePreparationPool(q,chain())?.execution?.preparation));
+}
 function updateExecutionButton() {
   const button=$('prepareButton');
   button.disabled=state.estimating || !chain()?.ready;
@@ -397,6 +401,7 @@ $('prepareButton').addEventListener('click',async()=>{
     let payload={createDestinationAta:$('createDestinationAta').checked,simulate:$('simulatePreparation').checked,wrapSourceSol:$('wrapSourceSol').checked,refundWrappedSource:$('refundWrappedSource').checked,unwrapDestinationSol:$('unwrapDestinationSol').checked}; if ($('sourceAccount').value.trim()) payload.sourceTokenAccount=$('sourceAccount').value.trim(); if ($('destinationAccount').value.trim()) payload.destinationTokenAccount=$('destinationAccount').value.trim();
     const evm=evmPreparationPools(q,chain()).length>0;
     if(evm) payload=evmFeeRequest($('evmGasLimit').value,$('evmMaxFee').value,$('evmPriorityFee').value,$('evmFeeBudget').value);
+    else if(solanaAtomicPreparationAvailable(q,chain())) payload={};
     const prepared=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/${evm?'prepare-evm':'prepare'}`,{method:'POST',body:JSON.stringify(payload),signal:controller.signal});
     if (!current()) return;
     if (Date.now()>=q.validity.expiresAtMs) throw new Error('QUOTE_EXPIRED');
@@ -409,11 +414,13 @@ $('prepareButton').addEventListener('click',async()=>{
     }
     const wrapText=prepared.wrapLamports && prepared.wrapLamports!=='0'?` · SOL包装 ${prepared.wrapLamports} lamports${prepared.sourceWsolRetained?' · 预计剩余 '+prepared.expectedResidualWsol+' WSOL最小单位，余额仍保留为WSOL':' · 未用资金通过本次临时账户关闭转回SOL'}`:'';
     const tokenFeeText=prepared.destinationTokenProgram==='TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'?` · Token2022转账费 ${prepared.expectedDestinationTransferFee} 最小单位 · 收款账户 ${prepared.destinationAccountSize} 字节`:'';
+    const intermediateFees=(prepared.routeLegs||[]).filter(leg=>leg.orcaTwoHop==='SECOND' && /^[1-9][0-9]*$/.test(leg.inputTransferFee||''));
+    const intermediateFeeText=intermediateFees.length?` · Orca 两跳中间转账费 ${intermediateFees.map(leg=>`${leg.sellToken} ${leg.inputTransferFee}`).join(' / ')}（各代币最小单位）`:'';
     const prefundText=prepared.accountCreation&&prepared.destinationPrefundedLamports&&prepared.destinationPrefundedLamports!=='0'?` · 收款地址已有 ${prepared.destinationPrefundedLamports} lamports，本次只补足 ${prepared.destinationRentLamports??prepared.rentLamports} lamports 租金`:'';
     const sourcePrefundText=prepared.sourceAccountCreation&&prepared.sourcePrefundedLamports&&prepared.sourcePrefundedLamports!=='0'?` · 输入地址已有 ${prepared.sourcePrefundedLamports} lamports，本次只补足 ${prepared.sourceRentLamports} lamports 租金`:'';
     const nativeText=prepared.sourceNativeSol||prepared.destinationNativeSol?` · 原生SOL${prepared.sourceNativeSol?'付款':'收款'} · 交易金额与网络费分别结算 · 预计用户SOL净变动 ${prepared.expectedPayerLamportDelta} lamports`:'';
     const closeText=prepared.temporaryWsolAccount?` · 临时账户关闭转回 ${prepared.expectedNativeRefundLamports} lamports（含退租 ${prepared.rentRefundLamports}） · 预计payer SOL净变动 ${prepared.expectedPayerLamportDelta} lamports`:'';
-    $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
+    $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${intermediateFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
   } catch(e) {
     if (current()) {
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
