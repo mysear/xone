@@ -78,15 +78,8 @@ func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor
 		if isStandardClone(tokenCode) {
 			return fail("CURVE_META_TOKEN_PROXY_UNSUPPORTED")
 		}
-		raw, e := call(p.ID, selectorCoins+fmt.Sprintf("%064x", i))
-		if e != nil {
+		if e = a.verifyCurveMetaCoin(ctx, p.ID, i, t.Token, anchor, "CURVE_META_COIN_ORDER"); e != nil {
 			return domain.Pool{}, e
-		}
-		if _, e = wordUint(raw, 160); e != nil {
-			return domain.Pool{}, e
-		}
-		if "0x"+hex.EncodeToString(raw[12:]) != t.Token {
-			return fail("CURVE_META_COIN_ORDER")
 		}
 		decimals, e := amount(t.Token, selectorDecimalsWeighted)
 		if e != nil {
@@ -147,6 +140,17 @@ func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor
 	return pool, pool.Validate()
 }
 
+func (a *Adapter) verifyCurveMetaCoin(ctx context.Context, pool string, index int, token string, anchor map[string]any, mismatch string) error {
+	want := strings.Repeat("0", 24) + token[2:]
+	_, err := a.stableCallValidated(ctx, pool, selectorCoins+fmt.Sprintf("%064x", index), anchor, 1, func(raw []byte) error {
+		if hex.EncodeToString(raw) != want {
+			return errors.New(mismatch)
+		}
+		return nil
+	})
+	return err
+}
+
 // The pinned 3pool runtime uses its own A precision and a separate LP token.
 func (a *Adapter) readCurveMetaBasePool(ctx context.Context, anchor map[string]any, amount func(string, string) (domain.Amount, error)) (*domain.CurveMetaBasePoolState, error) {
 	pool := domain.CurveMetaBasePool
@@ -176,13 +180,10 @@ func (a *Adapter) readCurveMetaBasePool(ctx context.Context, anchor map[string]a
 		"0xdac17f958d2ee523a2206206994597c13d831ec7",
 	} {
 		index := fmt.Sprintf("%064x", i)
-		coin, err := a.stableCall(ctx, pool, selectorCoins+index, anchor, 1)
-		if err != nil {
+		if err := a.verifyCurveMetaCoin(ctx, pool, i, token, anchor, "CURVE_META_BASE_COIN_ORDER"); err != nil {
 			return nil, err
 		}
-		if "0x"+hex.EncodeToString(coin) != "0x"+strings.Repeat("0", 24)+token[2:] {
-			return nil, errors.New("CURVE_META_BASE_COIN_ORDER")
-		}
+		var err error
 		base.Balances[i], err = amount(pool, selectorBalances+index)
 		if err != nil {
 			return nil, err

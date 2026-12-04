@@ -15,12 +15,21 @@ import (
 )
 
 func (a *Adapter) stableCall(ctx context.Context, to, data string, anchor map[string]any, words int) ([]byte, error) {
+	return a.stableCallValidated(ctx, to, data, anchor, words, nil)
+}
+
+func (a *Adapter) stableCallValidated(ctx context.Context, to, data string, anchor map[string]any, words int, validate func([]byte) error) ([]byte, error) {
 	var result string
 	var decoded []byte
 	_, err := rpc.CallValidated(ctx, a.Client, "eth_call", []any{map[string]string{"to": to, "data": data}, anchor}, &result, func(candidate *string) error {
 		b, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
 		if err != nil || len(b)%32 != 0 || words >= 0 && len(b)/32 != words {
 			return errors.New("STABLE_ABI_SIZE")
+		}
+		if validate != nil {
+			if err := validate(b); err != nil {
+				return err
+			}
 		}
 		decoded = b
 		return nil
