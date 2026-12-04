@@ -1080,11 +1080,18 @@ fn optimize_inner<'a>(
                 .filter(|(_, path)| &path.amount_in > max_input)
                 .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
             let mut cheap_probes = probes().collect::<Vec<_>>();
-            cheap_probes.sort_by_key(|(_, target, input, _)| (*target >= output, *input));
+            cheap_probes.sort_by(|(a, target_a, _, _), (b, target_b, _, _)| {
+                (*target_a >= output)
+                    .cmp(&(*target_b >= output))
+                    .then_with(|| compare_input_rates(&paths[*a], &paths[*b]))
+            });
             // First try a combination already inside the total input cap.
             // An oversized probe may still fill the last, smaller shard.
             // Full replay enforces the input cap on the actual shard sizes.
             let seeds = capacity_seeds(pools, output, splits, Some(max_input), false, probes())
+                .chain(capacity_seeds(
+                    pools, output, splits, Some(max_input), false, cheap_probes.iter().copied(),
+                ))
                 .chain(capacity_seeds(
                     pools, output, splits, Some(max_input), true, probes().chain(oversized_probes.clone()),
                 ))
