@@ -729,33 +729,8 @@ impl Api {
                     sender: &req.caller,
                     recipient: &req.recipient,
                 };
-                let enabled = |pool: &xone_domain::Pool| {
-                    trident_execution::quote_pool_enabled(&quote_config.config.api, pool, &req)
-                };
-                let filtered_graph = if worker_view.pools.iter().any(|pool| !enabled(pool)) {
-                    let pools: Vec<_> = worker_view
-                        .pools
-                        .iter()
-                        .filter(|pool| enabled(pool))
-                        .cloned()
-                        .collect();
-                    Some(xone_routing::Graph::build(&pools)?)
-                } else {
-                    None
-                };
-                let search_graph = filtered_graph.as_ref().unwrap_or(&worker_view.graph);
-                let mut excluded_pools = search_graph.excluded_pools.clone();
-                if filtered_graph.is_some() {
-                    for pool in &worker_view.pools {
-                        if !enabled(pool) {
-                            let reason = worker_view.graph.excluded_pools.get(&pool.pool_id)
-                                .map_or("TRIDENT_EXECUTION_UNAVAILABLE", String::as_str);
-                            excluded_pools.insert(pool.pool_id.clone(), reason.into());
-                        }
-                    }
-                }
-                let candidates = xone_routing::search_with_refinement_cutoff(
-                    search_graph,
+                let candidates = xone_routing::search_with_refinement_cutoff_and_exclusions(
+                    &worker_view.graph,
                     &worker_view.pools,
                     (&req.sell_token, &req.buy_token),
                     &req.sell_amount,
@@ -772,6 +747,8 @@ impl Api {
                         cutoff: state_policy::candidate_refinement_cutoff(deadline),
                         max_splits: allocation_limits.max_splits,
                     },
+                    |pool| (!trident_execution::quote_pool_enabled(&quote_config.config.api, pool, &req))
+                        .then_some("TRIDENT_EXECUTION_UNAVAILABLE"),
                 )?;
                 let expires = now_ms()
                     .checked_add(routing.quote_ttl_ms)
@@ -873,7 +850,7 @@ impl Api {
                         &cancelled,
                         evidence_cutoff,
                         candidates.budget_exhausted,
-                    ).with_graph(filtered_graph.as_ref().unwrap_or(&worker_view.graph)),
+                    ).with_excluded_pools(&candidates.excluded_pools),
                     objective_bounds::AllocationBounds {
                         funds: Some(funds),
                         single_route_evaluations: optimized.single_route_evaluations,
@@ -978,7 +955,7 @@ impl Api {
                     optimized.refinement_deadline_hit,
                     cost_ranking,
                     candidate_search,
-                    excluded_pools,
+                    candidates.excluded_pools,
                     objective_bounds,
                     single_route_baseline,
                     shared_suffix,

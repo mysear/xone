@@ -250,7 +250,8 @@ fn calculate_inner(
                     input: &sell,
                     selected_output: &allocation.gross_buy_amount,
                 },
-                graph_search(evidence_cutoff, candidates.budget_exhausted),
+                graph_search(evidence_cutoff, candidates.budget_exhausted)
+                    .with_excluded_pools(&candidates.excluded_pools),
                 objective_bounds::AllocationBounds {
                     funds,
                     single_route_evaluations: result.single_route_evaluations,
@@ -315,7 +316,7 @@ fn calculate_inner(
                         "strategy": if result.used_independent_grid { "INDEPENDENT_POOL_INTEGER_GRID_DP_V1" } else { "ORDERED_INTEGER_GRID_V1" },
                         "refinementDeadlineHit": result.refinement_deadline_hit
                     },
-                    "excludedPools": view.graph.excluded_pools,
+                    "excludedPools": candidates.excluded_pools,
                     "candidatePoolIds": candidates.candidates.iter()
                         .flat_map(|path| &path.edges)
                         .map(|edge| edge.pool_id.as_str())
@@ -326,7 +327,7 @@ fn calculate_inner(
                 response["routeSettlements"] = settlements;
             }
             response["quality"]["candidateScope"] = json!(view.pools.iter()
-                .filter(|pool| !view.graph.excluded_pools.contains_key(&pool.pool_id))
+                .filter(|pool| !candidates.excluded_pools.contains_key(&pool.pool_id))
                 .map(|pool| &pool.pool_id)
                 .collect::<Vec<_>>());
             (

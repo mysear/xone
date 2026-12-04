@@ -114,7 +114,6 @@ pub(super) struct BoundSearch<'a> {
     budget: Budget,
     control: SearchControl<'a>,
     graph_truncated: bool,
-    graph: Option<&'a xone_routing::Graph>,
     excluded_pools: Option<&'a BTreeMap<String, String>>,
 }
 
@@ -132,14 +131,8 @@ impl<'a> BoundSearch<'a> {
                 deadline: evidence_deadline,
             },
             graph_truncated,
-            graph: None,
             excluded_pools: None,
         }
-    }
-
-    pub(super) fn with_graph(mut self, graph: &'a xone_routing::Graph) -> Self {
-        self.graph = Some(graph);
-        self
     }
 
     pub(super) fn with_excluded_pools(mut self, excluded: &'a BTreeMap<String, String>) -> Self {
@@ -317,7 +310,7 @@ pub(super) fn evaluate<'a>(
         bounds.graph = Some(if let Some(reason) = budget_reason() {
             GraphBoundEvaluation::not_started(search.budget, reason)
         } else {
-            let graph = search.graph.unwrap_or(&view.graph);
+            let graph = &view.graph;
             let excluded = search.excluded_pools.unwrap_or(&graph.excluded_pools);
             index.evaluate_graph_with_funds(
                 (graph, excluded),

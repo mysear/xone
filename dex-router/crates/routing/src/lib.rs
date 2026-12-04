@@ -386,6 +386,7 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    pub excluded_pools: BTreeMap<String, String>,
     pub candidate_limit_dropped: usize,
     pub search_work_limit_hit: bool,
     pub pool_limit_hit: bool,
@@ -400,7 +401,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V19";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V20";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -1348,7 +1349,9 @@ pub fn search_bounded_with_funds(
     budget: Budget,
     execution: SearchExecution<'_>,
 ) -> Result<SearchResult> {
-    search_candidates(graph, pools, (sell, buy), input, budget, execution, None)
+    search_candidates(
+        graph, pools, (sell, buy), input, budget, execution, None, &|_| None,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1376,6 +1379,21 @@ pub fn search_with_refinement_cutoff(
     execution: SearchExecution<'_>,
     refinement: impl Into<SplitRefinement>,
 ) -> Result<SearchResult> {
+    search_with_refinement_cutoff_and_exclusions(
+        graph, pools, endpoints, input, budget, execution, refinement, |_| None,
+    )
+}
+
+pub fn search_with_refinement_cutoff_and_exclusions(
+    graph: &Graph,
+    pools: &[Pool],
+    endpoints: (&str, &str),
+    input: &Amount,
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refinement: impl Into<SplitRefinement>,
+    exclude: impl Fn(&Pool) -> Option<&'static str>,
+) -> Result<SearchResult> {
     search_candidates(
         graph,
         pools,
@@ -1384,6 +1402,7 @@ pub fn search_with_refinement_cutoff(
         budget,
         execution,
         Some(refinement.into()),
+        &exclude,
     )
 }
 
@@ -1417,6 +1436,7 @@ fn search_candidates(
     budget: Budget,
     execution: SearchExecution<'_>,
     refinement: Option<SplitRefinement>,
+    exclude: &dyn Fn(&Pool) -> Option<&'static str>,
 ) -> Result<SearchResult> {
     let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
@@ -1427,6 +1447,7 @@ fn search_candidates(
             budget,
             execution,
             refinement,
+            exclude,
         )
     });
     result.map(|mut result| {
@@ -1445,6 +1466,7 @@ fn search_candidates_inner(
     budget: Budget,
     execution: SearchExecution<'_>,
     refinement: Option<SplitRefinement>,
+    exclude: &dyn Fn(&Pool) -> Option<&'static str>,
 ) -> Result<SearchResult> {
     let funds = execution.funds;
     if graph.chain_key.starts_with("solana:") && input.0.bits() > 64 {
@@ -1466,7 +1488,16 @@ fn search_candidates_inner(
     // start from modified pools and validates those independently on each call.
     xone_domain::validate_pool_dependencies(base.values())?;
     validate_exact_in_funds(has_managed_v2(&base), funds)?;
-    let blocked = xone_domain::unavailable_pool_reasons(base.values())?;
+    let mut blocked = graph.excluded_pools.clone();
+    for (id, reason) in xone_domain::unavailable_pool_reasons(base.values())? {
+        blocked.entry(id).or_insert(reason);
+    }
+    for pool in pools {
+        execution.check_deadline()?;
+        if let Some(reason) = exclude(pool) {
+            blocked.entry(pool.pool_id.clone()).or_insert_with(|| reason.into());
+        }
+    }
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
         replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None).map(|(output, _)| output)
     };
@@ -1572,6 +1603,9 @@ fn search_candidates_inner(
             .take(continuation_limit);
         for e in terminal.chain(remaining) {
             execution.check_deadline()?;
+            if blocked.contains_key(&e.pool_id) {
+                continue;
+            }
             if cutoff_reached(has_full_path) {
                 refinement_deadline_hit = true;
                 break 'search;
@@ -1584,9 +1618,6 @@ fn search_candidates_inner(
             let pool = base.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
             if exact_in_input_token(pool, e)? != source.as_str() {
                 return Err(err("EXACT_IN_GRAPH_TOKEN_BINDING"));
-            }
-            if blocked.contains_key(&e.pool_id) {
-                continue;
             }
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
@@ -2026,6 +2057,7 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(SearchResult {
+        excluded_pools: blocked,
         candidate_limit_dropped,
         search_work_limit_hit,
         pool_limit_hit,
