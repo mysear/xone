@@ -93,6 +93,7 @@ pub(super) struct QuoteBounds {
     graph: Option<GraphBoundEvaluation>,
     stopped_at_bound: bool,
     single_route_evaluations: usize,
+    unattempted_single_routes: usize,
     independent_grid_evaluations: usize,
     off_grid_evaluations: usize,
     off_grid_pending: usize,
@@ -178,6 +179,7 @@ impl QuoteBounds {
         }
         let allocation = &mut quality["allocationSearch"];
         allocation["singleRouteEvaluations"] = self.single_route_evaluations.into();
+        allocation["unattemptedSingleRoutes"] = self.unattempted_single_routes.into();
         allocation["independentGridEvaluations"] = self.independent_grid_evaluations.into();
         if let Some(total) = allocation["evaluations"].as_u64() {
             allocation["gridRefinementEvaluations"] = total
@@ -262,6 +264,7 @@ pub(super) fn evaluate<'a>(
         retained_pool_state_hash,
         stopped_at_bound: allocation.attained.is_some(),
         single_route_evaluations: allocation.single_route_evaluations,
+        unattempted_single_routes: paths.len().saturating_sub(allocation.single_route_evaluations),
         independent_grid_evaluations: allocation.independent_grid_evaluations,
         off_grid_evaluations: allocation.off_grid_evaluations,
         off_grid_pending: allocation.off_grid_pending,

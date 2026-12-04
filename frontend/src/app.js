@@ -283,6 +283,9 @@ function renderQuote(q) {
       ? `（${counts.map(([label, count]) => `${label} ${count}`).join('，')}）`
       : '';
     details.push(['分配评估次数', `${allocation.evaluations} / ${allocation.maxEvaluations}${breakdown}`]);
+    if (Number.isSafeInteger(allocation.unattemptedSingleRoutes) && allocation.unattemptedSingleRoutes > 0) {
+      details.push(['未尝试的单路线', allocation.unattemptedSingleRoutes]);
+    }
   }
   if (!q.estimateOnly) details.push(['Quote ID',q.quoteId],['计划哈希',q.planHash],['最小到账',q.minBuyAmount],['验证',q.verification?.level],...quoteFundingRows(q));
   $('resultHeading').textContent=q.estimateOnly?'兑换量估算':'交易报价';
