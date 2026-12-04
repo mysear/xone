@@ -92,8 +92,10 @@ impl FactBatch {
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
-        let pair_decoder = self.decoder_version.strip_suffix("+pair-liquidity/1");
-        let decoder = pair_decoder.unwrap_or(&self.decoder_version);
+        let cl_decoder = self.decoder_version.strip_suffix("+cl-liquidity/1");
+        let decoder = cl_decoder.unwrap_or(&self.decoder_version);
+        let pair_decoder = decoder.strip_suffix("+pair-liquidity/1");
+        let decoder = pair_decoder.unwrap_or(decoder);
         let liquidity_decoder = decoder.strip_suffix("+trident-shares/2");
         let base = liquidity_decoder.or_else(|| decoder.strip_suffix("+trident-shares/1"));
         let trident = base.is_some();
@@ -226,10 +228,14 @@ impl FactBatch {
                     "{}/{}/{}/{}",
                     b.block.chain_key, b.block.hash, event.tx_index, event.log_index
                 );
-                let pair_event = pair_decoder.is_some() && event.amount_unit == "token-atom";
-                let trident_event = liquidity_decoder.is_some() && event.amount_unit == "bentobox-share";
-                if event.concentrated.is_some()
-                    || (!pair_event && !trident_event)
+                let token_atoms = event.amount_unit == "token-atom";
+                let cl_event = cl_decoder.is_some() && token_atoms && event.concentrated.is_some();
+                let pair_event =
+                    pair_decoder.is_some() && token_atoms && event.concentrated.is_none();
+                let trident_event = liquidity_decoder.is_some()
+                    && event.amount_unit == "bentobox-share"
+                    && event.concentrated.is_none();
+                if (!pair_event && !trident_event && !cl_event)
                     || event.event_id != id
                     || !seen.insert(&event.event_id)
                     || !indices.insert(event.log_index)
@@ -256,30 +262,57 @@ impl FactBatch {
                         && pool.protocol == crate::v2_swap::PROFILE
                         && pool.v2.as_ref().is_some_and(|state| state.swap.is_some()))
                     || (sushi && sushi_scope(pool));
+                let cl = ((uniswap_v3 || op_stack || slipstream || sushi)
+                    && uniswap_v3_scope(pool))
+                    || (pancake_v3 && pancake_v3_scope(pool))
+                    || (slipstream && slipstream_scope(pool));
                 let supported = (pair_event && pair)
-                    || (trident_event && pool.protocol == crate::trident::PROFILE
+                    || (cl_event && cl)
+                    || (trident_event
+                        && pool.protocol == crate::trident::PROFILE
                         && pool.trident_constant_product.is_some());
-                if !supported || pool.chain_key != b.block.chain_key
+                if !supported
+                    || pool.chain_key != b.block.chain_key
                     || pool.token0 != event.token0
                     || pool.token1 != event.token1
                 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                match event.kind.as_str() {
-                    "MINT" if pair_event && event.recipient.is_empty() => {
-                        crate::protocols::validate_address(&event.sender)?;
+                if let Some(change) = &event.concentrated {
+                    let sender_valid = match event.kind.as_str() {
+                        "MINT" => crate::protocols::validate_address(&event.sender).is_ok(),
+                        "BURN" => event.sender.is_empty(),
+                        _ => false,
+                    };
+                    if !sender_valid
+                        || !event.recipient.is_empty()
+                        || crate::protocols::validate_address(&change.owner).is_err()
+                        || change.tick_lower < crate::v3::MIN_TICK
+                        || change.tick_upper > crate::v3::MAX_TICK
+                        || change.tick_lower >= change.tick_upper
+                        || change.liquidity.0.bits() > 128
+                    {
+                        return Err(err("FACT_CL_LIQUIDITY"));
                     }
-                    "MINT" if pair_event => return Err(err("FACT_LIQUIDITY_PARTY")),
-                    "MINT" | "BURN" => {
-                        crate::protocols::validate_address(&event.sender)?;
-                        crate::protocols::validate_address(&event.recipient)?;
-                    }
-                    "SYNC" if event.sender.is_empty() && event.recipient.is_empty() => {
-                        if !op_pair && (event.amount0.0.bits() > 112 || event.amount1.0.bits() > 112) {
-                            return Err(err("FACT_LIQUIDITY_AMOUNT"));
+                } else {
+                    match event.kind.as_str() {
+                        "MINT" if pair_event && event.recipient.is_empty() => {
+                            crate::protocols::validate_address(&event.sender)?;
                         }
+                        "MINT" if pair_event => return Err(err("FACT_LIQUIDITY_PARTY")),
+                        "MINT" | "BURN" => {
+                            crate::protocols::validate_address(&event.sender)?;
+                            crate::protocols::validate_address(&event.recipient)?;
+                        }
+                        "SYNC" if event.sender.is_empty() && event.recipient.is_empty() => {
+                            if !op_pair
+                                && (event.amount0.0.bits() > 112 || event.amount1.0.bits() > 112)
+                            {
+                                return Err(err("FACT_LIQUIDITY_AMOUNT"));
+                            }
+                        }
+                        _ => return Err(err("FACT_LIQUIDITY_KIND")),
                     }
-                    _ => return Err(err("FACT_LIQUIDITY_KIND")),
                 }
                 event.amount0.to_be_bytes()?;
                 event.amount1.to_be_bytes()?;
@@ -487,14 +520,18 @@ impl FactBatch {
 impl LiquidityFact {
     fn to_proto(&self) -> Result<wire::LiquidityFact> {
         Ok(wire::LiquidityFact {
-            concentrated: self.concentrated.as_ref().map(|change| {
-                Ok::<_, crate::Error>(wire::ConcentratedLiquidityChange {
-                    owner: change.owner.clone(),
-                    tick_lower: change.tick_lower,
-                    tick_upper: change.tick_upper,
-                    liquidity: Some(to_amount(&change.liquidity)?),
+            concentrated: self
+                .concentrated
+                .as_ref()
+                .map(|change| {
+                    Ok::<_, crate::Error>(wire::ConcentratedLiquidityChange {
+                        owner: change.owner.clone(),
+                        tick_lower: change.tick_lower,
+                        tick_upper: change.tick_upper,
+                        liquidity: Some(to_amount(&change.liquidity)?),
+                    })
                 })
-            }).transpose()?,
+                .transpose()?,
             event_id: self.event_id.clone(),
             tx_hash: hex::decode(self.tx_hash.trim_start_matches("0x"))
                 .map_err(|_| err("FACT_TX_WIDTH"))?,
@@ -517,14 +554,17 @@ impl LiquidityFact {
             return Err(err("FACT_TX_WIDTH"));
         }
         Ok(Self {
-            concentrated: value.concentrated.map(|change| {
-                Ok::<_, crate::Error>(ConcentratedLiquidityChange {
-                    owner: change.owner,
-                    tick_lower: change.tick_lower,
-                    tick_upper: change.tick_upper,
-                    liquidity: from_amount(change.liquidity)?,
+            concentrated: value
+                .concentrated
+                .map(|change| {
+                    Ok::<_, crate::Error>(ConcentratedLiquidityChange {
+                        owner: change.owner,
+                        tick_lower: change.tick_lower,
+                        tick_upper: change.tick_upper,
+                        liquidity: from_amount(change.liquidity)?,
+                    })
                 })
-            }).transpose()?,
+                .transpose()?,
             event_id: value.event_id,
             tx_hash: format!("0x{}", hex::encode(value.tx_hash)),
             tx_index: value.tx_index,

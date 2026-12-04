@@ -168,9 +168,8 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		}
 		factDecoder := ""
 		if unit.NormalizedFacts != nil {
-			factDecoder, _ = domain.SplitTridentSwapDecoder(strings.TrimSuffix(
-				unit.NormalizedFacts.DecoderVersion, domain.PairLiquidityDecoderSuffix,
-			))
+			decoder := strings.TrimSuffix(unit.NormalizedFacts.DecoderVersion, domain.CLLiquidityDecoderSuffix)
+			factDecoder, _ = domain.SplitTridentSwapDecoder(strings.TrimSuffix(decoder, domain.PairLiquidityDecoderSuffix))
 		}
 		if version == RawStagedDecoderVersion && unit.NormalizedFacts != nil {
 			switch factDecoder {

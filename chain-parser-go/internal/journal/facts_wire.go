@@ -171,7 +171,8 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	decoder, pairLiquidity := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.PairLiquidityDecoderSuffix)
+	decoder, clLiquidity := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.CLLiquidityDecoderSuffix)
+	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
 	version, trident := domain.SplitTridentSwapDecoder(decoder)
 	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
 		version == domain.AvalancheLFJLegacyHistoryDecoder {
@@ -212,9 +213,6 @@ func (u Unit) ValidateFacts() error {
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Liquidity {
-			if f.Concentrated != nil {
-				return errors.New("FACT_POOL_SCOPE")
-			}
 			p, ok := pools[f.PoolID]
 			opPair := (opStack || slipstream) && domain.NativeOPStackV2FactPool(p)
 			pair := p.Protocol == "uniswap-v2" || opPair ||
@@ -222,7 +220,11 @@ func (u Unit) ValidateFacts() error {
 				(nativeEthereum && domain.NativeEthereumV2FactPool(p)) ||
 				((uniswapV3 || opStack || slipstream || sushi) && p.Protocol == domain.V2CompleteProtocol && p.V2 != nil && p.V2.Swap != nil) ||
 				(sushi && domain.NativeArbitrumSushiFactPool(p))
-			valid := pairLiquidity && f.AmountUnit == domain.TokenAtomAmountUnit && pair ||
+			cl := ((uniswapV3 || opStack || slipstream || sushi) && domain.NativeUniswapV3FactPool(p)) ||
+				(pancakeV3 && domain.NativeBNBV3FactPool(p)) ||
+				(slipstream && domain.NativeSlipstreamFactPool(p))
+			valid := pairLiquidity && f.AmountUnit == domain.TokenAtomAmountUnit && f.Concentrated == nil && pair ||
+				clLiquidity && f.AmountUnit == domain.TokenAtomAmountUnit && f.Concentrated != nil && cl ||
 				trident && f.AmountUnit == domain.BentoBoxShareAmountUnit &&
 					p.Protocol == domain.TridentProtocol && p.TridentConstantProduct != nil
 			if !ok || !valid ||

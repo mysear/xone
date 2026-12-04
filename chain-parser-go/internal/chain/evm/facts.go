@@ -54,7 +54,7 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
-	return withPairLiquidityDecoder(chain,
+	return withLiquidityDecoders(chain,
 		withTridentDecoder(chain, baseSwapDecoderVersion(chain), domain.TridentLiquidityDecoderSuffix))
 }
 
@@ -113,20 +113,23 @@ func baseSwapDecoderVersion(chain config.Chain) string {
 
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
-	version := withPairLiquidityDecoder(chain, historySwapDecoderBase(chain))
-	for _, pool := range chain.Pools {
-		if clLiquidityPool(chain.Key, pool, version) {
-			return version + domain.CLLiquidityHistorySuffix
-		}
-	}
-	return version
+	return withLiquidityDecoders(chain, historySwapDecoderBase(chain))
 }
 
-func withPairLiquidityDecoder(chain config.Chain, version string) string {
+func withLiquidityDecoders(chain config.Chain, version string) string {
+	var pair, cl bool
 	for _, pool := range chain.Pools {
-		if pairLiquidityPool(chain.Key, pool, version) {
-			return version + domain.PairLiquidityDecoderSuffix
+		pair = pair || pairLiquidityPool(chain.Key, pool, version)
+		cl = cl || clLiquidityPool(chain.Key, pool, version)
+		if pair && cl {
+			break
 		}
+	}
+	if pair {
+		version += domain.PairLiquidityDecoderSuffix
+	}
+	if cl {
+		version += domain.CLLiquidityDecoderSuffix
 	}
 	return version
 }
@@ -214,7 +217,7 @@ func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 }
 
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
-	version = strings.TrimSuffix(version, domain.CLLiquidityHistorySuffix)
+	version = strings.TrimSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version = strings.TrimSuffix(version, domain.PairLiquidityDecoderSuffix)
 	version, trident := domain.SplitTridentSwapDecoder(version)
 	if pool.Protocol == domain.TridentProtocol {
@@ -329,12 +332,13 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 			}
 		}
 	}
-	pairLiquidity := false
+	var pairLiquidity, clLiquidity bool
 	for _, block := range blocks {
 		for _, event := range block.Liquidity {
 			switch event.AmountUnit {
 			case domain.TokenAtomAmountUnit:
-				pairLiquidity = true
+				pairLiquidity = pairLiquidity || event.Concentrated == nil
+				clLiquidity = clLiquidity || event.Concentrated != nil
 			case domain.BentoBoxShareAmountUnit:
 				if trident {
 					version = base + domain.TridentLiquidityDecoderSuffix
@@ -344,6 +348,9 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	}
 	if pairLiquidity {
 		version += domain.PairLiquidityDecoderSuffix
+	}
+	if clLiquidity {
+		version += domain.CLLiquidityDecoderSuffix
 	}
 	return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 }
@@ -355,7 +362,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
-	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityHistorySuffix)
+	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
 	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version)
 	if err == nil {

@@ -110,7 +110,7 @@ type SwapFact struct {
 const BentoBoxShareAmountUnit = "bentobox-share"
 const TokenAtomAmountUnit = "token-atom"
 const PairLiquidityDecoderSuffix = "+pair-liquidity/1"
-const CLLiquidityHistorySuffix = "+cl-liquidity/1"
+const CLLiquidityDecoderSuffix = "+cl-liquidity/1"
 const TridentShareDecoderSuffix = "+trident-shares/1"
 const TridentLiquidityDecoderSuffix = "+trident-shares/2"
 
@@ -168,7 +168,7 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoder, clLiquidity := strings.CutSuffix(f.DecoderVersion, CLLiquidityHistorySuffix)
+	decoder, clLiquidity := strings.CutSuffix(f.DecoderVersion, CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)
 	nativeBNB := (version == NativeBNBV2SwapDecoder || version == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"

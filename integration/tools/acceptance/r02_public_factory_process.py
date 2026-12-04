@@ -1255,7 +1255,7 @@ def run_slipstream_proof_window(out, parser_binary, router_binary, proof_rpc, pr
                 require(delta['reference'] == ref, 'SLIPSTREAM_PROOF_WINDOW_JOURNAL_SNAPSHOT')
                 if height == 65037273:
                     batch = delta['normalized_facts']
-                    require(batch['decoder_version'].removesuffix('+pair-liquidity/1') == 'base-slipstream-swaps/1' and any(
+                    require(batch['decoder_version'].removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1') == 'base-slipstream-swaps/1' and any(
                         b['block'] == ref['block'] and any(
                             s['pool_id'] == pool['id'] and s['tx_hash'] == '0xf33bf9c3caca3af44d058b873a4d08b96b3f7106d684a065cf0a2ddcdd95699b'
                             and s['tx_index'] == 20 and s['log_index'] == 120 and s['amount1_in'] == '223755488'
@@ -1962,7 +1962,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 record, = response['body']
                 batch = record.get('normalized_facts') or {}
                 require(record['reference'] == current
-                        and batch.get('decoder_version', '').removesuffix('+pair-liquidity/1') == 'base-slipstream-swaps/1'
+                        and batch.get('decoder_version', '').removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1') == 'base-slipstream-swaps/1'
                         and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
                         and any(p['pool_id'] == case.new_pool and p['protocol'] == 'aerodrome-slipstream-context'
                                 for p in record['pools']), 'SLIPSTREAM_SUCCESSOR_FACT_SCOPE')
