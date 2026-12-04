@@ -1801,6 +1801,7 @@ fn search_candidates_inner(
                                     "ORCA_VAULT_OVERFLOW",
                                     "ORCA_INSUFFICIENT_VAULT",
                                     "TOKEN2022_WITHHELD_OVERFLOW",
+                                    "TOKEN2022_VAULT_TOTAL_OVERFLOW",
                                     "ORCA_STEP_BUDGET",
                                     "ORCA_ADAPTIVE_SWAP_STEP_BUDGET",
                                     "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED",

@@ -24,11 +24,12 @@ impl OrcaToken2022Asset {
         let mint = decode(&self.mint_data)?;
         TransferFee::from_mint(&mint, epoch)?;
         let vault = decode(&self.vault_data)?;
-        TransferFeeAccount::unpack(&vault)?;
+        let withholding = TransferFeeAccount::unpack(&vault)?;
         if u32::from(mint[44]) != decimals
             || u32::from_le_bytes(mint[..4].try_into().unwrap()) > 1
             || u32::from_le_bytes(mint[46..50].try_into().unwrap()) > 1
             || u64::from_le_bytes(vault[64..72].try_into().unwrap()) != balance
+            || balance.checked_add(withholding.withheld).is_none()
             || vault[72..76] != [0; 4]
             || vault[108] != 1
             || vault[109..113] != [0; 4]
@@ -42,6 +43,10 @@ impl OrcaToken2022Asset {
     pub fn update_vault(&mut self, balance: u64, withheld_increment: u64) -> Result<()> {
         let mut vault = decode(&self.vault_data)?;
         TransferFeeAccount::increment_withheld(&mut vault, withheld_increment)?;
+        let withheld = TransferFeeAccount::unpack(&vault)?.withheld;
+        if balance.checked_add(withheld).is_none() {
+            return Err(err("TOKEN2022_VAULT_TOTAL_OVERFLOW"));
+        }
         vault[64..72].copy_from_slice(&balance.to_le_bytes());
         self.vault_data = hex::encode(vault);
         Ok(())
