@@ -10,7 +10,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V51";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V52";
 const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -523,8 +523,12 @@ fn replay_exact_out(
         return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None);
     }
     let mut curve = SharedCurveRepricing::default();
-    for _ in 0..=MAX_SHARED_CURVE_REPRICINGS {
-        xone_protocol_math::work_budget::check_traversal_budget()?;
+    let mut feasible = None;
+    for pass in 0..=MAX_SHARED_CURVE_REPRICINGS {
+        if let Err(error) = xone_protocol_math::work_budget::check_traversal_budget() {
+            return feasible.map_or(Err(error), Ok);
+        }
+        curve.tightening = None;
         let result = replay_exact_out_attempt(
             Cow::Borrowed(&pools),
             chain,
@@ -534,18 +538,36 @@ fn replay_exact_out(
             funds,
             Some(&mut curve),
         );
-        let Some((index, minimum)) = curve.shortfall.take() else {
-            return result;
-        };
-        curve.minimum.insert(index, minimum);
+        if let Some((best, state)) = feasible {
+            // Tightening is optional. A lower proposal that cannot settle
+            // leaves the previously verified allocation available.
+            return match result {
+                Ok((quote, next)) if compare_input_rates(&quote, &best).is_lt() => Ok((quote, next)),
+                _ => Ok((best, state)),
+            };
+        }
+        if let Some((index, needed)) = curve.shortfall.take() {
+            curve.targets.insert(index, needed);
+            continue;
+        }
+        let result = result?;
+        if pass < MAX_SHARED_CURVE_REPRICINGS {
+            if let Some((index, needed)) = curve.tightening.take() {
+                curve.targets.insert(index, needed);
+                feasible = Some(result);
+                continue;
+            }
+        }
+        return Ok(result);
     }
     Err(err(SHARED_CURVE_REPRICING_LIMIT))
 }
 
 #[derive(Default)]
 struct SharedCurveRepricing {
-    minimum: BTreeMap<usize, Amount>,
+    targets: BTreeMap<usize, Amount>,
     shortfall: Option<(usize, Amount)>,
+    tightening: Option<(usize, Amount)>,
 }
 
 fn replay_exact_out_attempt(
@@ -883,10 +905,8 @@ fn replay_exact_out_attempt(
                 first_quote = Some(quote);
             }
         }
-        if let Some(minimum) = curve.as_ref().and_then(|repair| repair.minimum.get(&i)) {
-            if minimum > &amounts[i] {
-                amounts[i] = minimum.clone();
-            }
+        if let Some(target) = curve.as_ref().and_then(|repair| repair.targets.get(&i)) {
+            amounts[i] = target.clone();
         }
         if solana && amounts[i].0.bits() > 64 {
             return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
@@ -949,6 +969,11 @@ fn replay_exact_out_attempt(
                     repair.shortfall = Some((i, q.amount_in.clone()));
                 }
                 return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
+            }
+            if q.amount_in < amounts[i] {
+                if let Some(repair) = curve.as_mut() {
+                    repair.tightening.get_or_insert_with(|| (i, q.amount_in.clone()));
+                }
             }
             let remaining = delivered - &q.amount_in.0;
             if !remaining.is_zero() {
