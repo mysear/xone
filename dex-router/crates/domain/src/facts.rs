@@ -82,11 +82,12 @@ impl FactBatch {
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
-        let liquidity_decoder = self.decoder_version.strip_suffix("+trident-shares/2");
-        let base =
-            liquidity_decoder.or_else(|| self.decoder_version.strip_suffix("+trident-shares/1"));
+        let pair_decoder = self.decoder_version.strip_suffix("+pair-liquidity/1");
+        let decoder = pair_decoder.unwrap_or(&self.decoder_version);
+        let liquidity_decoder = decoder.strip_suffix("+trident-shares/2");
+        let base = liquidity_decoder.or_else(|| decoder.strip_suffix("+trident-shares/1"));
         let trident = base.is_some();
-        let version = base.unwrap_or(&self.decoder_version);
+        let version = base.unwrap_or(decoder);
         if trident
             && !pools.iter().any(|pool| {
                 pool.protocol == crate::trident::PROFILE && pool.trident_constant_product.is_some()
@@ -213,8 +214,9 @@ impl FactBatch {
                     "{}/{}/{}/{}",
                     b.block.chain_key, b.block.hash, event.tx_index, event.log_index
                 );
-                if liquidity_decoder.is_none()
-                    || event.amount_unit != "bentobox-share"
+                let pair_event = pair_decoder.is_some() && event.amount_unit == "token-atom";
+                let trident_event = liquidity_decoder.is_some() && event.amount_unit == "bentobox-share";
+                if (!pair_event && !trident_event)
                     || event.event_id != id
                     || !seen.insert(&event.event_id)
                     || !indices.insert(event.log_index)
@@ -232,21 +234,35 @@ impl FactBatch {
                     .iter()
                     .find(|pool| pool.pool_id == event.pool_id)
                     .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
-                if pool.protocol != crate::trident::PROFILE
-                    || pool.trident_constant_product.is_none()
-                    || pool.chain_key != b.block.chain_key
+                let op_pair = (op_stack || slipstream) && op_stack_v2_scope(pool);
+                let pair = pool.protocol == "uniswap-v2"
+                    || op_pair
+                    || ((native_bnb || pancake_v3) && pancake_scope(pool))
+                    || (native_ethereum && ethereum_scope(pool))
+                    || ((uniswap_v3 || op_stack || slipstream || sushi)
+                        && pool.protocol == crate::v2_swap::PROFILE
+                        && pool.v2.as_ref().is_some_and(|state| state.swap.is_some()))
+                    || (sushi && sushi_scope(pool));
+                let supported = (pair_event && pair)
+                    || (trident_event && pool.protocol == crate::trident::PROFILE
+                        && pool.trident_constant_product.is_some());
+                if !supported || pool.chain_key != b.block.chain_key
                     || pool.token0 != event.token0
                     || pool.token1 != event.token1
                 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
                 match event.kind.as_str() {
+                    "MINT" if pair_event && event.recipient.is_empty() => {
+                        crate::protocols::validate_address(&event.sender)?;
+                    }
+                    "MINT" if pair_event => return Err(err("FACT_LIQUIDITY_PARTY")),
                     "MINT" | "BURN" => {
                         crate::protocols::validate_address(&event.sender)?;
                         crate::protocols::validate_address(&event.recipient)?;
                     }
                     "SYNC" if event.sender.is_empty() && event.recipient.is_empty() => {
-                        if event.amount0.0.bits() > 112 || event.amount1.0.bits() > 112 {
+                        if !op_pair && (event.amount0.0.bits() > 112 || event.amount1.0.bits() > 112) {
                             return Err(err("FACT_LIQUIDITY_AMOUNT"));
                         }
                     }

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 	"xone/chain-parser-go/internal/chain/evm"
@@ -167,7 +168,9 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		}
 		factDecoder := ""
 		if unit.NormalizedFacts != nil {
-			factDecoder, _ = domain.SplitTridentSwapDecoder(unit.NormalizedFacts.DecoderVersion)
+			factDecoder, _ = domain.SplitTridentSwapDecoder(strings.TrimSuffix(
+				unit.NormalizedFacts.DecoderVersion, domain.PairLiquidityDecoderSuffix,
+			))
 		}
 		if version == RawStagedDecoderVersion && unit.NormalizedFacts != nil {
 			switch factDecoder {

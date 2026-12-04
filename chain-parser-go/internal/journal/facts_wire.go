@@ -148,9 +148,9 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	version, trident := domain.SplitTridentSwapDecoder(u.NormalizedFacts.DecoderVersion)
-	if strings.HasSuffix(version, domain.PairLiquidityHistorySuffix) ||
-		version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
+	decoder, pairLiquidity := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.PairLiquidityDecoderSuffix)
+	version, trident := domain.SplitTridentSwapDecoder(decoder)
+	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
 		version == domain.AvalancheLFJLegacyHistoryDecoder {
 		return errors.New("FACT_POOL_SCOPE")
 	}
@@ -190,9 +190,21 @@ func (u Unit) ValidateFacts() error {
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Liquidity {
 			p, ok := pools[f.PoolID]
-			if !ok || p.Protocol != domain.TridentProtocol || p.TridentConstantProduct == nil ||
+			opPair := (opStack || slipstream) && domain.NativeOPStackV2FactPool(p)
+			pair := p.Protocol == "uniswap-v2" || opPair ||
+				((nativeBNB || pancakeV3) && p.Protocol == "pancake-v2" && p.V2 != nil) ||
+				(nativeEthereum && domain.NativeEthereumV2FactPool(p)) ||
+				((uniswapV3 || opStack || slipstream || sushi) && p.Protocol == domain.V2CompleteProtocol && p.V2 != nil && p.V2.Swap != nil) ||
+				(sushi && domain.NativeArbitrumSushiFactPool(p))
+			valid := pairLiquidity && f.AmountUnit == domain.TokenAtomAmountUnit && pair ||
+				trident && f.AmountUnit == domain.BentoBoxShareAmountUnit &&
+					p.Protocol == domain.TridentProtocol && p.TridentConstantProduct != nil
+			if !ok || !valid ||
 				p.ChainKey != b.Block.ChainKey || p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")
+			}
+			if f.Kind == "SYNC" && !opPair && (f.Amount0.Big().BitLen() > 112 || f.Amount1.Big().BitLen() > 112) {
+				return errors.New("FACT_LIQUIDITY_AMOUNT")
 			}
 		}
 		for _, f := range b.Swaps {
