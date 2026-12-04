@@ -9,6 +9,7 @@ interface TridentWalletToken {
 }
 
 interface TridentBento {
+    function balanceOf(address token, address account) external view returns (uint256);
     function toShare(address token, uint256 amount, bool roundUp) external view returns (uint256);
     function toAmount(address token, uint256 shares, bool roundUp) external view returns (uint256);
     function deposit(address token, address from, address to, uint256 amount, uint256 shares)
@@ -76,21 +77,28 @@ contract TridentShareSwap {
         address[] memory tokens = validatePath(path, sell, buy, recipient);
         uint256 shares = bento.toShare(buy, target, true);
         for (uint256 i = path.length; i != 0; --i) {
-            shares = requiredShares(path[i - 1].pool, tokens[i - 1] < tokens[i], shares);
+            shares = requiredShares(path[i - 1].pool, tokens[i - 1], tokens[i - 1] < tokens[i], shares);
         }
         spent = bento.toAmount(sell, shares, true);
         if (spent == 0 || spent > maximum) revert AmountMismatch();
         received = settle(path, tokens, spent, target, recipient);
     }
 
-    function requiredShares(address poolAddress, bool zeroForOne, uint256 target) private view returns (uint256) {
+    function requiredShares(address poolAddress, address tokenIn, bool zeroForOne, uint256 target)
+        private view returns (uint256)
+    {
         TridentConstantProductPool pool = TridentConstantProductPool(poolAddress);
         (uint112 reserve0, uint112 reserve1,) = pool.getReserves();
         (uint256 reserveIn, uint256 reserveOut) = zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
         uint256 fee = pool.swapFee();
         if (reserveIn == 0 || target == 0 || target >= reserveOut || fee >= 10_000) revert AmountMismatch();
-        uint256 input = reserveIn * target * 10_000 / ((reserveOut - target) * (10_000 - fee)) + 1;
-        if (input > type(uint112).max - reserveIn) revert AmountMismatch();
+        uint256 balance = bento.balanceOf(tokenIn, poolAddress);
+        if (balance < reserveIn || balance >= type(uint112).max) revert AmountMismatch();
+        uint256 denominator = (reserveOut - target) * (10_000 - fee);
+        uint256 required = (reserveIn * target * 10_000 + denominator - 1) / denominator;
+        uint256 prefunded = balance - reserveIn;
+        uint256 input = required > prefunded ? required - prefunded : 1;
+        if (input > type(uint112).max - balance) revert AmountMismatch();
         return input;
     }
 

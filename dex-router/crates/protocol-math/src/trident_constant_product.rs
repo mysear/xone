@@ -93,7 +93,7 @@ pub fn required_hop_input(
         Settlement::Wallet | Settlement::Withdraw => vaults[1 - from].to_shares(target, true)?,
         Settlement::Deposit | Settlement::ShareTransfer => target,
     };
-    let shares = state.required_shares(target_shares, zero_for_one)?;
+    let shares = state.required_prefund(target_shares, zero_for_one)?;
     let input = match settlement {
         Settlement::Wallet | Settlement::Deposit => vaults[from].to_amount(shares, true)?,
         Settlement::Withdraw | Settlement::ShareTransfer => shares,
@@ -280,7 +280,7 @@ impl State {
         })
     }
 
-    /// Derives input with native share rounding and settles the actual wallet output.
+    /// Derives the smallest positive funded input and settles the actual wallet output.
     pub fn quote_asset_exact_out(
         &self,
         vaults: [BentoToken; 2],
@@ -290,7 +290,7 @@ impl State {
     ) -> Result<AssetSwap> {
         let from = usize::from(!zero_for_one);
         let target_shares = vaults[1 - from].to_shares(target, true)?;
-        let shares = self.required_shares(target_shares, zero_for_one)?;
+        let shares = self.required_prefund(target_shares, zero_for_one)?;
         let input = vaults[from].to_amount(shares, true)?;
         let swap = self.quote_asset_exact_in(vaults, input, zero_for_one, timestamp)?;
         if swap.output < target {
@@ -384,6 +384,24 @@ impl State {
     }
 
     fn required_shares(&self, target: u128, zero_for_one: bool) -> Result<u128> {
+        let (numerator, denominator) = self.input_fraction(target, zero_for_one)?;
+        u128::try_from(numerator / denominator + BigUint::one())
+            .map_err(|_| err("TRIDENT_RESERVE_WIDTH"))
+    }
+
+    fn required_prefund(&self, target: u128, zero_for_one: bool) -> Result<u128> {
+        let (numerator, denominator) = self.input_fraction(target, zero_for_one)?;
+        let from = usize::from(!zero_for_one);
+        let prefunded = self.balances[from]
+            .checked_sub(self.reserves[from])
+            .ok_or_else(|| err("TRIDENT_BENTO_BALANCE"))?;
+        // The pool includes preexisting excess shares in received input.
+        let required = u128::try_from((numerator + &denominator - BigUint::one()) / denominator)
+            .map_err(|_| err("TRIDENT_RESERVE_WIDTH"))?;
+        Ok(required.saturating_sub(prefunded).max(1))
+    }
+
+    fn input_fraction(&self, target: u128, zero_for_one: bool) -> Result<(BigUint, BigUint)> {
         self.check()?;
         let from = usize::from(!zero_for_one);
         let to = 1 - from;
@@ -392,7 +410,6 @@ impl State {
         }
         let numerator = BigUint::from(self.reserves[from]) * target * FEE_DENOMINATOR;
         let denominator = BigUint::from(self.reserves[to] - target) * (FEE_DENOMINATOR - self.fee);
-        u128::try_from(numerator / denominator + BigUint::one())
-            .map_err(|_| err("TRIDENT_RESERVE_WIDTH"))
+        Ok((numerator, denominator))
     }
 }
