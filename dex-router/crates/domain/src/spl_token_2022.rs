@@ -223,8 +223,24 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                 })
             })
             .map(|(slot, clock, decimals)| (slot, clock, None, [None, None], decimals));
+        let pump = if let Some(state) = &pool.pump {
+            let decimals = if crate::pump_amm::supports_profile(&pool.protocol) {
+                [Some(u32::from(state.data(&pool.token0, 82)?[44])), Some(9)]
+            } else {
+                [Some(6), None]
+            };
+            Some((
+                state.slot,
+                (state.timestamp, None, &state.token_program_code_sha256),
+                None,
+                [None, None],
+                decimals,
+            ))
+        } else {
+            None
+        };
         for (slot, context, identity, assets, decimals) in
-            [meteora, orca, raydium].into_iter().flatten()
+            [meteora, orca, raydium, pump].into_iter().flatten()
         {
             let bank = (&pool.chain_key, slot);
             let (timestamp, epoch, token_code) = bank_contexts.entry(bank).or_insert(context);
@@ -250,6 +266,9 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                 .zip(assets)
                 .zip(decimals)
             {
+                if mint == crate::pump::NATIVE_SOL {
+                    continue;
+                }
                 if mints
                     .insert((bank, mint), data)
                     .is_some_and(|old| old != data)
