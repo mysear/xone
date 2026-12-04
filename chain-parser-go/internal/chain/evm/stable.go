@@ -16,14 +16,19 @@ import (
 
 func (a *Adapter) stableCall(ctx context.Context, to, data string, anchor map[string]any, words int) ([]byte, error) {
 	var result string
-	if e := a.Client.Call(ctx, "eth_call", []any{map[string]string{"to": to, "data": data}, anchor}, &result); e != nil {
-		return nil, e
+	var decoded []byte
+	_, err := rpc.CallValidated(ctx, a.Client, "eth_call", []any{map[string]string{"to": to, "data": data}, anchor}, &result, func(candidate *string) error {
+		b, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
+		if err != nil || len(b)%32 != 0 || words >= 0 && len(b)/32 != words {
+			return errors.New("STABLE_ABI_SIZE")
+		}
+		decoded = b
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	b, e := hex.DecodeString(strings.TrimPrefix(result, "0x"))
-	if e != nil || len(b)%32 != 0 || words >= 0 && len(b) != words*32 {
-		return nil, errors.New("STABLE_ABI_SIZE")
-	}
-	return b, nil
+	return decoded, nil
 }
 func (a *Adapter) verifyCode(ctx context.Context, address, expected string, anchor map[string]any) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
