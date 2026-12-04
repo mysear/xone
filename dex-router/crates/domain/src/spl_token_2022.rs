@@ -275,6 +275,18 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                 {
                     return Err(err("SOLANA_TOKEN2022_SHARED_MINT_STATE"));
                 }
+                let decimals = match (decimals, data) {
+                    (None, Some(mint_data)) => {
+                        // SPL Mint stores decimals at byte 44 before the extensions.
+                        let offset = 2 * 44;
+                        let raw = mint_data
+                            .get(offset..offset + 2)
+                            .ok_or_else(|| err("SOLANA_TOKEN2022_MINT_DECIMALS"))?;
+                        Some(u32::from(u8::from_str_radix(raw, 16)
+                            .map_err(|_| err("SOLANA_TOKEN2022_MINT_DECIMALS"))?))
+                    }
+                    (declared, _) => declared,
+                };
                 if let Some(decimals) = decimals {
                     if mint_decimals
                         .insert((bank, mint), decimals)
