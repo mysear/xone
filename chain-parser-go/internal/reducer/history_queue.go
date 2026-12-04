@@ -1314,24 +1314,34 @@ func (q *HistoryQueue) currentFacts(ctx context.Context, n uint64, dataset, revi
 	if e := ctx.Err(); e != nil {
 		return view, e
 	}
-	q.store.mu.RLock()
-	defer q.store.mu.RUnlock()
-	d, e := q.load(true)
+	var raw []byte
+	var decoder string
+	e := func() error {
+		q.store.mu.RLock()
+		defer q.store.mu.RUnlock()
+		d, err := q.load(true)
+		if err != nil {
+			return err
+		}
+		if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
+			return ErrHistoryRevision
+		}
+		view.DatasetID, view.Revision = d.DatasetID, d.Revision
+		if dataset != "" && (dataset != d.DatasetID || revision != d.Revision) {
+			return ErrHistoryRevision
+		}
+		decoder = q.options.DecoderVersion
+		raw, err = q.copyHistoryFactsLocked(d.DatasetID, d.Revision, n)
+		return err
+	}()
 	if e != nil {
 		return view, e
 	}
-	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
-		return view, ErrHistoryRevision
-	}
-	view.DatasetID, view.Revision = d.DatasetID, d.Revision
-	if dataset != "" && (dataset != d.DatasetID || revision != d.Revision) {
-		return view, ErrHistoryRevision
-	}
-	facts, e := q.readFactsLocked(d.DatasetID, d.Revision, n)
+	facts, e := q.decodeHistoryFacts(ctx, raw, n)
 	if e != nil {
 		return view, e
 	}
-	if q.options.DecoderVersion != "" && facts.DecoderVersion != q.options.DecoderVersion {
+	if decoder != "" && facts.DecoderVersion != decoder {
 		return view, ErrHistoryDataset
 	}
 	view.Facts = facts
@@ -1346,16 +1356,33 @@ func (q *HistoryQueue) FactsAt(ctx context.Context, dataset, revision string, n 
 		return f, e
 	}
 	q.store.mu.RLock()
-	defer q.store.mu.RUnlock()
 	if _, e := q.load(true); e != nil {
+		q.store.mu.RUnlock()
 		return f, e
 	}
-	return q.readFactsLocked(dataset, revision, n)
+	raw, e := q.copyHistoryFactsLocked(dataset, revision, n)
+	q.store.mu.RUnlock()
+	if e != nil {
+		return f, e
+	}
+	return q.decodeHistoryFacts(ctx, raw, n)
 }
 
-func (q *HistoryQueue) readFactsLocked(dataset, revision string, height uint64) (domain.FactBatch, error) {
+func (q *HistoryQueue) copyHistoryFactsLocked(dataset, revision string, height uint64) ([]byte, error) {
+	raw, closer, err := q.store.db.Get(historyFactKey(dataset, revision, height))
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	return bytes.Clone(raw), nil
+}
+
+func (q *HistoryQueue) decodeHistoryFacts(ctx context.Context, raw []byte, height uint64) (domain.FactBatch, error) {
 	var facts domain.FactBatch
-	if err := q.readLocked(historyFactKey(dataset, revision, height), &facts); err != nil {
+	if err := ctx.Err(); err != nil {
+		return facts, err
+	}
+	if err := json.Unmarshal(raw, &facts); err != nil {
 		return domain.FactBatch{}, err
 	}
 	if len(facts.Blocks) != 1 || facts.Blocks[0].Block.Number != height ||
@@ -1363,6 +1390,9 @@ func (q *HistoryQueue) readFactsLocked(dataset, revision string, height uint64) 
 		return domain.FactBatch{}, errors.New("HISTORY_FACT_POSITION")
 	}
 	if err := facts.Validate("BLOCK_COMMIT", facts.Blocks[0].Block); err != nil {
+		return domain.FactBatch{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return domain.FactBatch{}, err
 	}
 	return facts, nil
