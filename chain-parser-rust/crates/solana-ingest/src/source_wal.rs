@@ -67,6 +67,8 @@ pub struct BaselineRead {
     pub snapshot_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalized_ancestor: Option<BlockRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_shard_slot: Option<u64>,
 }
 // Genesis, two bounded account reads, the discovery anchor, and two final anchors.
 const MAX_BASELINE_CALLS: usize = 4 + 2 * crate::rpc::MAX_ACCOUNT_SHARDS;
@@ -352,6 +354,7 @@ impl SourceWal {
         sequences: Vec<u64>,
         snapshot_sha256: String,
         finalized_ancestor: Option<BlockRef>,
+        min_shard_slot: Option<u64>,
     ) -> Result<()> {
         if self.poisoned {
             return Err(err("SOURCE_WAL_REOPEN_REQUIRED"));
@@ -362,6 +365,7 @@ impl SourceWal {
             sequences,
             snapshot_sha256,
             finalized_ancestor,
+            min_shard_slot,
         };
         if !read.valid_at(self.session, self.sequence) {
             return Err(err("SOURCE_WAL_BASELINE_READ_INVALID"));
@@ -670,11 +674,12 @@ impl Recorder {
         sequences: Vec<u64>,
         snapshot_sha256: String,
         finalized_ancestor: Option<BlockRef>,
+        min_shard_slot: Option<u64>,
     ) -> Result<()> {
         let permit = self.admit_write()?;
         let source = sha(url.as_bytes());
         self.write(permit, move |wal| {
-            wal.finish_baseline(source, sequences, snapshot_sha256, finalized_ancestor)
+            wal.finish_baseline(source, sequences, snapshot_sha256, finalized_ancestor, min_shard_slot)
         })
         .await
     }
@@ -752,22 +757,22 @@ mod admission_tests {
         let source = sha(b"rpc");
         wal.append("rpc", "getBlock", &json!([1]), b"one", 1)
             .unwrap();
-        wal.finish_baseline(source.clone(), vec![1], sha(b"first"), None)
+        wal.finish_baseline(source.clone(), vec![1], sha(b"first"), None, None)
             .unwrap();
-        wal.finish_baseline(source.clone(), vec![1], sha(b"first"), None)
+        wal.finish_baseline(source.clone(), vec![1], sha(b"first"), None, None)
             .unwrap();
         assert_eq!(wal.status()["baseline_reads"], 1);
         wal.append("rpc", "getBlock", &json!([2]), b"two", 2)
             .unwrap();
         std::fs::create_dir(path.join("SOURCE_HEAD.tmp")).unwrap();
         assert_eq!(
-            wal.finish_baseline(source.clone(), vec![2], sha(b"second"), None)
+            wal.finish_baseline(source.clone(), vec![2], sha(b"second"), None, None)
                 .unwrap_err()
                 .0,
             "SOURCE_WAL_WRITE"
         );
         assert_eq!(
-            wal.finish_baseline(source.clone(), vec![1], sha(b"first"), None)
+            wal.finish_baseline(source.clone(), vec![1], sha(b"first"), None, None)
                 .unwrap_err()
                 .0,
             "SOURCE_WAL_REOPEN_REQUIRED"
@@ -792,7 +797,7 @@ mod admission_tests {
         );
         assert_eq!(wal.status()["baseline_reads"], 2);
         assert_eq!(
-            wal.finish_baseline(source, vec![2], sha(b"third"), None)
+            wal.finish_baseline(source, vec![2], sha(b"third"), None, None)
                 .unwrap_err()
                 .0,
             "SOURCE_WAL_CAPACITY"

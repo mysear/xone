@@ -210,6 +210,8 @@ impl Rpc {
                 .map(|end| provider_deadline(end, remaining_providers));
             let mut reader = BaselineReader {
                 max_bytes: self.max_bytes,
+                min_shard_slot: None,
+                next_shard_floor: None,
                 input: BaselineInput::Network {
                     rpc: self,
                     url,
@@ -253,7 +255,13 @@ impl Rpc {
                     } = reader.input
                     {
                         recorder
-                            .finish_baseline(url, sequences, hash(&snapshot)?, ancestor.cloned())
+                            .finish_baseline(
+                                url,
+                                sequences,
+                                hash(&snapshot)?,
+                                ancestor.cloned(),
+                                reader.min_shard_slot,
+                            )
                             .await?;
                     }
                     return Ok(snapshot);
@@ -358,6 +366,8 @@ enum BaselineInput<'a> {
 }
 struct BaselineReader<'a> {
     max_bytes: usize,
+    min_shard_slot: Option<u64>,
+    next_shard_floor: Option<u64>,
     input: BaselineInput<'a>,
 }
 
@@ -394,6 +404,8 @@ pub async fn replay_baseline(
     }
     let mut reader = BaselineReader {
         max_bytes: limits.max_response_bytes,
+        min_shard_slot: read.min_shard_slot,
+        next_shard_floor: None,
         input: BaselineInput::Archive {
             wal: &wal,
             read: &read,
@@ -432,6 +444,7 @@ impl BaselineReader<'_> {
                 break;
             };
             sequences.clear();
+            self.min_shard_slot = self.next_shard_floor.take().or(self.min_shard_slot);
             result = self.baseline_at(ch).await;
         }
         result
@@ -599,6 +612,10 @@ impl BaselineReader<'_> {
             .cloned()
             .collect::<Vec<_>>();
         // 32 account requests plus genesis and two anchors: at most 35 calls.
+        let mut options = json!({"encoding":"base64","commitment":"finalized"});
+        if let Some(floor) = self.min_shard_slot {
+            options["minContextSlot"] = floor.into();
+        }
         let keys_per_shard = batch_size - 1;
         if ids.len() > MAX_ACCOUNT_SHARDS * keys_per_shard {
             return Err(err("ACCOUNT_SHARD_COUNT_LIMIT"));
@@ -617,7 +634,7 @@ impl BaselineReader<'_> {
                     .map(String::as_str)
                     .chain(std::iter::once(clock))
                     .collect::<Vec<_>>();
-                json!([requested,{"encoding":"base64","commitment":"finalized"}])
+                json!([requested, &options])
             })
             .collect::<Vec<_>>();
         let mut prefetched = BTreeMap::new();
@@ -644,7 +661,12 @@ impl BaselineReader<'_> {
             let current = result["context"]["slot"]
                 .as_u64()
                 .ok_or_else(|| err("ACCOUNT_CONTEXT_MISSING"))?;
-            if slot.is_some_and(|slot| slot != current) {
+            if self.min_shard_slot.is_some_and(|floor| current < floor)
+                || slot.is_some_and(|slot| slot != current)
+            {
+                self.next_shard_floor = Some(
+                    current.max(slot.unwrap_or(0)).max(self.min_shard_slot.unwrap_or(0)),
+                );
                 return Err(err("ACCOUNT_SHARD_CONTEXT_MISMATCH"));
             }
             let mut values = result["value"]
