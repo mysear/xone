@@ -209,7 +209,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             assert_eq!(tail["amountOut"], candidate["buyAmount"]);
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-dag/3", &quote["planHash"], candidate)).unwrap()
+                hash(&("xone-shared-v2-dag/4", &quote["planHash"], candidate)).unwrap()
             );
         } else {
             assert_eq!(steps.len(), 3);

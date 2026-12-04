@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use xone_domain::{Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
-pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/3";
+pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/4";
 
 struct Arc<'a> {
     from: &'a str,
@@ -262,25 +262,33 @@ fn select_flow(
 // Other nodes retain their incumbent proportions as amounts change.
 fn refine_flow(
     graph: &Graph<'_>,
-    incumbent: SharedFlowQuote,
+    incumbent: Option<SharedFlowQuote>,
     exact_out: bool,
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&[BigUint]) -> Option<SharedFlowQuote>,
-) -> SharedFlowQuote {
+) -> Option<SharedFlowQuote> {
     const MAX_REPLAYS: usize = 32;
     let indexes = graph
         .order
         .iter()
         .flat_map(|token| &graph.nodes[token].outgoing);
-    let mut weights = vec![BigUint::zero(); graph.arcs.len()];
-    for (&index, step) in indexes.zip(&incumbent.steps) {
-        weights[index] = if exact_out {
-            &step.amount_out
-        } else {
-            &step.amount_in
+    // The ordered split provides seed proportions even when the first merged
+    // replay fails on integer settlement or the ExactOut input cap.
+    let mut weights = graph
+        .arcs
+        .iter()
+        .map(|arc| arc.weight.clone())
+        .collect::<Vec<_>>();
+    if let Some(flow) = &incumbent {
+        for (&index, step) in indexes.zip(&flow.steps) {
+            weights[index] = if exact_out {
+                &step.amount_out
+            } else {
+                &step.amount_in
+            }
+            .0
+            .clone();
         }
-        .0
-        .clone();
     }
 
     let atom = BigUint::from(1u8);
@@ -326,8 +334,11 @@ fn refine_flow(
                 }
                 remaining -= 1;
                 if let Some(candidate) = replay(&proposal) {
-                    if candidate.improves_on(&best, exact_out) {
-                        best = candidate;
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| candidate.improves_on(current, exact_out))
+                    {
+                        best = Some(candidate);
                         next_weights = Some(proposal);
                     }
                 }
@@ -383,8 +394,8 @@ pub fn quote_exact_in_with_budget(
             )
         },
         false,
-    )?;
-    Some(refine_flow(
+    );
+    refine_flow(
         &graph,
         incumbent,
         false,
@@ -400,7 +411,7 @@ pub fn quote_exact_in_with_budget(
                 can_continue,
             )
         },
-    ))
+    )
 }
 
 fn replay_exact_in(
@@ -495,8 +506,8 @@ pub fn quote_exact_out_with_budget(
             )
         },
         true,
-    )?;
-    Some(refine_flow(
+    );
+    refine_flow(
         &graph,
         incumbent,
         true,
@@ -513,7 +524,7 @@ pub fn quote_exact_out_with_budget(
                 can_continue,
             )
         },
-    ))
+    )
 }
 
 fn replay_exact_out(
