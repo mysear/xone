@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V40";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V41";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -537,6 +537,7 @@ fn replay_exact_out(
         && edges.iter().all(|edge| {
             xone_domain::raydium::adapter(&edge.protocol).is_some()
                 || solana_concentrated(&edge.protocol)
+                || xone_domain::meteora::supports_profile(&edge.protocol)
         });
     // Wallet-free estimates replay within one manager family. The factory
     // check below still requires all of its legs to use the same manager.
@@ -599,7 +600,9 @@ fn replay_exact_out(
                     pool.protocol.as_str(),
                     xone_domain::pancake_bsc_lm::PROFILE | xone_domain::pancake_lm::PROFILE
                 )
-            || (xone_domain::meteora::supports_profile(&pool.protocol) && !meteora_estimate)
+            || (xone_domain::meteora::supports_profile(&pool.protocol)
+                && !meteora_estimate
+                && !launch_solana_estimate)
             || matches!(
                 pool.protocol.as_str(),
                 xone_domain::pump::PROFILE
