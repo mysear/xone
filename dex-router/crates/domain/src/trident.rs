@@ -10,7 +10,7 @@ pub const POLYGON_USDC_E: &str = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174";
 pub const POLYGON_USDC_E_PROXY_SHA256: &str =
     "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba";
 pub const POLYGON_USDC_E_IMPLEMENTATION_SLOT: &str =
-    "0x44f6e2e8884cba1236b7f22f351fa5d88b17292b7e0225ca47e5ecdf6055cdd6";
+    "0xbaab7dbf64751104133af04abc7d9979f0fda3b059a322a8333f533d3f32bf7f";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
