@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -114,6 +116,7 @@ pub(super) struct BoundSearch<'a> {
     control: SearchControl<'a>,
     graph_truncated: bool,
     graph: Option<&'a xone_routing::Graph>,
+    excluded_pools: Option<&'a BTreeMap<String, String>>,
 }
 
 impl<'a> BoundSearch<'a> {
@@ -131,11 +134,17 @@ impl<'a> BoundSearch<'a> {
             },
             graph_truncated,
             graph: None,
+            excluded_pools: None,
         }
     }
 
     pub(super) fn with_graph(mut self, graph: &'a xone_routing::Graph) -> Self {
         self.graph = Some(graph);
+        self
+    }
+
+    pub(super) fn with_excluded_pools(mut self, excluded: &'a BTreeMap<String, String>) -> Self {
+        self.excluded_pools = Some(excluded);
         self
     }
 }
@@ -309,8 +318,14 @@ pub(super) fn evaluate<'a>(
         bounds.graph = Some(if let Some(reason) = budget_reason() {
             GraphBoundEvaluation::not_started(search.budget, reason)
         } else {
+            let mut graph = Cow::Borrowed(search.graph.unwrap_or(&view.graph));
+            if let Some(excluded) = search.excluded_pools {
+                if &graph.excluded_pools != excluded {
+                    graph.to_mut().excluded_pools.clone_from(excluded);
+                }
+            }
             index.evaluate_graph_with_funds(
-                search.graph.unwrap_or(&view.graph),
+                &graph,
                 endpoints,
                 search.budget,
                 search.control,

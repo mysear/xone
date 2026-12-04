@@ -355,7 +355,9 @@ impl Api {
                         &cancelled,
                         evidence_cutoff,
                         candidates.budget_exhausted,
-                    ).with_graph(filtered_graph.as_ref().unwrap_or(&worker_view.graph)),
+                    )
+                    .with_graph(filtered_graph.as_ref().unwrap_or(&worker_view.graph))
+                    .with_excluded_pools(&candidates.excluded_pools),
                     objective_bounds::AllocationBounds {
                         funds: Some(funds),
                         single_route_evaluations: optimized.single_route_evaluations,

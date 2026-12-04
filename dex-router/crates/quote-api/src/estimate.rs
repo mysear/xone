@@ -387,7 +387,8 @@ fn calculate_inner(
                     output: &buy,
                     selected_input: &allocation.required_input,
                 },
-                graph_search(evidence_cutoff, candidates.budget_exhausted),
+                graph_search(evidence_cutoff, candidates.budget_exhausted)
+                    .with_excluded_pools(&candidates.excluded_pools),
                 objective_bounds::AllocationBounds {
                     funds,
                     single_route_evaluations: result.single_route_evaluations,
