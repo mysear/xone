@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"golang.org/x/sync/errgroup"
 
 	"xone/chain-parser-go/internal/config"
@@ -16,8 +17,10 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
-// Swaps set both price and tick. Later liquidity updates may change active
-// liquidity, so it is not compared to the last swap.
+var v3InitializeTopic = crypto.Keccak256Hash([]byte("Initialize(uint160,int24)")).Hex()
+
+// Initialize and Swap set price and tick. A later liquidity change can affect
+// active liquidity without changing either of these fields.
 func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
 	type priceState struct {
 		core  *domain.V3State
@@ -50,7 +53,8 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 				return err
 			}
 			id := strings.ToLower(log.Address)
-			if state, ok := scope[id]; ok && len(log.Topics) > 0 && strings.EqualFold(log.Topics[0], state.topic) {
+			if state, ok := scope[id]; ok && len(log.Topics) > 0 &&
+				(strings.EqualFold(log.Topics[0], state.topic) || strings.EqualFold(log.Topics[0], v3InitializeTopic)) {
 				last[id] = log
 			}
 		}
@@ -58,26 +62,30 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 	for id, log := range last {
 		state := scope[id]
 		size := 160
+		topics, priceOffset, tickOffset := 3, 64, 128
 		if state.topic == pancakeV3SwapTopic {
 			size = 224
 		}
-		if len(log.Topics) != 3 || !singletonHex(log.Data, size) {
-			return errors.New("V3_SWAP_PRICE_ABI")
+		if strings.EqualFold(log.Topics[0], v3InitializeTopic) {
+			size, topics, priceOffset, tickOffset = 64, 1, 0, 32
+		}
+		if len(log.Topics) != topics || !singletonHex(log.Data, size) {
+			return errors.New("V3_PRICE_EVENT_ABI")
 		}
 		raw, err := hex.DecodeString(log.Data[2:])
 		if err != nil {
 			return err
 		}
-		price, err := wordUint(raw[64:96], 160)
+		price, err := wordUint(raw[priceOffset:priceOffset+32], 160)
 		if err != nil {
 			return err
 		}
-		tick, err := wordInt(raw[128:160], 24)
+		tick, err := wordInt(raw[tickOffset:tickOffset+32], 24)
 		if err != nil {
 			return err
 		}
 		if domain.Amount(price.String()) != state.core.SqrtPriceX96 || int32(tick.Int64()) != state.core.Tick {
-			return errors.New("V3_SWAP_PRICE_MISMATCH")
+			return errors.New("V3_PRICE_EVENT_MISMATCH")
 		}
 	}
 	return nil

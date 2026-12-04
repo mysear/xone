@@ -354,7 +354,8 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 	}
 	facts := domain.FactBlock{Block: ref, Swaps: []domain.SwapFact{}}
 	var completedReceipts []Receipt
-	if completeBlock || a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
+	checkReceiptState := completeBlock || a.Chain.BlockIntegrity == ChainNativeCommitmentsV2
+	if checkReceiptState {
 		var receipts []Receipt
 		b, receipts, e = a.ReadQualifiedReceipts(ctx, b, true)
 		if e != nil {
@@ -380,14 +381,21 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 	if e != nil {
 		return ref, nil, domain.FactBlock{}, e
 	}
-	if completeBlock {
+	if checkReceiptState {
 		if e = verifyV2ReserveEvents(ctx, completedReceipts, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
 		if e = verifyV3PriceEvents(ctx, completedReceipts, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
-		if e = verifyTridentReserveEvents(facts.Liquidity, pools); e != nil {
+		liquidity := facts.Liquidity
+		if !completeBlock {
+			liquidity, e = DecodeTridentLiquidityFacts(ctx, ref, completedReceipts, a.Chain.Pools)
+			if e != nil {
+				return ref, nil, domain.FactBlock{}, e
+			}
+		}
+		if e = verifyTridentReserveEvents(liquidity, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
 	}
