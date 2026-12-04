@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V43";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V44";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1120,6 +1120,20 @@ fn search_candidates_inner(
                 refinement_deadline_hit = true;
                 break 'search;
             }
+            let pool = state.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+            if curve_ng_uses_external_state(pool)
+                && (from != sell || (funds.is_some() && !edges.is_empty()))
+            {
+                // A reverse suffix using external rates cannot take a prefix.
+                continue;
+            }
+            if curve_meta_underlying_edge(edge)
+                && edges.iter().any(|suffix| suffix.protocol == "curve-metausd-direct")
+            {
+                // Reversing this suffix would price its base dependency before
+                // the prepended underlying swap has updated it.
+                continue;
+            }
             if expansions >= budget.max_expansions {
                 exhausted = true;
                 break;
@@ -1131,7 +1145,6 @@ fn search_candidates_inner(
             if requires_native_pair && !can_pair {
                 continue;
             }
-            let pool = state.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
             let next_pool = edges.first().map(|next| {
                 state.get(&next.pool_id).ok_or_else(|| err("MISSING_POOL"))
             }).transpose()?;
