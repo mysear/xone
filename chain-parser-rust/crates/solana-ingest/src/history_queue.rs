@@ -2186,6 +2186,7 @@ impl HistoryQueue {
         &self,
         c: &HistoryClaim,
         first_available: u64,
+        source: Option<&str>,
         now: u64,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
@@ -2195,11 +2196,15 @@ impl HistoryQueue {
         }
         let mut state = self.state(&db)?;
         let job = self.valid(&db, &mut state, c, now)?;
-        if first_available <= c.from || first_available >= c.head.slot {
+        if first_available <= c.from
+            || first_available >= c.head.slot
+            || source.is_some_and(|value| !is_sha256(value))
+        {
             return Err(err("HISTORY_RETENTION_UNKNOWN"));
         }
         let limits = &self.registration.limits;
         job.start_backoff("HISTORY_SOURCE_RETENTION");
+        job.deferred_rpc_source_fingerprint = source.map(str::to_owned);
         job.due_ms = now.saturating_add(limits.retry_max_ms);
         let last = job.to;
         let head = job.bound_head.clone();
@@ -2766,11 +2771,11 @@ mod state_tests {
             let old = queue.claim(now).unwrap().unwrap();
             assert_eq!((old.from, old.to), (1, 2));
             assert_eq!(
-                queue.defer_retention(&old, 2, now, &|| true).unwrap_err().0,
+                queue.defer_retention(&old, 2, None, now, &|| true).unwrap_err().0,
                 "HISTORY_CANCELLED"
             );
-            queue.defer_retention(&old, 2, now, &|| false).unwrap();
-            assert!(queue.defer_retention(&old, 2, now, &|| false).is_err());
+            queue.defer_retention(&old, 2, None, now, &|| false).unwrap();
+            assert!(queue.defer_retention(&old, 2, None, now, &|| false).is_err());
             let status = queue.status().unwrap();
             assert_eq!(status.jobs.len(), max_jobs);
             assert!(status.covered_ranges.is_empty());

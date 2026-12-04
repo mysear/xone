@@ -2166,7 +2166,7 @@ impl PublicSource {
         Ok((parent, facts))
     }
 
-    async fn retention_floor(self, c: &HistoryClaim) -> Result<u64> {
+    async fn retention_floor(self, c: &HistoryClaim) -> Result<RetentionObservation> {
         // Let the floor request overlap the anchor reads, but interpret its
         // result only after checking the source's chain and finalized head.
         let mut head = std::pin::pin!(self.head_receipts(c));
@@ -2184,7 +2184,10 @@ impl PublicSource {
         if floor == head.parent && hash != c.head.parent_hash {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
-        Ok(floor)
+        Ok(RetentionObservation {
+            slot: floor,
+            source: self.source.fingerprint.clone(),
+        })
     }
 
     async fn successor_lookup(
@@ -2958,9 +2961,14 @@ pub struct HistoryRuntime {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+struct RetentionObservation {
+    slot: u64,
+    source: String,
+}
+
 enum HistoryRead {
     Page(Box<ReadHistoryPage>),
-    RetentionFloor(u64),
+    RetentionFloor(RetentionObservation),
 }
 
 struct FetchedHistory {
@@ -2970,7 +2978,7 @@ struct FetchedHistory {
 
 enum PreparedHistoryRead {
     Page(Box<PreparedHistoryPage>),
-    RetentionFloor(u64),
+    RetentionFloor(RetentionObservation),
 }
 
 struct UploadedHistory {
@@ -3410,7 +3418,7 @@ impl HistoryRuntime {
                 // A source pruned beyond this whole claim has no suffix to
                 // recover. Keep its floor as a fallback, and let other
                 // sources try to find a floor inside the claim first.
-                let past_claim = AtomicU64::new(0);
+                let past_claim = Mutex::new(None);
                 let fallback = &past_claim;
                 let floor = self.try_sources(
                     key,
@@ -3420,8 +3428,8 @@ impl HistoryRuntime {
                     &remaining,
                     |source, _| async move {
                         let floor = source.retention_floor(claim).await?;
-                        if floor > claim.to {
-                            fallback.store(floor, Ordering::Relaxed);
+                        if floor.slot > claim.to {
+                            *fallback.lock().map_err(|_| err("HISTORY_WORKER_LOCK"))? = Some(floor);
                             return Err(err("HISTORY_RETENTION_UNKNOWN"));
                         }
                         Ok(floor)
@@ -3436,12 +3444,11 @@ impl HistoryRuntime {
                             "HISTORY_RETENTION_UNKNOWN" | "HISTORY_FINALIZED_HEAD_UNKNOWN"
                         ) =>
                     {
-                        let floor = past_claim.load(Ordering::Relaxed);
-                        if floor == 0 {
-                            Err(cause)
-                        } else {
-                            Ok(HistoryRead::RetentionFloor(floor))
-                        }
+                        past_claim
+                            .into_inner()
+                            .map_err(|_| err("HISTORY_WORKER_LOCK"))?
+                            .map(HistoryRead::RetentionFloor)
+                            .ok_or(cause)
                     }
                     Err(error) => Err(error),
                 }
@@ -4277,7 +4284,7 @@ impl HistoryRuntime {
                             .commit_prepared_page_with_cancel(*page, now, &cancelled)
                             .map(Some),
                         PreparedHistoryRead::RetentionFloor(floor) => owner
-                            .defer_retention(&job, floor, now, &cancelled)
+                            .defer_retention(&job, floor.slot, Some(&floor.source), now, &cancelled)
                             .map(|_| None),
                     }
                 })
