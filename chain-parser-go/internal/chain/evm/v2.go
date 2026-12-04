@@ -13,15 +13,26 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
-var v2SyncTopic = crypto.Keccak256Hash([]byte("Sync(uint112,uint112)")).Hex()
+var (
+	v2SyncTopic  = crypto.Keccak256Hash([]byte("Sync(uint112,uint112)")).Hex()
+	sync256Topic = crypto.Keccak256Hash([]byte("Sync(uint256,uint256)")).Hex()
+)
 
 // The last Sync in the qualified receipt stream records the reserves returned
 // by the same block's state read. Blocks without Sync require no comparison.
-func verifyV2ReserveEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
-	scope := make(map[string]domain.Pool)
+func verifyPairReserveEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
+	type reserveState struct {
+		amounts [2]domain.Amount
+		topic   string
+		width   int
+	}
+	scope := make(map[string]reserveState)
 	for _, pool := range pools {
+		amounts := [2]domain.Amount{pool.Reserve0, pool.Reserve1}
 		if profile, ok := domain.Protocol(pool.Protocol); ok && profile.Family == "v2" {
-			scope[pool.PoolID] = pool
+			scope[pool.PoolID] = reserveState{amounts, v2SyncTopic, 112}
+		} else if domain.NativeOPStackV2FactPool(pool) {
+			scope[pool.PoolID] = reserveState{amounts, sync256Topic, 256}
 		}
 	}
 	if len(scope) == 0 {
@@ -34,8 +45,8 @@ func verifyV2ReserveEvents(ctx context.Context, receipts []Receipt, pools []doma
 				return err
 			}
 			poolID := strings.ToLower(log.Address)
-			if _, exists := scope[poolID]; !exists || len(log.Topics) == 0 ||
-				!strings.EqualFold(log.Topics[0], v2SyncTopic) {
+			state, exists := scope[poolID]
+			if !exists || len(log.Topics) == 0 || !strings.EqualFold(log.Topics[0], state.topic) {
 				continue
 			}
 			if len(log.Topics) != 1 || !singletonHex(log.Data, 64) {
@@ -47,7 +58,7 @@ func verifyV2ReserveEvents(ctx context.Context, receipts []Receipt, pools []doma
 			}
 			var reserves [2]domain.Amount
 			for i := range reserves {
-				value, err := wordUint(data[32*i:32*(i+1)], 112)
+				value, err := wordUint(data[32*i:32*(i+1)], state.width)
 				if err != nil {
 					return err
 				}
@@ -57,8 +68,7 @@ func verifyV2ReserveEvents(ctx context.Context, receipts []Receipt, pools []doma
 		}
 	}
 	for id, reserves := range last {
-		pool := scope[id]
-		if reserves[0] != pool.Reserve0 || reserves[1] != pool.Reserve1 {
+		if reserves != scope[id].amounts {
 			return errors.New("V2_SYNC_RESERVE_MISMATCH")
 		}
 	}

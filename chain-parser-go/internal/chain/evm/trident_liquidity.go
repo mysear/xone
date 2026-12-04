@@ -16,7 +16,6 @@ import (
 var (
 	tridentMintTopic = crypto.Keccak256Hash([]byte("Mint(address,uint256,uint256,address)")).Hex()
 	tridentBurnTopic = crypto.Keccak256Hash([]byte("Burn(address,uint256,uint256,address)")).Hex()
-	tridentSyncTopic = crypto.Keccak256Hash([]byte("Sync(uint256,uint256)")).Hex()
 )
 
 func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig) ([]domain.LiquidityFact, error) {
@@ -45,7 +44,7 @@ func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, rec
 				kind = "MINT"
 			case tridentBurnTopic:
 				kind = "BURN"
-			case tridentSyncTopic:
+			case sync256Topic:
 				kind = "SYNC"
 			default:
 				continue
