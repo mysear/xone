@@ -18,14 +18,22 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
     for (const direction of pool.directions || []) {
       if (!direction.quoteModes?.includes(kind)) continue;
       const targets = destinations.get(direction.sellToken) || [];
-      targets.push({token: direction.buyToken, poolId: pool.poolId ?? pool});
+      targets.push({
+        token: direction.buyToken,
+        poolId: pool.poolId ?? pool,
+        trident: pool.protocol === 'sushiswap-trident-constant-product',
+        mixedExactOutEligible: pool.mixedExactOutEstimateEligible === true,
+      });
       destinations.set(direction.sellToken, targets);
     }
   }
   const lowerBound = tokenHopLowerBound(destinations, sellToken, buyToken, limit);
   if (kind !== 'EXACT_OUT' || lowerBound === null || lowerBound === 1) return lowerBound;
   // Reverse pricing requires distinct physical pools and a simple token path.
-  let paths = [{token: sellToken, tokens: new Set([sellToken]), pools: new Set()}];
+  let paths = [{
+    token: sellToken, tokens: new Set([sellToken]), pools: new Set(),
+    tridentHops: 0, mixedExactOutEligible: true,
+  }];
   let expansions = 0;
   for (let hops = 1; hops <= limit && paths.length; hops++) {
     const next = [];
@@ -34,12 +42,18 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
         // On an unusually dense graph, retain the optimistic token-only hint.
         if (++expansions > 4096) return lowerBound;
         if (path.tokens.has(edge.token) || path.pools.has(edge.poolId)) continue;
+        const tridentHops = path.tridentHops + Number(edge.trident);
+        const mixedExactOutEligible = path.mixedExactOutEligible && edge.mixedExactOutEligible;
+        if (tridentHops > 0 && tridentHops < hops &&
+            (funded || tridentHops > 1 || !mixedExactOutEligible)) continue;
         if (edge.token === buyToken) return hops;
         if (hops < limit) {
           next.push({
             token: edge.token,
             tokens: new Set([...path.tokens, edge.token]),
             pools: new Set([...path.pools, edge.poolId]),
+            tridentHops,
+            mixedExactOutEligible,
           });
         }
       }
