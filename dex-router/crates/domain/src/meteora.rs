@@ -595,8 +595,42 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
     }
     let mut owners = std::collections::BTreeMap::new();
     let mut token_identity = None;
+    let mut token2022_banks = std::collections::BTreeMap::new();
     let mut mints = std::collections::BTreeMap::new();
     for p in rows {
+        let meteora_bank = p.meteora.as_ref().and_then(|state| {
+            state.token2022.as_ref().map(|token| {
+                (
+                    state.slot,
+                    token.bank_epoch,
+                    &token.programdata,
+                    token.deployed_slot,
+                    &token.program_code_sha256,
+                )
+            })
+        });
+        let orca_bank = p.orca_whirlpool.as_ref().and_then(|state| {
+            state.token_2022.as_ref().map(|token| {
+                (
+                    state.bank_slot,
+                    state.bank_epoch,
+                    &token.programdata,
+                    token.deployed_slot,
+                    &token.program_code_sha256,
+                )
+            })
+        });
+        for (slot, epoch, programdata, deployed_slot, digest) in
+            [meteora_bank, orca_bank].into_iter().flatten()
+        {
+            let identity = (epoch, programdata, deployed_slot, digest);
+            if token2022_banks
+                .insert((&p.chain_key, slot), identity)
+                .is_some_and(|old| old != identity)
+            {
+                return Err(err("SOLANA_TOKEN2022_SHARED_BANK_STATE"));
+            }
+        }
         let mut mutable = vec![p.pool_id.clone()];
         if let Some(m) = &p.meteora {
             let d = m.pair()?;
