@@ -1292,6 +1292,8 @@ func checkHistoryAnchor(block, anchor domain.BlockRef) error {
 
 // RawReceiptPage scans at most limit immutable receipts, including acknowledged
 // ones. A caller keeps next only for a bounded maintenance pass, never as proof.
+// A page can return verified receipts and a continuation alongside an error
+// for a damaged receipt. The damaged receipt remains unacknowledged.
 func (q *HistoryQueue) RawReceiptPage(ctx context.Context, after string, limit int) (pending []HistoryRawReceipt, next string, err error) {
 	if e := ctx.Err(); e != nil {
 		return nil, "", e
@@ -1336,15 +1338,19 @@ func (q *HistoryQueue) RawReceiptPage(ctx context.Context, after string, limit i
 		}
 		p, e := q.rawReceiptLocked(group)
 		if e != nil {
-			return nil, "", e
+			err = errors.Join(err, fmt.Errorf("history raw receipt %s: %w", group, e))
+		} else {
+			pending = append(pending, p)
 		}
-		pending = append(pending, p)
 		ok = it.Next()
 	}
-	if !ok {
+	if e = it.Error(); e != nil {
+		return nil, "", errors.Join(err, e)
+	}
+	if !ok && err == nil {
 		next = ""
 	}
-	return pending, next, it.Error()
+	return pending, next, err
 }
 func (q *HistoryQueue) AcknowledgeRaw(ctx context.Context, p HistoryRawReceipt) error {
 	q.store.mu.Lock()

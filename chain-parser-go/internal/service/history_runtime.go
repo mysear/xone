@@ -558,10 +558,10 @@ func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (more bo
 		}
 	}()
 	pending, next, e := r.options.Queue.RawReceiptPage(ctx, r.recoveryCursor, limit)
-	if e != nil {
+	if e != nil && len(pending) == 0 && next == "" {
 		return false, e
 	}
-	var releaseErr error
+	releaseErr := e
 	for _, p := range pending {
 		if e = ctx.Err(); e != nil {
 			return true, errors.Join(releaseErr, e)
