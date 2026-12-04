@@ -154,7 +154,7 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if verifiedRef != ref {
 		return empty, nil, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
 	}
-	facts, err := decodeSwapFactsContext(ctx, ref, coverage.CanonicalReceipts, chain.Pools, version)
+	facts, err := decodeBlockFacts(ctx, ref, coverage.CanonicalReceipts, chain.Pools, version)
 	if err != nil {
 		return empty, nil, err
 	}
@@ -163,7 +163,7 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if err != nil {
 		return empty, nil, err
 	}
-	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{{Block: ref, Swaps: facts}}}
+	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{facts}}
 	if err = batch.Validate("BLOCK_COMMIT", ref); err != nil {
 		return empty, nil, err
 	}

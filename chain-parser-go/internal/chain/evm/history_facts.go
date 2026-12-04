@@ -55,11 +55,11 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 		return empty, nil, errors.New("HISTORY_ANCHOR_CHANGED")
 	}
 	version := HistorySwapDecoderVersion(a.Chain)
-	facts, e := decodeSwapFactsContext(ctx, ref, receipts, a.Chain.Pools, version)
+	facts, e := decodeBlockFacts(ctx, ref, receipts, a.Chain.Pools, version)
 	if e != nil {
 		return empty, nil, e
 	}
-	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{{Block: ref, Swaps: facts}}}
+	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{facts}}
 	if e = ctx.Err(); e != nil {
 		return empty, nil, e
 	}
@@ -177,7 +177,10 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 	if domain.ValidateChain(chain.Key) != nil || len(chain.Pools) > 100000 {
 		return "", errors.New("HISTORY_SCOPE_LIMIT")
 	}
-	if version != domain.LegacyV2SwapDecoder && version != HistorySwapDecoderVersion(chain) {
+	current := HistorySwapDecoderVersion(chain)
+	base, addsLiquidity := strings.CutSuffix(current, domain.TridentLiquidityDecoderSuffix)
+	priorTrident := addsLiquidity && version == base+domain.TridentShareDecoderSuffix
+	if version != domain.LegacyV2SwapDecoder && version != current && !priorTrident {
 		// Replay each prior decoder against its original pool coverage.
 		previous := chain
 		switch version {

@@ -54,13 +54,13 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
-	return withTridentHistoryDecoder(chain, baseSwapDecoderVersion(chain))
+	return withTridentDecoder(chain, baseSwapDecoderVersion(chain), domain.TridentShareDecoderSuffix)
 }
 
-func withTridentHistoryDecoder(chain config.Chain, version string) string {
+func withTridentDecoder(chain config.Chain, version, suffix string) string {
 	for _, pool := range chain.Pools {
 		if pool.Protocol == domain.TridentProtocol && pool.TridentConstantProduct != nil {
-			return version + domain.TridentShareDecoderSuffix
+			return version + suffix
 		}
 	}
 	return version
@@ -113,16 +113,16 @@ func baseSwapDecoderVersion(chain config.Chain) string {
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
 	if AvalancheSettlementSwapDecoder(chain) == domain.AvalancheLFJSettlementDecoder {
-		return withTridentHistoryDecoder(chain, domain.AvalancheLFJHistoryDecoder)
+		return withTridentDecoder(chain, domain.AvalancheLFJHistoryDecoder, domain.TridentLiquidityDecoderSuffix)
 	}
 	if chain.Key == "evm:43114" && chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		for _, pool := range chain.Pools {
 			if uniswapV3FactPool(pool) {
-				return withTridentHistoryDecoder(chain, domain.NativeAvalancheV3HistoryDecoder)
+				return withTridentDecoder(chain, domain.NativeAvalancheV3HistoryDecoder, domain.TridentLiquidityDecoderSuffix)
 			}
 		}
 	}
-	return swapDecoderVersion(chain)
+	return withTridentDecoder(chain, baseSwapDecoderVersion(chain), domain.TridentLiquidityDecoderSuffix)
 }
 
 func AvalancheSettlementSwapDecoder(chain config.Chain) string {
@@ -305,6 +305,18 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 
 func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
 	return decodeSwapFactsContext(context.Background(), block, receipts, pools, version)
+}
+
+func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
+	facts := domain.FactBlock{Block: block}
+	var err error
+	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version)
+	if err == nil {
+		if strings.HasSuffix(version, domain.TridentLiquidityDecoderSuffix) {
+			facts.Liquidity, err = DecodeTridentLiquidityFacts(ctx, block, receipts, pools)
+		}
+	}
+	return facts, err
 }
 
 func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {

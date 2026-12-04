@@ -19,26 +19,14 @@ var (
 	tridentSyncTopic = crypto.Keccak256Hash([]byte("Sync(uint256,uint256)")).Hex()
 )
 
-// TridentLiquidityFact preserves the event amounts in BentoBox shares.
-// Amount0 and Amount1 are reserve observations for Sync and flows for Mint or Burn.
-type TridentLiquidityFact struct {
-	EventID, TxHash   string
-	TxIndex, LogIndex uint64
-	PoolID, Kind      string
-	Token0, Token1    string
-	Sender, Recipient string
-	Amount0, Amount1  domain.Amount
-	AmountUnit        string
-}
-
-func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig) ([]TridentLiquidityFact, error) {
+func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig) ([]domain.LiquidityFact, error) {
 	scope := make(map[string]config.PoolConfig)
 	for _, pool := range pools {
 		if pool.Protocol == domain.TridentProtocol && pool.TridentConstantProduct != nil {
 			scope[pool.ID] = pool
 		}
 	}
-	facts := []TridentLiquidityFact{}
+	facts := []domain.LiquidityFact{}
 	if len(scope) == 0 {
 		return facts, ctx.Err()
 	}
@@ -83,7 +71,7 @@ func verifyTridentReserveEvents(ctx context.Context, block domain.BlockRef, rece
 	if err != nil {
 		return err
 	}
-	last := make(map[string]TridentLiquidityFact)
+	last := make(map[string]domain.LiquidityFact)
 	for _, fact := range facts {
 		if fact.Kind == "SYNC" {
 			last[fact.PoolID] = fact
@@ -105,38 +93,38 @@ func verifyTridentReserveEvents(ctx context.Context, block domain.BlockRef, rece
 	return nil
 }
 
-func decodeTridentLiquidityFact(block domain.BlockRef, receipt Receipt, log Log, pool config.PoolConfig, kind string) (TridentLiquidityFact, error) {
+func decodeTridentLiquidityFact(block domain.BlockRef, receipt Receipt, log Log, pool config.PoolConfig, kind string) (domain.LiquidityFact, error) {
 	tx, index, err := bindTridentLog(block, receipt, log)
 	if err != nil {
-		return TridentLiquidityFact{}, err
+		return domain.LiquidityFact{}, err
 	}
-	fact := TridentLiquidityFact{
+	fact := domain.LiquidityFact{
 		EventID: domain.SwapEventID(block, tx, index), TxHash: strings.ToLower(log.TxHash), TxIndex: tx,
 		LogIndex: index, PoolID: pool.ID, Kind: kind, Token0: pool.Token0, Token1: pool.Token1,
 		AmountUnit: domain.BentoBoxShareAmountUnit,
 	}
 	if kind == "SYNC" {
 		if len(log.Topics) != 1 {
-			return TridentLiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_TOPICS")
+			return domain.LiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_TOPICS")
 		}
 	} else {
 		if len(log.Topics) != 3 {
-			return TridentLiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_TOPICS")
+			return domain.LiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_TOPICS")
 		}
 		for i, destination := range []*string{&fact.Sender, &fact.Recipient} {
 			topic := log.Topics[i+1]
 			if !singletonHex(topic, 32) || topic[2:26] != strings.Repeat("0", 24) {
-				return TridentLiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_ADDRESS")
+				return domain.LiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_ADDRESS")
 			}
 			*destination = "0x" + strings.ToLower(topic[26:])
 		}
 	}
 	if !singletonHex(log.Data, 64) {
-		return TridentLiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_AMOUNTS")
+		return domain.LiquidityFact{}, errors.New("TRIDENT_LIQUIDITY_ABI_AMOUNTS")
 	}
 	data, err := hex.DecodeString(log.Data[2:])
 	if err != nil {
-		return TridentLiquidityFact{}, err
+		return domain.LiquidityFact{}, err
 	}
 	width := 256
 	if kind == "SYNC" {
@@ -145,7 +133,7 @@ func decodeTridentLiquidityFact(block domain.BlockRef, receipt Receipt, log Log,
 	for i, destination := range []*domain.Amount{&fact.Amount0, &fact.Amount1} {
 		word, err := wordUint(data[i*32:(i+1)*32], width)
 		if err != nil {
-			return TridentLiquidityFact{}, err
+			return domain.LiquidityFact{}, err
 		}
 		*destination = domain.Amount(word.String())
 	}

@@ -105,14 +105,35 @@ type SwapFact struct {
 
 const BentoBoxShareAmountUnit = "bentobox-share"
 const TridentShareDecoderSuffix = "+trident-shares/1"
+const TridentLiquidityDecoderSuffix = "+trident-shares/2"
 
 func SplitTridentSwapDecoder(version string) (string, bool) {
+	if base, ok := strings.CutSuffix(version, TridentLiquidityDecoderSuffix); ok {
+		return base, true
+	}
 	return strings.CutSuffix(version, TridentShareDecoderSuffix)
 }
 
 type FactBlock struct {
-	Block BlockRef   `json:"block"`
-	Swaps []SwapFact `json:"swaps"`
+	Block     BlockRef        `json:"block"`
+	Swaps     []SwapFact      `json:"swaps"`
+	Liquidity []LiquidityFact `json:"liquidity,omitempty"`
+}
+
+type LiquidityFact struct {
+	EventID    string `json:"event_id"`
+	TxHash     string `json:"tx_hash"`
+	TxIndex    uint64 `json:"tx_index"`
+	LogIndex   uint64 `json:"log_index"`
+	PoolID     string `json:"pool_id"`
+	Token0     string `json:"token0"`
+	Token1     string `json:"token1"`
+	Kind       string `json:"kind"`
+	Sender     string `json:"sender,omitempty"`
+	Recipient  string `json:"recipient,omitempty"`
+	Amount0    Amount `json:"amount0"`
+	Amount1    Amount `json:"amount1"`
+	AmountUnit string `json:"amount_unit"`
 }
 type FactBatch struct {
 	SchemaVersion  uint32      `json:"schema_version"`
@@ -163,11 +184,13 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 				return errors.New("FACT_BLOCK_SEQUENCE")
 			}
 		}
+		indices := make(map[uint64]bool)
 		for j, s := range b.Swaps {
-			if s.EventID != SwapEventID(b.Block, s.TxIndex, s.LogIndex) || seen[s.EventID] || !rawEVMHash(s.TxHash) || s.PoolID == "" || s.Token0 == "" || s.Token1 == "" || s.Token0 == s.Token1 {
+			if s.EventID != SwapEventID(b.Block, s.TxIndex, s.LogIndex) || seen[s.EventID] || indices[s.LogIndex] || !rawEVMHash(s.TxHash) || s.PoolID == "" || s.Token0 == "" || s.Token1 == "" || s.Token0 == s.Token1 {
 				return errors.New("FACT_EVENT_IDENTITY")
 			}
 			seen[s.EventID] = true
+			indices[s.LogIndex] = true
 			if j > 0 {
 				p := b.Swaps[j-1]
 				if s.LogIndex <= p.LogIndex || s.TxIndex < p.TxIndex {
@@ -182,6 +205,42 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 					return e
 				}
 			}
+		}
+		for j, event := range b.Liquidity {
+			id := SwapEventID(b.Block, event.TxIndex, event.LogIndex)
+			if !strings.HasSuffix(f.DecoderVersion, TridentLiquidityDecoderSuffix) ||
+				event.AmountUnit != BentoBoxShareAmountUnit || event.EventID != id ||
+				seen[id] || indices[event.LogIndex] || !rawEVMHash(event.TxHash) || event.Token0 >= event.Token1 {
+				return errors.New("FACT_LIQUIDITY_IDENTITY")
+			}
+			for _, address := range []string{event.PoolID, event.Token0, event.Token1} {
+				if ValidateEVMAddress(address) != nil || address == SingletonZeroAddress {
+					return errors.New("FACT_LIQUIDITY_IDENTITY")
+				}
+			}
+			if j > 0 && (event.LogIndex <= b.Liquidity[j-1].LogIndex || event.TxIndex < b.Liquidity[j-1].TxIndex) {
+				return errors.New("FACT_EVENT_SEQUENCE")
+			}
+			switch event.Kind {
+			case "MINT", "BURN":
+				if ValidateEVMAddress(event.Sender) != nil || ValidateEVMAddress(event.Recipient) != nil {
+					return errors.New("FACT_LIQUIDITY_PARTY")
+				}
+			case "SYNC":
+				if event.Sender != "" || event.Recipient != "" {
+					return errors.New("FACT_LIQUIDITY_PARTY")
+				}
+			default:
+				return errors.New("FACT_LIQUIDITY_KIND")
+			}
+			for _, raw := range []Amount{event.Amount0, event.Amount1} {
+				amount, err := ParseAmount(string(raw))
+				if err != nil || event.Kind == "SYNC" && amount.Big().BitLen() > 112 {
+					return errors.New("FACT_LIQUIDITY_AMOUNT")
+				}
+			}
+			seen[id] = true
+			indices[event.LogIndex] = true
 		}
 	}
 	if len(f.Blocks) > 0 && f.Blocks[len(f.Blocks)-1].Block != tip {

@@ -25,10 +25,12 @@ fn avalanche_lfj_settlement_preserves_ordered_bins_and_scope() {
         decoder_version: "avalanche-lfj-v21-settled-swaps/1".into(),
         blocks: vec![
             FactBlock {
+                liquidity: Vec::new(),
                 block: first,
                 swaps: vec![],
             },
             FactBlock {
+                liquidity: Vec::new(),
                 block: tip.clone(),
                 swaps: (36..=38)
                     .map(|log_index| SwapFact {

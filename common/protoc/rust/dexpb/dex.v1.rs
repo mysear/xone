@@ -669,12 +669,43 @@ pub struct SwapFact {
     #[prost(string, tag = "12")]
     pub amount_unit: ::prost::alloc::string::String,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LiquidityFact {
+    #[prost(string, tag = "1")]
+    pub event_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub tx_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub tx_index: u64,
+    #[prost(uint64, tag = "4")]
+    pub log_index: u64,
+    #[prost(string, tag = "5")]
+    pub pool_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub token0: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub token1: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub sender: ::prost::alloc::string::String,
+    #[prost(string, tag = "10")]
+    pub recipient: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "11")]
+    pub amount0: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "12")]
+    pub amount1: ::core::option::Option<Amount>,
+    #[prost(string, tag = "13")]
+    pub amount_unit: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FactBlock {
     #[prost(message, optional, tag = "1")]
     pub block: ::core::option::Option<BlockRef>,
     #[prost(message, repeated, tag = "2")]
     pub swaps: ::prost::alloc::vec::Vec<SwapFact>,
+    #[prost(message, repeated, tag = "3")]
+    pub liquidity: ::prost::alloc::vec::Vec<LiquidityFact>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FactBatch {

@@ -51,6 +51,26 @@ func factsToProto(f *domain.FactBatch) (*pb.FactBatch, error) {
 			}
 			entry.Swaps = append(entry.Swaps, &pb.SwapFact{AmountUnit: s.AmountUnit, EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
+		for _, event := range block.Liquidity {
+			tx, err := hex.DecodeString(strings.TrimPrefix(event.TxHash, "0x"))
+			if err != nil || len(tx) != 32 {
+				return nil, errors.New("FACT_TX_WIDTH")
+			}
+			amount0, err := event.Amount0.Bytes()
+			if err != nil {
+				return nil, err
+			}
+			amount1, err := event.Amount1.Bytes()
+			if err != nil {
+				return nil, err
+			}
+			entry.Liquidity = append(entry.Liquidity, &pb.LiquidityFact{
+				EventId: event.EventID, TxHash: tx, TxIndex: event.TxIndex, LogIndex: event.LogIndex,
+				PoolId: event.PoolID, Token0: event.Token0, Token1: event.Token1, Kind: event.Kind,
+				Sender: event.Sender, Recipient: event.Recipient, AmountUnit: event.AmountUnit,
+				Amount0: &pb.Amount{Uint256Be: amount0}, Amount1: &pb.Amount{Uint256Be: amount1},
+			})
+		}
 		out.Blocks = append(out.Blocks, entry)
 	}
 	for _, b := range f.RevertedBlocks {
@@ -89,6 +109,29 @@ func factsFromProto(f *pb.FactBatch) (*domain.FactBatch, error) {
 				amounts = append(amounts, v)
 			}
 			entry.Swaps = append(entry.Swaps, domain.SwapFact{AmountUnit: s.AmountUnit, EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+		}
+		for _, event := range b.Liquidity {
+			if event == nil || len(event.TxHash) != 32 {
+				return nil, errors.New("FACT_TX_WIDTH")
+			}
+			if event.Amount0 == nil || event.Amount1 == nil {
+				return nil, errors.New("FACT_AMOUNT_REQUIRED")
+			}
+			amount0, err := domain.AmountFromBytes(event.Amount0.Uint256Be)
+			if err != nil {
+				return nil, err
+			}
+			amount1, err := domain.AmountFromBytes(event.Amount1.Uint256Be)
+			if err != nil {
+				return nil, err
+			}
+			entry.Liquidity = append(entry.Liquidity, domain.LiquidityFact{
+				EventID: event.EventId, TxHash: "0x" + hex.EncodeToString(event.TxHash),
+				TxIndex: event.TxIndex, LogIndex: event.LogIndex, PoolID: event.PoolId,
+				Token0: event.Token0, Token1: event.Token1, Kind: event.Kind,
+				Sender: event.Sender, Recipient: event.Recipient, AmountUnit: event.AmountUnit,
+				Amount0: amount0, Amount1: amount1,
+			})
 		}
 		out.Blocks = append(out.Blocks, entry)
 	}
@@ -142,6 +185,13 @@ func (u Unit) ValidateFacts() error {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	for _, b := range u.NormalizedFacts.Blocks {
+		for _, f := range b.Liquidity {
+			p, ok := pools[f.PoolID]
+			if !ok || p.Protocol != domain.TridentProtocol || p.TridentConstantProduct == nil ||
+				p.ChainKey != b.Block.ChainKey || p.Token0 != f.Token0 || p.Token1 != f.Token1 {
+				return errors.New("FACT_POOL_SCOPE")
+			}
+		}
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
 			if (f.AmountUnit == domain.BentoBoxShareAmountUnit) != (p.TridentConstantProduct != nil) {

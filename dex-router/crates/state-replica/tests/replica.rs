@@ -174,10 +174,12 @@ fn avalanche_settlement_preserves_every_parent_and_advances_once() {
         decoder_version: "avalanche-settled-swaps/1".into(),
         blocks: vec![
             facts::FactBlock {
+                liquidity: Vec::new(),
                 block: middle,
                 swaps: vec![],
             },
             facts::FactBlock {
+                liquidity: Vec::new(),
                 block: next.reference.block.clone(),
                 swaps: vec![],
             },

@@ -24,6 +24,27 @@ pub struct SwapFact {
 pub struct FactBlock {
     pub block: BlockRef,
     pub swaps: Vec<SwapFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liquidity: Vec<LiquidityFact>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LiquidityFact {
+    pub event_id: String,
+    pub tx_hash: String,
+    pub tx_index: u64,
+    pub log_index: u64,
+    pub pool_id: String,
+    pub token0: String,
+    pub token1: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipient: String,
+    pub amount0: Amount,
+    pub amount1: Amount,
+    pub amount_unit: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -57,17 +78,21 @@ impl FactBatch {
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
-        let base = self.decoder_version.strip_suffix("+trident-shares/1");
+        let liquidity_decoder = self.decoder_version.strip_suffix("+trident-shares/2");
+        let base =
+            liquidity_decoder.or_else(|| self.decoder_version.strip_suffix("+trident-shares/1"));
         let trident = base.is_some();
         let version = base.unwrap_or(&self.decoder_version);
-        if trident && !pools.iter().any(|pool| pool.protocol == crate::trident::PROFILE
-            && pool.trident_constant_product.is_some()) {
+        if trident
+            && !pools.iter().any(|pool| {
+                pool.protocol == crate::trident::PROFILE && pool.trident_constant_product.is_some()
+            })
+        {
             return Err(err("FACT_POOL_SCOPE"));
         }
         let native_bnb = version == "evm-v2-swap/2" && tip.chain_key == "evm:56";
         let pancake_v3 = version == "bsc-pancake-swaps/1" && tip.chain_key == "evm:56";
-        let native_ethereum =
-            version == "ethereum-uniswap-v2-swap/1" && tip.chain_key == "evm:1";
+        let native_ethereum = version == "ethereum-uniswap-v2-swap/1" && tip.chain_key == "evm:1";
         let uniswap_v3 = version == "uniswap-v2-v3-swaps/1"
             && matches!(
                 tip.chain_key.as_str(),
@@ -75,10 +100,8 @@ impl FactBatch {
             );
         let op_stack = version == "op-stack-v2-v3-swaps/1"
             && matches!(tip.chain_key.as_str(), "evm:10" | "evm:8453");
-        let slipstream =
-            version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
-        let sushi =
-            version == "arbitrum-sushiswap-v2-swaps/1" && tip.chain_key == "evm:42161";
+        let slipstream = version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
+        let sushi = version == "arbitrum-sushiswap-v2-swaps/1" && tip.chain_key == "evm:42161";
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
         let lfj = version == "avalanche-lfj-v21-settled-swaps/1";
         if self.schema_version != 1
@@ -181,6 +204,54 @@ impl FactBatch {
                     return Err(err("FACT_BLOCK_SEQUENCE"));
                 }
             }
+            let mut indices = BTreeSet::new();
+            for (index, event) in b.liquidity.iter().enumerate() {
+                let id = format!(
+                    "{}/{}/{}/{}",
+                    b.block.chain_key, b.block.hash, event.tx_index, event.log_index
+                );
+                if liquidity_decoder.is_none()
+                    || event.amount_unit != "bentobox-share"
+                    || event.event_id != id
+                    || !seen.insert(&event.event_id)
+                    || !indices.insert(event.log_index)
+                    || !raw_hash(&event.tx_hash)
+                {
+                    return Err(err("FACT_LIQUIDITY_IDENTITY"));
+                }
+                if index > 0 {
+                    let previous = &b.liquidity[index - 1];
+                    if event.log_index <= previous.log_index || event.tx_index < previous.tx_index {
+                        return Err(err("FACT_EVENT_SEQUENCE"));
+                    }
+                }
+                let pool = pools
+                    .iter()
+                    .find(|pool| pool.pool_id == event.pool_id)
+                    .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                if pool.protocol != crate::trident::PROFILE
+                    || pool.trident_constant_product.is_none()
+                    || pool.chain_key != b.block.chain_key
+                    || pool.token0 != event.token0
+                    || pool.token1 != event.token1
+                {
+                    return Err(err("FACT_POOL_SCOPE"));
+                }
+                match event.kind.as_str() {
+                    "MINT" | "BURN" => {
+                        crate::protocols::validate_address(&event.sender)?;
+                        crate::protocols::validate_address(&event.recipient)?;
+                    }
+                    "SYNC" if event.sender.is_empty() && event.recipient.is_empty() => {
+                        if event.amount0.0.bits() > 112 || event.amount1.0.bits() > 112 {
+                            return Err(err("FACT_LIQUIDITY_AMOUNT"));
+                        }
+                    }
+                    _ => return Err(err("FACT_LIQUIDITY_KIND")),
+                }
+                event.amount0.to_be_bytes()?;
+                event.amount1.to_be_bytes()?;
+            }
             for (j, s) in b.swaps.iter().enumerate() {
                 let id = format!(
                     "{}/{}/{}/{}",
@@ -188,6 +259,7 @@ impl FactBatch {
                 );
                 if s.event_id != id
                     || !seen.insert(&s.event_id)
+                    || !indices.insert(s.log_index)
                     || !raw_hash(&s.tx_hash)
                     || s.pool_id.is_empty()
                     || s.token0.is_empty()
@@ -224,12 +296,15 @@ impl FactBatch {
                                 && pool.protocol == crate::v2_swap::PROFILE
                                 && pool.v2.as_ref().is_some_and(|state| state.swap.is_some()))))
                     || settlement_pool
-                    || (trident && pool.protocol == crate::trident::PROFILE && pool.trident_constant_product.is_some());
+                    || (trident
+                        && pool.protocol == crate::trident::PROFILE
+                        && pool.trident_constant_product.is_some());
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
                 if (!s.amount_unit.is_empty() && (s.amount_unit != "bentobox-share" || !trident))
-                    || (s.amount_unit == "bentobox-share") != pool.trident_constant_product.is_some()
+                    || (s.amount_unit == "bentobox-share")
+                        != pool.trident_constant_product.is_some()
                 {
                     return Err(err("FACT_AMOUNT_UNIT"));
                 }
@@ -280,6 +355,11 @@ impl FactBatch {
             .map(|b| {
                 Ok(wire::FactBlock {
                     block: Some(to_block(&b.block)?),
+                    liquidity: b
+                        .liquidity
+                        .iter()
+                        .map(LiquidityFact::to_proto)
+                        .collect::<Result<_>>()?,
                     swaps: b
                         .swaps
                         .iter()
@@ -322,6 +402,11 @@ impl FactBatch {
             .map(|b| {
                 Ok(FactBlock {
                     block: from_block(b.block.ok_or_else(|| err("FACT_BLOCK_REQUIRED"))?)?,
+                    liquidity: b
+                        .liquidity
+                        .into_iter()
+                        .map(LiquidityFact::from_proto)
+                        .collect::<Result<_>>()?,
                     swaps: b
                         .swaps
                         .into_iter()
@@ -357,6 +442,47 @@ impl FactBatch {
                 .into_iter()
                 .map(from_block)
                 .collect::<Result<Vec<_>>>()?,
+        })
+    }
+}
+impl LiquidityFact {
+    fn to_proto(&self) -> Result<wire::LiquidityFact> {
+        Ok(wire::LiquidityFact {
+            event_id: self.event_id.clone(),
+            tx_hash: hex::decode(self.tx_hash.trim_start_matches("0x"))
+                .map_err(|_| err("FACT_TX_WIDTH"))?,
+            tx_index: self.tx_index,
+            log_index: self.log_index,
+            pool_id: self.pool_id.clone(),
+            token0: self.token0.clone(),
+            token1: self.token1.clone(),
+            kind: self.kind.clone(),
+            sender: self.sender.clone(),
+            recipient: self.recipient.clone(),
+            amount0: Some(to_amount(&self.amount0)?),
+            amount1: Some(to_amount(&self.amount1)?),
+            amount_unit: self.amount_unit.clone(),
+        })
+    }
+
+    fn from_proto(value: wire::LiquidityFact) -> Result<Self> {
+        if value.tx_hash.len() != 32 {
+            return Err(err("FACT_TX_WIDTH"));
+        }
+        Ok(Self {
+            event_id: value.event_id,
+            tx_hash: format!("0x{}", hex::encode(value.tx_hash)),
+            tx_index: value.tx_index,
+            log_index: value.log_index,
+            pool_id: value.pool_id,
+            token0: value.token0,
+            token1: value.token1,
+            kind: value.kind,
+            sender: value.sender,
+            recipient: value.recipient,
+            amount0: from_amount(value.amount0)?,
+            amount1: from_amount(value.amount1)?,
+            amount_unit: value.amount_unit,
         })
     }
 }
