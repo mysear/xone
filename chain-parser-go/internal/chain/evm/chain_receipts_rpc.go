@@ -278,6 +278,27 @@ func (r *nativeProofReader) fullBlock(height uint64) (ChainHeaderCommitment, Exe
 }
 func (r *nativeProofReader) fullBlockTag(tag string) (ChainHeaderCommitment, ExecutionReceiptBlock, error) {
 	raw, err := r.call("eth_getBlockByNumber", []any{tag, true})
+	if errors.Is(err, rpc.ErrResponseLimit) {
+		r.fullBodyDigest = [32]byte{}
+		raw, err = r.call("eth_getBlockByNumber", []any{tag, false})
+		if err != nil {
+			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
+		}
+		header, err := VerifyChainHeaderJSON(r.ctx, r.chainKey, raw)
+		if err != nil {
+			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
+		}
+		if strings.HasPrefix(tag, "0x") && header.Block.Number != tag {
+			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, errors.New("NATIVE_PROOF_HEIGHT")
+		}
+		if len(header.Block.Transactions) > r.limits.MaxTransactions {
+			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
+		}
+		if err := validateBlockTransactions(header.Block); err != nil {
+			return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
+		}
+		return header, ExecutionReceiptBlock{Header: raw}, nil
+	}
 	if err != nil {
 		return ChainHeaderCommitment{}, ExecutionReceiptBlock{}, err
 	}
@@ -308,6 +329,18 @@ func (r *nativeProofReader) decodeFullBlock(tag string, raw json.RawMessage) (Ch
 	return proof, ExecutionReceiptBlock{Header: header, TransactionsJSON: txs}, nil
 }
 func (r *nativeProofReader) prepareBody(header ChainHeaderCommitment, block *ExecutionReceiptBlock, retainEncoded bool) error {
+	if block.TransactionsJSON == nil && block.RawTransactions == nil {
+		raws := make([]string, len(header.Block.Transactions))
+		for i, hash := range header.Block.Transactions {
+			raw, err := r.readRawTransaction(hash)
+			if err != nil {
+				return err
+			}
+			raws[i] = raw
+		}
+		block.RawTransactions = raws
+		return nil
+	}
 	// Full JSON is an explicit authority choice for V2. Only enumerated layouts
 	// are reconstructed; another native type must supply real raw bytes.
 	raws := make([]string, len(block.TransactionsJSON))
@@ -323,13 +356,11 @@ func (r *nativeProofReader) prepareBody(header ChainHeaderCommitment, block *Exe
 			}
 			// The original response alone cannot reproduce this proof.
 			r.fullBodyDigest = [32]byte{}
-			reply, e := r.call("eth_getRawTransactionByHash", []any{header.Block.Transactions[i]})
+			raw, e := r.readRawTransaction(header.Block.Transactions[i])
 			if e != nil {
 				return e
 			}
-			if json.Unmarshal(reply, &raws[i]) != nil || !receiptHex(raws[i], -1) || len(raws[i]) <= 2 {
-				return errors.New("NATIVE_TRANSACTION_RAW_UNAVAILABLE")
-			}
+			raws[i] = raw
 			needsRaw = true
 		} else {
 			raws[i] = "0x" + hex.EncodeToString(encoded)
@@ -343,6 +374,18 @@ func (r *nativeProofReader) prepareBody(header ChainHeaderCommitment, block *Exe
 		block.TransactionsJSON = nil
 	}
 	return nil
+}
+
+func (r *nativeProofReader) readRawTransaction(hash string) (string, error) {
+	reply, err := r.call("eth_getRawTransactionByHash", []any{hash})
+	if err != nil {
+		return "", err
+	}
+	var raw string
+	if json.Unmarshal(reply, &raw) != nil || !receiptHex(raw, -1) || len(raw) <= 2 {
+		return "", errors.New("NATIVE_TRANSACTION_RAW_UNAVAILABLE")
+	}
+	return raw, nil
 }
 func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, error) {
 	switch mode {
@@ -484,6 +527,11 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 		}
 	}
 	if r.chainKey == "evm:137" {
+		if body.TransactionsJSON == nil && body.RawTransactions == nil {
+			if _, _, err = r.prepareCanonicalBody(header, &body); err != nil {
+				return empty, err
+			}
+		}
 		return r.readBorReceiptCoverage(header.Block, body, mode)
 	}
 	if err = r.prepareBody(header, &body, false); err != nil {
@@ -665,6 +713,10 @@ func (r *nativeProofReader) readBlockProof(tag string) (ChainBlockBodyProof, err
 }
 func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body ExecutionReceiptBlock) (ChainBlockBodyProof, error) {
 	var empty ChainBlockBodyProof
+	encodingAuthority := "standard-signed-json+enumerated-native-rlp/native-raw-if-required"
+	if body.TransactionsJSON == nil && body.RawTransactions == nil {
+		encodingAuthority = "native-raw"
+	}
 	canonical, system, err := r.prepareCanonicalBody(header, &body)
 	if err != nil {
 		return empty, err
@@ -687,7 +739,7 @@ func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body Executi
 	if r.chainKey == "evm:137" && height < 80084800 {
 		scope = "canonical-header-transactions/system-observations-isolated"
 	}
-	return ChainBlockBodyProof{verifiedRPCBodyDigest: r.fullBodyDigest, Block: header.Block, CanonicalBlock: canonical, Header: body.Header, HeaderCommitment: header, RawTransactions: body.RawTransactions, UncommittedSystemTransactionIDs: system, BodyCoverageScope: scope, NativeSemantics: &sem, ProofBytesUsed: r.limits.MaxBytes - r.budget.remaining, TransactionEncodingAuthority: "standard-signed-json+enumerated-native-rlp/native-raw-if-required"}, nil
+	return ChainBlockBodyProof{verifiedRPCBodyDigest: r.fullBodyDigest, Block: header.Block, CanonicalBlock: canonical, Header: body.Header, HeaderCommitment: header, RawTransactions: body.RawTransactions, UncommittedSystemTransactionIDs: system, BodyCoverageScope: scope, NativeSemantics: &sem, ProofBytesUsed: r.limits.MaxBytes - r.budget.remaining, TransactionEncodingAuthority: encodingAuthority}, nil
 }
 
 // prepareCanonicalBody prepares signed encodings for the body verifier. Bor's
@@ -709,7 +761,9 @@ func (r *nativeProofReader) prepareCanonicalBody(header ChainHeaderCommitment, b
 				}
 				system = append(system, hash)
 				canonical.Transactions = canonical.Transactions[:i]
-				body.TransactionsJSON = body.TransactionsJSON[:i]
+				if body.TransactionsJSON != nil {
+					body.TransactionsJSON = body.TransactionsJSON[:i]
+				}
 			}
 		}
 	}
