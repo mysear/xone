@@ -128,6 +128,13 @@ pub(crate) fn quote_accounts(pool: &Pool) -> crate::Result<Vec<String>> {
     }))
 }
 
+pub(crate) fn account_access(pool: &Pool) -> (Vec<&str>, Vec<&str>) {
+    pool_accounts(pool).map_or_else(
+        || (vec![pool.pool_id.as_str()], Vec::new()),
+        |accounts| (accounts.writable, accounts.read_only),
+    )
+}
+
 /// These adapters model each writable account through its owning pool.
 /// Shared read-only inputs are allowed, including mints and program config.
 pub(crate) fn blocked_pools<'a>(

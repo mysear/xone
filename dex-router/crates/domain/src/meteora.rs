@@ -594,12 +594,13 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
         return Ok(());
     }
     let mut owners = std::collections::BTreeMap::new();
+    let mut readers = Vec::new();
     let mut token_identity = None;
     let mut mints = std::collections::BTreeMap::new();
     for p in rows {
-        let mut mutable = vec![p.pool_id.clone()];
-        if let Some(m) = &p.meteora {
+        let mutable = if let Some(m) = &p.meteora {
             let d = m.pair()?;
+            let mut mutable = vec![p.pool_id.clone()];
             mutable.extend([key(&d, 152), key(&d, 184), key(&d, 552)]);
             mutable.extend(m.bin_arrays.iter().map(|a| a.address.clone()));
             if p.protocol == REWARDS_PROFILE {
@@ -628,23 +629,32 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
                     return Err(err("METEORA_SHARED_MINT_STATE"));
                 }
             }
-        }
-        if let Some(m) = &p.orca_whirlpool {
-            mutable.extend([m.vault0.clone(), m.vault1.clone(), m.oracle.clone()]);
-        }
-        if let Some(m) = &p.raydium_cpmm {
-            mutable.extend([m.vault0.clone(), m.vault1.clone()]);
-        }
-        if let Some(m) = &p.raydium_clmm {
-            mutable.extend([m.vault0.clone(), m.vault1.clone(), m.observation.clone()]);
-        }
+            readers.extend(
+                m.internal_accounts(p)?
+                    .into_iter()
+                    .filter(|account| !mutable.contains(account))
+                    .map(|account| (account, p)),
+            );
+            mutable
+        } else {
+            let (mutable, read_only) = crate::solana_pool_accounts::account_access(p);
+            readers.extend(read_only.into_iter().map(|account| (account.to_owned(), p)));
+            mutable.into_iter().map(str::to_owned).collect()
+        };
         for account in mutable {
             if owners
-                .insert(account, &p.pool_id)
-                .is_some_and(|owner| owner != &p.pool_id)
+                .insert(account, p)
+                .is_some_and(|owner| owner.pool_id != p.pool_id)
             {
                 return Err(err("METEORA_SHARED_MUTABLE_ACCOUNT"));
             }
+        }
+    }
+    for (account, reader) in readers {
+        if owners.get(&account).is_some_and(|writer| {
+            writer.pool_id != reader.pool_id && (writer.meteora.is_some() || reader.meteora.is_some())
+        }) {
+            return Err(err("METEORA_SHARED_MUTABLE_ACCOUNT"));
         }
     }
     Ok(())
