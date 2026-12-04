@@ -913,8 +913,13 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
-            let probes = || paths.iter().enumerate()
-                .filter(|(_, path)| &path.amount_in <= max_input)
+            let affordable = || paths.iter().enumerate()
+                .filter(|(_, path)| &path.amount_in <= max_input);
+            let probes = || affordable()
+                // A full-order probe cannot start a split. Leave it available
+                // after smaller probes, when its actual target can be reduced.
+                .filter(|(_, path)| path.output_target() < output)
+                .chain(affordable().filter(|(_, path)| path.output_target() >= output))
                 .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
             let oversized_probes = paths.iter().enumerate()
                 .filter(|(_, path)| &path.amount_in > max_input)
