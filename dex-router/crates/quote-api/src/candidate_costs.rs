@@ -499,7 +499,12 @@ impl Model {
                 ));
                 self.check_request()?;
                 if Instant::now() >= self.fee_cutoff {
-                    return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
+                    // The execution and bank fee were already audited. Keep
+                    // them with the raw candidate if valuation consumed the
+                    // remaining fee budget. The next plan will hit the
+                    // normal fee cutoff before any additional execution.
+                    self.evidence.insert(plan_hash.to_owned(), evidence);
+                    return self.missing("SIMULATION_DEADLINE_EXHAUSTED");
                 }
             }
             if let Some(Err(error)) = self.solana_price.as_ref() {
