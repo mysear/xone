@@ -97,7 +97,8 @@ pub(super) struct QuoteBounds {
     selected_outside_grid: bool,
 }
 
-pub(super) struct AllocationBounds {
+pub(super) struct AllocationBounds<'a> {
+    pub(super) funds: Option<xone_routing::Funds<'a>>,
     pub(super) deadline_hit: bool,
     pub(super) attained: Option<Bound>,
     pub(super) single_route_evaluations: usize,
@@ -189,7 +190,7 @@ pub(super) fn evaluate<'a>(
     paths: impl IntoIterator<Item = &'a [Edge]>,
     objective: Objective<'_>,
     search: BoundSearch<'_>,
-    allocation: AllocationBounds,
+    allocation: AllocationBounds<'_>,
     limits: OptimizationLimits,
 ) -> Result<QuoteBounds> {
     let paths = paths.into_iter().collect::<Vec<_>>();
@@ -283,7 +284,12 @@ pub(super) fn evaluate<'a>(
         return Ok(bounds);
     };
     if bounds.retained.is_none() {
-        match index.evaluate_controlled(paths, objective, &search.control) {
+        let retained = if let Some(funds) = allocation.funds {
+            index.evaluate_funded_controlled(&paths, objective, funds, &search.control)
+        } else {
+            index.evaluate_controlled(paths, objective, &search.control)
+        };
+        match retained {
             Err(error) if error.0 == BOUND_MISMATCH => bounds.retained_mismatch = true,
             result => bounds.retained = result?,
         }

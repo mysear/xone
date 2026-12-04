@@ -852,6 +852,7 @@ impl Api {
                         candidates.budget_exhausted,
                     ),
                     objective_bounds::AllocationBounds {
+                        funds: Some(funds),
                         single_route_evaluations: optimized.single_route_evaluations,
                         deadline_hit: optimized.refinement_deadline_hit,
                         attained: optimized.attained_amount_bound,

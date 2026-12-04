@@ -131,6 +131,118 @@ impl<'a> PoolIndex<'a> {
         self.evaluate_while(paths, objective, || !interrupted(control))
     }
 
+    /// A funded allocation containing Trident consists of one full-size route.
+    /// Replay those routes independently and bound the other allocations with
+    /// the usual reserve curves. A failed replay leaves the certificate open.
+    pub fn evaluate_funded_controlled(
+        &self,
+        paths: &[&[Edge]],
+        objective: Objective<'_>,
+        funds: xone_routing::Funds<'_>,
+        control: &SearchControl<'_>,
+    ) -> Result<Option<Bound>> {
+        let (trident, ordinary): (Vec<_>, Vec<_>) = paths.iter().copied().partition(|path| {
+            path.iter()
+                .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+        });
+        if trident.is_empty() {
+            return self.evaluate_controlled(ordinary, objective, control);
+        }
+        if interrupted(control) {
+            return Ok(None);
+        }
+        let state = self
+            .by_id
+            .iter()
+            .map(|(id, pool)| ((*id).into(), (**pool).clone()))
+            .collect();
+        let zero = Amount::zero();
+        let maximum = Amount((BigUint::one() << 256usize) - BigUint::one());
+        let (kind, selected, mut limit) = match objective {
+            Objective::ExactIn {
+                input,
+                selected_output,
+            } => {
+                let replay = xone_routing::ExactInSnapshot::new(&state, Some(funds))?;
+                let mut best = BigUint::zero();
+                for path in trident {
+                    if interrupted(control) {
+                        return Ok(None);
+                    }
+                    let Ok(amount) = replay.quote(path, input) else {
+                        return Ok(None);
+                    };
+                    best = best.max(amount.0);
+                }
+                ("GROSS_OUTPUT_UPPER_BOUND", selected_output, best)
+            }
+            Objective::ExactOut {
+                output,
+                selected_input,
+            } => {
+                let replay = xone_routing::exact_out::ExactOutSnapshot::new(&state, Some(funds))?;
+                let mut best = maximum.0.clone();
+                for path in trident {
+                    if interrupted(control) {
+                        return Ok(None);
+                    }
+                    let Ok(quote) = replay.quote(path, output) else {
+                        return Ok(None);
+                    };
+                    best = best.min(quote.amount_in.0);
+                }
+                ("REQUIRED_INPUT_LOWER_BOUND", selected_input, best)
+            }
+        };
+        let exact_out = matches!(objective, Objective::ExactOut { .. });
+        if !ordinary.is_empty() {
+            let neutral = match objective {
+                Objective::ExactIn { input, .. } => Objective::ExactIn {
+                    input,
+                    selected_output: &zero,
+                },
+                Objective::ExactOut { output, .. } => Objective::ExactOut {
+                    output,
+                    selected_input: &maximum,
+                },
+            };
+            let ordinary_bound = match self.evaluate_controlled(ordinary, neutral, control) {
+                Err(error) if error.0 == BOUND_MISMATCH => return Ok(None),
+                result => result?,
+            };
+            let Some(bound) = ordinary_bound else {
+                return Ok(None);
+            };
+            let other = bound
+                .limit_atoms
+                .parse::<BigUint>()
+                .map_err(|_| err(BOUND_MISMATCH))?;
+            limit = if exact_out {
+                limit.min(other)
+            } else {
+                limit.max(other)
+            };
+        }
+        if interrupted(control) {
+            return Ok(None);
+        }
+        let gap = if exact_out && limit <= selected.0 {
+            &selected.0 - &limit
+        } else if !exact_out && limit >= selected.0 {
+            &limit - &selected.0
+        } else {
+            return Err(err(BOUND_MISMATCH));
+        };
+        Ok(Some(Bound {
+            scope: "RETAINED_FUNDED_PATHS_WITH_EXCLUSIVE_TRIDENT_SETTLEMENT",
+            objective: kind,
+            candidate_paths: paths.len(),
+            limit_atoms: limit.to_string(),
+            gap_atoms: gap.to_string(),
+            strict_delivery: false,
+        }))
+    }
+
     pub(super) fn evaluate_while<'path>(
         &self,
         paths: impl IntoIterator<Item = &'path [Edge]>,
