@@ -583,7 +583,8 @@ fn fee_bank(result: &Value, block: &xone_domain::BlockRef) -> Result<Value> {
     }
     Ok(
         json!({"slot":slot,"blockhash":block.hash,"messageSha256":amounts["messageSha256"],
-        "feeResponseHash":amounts["feeResponseHash"],"accountSnapshotHash":amounts["accountSnapshotHash"]}),
+        "feeResponseHash":amounts["feeResponseHash"],"accountSnapshotHash":amounts["accountSnapshotHash"],
+        "networkFeeLamports":amounts["networkFeeNative"]}),
     )
 }
 

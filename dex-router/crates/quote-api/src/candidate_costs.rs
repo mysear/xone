@@ -1269,6 +1269,8 @@ fn audited_solana_fee(
     if !evidence["rejection"].is_null()
         || evidence["actualInput"] != input.to_string()
         || evidence["actualOutput"] != output.to_string()
+        || evidence["feeAtoms"] != evidence["feeBank"]["networkFeeLamports"]
+        || (!evidence["routeLegs"].is_null() && evidence["routeIntermediateBalancesReconciled"] != true)
         || (token == xone_domain::pump_amm::WSOL
             && evidence[if exact_out {
                 "sourceTokenProgram"
@@ -1678,7 +1680,7 @@ mod tests {
         let reference = &snapshot.reference;
         let mut evidence = json!({"planHash":"plan","quoteViewId":"view","snapshotRef":reference,
             "caller":context.caller,"recipient":context.recipient,"sellToken":context.sell_token,"buyToken":context.buy_token,
-            "feeBank":{"blockhash":reference.block.hash,"slot":reference.block.number_or_slot},
+            "feeBank":{"blockhash":reference.block.hash,"slot":reference.block.number_or_slot,"networkFeeLamports":"11"},
             "quoteBankCoverage":{"authority":"OWNER_VERSIONED_QUOTE_ACCOUNTS"},"actualInput":"12","actualOutput":"10",
             "destinationTokenProgram":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","feeAtoms":"11"});
         evidence["bindingHash"] = xone_domain::hash(&evidence).unwrap().into();
