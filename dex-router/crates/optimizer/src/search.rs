@@ -633,6 +633,7 @@ impl Solver<'_, '_, '_> {
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
         let mut best_cell: Option<(BigUint, BigUint, usize)> = None;
         let mut amount_limit_reached = false;
+        let mut grid_evaluation_limit = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
             'states: for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
@@ -662,7 +663,7 @@ impl Solver<'_, '_, '_> {
                                     .check(self.best.is_some() || best_cell.is_some())?;
                                 if self.evaluations.saturating_add(1) >= self.limits.max_evaluations
                                 {
-                                    self.exhausted = true;
+                                    grid_evaluation_limit = true;
                                     // Cached shard prices can still form a complete split.
                                     continue;
                                 }
@@ -736,9 +737,9 @@ impl Solver<'_, '_, '_> {
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
         }
-        // The grid uses a phase-local traversal cap. Preserve its replayed
-        // winner and let the ordered search use the remaining request budget.
-        Ok(!amount_limit_reached && !grid_traversal_exhausted)
+        // Preserve the replayed grid winner. If the probe cap left no winner,
+        // the ordered search can still use the evaluation reserved for replay.
+        Ok(!amount_limit_reached && !grid_traversal_exhausted && !grid_evaluation_limit)
     }
 
     fn enumerate(
