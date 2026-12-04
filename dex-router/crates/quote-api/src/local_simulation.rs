@@ -28,13 +28,13 @@ use xone_execution_plan::{
 use xone_simulation::{
     evm_fixture::{
         FixtureState, NativeFeeMeasurements, SimulationBudget, TransactionContext,
-        SINGLETON_SIMULATOR_VERSION,
+        SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
     },
     revm_backend::StateImage,
     worker::{
         executable_sha256, LocalSimulationBundle, SignedEvmTransaction, SingletonOrder,
         WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
-        WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit,
+        WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit, WorkerTrident,
         MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
     },
     worker_op::OpReceiptCommitment,
@@ -158,6 +158,51 @@ impl Selection {
         }
     }
 }
+fn trident_order(config: &ConfigSnapshot, cached: &Selection) -> Result<Option<WorkerTrident>> {
+    let edges = match cached {
+        Selection::ExactIn(quote) => {
+            let [route] = quote.plan.allocation.routes.as_slice() else {
+                return Ok(None);
+            };
+            &route.path.edges
+        }
+        Selection::ExactOut(quote) => {
+            let [route] = quote.plan.allocation.routes.as_slice() else {
+                return Ok(None);
+            };
+            &route.edges
+        }
+    };
+    let Some(first) = edges
+        .first()
+        .filter(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    else {
+        return Ok(None);
+    };
+    let executor = cached
+        .view()
+        .pools
+        .iter()
+        .find(|pool| pool.pool_id == first.pool_id)
+        .and_then(|pool| crate::trident_execution::executor(&config.config.api, pool))
+        .filter(|executor| {
+            config
+                .config
+                .simulation
+                .allowed_targets
+                .contains(&executor.contract.address)
+        })
+        .ok_or_else(|| err("EXECUTION_TARGET_NOT_ALLOWED"))?;
+    let plan = match cached {
+        Selection::ExactIn(quote) => SingletonOrder::ExactIn(Box::new(quote.plan.clone())),
+        Selection::ExactOut(quote) => SingletonOrder::ExactOut(Box::new(quote.plan.clone())),
+    };
+    Ok(Some(WorkerTrident {
+        plan,
+        executor: executor.clone(),
+    }))
+}
+
 fn singleton_order(config: &ConfigSnapshot, cached: &Selection) -> Result<WorkerSingleton> {
     let unsupported = || err("EXECUTION_ADAPTER_UNSUPPORTED");
     let (pool_id, plan) = match cached {
@@ -242,7 +287,7 @@ pub(crate) struct LocalSimulation {
 // These small values are taken from the exact request serialized to child stdin.
 // Keeping them together also makes the reported fee context unambiguous.
 struct ExecutionCommitment {
-    singleton: Option<SingletonCommitment>,
+    standalone: Option<StandaloneCommitment>,
     wrap: Option<crate::wrapped_funding::Commitment>,
     op: Option<OpReceiptCommitment>,
     binding_hash: String,
@@ -260,7 +305,8 @@ struct ExecutionCommitment {
     split_receipt: Option<Value>,
     split_executor: Option<ordered_v2::SplitExecutor>,
 }
-struct SingletonCommitment {
+struct StandaloneCommitment {
+    simulator_version: &'static str,
     context: xone_execution_plan::Context,
     fixture_hash: String,
     budget: SimulationBudget,
@@ -455,10 +501,46 @@ impl PreparedExecution {
                     .as_ref()
                     .map(|s| s.expected_executor.clone())
             });
-        let mut singleton_commitment = None;
-        let (binding_hash, transaction, executor, quote_kind) = if let Some(singleton) =
-            &request.singleton
+        let mut standalone_commitment = None;
+        let (binding_hash, transaction, executor, quote_kind) = if let Some(trident) =
+            &request.trident
         {
+            let invalid = || Failure::new("SIMULATION_WORKER_BINDING", "trident");
+            if request.singleton.is_some()
+                || request.bound.is_some()
+                || request.exact_out_bound.is_some()
+                || request.split.is_some()
+                || request.shared_suffix.is_some()
+                || request.shared_prefix.is_some()
+                || request.shared_dag.is_some()
+                || request.prepared.is_some()
+                || request.op_user.is_some()
+                || request.direct_wrap.is_some()
+                || !request
+                    .allowed_targets
+                    .contains(&trident.executor.contract.address)
+            {
+                return Err(invalid());
+            }
+            let bound = trident.bind(&request.pools).map_err(|_| invalid())?;
+            let (context, kind) = match &trident.plan {
+                SingletonOrder::ExactIn(plan) => (&plan.context, "EXACT_IN"),
+                SingletonOrder::ExactOut(plan) => (&plan.context, "EXACT_OUT"),
+            };
+            standalone_commitment = Some(StandaloneCommitment {
+                simulator_version: TRIDENT_SIMULATOR_VERSION,
+                context: context.clone(),
+                fixture_hash: hash(&request.fixture).map_err(|_| invalid())?,
+                budget: request.budget.clone(),
+                signed_transaction_hash: None,
+            });
+            (
+                bound.binding_hash,
+                bound.transaction,
+                json!(bound.executor),
+                kind,
+            )
+        } else if let Some(singleton) = &request.singleton {
             let invalid = || Failure::new("SIMULATION_WORKER_BINDING", "singleton");
             if request.bound.is_some()
                 || request.exact_out_bound.is_some()
@@ -478,7 +560,8 @@ impl PreparedExecution {
                 SingletonOrder::ExactIn(plan) => (&plan.context, "EXACT_IN"),
                 SingletonOrder::ExactOut(plan) => (&plan.context, "EXACT_OUT"),
             };
-            singleton_commitment = Some(SingletonCommitment {
+            standalone_commitment = Some(StandaloneCommitment {
+                simulator_version: SINGLETON_SIMULATOR_VERSION,
                 context: context.clone(),
                 fixture_hash: hash(&request.fixture).map_err(|_| invalid())?,
                 budget: request.budget.clone(),
@@ -584,7 +667,7 @@ impl PreparedExecution {
             input: output.0,
             commitment: ExecutionCommitment {
                 op,
-                singleton: singleton_commitment,
+                standalone: standalone_commitment,
                 binding_hash,
                 transaction,
                 executor,
@@ -1281,8 +1364,11 @@ impl LocalSimulation {
     ) -> std::result::Result<WorkerRequest, Failure> {
         self.validate_price_identity(cached)?;
         let allowed = &config.config.simulation.allowed_targets;
-        let singleton = self
-            .uses_singleton_cancun()
+        let trident = trident_order(config, cached).map_err(|e| Failure::new(&e.0, "binding"))?;
+        if trident.is_some() && shared_candidate.is_some() {
+            return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "trident"));
+        }
+        let singleton = (trident.is_none() && self.uses_singleton_cancun())
             .then(|| singleton_order(config, cached))
             .transpose()
             .map_err(|e| Failure::new(&e.0, "binding"))?;
@@ -1318,27 +1404,30 @@ impl LocalSimulation {
         } else {
             None
         };
-        let split = if shared_candidate.is_none() {
+        let split = if shared_candidate.is_none() && trident.is_none() {
             self.split_binding(cached, allowed)
                 .map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
             None
         };
-        let (bound, exact_out_bound) =
-            if split.is_some() || singleton.is_some() || shared_candidate.is_some() {
-                if prepared.is_some() || signed.is_some() || self.has_op_source() {
-                    return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"));
-                }
-                (None, None)
-            } else {
-                match self
-                    .direct_binding(cached, allowed)
-                    .map_err(|e| Failure::new(&e.0, "binding"))?
-                {
-                    DirectBinding::ExactIn(bound) => (Some(bound), None),
-                    DirectBinding::ExactOut(bound) => (None, Some(bound)),
-                }
-            };
+        let (bound, exact_out_bound) = if split.is_some()
+            || singleton.is_some()
+            || trident.is_some()
+            || shared_candidate.is_some()
+        {
+            if prepared.is_some() || signed.is_some() || self.has_op_source() {
+                return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"));
+            }
+            (None, None)
+        } else {
+            match self
+                .direct_binding(cached, allowed)
+                .map_err(|e| Failure::new(&e.0, "binding"))?
+            {
+                DirectBinding::ExactIn(bound) => (Some(bound), None),
+                DirectBinding::ExactOut(bound) => (None, Some(bound)),
+            }
+        };
         let genesis = self.checked_genesis(config, cached)?;
         let op_user = match (&self.bundle.op_attributes_calldata, signed) {
             (Some(attributes), Some(signed)) if prepared.is_none() => Some(WorkerOpUser {
@@ -1355,7 +1444,7 @@ impl LocalSimulation {
                 ))
             }
         };
-        let wrap_model = if shared_candidate.is_none() {
+        let wrap_model = if shared_candidate.is_none() && trident.is_none() {
             self.wrap_model(cached, split.is_some())
         } else {
             None
@@ -1396,6 +1485,7 @@ impl LocalSimulation {
                 .unwrap_or_else(|| self.bundle.transaction_context.clone())
         };
         let request = WorkerRequest {
+            trident,
             singleton,
             direct_wrap,
             op_user,
@@ -1755,7 +1845,7 @@ fn diagnostic_response(
             return Err(bad());
         }
     }
-    if let Some(singleton) = &commitment.singleton {
+    if let Some(singleton) = &commitment.standalone {
         let invalid = || Failure::new("SIMULATION_WORKER_BINDING", "singleton_receipt");
         let mut typed: xone_simulation::evm_fixture::SimulationOutcome =
             serde_json::from_value(outcome.clone()).map_err(|_| invalid())?;
@@ -1769,7 +1859,7 @@ fn diagnostic_response(
         .map_err(|_| invalid())?;
         if receipt != expected
             || typed.source_fixture_hash != singleton.fixture_hash
-            || typed.simulator_version != SINGLETON_SIMULATOR_VERSION
+            || typed.simulator_version != singleton.simulator_version
             || typed.signed_transaction_hash != singleton.signed_transaction_hash
             || typed.execution.sender_nonce_before != commitment.transaction_context.nonce
             || typed.execution.sender_nonce_before.checked_add(1)
@@ -1883,7 +1973,7 @@ fn diagnostic_response(
             hex::decode(&value[2..])
                 .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "native_fee_balances"))
         };
-        if commitment.singleton.is_none() && commitment.transaction.value != Amount::zero() {
+        if commitment.standalone.is_none() && commitment.transaction.value != Amount::zero() {
             return Err(Failure::new(
                 "SIMULATION_WORKER_PROTOCOL",
                 "native_fee_balances",
@@ -1897,7 +1987,7 @@ fn diagnostic_response(
             beneficiary_before: native.coinbase_before,
             beneficiary_after: native.coinbase_after,
         };
-        if let Some(singleton) = &commitment.singleton {
+        if let Some(singleton) = &commitment.standalone {
             use xone_domain::singleton::ZERO_ADDRESS;
             let invalid =
                 || Failure::new("SIMULATION_WORKER_PROTOCOL", "singleton_native_balances");
@@ -1951,7 +2041,11 @@ fn diagnostic_response(
             .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "native_fee_balances"))?;
         returned_priority = serde_json::to_value(&payer_cost.priority_returned_to_payer)
             .map_err(|_| Failure::new("SIMULATION_WORKER_PROTOCOL", "native_fee_balances"))?;
-        let scope = if commitment.singleton.is_some() {
+        let scope = if commitment
+            .standalone
+            .as_ref()
+            .is_some_and(|entry| entry.simulator_version == SINGLETON_SIMULATOR_VERSION)
+        {
             "BOUND_SINGLETON_TRANSACTION_AFTER_SWAP_TRANSFERS"
         } else {
             "ZERO_VALUE_BOUND_ERC20_TRANSACTION"
@@ -2102,7 +2196,7 @@ fn diagnostic_response(
     }
     let success = outcome["matches_plan"] == true && outcome["execution"]["status"] == "SUCCESS";
     let level = if commitment
-        .singleton
+        .standalone
         .as_ref()
         .is_some_and(|value| value.signed_transaction_hash.is_some())
     {
@@ -2480,7 +2574,7 @@ mod tests {
     fn diagnostic_commitment(gas_price: &str) -> ExecutionCommitment {
         ExecutionCommitment {
             op: None,
-            singleton: None,
+            standalone: None,
             binding_hash: "binding".into(),
             quote_kind: "EXACT_IN",
             expected_preparation: None,
@@ -2972,6 +3066,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            trident: None,
             singleton: None,
             direct_wrap: None,
             op_user: None,
@@ -3270,6 +3365,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            trident: None,
             singleton: None,
             direct_wrap: None,
             op_user: None,

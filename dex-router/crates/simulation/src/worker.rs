@@ -197,6 +197,8 @@ pub fn historical_op_fork(
 #[serde(deny_unknown_fields)]
 pub struct WorkerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trident: Option<WorkerTrident>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub singleton: Option<WorkerSingleton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_wrap: Option<evm_fixture::WrapSequence>,
@@ -301,9 +303,37 @@ impl SignedEvmTransaction {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum SingletonOrder {
+pub enum StandaloneSwapOrder {
     ExactIn(Box<Plan>),
     ExactOut(Box<ExactOutPlan>),
+}
+pub type SingletonOrder = StandaloneSwapOrder;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerTrident {
+    pub plan: StandaloneSwapOrder,
+    pub executor: xone_execution_plan::trident::Executor,
+}
+impl WorkerTrident {
+    fn plan(&self) -> evm_fixture::TridentPlan<'_> {
+        match &self.plan {
+            StandaloneSwapOrder::ExactIn(plan) => evm_fixture::TridentPlan::ExactIn(plan),
+            StandaloneSwapOrder::ExactOut(plan) => evm_fixture::TridentPlan::ExactOut(plan),
+        }
+    }
+
+    pub fn bind(&self, pools: &[Pool]) -> Result<xone_execution_plan::trident::BoundTridentSwap> {
+        use xone_execution_plan::trident;
+        match &self.plan {
+            StandaloneSwapOrder::ExactIn(plan) => {
+                trident::bind_exact_in(plan, pools, &self.executor)
+            }
+            StandaloneSwapOrder::ExactOut(plan) => {
+                trident::bind_exact_out(plan, pools, &self.executor)
+            }
+        }
+    }
 }
 impl WorkerSingleton {
     fn executor(&self) -> v4_single::Executor<'_> {
@@ -413,7 +443,34 @@ pub fn run_stdio() -> Result<()> {
     } else {
         None
     };
-    let result = if let Some(shared) = &request.shared_dag {
+    let result = if let Some(trident) = &request.trident {
+        if request.singleton.is_some()
+            || request.direct_wrap.is_some()
+            || request.split.is_some()
+            || request.bound.is_some()
+            || request.exact_out_bound.is_some()
+            || request.prepared.is_some()
+            || request.op_user.is_some()
+            || request.shared_dag.is_some()
+            || request.shared_prefix.is_some()
+            || request.shared_suffix.is_some()
+            || !request
+                .allowed_targets
+                .contains(&trident.executor.contract.address)
+        {
+            return Err(err("SIMULATION_WORKER_BINDING"));
+        }
+        evm_fixture::simulate_trident(
+            trident.plan(),
+            &request.pools,
+            &trident.executor,
+            &request.fixture,
+            &request.transaction_context,
+            &request.budget,
+            control,
+        )
+        .map(Completed::Plain)
+    } else if let Some(shared) = &request.shared_dag {
         if request.shared_prefix.is_some()
             || request.shared_suffix.is_some()
             || request.singleton.is_some()

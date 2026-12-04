@@ -2737,6 +2737,13 @@ async fn quote_options(
                 let curve_ng_template =
                     available && curve_ng_execution::executor(&api, pool).is_some();
                 let trident_template = available && trident_executor.is_some();
+                let trident_local = available && trident_executor.is_some_and(|executor| {
+                    api.config.config.simulation.allowed_targets.contains(&executor.contract.address)
+                        && api.local_simulation.as_ref().is_some_and(|backend| {
+                            backend.matches_snapshot(&v.reference, &configured.genesis_hash)
+                                && !backend.has_op_source()
+                        })
+                });
                 let mut entry = json!({
                     "protocolViewId":protocol_view.view_id,
                     "capabilities":capability,
@@ -2751,7 +2758,7 @@ async fn quote_options(
                     "available": available,
                     "unavailableReason": reason,
                     "transactionBuildEndpoint":(v4_template || curve_ng_template || trident_template).then_some("/v1/quotes/{id}/build"),
-                    "execution": {"evmIndependentLocalSimulation":evm_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
+                    "execution": {"evmIndependentLocalSimulation":evm_local || trident_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
                 });
                 if available && trident {
                     let (numerator, denominator) =
