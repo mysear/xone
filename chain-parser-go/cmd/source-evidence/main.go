@@ -91,6 +91,18 @@ func run() error {
 		if err != nil || len(data) > provenance.MaxEvidenceBytes {
 			return errors.New("EVIDENCE_INPUT_LIMIT")
 		}
+		var kind struct {
+			Schema string `json:"schema"`
+		}
+		if err = json.Unmarshal(data, &kind); err != nil {
+			return errors.New("EVIDENCE_JSON")
+		}
+		if kind.Schema == tridentEvidenceSchema {
+			if *bootstrap != "" {
+				return errors.New("EVIDENCE_TRIDENT_ARGUMENTS")
+			}
+			return verifyTrident(data)
+		}
 		var evidence provenance.Evidence
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		decoder.DisallowUnknownFields()

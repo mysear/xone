@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -27,6 +28,21 @@ type tridentRPCObservation struct {
 	Method   string          `json:"method"`
 	Params   json.RawMessage `json:"params"`
 	Response json.RawMessage `json:"response"`
+	Status   int             `json:"status,omitempty"`
+}
+
+const tridentEvidenceSchema = "trident-pool-state-rpc-observation/v1"
+
+type tridentEvidence struct {
+	Schema                        string                  `json:"schema"`
+	Block                         domain.BlockRef         `json:"block"`
+	GenesisHash                   string                  `json:"genesis_hash"`
+	PoolConfig                    config.PoolConfig       `json:"pool_config"`
+	Pool                          domain.Pool             `json:"pool"`
+	PoolStateHash                 string                  `json:"pool_state_sha256"`
+	Observations                  []tridentRPCObservation `json:"observations"`
+	ProviderFailureDomainVerified bool                    `json:"provider_failure_domain_verified"`
+	ProductionReady               bool                    `json:"production_ready"`
 }
 
 func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, poolPath, output string) error {
@@ -61,7 +77,7 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 		client := rpc.New([]string{endpoint}, 30*time.Second, 2<<20)
 		defer client.HTTP.CloseIdleConnections()
 		source := []string{"primary", "witness"}[index]
-		client.SetRecorder(func(_ context.Context, _, method string, params json.RawMessage, response []byte) error {
+		client.SetHTTPRecorder(func(_ context.Context, _, method string, params json.RawMessage, response []byte, status int) error {
 			recorderMu.Lock()
 			defer recorderMu.Unlock()
 			remaining -= len(params) + len(response) + len(method) + 128
@@ -69,44 +85,23 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 				return errors.New("EVIDENCE_TRIDENT_CAPTURE_LIMIT")
 			}
 			observations = append(observations, tridentRPCObservation{
-				Source: source, Method: method, Params: bytes.Clone(params), Response: bytes.Clone(response),
+				Source: source, Method: method, Params: bytes.Clone(params), Response: bytes.Clone(response), Status: status,
 			})
 			return nil
 		})
-		var remoteChain string
-		if err := client.Call(ctx, "eth_chainId", []any{}, &remoteChain); err != nil {
-			return fmt.Errorf("EVIDENCE_TRIDENT_%s_CHAIN: %w", source, err)
-		}
-		id, err := strconv.ParseUint(strings.TrimPrefix(remoteChain, "0x"), 16, 64)
-		if err != nil || remoteChain != fmt.Sprintf("0x%x", id) || strconv.FormatUint(id, 10) != chainID {
-			return errors.New("EVIDENCE_TRIDENT_CHAIN_ID")
-		}
-		adapter := evm.Adapter{Client: client, Chain: config.Chain{Key: chain, Genesis: genesisHash, Pools: []config.PoolConfig{pool}}}
-		genesis, err := adapter.Header(ctx, "0x0")
-		if err != nil || genesis.Number != 0 || genesis.Hash != genesisHash {
-			return errors.New("EVIDENCE_TRIDENT_GENESIS")
-		}
-		observed, pools, err := adapter.ReadState(ctx, tag, false)
+		observed, poolState, digest, err := readTridentSource(ctx, client, chainID, tag, blockHash, genesisHash, height, pool)
 		if err != nil {
 			return fmt.Errorf("EVIDENCE_TRIDENT_%s_STATE: %w", source, err)
 		}
-		if observed.Hash != blockHash || observed.Number != height || len(pools) != 1 {
-			return errors.New("EVIDENCE_TRIDENT_BLOCK_MISMATCH")
-		}
-		digest, err := domain.Hash(pools[0])
-		if err != nil {
-			return err
-		}
 		if index == 0 {
-			block, state, stateHash = observed, pools[0], digest
+			block, state, stateHash = observed, poolState, digest
 		} else if observed != block || digest != stateHash {
 			return errors.New("EVIDENCE_TRIDENT_WITNESS_MISMATCH")
 		}
 	}
-	bundle, err := json.MarshalIndent(map[string]any{
-		"schema": "trident-pool-state-rpc-observation/v1", "block": block, "genesis_hash": genesisHash,
-		"pool_config": pool, "pool": state, "pool_state_sha256": stateHash, "observations": observations,
-		"provider_failure_domain_verified": false, "production_ready": false,
+	bundle, err := json.MarshalIndent(tridentEvidence{
+		Schema: tridentEvidenceSchema, Block: block, GenesisHash: genesisHash, PoolConfig: pool,
+		Pool: state, PoolStateHash: stateHash, Observations: observations,
 	}, "", "  ")
 	if err != nil || len(bundle) >= provenance.MaxEvidenceBytes {
 		return errors.New("EVIDENCE_TRIDENT_CAPTURE_LIMIT")
@@ -115,6 +110,135 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{"block": block, "pool_id": state.PoolID, "pool_state_sha256": stateHash})
+}
+
+func readTridentSource(ctx context.Context, client *rpc.Client, chainID, tag, blockHash, genesisHash string, height uint64, pool config.PoolConfig) (domain.BlockRef, domain.Pool, string, error) {
+	chain := "evm:" + chainID
+	var remoteChain string
+	if err := client.Call(ctx, "eth_chainId", []any{}, &remoteChain); err != nil {
+		return domain.BlockRef{}, domain.Pool{}, "", err
+	}
+	id, err := strconv.ParseUint(strings.TrimPrefix(remoteChain, "0x"), 16, 64)
+	if err != nil || remoteChain != fmt.Sprintf("0x%x", id) || strconv.FormatUint(id, 10) != chainID {
+		return domain.BlockRef{}, domain.Pool{}, "", errors.New("EVIDENCE_TRIDENT_CHAIN_ID")
+	}
+	adapter := evm.Adapter{Client: client, Chain: config.Chain{Key: chain, Genesis: genesisHash, Pools: []config.PoolConfig{pool}}}
+	genesis, err := adapter.Header(ctx, "0x0")
+	if err != nil || genesis.Number != 0 || genesis.Hash != genesisHash {
+		return domain.BlockRef{}, domain.Pool{}, "", errors.New("EVIDENCE_TRIDENT_GENESIS")
+	}
+	observed, pools, err := adapter.ReadState(ctx, tag, false)
+	if err != nil {
+		return domain.BlockRef{}, domain.Pool{}, "", err
+	}
+	if observed.Hash != blockHash || observed.Number != height || len(pools) != 1 {
+		return domain.BlockRef{}, domain.Pool{}, "", errors.New("EVIDENCE_TRIDENT_BLOCK_MISMATCH")
+	}
+	digest, err := domain.Hash(pools[0])
+	if err != nil {
+		return domain.BlockRef{}, domain.Pool{}, "", err
+	}
+	return observed, pools[0], digest, nil
+}
+
+type tridentReplayTransport struct {
+	mu           sync.Mutex
+	observations []tridentRPCObservation
+	next         int
+}
+
+func (t *tridentReplayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if t.next >= len(t.observations) || req.Method != http.MethodPost || req.Body == nil {
+		return nil, errors.New("EVIDENCE_TRIDENT_UNEXPECTED_RPC")
+	}
+	var request struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&request); err != nil {
+		return nil, errors.New("EVIDENCE_TRIDENT_REPLAY_REQUEST")
+	}
+	observation := t.observations[t.next]
+	var observedParams, requestedParams bytes.Buffer
+	if observation.Method != request.Method ||
+		json.Compact(&observedParams, observation.Params) != nil ||
+		json.Compact(&requestedParams, request.Params) != nil ||
+		!bytes.Equal(observedParams.Bytes(), requestedParams.Bytes()) {
+		return nil, errors.New("EVIDENCE_TRIDENT_REPLAY_SEQUENCE")
+	}
+	t.next++
+	status := observation.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	// Re-compact the stored JSON so the capture file's indentation does not
+	// consume the RPC response budget used during the original read.
+	var response bytes.Buffer
+	if json.Compact(&response, observation.Response) != nil {
+		return nil, errors.New("EVIDENCE_TRIDENT_REPLAY_RESPONSE")
+	}
+	return &http.Response{
+		StatusCode: status, Body: io.NopCloser(bytes.NewReader(response.Bytes())),
+		Header:  http.Header{"Content-Type": []string{"application/json"}},
+		Request: req, ContentLength: int64(response.Len()),
+	}, nil
+}
+
+func verifyTrident(data []byte) error {
+	var evidence tridentEvidence
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&evidence) != nil || decoder.Decode(new(any)) != io.EOF ||
+		evidence.Schema != tridentEvidenceSchema || evidence.ProviderFailureDomainVerified || evidence.ProductionReady ||
+		len(evidence.Observations) == 0 || len(evidence.Observations) > 256 ||
+		!evidenceBlockHash(evidence.Block.Hash) || !evidenceBlockHash(evidence.GenesisHash) ||
+		!strings.HasPrefix(evidence.Block.ChainKey, "evm:") || domain.ValidateChain(evidence.Block.ChainKey) != nil ||
+		!validTridentEvidencePool(evidence.PoolConfig) {
+		return errors.New("EVIDENCE_TRIDENT_FORMAT")
+	}
+	expected, err := domain.Hash(evidence.Pool)
+	if err != nil || expected != evidence.PoolStateHash {
+		return errors.New("EVIDENCE_TRIDENT_STATE_HASH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const replayURL = "https://trident-evidence.invalid"
+	transports := map[string]*tridentReplayTransport{"primary": {}, "witness": {}}
+	for _, item := range evidence.Observations {
+		transport := transports[item.Source]
+		if transport == nil || len(item.Response) > 4<<20 || (item.Status != 0 && (item.Status < 100 || item.Status > 599)) {
+			return errors.New("EVIDENCE_TRIDENT_FORMAT")
+		}
+		transport.observations = append(transport.observations, item)
+	}
+	for _, source := range []string{"primary", "witness"} {
+		transport := transports[source]
+		client := rpc.New([]string{replayURL}, 15*time.Second, 2<<20)
+		client.HTTP.Transport = transport
+		observed, _, digest, err := readTridentSource(
+			ctx, client, strings.TrimPrefix(evidence.Block.ChainKey, "evm:"),
+			fmt.Sprintf("0x%x", evidence.Block.Number), evidence.Block.Hash, evidence.GenesisHash,
+			evidence.Block.Number, evidence.PoolConfig,
+		)
+		if err != nil {
+			return fmt.Errorf("EVIDENCE_TRIDENT_%s_REPLAY: %w", source, err)
+		}
+		if transport.next != len(transport.observations) || observed != evidence.Block || digest != expected {
+			return errors.New("EVIDENCE_TRIDENT_REPLAY_MISMATCH")
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"block": evidence.Block, "pool_id": evidence.Pool.PoolID, "pool_state_sha256": expected,
+		"observations_replayed": len(evidence.Observations), "production_ready": false,
+	})
 }
 
 func evidenceBlockHash(value string) bool {
@@ -139,9 +263,13 @@ func readTridentPool(path string) (config.PoolConfig, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&pool) != nil || decoder.Decode(new(any)) != io.EOF ||
-		pool.Protocol != domain.TridentProtocol || pool.TridentConstantProduct == nil || pool.FeeDenominator != domain.TridentFeeDenominator {
+	if decoder.Decode(&pool) != nil || decoder.Decode(new(any)) != io.EOF || !validTridentEvidencePool(pool) {
 		return pool, errors.New("EVIDENCE_TRIDENT_CONFIG")
 	}
 	return pool, nil
+}
+
+func validTridentEvidencePool(pool config.PoolConfig) bool {
+	return pool.Protocol == domain.TridentProtocol && pool.TridentConstantProduct != nil &&
+		pool.FeeDenominator == domain.TridentFeeDenominator
 }
