@@ -211,8 +211,8 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	if err != nil {
 		return err
 	}
-	numberedProof := false
-	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, token, runtime, []string{implementationSlot}, &numberedProof)
+	proofRead := a.newTridentProofRead(2)
+	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, token, runtime, []string{implementationSlot}, &proofRead)
 	if err != nil {
 		return err
 	}
@@ -231,7 +231,7 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	if err != nil {
 		return err
 	}
-	_, err = a.readTridentAccountProof(ctx, proofAnchor, expected.Address, implementation, []string{}, &numberedProof)
+	_, err = a.readTridentAccountProof(ctx, proofAnchor, expected.Address, implementation, []string{}, &proofRead)
 	return err
 }
 
@@ -266,8 +266,21 @@ func (a *Adapter) observedTridentStateAnchor(ctx context.Context, block domain.B
 	}, nil
 }
 
-func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionStateAnchor, address string, runtime []byte, slots []string, numbered *bool) (VerifiedAccountCommitment, error) {
-	proof, err := a.readTridentProof(ctx, anchor, address, slots, numbered)
+type tridentProofRead struct {
+	budget   receiptProofBudget
+	numbered bool
+}
+
+func (a *Adapter) newTridentProofRead(accounts int) tridentProofRead {
+	maxBytes := accounts * min(a.Client.MaxBytes, 1<<20)
+	if cfg := a.Chain.NativeProof; cfg != nil {
+		maxBytes = min(maxBytes, cfg.MaxBytes)
+	}
+	return tridentProofRead{budget: receiptProofBudget{remaining: maxBytes}}
+}
+
+func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionStateAnchor, address string, runtime []byte, slots []string, read *tridentProofRead) (VerifiedAccountCommitment, error) {
+	proof, err := a.readTridentProof(ctx, anchor, address, slots, read)
 	if err != nil {
 		return VerifiedAccountCommitment{}, err
 	}
@@ -277,11 +290,15 @@ func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionS
 	return proof, nil
 }
 
-func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnchor, address string, slots []string, numbered *bool) (VerifiedAccountCommitment, error) {
+func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnchor, address string, slots []string, session *tridentProofRead) (VerifiedAccountCommitment, error) {
 	var raw json.RawMessage
 	var proof VerifiedAccountCommitment
+	maxBytes := min(a.Client.MaxBytes, 1<<20, session.budget.remaining)
+	if maxBytes <= 0 {
+		return proof, errors.New("STATE_PROOF_BUDGET")
+	}
 	validate := func(candidate *json.RawMessage) error {
-		verified, err := VerifyExecutionAccountProof(ctx, anchor, *candidate, min(a.Client.MaxBytes, 1<<20))
+		verified, err := VerifyExecutionAccountProof(ctx, anchor, *candidate, maxBytes)
 		if err != nil {
 			return err
 		}
@@ -298,9 +315,12 @@ func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnc
 	}
 	read := func(selector any) error {
 		_, err := rpc.CallValidated(ctx, a.Client, "eth_getProof", []any{address, slots, selector}, &raw, validate)
-		return err
+		if err != nil {
+			return err
+		}
+		return session.budget.charge(proof.proofBytesUsed)
 	}
-	if !*numbered {
+	if !session.numbered {
 		err := read(map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true})
 		if !numberedProofFallback(err) {
 			return proof, err
@@ -311,6 +331,6 @@ func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnc
 	if err != nil {
 		return VerifiedAccountCommitment{}, err
 	}
-	*numbered = true
+	session.numbered = true
 	return proof, nil
 }
