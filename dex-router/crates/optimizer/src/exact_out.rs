@@ -973,7 +973,7 @@ fn optimize_inner<'a>(
     }
     let parts = limits.distinct_parts(output);
     let limits = OptimizationLimits {
-        max_splits: limits.max_splits.min(paths.len()).min(parts),
+        max_splits: limits.max_splits.min(paths.len()),
         parts,
         ..limits
     };
@@ -1015,12 +1015,13 @@ fn optimize_inner<'a>(
     };
     let first_only = solver.requires_first_route.iter().filter(|&&required| required).count();
     let splits = limits.max_splits.min(paths.len() - first_only + 1);
+    let grid_splits = splits.min(limits.parts);
     let is_fundable_full_probe = |path: &ExactOutPathQuote| {
         path.output_target() == output && &path.amount_in <= max_input
     };
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
-        splits.min(limits.parts),
+        grid_splits,
         paths.iter().filter(|path| is_fundable_full_probe(path)).count(),
     );
     let mut seed_limited = seed_limit < paths.len();
@@ -1054,7 +1055,13 @@ fn optimize_inner<'a>(
     let mut off_grid = Vec::new().into_iter();
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = BTreeSet::new();
-    let count = proposal_count(paths.len(), first_only, limits.parts, splits, limits.max_evaluations);
+    let count = proposal_count(
+        paths.len(),
+        first_only,
+        limits.parts,
+        grid_splits,
+        limits.max_evaluations,
+    );
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             grid_exhaustive = !seed_limited && !solver.exhausted;
@@ -1171,22 +1178,23 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
+        if grid_splits >= 2
+            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
             && solver.supports_independent_grid()
         {
             let before = solver.evaluations;
-            let grid = solver.independent_grid(splits, &mut completed);
+            let grid = solver.independent_grid(grid_splits, &mut completed);
             independent_grid_evaluations = solver.evaluations - before;
             used_independent_grid = grid?;
         }
         if !used_independent_grid && !solver.exhausted {
-            if splits >= 2 && count > limits.max_evaluations {
+            if grid_splits >= 2 && count > limits.max_evaluations {
                 solver.seed_shared_pair_orders(&mut completed)?;
             }
-            if splits >= 3 && count > limits.max_evaluations {
-                solver.seed_large_splits(splits, &mut completed)?;
+            if grid_splits >= 3 && count > limits.max_evaluations {
+                solver.seed_large_splits(grid_splits, &mut completed)?;
             }
-            for depth in 2..=splits {
+            for depth in 2..=grid_splits {
                 if solver.exhausted {
                     break;
                 }
