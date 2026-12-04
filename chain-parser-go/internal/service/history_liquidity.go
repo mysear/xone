@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -67,12 +68,14 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		write(w, http.StatusServiceUnavailable, map[string]string{"error": "HISTORY_UNAVAILABLE"})
 		return
 	}
-	view, err := runtime.options.Queue.CurrentFacts(r.Context(), height)
+	var view reducer.HistoryFactView
+	if pinned {
+		view, err = runtime.options.Queue.CurrentFactsForRevision(r.Context(), height, dataset, revision)
+	} else {
+		view, err = runtime.options.Queue.CurrentFacts(r.Context(), height)
+	}
 	switch {
 	case errors.Is(err, reducer.ErrHistoryRevision), errors.Is(err, reducer.ErrHistoryDataset):
-		write(w, http.StatusConflict, map[string]string{"error": "HISTORY_REVISION_CHANGED"})
-		return
-	case pinned && view.Revision != "" && (dataset != view.DatasetID || revision != view.Revision):
 		write(w, http.StatusConflict, map[string]string{"error": "HISTORY_REVISION_CHANGED"})
 		return
 	case errors.Is(err, pebble.ErrNotFound):
@@ -99,8 +102,12 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		Block: block.Block, PoolID: poolID, Events: []domain.LiquidityFact{},
 		LiquidityDecoded: clLiquidity || pairLiquidity || strings.HasSuffix(decoder, domain.TridentLiquidityDecoderSuffix),
 	}
-	for _, event := range block.Liquidity {
-		if (hasAfter && event.LogIndex <= after) || (poolID != "" && event.PoolID != poolID) {
+	start := 0
+	if hasAfter {
+		start = sort.Search(len(block.Liquidity), func(i int) bool { return block.Liquidity[i].LogIndex > after })
+	}
+	for _, event := range block.Liquidity[start:] {
+		if poolID != "" && event.PoolID != poolID {
 			continue
 		}
 		if uint64(len(page.Events)) == limit {

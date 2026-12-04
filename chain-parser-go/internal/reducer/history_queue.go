@@ -1297,6 +1297,19 @@ type HistoryFactView struct {
 
 // CurrentFacts reads the block and its revision under the same store lock.
 func (q *HistoryQueue) CurrentFacts(ctx context.Context, n uint64) (HistoryFactView, error) {
+	return q.currentFacts(ctx, n, "", "")
+}
+
+// CurrentFactsForRevision serves pinned pagination only while the requested
+// dataset and revision are current. It never reads records from another scope.
+func (q *HistoryQueue) CurrentFactsForRevision(ctx context.Context, n uint64, dataset, revision string) (HistoryFactView, error) {
+	if !validHistoryID(dataset) || !validHistoryID(revision) {
+		return HistoryFactView{}, ErrHistoryDataset
+	}
+	return q.currentFacts(ctx, n, dataset, revision)
+}
+
+func (q *HistoryQueue) currentFacts(ctx context.Context, n uint64, dataset, revision string) (HistoryFactView, error) {
 	var view HistoryFactView
 	if e := ctx.Err(); e != nil {
 		return view, e
@@ -1311,6 +1324,9 @@ func (q *HistoryQueue) CurrentFacts(ctx context.Context, n uint64) (HistoryFactV
 		return view, ErrHistoryRevision
 	}
 	view.DatasetID, view.Revision = d.DatasetID, d.Revision
+	if dataset != "" && (dataset != d.DatasetID || revision != d.Revision) {
+		return view, ErrHistoryRevision
+	}
 	facts, e := q.readFactsLocked(d.DatasetID, d.Revision, n)
 	if e != nil {
 		return view, e
