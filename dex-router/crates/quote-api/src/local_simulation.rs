@@ -1105,10 +1105,10 @@ impl LocalSimulation {
         }))
     }
 
-    pub(crate) fn has_shared_executor(&self) -> bool {
-        self.bundle.shared_prefix_executor.is_some()
-            || self.bundle.shared_suffix_executor.is_some()
-            || self.bundle.shared_dag_executor.is_some()
+    pub(crate) fn has_shared_executor(&self, prefix: bool, suffix: bool, dag: bool) -> bool {
+        (prefix && self.bundle.shared_prefix_executor.is_some())
+            || (suffix && self.bundle.shared_suffix_executor.is_some())
+            || (dag && self.bundle.shared_dag_executor.is_some())
     }
 
     pub(crate) fn supports_shared_suffix(

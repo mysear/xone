@@ -156,25 +156,30 @@ impl Model {
         paths: impl IntoIterator<Item = &'a [xone_routing::Edge]>,
         max_splits: usize,
     ) {
-        if self.max_plans < 3
-            || max_splits < 2
-            || self.op_fee_reserves.is_some()
-            || !self
-                .backend
-                .as_ref()
-                .is_some_and(|backend| backend.has_shared_executor())
-        {
+        if self.max_plans < 3 || max_splits < 2 || self.op_fee_reserves.is_some() {
             return;
         }
-        let mut pools = std::collections::BTreeSet::new();
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let mut first_edges = std::collections::BTreeSet::new();
+        let mut last_edges = std::collections::BTreeSet::new();
+        let mut all_edges = std::collections::BTreeSet::new();
         for path in paths {
-            if path
-                .iter()
-                .all(|edge| edge.protocol == xone_domain::v2_swap::PROFILE)
-                && path
-                    .iter()
-                    .any(|edge| !pools.insert((edge.pool_id.as_str(), edge.zero_for_one)))
+            if path.is_empty()
+                || path.iter().any(|edge| edge.protocol != xone_domain::v2_swap::PROFILE)
             {
+                continue;
+            }
+            let prefix = path.len() > 1
+                && !first_edges.insert((path[0].pool_id.as_str(), path[0].zero_for_one));
+            let last = &path[path.len() - 1];
+            let suffix = path.len() > 1
+                && !last_edges.insert((last.pool_id.as_str(), last.zero_for_one));
+            let dag = path
+                .iter()
+                .any(|edge| !all_edges.insert((edge.pool_id.as_str(), edge.zero_for_one)));
+            if backend.has_shared_executor(prefix, suffix, dag) {
                 self.shared_plan_reserve = 1;
                 return;
             }
