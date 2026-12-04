@@ -141,21 +141,48 @@ impl<'a> PoolIndex<'a> {
         funds: xone_routing::Funds<'_>,
         control: &SearchControl<'_>,
     ) -> Result<Option<Bound>> {
-        let (trident, ordinary): (Vec<_>, Vec<_>) = paths.iter().copied().partition(|path| {
+        self.evaluate_funded_paths(paths, objective, funds, control, Coverage::Retained)
+    }
+
+    fn evaluate_funded_paths(
+        &self,
+        paths: &[&[Edge]],
+        objective: Objective<'_>,
+        funds: xone_routing::Funds<'_>,
+        control: &SearchControl<'_>,
+        coverage: Coverage,
+    ) -> Result<Option<Bound>> {
+        let (mut trident, ordinary): (Vec<_>, Vec<_>) = paths.iter().copied().partition(|path| {
             path.iter()
                 .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
         });
         if trident.is_empty() {
-            return self.evaluate_controlled(ordinary, objective, control);
+            return evaluate_index(&self.by_id, ordinary, objective, coverage, || {
+                !interrupted(control)
+            });
         }
         if interrupted(control) {
             return Ok(None);
         }
-        let state = self
+        let state: BTreeMap<String, Pool> = self
             .by_id
             .iter()
             .map(|(id, pool)| ((*id).into(), (**pool).clone()))
             .collect();
+        if matches!(coverage, Coverage::Graph) {
+            trident.retain(|path| {
+                !matches!(
+                    xone_routing::validate_funded_trident_path(&state, path, funds),
+                    Err(error) if error.0 == "TRIDENT_EXECUTION_PATH"
+                )
+            });
+            if trident.is_empty() {
+                return evaluate_index(&self.by_id, ordinary, objective, coverage, || {
+                    !interrupted(control)
+                });
+            }
+        }
+        let candidate_paths = trident.len() + ordinary.len();
         let zero = Amount::zero();
         let maximum = Amount((BigUint::one() << 256usize) - BigUint::one());
         let (kind, selected, mut limit) = match objective {
@@ -234,9 +261,12 @@ impl<'a> PoolIndex<'a> {
             return Err(err(BOUND_MISMATCH));
         };
         Ok(Some(Bound {
-            scope: "RETAINED_FUNDED_PATHS_WITH_EXCLUSIVE_TRIDENT_SETTLEMENT",
+            scope: match coverage {
+                Coverage::Retained => "RETAINED_FUNDED_PATHS_WITH_EXCLUSIVE_TRIDENT_SETTLEMENT",
+                Coverage::Graph => "ALL_FUNDED_SIMPLE_PATHS_WITH_EXCLUSIVE_TRIDENT_SETTLEMENT",
+            },
             objective: kind,
-            candidate_paths: paths.len(),
+            candidate_paths,
             limit_atoms: limit.to_string(),
             gap_atoms: gap.to_string(),
             strict_delivery: false,
@@ -285,6 +315,18 @@ impl<'a> PoolIndex<'a> {
         control: SearchControl<'_>,
         objective: Objective<'_>,
     ) -> Result<GraphBoundEvaluation> {
+        self.evaluate_graph_with_funds(graph, endpoints, budget, control, objective, None)
+    }
+
+    pub fn evaluate_graph_with_funds(
+        &self,
+        graph: &Graph,
+        endpoints: (&str, &str),
+        budget: Budget,
+        control: SearchControl<'_>,
+        objective: Objective<'_>,
+        funds: Option<xone_routing::Funds<'_>>,
+    ) -> Result<GraphBoundEvaluation> {
         use GraphBoundEvaluation::{Available, Unavailable};
         use GraphBoundUnavailable::{Interrupted, ModelUnavailable, NoPath, ScanLimit};
         let mut usage = GraphBoundScan::new(budget);
@@ -295,6 +337,7 @@ impl<'a> PoolIndex<'a> {
             examined_edges: 0,
             max_examined_edges: usage.max_examined_edges,
             max_enumerated_paths: usage.max_enumerated_paths,
+            considered_paths: 0,
             control,
             paths: Vec::new(),
         };
@@ -312,13 +355,18 @@ impl<'a> PoolIndex<'a> {
         if scan.paths.is_empty() {
             return Ok(Unavailable(NoPath, usage));
         }
-        let bound = evaluate_index(
-            &self.by_id,
-            scan.paths.iter().map(Vec::as_slice),
-            objective,
-            Coverage::Graph,
-            || !scan.interrupted(),
-        );
+        let bound = if let Some(funds) = funds {
+            let paths: Vec<_> = scan.paths.iter().map(Vec::as_slice).collect();
+            self.evaluate_funded_paths(&paths, objective, funds, &scan.control, Coverage::Graph)
+        } else {
+            evaluate_index(
+                &self.by_id,
+                scan.paths.iter().map(Vec::as_slice),
+                objective,
+                Coverage::Graph,
+                || !scan.interrupted(),
+            )
+        };
         if scan.interrupted() {
             return Ok(Unavailable(Interrupted, usage));
         }
@@ -341,6 +389,7 @@ struct SimplePaths<'a> {
     examined_edges: usize,
     max_examined_edges: usize,
     max_enumerated_paths: usize,
+    considered_paths: usize,
     control: SearchControl<'a>,
     paths: Vec<Vec<Edge>>,
 }
@@ -360,10 +409,18 @@ impl<'a> SimplePaths<'a> {
 
     fn record_path<'edge>(&mut self, edges: impl Iterator<Item = &'edge Edge>) -> bool {
         // Parallel edges can produce more paths than edge reads. Bound both.
-        if self.paths.len() == self.max_enumerated_paths || self.interrupted() {
+        if self.considered_paths == self.max_enumerated_paths || self.interrupted() {
             return false;
         }
-        self.paths.push(edges.cloned().collect());
+        self.considered_paths += 1;
+        let path: Vec<_> = edges.cloned().collect();
+        if path
+            .iter()
+            .any(|edge| self.graph.excluded_pools.contains_key(&edge.pool_id))
+        {
+            return true;
+        }
+        self.paths.push(path);
         true
     }
 

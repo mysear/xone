@@ -1141,7 +1141,7 @@ fn evaluate_path_in_place(
     Ok(amount)
 }
 
-fn validate_funded_trident_path(
+pub fn validate_funded_trident_path(
     pools: &BTreeMap<String, Pool>,
     path: &[Edge],
     funds: Funds<'_>,

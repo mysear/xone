@@ -111,6 +111,7 @@ pub(super) struct BoundSearch<'a> {
     budget: Budget,
     control: SearchControl<'a>,
     graph_truncated: bool,
+    graph: Option<&'a xone_routing::Graph>,
 }
 
 impl<'a> BoundSearch<'a> {
@@ -127,7 +128,13 @@ impl<'a> BoundSearch<'a> {
                 deadline: evidence_deadline,
             },
             graph_truncated,
+            graph: None,
         }
+    }
+
+    pub(super) fn with_graph(mut self, graph: &'a xone_routing::Graph) -> Self {
+        self.graph = Some(graph);
+        self
     }
 }
 
@@ -298,12 +305,13 @@ pub(super) fn evaluate<'a>(
         bounds.graph = Some(if let Some(reason) = budget_reason() {
             GraphBoundEvaluation::not_started(search.budget, reason)
         } else {
-            index.evaluate_graph_with_status(
-                &view.graph,
+            index.evaluate_graph_with_funds(
+                search.graph.unwrap_or(&view.graph),
                 endpoints,
                 search.budget,
                 search.control,
                 objective,
+                allocation.funds,
             )?
         });
     }
