@@ -1190,9 +1190,11 @@ fn optimize_inner<'a>(
             grid_exhaustive = !seed_limited && !solver.exhausted;
             return Ok(());
         }
-        if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
-            // After finding a usable split, compare a few alternatives
-            // while preserving work for grid and off-grid refinement.
+        if (seed_limited || solver.execution.refinement_until.is_some())
+            && paths.iter().any(|path| &path.amount_in < input)
+        {
+            // A path with limited capacity may still improve the output of
+            // a full order when used for only part of the input.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let seeds = capacity_seeds(pools, input, splits, None, false, paths.iter().enumerate().map(|(index, path)| {
@@ -1214,7 +1216,11 @@ fn optimize_inner<'a>(
                     if completed.insert(plan.clone()) {
                         solver.evaluate(&plan)?;
                     }
-                } else if off_grid_seeds.insert(seed.clone()) {
+                } else if (solver.best.is_none()
+                    || count > limits.max_evaluations
+                    || solver.off_grid_evaluations < limits.max_evaluations - count)
+                    && off_grid_seeds.insert(seed.clone())
+                {
                     solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
                 }
             }
