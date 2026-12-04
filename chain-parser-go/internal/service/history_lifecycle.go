@@ -5,6 +5,7 @@ import (
 	"time"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/reducer"
 )
 
 func (s *Service) initHistoryLifecycle(ctx context.Context) {
@@ -35,8 +36,22 @@ func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chai
 	if lifetime == nil || scheduler == nil {
 		return
 	}
+	var scope config.Chain
+	if history == nil || !retry || bound != snapshot.Reference {
+		var err error
+		scope, err = s.historyScopeForCommit(chain, snapshot)
+		if err != nil {
+			if history != nil {
+				history.suspendScope()
+			}
+			s.historyMu.Lock()
+			delete(s.historyBoundScope, chain.Key)
+			s.historyMu.Unlock()
+			s.setHistoryInitError(chain.Key, err)
+			return
+		}
+	}
 	if history == nil {
-		scope := s.historyScopeForCommit(chain, snapshot)
 		opened, e := s.NewChainHistoryRuntimeForScope(chain.Key, scheduler, scope, snapshot.Reference)
 		if e != nil {
 			s.setHistoryInitError(chain.Key, e)
@@ -47,7 +62,6 @@ func (s *Service) registerHistoryBaseline(ctx context.Context, chain config.Chai
 		s.historyMu.Unlock()
 		history = opened
 	} else if !retry || bound != snapshot.Reference {
-		scope := s.historyScopeForCommit(chain, snapshot)
 		if err := history.UpdateScope(ctx, scope, snapshot.Reference); err != nil {
 			s.historyMu.Lock()
 			delete(s.historyBoundScope, chain.Key)
@@ -121,7 +135,7 @@ func (s *Service) closeHistoryLifecycle() {
 	}
 }
 
-func (s *Service) historyScopeForCommit(selected config.Chain, snapshot domain.Snapshot) config.Chain {
+func (s *Service) historyScopeForCommit(selected config.Chain, snapshot domain.Snapshot) (config.Chain, error) {
 	root := selected
 	for _, chain := range s.cfg.Config.Chains {
 		if chain.Key == selected.Key {
@@ -129,20 +143,27 @@ func (s *Service) historyScopeForCommit(selected config.Chain, snapshot domain.S
 			break
 		}
 	}
-	result := s.runtimeCatalogChain(root)
-	known := map[string]bool{}
-	for _, pool := range result.Pools {
-		known[pool.ID] = true
-	}
 	qualified := map[string]bool{}
 	for _, pool := range snapshot.Pools {
 		qualified[pool.PoolID] = true
 	}
-	for _, pool := range selected.Pools {
-		if qualified[pool.ID] && !known[pool.ID] {
-			result.Pools = append(result.Pools, pool)
-			known[pool.ID] = true
+	result := root
+	result.Pools = append([]config.PoolConfig(nil), root.Pools...)
+	for _, pool := range result.Pools {
+		delete(qualified, pool.ID)
+	}
+	// A catalog can qualify more pools than the owner has published.
+	// Bind only committed dynamic identities, preferring the commit input.
+	for _, candidates := range [][]config.PoolConfig{selected.Pools, s.runtimeCatalogChain(root).Pools} {
+		for _, pool := range candidates {
+			if qualified[pool.ID] {
+				result.Pools = append(result.Pools, pool)
+				delete(qualified, pool.ID)
+			}
 		}
 	}
-	return result
+	if len(qualified) != 0 {
+		return config.Chain{}, reducer.ErrHistoryDataset
+	}
+	return result, nil
 }
