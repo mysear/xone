@@ -182,7 +182,7 @@ func (v V3State) Validate() error {
 	if e != nil {
 		return e
 	}
-	var prefix, activePrefix, minPrefix, maxPrefix big.Int
+	var window liquidityWindow
 	for i, t := range v.Ticks {
 		if t.Tick != expected[i] {
 			return errors.New("V3_INCOMPLETE_TICKS")
@@ -198,34 +198,44 @@ func (v V3State) Validate() error {
 		if new(big.Int).Abs(net).Cmp(gross.Big()) > 0 {
 			return errors.New("V3_TICK_NET")
 		}
-		prefix.Add(&prefix, net)
-		if t.Tick <= v.Tick {
-			activePrefix.Set(&prefix)
-		}
-		if prefix.Cmp(&minPrefix) < 0 {
-			minPrefix.Set(&prefix)
-		}
-		if prefix.Cmp(&maxPrefix) > 0 {
-			maxPrefix.Set(&prefix)
-		}
+		window.add(net, t.Tick <= v.Tick)
 	}
-	// The active tick includes all initialized ticks at or below it.
-	// Bound every interval in the window using its cumulative net liquidity.
-	base := new(big.Int).Sub(liquidity.Big(), &activePrefix)
-	minPrefix.Add(&minPrefix, base)
-	maxPrefix.Add(&maxPrefix, base)
-	if minPrefix.Sign() < 0 || maxPrefix.BitLen() > 128 {
-		return errors.New("V3_WINDOW_LIQUIDITY")
+	return window.validate(liquidity.Big(), v.TickSpacing, lo, hi, "V3_WINDOW_LIQUIDITY", "V3_BOUNDARY_LIQUIDITY")
+}
+
+type liquidityWindow struct {
+	prefix, active, minimum, maximum big.Int
+}
+
+func (w *liquidityWindow) add(net *big.Int, active bool) {
+	w.prefix.Add(&w.prefix, net)
+	if active {
+		w.active.Set(&w.prefix)
+	}
+	if w.prefix.Cmp(&w.minimum) < 0 {
+		w.minimum.Set(&w.prefix)
+	}
+	if w.prefix.Cmp(&w.maximum) > 0 {
+		w.maximum.Set(&w.prefix)
+	}
+}
+
+func (w *liquidityWindow) validate(liquidity *big.Int, spacing int32, lo, hi int64, windowCode, boundaryCode string) error {
+	base := new(big.Int).Sub(liquidity, &w.active)
+	if new(big.Int).Add(&w.minimum, base).Sign() < 0 ||
+		new(big.Int).Add(&w.maximum, base).BitLen() > 128 {
+		return errors.New(windowCode)
 	}
 	// Outside the outermost usable ticks no position can remain active.
-	minUsable := int64(MinV3Tick / v.TickSpacing * v.TickSpacing)
-	maxUsable := int64(MaxV3Tick / v.TickSpacing * v.TickSpacing)
+	minUsable := int64(MinV3Tick / spacing * spacing)
+	maxUsable := int64(MaxV3Tick / spacing * spacing)
 	if lo <= minUsable && base.Sign() != 0 ||
-		hi > maxUsable && prefix.Add(&prefix, base).Sign() != 0 {
-		return errors.New("V3_BOUNDARY_LIQUIDITY")
+		hi > maxUsable && new(big.Int).Add(&w.prefix, base).Sign() != 0 {
+		return errors.New(boundaryCode)
 	}
 	return nil
 }
+
 func (p Pool) Clone() Pool {
 	if p.PancakeBscLm != nil {
 		s := p.PancakeBscLm.Clone()

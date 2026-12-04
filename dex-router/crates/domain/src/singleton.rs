@@ -1,5 +1,5 @@
 use crate::v3::{
-    parse_liquidity_net, sqrt_ratio_at_tick, V3BitmapWord, V3Tick, MAX_TICK, MIN_TICK,
+    parse_liquidity_net, sqrt_ratio_at_tick, LiquidityWindow, V3BitmapWord, V3Tick, MAX_TICK, MIN_TICK,
 };
 use crate::{err, wire, Amount, Result};
 use num_bigint::BigUint;
@@ -96,6 +96,7 @@ impl ConcentratedState {
         let num_ticks = MAX_TICK / self.tick_spacing - min + 1;
         let max_gross =
             ((BigUint::one() << 128usize) - BigUint::one()) / BigUint::from(num_ticks as u32);
+        let mut window = LiquidityWindow::default();
         for (i, t) in self.ticks.iter().enumerate() {
             if t.tick != expected[i] {
                 return Err(err("SINGLETON_INCOMPLETE_TICKS"));
@@ -107,8 +108,12 @@ impl ConcentratedState {
             if BigUint::from(net.unsigned_abs()) > t.liquidity_gross.0 {
                 return Err(err("SINGLETON_TICK_NET"));
             }
+            window.add(net, t.tick <= self.tick);
         }
-        Ok(())
+        window.validate(
+            &self.liquidity.0, self.tick_spacing, (low, high),
+            ("SINGLETON_WINDOW_LIQUIDITY", "SINGLETON_BOUNDARY_LIQUIDITY"),
+        )
     }
 }
 

@@ -3,6 +3,47 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+#[derive(Default)]
+pub(crate) struct LiquidityWindow {
+    prefix: BigInt,
+    active: BigInt,
+    minimum: BigInt,
+    maximum: BigInt,
+}
+
+impl LiquidityWindow {
+    pub(crate) fn add(&mut self, net: i128, active: bool) {
+        self.prefix += net;
+        if active {
+            self.active.clone_from(&self.prefix);
+        }
+        if self.prefix < self.minimum {
+            self.minimum.clone_from(&self.prefix);
+        }
+        if self.prefix > self.maximum {
+            self.maximum.clone_from(&self.prefix);
+        }
+    }
+
+    pub(crate) fn validate(
+        self, liquidity: &BigUint, spacing: i32, (low, high): (i64, i64),
+        (window_error, boundary_error): (&str, &str),
+    ) -> Result<()> {
+        let base = BigInt::from(liquidity.clone()) - self.active;
+        if (self.minimum + &base).sign() == Sign::Minus || (self.maximum + &base).bits() > 128 {
+            return Err(err(window_error));
+        }
+        let min_usable = i64::from(MIN_TICK / spacing * spacing);
+        let max_usable = i64::from(MAX_TICK / spacing * spacing);
+        if (low <= min_usable && !base.is_zero())
+            || (high > max_usable && !(base + self.prefix).is_zero())
+        {
+            return Err(err(boundary_error));
+        }
+        Ok(())
+    }
+}
+
 pub const MIN_TICK: i32 = -887272;
 pub const MAX_TICK: i32 = 887272;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,10 +238,7 @@ impl V3State {
         let num_ticks = MAX_TICK / self.tick_spacing - MIN_TICK / self.tick_spacing + 1;
         let max_gross =
             ((BigUint::one() << 128usize) - BigUint::one()) / BigUint::from(num_ticks as u32);
-        let mut prefix = BigInt::zero();
-        let mut active_prefix = BigInt::zero();
-        let mut min_prefix = BigInt::zero();
-        let mut max_prefix = BigInt::zero();
+        let mut window = LiquidityWindow::default();
         for (i, t) in self.ticks.iter().enumerate() {
             if t.tick != expected[i] {
                 return Err(err("V3_INCOMPLETE_TICKS"));
@@ -212,30 +250,12 @@ impl V3State {
             if BigUint::from(net.unsigned_abs()) > t.liquidity_gross.0 {
                 return Err(err("V3_TICK_NET"));
             }
-            prefix += net;
-            if t.tick <= self.tick {
-                active_prefix.clone_from(&prefix);
-            }
-            if prefix < min_prefix {
-                min_prefix.clone_from(&prefix);
-            }
-            if prefix > max_prefix {
-                max_prefix.clone_from(&prefix);
-            }
+            window.add(net, t.tick <= self.tick);
         }
-        let base = BigInt::from(self.liquidity.0.clone()) - active_prefix;
-        if (min_prefix + &base).sign() == Sign::Minus || (max_prefix + &base).bits() > 128 {
-            return Err(err("V3_WINDOW_LIQUIDITY"));
-        }
-        // Outside the outermost usable ticks no position can remain active.
-        let min_usable = i64::from(MIN_TICK / self.tick_spacing * self.tick_spacing);
-        let max_usable = i64::from(MAX_TICK / self.tick_spacing * self.tick_spacing);
-        if (low <= min_usable && !base.is_zero())
-            || (high > max_usable && !(base + prefix).is_zero())
-        {
-            return Err(err("V3_BOUNDARY_LIQUIDITY"));
-        }
-        Ok(())
+        window.validate(
+            &self.liquidity.0, self.tick_spacing, (low, high),
+            ("V3_WINDOW_LIQUIDITY", "V3_BOUNDARY_LIQUIDITY"),
+        )
     }
     pub fn to_proto(&self) -> Result<wire::V3State> {
         self.validate()?;

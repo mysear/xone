@@ -83,6 +83,7 @@ func (v ConcentratedState) Validate(protocol string) error {
 	}
 	numTicks := (MaxV3Tick / v.TickSpacing) - minCompressed + 1
 	maxGross := new(big.Int).Quo(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)), big.NewInt(int64(numTicks)))
+	var window liquidityWindow
 	for i, t := range v.Ticks {
 		if t.Tick != expected[i] {
 			return errors.New("SINGLETON_INCOMPLETE_TICKS")
@@ -98,8 +99,9 @@ func (v ConcentratedState) Validate(protocol string) error {
 		if new(big.Int).Abs(net).Cmp(gross.Big()) > 0 {
 			return errors.New("SINGLETON_TICK_NET")
 		}
+		window.add(net, t.Tick <= v.Tick)
 	}
-	return nil
+	return window.validate(liquidity.Big(), v.TickSpacing, lo, hi, "SINGLETON_WINDOW_LIQUIDITY", "SINGLETON_BOUNDARY_LIQUIDITY")
 }
 
 func SingletonPoolID(protocol, manager, token0, token1 string, lpFee uint32, tickSpacing int32, parameters string) (string, error) {
