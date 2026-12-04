@@ -720,11 +720,14 @@ func (r *nativeProofReader) readBlockProof(tag string) (ChainBlockBodyProof, err
 	}
 	return r.proveBody(header, body)
 }
+
+const nativeRawTransactionAuthority = "native-raw"
+
 func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body ExecutionReceiptBlock) (ChainBlockBodyProof, error) {
 	var empty ChainBlockBodyProof
 	encodingAuthority := "standard-signed-json+enumerated-native-rlp/native-raw-if-required"
 	if body.TransactionsJSON == nil && body.RawTransactions == nil {
-		encodingAuthority = "native-raw"
+		encodingAuthority = nativeRawTransactionAuthority
 	}
 	canonical, system, err := r.prepareCanonicalBody(header, &body)
 	if err != nil {

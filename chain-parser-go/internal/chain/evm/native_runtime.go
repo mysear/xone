@@ -212,7 +212,7 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock,
 		_, timestampErr := checkedEVMTimestampMS(block.Timestamp)
 		return a.readBlock(ctx, block.Number, timestampErr == nil)
 	}
-	if block.nativeSession == nil || block.nativeSession.ctx != ctx {
+	if block.NativeBodyProof == nil || block.nativeSession == nil || block.nativeSession.ctx != ctx {
 		return RawBlock{}, errors.New("NATIVE_NORMAL_BODY_PROOF_REQUIRED")
 	}
 	session := block.nativeSession
@@ -223,14 +223,28 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock,
 		return RawBlock{}, err
 	}
 	defer session.rejectOnError(&err)
-	proof, err := a.ReadNativeBlockProof(ctx, block.Number, limits)
+	var observed RawBlock
+	var used int
+	if block.NativeBodyProof.TransactionEncodingAuthority == nativeRawTransactionAuthority {
+		// The opening proof already verified these signed transactions. A
+		// fresh hash-verified header and identical ordered hashes establish
+		// that the same body is still canonical, including any Bor suffix.
+		observed, used, err = readNativeProofWithBudget(ctx, a, limits, nil, func(r *nativeProofReader) (RawBlock, error) {
+			header, _, err := r.blockHashList(block.Number)
+			return header.Block, err
+		})
+	} else {
+		var proof ChainBlockBodyProof
+		proof, err = a.ReadNativeBlockProof(ctx, block.Number, limits)
+		observed, used = proof.Block, proof.ProofBytesUsed
+	}
 	if err != nil {
 		return RawBlock{}, err
 	}
-	if err = session.consume(proof.ProofBytesUsed); err != nil {
+	if err = session.consume(used); err != nil {
 		return RawBlock{}, err
 	}
-	if !sameReceiptAnchor(block, proof.Block) {
+	if !sameReceiptAnchor(block, observed) {
 		return RawBlock{}, errNativeAnchorReorged
 	}
 	// Only SAE has successor work after the final body proof. Own-header
@@ -248,7 +262,7 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock,
 			return RawBlock{}, err
 		}
 	}
-	return proof.Block, ctx.Err()
+	return observed, ctx.Err()
 }
 func (b RawBlock) NativeReadContext() context.Context { return b.nativeContext }
 
