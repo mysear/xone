@@ -59,7 +59,8 @@ func decodeEthereumBlock(ctx context.Context, tag string, raw json.RawMessage, m
 	block = RawBlock{
 		Number: body.Number, Hash: body.Hash, ParentHash: body.ParentHash,
 		Timestamp: body.Timestamp, ReceiptsRoot: body.ReceiptsRoot, Transactions: []string{},
-		GasUsed: fmt.Sprintf("0x%x", header.GasUsed), LogsBloom: fmt.Sprintf("0x%x", header.Bloom[:]),
+		StateRoot: header.Root.Hex(),
+		GasUsed:   fmt.Sprintf("0x%x", header.GasUsed), LogsBloom: fmt.Sprintf("0x%x", header.Bloom[:]),
 	}
 	if !receiptHex(block.Hash, 32) || !strings.EqualFold(header.Hash().Hex(), block.Hash) {
 		return block, errors.New("BLOCK_INTEGRITY_HEADER_HASH")

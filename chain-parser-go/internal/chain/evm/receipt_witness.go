@@ -147,6 +147,9 @@ func receiptDigest(ctx context.Context, block RawBlock, receipts []Receipt) (str
 }
 
 func sameReceiptAnchor(expected, actual RawBlock) bool {
+	if expected.StateRoot != "" && !strings.EqualFold(expected.StateRoot, actual.StateRoot) {
+		return false
+	}
 	// Archived anchors may omit the optional header projections.
 	if expected.GasUsed != "" && actual.GasUsed != "" && actual.GasUsed != expected.GasUsed {
 		return false

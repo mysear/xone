@@ -48,6 +48,7 @@ type RawBlock struct {
 	Timestamp          string   `json:"timestamp"`
 	Transactions       []string `json:"transactions"`
 	ReceiptsRoot       string   `json:"receiptsRoot"`
+	StateRoot          string   `json:"stateRoot,omitempty"`
 	GasUsed            string   `json:"gasUsed,omitempty"`
 	LogsBloom          string   `json:"logsBloom,omitempty"`
 }
@@ -285,6 +286,9 @@ func (a *Adapter) plainBlock(ctx context.Context, tag string, requireReference b
 		if candidate.Hash == "" || candidate.ParentHash == "" {
 			return errors.New("BLOCK_IDENTITY")
 		}
+		if candidate.StateRoot != "" && !receiptHex(candidate.StateRoot, 32) {
+			return errors.New("BLOCK_STATE_ROOT")
+		}
 		if requireReference {
 			if _, err := blockReference(a.Chain.Key, *candidate); err != nil {
 				return err
@@ -399,6 +403,9 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 		if e = a.OnComplete(ctx, b, completedReceipts); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
+	}
+	if e = ctx.Err(); e != nil {
+		return ref, nil, domain.FactBlock{}, e
 	}
 	return ref, pools, facts, nil
 }
