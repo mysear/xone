@@ -296,12 +296,18 @@ impl OrcaWhirlpoolState {
                 return Err(err("ORCA_ADAPTIVE_WHIRLPOOL_BINDING"));
             }
         }
-        for array in self.tick_arrays.iter().filter(|a| a.layout == "sparse") {
-            let pool = crate::raydium::validate_pubkey(&p.pool_id)?;
-            if !matches!(
+        let pool = crate::raydium::validate_pubkey(&p.pool_id)?;
+        if self.oracle != crate::meteora::pda(&[b"oracle", &pool], PROGRAM_ID)? {
+            return Err(err("ORCA_ORACLE_IDENTITY"));
+        }
+        for array in &self.tick_arrays {
+            if array.layout == "sparse" && !matches!(
                 p.protocol.as_str(),
                 crate::orca_adaptive_state::DYNAMIC_PROFILE | crate::orca_token_2022::PROFILE
-            ) || array.address
+            ) {
+                return Err(err("ORCA_SPARSE_ARRAY_IDENTITY"));
+            }
+            if array.address
                 != crate::meteora::pda(
                     &[
                         b"tick_array",
@@ -311,7 +317,11 @@ impl OrcaWhirlpoolState {
                     PROGRAM_ID,
                 )?
             {
-                return Err(err("ORCA_SPARSE_ARRAY_IDENTITY"));
+                return Err(err(if array.layout == "sparse" {
+                    "ORCA_SPARSE_ARRAY_IDENTITY"
+                } else {
+                    "ORCA_TICK_ARRAY_IDENTITY"
+                }));
             }
         }
         if crate::validate_chain(&p.chain_key).is_err()

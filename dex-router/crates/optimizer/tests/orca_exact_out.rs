@@ -54,11 +54,16 @@ fn orca_exact_out_compares_native_and_sequential_instructions_for_the_same_pools
         .unwrap()
         .whirlpool
         .clone_from(&second.pool_id);
-    state.oracle = key(11);
+    let pool_key = [10; 32];
+    let program = xone_domain::orca::PROGRAM_ID;
+    state.oracle = xone_domain::meteora::pda(&[b"oracle", &pool_key], program).unwrap();
     state.vault0 = key(12);
     state.vault1 = key(13);
-    for (i, array) in state.tick_arrays.iter_mut().enumerate() {
-        array.address = key(14 + u8::try_from(i).unwrap());
+    for array in &mut state.tick_arrays {
+        array.address = xone_domain::meteora::pda(
+            &[b"tick_array", &pool_key, array.start_tick_index.to_string().as_bytes()],
+            program,
+        ).unwrap();
     }
     let tokens = state.token_2022.as_mut().unwrap();
     tokens.token0 = None;

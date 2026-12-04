@@ -225,23 +225,17 @@ fn crossing_tracks_both_outside_fees_and_reversing_restores_other_global() {
 #[test]
 fn original_sparse_builder_selects_at_most_three_of_seven_arrays() {
     let mut p = pool();
+    let pool_key = xone_domain::raydium::validate_pubkey(&p.pool_id).unwrap();
     let state = p.orca_whirlpool.as_mut().unwrap();
     let template = state.tick_arrays[0].clone();
-    let keys = [
-        "EWn7dE93GeQJu72WEkEmC5MZpm5FhiJzkcJEf1xpRdWP",
-        "EahQmXc3rwhY3CH1g3ZgUx8L4vHTNmzpK1xtiQ1RAxq6",
-        "Eechuq54TEzmBHXX7Ltbmpu6K5Vf3qgdsRdYmn41vJ9o",
-        "EiY148Y53YHzKNn2YeDX4hfrZEhriuNTRqJCqA6cfdUW",
-        "EnTJCS15dqbDTU2XywYSMaScoPv4Py4GzExrtY9DQxoD",
-        "ErNbLjU6E8tSbZH3REsMeTDP3Z8G52k6YedWwvBpAJ7v",
-        "EvHtV2w6pSBfjeXYrYCGwKz9HiLTk6Rv74JB1JEQudSd",
-    ];
     state.tick_arrays = (-3..=3)
-        .zip(keys)
-        .map(|(i, address)| {
+        .map(|i| {
             let mut a = template.clone();
             a.start_tick_index = i * 5632;
-            a.address = address.into();
+            a.address = xone_domain::meteora::pda(
+                &[b"tick_array", &pool_key, a.start_tick_index.to_string().as_bytes()],
+                xone_domain::orca::PROGRAM_ID,
+            ).unwrap();
             a.ticks.clear();
             a.initialized_bitmap = Amount::zero();
             a

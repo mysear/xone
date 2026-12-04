@@ -14,12 +14,17 @@ fn pools() -> (Pool, Pool) {
     second.pool_id = key(10);
     second.token0 = key(1);
     let s = second.orca_whirlpool.as_mut().unwrap();
-    s.oracle = key(11);
+    let pool_key = [10; 32];
+    let program = xone_domain::orca::PROGRAM_ID;
+    s.oracle = xone_domain::meteora::pda(&[b"oracle", &pool_key], program).unwrap();
     s.vault0 = key(12);
     s.vault1 = key(13);
     s.adaptive.as_mut().unwrap().whirlpool = second.pool_id.clone();
-    for (index, array) in s.tick_arrays.iter_mut().enumerate() {
-        array.address = key(14 + u8::try_from(index).unwrap());
+    for array in &mut s.tick_arrays {
+        array.address = xone_domain::meteora::pda(
+            &[b"tick_array", &pool_key, array.start_tick_index.to_string().as_bytes()],
+            program,
+        ).unwrap();
     }
     let tokens = s.token_2022.as_mut().unwrap();
     for (i, token) in [&mut tokens.token0, &mut tokens.token1]
