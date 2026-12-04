@@ -401,7 +401,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V20";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V21";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -1501,6 +1501,17 @@ fn search_candidates_inner(
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
         replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None).map(|(output, _)| output)
     };
+    let can_continue_as_native_pair = |edges: &[Edge], token: &str| {
+        can_finish_prefix_as_native_pair(edges)
+            && (edges.len() + 1 < budget.max_hops
+                || edges.last().is_some_and(|first| {
+                    graph.edges_between(token, buy).any(|second| {
+                        !blocked.contains_key(&second.pool_id)
+                            && edges.iter().all(|edge| edge.pool_id != second.pool_id)
+                            && can_pair_orca(first, second)
+                    })
+                }))
+    };
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],
         edges: Vec::new(),
@@ -1838,9 +1849,7 @@ fn search_candidates_inner(
                         prefix_budget_exhausted |= score.limited;
                         // The next edge can settle an Orca intermediate token
                         // vault-to-vault even when the standalone prefix fails.
-                        let can_start_native_two_hop = can_finish_prefix_as_native_pair(&next)
-                            && (next.len() + 1 < budget.max_hops
-                                || graph.edges_between(&e.to, buy).next().is_some());
+                        let can_start_native_two_hop = can_continue_as_native_pair(&next, &e.to);
                         if score.rate.is_none() && !score.limited && !can_start_native_two_hop {
                             continue;
                         }
@@ -1921,10 +1930,7 @@ fn search_candidates_inner(
                     // can settle through a native pair on the next hop.
                     let needs_native_pair = |index: usize| {
                         let (prefix, rate, _) = &scored[index];
-                        rate.is_none()
-                            && can_finish_prefix_as_native_pair(&prefix.edges)
-                            && (prefix.edges.len() + 1 < budget.max_hops
-                                || graph.edges_between(&token, buy).next().is_some())
+                        rate.is_none() && can_continue_as_native_pair(&prefix.edges, &token)
                     };
                     if !(0..label_limit).any(needs_native_pair) {
                         if let Some(native) = (label_limit..scored.len()).find(|&i| needs_native_pair(i)) {

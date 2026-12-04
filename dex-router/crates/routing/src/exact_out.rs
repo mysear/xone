@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V33";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V34";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1325,11 +1325,15 @@ fn search_candidates_inner(
                         dropped_labels += 1;
                     }
                 } else if !requires_native_pair && edges.len() + 2 <= budget.max_hops
-                    && (edges.len() + 2 < budget.max_hops
-                        || !graph.edges_between_entries(sell, from).is_empty())
                     && next_edges.first().is_some_and(|first| {
                         !first.orca_two_hop && first.from_token.is_none()
                             && xone_domain::orca::supports_swap_profile(&first.protocol)
+                            && (edges.len() + 2 < budget.max_hops
+                                || graph.edges_between(sell, from).any(|previous| {
+                                    !excluded.contains_key(&previous.pool_id)
+                                        && next_edges.iter().all(|edge| edge.pool_id != previous.pool_id)
+                                        && crate::can_pair_orca(previous, first)
+                                }))
                     })
                 {
                     // An unfunded intermediate account can prevent this suffix
