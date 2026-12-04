@@ -224,8 +224,16 @@ impl V3State {
             }
         }
         let base = BigInt::from(self.liquidity.0.clone()) - active_prefix;
-        if (min_prefix + &base).sign() == Sign::Minus || (max_prefix + base).bits() > 128 {
+        if (min_prefix + &base).sign() == Sign::Minus || (max_prefix + &base).bits() > 128 {
             return Err(err("V3_WINDOW_LIQUIDITY"));
+        }
+        // Outside the outermost usable ticks no position can remain active.
+        let min_usable = i64::from(MIN_TICK / self.tick_spacing * self.tick_spacing);
+        let max_usable = i64::from(MAX_TICK / self.tick_spacing * self.tick_spacing);
+        if (low <= min_usable && !base.is_zero())
+            || (high > max_usable && !(base + prefix).is_zero())
+        {
+            return Err(err("V3_BOUNDARY_LIQUIDITY"));
         }
         Ok(())
     }

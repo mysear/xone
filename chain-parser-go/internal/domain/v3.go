@@ -217,6 +217,13 @@ func (v V3State) Validate() error {
 	if minPrefix.Sign() < 0 || maxPrefix.BitLen() > 128 {
 		return errors.New("V3_WINDOW_LIQUIDITY")
 	}
+	// Outside the outermost usable ticks no position can remain active.
+	minUsable := int64(MinV3Tick / v.TickSpacing * v.TickSpacing)
+	maxUsable := int64(MaxV3Tick / v.TickSpacing * v.TickSpacing)
+	if lo <= minUsable && base.Sign() != 0 ||
+		hi > maxUsable && prefix.Add(&prefix, base).Sign() != 0 {
+		return errors.New("V3_BOUNDARY_LIQUIDITY")
+	}
 	return nil
 }
 func (p Pool) Clone() Pool {
