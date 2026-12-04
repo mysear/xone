@@ -6,9 +6,64 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+
+	"github.com/ethereum/go-ethereum/crypto"
+
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
+
+var v2SyncTopic = crypto.Keccak256Hash([]byte("Sync(uint112,uint112)")).Hex()
+
+// The last Sync in the qualified receipt stream records the reserves returned
+// by the same block's state read. Blocks without Sync require no comparison.
+func verifyV2ReserveEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
+	scope := make(map[string]domain.Pool)
+	for _, pool := range pools {
+		if profile, ok := domain.Protocol(pool.Protocol); ok && profile.Family == "v2" {
+			scope[pool.PoolID] = pool
+		}
+	}
+	if len(scope) == 0 {
+		return nil
+	}
+	last := make(map[string][2]domain.Amount)
+	for _, receipt := range receipts {
+		for _, log := range receipt.Logs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			poolID := strings.ToLower(log.Address)
+			if _, exists := scope[poolID]; !exists || len(log.Topics) == 0 ||
+				!strings.EqualFold(log.Topics[0], v2SyncTopic) {
+				continue
+			}
+			if len(log.Topics) != 1 || !singletonHex(log.Data, 64) {
+				return errors.New("V2_SYNC_ABI")
+			}
+			data, err := hex.DecodeString(log.Data[2:])
+			if err != nil {
+				return err
+			}
+			var reserves [2]domain.Amount
+			for i := range reserves {
+				value, err := wordUint(data[32*i:32*(i+1)], 112)
+				if err != nil {
+					return err
+				}
+				reserves[i] = domain.Amount(value.String())
+			}
+			last[poolID] = reserves
+		}
+	}
+	for id, reserves := range last {
+		pool := scope[id]
+		if reserves[0] != pool.Reserve0 || reserves[1] != pool.Reserve1 {
+			return errors.New("V2_SYNC_RESERVE_MISMATCH")
+		}
+	}
+	return nil
+}
 
 func (a *Adapter) readV2(ctx context.Context, p config.PoolConfig, anchor map[string]any) (domain.Pool, error) {
 	pool, _, e := a.readV2Base(ctx, p, anchor)

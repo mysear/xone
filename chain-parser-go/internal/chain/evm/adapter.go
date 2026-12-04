@@ -381,6 +381,9 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		return ref, nil, domain.FactBlock{}, e
 	}
 	if completeBlock {
+		if e = verifyV2ReserveEvents(ctx, completedReceipts, pools); e != nil {
+			return ref, nil, domain.FactBlock{}, e
+		}
 		if e = verifyTridentReserveEvents(facts.Liquidity, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
