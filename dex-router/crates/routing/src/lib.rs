@@ -425,13 +425,14 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V24";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V25";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
 fn prioritize_split_capacity<T>(
     candidates: &mut [T],
+    pools: &BTreeMap<String, Pool>,
     (limit, max_splits): (usize, usize),
     target: &Amount,
     max_input: Option<&Amount>,
@@ -443,8 +444,9 @@ fn prioritize_split_capacity<T>(
     if cover_limit <= 1 || candidates.len() <= limit {
         return Ok(());
     }
+    let mutable_curve_base = pools.values().any(Pool::has_curve_meta_underlying);
     let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>, allow_shrunk_final| {
-        let mut pools = BTreeSet::new();
+        let mut used = BTreeSet::new();
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
         let mut selected = BTreeSet::new();
@@ -457,10 +459,20 @@ fn prioritize_split_capacity<T>(
                 continue;
             }
             let route = edges(candidate);
-            if route
-                .iter()
-                .any(|edge| pools.contains(edge.pool_id.as_str()))
-            {
+            let resources = || {
+                route.iter().flat_map(|edge| {
+                    let base = pools
+                        .get(&edge.pool_id)
+                        .filter(|_| mutable_curve_base)
+                        .and_then(|pool| pool.multi_asset.as_ref())
+                        .and_then(|state| state.curve_meta.as_ref())
+                        .map(|meta| meta.base_pool.as_str());
+                    std::iter::once(edge.pool_id.as_str()).chain(base)
+                })
+            };
+            // Meta pools read or update the same base even with distinct
+            // addresses. Their probes alone do not prove disjoint capacity.
+            if resources().any(|resource| used.contains(resource)) {
                 continue;
             }
             if let Some(cap) = max_input {
@@ -475,7 +487,7 @@ fn prioritize_split_capacity<T>(
                 }
                 used_input = next_input;
             }
-            pools.extend(route.iter().map(|edge| edge.pool_id.as_str()));
+            used.extend(resources());
             selected.insert(route.to_vec());
             total += &amount.0;
             if total >= target.0 {
@@ -575,6 +587,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     ];
     prioritize_split_capacity(
         &mut probes,
+        &BTreeMap::new(),
         (2, 2),
         &"100".parse().unwrap(),
         None,
@@ -596,6 +609,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     ];
     prioritize_split_capacity(
         &mut probes,
+        &BTreeMap::new(),
         (2, 2),
         &"100".parse().unwrap(),
         None,
@@ -617,6 +631,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
     ];
     prioritize_split_capacity(
         &mut probes,
+        &BTreeMap::new(),
         (3, 2),
         &"100".parse().unwrap(),
         None,
@@ -649,6 +664,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
     ];
     prioritize_split_capacity(
         &mut probes,
+        &BTreeMap::new(),
         (2, 2),
         &"100".parse().unwrap(),
         Some(&cap),
@@ -667,6 +683,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
     ];
     prioritize_split_capacity(
         &mut probes,
+        &BTreeMap::new(),
         (2, 2),
         &cap,
         Some(&cap),
@@ -2081,6 +2098,7 @@ fn search_candidates_inner(
         } else if split_parts > 1 && remaining > 0 {
             let capacity = prioritize_split_capacity(
                 &mut found,
+                &base,
                 (
                     remaining,
                     refinement.map_or(usize::MAX, |limits| limits.max_splits),

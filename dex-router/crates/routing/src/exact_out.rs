@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V38";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V39";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1507,6 +1507,7 @@ fn search_candidates_inner(
         } else if split_parts > 1 && remaining > 0 {
             let capacity = crate::prioritize_split_capacity(
                 &mut candidates,
+                &state,
                 (
                     remaining,
                     refinement.map_or(usize::MAX, |(limits, _)| limits.max_splits),
