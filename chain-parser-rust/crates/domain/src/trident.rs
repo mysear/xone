@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const PROFILE: &str = "sushiswap-trident-constant-product";
 pub const ADAPTER: &str = "sushiswap-trident/b4f1e3bd-constant-product-1";
 pub const FEE_DENOMINATOR: u32 = 10_000;
+pub const POLYGON_USDC_E: &str = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174";
+pub const POLYGON_USDC_E_PROXY_SHA256: &str =
+    "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,8 @@ pub struct ContractIdentity {
 #[serde(deny_unknown_fields)]
 pub struct BentoTokenState {
     pub token_code_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<ContractIdentity>,
     pub reserve_shares: Amount,
     pub balance_shares: Amount,
     pub elastic: Amount,
@@ -64,6 +69,7 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
         for (mint, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
             let observation = (
                 &token.token_code_sha256,
+                &token.implementation,
                 &token.base,
                 &token.elastic,
                 &token.liquid_balance,
@@ -140,8 +146,20 @@ impl TridentState {
         ] {
             digest(value)?;
         }
-        for token in &self.tokens {
+        for (address, token) in [&pool.token0, &pool.token1].into_iter().zip(&self.tokens) {
             digest(&token.token_code_sha256)?;
+            if let Some(implementation) = &token.implementation {
+                crate::protocols::validate_address(&implementation.address)?;
+                digest(&implementation.code_sha256)?;
+                if pool.chain_key != "evm:137"
+                    || address != POLYGON_USDC_E
+                    || token.token_code_sha256 != POLYGON_USDC_E_PROXY_SHA256
+                    || implementation.address == crate::singleton::ZERO_ADDRESS
+                    || seen.contains(&implementation.address)
+                {
+                    return Err(err("TRIDENT_TOKEN_PROXY_BINDING"));
+                }
+            }
             if token.reserve_shares.0.is_zero()
                 || token.reserve_shares.0.bits() > 112
                 || token.reserve_shares > token.balance_shares
@@ -182,6 +200,7 @@ impl TridentState {
                 .map(|token| {
                     Ok(wire::TridentBentoTokenState {
                         token_code_sha256: digest(&token.token_code_sha256)?,
+                        implementation: token.implementation.as_ref().map(identity).transpose()?,
                         reserve_shares: amount(&token.reserve_shares)?,
                         balance_shares: amount(&token.balance_shares)?,
                         elastic: amount(&token.elastic)?,
@@ -220,6 +239,10 @@ impl TridentState {
             .map(|token| {
                 Ok(BentoTokenState {
                     token_code_sha256: hex::encode(token.token_code_sha256),
+                    implementation: token
+                        .implementation
+                        .map(|value| identity(Some(value)))
+                        .transpose()?,
                     reserve_shares: amount(token.reserve_shares)?,
                     balance_shares: amount(token.balance_shares)?,
                     elastic: amount(token.elastic)?,
