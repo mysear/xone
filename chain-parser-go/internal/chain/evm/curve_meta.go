@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -120,24 +121,35 @@ func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor
 		}
 		s.Assets[i] = domain.MultiAsset{Token: t.Token, Balance: balance, Scaling: domain.Amount(scale.String()), CodeSHA256: t.ExpectedCodeSHA256}
 	}
-	s.Amplification, e = amount(p.ID, selectorAPrecise)
+	amp, e := a.curveMetaParameter(ctx, p.ID, selectorAPrecise, anchor, 100, 99999999, "CURVE_META_FEE_OR_AMP")
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	fee, e := amount(p.ID, selectorFee)
+	s.Amplification = domain.Amount(strconv.FormatUint(amp, 10))
+	fee, e := a.curveMetaParameter(ctx, p.ID, selectorFee, anchor, 4000000, 100000000, "CURVE_META_FEE_OR_AMP")
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	admin, e := amount(p.ID, selectorAdminFee)
+	admin, e := a.curveMetaParameter(ctx, p.ID, selectorAdminFee, anchor, 5000000000, 5000000000, "CURVE_META_FEE_OR_AMP")
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	if !fee.Big().IsUint64() || !admin.Big().IsUint64() {
-		return fail("CURVE_META_FEE_WIDTH")
-	}
-	s.AdminFee = admin.Big().Uint64()
-	pool := domain.Pool{MultiAsset: s, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: s.Assets[0].Balance, Reserve1: s.Assets[1].Balance, FeeNumerator: fee.Big().Uint64(), FeeDenominator: 10000000000, AdapterVersion: "curve-metausd-direct/5272fd2b-fixed-base-1", TokenBehavior: "standard"}
+	s.AdminFee = admin
+	pool := domain.Pool{MultiAsset: s, ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: s.Assets[0].Balance, Reserve1: s.Assets[1].Balance, FeeNumerator: fee, FeeDenominator: 10000000000, AdapterVersion: "curve-metausd-direct/5272fd2b-fixed-base-1", TokenBehavior: "standard"}
 	return pool, pool.Validate()
+}
+
+func (a *Adapter) curveMetaParameter(ctx context.Context, pool, selector string, anchor map[string]any, min, max uint64, mismatch string) (uint64, error) {
+	var value uint64
+	_, err := a.stableCallValidated(ctx, pool, selector, anchor, 1, func(raw []byte) error {
+		word, err := wordUint(raw, 64)
+		if err != nil || word.Uint64() < min || word.Uint64() > max {
+			return errors.New(mismatch)
+		}
+		value = word.Uint64()
+		return nil
+	})
+	return value, err
 }
 
 func (a *Adapter) verifyCurveMetaCoin(ctx context.Context, pool string, index int, token string, anchor map[string]any, mismatch string) error {
@@ -193,24 +205,19 @@ func (a *Adapter) readCurveMetaBasePool(ctx context.Context, anchor map[string]a
 			return nil, err
 		}
 	}
-	amp, err := amount(pool, "0xf446c1d0") // A()
+	amp, err := a.curveMetaParameter(ctx, pool, "0xf446c1d0", anchor, 1, 999999, "CURVE_META_BASE_POOL_STATE") // A()
 	if err != nil {
 		return nil, err
 	}
-	base.Amplification = domain.Amount(new(big.Int).Mul(amp.Big(), big.NewInt(100)).String())
-	fee, err := amount(pool, selectorFee)
+	base.Amplification = domain.Amount(strconv.FormatUint(amp*100, 10))
+	base.Fee, err = a.curveMetaParameter(ctx, pool, selectorFee, anchor, 0, 5000000000, "CURVE_META_BASE_POOL_STATE")
 	if err != nil {
 		return nil, err
 	}
-	admin, err := amount(pool, selectorAdminFee)
+	base.AdminFee, err = a.curveMetaParameter(ctx, pool, selectorAdminFee, anchor, 0, 10000000000, "CURVE_META_BASE_POOL_STATE")
 	if err != nil {
 		return nil, err
 	}
-	if !fee.Big().IsUint64() || !admin.Big().IsUint64() {
-		return nil, errors.New("CURVE_META_BASE_FEE_WIDTH")
-	}
-	base.Fee = fee.Big().Uint64()
-	base.AdminFee = admin.Big().Uint64()
 	base.TotalSupply, err = amount(domain.CurveMetaBaseLP, "0x18160ddd") // totalSupply()
 	if err != nil {
 		return nil, err
