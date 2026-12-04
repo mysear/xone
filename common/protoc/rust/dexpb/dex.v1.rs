@@ -1971,6 +1971,8 @@ pub struct TridentBentoTokenState {
     pub liquid_balance: ::core::option::Option<Amount>,
     #[prost(message, optional, tag = "7")]
     pub price_cumulative_last: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "8")]
+    pub implementation: ::core::option::Option<TridentContractIdentity>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TridentConstantProductState {

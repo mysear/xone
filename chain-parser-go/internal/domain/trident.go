@@ -12,6 +12,8 @@ import (
 const TridentProtocol = "sushiswap-trident-constant-product"
 const TridentAdapter = "sushiswap-trident/b4f1e3bd-constant-product-1"
 const TridentFeeDenominator = 10_000
+const TridentPolygonUSDCE = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"
+const TridentPolygonUSDCEProxyCode = "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba"
 
 type TridentContractIdentity struct {
 	Address    string `json:"address"`
@@ -19,13 +21,14 @@ type TridentContractIdentity struct {
 }
 
 type TridentBentoTokenState struct {
-	TokenCodeSHA256     string `json:"token_code_sha256"`
-	ReserveShares       Amount `json:"reserve_shares"`
-	BalanceShares       Amount `json:"balance_shares"`
-	Elastic             Amount `json:"elastic"`
-	Base                Amount `json:"base"`
-	LiquidBalance       Amount `json:"liquid_balance"`
-	PriceCumulativeLast Amount `json:"price_cumulative_last"`
+	Implementation      *TridentContractIdentity `json:"implementation,omitempty"`
+	TokenCodeSHA256     string                   `json:"token_code_sha256"`
+	ReserveShares       Amount                   `json:"reserve_shares"`
+	BalanceShares       Amount                   `json:"balance_shares"`
+	Elastic             Amount                   `json:"elastic"`
+	Base                Amount                   `json:"base"`
+	LiquidBalance       Amount                   `json:"liquid_balance"`
+	PriceCumulativeLast Amount                   `json:"price_cumulative_last"`
 }
 
 type TridentState struct {
@@ -52,6 +55,7 @@ func validateTridentDependencies(pools []Pool) error {
 		mint  string
 	}
 	type tokenObservation struct {
+		implementation        TridentContractIdentity
 		code                  string
 		base, elastic, liquid Amount
 	}
@@ -72,7 +76,10 @@ func validateTridentDependencies(pools []Pool) error {
 		for i, mint := range [2]string{pool.Token0, pool.Token1} {
 			token := state.Tokens[i]
 			key := tokenKey{vault, mint}
-			observation := tokenObservation{token.TokenCodeSHA256, token.Base, token.Elastic, token.LiquidBalance}
+			observation := tokenObservation{code: token.TokenCodeSHA256, base: token.Base, elastic: token.Elastic, liquid: token.LiquidBalance}
+			if token.Implementation != nil {
+				observation.implementation = *token.Implementation
+			}
 			if old, ok := tokens[key]; ok && old != observation {
 				return errors.New("TRIDENT_BENTO_TOKEN_DEPENDENCY")
 			}
@@ -105,6 +112,14 @@ func (s *TridentState) validate(p Pool) error {
 		}
 		seen[identity.Address] = true
 	}
+	for i, address := range [2]string{p.Token0, p.Token1} {
+		token := s.Tokens[i]
+		if token.Implementation != nil &&
+			(p.ChainKey != "evm:137" || address != TridentPolygonUSDCE ||
+				token.TokenCodeSHA256 != TridentPolygonUSDCEProxyCode || seen[token.Implementation.Address]) {
+			return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
+		}
+	}
 	return s.validateState()
 }
 
@@ -121,6 +136,10 @@ func (s *TridentState) validateState() error {
 		}
 	}
 	for _, token := range s.Tokens {
+		if impl := token.Implementation; impl != nil &&
+			(impl.Address == SingletonZeroAddress || ValidateEVMIdentity(impl.Address, impl.CodeSHA256) != nil) {
+			return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
+		}
 		for _, value := range []struct {
 			amount Amount
 			width  int
@@ -156,9 +175,13 @@ func tridentToProto(s *TridentState) (*pb.TridentConstantProductState, error) {
 		MasterDeployer: identity(s.MasterDeployer), BentoBox: identity(s.BentoBox), Fee: &s.Fee, Twap: &s.TWAP,
 		BlockTimestampLast: &s.BlockTimestampLast, BlockHash: raw(s.BlockHash[2:]), TimestampMs: &s.TimestampMS}
 	for _, token := range s.Tokens {
-		out.Tokens = append(out.Tokens, &pb.TridentBentoTokenState{TokenCodeSha256: raw(token.TokenCodeSHA256),
+		row := &pb.TridentBentoTokenState{TokenCodeSha256: raw(token.TokenCodeSHA256),
 			ReserveShares: amount(token.ReserveShares), BalanceShares: amount(token.BalanceShares), Elastic: amount(token.Elastic),
-			Base: amount(token.Base), LiquidBalance: amount(token.LiquidBalance), PriceCumulativeLast: amount(token.PriceCumulativeLast)})
+			Base: amount(token.Base), LiquidBalance: amount(token.LiquidBalance), PriceCumulativeLast: amount(token.PriceCumulativeLast)}
+		if token.Implementation != nil {
+			row.Implementation = identity(*token.Implementation)
+		}
+		out.Tokens = append(out.Tokens, row)
 	}
 	return out, nil
 }
@@ -183,6 +206,10 @@ func tridentFromProto(s *pb.TridentConstantProductState) (*TridentState, error) 
 		}
 		target := &out.Tokens[i]
 		target.TokenCodeSHA256 = hex.EncodeToString(token.TokenCodeSha256)
+		if token.Implementation != nil {
+			implementation := identity(token.Implementation)
+			target.Implementation = &implementation
+		}
 		for _, field := range []struct {
 			source *pb.Amount
 			target *Amount

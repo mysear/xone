@@ -81,6 +81,7 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 		{request.Pool, "token0()", "", request.Tokens[0]}, {request.Pool, "token1()", "", request.Tokens[1]},
 		{request.Pool, "bento()", "", request.BentoBox}, {request.Pool, "masterDeployer()", "", request.MasterDeployer},
 		{request.MasterDeployer, "bento()", "", request.BentoBox},
+		{request.Factory, "masterDeployer()", "", request.MasterDeployer},
 		{request.Factory, "calculatePoolAddress(address,address,uint256,bool)", deployedArgs, request.Pool},
 	} {
 		observed, err := scalar(read.contract, read.signature, read.args, 160)
@@ -159,21 +160,23 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 			BalanceShares: domain.Amount(share.String()), PriceCumulativeLast: domain.Amount(cumulative.String()),
 			Elastic: domain.Amount(elastic.String()), Base: domain.Amount(base.String()), LiquidBalance: domain.Amount(liquid.String()),
 		}
+		if request.TokenImplementations[i] != nil {
+			identity := *request.TokenImplementations[i]
+			state.Tokens[i].Implementation = &identity
+		}
 	}
 	return state, nil
 }
 
 func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, code string, expected *domain.TridentContractIdentity) error {
-	const polygonUSDC = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"
-	const polygonUSDCProxyCode = "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba"
 	const implementationSlot = "0x44f6e2e8884cba1236b7f22f351fa5d88b17292b7e0225ca47e5ecdf6055cdd6"
-	if block.ChainKey != "evm:137" || token != polygonUSDC {
+	if block.ChainKey != "evm:137" || token != domain.TridentPolygonUSDCE {
 		if expected != nil {
 			return errors.New("TRIDENT_TOKEN_PROXY_UNSUPPORTED")
 		}
 		return nil
 	}
-	if code != polygonUSDCProxyCode || expected == nil || expected.Address == token || expected.Address == domain.SingletonZeroAddress ||
+	if code != domain.TridentPolygonUSDCEProxyCode || expected == nil || expected.Address == token || expected.Address == domain.SingletonZeroAddress ||
 		domain.ValidateEVMIdentity(expected.Address, expected.CodeSHA256) != nil {
 		return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
 	}

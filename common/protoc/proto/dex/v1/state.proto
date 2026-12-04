@@ -779,7 +779,8 @@ message TridentBentoTokenState {
  Amount reserve_shares = 2; Amount balance_shares = 3;
  Amount elastic = 4; Amount base = 5; Amount liquid_balance = 6;
  Amount price_cumulative_last = 7;
- reserved 8 to 19;
+ TridentContractIdentity implementation = 8;
+ reserved 9 to 19;
 }
 message TridentConstantProductState {
  bytes pool_code_sha256 = 1;

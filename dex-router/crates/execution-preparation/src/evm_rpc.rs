@@ -42,7 +42,7 @@ pub async fn verify_trident_executor(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls: 13 + bound.code_dependencies.len(),
+        max_calls: 13 + bound.code_dependencies.len() + 4 * bound.token_implementations.len(),
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash":snapshot.block.hash,"requireCanonical":true}),
         caller: bound.transaction.from.clone(),
@@ -132,6 +132,26 @@ pub async fn verify_trident_executor(
             }
             for (address, digest) in &bound.code_dependencies {
                 rpc.code(address, digest, false).await?;
+            }
+            for (token, implementation) in &bound.token_implementations {
+                use xone_domain::trident::{POLYGON_USDC_E, POLYGON_USDC_E_IMPLEMENTATION_SLOT};
+                if bound.transaction.chain_key != "evm:137" || token != POLYGON_USDC_E {
+                    return Err(err("TRIDENT_TOKEN_PROXY_UNSUPPORTED"));
+                }
+                if rpc.exchange(
+                    "eth_getStorageAt",
+                    json!([token, POLYGON_USDC_E_IMPLEMENTATION_SLOT, control]),
+                ).await?.is_ok() {
+                    return Err(err("EVM_RPC_HASH_SELECTOR_IGNORED"));
+                }
+                let storage = rpc.call(
+                    "eth_getStorageAt",
+                    json!([token, POLYGON_USDC_E_IMPLEMENTATION_SLOT, rpc.anchor]),
+                ).await?;
+                address_result(&storage, &implementation.address)?;
+                let getter = rpc.contract(token, "0x5c60da1b").await?;
+                address_result(&getter, &implementation.address)?;
+                rpc.code(&implementation.address, &implementation.code_sha256, false).await?;
             }
             let allowance = Amount::from_be_bytes(&data(
                 &rpc.contract(&bound.sell_token, &allowance_data).await?,

@@ -21,6 +21,8 @@ pub struct BoundTridentSwap {
     pub executor: Executor,
     pub pool_state_hashes: Vec<String>,
     pub code_dependencies: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_implementations: BTreeMap<String, xone_domain::trident::ContractIdentity>,
     pub input: Amount,
     pub min_output: Amount,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -145,6 +147,7 @@ fn bind(
     let mut seen = BTreeSet::from([current]);
     let mut pool_state_hashes = Vec::with_capacity(edges.len());
     let mut code_dependencies = BTreeMap::new();
+    let mut token_implementations = BTreeMap::new();
     for edge in edges {
         let pool = pools
             .iter()
@@ -187,6 +190,11 @@ fn bind(
                 return Err(err("TRIDENT_EXECUTION_IDENTITY"));
             }
         }
+        for (address, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
+            if let Some(implementation) = &token.implementation {
+                token_implementations.insert(address.clone(), implementation.clone());
+            }
+        }
         pool_state_hashes.push(hash(pool)?);
         data.extend_from_slice(&address_word(&pool.pool_id)?);
         data.extend_from_slice(&word(u64::from(state.twap)));
@@ -206,6 +214,7 @@ fn bind(
         sell_token: context.sell_token.clone(),
         pool_state_hashes,
         code_dependencies,
+        token_implementations,
         input: input.clone(),
         min_output: minimum.clone(),
         exact_out,
