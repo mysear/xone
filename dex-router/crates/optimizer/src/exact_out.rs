@@ -1095,15 +1095,16 @@ fn optimize_inner<'a>(
             // First try a combination already inside the total input cap.
             // An oversized probe may still fill the last, smaller shard.
             // Full replay enforces the input cap on the actual shard sizes.
-            let seeds = capacity_seeds(pools, output, splits, Some(max_input), false, probes())
+            let first_only = solver.requires_first_route.clone();
+            let seeds = capacity_seeds(pools, output, splits, Some(max_input), false, &first_only, probes())
                 .chain(capacity_seeds(
-                    pools, output, splits, Some(max_input), false, cheap_probes.iter().copied(),
+                    pools, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(),
                 ))
                 .chain(capacity_seeds(
-                    pools, output, splits, Some(max_input), true, probes().chain(oversized_probes.clone()),
+                    pools, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()),
                 ))
                 .chain(capacity_seeds(
-                    pools, output, splits, Some(max_input), true,
+                    pools, output, splits, Some(max_input), true, &first_only,
                     cheap_probes.iter().copied().chain(oversized_probes),
                 ));
             for mut seed in seeds {

@@ -195,18 +195,19 @@ pub(super) fn capacity_seeds<'a>(
     max_splits: usize,
     input_limit: Option<&'a Amount>,
     allow_shrunk_final: bool,
+    first_only: &'a [bool],
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
     let by_id = std::sync::Arc::new(
         pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect::<BTreeMap<_, _>>(),
     );
     let (complete, first) = greedy_capacity_seed(
-        &by_id, target, max_splits, input_limit, allow_shrunk_final, false, probes.clone(),
+        &by_id, target, max_splits, input_limit, allow_shrunk_final, false, first_only, probes.clone(),
     );
     // Shared probes are useful starting quantities, but their independent
     // capacities cannot prove a fill. The caller replays each order in full.
     let (shared_complete, shared) = greedy_capacity_seed(
-        &by_id, target, max_splits, input_limit, allow_shrunk_final, true, probes.clone(),
+        &by_id, target, max_splits, input_limit, allow_shrunk_final, true, first_only, probes.clone(),
     );
     // Spend alternate attempts on routes that actually consumed capacity
     // or occupied pools in the first attempt.
@@ -231,6 +232,7 @@ pub(super) fn capacity_seeds<'a>(
             input_limit,
             allow_shrunk_final,
             allow_shared,
+            first_only,
             probes.clone().filter(|(index, _, _, _)| *index != skip),
         );
         let reverse = (complete && allow_shared).then(|| proposal.iter().rev().cloned().collect());
@@ -252,6 +254,7 @@ fn greedy_capacity_seed<'a>(
     input_limit: Option<&Amount>,
     allow_shrunk_final: bool,
     allow_shared: bool,
+    first_only: &[bool],
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
 ) -> (bool, Vec<(usize, BigUint)>) {
     let mut used_resources = BTreeMap::new();
@@ -259,8 +262,11 @@ fn greedy_capacity_seed<'a>(
     let mut used_input = BigUint::zero();
     let mut proposal = Vec::new();
     let mut shared = false;
+    let mut has_first_only = false;
     for (index, capacity, input, edges) in probes {
+        let requires_first = first_only.get(index).copied().unwrap_or(false);
         if capacity.0.is_zero()
+            || (requires_first && has_first_only)
             || (proposal.is_empty() && capacity >= target)
             || (proposal.len() + 1 == max_splits && capacity.0 < remaining)
         {
@@ -283,6 +289,7 @@ fn greedy_capacity_seed<'a>(
         let quantity = capacity.0.clone().min(remaining.clone());
         remaining -= &quantity;
         shared |= conflicts;
+        has_first_only |= requires_first;
         proposal.push((index, quantity));
         if remaining.is_zero() {
             return (proposal.len() > 1 && (!allow_shared || shared), proposal);
@@ -310,7 +317,7 @@ fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
     let paths = [vec![edge("a"), edge("b")], vec![edge("a")], vec![edge("b")]];
     let half: Amount = "5".parse().unwrap();
     let target: Amount = "10".parse().unwrap();
-    let seed = capacity_seeds(&[], &target, 2, Some(&target), false, paths.iter().enumerate().map(
+    let seed = capacity_seeds(&[], &target, 2, Some(&target), false, &[], paths.iter().enumerate().map(
         |(index, path)| (index, &half, &half, path.as_slice()),
     )).next();
     assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
@@ -327,7 +334,7 @@ fn capacity_seed_keeps_the_last_slot_for_a_shard_that_can_finish() {
     let probes = paths.iter().zip(&amounts).enumerate().map(|(index, (path, amount))| {
         (index, amount, amount, path.as_slice())
     });
-    let seed = capacity_seeds(&[], &target, 2, None, false, probes).next();
+    let seed = capacity_seeds(&[], &target, 2, None, false, &[], probes).next();
     assert_eq!(seed, Some(vec![(0, 4u32.into()), (3, 6u32.into())]));
 }
 
@@ -1288,9 +1295,9 @@ fn optimize_inner<'a>(
                 .then_with(|| right.amount_in.cmp(&left.amount_in))
             });
             let seeds = capacity_seeds(
-                pools, input, splits, None, false, efficient_probes.iter().copied(),
+                pools, input, splits, None, false, &[], efficient_probes.iter().copied(),
             )
-            .chain(capacity_seeds(pools, input, splits, None, false, probes));
+            .chain(capacity_seeds(pools, input, splits, None, false, &[], probes));
             for seed in seeds {
                 if solver.evaluations == limits.max_evaluations
                     || (solver.best.is_some() && solver.evaluations >= improvement_limit)
