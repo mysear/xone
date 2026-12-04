@@ -692,11 +692,11 @@ def start_quote_router(stack, binary, owner):
     return router, log, config['api']
 
 
-def observe_quotes(target, record, router, log, api):
+def observe_quotes(target, record, router, log, api, *, exact_out=True):
     if router.poll() is not None:
         raise RuntimeError(f'public EVM Router exited {router.returncode} {parser_log_tail(log)}')
     quotes = []
-    for request in quote_requests(target):
+    for request in quote_requests(target, exact_out=exact_out):
         path = '/v1/quote' if request['kind'] == 'EXACT_IN' else '/v1/quote-exact-out'
         reply = read_http(f"http://{api['listen']}{path}", api['auth_token'], request)
         if reply['status'] in (None, 503):
@@ -727,9 +727,11 @@ def op_stack_v2_replay_amounts(target, record):
     return amounts
 
 
-def replay_op_stack_v2_router(binary, target, config, online):
+def replay_window_router(binary, target, config, online, checks):
     records = online['records']
-    require(len(records) <= MAX_SWAP_WINDOW_BLOCKS + 1 and 'quotes' in online,
+    protocol = target['public_pool_probe']['protocol']
+    op_stack = protocol in OP_STACK_V2_PROBE_CHAINS
+    require(checks and (not op_stack or len(records) <= MAX_SWAP_WINDOW_BLOCKS + 1),
             'PUBLIC_WINDOW_ROUTER_REPLAY_SCOPE')
     path = f"/internal/chains/{target['chain_key']}"
     token = secrets.token_urlsafe(32)
@@ -744,7 +746,7 @@ def replay_op_stack_v2_router(binary, target, config, online):
             if self.path == f'{path}/baseline':
                 record = records[index]
                 payload = dict(online['first'], reference=record['reference'], pools=record['pools'])
-            elif match := re.fullmatch(re.escape(path) + r'/journal\?after=([0-9]{1,4})', self.path):
+            elif match := re.fullmatch(re.escape(path) + r'/journal\?after=([0-9]{1,20})', self.path):
                 payload = records[int(match[1]):index + 1]
             else:
                 self.send_error(404)
@@ -772,18 +774,30 @@ def replay_op_stack_v2_router(binary, target, config, online):
                      api=dict(listen=f'127.0.0.1:{server.server_port}', auth_token=token))
         router = start_quote_router(stack, binary, owner)
         total = 0
+        verified_blocks = 0
         for visible, record in enumerate(records):
+            expected = checks.get(record['reference']['journal_seq'])
+            if expected is None and not op_stack:
+                continue
+            exact_out = expected is None or len(expected) == 4
             deadline = time.monotonic() + 10
             while True:
-                quotes = observe_quotes(target, record, *router)
+                quotes = observe_quotes(target, record, *router, exact_out=exact_out)
                 if quotes is not None:
                     break
                 require(time.monotonic() < deadline,
                         f"PUBLIC_WINDOW_ROUTER_REPLAY_TIMEOUT seq={record['reference']['journal_seq']}")
                 time.sleep(0.1)
-            verify_quotes(target, record, quotes, quoter_amounts=op_stack_v2_replay_amounts(target, record))
+            amounts = None
+            if expected is not None and (op_stack or protocol in V3_PROBE_PROTOCOLS):
+                amounts = [int(row['sell_amount' if row['kind'] == 'EXACT_OUT' else 'gross_buy_amount'])
+                           for row in expected]
+            elif op_stack:
+                amounts = op_stack_v2_replay_amounts(target, record)
+            verify_quotes(target, record, quotes, exact_out=exact_out, quoter_amounts=amounts)
             total += len(quotes)
-    return dict(blocks=len(records), quotes=total)
+            verified_blocks += 1
+    return dict(blocks=verified_blocks, quotes=total)
 
 
 def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None,
@@ -1289,6 +1303,8 @@ def verified_quote_report(chain, online, result):
         'pool_id': chain['pools'][0]['id'],
         'quotes': online['quotes'],
     }
+    if 'replayed_router' in result:
+        verified['replayed_router'] = result['replayed_router']
     if 'quote_windows' in online:
         verified['consecutive_windows'] = [
             dict(snapshot_ref=batch['snapshot_ref'], quotes=batch['quotes'],
@@ -1402,8 +1418,13 @@ def replay_retained(binary, directory, target, minimum, require_swaps, *, parlia
         if relayed:
             result['historical_relay'] = historical
         if quote_binary is not None:
-            require(op_stack, 'PUBLIC_WINDOW_ROUTER_REPLAY_SCOPE')
-            result['replayed_router'] = replay_op_stack_v2_router(quote_binary, target, config, online)
+            checks = {
+                batch['snapshot_ref']['journal_seq']: batch['quote_checks']
+                for batch in result.get('consecutive_quote_checks', [])
+            }
+            if result.get('quote_checks'):
+                checks[online['records'][-1]['reference']['journal_seq']] = result['quote_checks']
+            result['replayed_router'] = replay_window_router(quote_binary, target, config, online, checks)
         if include_quote_report:
             result['verified_quote_report'] = verified_quote_report(chain, online, result)
         return result
@@ -1450,7 +1471,7 @@ def main(argv=None):
     parser.add_argument('--go-binary', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
     parser.add_argument('--replay-binary', type=Path, default=ROOT / 'chain-parser-go/bin/replay-beacon-window')
     parser.add_argument('--quote-binary', type=Path,
-                        help='check address-free quotes through Router, or each retained OP Stack V2 block in replay')
+                        help='check address-free quotes through Router in a live or retained window')
     parser.add_argument('--quoter-rpc-urls', nargs=2, metavar=('FIRST', 'SECOND'),
                         help='use two HTTPS sources for the selected pool\'s original contract quotes')
     parser.add_argument('--require-dual-quoter', action='store_true',
@@ -1476,10 +1497,9 @@ def main(argv=None):
     op_stack = OP_STACK_V2_PROBE_CHAINS.get(quote_scope[1]) == quote_scope[0]
     if args.quote_blocks > 1 and args.quote_binary is None and args.replay_directory is None:
         parser.error('--quote-blocks requires a live quote capture')
-    if args.quote_binary is not None and (args.replay_directory is not None and not op_stack or
-            quote_scope not in SWAP_WITNESSES and
+    if args.quote_binary is not None and (quote_scope not in SWAP_WITNESSES and
             not (quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS)):
-        parser.error('--quote-binary requires a supported live window or a retained OP Stack V2 window')
+        parser.error('--quote-binary requires a supported quote window')
     contract_quotes = quote_scope[1] in V3_PROBE_PROTOCOLS and quote_scope[0] in V3_QUOTERS or op_stack
     if args.require_dual_quoter and (not contract_quotes or
                                      args.quote_binary is None and args.replay_directory is None):

@@ -325,6 +325,7 @@ def main():
         command = [sys.executable, str(TOOLS / 'public_evm_window.py'),
                    '--chain', name, '--pool-protocol', protocol, '--quote-blocks', '2',
                    '--replay-binary', str(args.evm_window_replay.resolve()),
+                   '--quote-binary', str(args.router.resolve()),
                    '--replay-directory', str(source),
                    '--replay-quote-report', str(evidence / 'verified-quotes.json')]
         if protocol in V3_PROBE_PROTOCOLS:
