@@ -409,6 +409,52 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
+    fn local_off_grid_candidates(
+        &self,
+        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    ) -> Result<Vec<Vec<(usize, BigUint)>>> {
+        let Some(best) = &self.best else {
+            return Ok(Vec::new());
+        };
+        if best.routes.len() < 2 || self.output.0 <= BigUint::from(self.limits.parts) {
+            return Ok(Vec::new());
+        }
+        self.check()?;
+        let plan = best.routes.iter().map(|route| {
+            let index = self.paths.iter().position(|path| path.edges == route.edges)
+                .ok_or_else(|| err("EXACT_OUT_REFINEMENT_PATH_MISSING"))?;
+            Ok((index, route.output_target().0.clone()))
+        }).collect::<Result<Vec<_>>>()?;
+        seen.insert(plan.clone());
+        let atom = BigUint::from(1u8);
+        let half_cell = &self.output.0 / self.limits.parts / 2u8;
+        let mut candidates = Vec::new();
+        for step in [atom, half_cell] {
+            if step.is_zero() {
+                continue;
+            }
+            for (donor, (_, amount)) in plan.iter().enumerate() {
+                if amount <= &step {
+                    continue;
+                }
+                for recipient in 0..plan.len() {
+                    if donor == recipient {
+                        continue;
+                    }
+                    let mut candidate = plan.clone();
+                    candidate[donor].1 -= &step;
+                    candidate[recipient].1 += &step;
+                    if !on_grid(self.output, self.limits.parts, candidate.iter().map(|(_, n)| n))
+                        && seen.insert(candidate.clone())
+                    {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     fn keep_best(&mut self, candidate: ExactOutAllocation) {
         if self
             .best
@@ -1118,6 +1164,7 @@ fn optimize_inner<'a>(
             };
             let mut proposals = solver.off_grid_candidates()?;
             proposals.retain(|proposal| !off_grid_seeds.contains(proposal));
+            off_grid_seeds.extend(proposals.iter().cloned());
             off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
             // Strict delivery fixes the gross-output tie. Every single route
@@ -1182,6 +1229,13 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        if solver.execution.refinement_until.is_some()
+            && off_grid.len() == 0
+            && solver.evaluations < limits.max_evaluations
+        {
+            off_grid = solver.local_off_grid_candidates(&mut off_grid_seeds)?.into_iter();
+            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        }
         Ok(())
     });
     let (refinement_deadline_hit, work_exhausted) = solver
