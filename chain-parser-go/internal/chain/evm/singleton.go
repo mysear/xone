@@ -311,43 +311,50 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 		}
 		liquidityRaw, err = extsload(singletonSlotOffset(base, 3))
 	} else {
-		paused, e := call(singletonSelector("paused()"), 1)
+		_, e := callValidated(singletonSelector("paused()"), 1, func(paused []byte) error {
+			flag, err := wordUint(paused, 1)
+			if err != nil || flag.Sign() != 0 {
+				return errors.New("SINGLETON_MANAGER_PAUSED")
+			}
+			return nil
+		})
 		if e != nil {
 			return domain.Pool{}, e
 		}
-		flag, e := wordUint(paused, 1)
-		if e != nil || flag.Sign() != 0 {
-			return fail("SINGLETON_MANAGER_PAUSED")
-		}
-		key, e := call(singletonSelector("poolIdToPoolKey(bytes32)")+rawID[2:], 6)
+		_, e = callValidated(singletonSelector("poolIdToPoolKey(bytes32)")+rawID[2:], 6, func(key []byte) error {
+			// Getter order: currency0, currency1, hooks, poolManager, fee, parameters.
+			for i, expected := range []string{p.Token0, p.Token1, hooks, v.Manager} {
+				word := key[i*32 : (i+1)*32]
+				if new(big.Int).SetBytes(word[:12]).Sign() != 0 || "0x"+hex.EncodeToString(word[12:]) != expected {
+					return errors.New("SINGLETON_RETURNED_KEY_IDENTITY")
+				}
+			}
+			fee, err := wordUint(key[128:160], 24)
+			if err != nil || fee.Uint64() != uint64(v.LPFee) || "0x"+hex.EncodeToString(key[160:192]) != v.Parameters {
+				return errors.New("SINGLETON_RETURNED_KEY_PARAMETERS")
+			}
+			return nil
+		})
 		if e != nil {
 			return domain.Pool{}, e
 		}
 		if advanced != nil && hooks != domain.SingletonZeroAddress {
 			var result string
-			if err := a.Client.Call(ctx, "eth_call", []any{map[string]string{"to": hooks, "data": singletonSelector("getHooksRegistrationBitmap()")}, anchor}, &result); err != nil {
+			params, _ := hex.DecodeString(v.Parameters[2:])
+			_, err := rpc.CallValidated(ctx, a.Client, "eth_call", []any{map[string]string{"to": hooks, "data": singletonSelector("getHooksRegistrationBitmap()")}, anchor}, &result, func(candidate *string) error {
+				if !singletonHex(*candidate, 32) {
+					return errors.New("SINGLETON_HOOK_BITMAP")
+				}
+				b, _ := hex.DecodeString((*candidate)[2:])
+				bitmap, err := wordUint(b, 16)
+				if err != nil || bitmap.Uint64() != new(big.Int).SetBytes(params[30:]).Uint64() {
+					return errors.New("SINGLETON_HOOK_BITMAP")
+				}
+				return nil
+			})
+			if err != nil {
 				return domain.Pool{}, fmt.Errorf("SINGLETON_HOOK_BITMAP: %w", err)
 			}
-			if !singletonHex(result, 32) {
-				return fail("SINGLETON_HOOK_BITMAP")
-			}
-			b, _ := hex.DecodeString(result[2:])
-			bitmap, e := wordUint(b, 16)
-			params, _ := hex.DecodeString(v.Parameters[2:])
-			if e != nil || bitmap.Uint64() != new(big.Int).SetBytes(params[30:]).Uint64() {
-				return fail("SINGLETON_HOOK_BITMAP")
-			}
-		}
-		// Public PoolKey getter order: currency0,currency1,hooks,poolManager,fee,parameters.
-		for i, expected := range []string{p.Token0, p.Token1, hooks, v.Manager} {
-			word := key[i*32 : (i+1)*32]
-			if new(big.Int).SetBytes(word[:12]).Sign() != 0 || "0x"+hex.EncodeToString(word[12:]) != expected {
-				return fail("SINGLETON_RETURNED_KEY_IDENTITY")
-			}
-		}
-		fee, e := wordUint(key[128:160], 24)
-		if e != nil || fee.Uint64() != uint64(v.LPFee) || "0x"+hex.EncodeToString(key[160:192]) != v.Parameters {
-			return fail("SINGLETON_RETURNED_KEY_PARAMETERS")
 		}
 		_, e = callValidated(singletonSelector("getSlot0(bytes32)")+rawID[2:], 4, func(slot []byte) error {
 			var err error
