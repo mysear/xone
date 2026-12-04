@@ -50,8 +50,10 @@ func (a *Adapter) verifyNativePancakeBscLm(ctx context.Context, reader *Adapter,
 	if err != nil || core.Implementation != "" || core.ImplementationCodeSHA256 != "" || pool.Token0 >= pool.Token1 {
 		return errors.New(pancakeLmProofPrefix + "_DEPLOYMENT")
 	}
-	height, err := canonicalIndex(block.Number)
-	if err != nil || height < deployment.DeploymentHeight || height != ledger.BlockNumber || ledger.BlockHash != block.Hash {
+	ref, err := blockReference(a.Chain.Key, block)
+	if err != nil || ref.Number < deployment.DeploymentHeight ||
+		ref.Number != ledger.BlockNumber || ref.Hash != ledger.BlockHash ||
+		ref.TimestampMS/1000 != ledger.Timestamp || ledger.Derived {
 		return errors.New(pancakeLmProofPrefix + "_CONTEXT")
 	}
 	batch := accountProofBatch{adapter: a, block: block, ctx: ctx}
