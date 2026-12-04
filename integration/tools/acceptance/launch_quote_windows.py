@@ -14,7 +14,10 @@ from configuration import ROOT
 from current_v2_evidence import canonical, sha
 from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS
-from quote_window_coverage import MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage, summarize
+from quote_window_coverage import (
+    MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage,
+    summarize, verify_route_settlements,
+)
 from r01_public_catalog_solana_bank import canonical_json_digest, compare_live_archived_quotes, quote_route_commitment
 from r02_public_factory_process import CASES
 
@@ -94,6 +97,15 @@ def window_coverage(report, chain, *, require_route_settlements=False):
         comparison = compare_live_archived_quotes(bank, wallet_free)
         if comparison != report['live_archived_comparison']:
             raise ValueError('archived comparison does not bind the selected live quotes')
+        if require_route_settlements:
+            for live, archived in zip(quotes, wallet_free['estimates'], strict=True):
+                live_paths = [route['path'] if live['kind'] == 'EXACT_IN' else route
+                              for route in live['routes']]
+                if any(len(path['edges']) > 1 for path in live_paths):
+                    verify_route_settlements(dict(archived, snapshotRef=reference))
+                    if (quote_route_commitment(live) != quote_route_commitment(archived)
+                            or live.get('routeSettlements') != archived.get('routeSettlements')):
+                        raise ValueError('Solana multihop settlements differ from the archived Bank replay')
         verify_solana_native_cases(report, wallet_free)
         funded_estimates = report['router_offline_quotes']['estimates']
         native_matches = [
