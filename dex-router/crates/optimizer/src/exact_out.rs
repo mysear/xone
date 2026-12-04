@@ -924,12 +924,19 @@ fn optimize_inner<'a>(
             let oversized_probes = paths.iter().enumerate()
                 .filter(|(_, path)| &path.amount_in > max_input)
                 .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
+            let mut cheap_probes = probes().collect::<Vec<_>>();
+            cheap_probes.sort_by_key(|(_, target, input, _)| (*target >= output, *input));
             // First try a combination already inside the total input cap.
             // An oversized probe may still fill the last, smaller shard.
             // Full replay enforces the input cap on the actual shard sizes.
-            let seeds = capacity_seeds(output, splits, Some(max_input), false, probes()).chain(
-                capacity_seeds(output, splits, Some(max_input), true, probes().chain(oversized_probes)),
-            );
+            let seeds = capacity_seeds(output, splits, Some(max_input), false, probes())
+                .chain(capacity_seeds(
+                    output, splits, Some(max_input), true, probes().chain(oversized_probes.clone()),
+                ))
+                .chain(capacity_seeds(
+                    output, splits, Some(max_input), true,
+                    cheap_probes.iter().copied().chain(oversized_probes),
+                ));
             for seed in seeds {
                 if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
                     break;
