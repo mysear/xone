@@ -79,6 +79,7 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
         block_hash: block.hash.clone(),
         parent_hash: block.parent_hash.clone(),
         timestamp,
+        state_root: None,
         base_fee_per_gas: Some(quantity(&source["baseFeePerGas"])?),
     };
     fixture.execution_environment = ExecutionEnvironment {

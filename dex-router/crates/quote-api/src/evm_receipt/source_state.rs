@@ -157,6 +157,11 @@ pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -
         return Err(mismatch());
     }
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
+    if let Some(captured_root) = &anchor.state_root {
+        if root != B256::from(receipt_bytes::<32>(&Value::String(captured_root.clone()))?) {
+            return Err(mismatch());
+        }
+    }
     let mut slots = 0usize;
     for account in &fixture.accounts {
         // Providers may accept only a height for eth_getProof. The contents

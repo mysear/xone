@@ -42,6 +42,8 @@ pub struct StateAnchor {
     pub parent_hash: String,
     pub timestamp: u64,
     pub genesis_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root: Option<String>,
     /// Explicit source-H base fee, separate from the H+1 execution environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_fee_per_gas: Option<Amount>,
@@ -338,6 +340,9 @@ impl FixtureState {
         chain_id(&self.state_anchor.chain_key)?;
         if let Some(base) = &self.state_anchor.base_fee_per_gas {
             amount(base)?;
+        }
+        if let Some(root) = &self.state_anchor.state_root {
+            hex_length(root, Some(32))?;
         }
         for h in [
             &self.state_anchor.block_hash,

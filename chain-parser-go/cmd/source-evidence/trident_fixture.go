@@ -40,6 +40,7 @@ type tridentFixtureTemplate struct {
 func exportTridentFixture(evidence tridentEvidence, templatePath, output string) error {
 	var template tridentFixtureTemplate
 	if evidence.ReplayAccounts == nil || len(evidence.ReplayAccounts.Accounts) == 0 ||
+		!evidenceBlockHash(evidence.ReplayAccounts.StateRoot) ||
 		evidence.Pool.TridentConstantProduct == nil || readTridentInput(templatePath, &template) != nil {
 		return errors.New("EVIDENCE_TRIDENT_FIXTURE_INPUT")
 	}
@@ -139,6 +140,7 @@ func exportTridentFixture(evidence tridentEvidence, templatePath, output string)
 			"state_anchor": map[string]any{
 				"chain_key": block.ChainKey, "block_number": block.Number, "block_hash": block.Hash,
 				"parent_hash": block.ParentHash, "timestamp": block.TimestampMS / 1000, "genesis_hash": evidence.GenesisHash,
+				"state_root": evidence.ReplayAccounts.StateRoot,
 			},
 		},
 	}, "", "  ")
