@@ -11,6 +11,7 @@ import (
 	"strings"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 func (a *Adapter) stableCall(ctx context.Context, to, data string, anchor map[string]any, words int) ([]byte, error) {
@@ -33,16 +34,21 @@ func (a *Adapter) verifyCode(ctx context.Context, address, expected string, anch
 		return bytes.Clone(entry.code), nil
 	}
 	var result string
-	if e := a.Client.Call(ctx, "eth_getCode", []any{address, anchor}, &result); e != nil {
-		return nil, e
-	}
-	b, e := hex.DecodeString(strings.TrimPrefix(result, "0x"))
-	if e != nil || len(b) == 0 {
-		return nil, errors.New("STABLE_CODE_IDENTITY")
-	}
-	hash := sha256.Sum256(b)
-	if hex.EncodeToString(hash[:]) != expected {
-		return nil, errors.New("STABLE_CODE_HASH_MISMATCH")
+	var b []byte
+	_, err := rpc.CallValidated(ctx, a.Client, "eth_getCode", []any{address, anchor}, &result, func(candidate *string) error {
+		code, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
+		if err != nil || len(code) == 0 {
+			return errors.New("STABLE_CODE_IDENTITY")
+		}
+		hash := sha256.Sum256(code)
+		if hex.EncodeToString(hash[:]) != expected {
+			return errors.New("STABLE_CODE_HASH_MISMATCH")
+		}
+		b = code
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if strings.HasPrefix(result, "0x") {
 		if err := cache.remember(address, expected, b); err != nil {

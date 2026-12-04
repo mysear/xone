@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type TridentReplayAccountRequest struct {
@@ -83,12 +84,15 @@ func (a *Adapter) ReadTridentReplayAccounts(ctx context.Context, block domain.Bl
 		}
 		row.Balance = domain.Amount(balance.String())
 		if row.Exists {
-			if err := a.Client.Call(ctx, "eth_getCode", []any{request.Address, anchor}, &row.Code); err != nil {
+			_, err := rpc.CallValidated(ctx, a.Client, "eth_getCode", []any{request.Address, anchor}, &row.Code, func(candidate *string) error {
+				code := common.FromHex(*candidate)
+				if !singletonHex(*candidate, len(code)) || len(code) > 24_576 || crypto.Keccak256Hash(code).Hex() != proof.CodeHash {
+					return errors.New("TRIDENT_REPLAY_CODE_MISMATCH")
+				}
+				return nil
+			})
+			if err != nil {
 				return TridentReplayAccounts{}, err
-			}
-			code := common.FromHex(row.Code)
-			if !singletonHex(row.Code, len(code)) || len(code) > 24_576 || crypto.Keccak256Hash(code).Hex() != proof.CodeHash {
-				return TridentReplayAccounts{}, errors.New("TRIDENT_REPLAY_CODE_MISMATCH")
 			}
 		}
 		for _, slot := range slots {
