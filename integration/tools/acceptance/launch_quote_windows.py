@@ -160,8 +160,29 @@ def window_coverage(report, chain):
     return rows
 
 
+def verify_archived_evm_router(report):
+    replay = report['replayed_router']
+    blocks = replay['verified_blocks']
+    if (replay['blocks'] != len(blocks) or replay['quotes'] != sum(len(row['amounts']) for row in blocks)
+            or replay['journal_commits'] != report['snapshot_ref']['journal_seq'] - 1):
+        raise ValueError('archived Router replay counters do not bind the terminal journal')
+    by_sequence = {row['snapshot_ref']['journal_seq']: row for row in blocks}
+    if len(by_sequence) != len(blocks):
+        raise ValueError('duplicate archived Router replay sequence')
+    for window in report['consecutive_windows']:
+        reference = window['snapshot_ref']
+        replayed = by_sequence[reference['journal_seq']]
+        expected = [
+            {field: check[field] for field in ('kind', 'gross_buy_amount', 'sell_amount')}
+            for check in window['quote_checks']
+        ]
+        if replayed['snapshot_ref'] != reference or replayed['amounts'] != expected:
+            raise ValueError('archived Router replay does not match the covered quote amounts')
+
+
 def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None,
-                   required_pool=None, consecutive_blocks=False, slipstream_bound=False):
+                   required_pool=None, consecutive_blocks=False, slipstream_bound=False,
+                   archived_evm=False):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
@@ -208,6 +229,8 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
                            quoter_hash_pinned=bound['slipstream_quoter_hash_pinned'])
         if consecutive_blocks and not report_data.get('consecutive_windows'):
             raise ValueError('missing consecutive pinned quote evidence')
+        if archived_evm:
+            verify_archived_evm_router(report_data)
         if consecutive_blocks and required_profile in V3_PROBE_PROTOCOLS and any(
             window.get('quoter_source_count') != 2 or window.get('quoter_hash_pinned') is not True
             for window in report_data['consecutive_windows']
@@ -333,7 +356,7 @@ def main():
         outcome, rows = execute_window(
             case, command, directory, 'verified-quotes.json', args.case_timeout,
             chain=targets[name]['chain_key'], required_profile=protocol, required_pool=probe['pool'],
-            consecutive_blocks=True,
+            consecutive_blocks=True, archived_evm=True,
         )
         outcomes.append(outcome)
         observations.extend(rows)

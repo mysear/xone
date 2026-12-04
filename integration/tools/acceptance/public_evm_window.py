@@ -773,7 +773,7 @@ def replay_window_router(binary, target, config, online, checks):
                      api=dict(listen=f'127.0.0.1:{server.server_port}', auth_token=token))
         router = start_quote_router(stack, binary, owner)
         total = 0
-        verified_blocks = 0
+        verified_blocks = []
         for visible, record in enumerate(records):
             expected = checks.get(record['reference']['journal_seq'])
             verify_amounts = expected is not None or op_stack
@@ -806,8 +806,16 @@ def replay_window_router(binary, target, config, online, checks):
                 amounts = op_stack_v2_replay_amounts(target, record)
             verify_quotes(target, record, quotes, exact_out=exact_out, quoter_amounts=amounts)
             total += len(quotes)
-            verified_blocks += 1
-    return dict(blocks=verified_blocks, quotes=total, journal_commits=len(records) - 1)
+            verified_blocks.append(dict(
+                snapshot_ref=record['reference'],
+                amounts=[
+                    dict(kind=quote['kind'], gross_buy_amount=quote['grossBuyAmount'],
+                         sell_amount=quote.get('requiredSellAmount', quote.get('consumedIn')))
+                    for quote in quotes
+                ],
+            ))
+    return dict(blocks=len(verified_blocks), quotes=total, journal_commits=len(records) - 1,
+                verified_blocks=verified_blocks)
 
 
 def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None,
