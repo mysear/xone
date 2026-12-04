@@ -351,7 +351,7 @@ func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, er
 	var receipts []Receipt
 	if mode == "bulk-auto" {
 		raw, err := r.call("eth_getBlockReceipts", []any{block.Hash})
-		if err != nil && rpc.Classify(err) != rpc.Unsupported {
+		if err != nil && !canSplitBulkReceipts(err) {
 			return nil, err
 		}
 		if err == nil {

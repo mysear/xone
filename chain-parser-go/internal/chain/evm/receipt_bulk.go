@@ -17,10 +17,16 @@ const (
 	ReceiptsModeBulkAuto = "bulk-auto"
 )
 
+func canSplitBulkReceipts(err error) bool {
+	// Use the same complete receipt proof when only the transport shape fails.
+	return rpc.Classify(err) == rpc.Unsupported || errors.Is(err, rpc.ErrResponseLimit)
+}
+
 // ReadReceiptsWithMode is an explicit opt-in bulk path. Empty mode preserves
 // legacy per-transaction I/O. Both paths return only a complete root-verified
 // receipt set. The normal caller still owns witness and final anchor checks.
-// Method availability is an RPC capability, not chain-consensus verification.
+// Bulk mode can retry per transaction when the method is unavailable or the
+// transport rejects its response size.
 func (a *Adapter) ReadReceiptsWithMode(ctx context.Context, block RawBlock, mode string) ([]Receipt, error) {
 	switch mode {
 	case "", ReceiptsModePerTx, ReceiptsModeBulkAuto:
@@ -60,7 +66,7 @@ func (a *Adapter) ReadReceiptsWithMode(ctx context.Context, block RawBlock, mode
 			}
 			return nil
 		})
-		if err != nil && rpc.Classify(err) != rpc.Unsupported {
+		if err != nil && !canSplitBulkReceipts(err) {
 			return nil, err
 		}
 		if err == nil {
