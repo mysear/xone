@@ -109,15 +109,12 @@ func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools
 		}
 		replays[id] = liquidityReplay{index: anchor.index, value: liquidity}
 	}
-	if len(replays) == 0 {
-		return nil
-	}
 	for index, log := range logs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		id := strings.ToLower(log.Address)
-		replay, ok := replays[id]
+		state, ok := scope[id]
 		if !ok || len(log.Topics) == 0 {
 			continue
 		}
@@ -125,8 +122,17 @@ func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools
 		if topic != v3MintTopic && topic != v3BurnTopic {
 			continue
 		}
-		if index > replay.index {
-			if err := applyV3LiquidityEvent(log, topic == v3MintTopic, scope[id].core.Tick, replay.value); err != nil {
+		mint := topic == v3MintTopic
+		bounds, _, amount, err := decodeV3LiquidityWords(log, mint)
+		if err != nil {
+			return err
+		}
+		spacing := state.core.TickSpacing
+		if spacing <= 0 || bounds[0]%spacing != 0 || bounds[1]%spacing != 0 {
+			return errors.New("V3_LIQUIDITY_EVENT_TICK_SPACING")
+		}
+		if replay, ok := replays[id]; ok && index > replay.index {
+			if err := applyV3LiquidityEvent(bounds, amount, mint, state.core.Tick, replay.value); err != nil {
 				return err
 			}
 		}
@@ -171,11 +177,7 @@ func decodeV3LiquidityWords(log Log, mint bool) ([2]int32, []byte, *big.Int, err
 	return bounds, raw, amount, err
 }
 
-func applyV3LiquidityEvent(log Log, mint bool, tick int32, liquidity *big.Int) error {
-	bounds, _, amount, err := decodeV3LiquidityWords(log, mint)
-	if err != nil {
-		return err
-	}
+func applyV3LiquidityEvent(bounds [2]int32, amount *big.Int, mint bool, tick int32, liquidity *big.Int) error {
 	if bounds[0] <= tick && tick < bounds[1] {
 		if mint {
 			liquidity.Add(liquidity, amount)
