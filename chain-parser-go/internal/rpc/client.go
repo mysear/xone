@@ -126,6 +126,11 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		if err != nil {
 			return err
 		}
+		if validate != nil {
+			if err := validate(&values); err != nil {
+				return err
+			}
+		}
 		if err = ctx.Err(); err != nil {
 			return err
 		}

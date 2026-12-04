@@ -18,11 +18,20 @@ type ethCallBatch [][]any
 // BatchEthCall returns results in request order. Each request carries its own
 // block reference and admission costs one logical call per element.
 func (c *Client) BatchEthCall(ctx context.Context, params [][]any) ([]string, error) {
+	return c.BatchEthCallValidated(ctx, params, nil)
+}
+
+// BatchEthCallValidated validates a complete provider batch before accepting it.
+func (c *Client) BatchEthCallValidated(ctx context.Context, params [][]any, validate func(*[]string) error) ([]string, error) {
 	if len(params) == 0 || len(params) > MaxEthCallBatch {
 		return nil, errors.New("RPC_BATCH_SIZE")
 	}
 	var result []string
-	err := c.Call(ctx, "eth_call", ethCallBatch(params), &result)
+	if validate == nil {
+		err := c.Call(ctx, "eth_call", ethCallBatch(params), &result)
+		return result, err
+	}
+	_, err := CallValidated(ctx, c, "eth_call", ethCallBatch(params), &result, validate)
 	return result, err
 }
 

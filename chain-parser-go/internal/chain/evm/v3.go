@@ -293,10 +293,16 @@ func v3ABIWords(result string, words int) ([]byte, error) {
 }
 func (r v3PoolReader) call(ctx context.Context, data string, words int) ([]byte, error) {
 	var result string
-	if err := r.client.Call(ctx, "eth_call", r.params(data), &result); err != nil {
+	var value []byte
+	_, err := rpc.CallValidated(ctx, r.client, "eth_call", r.params(data), &result, func(candidate *string) error {
+		var decodeErr error
+		value, decodeErr = v3ABIWords(*candidate, words)
+		return decodeErr
+	})
+	if err != nil {
 		return nil, err
 	}
-	return v3ABIWords(result, words)
+	return value, nil
 }
 
 func (r v3PoolReader) readTicks(ctx context.Context, indices []int32, words int) ([][]byte, error) {
@@ -312,16 +318,21 @@ func (r v3PoolReader) readTicks(ctx context.Context, indices []int32, words int)
 	for i, tick := range indices {
 		params[i] = r.params(selector + signedArg(tick))
 	}
-	results, err := r.client.BatchEthCall(ctx, params)
+	var values [][]byte
+	_, err := r.client.BatchEthCallValidated(ctx, params, func(results *[]string) error {
+		decoded := make([][]byte, len(*results))
+		for i, result := range *results {
+			value, err := v3ABIWords(result, words)
+			if err != nil {
+				return err
+			}
+			decoded[i] = value
+		}
+		values = decoded
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	values := make([][]byte, len(results))
-	for i, result := range results {
-		values[i], err = v3ABIWords(result, words)
-		if err != nil {
-			return nil, err
-		}
 	}
 	return values, nil
 }

@@ -60,7 +60,13 @@ func (r pinnedMulticallReader) read(ctx context.Context, calls []multicallView, 
 		data.WriteString(strings.Repeat("0", (64-len(call.data)%64)%64))
 	}
 	var result string
-	if err := r.client.Call(ctx, "eth_call", []any{map[string]any{"to": r.address, "data": data.String()}, r.anchor}, &result); err != nil {
+	var values [][]byte
+	_, err := rpc.CallValidated(ctx, r.client, "eth_call", []any{map[string]any{"to": r.address, "data": data.String()}, r.anchor}, &result, func(candidate *string) error {
+		var decodeErr error
+		values, decodeErr = decodePinnedMulticall(*candidate, r.height, calls, reason)
+		return decodeErr
+	})
+	if err != nil {
 		if errors.Is(err, rpc.ErrResponseLimit) && len(calls) > 1 {
 			middle := len(calls) / 2
 			first, err := r.read(ctx, calls[:middle], reason)
@@ -75,7 +81,7 @@ func (r pinnedMulticallReader) read(ctx context.Context, calls []multicallView, 
 		}
 		return nil, err
 	}
-	return decodePinnedMulticall(result, r.height, calls, reason)
+	return values, nil
 }
 
 func decodePinnedMulticall(result string, height uint64, calls []multicallView, reason string) ([][]byte, error) {
