@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V49";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V50";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -848,8 +848,9 @@ fn replay_exact_out(
         .ok_or_else(|| err("EXACT_OUT_FACTORY_REQUIRED"))?
         .to_owned();
     let mut candidate = pools.into_owned();
-    let mut intermediate_surplus = BTreeMap::new();
+    let mut intermediate_surplus = BTreeMap::<String, Amount>::new();
     let mut native_second = None;
+    let mut curve_base_written = false;
     for (i, edge) in edges.iter().enumerate() {
         let p = candidate
             .get(&edge.pool_id)
@@ -884,15 +885,29 @@ fn replay_exact_out(
             || (edge.zero_for_one
                 && (xone_domain::pump::supports_curve_profile(&p.protocol) && edges.len() == 1
                     || xone_domain::pump_amm::supports_profile(&p.protocol)));
-        // A shared Curve base may change after reverse pricing. Only accept
-        // the proposal if replay on the updated state verifies its integers.
-        if q.amount_in != amounts[i]
-            || (if surplus_template {
-                q.amount_out.0 < amounts[i + 1].0
-            } else {
-                q.amount_out != amounts[i + 1]
-            })
-        {
+        if q.amount_in != amounts[i] {
+            if funds.is_some() || !curve_base_written || p.protocol != "curve-metausd-direct" {
+                return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
+            }
+            // The previous leg has already delivered these tokens. A fresh
+            // quote may use part of its surplus or leave additional surplus.
+            let delivered = &amounts[i].0
+                + intermediate_surplus.remove(&tokens[i]).unwrap_or_else(Amount::zero).0;
+            if q.amount_in.0 > delivered {
+                return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
+            }
+            let remaining = delivered - &q.amount_in.0;
+            if !remaining.is_zero() {
+                intermediate_surplus.insert(tokens[i].clone(), Amount::checked(remaining)?);
+            }
+            amounts[i] = q.amount_in.clone();
+        }
+        let output_matches = if surplus_template {
+            q.amount_out >= amounts[i + 1]
+        } else {
+            q.amount_out == amounts[i + 1]
+        };
+        if !output_matches {
             return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
         }
         if solana && q.amount_out.0.bits() > 64 {
@@ -910,6 +925,7 @@ fn replay_exact_out(
         crate::propagate_bin_currency(&mut candidate, &q.next_pool);
         crate::shared_vault::propagate(&mut candidate, &q.next_pool)?;
         crate::propagate_curve_meta_base(&mut candidate, &q.next_pool);
+        curve_base_written |= curve_meta_underlying_edge(edge);
         crate::bpt_wallets::propagate(
             &mut candidate,
             &q.next_pool,
