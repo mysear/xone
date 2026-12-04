@@ -23,6 +23,7 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
         poolId: pool.poolId ?? pool,
         trident: pool.protocol === 'sushiswap-trident-constant-product',
         mixedExactOutEligible: pool.mixedExactOutEstimateEligible === true,
+        exactOutRequiresFirstHop: pool.exactOutRequiresFirstHop === true,
       });
       destinations.set(direction.sellToken, targets);
     }
@@ -32,7 +33,7 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
   // Reverse pricing requires distinct physical pools and a simple token path.
   let paths = [{
     token: sellToken, tokens: new Set([sellToken]), pools: new Set(),
-    tridentHops: 0, mixedExactOutEligible: true,
+    tridentHops: 0, mixedExactOutEligible: true, usesFirstHopOnlyPool: false,
   }];
   let expansions = 0;
   for (let hops = 1; hops <= limit && paths.length; hops++) {
@@ -42,8 +43,11 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
         // On an unusually dense graph, retain the optimistic token-only hint.
         if (++expansions > 4096) return lowerBound;
         if (path.tokens.has(edge.token) || path.pools.has(edge.poolId)) continue;
+        if (hops > 1 && edge.exactOutRequiresFirstHop) continue;
         const tridentHops = path.tridentHops + Number(edge.trident);
         const mixedExactOutEligible = path.mixedExactOutEligible && edge.mixedExactOutEligible;
+        const usesFirstHopOnlyPool = path.usesFirstHopOnlyPool || edge.exactOutRequiresFirstHop;
+        if (hops > 1 && usesFirstHopOnlyPool && (funded || !mixedExactOutEligible)) continue;
         if (tridentHops > 0 && tridentHops < hops &&
             (funded || tridentHops > 1 || !mixedExactOutEligible)) continue;
         if (edge.token === buyToken) return hops;
@@ -54,6 +58,7 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
             pools: new Set([...path.pools, edge.poolId]),
             tridentHops,
             mixedExactOutEligible,
+            usesFirstHopOnlyPool,
           });
         }
       }

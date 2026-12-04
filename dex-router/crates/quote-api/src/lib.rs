@@ -2855,6 +2855,8 @@ async fn quote_options(
                     "quoteModes": quote_modes,
                     "mixedExactOutEstimateEligible": quote_modes.contains("EXACT_OUT")
                         && xone_routing::exact_out::mixed_estimate_protocol(&configured.key, &pool.protocol),
+                    "exactOutRequiresFirstHop": quote_modes.contains("EXACT_OUT")
+                        && xone_routing::exact_out::curve_ng_uses_external_state(pool),
                     "estimateOnlyQuoteModes": estimate_only_quote_modes,
                     "directions": directions,
                     "available": available,
