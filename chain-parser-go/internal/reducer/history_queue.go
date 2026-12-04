@@ -732,6 +732,8 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	}
 	selected := -1
 	var attempts uint64
+	var overdue time.Time
+	retryPriorityBefore := now.Add(-q.options.ClaimTTL)
 	for i, j := range d.Jobs {
 		if j.Done || now.Before(j.RetryAt) {
 			continue
@@ -739,18 +741,21 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		if q.store.durable.Block.ChainKey != "" && j.Next > q.store.durable.Block.Number {
 			continue
 		}
-		// Give untried blocks priority over repeatedly failing ranges. Height
-		// order still breaks ties, and each range advances one block at a time.
 		jobAttempts := j.Attempts
 		if j.LastError == "" && j.RetryAt.IsZero() {
 			// Older queues retained the preceding block's retry count.
 			jobAttempts = 0
 		}
-		if selected < 0 || jobAttempts < attempts {
-			selected, attempts = i, jobAttempts
-			if attempts == 0 {
-				break
+		// A retry that has waited a full claim window takes priority over
+		// untried blocks. The persisted retry time makes this survive restart.
+		if !j.RetryAt.IsZero() && !j.RetryAt.After(retryPriorityBefore) {
+			if overdue.IsZero() || j.RetryAt.Before(overdue) {
+				selected, attempts, overdue = i, jobAttempts, j.RetryAt
 			}
+			continue
+		}
+		if overdue.IsZero() && (selected < 0 || jobAttempts < attempts) {
+			selected, attempts = i, jobAttempts
 		}
 	}
 	if selected >= 0 {
