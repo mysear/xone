@@ -472,8 +472,8 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 	sort.SliceStable(declarations, func(i, j int) bool {
 		return declarations[i].From < declarations[j].From
 	})
-	// Each declaration is atomic within the queue. A gap that needs a new
-	// job must not block later gaps that can extend existing jobs.
+	// Keep the scheduled prefix of each declaration. The pending baseline
+	// retains unscheduled intervals for a later claim after slots free up.
 	blocked := false
 	for i := range declarations {
 		switch e := q.addGaps(ctx, d, declarations[i:i+1], &r); {
@@ -572,6 +572,7 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		// does not multiply nested pending-range scans or enumerate block heights.
 		cursor := g.From
 		covered := false
+		capacityBlocked := false
 		added := make([]HistoryJob, 0, 1)
 		extensions := map[int]uint64{}
 		appendRange := func(from, to uint64) error {
@@ -617,7 +618,11 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 			}
 			if j.From > cursor {
 				if e := appendRange(cursor, j.From-1); e != nil {
-					return e
+					if !errors.Is(e, ErrHistoryCapacity) {
+						return e
+					}
+					capacityBlocked = true
+					break
 				}
 			}
 			if j.To >= g.To {
@@ -626,9 +631,12 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 			}
 			cursor = j.To + 1
 		}
-		if !covered {
+		if !covered && !capacityBlocked {
 			if e := appendRange(cursor, g.To); e != nil {
-				return e
+				if !errors.Is(e, ErrHistoryCapacity) {
+					return e
+				}
+				capacityBlocked = true
 			}
 		}
 		for i, to := range extensions {
@@ -646,6 +654,9 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		}
 		d.Jobs = append(d.Jobs, added...)
 		sort.Slice(d.Jobs, func(i, j int) bool { return d.Jobs[i].From < d.Jobs[j].From })
+		if capacityBlocked {
+			return ErrHistoryCapacity
+		}
 	}
 	return nil
 }
