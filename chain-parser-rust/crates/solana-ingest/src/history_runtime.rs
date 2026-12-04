@@ -1913,6 +1913,9 @@ impl PublicSource {
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| retry_after_delay(value, SystemTime::now()))
+                // An expired date or zero delay adds no cooldown.
+                // Apply the default status handling below instead.
+                .filter(|delay| !delay.is_zero())
                 .and_then(|delay| tokio::time::Instant::now().checked_add(delay))
             {
                 self.source.defer_until(until);
