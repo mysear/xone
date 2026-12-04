@@ -341,6 +341,9 @@ $('prepareButton').addEventListener('click',async()=>{
       state.transactionTemplate=template;
       $('downloadButton').textContent='下载交易模板';
       $('downloadButton').disabled=false;
+      const edges=q.routes[0].path?.edges ?? q.routes[0].edges;
+      $('independentButton').disabled=!edges.every(edge=>chain().pools.some(pool=>
+        pool.poolId===edge.pool_id && pool.execution?.evmIndependentLocalSimulation===true));
       const approval=template.callerApproval;
       const {gasEstimate,simulation}=template.nodeObservation||{};
       const approvalText=approval.status==='SUFFICIENT'?'授权覆盖输入上限':
@@ -396,9 +399,31 @@ $('prepareButton').addEventListener('click',async()=>{
   }
 });
 $('independentButton').addEventListener('click',async()=>{
-  const q=state.quote,p=state.preparation,seq=state.quoteSeq,preparationSeq=state.prepareSeq;if(!q||!p?.ready)return;
+  const q=state.quote,p=state.preparation,template=state.transactionTemplate;
+  const seq=state.quoteSeq,preparationSeq=state.prepareSeq;
+  if(!q||(!template&&!p?.ready))return;
+  const current=()=>seq===state.quoteSeq&&preparationSeq===state.prepareSeq;
+  if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
   state.independentAbort?.abort();state.independentAbort=new AbortController();state.independent=null;resetWalletSigning();$('independentButton').disabled=true;
   try{
+    if(template){
+      const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/simulate`,{
+        method:'POST',body:JSON.stringify({checkTridentSourceState:true}),signal:state.independentAbort.signal
+      });
+      if(!current()||state.transactionTemplate!==template)return;
+      const tx=evidence.transaction, expected=template.transaction;
+      if(evidence.quoteId!==q.quoteId||evidence.quoteKind!==q.kind||evidence.bindingHash!==template.bindingHash||
+        evidence.quoteViewId!==q.quoteViewId||evidence.planHash!==q.planHash||
+        evidence.snapshotRef?.block?.hash!==q.snapshotRef.block.hash||
+        tx?.chain_key!==expected.chain_key||tx.from!==expected.from||tx.to!==expected.to||
+        tx.data!==expected.data||tx.value!==expected.value||
+        evidence.sourceAccountProofs?.blockHash!==q.snapshotRef.block.hash) {
+        throw new Error('本地模拟证据与当前交易模板不一致');
+      }
+      if(evidence.verification?.success!==true)throw new Error('本地执行结果与报价不一致');
+      $('preparation').textContent=`账户证明检查与本地执行通过 · 实际输入 ${evidence.outcome.actual_input_consumed} · 到账 ${evidence.outcome.actual_buy_amount}（最小单位） · 本地执行费 ${evidence.fees.evmFeeWei} wei`;
+      return;
+    }
     const evm=q.chainKey?.startsWith('evm:');
     const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/${evm?'simulate-evm':'simulate-independent'}`,{method:'POST',signal:state.independentAbort.signal});
     if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||state.preparation!==p)return;
