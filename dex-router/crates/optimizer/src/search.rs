@@ -713,7 +713,6 @@ impl Solver<'_, '_, '_> {
             }
             Ok(())
         });
-        self.exhausted |= grid_traversal_exhausted;
         let refinement_cutoff = self.execution.finish(refinement)?;
         if let Some((_, expected, mut mask)) = best_cell {
             let mut used = self.limits.parts;
@@ -737,7 +736,9 @@ impl Solver<'_, '_, '_> {
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
         }
-        Ok(!amount_limit_reached)
+        // The grid uses a phase-local traversal cap. Preserve its replayed
+        // winner and let the ordered search use the remaining request budget.
+        Ok(!amount_limit_reached && !grid_traversal_exhausted)
     }
 
     fn enumerate(

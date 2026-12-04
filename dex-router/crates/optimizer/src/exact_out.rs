@@ -471,7 +471,6 @@ impl Solver<'_, '_, '_> {
             }
             Ok(())
         });
-        self.exhausted |= grid_traversal_exhausted;
         let refinement_cutoff = self.execution.finish(refinement)?;
         if let Some(mut mask) = best_mask {
             let expected = &cells[mask * width + parts]
@@ -513,7 +512,8 @@ impl Solver<'_, '_, '_> {
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
         }
-        Ok(!needs_ordered_replay)
+        // A phase-local traversal limit leaves work for ordered allocation.
+        Ok(!needs_ordered_replay && !grid_traversal_exhausted)
     }
 
     fn enumerate(
