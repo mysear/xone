@@ -872,7 +872,9 @@ pub fn search(
     budget: Budget,
     execution: SearchExecution<'_>,
 ) -> Result<ExactOutSearchResult> {
-    search_candidates(graph, pools, (sell, buy), output, budget, execution, None)
+    search_candidates(
+        graph, pools, (sell, buy), output, budget, execution, None, &|_| None,
+    )
 }
 
 /// Stop optional expansion when a full-output path within the input limit is available.
@@ -885,6 +887,21 @@ pub fn search_with_refinement_cutoff(
     execution: SearchExecution<'_>,
     refinement: impl Into<crate::SplitRefinement>,
 ) -> Result<ExactOutSearchResult> {
+    search_with_refinement_cutoff_and_exclusions(
+        graph, pools, endpoints, (output, max_input), budget, execution, refinement, |_| None,
+    )
+}
+
+pub fn search_with_refinement_cutoff_and_exclusions(
+    graph: &Graph,
+    pools: &[Pool],
+    endpoints: (&str, &str),
+    (output, max_input): (&Amount, &Amount),
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refinement: impl Into<crate::SplitRefinement>,
+    exclude: impl Fn(&Pool) -> Option<&'static str>,
+) -> Result<ExactOutSearchResult> {
     search_candidates(
         graph,
         pools,
@@ -893,6 +910,7 @@ pub fn search_with_refinement_cutoff(
         budget,
         execution,
         Some((refinement.into(), max_input)),
+        &exclude,
     )
 }
 
@@ -904,6 +922,7 @@ fn search_candidates(
     budget: Budget,
     execution: SearchExecution<'_>,
     refinement: Option<(crate::SplitRefinement, &Amount)>,
+    exclude: &dyn Fn(&Pool) -> Option<&'static str>,
 ) -> Result<ExactOutSearchResult> {
     let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
@@ -914,6 +933,7 @@ fn search_candidates(
             budget,
             execution,
             refinement,
+            exclude,
         )
     });
     result.map(|mut result| {
@@ -932,6 +952,7 @@ fn search_candidates_inner(
     budget: Budget,
     execution: SearchExecution<'_>,
     refinement: Option<(crate::SplitRefinement, &Amount)>,
+    exclude: &dyn Fn(&Pool) -> Option<&'static str>,
 ) -> Result<ExactOutSearchResult> {
     let input_bits = refinement.map_or(0, |(_, max_input)| max_input.0.bits());
     let amount_bits = output.0.bits().max(input_bits);
@@ -961,7 +982,11 @@ fn search_candidates_inner(
     }
     for p in pools {
         execution.check_budget()?;
-        if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
+        if let Some(reason) = exclude(p) {
+            excluded
+                .entry(p.pool_id.clone())
+                .or_insert_with(|| reason.into());
+        } else if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
             || (funds.is_some() && estimate_only_protocol(&p.protocol))
         {
             excluded

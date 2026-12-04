@@ -220,23 +220,8 @@ impl Api {
                     sender: &req.caller,
                     recipient: &req.recipient,
                 };
-                let excluded_trident: Vec<_> = worker_view.pools.iter()
-                    .filter(|pool| !crate::trident_execution::quote_mode_enabled(
-                        &quote_config.config.api, pool, &req.verification, &req.caller, &req.recipient, true,
-                    ))
-                    .collect();
-                let filtered_graph = if excluded_trident.is_empty() {
-                    None
-                } else {
-                    let mut graph = worker_view.graph.as_ref().clone();
-                    for pool in excluded_trident {
-                        graph.excluded_pools.entry(pool.pool_id.clone())
-                            .or_insert_with(|| "TRIDENT_EXACT_OUT_EXECUTION_UNAVAILABLE".into());
-                    }
-                    Some(graph)
-                };
-                let candidates = xone_routing::exact_out::search_with_refinement_cutoff(
-                    filtered_graph.as_ref().unwrap_or(&worker_view.graph),
+                let candidates = xone_routing::exact_out::search_with_refinement_cutoff_and_exclusions(
+                    &worker_view.graph,
                     &worker_view.pools,
                     (&req.sell_token, &req.buy_token),
                     (&req.buy_amount, &req.max_sell_amount),
@@ -253,6 +238,9 @@ impl Api {
                         cutoff: crate::state_policy::candidate_refinement_cutoff(deadline),
                         max_splits: allocation_limits.max_splits,
                     },
+                    |pool| (!crate::trident_execution::quote_mode_enabled(
+                        &quote_config.config.api, pool, &req.verification, &req.caller, &req.recipient, true,
+                    )).then_some("TRIDENT_EXACT_OUT_EXECUTION_UNAVAILABLE"),
                 )?;
                 let expires = now_ms()
                     .checked_add(routing.quote_ttl_ms)
