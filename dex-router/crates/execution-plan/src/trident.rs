@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use xone_domain::{err, hash, Amount, Pool, Result, SnapshotRef};
 use xone_routing::Edge;
 
@@ -251,6 +252,68 @@ fn bind(
     };
     bound.binding_hash = hash(&(plan_hash, &bound))?;
     Ok(bound)
+}
+
+/// Checks the allowed Solidity runtime builds and their concrete immutable addresses.
+pub fn verify_executor_runtime(bound: &BoundTridentSwap, bytes: &[u8]) -> Result<()> {
+    if format!("{:x}", Sha256::digest(bytes)) != bound.executor.contract.code_sha256 {
+        return Err(err("EVM_RPC_CODE_CHANGED"));
+    }
+    // solc 0.8.19, optimizer enabled with 200 runs, TridentShareSwap.sol.
+    let (expected, offsets): (&str, [&[usize]; 3]) = match bytes.len() {
+        5442 if !bound.exact_out => (
+            "2dea848b0d7fb42702ec368f80c902bb96eca6d490fb9a0c83ffc46acef7c418",
+            [
+                &[226, 3573, 4147],
+                &[124, 439, 1991, 2141, 2541, 2760, 3166, 3319, 3989],
+                &[187, 4315],
+            ],
+        ),
+        6833 if !bound.exact_out => (
+            "bee7fbd69166796cb497cd37a5a628c20963485ee81331525434450644ba5bed",
+            [
+                &[277, 3059, 3633],
+                &[
+                    175, 395, 718, 1140, 3475, 4471, 4621, 5021, 5240, 5646, 5799,
+                ],
+                &[238, 3801],
+            ],
+        ),
+        7142 => (
+            "6567ed8e5be38ea478d45e3840ba4f36b9609efcab62e77672a93b5344c0f46d",
+            [
+                &[277, 3361, 3935],
+                &[
+                    175, 395, 754, 1176, 2118, 3777, 4780, 4930, 5330, 5549, 5955, 6108,
+                ],
+                &[238, 4103],
+            ],
+        ),
+        _ => return Err(err("TRIDENT_EXECUTOR_RUNTIME")),
+    };
+    let mut runtime = bytes.to_vec();
+    let executor = &bound.executor;
+    for (dependency, offsets) in [
+        &executor.master_deployer,
+        &executor.bento_box,
+        &executor.factory,
+    ]
+    .into_iter()
+    .zip(offsets)
+    {
+        let word = address_word(&dependency.address)?;
+        for &offset in offsets {
+            let field = &mut runtime[offset..offset + 32];
+            if field != word {
+                return Err(err("EVM_RPC_CONTRACT_IDENTITY"));
+            }
+            field.fill(0);
+        }
+    }
+    if format!("{:x}", Sha256::digest(&runtime)) != expected {
+        return Err(err("TRIDENT_EXECUTOR_RUNTIME"));
+    }
+    Ok(())
 }
 
 fn address_word(value: &str) -> Result<[u8; 32]> {

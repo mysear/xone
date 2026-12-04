@@ -2,6 +2,7 @@
 //! Source H and execution H+1 are distinct. Probes discard their state; only swap effects commit.
 mod approval;
 mod singleton;
+mod trident;
 mod wrap;
 use crate::revm_backend as core;
 use revm::primitives::{
@@ -14,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub(crate) use singleton::simulate_singleton_transaction;
 pub use singleton::BEACON_ROOTS_ADDRESS;
 pub use singleton::{simulate_singleton, SingletonPlan, SINGLETON_SIMULATOR_VERSION};
+pub use trident::{simulate_trident, TridentPlan, TRIDENT_SIMULATOR_VERSION};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{atomic::Ordering, Arc},
