@@ -744,8 +744,7 @@ def replay_window_router(binary, target, config, online, checks):
                 return
             index = visible
             if self.path == f'{path}/baseline':
-                record = records[index]
-                payload = dict(online['first'], reference=record['reference'], pools=record['pools'])
+                payload = online['first']
             elif match := re.fullmatch(re.escape(path) + r'/journal\?after=([0-9]{1,20})', self.path):
                 payload = records[int(match[1]):index + 1]
             else:
@@ -777,17 +776,28 @@ def replay_window_router(binary, target, config, online, checks):
         verified_blocks = 0
         for visible, record in enumerate(records):
             expected = checks.get(record['reference']['journal_seq'])
-            if expected is None and not op_stack:
-                continue
+            verify_amounts = expected is not None or op_stack
             exact_out = expected is None or len(expected) == 4
             deadline = time.monotonic() + 10
             while True:
-                quotes = observe_quotes(target, record, *router, exact_out=exact_out)
-                if quotes is not None:
-                    break
+                if verify_amounts:
+                    quotes = observe_quotes(target, record, *router, exact_out=exact_out)
+                    if quotes is not None:
+                        break
+                else:
+                    process, log, api = router
+                    if process.poll() is not None:
+                        raise RuntimeError(f'public EVM Router exited {process.returncode} {parser_log_tail(log)}')
+                    reply = read_http(f"http://{api['listen']}/v1/quote-options", api['auth_token'])
+                    if reply['status'] == 200 and any(
+                            chain.get('ready') and chain.get('snapshotRef') == record['reference']
+                            for chain in reply['body']['chains']):
+                        break
                 require(time.monotonic() < deadline,
                         f"PUBLIC_WINDOW_ROUTER_REPLAY_TIMEOUT seq={record['reference']['journal_seq']}")
                 time.sleep(0.1)
+            if not verify_amounts:
+                continue
             amounts = None
             if expected is not None and (op_stack or protocol in V3_PROBE_PROTOCOLS):
                 amounts = [int(row['sell_amount' if row['kind'] == 'EXACT_OUT' else 'gross_buy_amount'])
@@ -797,7 +807,7 @@ def replay_window_router(binary, target, config, online, checks):
             verify_quotes(target, record, quotes, exact_out=exact_out, quoter_amounts=amounts)
             total += len(quotes)
             verified_blocks += 1
-    return dict(blocks=verified_blocks, quotes=total)
+    return dict(blocks=verified_blocks, quotes=total, journal_commits=len(records) - 1)
 
 
 def capture(binary, config, target, directory, minimum, timeout, require_swaps=False, quote_binary=None,
