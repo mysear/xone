@@ -49,7 +49,7 @@ func factsToProto(f *domain.FactBatch) (*pb.FactBatch, error) {
 				}
 				amounts = append(amounts, &pb.Amount{Uint256Be: raw})
 			}
-			entry.Swaps = append(entry.Swaps, &pb.SwapFact{AmountUnit: s.AmountUnit, EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			entry.Swaps = append(entry.Swaps, &pb.SwapFact{LfjBinId: s.LFJBinID, AmountUnit: s.AmountUnit, EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
 		for _, event := range block.Liquidity {
 			tx, err := hex.DecodeString(strings.TrimPrefix(event.TxHash, "0x"))
@@ -108,7 +108,7 @@ func factsFromProto(f *pb.FactBatch) (*domain.FactBatch, error) {
 				}
 				amounts = append(amounts, v)
 			}
-			entry.Swaps = append(entry.Swaps, domain.SwapFact{AmountUnit: s.AmountUnit, EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			entry.Swaps = append(entry.Swaps, domain.SwapFact{LFJBinID: s.LfjBinId, AmountUnit: s.AmountUnit, EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
 		for _, event := range b.Liquidity {
 			if event == nil || len(event.TxHash) != 32 {
@@ -149,7 +149,8 @@ func (u Unit) ValidateFacts() error {
 		return nil
 	}
 	version, trident := domain.SplitTridentSwapDecoder(u.NormalizedFacts.DecoderVersion)
-	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder {
+	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
+		version == domain.AvalancheLFJLegacyHistoryDecoder {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	if e := u.NormalizedFacts.Validate(u.Kind, u.Snapshot.Reference.Block); e != nil {

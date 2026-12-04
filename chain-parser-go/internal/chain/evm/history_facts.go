@@ -180,7 +180,12 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 	current := HistorySwapDecoderVersion(chain)
 	base, addsLiquidity := strings.CutSuffix(current, domain.TridentLiquidityDecoderSuffix)
 	priorTrident := addsLiquidity && version == base+domain.TridentShareDecoderSuffix
-	if version != domain.LegacyV2SwapDecoder && version != current && !priorTrident {
+	currentBase, _ := domain.SplitTridentSwapDecoder(current)
+	requestedBase, _ := domain.SplitTridentSwapDecoder(version)
+	priorLFJ := currentBase == domain.AvalancheLFJHistoryDecoder &&
+		requestedBase == domain.AvalancheLFJLegacyHistoryDecoder &&
+		strings.TrimPrefix(version, requestedBase) == strings.TrimPrefix(current, currentBase)
+	if version != domain.LegacyV2SwapDecoder && version != current && !priorTrident && !priorLFJ {
 		// Replay each prior decoder against its original pool coverage.
 		previous := chain
 		switch version {

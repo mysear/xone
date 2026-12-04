@@ -668,6 +668,8 @@ pub struct SwapFact {
     pub amount1_out: ::core::option::Option<Amount>,
     #[prost(string, tag = "12")]
     pub amount_unit: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "20")]
+    pub lfj_bin_id: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LiquidityFact {

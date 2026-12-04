@@ -204,9 +204,9 @@ func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
 		(version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder) && opStackV2FactPool(chain, pool) ||
 		version == domain.NativeSlipstreamSwapDecoder && slipstreamFactPool(chain, pool) ||
 		version == domain.NativeArbitrumSushiSwapDecoder && sushiV2FactPool(chain, pool) ||
-		(version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJSettlementDecoder) && lfjV21FactPool(chain, pool) ||
+		(version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJLegacyHistoryDecoder || version == domain.AvalancheLFJSettlementDecoder) && lfjV21FactPool(chain, pool) ||
 		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder || version == domain.NativeArbitrumSushiSwapDecoder ||
-			version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder || domain.IsAvalancheSettlementDecoder(version)) && uniswapV3FactPool(pool)
+			version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJLegacyHistoryDecoder || domain.IsAvalancheSettlementDecoder(version)) && uniswapV3FactPool(pool)
 }
 
 // SwapJournalDecoder identifies the fact coverage of the admitted snapshot scope.
@@ -328,6 +328,7 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 }
 
 func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
+	base, _ := domain.SplitTridentSwapDecoder(version)
 	scope := map[string]config.PoolConfig{}
 	for _, p := range pools {
 		if err := ctx.Err(); err != nil {
@@ -385,7 +386,13 @@ func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts
 			if e != nil {
 				return nil, e
 			}
-			facts = append(facts, domain.SwapFact{EventID: domain.SwapEventID(block, tx, index), TxHash: log.TxHash, TxIndex: tx, LogIndex: index, PoolID: p.ID, Token0: p.Token0, Token1: p.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			fact := domain.SwapFact{EventID: domain.SwapEventID(block, tx, index), TxHash: log.TxHash, TxIndex: tx, LogIndex: index, PoolID: p.ID, Token0: p.Token0, Token1: p.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]}
+			if base == domain.AvalancheLFJHistoryDecoder && topic == lfjV21SwapTopic {
+				// The ABI decoder has already checked that this word is uint24.
+				bin := uint32(raw[29])<<16 | uint32(raw[30])<<8 | uint32(raw[31])
+				fact.LFJBinID = &bin
+			}
+			facts = append(facts, fact)
 		}
 	}
 	if _, trident := domain.SplitTridentSwapDecoder(version); trident {

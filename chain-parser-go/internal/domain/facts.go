@@ -17,7 +17,8 @@ const NativeSlipstreamSwapDecoder = "base-slipstream-swaps/1"
 const NativeArbitrumSushiSwapDecoder = "arbitrum-sushiswap-v2-swaps/1"
 const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
-const AvalancheLFJHistoryDecoder = "avalanche-lfj-v21-history/1"
+const AvalancheLFJLegacyHistoryDecoder = "avalanche-lfj-v21-history/1"
+const AvalancheLFJHistoryDecoder = "avalanche-lfj-v21-history/2"
 const AvalancheLFJSettlementDecoder = "avalanche-lfj-v21-settled-swaps/1"
 
 func IsAvalancheSettlementDecoder(version string) bool {
@@ -89,18 +90,19 @@ func NativeArbitrumSushiFactPool(pool Pool) bool {
 }
 
 type SwapFact struct {
-	AmountUnit string `json:"amount_unit,omitempty"`
-	EventID    string `json:"event_id"`
-	TxHash     string `json:"tx_hash"`
-	TxIndex    uint64 `json:"tx_index"`
-	LogIndex   uint64 `json:"log_index"`
-	PoolID     string `json:"pool_id"`
-	Token0     string `json:"token0"`
-	Token1     string `json:"token1"`
-	Amount0In  Amount `json:"amount0_in"`
-	Amount1In  Amount `json:"amount1_in"`
-	Amount0Out Amount `json:"amount0_out"`
-	Amount1Out Amount `json:"amount1_out"`
+	LFJBinID   *uint32 `json:"lfj_bin_id,omitempty"`
+	AmountUnit string  `json:"amount_unit,omitempty"`
+	EventID    string  `json:"event_id"`
+	TxHash     string  `json:"tx_hash"`
+	TxIndex    uint64  `json:"tx_index"`
+	LogIndex   uint64  `json:"log_index"`
+	PoolID     string  `json:"pool_id"`
+	Token0     string  `json:"token0"`
+	Token1     string  `json:"token1"`
+	Amount0In  Amount  `json:"amount0_in"`
+	Amount1In  Amount  `json:"amount1_in"`
+	Amount0Out Amount  `json:"amount0_out"`
+	Amount1Out Amount  `json:"amount1_out"`
 }
 
 const BentoBoxShareAmountUnit = "bentobox-share"
@@ -160,7 +162,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeOPStack := version == NativeOPStackSwapDecoder && NativeOPStackSwapChain(tip.ChainKey)
 	slipstream := version == NativeSlipstreamSwapDecoder && tip.ChainKey == "evm:8453"
 	sushi := version == NativeArbitrumSushiSwapDecoder && tip.ChainKey == "evm:42161"
-	nativeAvalanche := (version == NativeAvalancheV3HistoryDecoder || version == AvalancheLFJHistoryDecoder) &&
+	nativeAvalanche := (version == NativeAvalancheV3HistoryDecoder || version == AvalancheLFJHistoryDecoder || version == AvalancheLFJLegacyHistoryDecoder) &&
 		tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
 	settlement := IsAvalancheSettlementDecoder(version) && tip.ChainKey == "evm:43114"
 	if f.SchemaVersion != 1 || (version != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !sushi && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
@@ -196,6 +198,9 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 				if s.LogIndex <= p.LogIndex || s.TxIndex < p.TxIndex {
 					return errors.New("FACT_EVENT_SEQUENCE")
 				}
+			}
+			if s.LFJBinID != nil && (version != AvalancheLFJHistoryDecoder || *s.LFJBinID > 0xffffff) {
+				return errors.New("FACT_LFJ_BIN_ID")
 			}
 			if s.AmountUnit != "" && (s.AmountUnit != BentoBoxShareAmountUnit || !trident) {
 				return errors.New("FACT_AMOUNT_UNIT")

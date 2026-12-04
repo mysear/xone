@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SwapFact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfj_bin_id: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub amount_unit: String,
     pub event_id: String,
@@ -302,6 +304,9 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
+                if s.lfj_bin_id.is_some() {
+                    return Err(err("FACT_LFJ_BIN_ID"));
+                }
                 if (!s.amount_unit.is_empty() && (s.amount_unit != "bentobox-share" || !trident))
                     || (s.amount_unit == "bentobox-share")
                         != pool.trident_constant_product.is_some()
@@ -365,6 +370,7 @@ impl FactBatch {
                         .iter()
                         .map(|s| {
                             Ok(wire::SwapFact {
+                                lfj_bin_id: s.lfj_bin_id,
                                 amount_unit: s.amount_unit.clone(),
                                 event_id: s.event_id.clone(),
                                 tx_hash: hex::decode(s.tx_hash.trim_start_matches("0x"))
@@ -415,6 +421,7 @@ impl FactBatch {
                                 return Err(err("FACT_TX_WIDTH"));
                             }
                             Ok(SwapFact {
+                                lfj_bin_id: s.lfj_bin_id,
                                 amount_unit: s.amount_unit,
                                 event_id: s.event_id,
                                 tx_hash: format!("0x{}", hex::encode(s.tx_hash)),
