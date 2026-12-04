@@ -337,7 +337,6 @@ impl<'a> PoolIndex<'a> {
             examined_edges: 0,
             max_examined_edges: usage.max_examined_edges,
             max_enumerated_paths: usage.max_enumerated_paths,
-            considered_paths: 0,
             control,
             paths: Vec::new(),
         };
@@ -389,7 +388,6 @@ struct SimplePaths<'a> {
     examined_edges: usize,
     max_examined_edges: usize,
     max_enumerated_paths: usize,
-    considered_paths: usize,
     control: SearchControl<'a>,
     paths: Vec<Vec<Edge>>,
 }
@@ -409,18 +407,10 @@ impl<'a> SimplePaths<'a> {
 
     fn record_path<'edge>(&mut self, edges: impl Iterator<Item = &'edge Edge>) -> bool {
         // Parallel edges can produce more paths than edge reads. Bound both.
-        if self.considered_paths == self.max_enumerated_paths || self.interrupted() {
+        if self.paths.len() == self.max_enumerated_paths || self.interrupted() {
             return false;
         }
-        self.considered_paths += 1;
-        let path: Vec<_> = edges.cloned().collect();
-        if path
-            .iter()
-            .any(|edge| self.graph.excluded_pools.contains_key(&edge.pool_id))
-        {
-            return true;
-        }
-        self.paths.push(path);
+        self.paths.push(edges.cloned().collect());
         true
     }
 
@@ -437,7 +427,9 @@ impl<'a> SimplePaths<'a> {
             if !self.examine_edge() {
                 return false;
             }
-            if prefix.iter().any(|edge| edge.pool_id == last.pool_id) {
+            if graph.excluded_pools.contains_key(&last.pool_id)
+                || prefix.iter().any(|edge| edge.pool_id == last.pool_id)
+            {
                 continue;
             }
             if middle == from {
@@ -452,7 +444,9 @@ impl<'a> SimplePaths<'a> {
                         if !self.examine_edge() {
                             return false;
                         }
-                        if prefix.iter().all(|edge| edge.pool_id != first.pool_id) {
+                        if !graph.excluded_pools.contains_key(&first.pool_id)
+                            && prefix.iter().all(|edge| edge.pool_id != first.pool_id)
+                        {
                             first_edges.push(first);
                         }
                     }
@@ -481,7 +475,8 @@ impl<'a> SimplePaths<'a> {
                 if !self.examine_edge() {
                     return false;
                 }
-                if prefix.iter().all(|prior| prior.pool_id != edge.pool_id)
+                if !self.graph.excluded_pools.contains_key(&edge.pool_id)
+                    && prefix.iter().all(|prior| prior.pool_id != edge.pool_id)
                     && !self.record_path(prefix.iter().copied().chain([edge]))
                 {
                     return false;
@@ -508,7 +503,8 @@ impl<'a> SimplePaths<'a> {
             if !self.examine_edge() {
                 return false;
             }
-            if tokens.contains(&edge.to.as_str())
+            if self.graph.excluded_pools.contains_key(&edge.pool_id)
+                || tokens.contains(&edge.to.as_str())
                 || prefix.iter().any(|p| p.pool_id == edge.pool_id)
             {
                 continue;
