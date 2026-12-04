@@ -539,7 +539,7 @@ fn transaction_account_layout(transaction: &Value) -> Option<(usize, usize, usiz
             let Some(indexes) = lookup[index_field].as_array() else {
                 return None;
             };
-            *count += indexes.len();
+            *count = count.checked_add(indexes.len())?;
             if *count > 256
                 || indexes.iter().any(|index| {
                     index.as_u64().is_none_or(|index| index > u8::MAX as u64)
@@ -565,9 +565,17 @@ fn transaction_account_layout(transaction: &Value) -> Option<(usize, usize, usiz
             *count = keys.len();
         }
     }
-    // A fee-only failure can stop before any lookup addresses are loaded.
-    if loaded_counts != counts && (meta["err"].is_null() || loaded_counts != [0, 0]) {
-        return None;
+    if loaded_counts != counts {
+        // A fee-only failure can stop before loading addresses. A failure
+        // while executing an instruction or recorded CPI requires the full
+        // list so instruction and balance indices use the same accounts.
+        let before_execution = !meta["err"].is_null()
+            && meta["err"].get("InstructionError").is_none()
+            && (meta["innerInstructions"].is_null()
+                || meta["innerInstructions"].as_array().is_some_and(Vec::is_empty));
+        if !before_execution || loaded_counts != [0, 0] {
+            return None;
+        }
     }
     let actual = static_count + loaded_counts.iter().sum::<usize>();
     Some((static_count, declared, actual))
