@@ -222,6 +222,20 @@ impl Solver<'_, '_, '_> {
     fn check(&self) -> Result<()> {
         self.execution.check(self.best.is_some())
     }
+
+    fn order_split(&self, plan: &mut [(usize, BigUint)]) -> bool {
+        let mut required = plan
+            .iter()
+            .enumerate()
+            .filter(|(_, (path, _))| self.requires_first_route[*path]);
+        if let Some((position, _)) = required.next() {
+            if required.next().is_some() {
+                return false;
+            }
+            plan[..=position].rotate_right(1);
+        }
+        true
+    }
     fn evaluate(
         &mut self,
         proposals: &[ExactOutProposal],
@@ -319,19 +333,7 @@ impl Solver<'_, '_, '_> {
             Quantity::Output,
             || self.check().is_ok(),
         );
-        candidates.retain_mut(|plan| {
-            let mut required = plan
-                .iter()
-                .enumerate()
-                .filter(|(_, (path, _))| self.requires_first_route[*path]);
-            if let Some((position, _)) = required.next() {
-                if required.next().is_some() {
-                    return false;
-                }
-                plan[..=position].rotate_right(1);
-            }
-            true
-        });
+        candidates.retain_mut(|plan| self.order_split(plan));
         let mut unique = BTreeSet::new();
         candidates.retain(|plan| unique.insert(plan.clone()));
         self.check()?;
@@ -1029,11 +1031,14 @@ fn optimize_inner<'a>(
                     pools, output, splits, Some(max_input), true,
                     cheap_probes.iter().copied().chain(oversized_probes),
                 ));
-            for seed in seeds {
+            for mut seed in seeds {
                 if solver.evaluations == limits.max_evaluations
                     || (solver.best.is_some() && solver.evaluations >= improvement_limit)
                 {
                     break;
+                }
+                if !solver.order_split(&mut seed) {
+                    continue;
                 }
                 if let Some(plan) = capacity_grid_plan(output, limits.parts, &seed) {
                     if completed.insert(plan.clone()) {
