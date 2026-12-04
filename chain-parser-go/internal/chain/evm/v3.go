@@ -103,12 +103,15 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	reader := v3PoolReader{client: a.Client, address: p.ID, origin: options.origin, anchor: anchor}
 	call := reader.call
 	for _, item := range []struct{ selector, expected string }{{"0x0dfe1681", p.Token0}, {"0xd21220a7", p.Token1}, {"0xc45a0155", v.ExpectedFactory}} {
-		b, e := call(ctx, item.selector, 1)
+		_, e := reader.callValidated(ctx, item.selector, 1, func(b []byte) error {
+			if strings.Trim(hex.EncodeToString(b[:12]), "0") != "" || "0x"+hex.EncodeToString(b[12:]) != item.expected {
+				_, err := invalid()
+				return err
+			}
+			return nil
+		})
 		if e != nil {
 			return domain.Pool{}, e
-		}
-		if strings.Trim(hex.EncodeToString(b[:12]), "0") != "" || "0x"+hex.EncodeToString(b[12:]) != item.expected {
-			return invalid()
 		}
 	}
 	if v.ExpectedFactoryCodeSHA256 != "" || p.Protocol == "aerodrome-slipstream" {
@@ -133,23 +136,32 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 			}
 		}
 	}
-	b, e := call(ctx, "0xddca3f43", 1)
+	var fee *big.Int
+	_, e = reader.callValidated(ctx, "0xddca3f43", 1, func(b []byte) error {
+		value, err := wordUint(b, 24)
+		if err != nil || (p.Protocol != "aerodrome-slipstream" && value.Uint64() != p.FeeNumerator) ||
+			p.FeeDenominator != 1000000 || value.Uint64() >= 1000000 ||
+			p.Protocol == "aerodrome-slipstream" && value.Uint64() > 100000 {
+			return errors.New("V3_FEE_MISMATCH")
+		}
+		fee = value
+		return nil
+	})
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	fee, e := wordUint(b, 24)
-	if e != nil || (p.Protocol != "aerodrome-slipstream" && fee.Uint64() != p.FeeNumerator) || p.FeeDenominator != 1000000 || fee.Uint64() >= 1000000 || p.Protocol == "aerodrome-slipstream" && fee.Uint64() > 100000 {
-		return domain.Pool{}, errors.New("V3_FEE_MISMATCH")
-	}
-	b, e = call(ctx, "0xd0c93a7c", 1)
+	var space int32
+	_, e = reader.callValidated(ctx, "0xd0c93a7c", 1, func(b []byte) error {
+		spacing, err := wordInt(b, 24)
+		if err != nil || spacing.Sign() <= 0 || spacing.Int64() >= 16384 {
+			return errors.New("V3_SPACING_MISMATCH")
+		}
+		space = int32(spacing.Int64())
+		return nil
+	})
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	spacing, e := wordInt(b, 24)
-	if e != nil || spacing.Sign() <= 0 || spacing.Int64() >= 16384 {
-		return domain.Pool{}, errors.New("V3_SPACING_MISMATCH")
-	}
-	space := int32(spacing.Int64())
 	slotWords := 7
 	if p.Protocol == "aerodrome-slipstream" {
 		slotWords = 6
@@ -180,7 +192,7 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if new(big.Int).SetBytes(slot[unlockedIndex*32:(unlockedIndex+1)*32]).Uint64() != 1 {
 		return domain.Pool{}, errors.New("V3_POOL_LOCKED")
 	}
-	b, e = call(ctx, "0x1a686502", 1)
+	b, e := call(ctx, "0x1a686502", 1)
 	if e != nil {
 		return domain.Pool{}, e
 	}
