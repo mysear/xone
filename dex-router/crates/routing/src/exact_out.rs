@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V46";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V47";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +76,7 @@ pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
             "uniswap-v2" | xone_domain::v2_swap::PROFILE | "uniswap-v3"
         )
             | ("evm:137", xone_domain::trident::PROFILE)
+            | ("evm:1", "uniswap-v4")
             | (
                 "evm:56",
                 "pancake-v2" | "pancake-v3"
@@ -522,6 +523,14 @@ fn replay_exact_out(
             )
         });
     let launch_evm_estimate = funds.is_none() && chain.is_some_and(|chain| {
+        let mut v4_manager = None;
+        for edge in edges.iter().filter(|edge| edge.protocol == "uniswap-v4") {
+            let manager = pools.get(&edge.pool_id).and_then(singleton_manager);
+            if manager.is_none() || v4_manager.is_some_and(|prior| Some(prior) != manager) {
+                return false;
+            }
+            v4_manager = manager;
+        }
         // Multiple Trident legs must use the dedicated BentoBox share path.
         if edges.iter().filter(|edge| edge.protocol == xone_domain::trident::PROFILE).nth(1).is_some() {
             return false;
@@ -616,7 +625,8 @@ fn replay_exact_out(
                 | "balancer-v2-composable-regular"
                 | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
         ) || (balancer_static_estimate(&pool.protocol) && !launch_evm_estimate)
-            || (singleton && !singleton_estimate)
+            || (singleton && !singleton_estimate
+                && !(pool.protocol == "uniswap-v4" && launch_evm_estimate))
             || curve_single_pool
             || xone_protocol_math::managed_v2_pool::supports_regular_exact_out(&pool.protocol);
         if (single_pool_evm
@@ -1159,7 +1169,13 @@ fn search_candidates_inner(
             if let Some(next_pool) = next_pool {
                 let family = singleton_family(&pool.protocol);
                 let next_family = singleton_family(&next_pool.protocol);
+                let mixed_v4 = funds.is_none()
+                    && ((pool.protocol == "uniswap-v4" && next_family.is_none())
+                        || (next_pool.protocol == "uniswap-v4" && family.is_none()))
+                    && mixed_estimate_protocol(&graph.chain_key, &pool.protocol)
+                    && mixed_estimate_protocol(&graph.chain_key, &next_pool.protocol);
                 if (family.is_some() || next_family.is_some())
+                    && !mixed_v4
                     && (funds.is_some() || family != next_family
                         || singleton_manager(pool) != singleton_manager(next_pool))
                 {
