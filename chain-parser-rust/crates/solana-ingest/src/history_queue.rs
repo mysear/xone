@@ -1418,12 +1418,24 @@ impl HistoryQueue {
             if bytes > self.registration.limits.max_batch_bytes {
                 return Err(err("HISTORY_READ_BUDGET"));
             }
-            stored.push(value);
+            stored.push((key, value));
         }
         drop(db);
         stored
             .iter()
-            .map(|bytes| HistoryPage::decode(bytes))
+            .map(|(key, bytes)| {
+                let page = HistoryPage::decode(bytes)?;
+                let expected_key = format!("{prefix}{:020}-{:020}", page.from, page.to);
+                if key.as_ref() != expected_key.as_bytes()
+                    || page.dataset != state.dataset
+                    || page.canonical_revision != state.canonical_revision
+                    || page.from > page.to
+                    || page.to >= page.head.slot
+                {
+                    return Err(err("HISTORY_CORRUPT"));
+                }
+                Ok(page)
+            })
             .collect()
     }
 
