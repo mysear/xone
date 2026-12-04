@@ -31,6 +31,7 @@ ExactIn 同样区分网格内外的支路上限。双向报价均按可分配的
 本批 Go Parser 已通过 `go build ./...`。Rust Solana Parser 和 Router 报价服务已通过 `cargo check --offline --all-targets` 的对应包检查，Solana Parser 使用工作区已有的 RocksDB 静态库。仍需覆盖首批 16 个链与协议组合的持续解析、动态池发现、最终性及恢复，以及兑换计算的多跳、共享池、成本排序和候选预算。运行回归、主网联验和性能验收尚待执行，既有验收状态沿用原记录。
 
 设计第 13.3 节预算接线已覆盖跳数、候选数、扩展数、分片数、请求期限和成本评估计划数。报价选项报告 `maxPoolsPerHop` 与 `maxTouchedTicks`，报价响应记录配置上限、实际截断和遍历消耗。ExactOut 保留整单回退候选。各项限额的组合行为仍需统一回归验证。
+候选遍历和后续分配同时触及预算且未得到可用方案时，双向报价及估价保留遍历预算截断的错误码。
 
 数学层预算入口进一步核对到 `protocol-math/src/v3.rs` 的 ExactIn 和 ExactOut 循环、`raydium_clmm.rs` 的 tick 与 bitmap 遍历、`orca.rs` 的 Whirlpool 遍历，以及 `singleton.rs` 和 `lfj.rs` 的 bin 遍历。这些循环读取池状态的 `max_steps`，V3 的逐步 trace 只在单次数学调用中生成。请求级预算需要在循环发生时累计，包括失败探测的工作量，并贯穿候选搜索与分配重算；仅统计成功报价 trace 或修改某个池的 `max_steps` 无法证明请求累计上限。后续已增加同步计算范围内的累计计数，接入上述循环、Meteora 与 Infinity Bin，并提供可选配置 `routing.max_touched_ticks`。正式双向报价和估价入口已包裹计算范围，成功响应发布 `traversalBudget`。Pancake BSC LM、Pancake LM 和 Slipstream 上下文适配器复用 V3 trace 入口，沿用同一循环计数。分配器已增加预算耗尽时保留现有可行方案的处理。候选搜索已增加遍历预算截断时保留成功候选的处理。源码进一步核对确认 `execution-plan/src/lib.rs` 和 `exact_out.rs` 的构建入口校验分配并生成承诺，入口未调用协议交换数学；计划构建的重复数学重算疑点已排除。候选搜索已限制在剩余遍历配额的一半，保留剩余配额给分配重算。可选配置 `routing.max_pools_per_hop` 已接入正式报价、在线估价与历史估价。每次路径扩展按物理池去重计数，优先考虑能完成路线的池，成功响应通过 `candidateSearch.poolLimitHit` 标记池数截断。统一编译和回归仍待运行。该批代码尚未取得运行验证。
 

@@ -2947,6 +2947,11 @@ fn allocation_search_error(
     search_truncated: bool,
     traversal_truncated: bool,
 ) -> xone_domain::Error {
+    // Allocation can also reach its evaluation cap after candidate search
+    // ran out of traversal work. Keep the specific reason in that case.
+    if traversal_truncated && error.0 == "BUDGET_EXHAUSTED" {
+        return err("TRAVERSAL_BUDGET_EXHAUSTED");
+    }
     if search_truncated
         && matches!(
             error.0.as_str(),
@@ -2976,6 +2981,10 @@ fn truncated_candidate_search_cannot_conclude_that_every_route_reverts() {
     assert_eq!(
         allocation_search_error(err("CANDIDATE_COST_BINDING"), true, true).0,
         "CANDIDATE_COST_BINDING"
+    );
+    assert_eq!(
+        allocation_search_error(err("BUDGET_EXHAUSTED"), true, true).0,
+        "TRAVERSAL_BUDGET_EXHAUSTED"
     );
 }
 
