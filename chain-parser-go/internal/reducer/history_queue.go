@@ -730,25 +730,38 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 			return HistoryClaim{}, e
 		}
 	}
-	for i := range d.Jobs {
-		j := &d.Jobs[i]
+	selected := -1
+	var attempts uint64
+	for i, j := range d.Jobs {
 		if j.Done || now.Before(j.RetryAt) {
 			continue
 		}
 		if q.store.durable.Block.ChainKey != "" && j.Next > q.store.durable.Block.Number {
 			continue
 		}
+		// Give untried blocks priority over repeatedly failing ranges. Height
+		// order still breaks ties, and each range advances one block at a time.
+		jobAttempts := j.Attempts
+		if j.LastError == "" && j.RetryAt.IsZero() {
+			// Older queues retained the preceding block's retry count.
+			jobAttempts = 0
+		}
+		if selected < 0 || jobAttempts < attempts {
+			selected, attempts = i, jobAttempts
+			if attempts == 0 {
+				break
+			}
+		}
+	}
+	if selected >= 0 {
+		j := &d.Jobs[selected]
 		token, e := historyToken()
 		if e != nil {
 			return HistoryClaim{}, e
 		}
 		j.Token = token
 		j.Until = now.Add(q.options.ClaimTTL)
-		if j.LastError == "" && j.RetryAt.IsZero() {
-			// Older queues retained the preceding block's retry count.
-			j.Attempts = 0
-		}
-		attempts := j.Attempts
+		j.Attempts = attempts
 		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: &attempts, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
 		return c, q.save(ctx, d, b)
 	}
