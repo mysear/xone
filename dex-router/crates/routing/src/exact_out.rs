@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V32";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V33";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -956,7 +956,9 @@ fn search_candidates_inner(
         validate_funds(&state, funds)?;
     }
     let mut excluded = graph.excluded_pools.clone();
-    excluded.extend(xone_domain::unavailable_pool_reasons(pools.iter())?);
+    for (pool_id, reason) in xone_domain::unavailable_pool_reasons(pools.iter())? {
+        excluded.entry(pool_id).or_insert(reason);
+    }
     for p in pools {
         execution.check_budget()?;
         if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
@@ -1035,6 +1037,9 @@ fn search_candidates_inner(
             .take(continuation_limit);
         for (from, edge) in terminal.chain(remaining) {
             execution.check_deadline()?;
+            if excluded.contains_key(&edge.pool_id) {
+                continue;
+            }
             if cutoff_reached(fallback.as_ref()) {
                 refinement_deadline_hit = true;
                 break 'search;
@@ -1044,9 +1049,6 @@ fn search_candidates_inner(
                 break;
             }
             expansions += 1;
-            if excluded.contains_key(&edge.pool_id) {
-                continue;
-            }
             let can_pair = edges
                 .first()
                 .is_some_and(|next| crate::can_pair_orca(edge, next));
