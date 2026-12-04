@@ -65,6 +65,16 @@ pub fn estimate_only_protocol(protocol: &str) -> bool {
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
+pub fn curve_meta_underlying_edge(edge: &Edge) -> bool {
+    use xone_domain::curve_meta_state::{BASE_COINS, BASE_LP};
+    edge.protocol == "curve-metausd-direct"
+        && edge.from_token.as_deref().is_some_and(|from| {
+            from != BASE_LP
+                && edge.to != BASE_LP
+                && (BASE_COINS.contains(&from) || BASE_COINS.contains(&edge.to.as_str()))
+        })
+}
+
 fn singleton_family(protocol: &str) -> Option<&'static str> {
     match protocol {
         "uniswap-v4" | "uniswap-v4-advanced" => Some("uniswap-v4"),

@@ -360,7 +360,12 @@ pub fn build(
                     || ((xone_domain::pump::supports_curve_profile(&route.edges[0].protocol)
                         || xone_domain::pump_amm::supports_profile(&route.edges[0].protocol))
                         && route.edges[0].zero_for_one));
-            if !(trident || single_pool_surplus)
+            let curve_underlying_surplus = context.chain_key == "evm:1"
+                && route
+                    .edges
+                    .last()
+                    .is_some_and(xone_routing::exact_out::curve_meta_underlying_edge);
+            if !(trident || single_pool_surplus || curve_underlying_surplus)
                 || *target == Amount::zero()
                 || target.0 >= route.amount_out.0
             {
@@ -452,7 +457,13 @@ pub fn build(
             if index == 0
                 || index >= route.edges.len()
                 || surplus == &Amount::zero()
-                || route.edges[index - 1].protocol != xone_domain::lfj::PROFILE
+            {
+                return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
+            }
+            let edge = &route.edges[index - 1];
+            if edge.protocol != xone_domain::lfj::PROFILE
+                && !(context.chain_key == "evm:1"
+                    && xone_routing::exact_out::curve_meta_underlying_edge(edge))
             {
                 return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
             }
