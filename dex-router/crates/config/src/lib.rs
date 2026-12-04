@@ -90,6 +90,9 @@ pub struct Api {
     /// Chain key -> pool address -> CurveNGSingleSwap executor address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub curve_ng_execution: BTreeMap<String, BTreeMap<String, String>>,
+    /// Chain key -> Trident constant-product factory address -> share executor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trident_execution: BTreeMap<String, BTreeMap<String, xone_domain::trident::Executor>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -907,6 +910,27 @@ impl Config {
                 })
             {
                 return Err(err("CURVE_NG_EXECUTION_CONFIG"));
+            }
+        }
+        for (chain, factories) in &self.api.trident_execution {
+            if expected != "dex-router"
+                || !chain.starts_with("evm:")
+                || !(1..=128).contains(&factories.len())
+                || !self.chains.iter().any(|c| {
+                    &c.key == chain
+                        && c.rpc_urls.len() == 1
+                        && c.genesis_hash
+                            .strip_prefix("0x")
+                            .is_some_and(evm_preparation::valid_digest)
+                })
+            {
+                return Err(err("TRIDENT_EXECUTION_CONFIG"));
+            }
+            for (factory, executor) in factories {
+                executor.validate()?;
+                if factory != &executor.factory.address {
+                    return Err(err("TRIDENT_EXECUTION_CONFIG"));
+                }
             }
         }
         let s = &self.startup;

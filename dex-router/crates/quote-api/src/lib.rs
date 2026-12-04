@@ -21,6 +21,7 @@ mod solana_simulation;
 mod solana_valuation;
 mod transaction_economics;
 mod transaction_lifecycle;
+mod trident_execution;
 mod v4_execution;
 mod wrapped_funding;
 pub use exact_out::ExactOutRequest;
@@ -1942,6 +1943,12 @@ async fn build_transaction(
         return Ok(Json(response));
     }
     if let Some(response) = curve_ng_execution::build(&api, &id, deadline)
+        .await
+        .map_err(failure)?
+    {
+        return Ok(Json(response));
+    }
+    if let Some(response) = trident_execution::build(&api, &id, deadline)
         .await
         .map_err(failure)?
     {

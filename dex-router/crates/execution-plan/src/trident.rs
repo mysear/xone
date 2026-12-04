@@ -1,23 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-use xone_domain::{err, hash, trident, Amount, Pool, Result};
+use serde::Serialize;
+use xone_domain::{err, hash, Amount, Pool, Result};
 
 use crate::{
-    address,
-    bound_v2::{code_hash, nonzero_address},
-    bound_v2_exact_out::validate_evm_scope,
-    verify_plan_hash, Plan, Transaction,
+    address, bound_v2::nonzero_address, bound_v2_exact_out::validate_evm_scope, verify_plan_hash,
+    Plan, Transaction,
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Executor {
-    pub contract: trident::ContractIdentity,
-    pub factory: trident::ContractIdentity,
-    pub master_deployer: trident::ContractIdentity,
-    pub bento_box: trident::ContractIdentity,
-}
+pub use xone_domain::trident::Executor;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundTridentSwap {
@@ -51,22 +42,16 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
     let context = &plan.context;
     let snapshot = &plan.snapshot;
     validate_evm_scope(snapshot, pools, context)?;
-    let mut identities = BTreeSet::new();
-    for contract in [
-        &executor.contract,
-        &executor.factory,
-        &executor.master_deployer,
-        &executor.bento_box,
-    ] {
-        nonzero_address(&contract.address)?;
-        code_hash(&contract.code_sha256)?;
-        if !identities.insert(&contract.address) {
-            return Err(err("TRIDENT_EXECUTION_IDENTITY"));
-        }
-    }
+    executor.validate()?;
+    let identities = [
+        &executor.contract.address,
+        &executor.factory.address,
+        &executor.master_deployer.address,
+        &executor.bento_box.address,
+    ];
     for owner in [&context.caller, &context.recipient] {
         nonzero_address(owner)?;
-        if identities.contains(owner) {
+        if identities.contains(&owner) {
             return Err(err("TRIDENT_EXECUTION_OWNER"));
         }
     }
@@ -107,21 +92,18 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
         } else {
             (&pool.token1, &pool.token0)
         };
-        if pool.protocol != trident::PROFILE
+        if !executor.matches_pool(pool)
             || edge.protocol != pool.protocol
             || pool.chain_key != context.chain_key
             || state.block_hash != snapshot.block.hash
             || state.timestamp_ms != snapshot.block.timestamp_ms
-            || state.factory != executor.factory
-            || state.master_deployer != executor.master_deployer
-            || state.bento_box != executor.bento_box
             || from != current
             || edge.from_token.as_ref().is_some_and(|token| token != from)
             || &edge.to != to
             || !seen.insert(to)
             || pool.pool_id == context.recipient
             || pool.pool_id == context.caller
-            || identities.contains(&pool.pool_id)
+            || identities.contains(&&pool.pool_id)
         {
             return Err(err("TRIDENT_EXECUTION_PATH"));
         }

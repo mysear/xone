@@ -14,6 +14,45 @@ pub struct ContractIdentity {
     pub code_sha256: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Executor {
+    pub contract: ContractIdentity,
+    pub factory: ContractIdentity,
+    pub master_deployer: ContractIdentity,
+    pub bento_box: ContractIdentity,
+}
+
+impl Executor {
+    pub fn validate(&self) -> Result<()> {
+        let mut addresses = BTreeSet::new();
+        for contract in [
+            &self.contract,
+            &self.factory,
+            &self.master_deployer,
+            &self.bento_box,
+        ] {
+            crate::protocols::validate_address(&contract.address)?;
+            digest(&contract.code_sha256)?;
+            if contract.address == crate::singleton::ZERO_ADDRESS
+                || !addresses.insert(&contract.address)
+            {
+                return Err(err("TRIDENT_EXECUTION_IDENTITY"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matches_pool(&self, pool: &Pool) -> bool {
+        pool.protocol == PROFILE
+            && pool.trident_constant_product.as_ref().is_some_and(|state| {
+                state.factory == self.factory
+                    && state.master_deployer == self.master_deployer
+                    && state.bento_box == self.bento_box
+            })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BentoTokenState {
