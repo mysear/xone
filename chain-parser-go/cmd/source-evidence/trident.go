@@ -79,7 +79,7 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 	defer cancel()
 	var block domain.BlockRef
 	var state domain.Pool
-	var stateHash string
+	var stateHash, stateRoot string
 	var references []evm.TridentShareReference
 	var replayAccounts *evm.TridentReplayAccounts
 	var recorderMu sync.Mutex
@@ -101,13 +101,13 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 			})
 			return nil
 		})
-		observed, poolState, digest, err := readTridentSource(ctx, client, chainID, tag, blockHash, genesisHash, height, pool)
+		observed, poolState, digest, root, err := readTridentSource(ctx, client, chainID, tag, blockHash, genesisHash, height, pool)
 		if err != nil {
 			return fmt.Errorf("EVIDENCE_TRIDENT_%s_STATE: %w", source, err)
 		}
 		if index == 0 {
-			block, state, stateHash = observed, poolState, digest
-		} else if observed != block || digest != stateHash {
+			block, state, stateHash, stateRoot = observed, poolState, digest, root
+		} else if observed != block || digest != stateHash || root != stateRoot {
 			return errors.New("EVIDENCE_TRIDENT_WITNESS_MISMATCH")
 		}
 		if captureReferences {
@@ -128,6 +128,9 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 			if err != nil {
 				return fmt.Errorf("EVIDENCE_TRIDENT_%s_REPLAY_ACCOUNTS: %w", source, err)
 			}
+			if image.StateRoot != root {
+				return errors.New("EVIDENCE_TRIDENT_ACCOUNT_ROOT_MISMATCH")
+			}
 			if index == 0 {
 				replayAccounts = &image
 			} else if !sameTridentReplayAccounts(replayAccounts, &image) {
@@ -146,36 +149,36 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 	if err := writeNew(output, append(bundle, '\n')); err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"block": block, "pool_id": state.PoolID, "pool_state_sha256": stateHash, "reference_quotes": len(references)})
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"block": block, "state_root": stateRoot, "pool_id": state.PoolID, "pool_state_sha256": stateHash, "reference_quotes": len(references)})
 }
 
-func readTridentSource(ctx context.Context, client *rpc.Client, chainID, tag, blockHash, genesisHash string, height uint64, pool config.PoolConfig) (domain.BlockRef, domain.Pool, string, error) {
+func readTridentSource(ctx context.Context, client *rpc.Client, chainID, tag, blockHash, genesisHash string, height uint64, pool config.PoolConfig) (domain.BlockRef, domain.Pool, string, string, error) {
 	chain := "evm:" + chainID
 	var remoteChain string
 	if err := client.Call(ctx, "eth_chainId", []any{}, &remoteChain); err != nil {
-		return domain.BlockRef{}, domain.Pool{}, "", err
+		return domain.BlockRef{}, domain.Pool{}, "", "", err
 	}
 	id, err := strconv.ParseUint(strings.TrimPrefix(remoteChain, "0x"), 16, 64)
 	if err != nil || remoteChain != fmt.Sprintf("0x%x", id) || strconv.FormatUint(id, 10) != chainID {
-		return domain.BlockRef{}, domain.Pool{}, "", errors.New("EVIDENCE_TRIDENT_CHAIN_ID")
+		return domain.BlockRef{}, domain.Pool{}, "", "", errors.New("EVIDENCE_TRIDENT_CHAIN_ID")
 	}
 	adapter := evm.Adapter{Client: client, Chain: config.Chain{Key: chain, Genesis: genesisHash, Pools: []config.PoolConfig{pool}}}
 	genesis, err := adapter.Header(ctx, "0x0")
 	if err != nil || genesis.Number != 0 || genesis.Hash != genesisHash {
-		return domain.BlockRef{}, domain.Pool{}, "", errors.New("EVIDENCE_TRIDENT_GENESIS")
+		return domain.BlockRef{}, domain.Pool{}, "", "", errors.New("EVIDENCE_TRIDENT_GENESIS")
 	}
-	observed, pools, err := adapter.ReadState(ctx, tag, false)
+	observed, pools, root, err := adapter.ReadStateWithRoot(ctx, tag)
 	if err != nil {
-		return domain.BlockRef{}, domain.Pool{}, "", err
+		return domain.BlockRef{}, domain.Pool{}, "", "", err
 	}
-	if observed.Hash != blockHash || observed.Number != height || len(pools) != 1 {
-		return domain.BlockRef{}, domain.Pool{}, "", errors.New("EVIDENCE_TRIDENT_BLOCK_MISMATCH")
+	if observed.Hash != blockHash || observed.Number != height || len(pools) != 1 || !evidenceBlockHash(root) {
+		return domain.BlockRef{}, domain.Pool{}, "", "", errors.New("EVIDENCE_TRIDENT_BLOCK_MISMATCH")
 	}
 	digest, err := domain.Hash(pools[0])
 	if err != nil {
-		return domain.BlockRef{}, domain.Pool{}, "", err
+		return domain.BlockRef{}, domain.Pool{}, "", "", err
 	}
-	return observed, pools[0], digest, nil
+	return observed, pools[0], digest, root, nil
 }
 
 type tridentReplayTransport struct {
@@ -258,11 +261,12 @@ func verifyTrident(data []byte, templatePath, fixtureOut string) error {
 		}
 		transport.observations = append(transport.observations, item)
 	}
+	var stateRoot string
 	for _, source := range []string{"primary", "witness"} {
 		transport := transports[source]
 		client := rpc.New([]string{replayURL}, 15*time.Second, 2<<20)
 		client.HTTP.Transport = transport
-		observed, poolState, digest, err := readTridentSource(
+		observed, poolState, digest, root, err := readTridentSource(
 			ctx, client, strings.TrimPrefix(evidence.Block.ChainKey, "evm:"),
 			fmt.Sprintf("0x%x", evidence.Block.Number), evidence.Block.Hash, evidence.GenesisHash,
 			evidence.Block.Number, evidence.PoolConfig,
@@ -270,6 +274,10 @@ func verifyTrident(data []byte, templatePath, fixtureOut string) error {
 		if err != nil {
 			return fmt.Errorf("EVIDENCE_TRIDENT_%s_REPLAY: %w", source, err)
 		}
+		if stateRoot != "" && root != stateRoot {
+			return errors.New("EVIDENCE_TRIDENT_WITNESS_STATE_ROOT_MISMATCH")
+		}
+		stateRoot = root
 		if len(evidence.ReferenceQuotes) > 0 {
 			adapter := evm.Adapter{Client: client, Chain: config.Chain{Key: observed.ChainKey}}
 			rows, err := adapter.ReadTridentShareReferences(ctx, observed, poolState)
@@ -286,7 +294,7 @@ func verifyTrident(data []byte, templatePath, fixtureOut string) error {
 			if err != nil {
 				return fmt.Errorf("EVIDENCE_TRIDENT_%s_ACCOUNT_REPLAY: %w", source, err)
 			}
-			if !sameTridentReplayAccounts(evidence.ReplayAccounts, &image) {
+			if image.StateRoot != root || !sameTridentReplayAccounts(evidence.ReplayAccounts, &image) {
 				return errors.New("EVIDENCE_TRIDENT_ACCOUNT_REPLAY_MISMATCH")
 			}
 		}
@@ -301,6 +309,7 @@ func verifyTrident(data []byte, templatePath, fixtureOut string) error {
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"block": evidence.Block, "pool_id": evidence.Pool.PoolID, "pool_state_sha256": expected,
+		"state_root": stateRoot,
 		"observations_replayed": len(evidence.Observations), "production_ready": false,
 		"reference_quotes": len(evidence.ReferenceQuotes),
 	})

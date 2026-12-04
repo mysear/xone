@@ -317,8 +317,15 @@ func (a *Adapter) plainBlock(ctx context.Context, tag string, requireReference b
 	return b, providerID, e
 }
 func (a *Adapter) ReadState(ctx context.Context, tag string, complete bool) (domain.BlockRef, []domain.Pool, error) {
-	b, p, _, e := a.readState(ctx, tag, complete)
+	b, p, _, e := a.readState(ctx, tag, complete, nil)
 	return b, p, e
+}
+
+// ReadStateWithRoot returns the state root retained by the final anchor check.
+func (a *Adapter) ReadStateWithRoot(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, string, error) {
+	var root string
+	b, p, _, e := a.readState(ctx, tag, false, &root)
+	return b, p, root, e
 }
 func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
 	block, pools, facts, err := a.ReadCompleteFacts(ctx, tag)
@@ -326,9 +333,9 @@ func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef
 }
 
 func (a *Adapter) ReadCompleteFacts(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
-	return a.readState(ctx, tag, true)
+	return a.readState(ctx, tag, true, nil)
 }
-func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
+func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool, stateRoot *string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
 	b, e := a.readBlock(ctx, tag, true)
@@ -406,6 +413,12 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 	}
 	if e = ctx.Err(); e != nil {
 		return ref, nil, domain.FactBlock{}, e
+	}
+	if stateRoot != nil {
+		*stateRoot = b.StateRoot
+		if b.CurrentStateAnchor != nil {
+			*stateRoot = b.CurrentStateAnchor.StateRoot
+		}
 	}
 	return ref, pools, facts, nil
 }
