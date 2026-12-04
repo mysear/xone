@@ -412,7 +412,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V22";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V23";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -1565,7 +1565,15 @@ fn search_candidates_inner(
     let probe_prefix = |edges: &[Edge], evaluations: usize, prefix_evaluations: &mut usize,
                         has_full_path: bool| -> Result<PrefixScore> {
         let mut score = PrefixScore::default();
-        for amount in &probes {
+        for index in 0..probes.len() {
+            // A prefix that cannot carry the whole order is more useful when
+            // it can carry a meaningful shard. Try balanced shards first,
+            // then fall back to smaller probes if capacity is tight.
+            let amount = if index == 0 || score.full_order_output.is_some() {
+                &probes[index]
+            } else {
+                balanced[index - 1]
+            };
             execution.check_deadline()?;
             if cutoff_reached(has_full_path) {
                 return Err(err(CAPACITY_REFINEMENT_CUTOFF));
