@@ -734,6 +734,58 @@ impl LocalSimulation {
     pub(crate) fn fixture(&self) -> &xone_simulation::evm_fixture::FixtureState {
         &self.bundle.fixture
     }
+    pub(crate) fn covers_trident_pool(
+        &self,
+        pool: &xone_domain::Pool,
+        executor: &xone_domain::trident::Executor,
+    ) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(state) = pool.trident_constant_product.as_ref() else {
+            return false;
+        };
+        let fixture = self.fixture();
+        if !matches!(
+            fixture.execution_environment.fork.as_str(),
+            "shanghai" | "cancun"
+        ) {
+            return false;
+        }
+        let account = |address: &str| {
+            fixture
+                .accounts
+                .iter()
+                .find(|row| row.exists && row.address == address)
+        };
+        let code_matches = |address: &str, expected: &str| {
+            account(address)
+                .and_then(|row| row.code.strip_prefix("0x"))
+                .and_then(|code| hex::decode(code).ok())
+                .is_some_and(|code| !code.is_empty() && hex::encode(Sha256::digest(code)) == expected)
+        };
+        [
+            &executor.contract,
+            &state.factory,
+            &state.master_deployer,
+            &state.bento_box,
+        ]
+        .into_iter()
+        .all(|contract| code_matches(&contract.address, &contract.code_sha256))
+            && code_matches(&pool.pool_id, &state.pool_code_sha256)
+            && [&pool.token0, &pool.token1].into_iter().zip(&state.tokens).all(|(address, token)| {
+                code_matches(address, &token.token_code_sha256)
+                    && token.implementation.as_ref().is_none_or(|implementation| {
+                        let Some(address_hex) = implementation.address.strip_prefix("0x") else {
+                            return false;
+                        };
+                        let padded_address = format!("0x{address_hex:0>64}");
+                        code_matches(&implementation.address, &implementation.code_sha256)
+                            && account(address).is_some_and(|row| row.storage.iter().any(|entry| {
+                                entry.slot == xone_domain::trident::POLYGON_USDC_E_IMPLEMENTATION_SLOT
+                                    && entry.value == padded_address
+                            }))
+                    })
+            })
+    }
     pub(crate) fn uses_singleton_cancun(&self) -> bool {
         self.bundle.fixture.execution_environment.fork == "cancun" && self.bundle.executor.is_none()
     }

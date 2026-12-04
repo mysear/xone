@@ -2775,6 +2775,7 @@ async fn quote_options(
                         && api.local_simulation.as_ref().is_some_and(|backend| {
                             backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                                 && !backend.has_op_source()
+                                && backend.covers_trident_pool(pool, executor)
                         })
                 });
                 let mut entry = json!({
