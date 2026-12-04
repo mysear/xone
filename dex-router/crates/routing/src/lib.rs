@@ -425,8 +425,60 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V26";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V27";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum SharedState<'a> {
+    Pool(&'a str),
+    CurveBase(&'a str),
+    BentoCurrency(&'a str, &'a str),
+    Vault(&'a str),
+    InfinityCurrency(&'a str, &'a str),
+}
+
+/// Resource access in the ordered pool replay. False describes a read-only
+/// dependency, which can be shared with another reader.
+pub fn route_state_access<'a>(
+    edges: &'a [Edge],
+    lookup: impl Fn(&str) -> Option<&'a Pool>,
+) -> BTreeMap<SharedState<'a>, bool> {
+    let mut resources = BTreeMap::new();
+    for edge in edges {
+        resources.insert(SharedState::Pool(&edge.pool_id), true);
+        let Some(pool) = lookup(&edge.pool_id) else {
+            continue;
+        };
+        if let Some(state) = &pool.multi_asset {
+            if let Some(meta) = &state.curve_meta {
+                *resources.entry(SharedState::CurveBase(&meta.base_pool)).or_insert(false)
+                    |= exact_out::curve_meta_underlying_edge(edge);
+            }
+            if state.managed_v2.is_some() {
+                resources.insert(SharedState::Vault(&state.vault), true);
+            }
+        }
+        for token in [&pool.token0, &pool.token1] {
+            if let Some(state) = &pool.trident_constant_product {
+                resources.insert(SharedState::BentoCurrency(&state.bento_box.address, token), true);
+            }
+            if let Some(state) = &pool.infinity_bin {
+                resources.insert(SharedState::InfinityCurrency(&state.manager, token), true);
+            }
+        }
+    }
+    resources
+}
+
+/// Two routes interact when either changes a resource used by both.
+pub fn route_state_conflicts(
+    left: &BTreeMap<SharedState<'_>, bool>,
+    right: &BTreeMap<SharedState<'_>, bool>,
+) -> bool {
+    left.iter().any(|(resource, writes)| {
+        right.get(resource).is_some_and(|other_writes| *writes || *other_writes)
+    })
+}
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
@@ -444,9 +496,8 @@ fn prioritize_split_capacity<T>(
     if cover_limit <= 1 || candidates.len() <= limit {
         return Ok(());
     }
-    let mutable_curve_base = pools.values().any(Pool::has_curve_meta_underlying);
     let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>, allow_shrunk_final| {
-        let mut used = BTreeSet::new();
+        let mut used = BTreeMap::new();
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
         let mut selected = BTreeSet::new();
@@ -459,20 +510,8 @@ fn prioritize_split_capacity<T>(
                 continue;
             }
             let route = edges(candidate);
-            let resources = || {
-                route.iter().flat_map(|edge| {
-                    let base = pools
-                        .get(&edge.pool_id)
-                        .filter(|_| mutable_curve_base)
-                        .and_then(|pool| pool.multi_asset.as_ref())
-                        .and_then(|state| state.curve_meta.as_ref())
-                        .map(|meta| meta.base_pool.as_str());
-                    std::iter::once(edge.pool_id.as_str()).chain(base)
-                })
-            };
-            // Meta pools read or update the same base even with distinct
-            // addresses. Their probes alone do not prove disjoint capacity.
-            if resources().any(|resource| used.contains(resource)) {
+            let resources = route_state_access(route, |id| pools.get(id));
+            if route_state_conflicts(&resources, &used) {
                 continue;
             }
             if let Some(cap) = max_input {
@@ -487,7 +526,7 @@ fn prioritize_split_capacity<T>(
                 }
                 used_input = next_input;
             }
-            used.extend(resources());
+            used.extend(resources);
             selected.insert(route.to_vec());
             total += &amount.0;
             if total >= target.0 {
