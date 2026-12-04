@@ -218,6 +218,43 @@ struct Solver<'a, 's, 'e> {
     over_budget: bool,
     scorer: Option<&'s mut Scorer<'e, ExactOutAllocation>>,
 }
+
+fn first_route_requirements<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+) -> Vec<bool> {
+    let external_state_pools = pools
+        .iter()
+        .filter(|pool| curve_ng_uses_external_state(pool))
+        .map(|pool| pool.pool_id.as_str())
+        .collect::<BTreeSet<_>>();
+    paths
+        .into_iter()
+        .map(|path| {
+            path.iter()
+                .any(|edge| external_state_pools.contains(edge.pool_id.as_str()))
+        })
+        .collect()
+}
+
+/// Count grid plans that satisfy the ExactOut settlement ordering constraint.
+pub fn ordered_grid_plan_count<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+    amount: &Amount,
+    limits: OptimizationLimits,
+) -> (usize, bool) {
+    let requirements = first_route_requirements(pools, paths);
+    let count = proposal_count(
+        requirements.len(),
+        requirements.iter().filter(|&&required| required).count(),
+        limits.distinct_parts(amount),
+        limits.max_splits,
+        limits.max_evaluations,
+    );
+    (count, count <= limits.max_evaluations)
+}
+
 impl Solver<'_, '_, '_> {
     fn check(&self) -> Result<()> {
         self.execution.check(self.best.is_some())
@@ -924,22 +961,13 @@ fn optimize_inner<'a>(
         pools,
         paths.iter().map(|path| (path.edges.as_slice(), path.tokens.as_slice())),
     )?;
-    let external_state_pools = pools
-        .iter()
-        .filter(|pool| curve_ng_uses_external_state(pool))
-        .map(|pool| pool.pool_id.as_str())
-        .collect::<BTreeSet<_>>();
     let mut solver = Solver {
         pools,
         paths,
-        requires_first_route: paths
-            .iter()
-            .map(|path| {
-                path.edges
-                    .iter()
-                    .any(|edge| external_state_pools.contains(edge.pool_id.as_str()))
-            })
-            .collect(),
+        requires_first_route: first_route_requirements(
+            pools,
+            paths.iter().map(|path| path.edges.as_slice()),
+        ),
         output,
         boundaries: (0..=limits.parts)
             .map(|part| &output.0 * part / limits.parts)
