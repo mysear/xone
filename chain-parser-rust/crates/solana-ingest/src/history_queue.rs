@@ -819,8 +819,15 @@ fn archived_neighbor_edge(
     if !key.starts_with(page_prefix.as_bytes()) || bytes.len() > MAX_HISTORY_BATCH_BYTES {
         return Err(err("HISTORY_CORRUPT"));
     }
-    let page: HistoryPage = serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
-    if (previous_page && page.to.checked_add(1) != Some(boundary))
+    let page = HistoryPage::decode(bytes)?;
+    let expected_key = format!(
+        "{PAGE_PREFIX}{}/{:020}/{:020}-{:020}",
+        hash(&page.dataset)?, page.canonical_revision, page.from, page.to,
+    );
+    if key != expected_key.as_bytes()
+        || page.from > page.to
+        || page.to >= page.head.slot
+        || (previous_page && page.to.checked_add(1) != Some(boundary))
         || (!previous_page && page.from != boundary)
     {
         return Err(err("HISTORY_CORRUPT"));
@@ -1473,6 +1480,9 @@ impl HistoryQueue {
             || manifest.dataset.chain_key != self.registration.chain_key
             || hash(&manifest.dataset)? != dataset
             || (manifest.canonical_revision, manifest.from, manifest.to) != (revision, from, to)
+            || !(1..=MAX_HISTORY_BATCH_BYTES).contains(&manifest.page_bytes)
+            || !is_sha256(&manifest.page_sha256)
+            || !is_sha256(&receipt.manifest_sha256)
         {
             return Err(err("HISTORY_CORRUPT"));
         }
