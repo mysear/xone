@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
 	"xone/chain-parser-go/internal/domain"
 )
 
@@ -77,6 +81,18 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 		twap = 1
 	}
 	deployedArgs := addressArg(request.Tokens[0]) + addressArg(request.Tokens[1]) + word(request.Fee) + word(twap)
+	creationHash, err := call(request.Factory, "bytecodeHash()", "", 1)
+	if err != nil {
+		return state, err
+	}
+	encoded, err := hex.DecodeString(deployedArgs)
+	if err != nil || bytes.Equal(creationHash, make([]byte, 32)) {
+		return state, errors.New("TRIDENT_FACTORY_CREATION_HASH")
+	}
+	expectedPool := crypto.CreateAddress2(common.HexToAddress(request.Factory), crypto.Keccak256Hash(encoded), creationHash)
+	if strings.ToLower(expectedPool.Hex()) != request.Pool {
+		return state, errors.New("TRIDENT_FACTORY_CREATE2_MISMATCH")
+	}
 	for _, read := range []struct{ contract, signature, args, expected string }{
 		{request.Pool, "token0()", "", request.Tokens[0]}, {request.Pool, "token1()", "", request.Tokens[1]},
 		{request.Pool, "bento()", "", request.BentoBox}, {request.Pool, "masterDeployer()", "", request.MasterDeployer},
