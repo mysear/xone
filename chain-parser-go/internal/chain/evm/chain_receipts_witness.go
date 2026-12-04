@@ -89,11 +89,13 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 	var before int
 	var bodyDigest [32]byte
 	var canonicalBody RawBlock
+	var hashListOnly bool
 	if r.chainKey == "evm:137" {
 		header, input, readErr := r.fullBlockTag(tag)
 		if readErr != nil {
 			return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", index, tag, readErr)
 		}
+		hashListOnly = input.TransactionsJSON == nil && input.RawTransactions == nil
 		// The Bor coverage verifier checks both tries together.
 		if _, _, err = r.prepareCanonicalBody(header, &input); err != nil {
 			return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", index, tag, err)
@@ -108,6 +110,7 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 			return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", index, tag, readErr)
 		}
 		bodyDigest = body.verifiedRPCBodyDigest
+		hashListOnly = body.TransactionEncodingAuthority == nativeRawTransactionAuthority
 		canonicalBody = body.CanonicalBlock
 		before = r.budget.remaining
 		observed, err = r.readReceiptCoverage(body.Block, mode, &body)
@@ -139,12 +142,8 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 	if err = r.checkProviderIdentity(); err != nil {
 		return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body_recheck", index, tag, err)
 	}
-	after, err := r.recheckWitnessBody(canonicalBody, bodyDigest)
-	if err != nil {
-		return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body_recheck", index, tag, err)
-	}
-	if !sameReceiptAnchor(observed.CanonicalBlock, after) {
-		return errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
+	if err = r.recheckReceiptWitnessAnchor(observed, canonicalBody, bodyDigest, hashListOnly, index); err != nil {
+		return err
 	}
 	if observed.Evidence.SAE != nil {
 		if err = r.recheckSettlingHeader(observed.Evidence.SAE.Headers); err != nil {
@@ -152,6 +151,28 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 		}
 	}
 	return r.ctx.Err()
+}
+
+func (r *nativeProofReader) recheckReceiptWitnessAnchor(observed VerifiedReceiptCoverage, canonicalBody RawBlock, digest [32]byte, hashListOnly bool, index int) error {
+	expected := observed.CanonicalBlock
+	var after RawBlock
+	var err error
+	if hashListOnly {
+		// This endpoint already supplied the raw transactions whose root was
+		// verified. Compare the full ordered list, including Bor observations.
+		expected = observed.Block
+		header, _, readErr := r.blockHashList(expected.Number)
+		after, err = header.Block, readErr
+	} else {
+		after, err = r.recheckWitnessBody(canonicalBody, digest)
+	}
+	if err != nil {
+		return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body_recheck", index, expected.Number, err)
+	}
+	if !sameReceiptAnchor(expected, after) {
+		return errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
+	}
+	return nil
 }
 
 // Reacquire the numbered body after receipts. Reuse a byte-identical response
