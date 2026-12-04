@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"iter"
 	"math/big"
 	"strings"
 
@@ -25,7 +26,7 @@ var (
 
 // Initialize and Swap set price and tick. A later liquidity change can affect
 // active liquidity without changing either of these fields.
-func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
+func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools []domain.Pool) error {
 	type priceState struct {
 		core  *domain.V3State
 		topic string
@@ -50,17 +51,19 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 	if len(scope) == 0 {
 		return nil
 	}
-	last := make(map[string]Log)
-	for _, receipt := range receipts {
-		for _, log := range receipt.Logs {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			id := strings.ToLower(log.Address)
-			if state, ok := scope[id]; ok && len(log.Topics) > 0 &&
-				(strings.EqualFold(log.Topics[0], state.topic) || strings.EqualFold(log.Topics[0], v3InitializeTopic)) {
-				last[id] = log
-			}
+	type anchoredLog struct {
+		index uint64
+		log   Log
+	}
+	last := make(map[string]anchoredLog)
+	for index, log := range logs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id := strings.ToLower(log.Address)
+		if state, ok := scope[id]; ok && len(log.Topics) > 0 &&
+			(strings.EqualFold(log.Topics[0], state.topic) || strings.EqualFold(log.Topics[0], v3InitializeTopic)) {
+			last[id] = anchoredLog{index, log}
 		}
 	}
 	type liquidityReplay struct {
@@ -68,7 +71,8 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 		value *big.Int
 	}
 	replays := make(map[string]liquidityReplay)
-	for id, log := range last {
+	for id, anchor := range last {
+		log := anchor.log
 		state := scope[id]
 		size := 160
 		topics, priceOffset, tickOffset := 3, 64, 128
@@ -96,10 +100,6 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 		if domain.Amount(price.String()) != state.core.SqrtPriceX96 || int32(tick.Int64()) != state.core.Tick {
 			return errors.New("V3_PRICE_EVENT_MISMATCH")
 		}
-		index, err := quantity(log.Index)
-		if err != nil {
-			return err
-		}
 		liquidity := new(big.Int)
 		if size != 64 {
 			liquidity, err = wordUint(raw[96:128], 128)
@@ -107,33 +107,27 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 				return err
 			}
 		}
-		replays[id] = liquidityReplay{index: index, value: liquidity}
+		replays[id] = liquidityReplay{index: anchor.index, value: liquidity}
 	}
 	if len(replays) == 0 {
 		return nil
 	}
-	for _, receipt := range receipts {
-		for _, log := range receipt.Logs {
-			if err := ctx.Err(); err != nil {
+	for index, log := range logs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id := strings.ToLower(log.Address)
+		replay, ok := replays[id]
+		if !ok || len(log.Topics) == 0 {
+			continue
+		}
+		topic := strings.ToLower(log.Topics[0])
+		if topic != v3MintTopic && topic != v3BurnTopic {
+			continue
+		}
+		if index > replay.index {
+			if err := applyV3LiquidityEvent(log, topic == v3MintTopic, scope[id].core.Tick, replay.value); err != nil {
 				return err
-			}
-			id := strings.ToLower(log.Address)
-			replay, ok := replays[id]
-			if !ok || len(log.Topics) == 0 {
-				continue
-			}
-			topic := strings.ToLower(log.Topics[0])
-			if topic != v3MintTopic && topic != v3BurnTopic {
-				continue
-			}
-			index, err := quantity(log.Index)
-			if err != nil {
-				return err
-			}
-			if index > replay.index {
-				if err := applyV3LiquidityEvent(log, topic == v3MintTopic, scope[id].core.Tick, replay.value); err != nil {
-					return err
-				}
 			}
 		}
 	}

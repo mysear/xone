@@ -5,9 +5,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 
 	"xone/chain-parser-go/internal/domain"
 )
+
+// Replays the verified receipt order across blocks without copying receipts.
+// Its ordinal keeps log positions distinct when a new block resets logIndex.
+func qualifiedLogStream(blocks ...[]Receipt) iter.Seq2[uint64, Log] {
+	return func(yield func(uint64, Log) bool) {
+		var ordinal uint64
+		for _, block := range blocks {
+			for _, receipt := range block {
+				for _, log := range receipt.Logs {
+					if !yield(ordinal, log) {
+						return
+					}
+					ordinal++
+				}
+			}
+		}
+	}
+}
 
 // ReadSettlement reads complete execution facts for the next Avalanche window
 // and attaches pool state at the execution block committed by its state root.
@@ -34,6 +53,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 		return empty, nil, nil, errors.New("SAE_SETTLEMENT_WINDOW_BOUNDARY")
 	}
 	blocks := make([]domain.FactBlock, 0, coverage.WindowEnd-start+1)
+	var receiptGroups [][]Receipt
 	version := AvalancheSettlementSwapDecoder(a.Chain)
 	readVersion := withLiquidityDecoders(a.Chain, version)
 	stateBlock := b
@@ -47,6 +67,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 			return err
 		}
 		blocks = append(blocks, facts)
+		receiptGroups = append(receiptGroups, receipts)
 		return nil
 	}
 	if proof := coverage.Evidence.SAE; proof != nil {
@@ -81,6 +102,13 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	stateBlock.nativeSession = b.nativeSession
 	pools, err := a.readPoolsAt(ctx, stateBlock, tip)
 	if err != nil {
+		return empty, nil, nil, err
+	}
+	logs := qualifiedLogStream(receiptGroups...)
+	if err = verifyPairReserveEvents(ctx, logs, pools); err != nil {
+		return empty, nil, nil, err
+	}
+	if err = verifyV3PriceEvents(ctx, logs, pools); err != nil {
 		return empty, nil, nil, err
 	}
 	lastBins := make(map[string]uint32)

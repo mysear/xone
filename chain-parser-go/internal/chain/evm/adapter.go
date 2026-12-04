@@ -382,10 +382,11 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		return ref, nil, domain.FactBlock{}, e
 	}
 	if checkReceiptState {
-		if e = verifyPairReserveEvents(ctx, completedReceipts, pools); e != nil {
+		logs := qualifiedLogStream(completedReceipts)
+		if e = verifyPairReserveEvents(ctx, logs, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
-		if e = verifyV3PriceEvents(ctx, completedReceipts, pools); e != nil {
+		if e = verifyV3PriceEvents(ctx, logs, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
 		if e = verifyLFJActiveBin(ctx, completedReceipts, pools); e != nil {
