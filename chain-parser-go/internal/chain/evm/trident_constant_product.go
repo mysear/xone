@@ -25,6 +25,7 @@ type TridentConstantProductRead struct {
 	Tokens, TokenCode                                       [2]string
 	Fee                                                     uint32
 	TWAP                                                    bool
+	ExpectedStateRoot                                       string
 }
 
 // ReadTridentConstantProduct collects the share ledger and exit liquidity at
@@ -66,7 +67,7 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 		}
 	}
 	for i, token := range request.Tokens {
-		if err := a.verifyTridentTokenImplementation(ctx, block, anchor, token, request.TokenCode[i], tokenRuntime[i], request.TokenImplementations[i]); err != nil {
+		if err := a.verifyTridentTokenImplementation(ctx, block, anchor, token, request.TokenCode[i], tokenRuntime[i], request.TokenImplementations[i], request.ExpectedStateRoot); err != nil {
 			return state, err
 		}
 	}
@@ -191,7 +192,7 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 	return state, nil
 }
 
-func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, digest string, runtime []byte, expected *domain.TridentContractIdentity) error {
+func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, digest string, runtime []byte, expected *domain.TridentContractIdentity, expectedStateRoot string) error {
 	// The pinned runtime reads this slot both for implementation() and for
 	// the delegatecall target. Its legacy implementation slot is still populated.
 	const implementationSlot = domain.TridentPolygonUSDCEImplementationSlot
@@ -208,6 +209,9 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	proofAnchor, err := a.observedTridentStateAnchor(ctx, block)
 	if err != nil {
 		return err
+	}
+	if expectedStateRoot != "" && !strings.EqualFold(proofAnchor.StateRoot, expectedStateRoot) {
+		return errors.New("TRIDENT_PROXY_PROOF_STATE_ROOT_MISMATCH")
 	}
 	height := fmt.Sprintf("0x%x", block.Number)
 	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, height, token, runtime, []string{implementationSlot})

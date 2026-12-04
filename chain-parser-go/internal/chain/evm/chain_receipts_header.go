@@ -176,6 +176,7 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 	out.Block = canonicalReceiptBlock(out.Block)
 	out.TransactionsRoot = header.TxHash.Hex()
 	out.StateRoot = header.Root.Hex()
+	out.Block.StateRoot = out.StateRoot
 	out.ReceiptsRoot = header.ReceiptHash.Hex()
 	out.LogsBloom = "0x" + common.Bytes2Hex(header.Bloom[:])
 	return out, nil

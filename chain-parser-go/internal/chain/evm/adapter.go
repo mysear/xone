@@ -438,11 +438,16 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 			}
 			var implementations [2]*domain.TridentContractIdentity
 			copy(implementations[:], v.TokenImplementations)
+			stateRoot := b.StateRoot
+			if b.CurrentStateAnchor != nil {
+				stateRoot = b.CurrentStateAnchor.StateRoot
+			}
 			observed, err := stateReader.ReadTridentConstantProduct(ctx, TridentConstantProductRead{
 				Pool: p.ID, PoolCode: v.ExpectedPoolCodeSHA256, Factory: v.Factory.Address, FactoryCode: v.Factory.CodeSHA256,
 				MasterDeployer: v.MasterDeployer.Address, MasterDeployerCode: v.MasterDeployer.CodeSHA256,
 				BentoBox: v.BentoBox.Address, BentoBoxCode: v.BentoBox.CodeSHA256, Tokens: [2]string{p.Token0, p.Token1},
 				TokenCode: [2]string(v.ExpectedTokenCodeSHA256), TokenImplementations: implementations, Fee: uint32(p.FeeNumerator), TWAP: *v.TWAP,
+				ExpectedStateRoot: stateRoot,
 			}, ref)
 			e = err
 			if e == nil {
