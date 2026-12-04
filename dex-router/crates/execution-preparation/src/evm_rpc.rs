@@ -19,12 +19,22 @@ pub struct TridentObservation {
     pub allowance: Amount,
     pub balance: Amount,
     pub simulation: Option<TridentSimulation>,
+    pub gas_estimate: Option<TridentGasEstimate>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct TridentSimulation {
     pub spent: Amount,
     pub received: Amount,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TridentGasEstimate {
+    pub block_hash: String,
+    pub gas_units: u64,
+    pub base_fee_per_gas: Amount,
+    pub estimated_base_fee: Amount,
 }
 
 pub async fn verify_trident_executor(
@@ -42,14 +52,15 @@ pub async fn verify_trident_executor(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls: 13 + bound.code_dependencies.len() + 4 * bound.token_implementations.len(),
+        max_calls: 15 + bound.code_dependencies.len() + 4 * bound.token_implementations.len(),
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash":snapshot.block.hash,"requireCanonical":true}),
         caller: bound.transaction.from.clone(),
         observations: Vec::new(),
     };
+    let rpc_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
     tokio::time::timeout_at(
-        deadline.min(Instant::now() + Duration::from_secs(5)).into(),
+        rpc_deadline.into(),
         async {
             let chain = uint64(&rpc.call("eth_chainId", json!([])).await?)?;
             let genesis = rpc
@@ -60,7 +71,7 @@ pub async fn verify_trident_executor(
             {
                 return Err(err("EVM_RPC_WRONG_CHAIN"));
             }
-            rpc.header(snapshot).await?;
+            let header = rpc.header(snapshot).await?;
             let executor = &bound.executor;
             let caller = word_address(&bound.transaction.from)?;
             let spender = word_address(&executor.contract.address)?;
@@ -189,12 +200,64 @@ pub async fn verify_trident_executor(
             } else {
                 None
             };
+            let gas_estimate = if simulation.is_some() {
+                let remaining = rpc_deadline.saturating_duration_since(Instant::now());
+                let budget = (remaining / 2).min(Duration::from_secs(1));
+                tokio::time::timeout(
+                    budget,
+                    trident_gas_estimate(&mut rpc, &bound.transaction, &header, snapshot, &control),
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
             rpc.header(snapshot).await?;
-            Ok(TridentObservation { allowance, balance, simulation })
+            Ok(TridentObservation { allowance, balance, simulation, gas_estimate })
         },
     )
     .await
     .map_err(|_| err("EVM_RPC_TIMEOUT"))?
+}
+
+async fn trident_gas_estimate(
+    rpc: &mut Rpc,
+    transaction: &Transaction,
+    header: &Value,
+    snapshot: &SnapshotRef,
+    control: &Value,
+) -> Option<TridentGasEstimate> {
+    let block_gas_limit = uint64(&header["gasLimit"]).ok()?;
+    let base_fee_per_gas = quantity(&header["baseFeePerGas"]).ok()?;
+    let tx = json!({
+        "from": transaction.from,
+        "to": transaction.to,
+        "data": transaction.data,
+        "value": "0x0",
+    });
+    // Only use nodes that reject the same estimate for a nonexistent block.
+    let estimate = rpc
+        .call("eth_estimateGas", json!([tx, rpc.anchor]))
+        .await
+        .ok()?;
+    let gas_units = uint64(&estimate).ok()?;
+    if !(21_000..=block_gas_limit).contains(&gas_units)
+        || rpc
+            .exchange("eth_estimateGas", json!([tx, control]))
+            .await
+            .ok()?
+            .is_ok()
+    {
+        return None;
+    }
+    let estimated_base_fee = Amount::checked(&base_fee_per_gas.0 * gas_units).ok()?;
+    Some(TridentGasEstimate {
+        block_hash: snapshot.block.hash.clone(),
+        gas_units,
+        base_fee_per_gas,
+        estimated_base_fee,
+    })
 }
 
 pub async fn verify_curve_ng_executor(
