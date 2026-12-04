@@ -303,38 +303,43 @@ func (a *Adapter) ReadState(ctx context.Context, tag string, complete bool) (dom
 	return b, p, e
 }
 func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
+	block, pools, facts, err := a.ReadCompleteFacts(ctx, tag)
+	return block, pools, facts.Swaps, err
+}
+
+func (a *Adapter) ReadCompleteFacts(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	return a.readState(ctx, tag, true)
 }
-func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
+func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
 	b, e := a.readBlock(ctx, tag, true)
 	if e != nil {
-		return domain.BlockRef{}, nil, nil, e
+		return domain.BlockRef{}, nil, domain.FactBlock{}, e
 	}
 	ref, e := blockReference(a.Chain.Key, b)
 	if e != nil {
-		return domain.BlockRef{}, nil, nil, e
+		return domain.BlockRef{}, nil, domain.FactBlock{}, e
 	}
 	checkFreshness := a.OnlineMaxAgeMS > 0 && movingHeadTag(tag)
 	if checkFreshness {
 		if e := bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); e != nil {
-			return ref, nil, nil, e
+			return ref, nil, domain.FactBlock{}, e
 		}
 	}
-	facts := []domain.SwapFact{}
+	facts := domain.FactBlock{Block: ref, Swaps: []domain.SwapFact{}}
 	var completedReceipts []Receipt
 	if completeBlock || a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
 		var receipts []Receipt
 		b, receipts, e = a.ReadQualifiedReceipts(ctx, b, true)
 		if e != nil {
-			return ref, nil, nil, e
+			return ref, nil, domain.FactBlock{}, e
 		}
 		completedReceipts = receipts
 		if completeBlock {
-			facts, e = decodeSwapFactsContext(ctx, ref, receipts, a.Chain.Pools, swapDecoderVersion(a.Chain))
+			facts, e = decodeBlockFacts(ctx, ref, receipts, a.Chain.Pools, swapDecoderVersion(a.Chain))
 			if e != nil {
-				return ref, nil, nil, e
+				return ref, nil, domain.FactBlock{}, e
 			}
 		}
 	}
@@ -343,42 +348,42 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 	if a.Chain.OPOrigin != nil {
 		checkOriginAge, e = a.verifyOnlineOPOrigin(ctx, b, time.Now)
 		if e != nil {
-			return ref, nil, nil, e
+			return ref, nil, domain.FactBlock{}, e
 		}
 	}
 	pools, e := a.readPoolsAt(ctx, b, ref)
 	if e != nil {
-		return ref, nil, nil, e
+		return ref, nil, domain.FactBlock{}, e
 	}
 	if completeBlock {
-		if e = verifyTridentReserveEvents(ctx, ref, completedReceipts, a.Chain.Pools, pools); e != nil {
-			return ref, nil, nil, e
+		if e = verifyTridentReserveEvents(facts.Liquidity, pools); e != nil {
+			return ref, nil, domain.FactBlock{}, e
 		}
 	}
 	// The anchor must still be canonical after all state calls; unsupported EIP-1898 is a hard failure.
 	check, e := a.recheckBlock(ctx, b)
 	if e != nil {
-		return ref, nil, nil, e
+		return ref, nil, domain.FactBlock{}, e
 	}
 	if !sameReceiptAnchor(b, check) {
-		return ref, nil, nil, errors.New("ANCHOR_REORGED")
+		return ref, nil, domain.FactBlock{}, errors.New("ANCHOR_REORGED")
 	}
 	if checkOriginAge != nil {
 		if e = checkOriginAge(); e != nil {
-			return ref, nil, nil, e
+			return ref, nil, domain.FactBlock{}, e
 		}
 	}
 	if checkFreshness {
 		if e = bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); e != nil {
-			return ref, nil, nil, e
+			return ref, nil, domain.FactBlock{}, e
 		}
 	}
 	if completeBlock && a.OnComplete != nil {
 		if ctx.Err() != nil {
-			return ref, nil, nil, ctx.Err()
+			return ref, nil, domain.FactBlock{}, ctx.Err()
 		}
 		if e = a.OnComplete(ctx, b, completedReceipts); e != nil {
-			return ref, nil, nil, e
+			return ref, nil, domain.FactBlock{}, e
 		}
 	}
 	return ref, pools, facts, nil

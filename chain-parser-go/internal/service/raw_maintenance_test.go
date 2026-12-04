@@ -244,7 +244,7 @@ func TestRawMaintenanceStagedRepairUsesAtomicOwnerRecordAndReopensUnknown(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := s.rawSources[key].archive.Put(ingest.Owner{Chain: key, Height: block.Number, Hash: block.Hash, ProviderID: "derived-state-from-recorded-rpc"}, mustRawJSON(t, stagedState{block, pools, swaps}))
+	ref, err := s.rawSources[key].archive.Put(ingest.Owner{Chain: key, Height: block.Number, Hash: block.Hash, ProviderID: "derived-state-from-recorded-rpc"}, mustRawJSON(t, stagedState{Block: block, Pools: pools, Swaps: swaps}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func stagedMaintenanceFailure(t *testing.T, s *Service, m *RawMaintenance, key s
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := s.rawSources[key].archive.Put(ingest.Owner{Chain: key, Height: block.Number, Hash: block.Hash, ProviderID: "derived-state-from-recorded-rpc"}, mustRawJSON(t, stagedState{block, pools, swaps}))
+	ref, err := s.rawSources[key].archive.Put(ingest.Owner{Chain: key, Height: block.Number, Hash: block.Hash, ProviderID: "derived-state-from-recorded-rpc"}, mustRawJSON(t, stagedState{Block: block, Pools: pools, Swaps: swaps}))
 	if err != nil {
 		t.Fatal(err)
 	}

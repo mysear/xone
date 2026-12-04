@@ -763,7 +763,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return nil
 	}
 	for h := current.Reference.Block.Number + 1; h <= head.Number; h++ {
-		block, pools, swaps, e := readCompleteWithLease(ctx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
+		block, pools, facts, e := readCompleteWithLease(ctx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
 		if e != nil {
 			return recoverRead(e)
 		}
@@ -787,7 +787,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return recoverRead(e)
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-			NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)}
+			NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
 		gate := s.runtimeScopeGate(ctx, selection, next)
 		var applyError error
 		if w := s.session(ch.Key); w != nil {

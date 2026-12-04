@@ -319,8 +319,8 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 func (s *Service) readReorgReplacement(ctx context.Context, key string, reader forkReader, settlement settlementForkReader, settlementDecoder string, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, []domain.FactBlock, error) {
 	writer := s.session(key)
 	if settlement == nil {
-		block, pools, swaps, err := readCompleteWithLease(ctx, reader, writer, fmt.Sprintf("0x%x", first))
-		return block, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, err
+		block, pools, facts, err := readCompleteWithLease(ctx, reader, writer, fmt.Sprintf("0x%x", first))
+		return block, pools, []domain.FactBlock{facts}, err
 	}
 	if writer != nil {
 		if err := writer.heartbeat(ctx); err != nil {

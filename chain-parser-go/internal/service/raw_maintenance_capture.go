@@ -75,27 +75,32 @@ func (m *RawMaintenance) protectStagedReader(chain config.Chain, base domain.Sna
 	return maintenanceReader{m, chain, base, reader}
 }
 func (r maintenanceReader) ReadComplete(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
+	block, pools, facts, err := r.ReadCompleteFacts(ctx, tag)
+	return block, pools, facts.Swaps, err
+}
+
+func (r maintenanceReader) ReadCompleteFacts(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	key := r.chain.Key
 	if r.m.chains[key] == nil {
-		return domain.BlockRef{}, nil, nil, errors.New("RAW_CHAIN")
+		return domain.BlockRef{}, nil, domain.FactBlock{}, errors.New("RAW_CHAIN")
 	}
 	ctx, group, finish, e := r.m.beginResponsibleCapture(ctx, key, "fact")
 	if e != nil {
-		return domain.BlockRef{}, nil, nil, e
+		return domain.BlockRef{}, nil, domain.FactBlock{}, e
 	}
 	// Completion seals and unregisters this read; it never releases its inputs.
 	defer finish()
-	block, pools, swaps, e := r.reader.ReadComplete(ctx, tag)
+	block, pools, facts, e := readCompleteFacts(ctx, r.reader, tag)
 	if e != nil {
-		return block, pools, swaps, e
+		return block, pools, facts, e
 	}
-	raw, e := json.Marshal(stagedState{block, pools, swaps})
+	raw, e := json.Marshal(stagedState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
 	if e != nil || int64(len(raw)) > r.m.cfg.MaxRawBytes {
-		return block, nil, nil, ingest.ErrBudget
+		return block, nil, domain.FactBlock{}, ingest.ErrBudget
 	}
 	ref, e := r.m.putEvidencePinned(ctx, key, ingest.Owner{Chain: key, Height: block.Number, Hash: block.Hash, ProviderID: stagedProvider(r.chain, pools)}, raw, "staged-"+group.ID)
 	if e != nil {
-		return block, nil, nil, e
+		return block, nil, domain.FactBlock{}, e
 	}
 	group.mu.Lock()
 	pins := append([]RawPin(nil), group.Pins...)
@@ -104,16 +109,16 @@ func (r maintenanceReader) ReadComplete(ctx context.Context, tag string) (domain
 	acq := stagedAcquisition{Kind: "staged-acquisition-v1", Group: group.ID, Raw: ref, Base: r.base, Pins: pins}
 	encoded, e := json.Marshal(acq)
 	if e != nil {
-		return block, nil, nil, e
+		return block, nil, domain.FactBlock{}, e
 	}
 	acq.Proof, e = r.m.putEvidencePinned(ctx, key, ingest.Owner{Chain: key, Height: block.Number, Hash: rawDigest(encoded), ProviderID: "staged-acquisition-v1"}, encoded, "acquisition-"+group.ID)
 	if e != nil {
-		return block, nil, nil, e
+		return block, nil, domain.FactBlock{}, e
 	}
 	r.m.mu.Lock()
 	r.m.chains[key].acquisitions = append(r.m.chains[key].acquisitions, acq)
 	r.m.mu.Unlock()
-	return block, pools, swaps, nil
+	return block, pools, facts, nil
 }
 func acquisitionPins(a stagedAcquisition) []RawPin {
 	out := append([]RawPin(nil), a.Pins...)
@@ -196,7 +201,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 			chain.SlipstreamJournal = factDecoder == domain.NativeSlipstreamSwapDecoder
 			chain.SushiV2Journal = factDecoder == domain.NativeArbitrumSushiSwapDecoder
 		}
-		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{{Block: staged.Block, Swaps: staged.Swaps}}, nil))
+		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{staged.facts()}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)
 		if expected != actual {
 			return nil, errors.New("RAW_CAPTURE_UNIT_FACTS_CONFLICT")

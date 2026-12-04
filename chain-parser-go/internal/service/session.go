@@ -221,24 +221,24 @@ func (w *writerSession) close() {
 // configured commit reserve so a failed read can publish ONLINE_SCOPE_REVOKED
 // while the last admitted bank is still authoritative. A long batch renews
 // between reads; no goroutine may race updates to the writer lease.
-func readCompleteWithLease(ctx context.Context, reader stateBlockReader, w *writerSession, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
+func readCompleteWithLease(ctx context.Context, reader stateBlockReader, w *writerSession, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	if w == nil {
-		return reader.ReadComplete(ctx, tag)
+		return readCompleteFacts(ctx, reader, tag)
 	}
 	if e := w.heartbeat(ctx); e != nil {
-		return domain.BlockRef{}, nil, nil, e
+		return domain.BlockRef{}, nil, domain.FactBlock{}, e
 	}
 	deadline := w.renewed.Add(time.Duration(w.cfg.Config.Control.LeaseTTLMS-w.cfg.Config.Control.MinCommitMS) * time.Millisecond)
 	source, cancel := context.WithDeadline(ctx, deadline)
-	block, pools, swaps, e := reader.ReadComplete(source, tag)
+	block, pools, facts, e := readCompleteFacts(source, reader, tag)
 	cancel()
 	if e != nil {
-		return domain.BlockRef{}, nil, nil, e
+		return domain.BlockRef{}, nil, domain.FactBlock{}, e
 	}
 	if e = w.heartbeat(ctx); e != nil {
-		return domain.BlockRef{}, nil, nil, e
+		return domain.BlockRef{}, nil, domain.FactBlock{}, e
 	}
-	return block, pools, swaps, nil
+	return block, pools, facts, nil
 }
 
 // A failed complete read may have exhausted its source window. The fork

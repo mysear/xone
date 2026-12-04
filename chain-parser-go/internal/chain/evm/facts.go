@@ -54,7 +54,7 @@ func pancakeV3FactPool(p config.PoolConfig) bool {
 }
 
 func swapDecoderVersion(chain config.Chain) string {
-	return withTridentDecoder(chain, baseSwapDecoderVersion(chain), domain.TridentShareDecoderSuffix)
+	return withTridentDecoder(chain, baseSwapDecoderVersion(chain), domain.TridentLiquidityDecoderSuffix)
 }
 
 func withTridentDecoder(chain config.Chain, version, suffix string) string {
@@ -122,7 +122,7 @@ func HistorySwapDecoderVersion(chain config.Chain) string {
 			}
 		}
 	}
-	return withTridentDecoder(chain, baseSwapDecoderVersion(chain), domain.TridentLiquidityDecoderSuffix)
+	return swapDecoderVersion(chain)
 }
 
 func AvalancheSettlementSwapDecoder(chain config.Chain) string {
@@ -275,7 +275,15 @@ func baseSwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 
 func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
 	version := SwapJournalDecoder(chain, pools)
-	base, _ := domain.SplitTridentSwapDecoder(version)
+	base, trident := domain.SplitTridentSwapDecoder(version)
+	if trident {
+		for _, block := range blocks {
+			if len(block.Liquidity) != 0 {
+				version = base + domain.TridentLiquidityDecoderSuffix
+				break
+			}
+		}
+	}
 	switch base {
 	case "":
 		return nil

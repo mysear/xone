@@ -66,11 +66,7 @@ func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, rec
 	return facts, ctx.Err()
 }
 
-func verifyTridentReserveEvents(ctx context.Context, block domain.BlockRef, receipts []Receipt, configPools []config.PoolConfig, pools []domain.Pool) error {
-	facts, err := DecodeTridentLiquidityFacts(ctx, block, receipts, configPools)
-	if err != nil {
-		return err
-	}
+func verifyTridentReserveEvents(facts []domain.LiquidityFact, pools []domain.Pool) error {
 	last := make(map[string]domain.LiquidityFact)
 	for _, fact := range facts {
 		if fact.Kind == "SYNC" {

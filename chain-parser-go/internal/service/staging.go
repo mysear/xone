@@ -17,10 +17,26 @@ import (
 type stateBlockReader interface {
 	ReadComplete(context.Context, string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error)
 }
+
+func readCompleteFacts(ctx context.Context, reader stateBlockReader, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
+	if full, ok := reader.(interface {
+		ReadCompleteFacts(context.Context, string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error)
+	}); ok {
+		return full.ReadCompleteFacts(ctx, tag)
+	}
+	block, pools, swaps, err := reader.ReadComplete(ctx, tag)
+	return block, pools, domain.FactBlock{Block: block, Swaps: swaps}, err
+}
+
 type stagedState struct {
-	Block domain.BlockRef   `json:"block"`
-	Pools []domain.Pool     `json:"pools"`
-	Swaps []domain.SwapFact `json:"swaps"`
+	Block     domain.BlockRef        `json:"block"`
+	Pools     []domain.Pool          `json:"pools"`
+	Swaps     []domain.SwapFact      `json:"swaps"`
+	Liquidity []domain.LiquidityFact `json:"liquidity,omitempty"`
+}
+
+func (s stagedState) facts() domain.FactBlock {
+	return domain.FactBlock{Block: s.Block, Swaps: s.Swaps, Liquidity: s.Liquidity}
 }
 
 const rawStagedProvider = "derived-state-from-recorded-rpc"
@@ -30,7 +46,8 @@ const rawStagedSwapDecoderVersion = "staged-state/public-adapter-v2"
 var errObservedHeadChanged = errors.New("INGEST_OBSERVED_HEAD_CHANGED")
 
 func stagedProvider(chain config.Chain, pools []domain.Pool) string {
-	switch evm.SwapJournalDecoder(chain, pools) {
+	version, _ := domain.SplitTridentSwapDecoder(evm.SwapJournalDecoder(chain, pools))
+	switch version {
 	case domain.NativeBNBV2SwapDecoder, domain.NativeBNBPancakeSwapDecoder, domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
 		return rawStagedSwapProvider
 	default:
@@ -91,11 +108,11 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits,
 			CommitPrefixOnStageFailure: bounded || !stageDeadline.IsZero(), StageDeadline: stageDeadline,
 			Fetch: func(source context.Context, height uint64, limit int64) (ingest.Fetched, error) {
-				block, pools, swaps, e := windowReader.ReadComplete(source, fmt.Sprintf("0x%x", height))
+				block, pools, facts, e := readCompleteFacts(source, windowReader, fmt.Sprintf("0x%x", height))
 				if e != nil {
 					return ingest.Fetched{}, e
 				}
-				raw, e := json.Marshal(stagedState{block, pools, swaps})
+				raw, e := json.Marshal(stagedState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
 				if e != nil {
 					return ingest.Fetched{}, errors.New("STAGING_ENCODING")
 				}
@@ -142,7 +159,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 					return e
 				}
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{{Block: data.Block, Swaps: data.Swaps}}, nil)}
+					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{data.facts()}, nil)}
 				if s.rawMaintenance != nil {
 					if e := s.rawMaintenance.PublishStaged(ctx, unit, selection); e != nil {
 						return e

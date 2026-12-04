@@ -27,10 +27,11 @@ type RawReplayRequest struct {
 	PendingAttemptID   string                 `json:"pending_attempt_id,omitempty"`
 }
 type rawReplayOutput struct {
-	Snapshot domain.Snapshot
-	Swaps    []domain.SwapFact
-	Pins     []RawPin      `json:",omitempty"`
-	Groups   []rawPinGroup `json:",omitempty"`
+	Snapshot  domain.Snapshot
+	Swaps     []domain.SwapFact
+	Pins      []RawPin               `json:",omitempty"`
+	Groups    []rawPinGroup          `json:",omitempty"`
+	Liquidity []domain.LiquidityFact `json:"liquidity,omitempty"`
 }
 
 func replayVersions(pools []domain.Pool) string {
@@ -240,7 +241,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		c = context.WithValue(c, rawCaptureKey{}, capture)
 		// All block receipts and all admitted state are read through the normal public
 		// Adapter, never decoded from an isolated old HTTP response or caller payload.
-		block, pools, swaps, e := source.ReadComplete(c, fmt.Sprintf("0x%x", s.Raw.Owner.Height))
+		block, pools, facts, e := source.ReadCompleteFacts(c, fmt.Sprintf("0x%x", s.Raw.Owner.Height))
 		if e != nil {
 			return nil, e
 		}
@@ -289,7 +290,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		if provenance != nil && s.Namespace == ingest.NamespaceOnline {
 			groups = append(groups, acquisitionGroup(*provenance))
 		}
-		output, e := json.Marshal(rawReplayOutput{Snapshot: next, Swaps: swaps, Groups: groups})
+		output, e := json.Marshal(rawReplayOutput{Snapshot: next, Swaps: facts.Swaps, Liquidity: facts.Liquidity, Groups: groups})
 		if e != nil || int64(len(output)) > max {
 			return nil, ingest.ErrBudget
 		}
@@ -336,7 +337,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 			return ingest.CommitReceipt{}, e
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: result.Snapshot,
-			NormalizedFacts: evm.SwapJournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps}}, nil)}
+			NormalizedFacts: evm.SwapJournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity}}, nil)}
 		kind := "BLOCK_COMMIT"
 		commitID, e := unit.CanonicalHash()
 		if i.Spec.Namespace == ingest.NamespaceHistory {
