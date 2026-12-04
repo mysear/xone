@@ -53,6 +53,7 @@ fn geometric_mean(xp: &[BigUint]) -> Result<BigUint> {
     };
     let mut d = x0.clone();
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let old = d.clone();
         d = wd(&add(&d, &div(&mul(x0, x1)?, &d)?)?, &u(2));
         let diff = distance(&d, &old);
@@ -83,6 +84,7 @@ pub fn newton_d(amp: &BigUint, gamma: &BigUint, xp: &[BigUint]) -> Result<BigUin
     let s = add(&x[0], &x[1])?;
     let g = add(gamma, &wad())?;
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let old = d.clone();
         if d.is_zero() {
             return Err(err("CURVE_CRYPTO_ZERO_D"));
@@ -166,6 +168,7 @@ pub fn newton_y(
     let limit = std::cmp::max(std::cmp::max(x / pow(14), d / pow(14)), u(100));
     let g = add(gamma, &wad())?;
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let old = y.clone();
         let k = wd(&mul(&mul(&ki, &y)?, &u(2))?, d);
         let s = add(x, &y)?;

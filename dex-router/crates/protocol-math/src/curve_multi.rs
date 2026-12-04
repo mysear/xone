@@ -92,29 +92,49 @@ pub(crate) fn solve_exact_out<T>(
     trial: impl Fn(&BigUint) -> Result<T>,
     amount_out: impl Fn(&T) -> &BigUint,
 ) -> Result<T> {
+    ensure(output)?;
     let mut low = BigUint::one();
     let mut high = BigUint::one();
-    // Dust is below the target. Other errors bound the search from above.
-    let below = |input: &BigUint| match trial(input) {
-        Ok(quote) => amount_out(&quote) < output,
-        Err(error) => error.0 == "CURVE_INPUT_DUST",
+    let maximum = (BigUint::one() << 256usize) - 1u8;
+    // Dust is below the target. Arithmetic failures can bound the search
+    // from above, but an exhausted request must stop immediately.
+    let below = |input: &BigUint| -> Result<bool> {
+        crate::work_budget::check_math_deadline()?;
+        match trial(input) {
+            Ok(quote) => Ok(amount_out(&quote) < output),
+            Err(error)
+                if matches!(error.0.as_str(), "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED") =>
+            {
+                Err(error)
+            }
+            Err(error) => Ok(error.0 == "CURVE_INPUT_DUST"),
+        }
     };
-    while below(&high) {
-        if high.bits() > 256 {
+    while below(&high)? {
+        if high == maximum {
             return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
         }
         low = &high + 1u8;
-        high <<= 1usize;
+        high = (high << 1usize).min(maximum.clone());
     }
     while low < high {
         let mid = (&low + &high) >> 1usize;
-        if below(&mid) {
+        if below(&mid)? {
             low = mid + 1u8;
         } else {
             high = mid;
         }
     }
-    let quote = trial(&low).map_err(|_| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
+    crate::work_budget::check_math_deadline()?;
+    let quote = match trial(&low) {
+        Ok(quote) => quote,
+        Err(error)
+            if matches!(error.0.as_str(), "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED") =>
+        {
+            return Err(error);
+        }
+        Err(_) => return Err(err("CURVE_EXACT_OUT_UNREACHABLE")),
+    };
     if amount_out(&quote) != output {
         return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
     }
@@ -738,6 +758,7 @@ pub fn invariant(xp: &[BigUint], amp: &BigUint) -> Result<BigUint> {
     let ann = mul(amp, &n)?;
     let mut d = sum.clone();
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let mut dp = d.clone();
         for x in xp {
             dp = div(&mul(&dp, &d)?, &mul(x, &n)?)?;
@@ -783,6 +804,7 @@ pub(crate) fn solve_y(
     let b = add(&sum, &div(&mul(d, &u(100))?, &ann)?)?;
     let mut y = d.clone();
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let old = y.clone();
         y = div(
             &add(&mul(&y, &y)?, &c)?,
@@ -816,6 +838,7 @@ fn solve_y_d(amp: &BigUint, i: usize, xp: &[BigUint], d: &BigUint) -> Result<Big
     let b = add(&sum, &div(&mul(d, &u(100))?, &ann)?)?;
     let mut y = d.clone();
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let previous = y.clone();
         y = div(
             &add(&mul(&y, &y)?, &c)?,

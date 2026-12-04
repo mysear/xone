@@ -147,6 +147,7 @@ fn get_d(xp: &[BigUint; 2], amp: &BigUint) -> Result<BigUint> {
     let ann = mul(amp, &two)?;
     let mut d = sum.clone();
     for _ in 0..MAX_ITERATIONS {
+        crate::work_budget::check_math_deadline()?;
         // Pinned Plain2Basic: D * D / xp[0] * D / xp[1] / 4.
         // Dividing by (xp[i] * 2) in a loop gives different floor rounding.
         let d_p = div(
@@ -179,6 +180,7 @@ fn get_y(x: &BigUint, xp: &[BigUint; 2], amp: &BigUint) -> Result<BigUint> {
     let b = add(x, &div(&mul(&d, &precision)?, &ann)?)?;
     let mut y = d.clone();
     for _ in 0..MAX_ITERATIONS {
+        crate::work_budget::check_math_deadline()?;
         let previous = y;
         let numerator = add(&mul(&previous, &previous)?, &c)?;
         let denominator = sub(&add(&mul(&two, &previous)?, &b)?, &d)?;

@@ -324,6 +324,7 @@ pub fn invariant(xp: &[BigUint], amp: &BigUint) -> Result<BigUint> {
     let ann = mul(amp, &n)?;
     let mut d = sum.clone();
     for _ in 0..255 {
+        crate::work_budget::check_math_deadline()?;
         let mut dp = d.clone();
         for x in xp {
             dp = div(&mul(&dp, &d)?, x)?;

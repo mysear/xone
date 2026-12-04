@@ -62,10 +62,15 @@ pub fn with_traversal_budget<T>(
     })
 }
 
-pub(crate) fn charge_traversal() -> Result<()> {
+pub(crate) fn check_math_deadline() -> Result<()> {
     if DEADLINE.with(|deadline| deadline.get().is_some_and(|until| Instant::now() >= until)) {
         return Err(err("BUDGET_EXHAUSTED"));
     }
+    Ok(())
+}
+
+pub(crate) fn charge_traversal() -> Result<()> {
+    check_math_deadline()?;
     ACTIVE.with(|active| {
         let Some(mut usage) = active.get() else {
             return Ok(());
