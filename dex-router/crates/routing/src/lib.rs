@@ -36,6 +36,17 @@ fn can_pair_orca(first: &Edge, second: &Edge) -> bool {
         && xone_domain::orca::supports_swap_profile(&second.protocol)
 }
 
+fn can_quote_orca_pair(pools: &BTreeMap<String, Pool>, first: &Edge, second: &Edge) -> bool {
+    can_pair_orca(first, second)
+        && pools.get(&first.pool_id).zip(pools.get(&second.pool_id)).is_some_and(|(one, two)| {
+            xone_protocol_math::orca_two_hop::validate_pair(
+                (one, first.zero_for_one),
+                (two, second.zero_for_one),
+            )
+            .is_ok()
+        })
+}
+
 pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
     let mut after_pair = false;
     for (index, edge) in edges.iter().enumerate() {
@@ -401,7 +412,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V21";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V22";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -1508,7 +1519,7 @@ fn search_candidates_inner(
                     graph.edges_between(token, buy).any(|second| {
                         !blocked.contains_key(&second.pool_id)
                             && edges.iter().all(|edge| edge.pool_id != second.pool_id)
-                            && can_pair_orca(first, second)
+                            && can_quote_orca_pair(&base, first, second)
                     })
                 }))
     };
@@ -1651,16 +1662,9 @@ fn search_candidates_inner(
             next_tokens.push(e.to.clone());
             let paired = next.len().checked_sub(2).and_then(|first| {
                 let used = first > 0 && next[first - 1].orca_two_hop;
-                if used || !can_pair_orca(&next[first], &next[first + 1]) {
+                if used || !can_quote_orca_pair(&base, &next[first], &next[first + 1]) {
                     return None;
                 }
-                let first_edge = &next[first];
-                let first_pool = base.get(&first_edge.pool_id)?;
-                xone_protocol_math::orca_two_hop::validate_pair(
-                    (first_pool, first_edge.zero_for_one),
-                    (pool, e.zero_for_one),
-                )
-                .ok()?;
                 let mut paired = next.clone();
                 paired[first].orca_two_hop = true;
                 Some(paired)

@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V34";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V35";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1104,13 +1104,8 @@ fn search_candidates_inner(
             if tokens.contains(from) || edges.iter().any(|e| e.pool_id == edge.pool_id) {
                 continue;
             }
-            let can_pair = can_pair && edges.first().zip(next_pool).is_some_and(|(next, second)| {
-                    xone_protocol_math::orca_two_hop::validate_pair(
-                        (pool, edge.zero_for_one),
-                        (second, next.zero_for_one),
-                    )
-                    .is_ok()
-            });
+            let can_pair = can_pair
+                && edges.first().is_some_and(|next| crate::can_quote_orca_pair(&state, edge, next));
             if requires_native_pair && !can_pair {
                 continue;
             }
@@ -1332,7 +1327,7 @@ fn search_candidates_inner(
                                 || graph.edges_between(sell, from).any(|previous| {
                                     !excluded.contains_key(&previous.pool_id)
                                         && next_edges.iter().all(|edge| edge.pool_id != previous.pool_id)
-                                        && crate::can_pair_orca(previous, first)
+                                        && crate::can_quote_orca_pair(&state, previous, first)
                                 }))
                     })
                 {
