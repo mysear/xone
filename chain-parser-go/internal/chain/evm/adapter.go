@@ -388,6 +388,9 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		if e = verifyV3PriceEvents(ctx, completedReceipts, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
+		if e = verifyLFJActiveBin(ctx, completedReceipts, pools); e != nil {
+			return ref, nil, domain.FactBlock{}, e
+		}
 		liquidity := facts.Liquidity
 		if !completeBlock {
 			liquidity, e = DecodeTridentLiquidityFacts(ctx, ref, completedReceipts, a.Chain.Pools)

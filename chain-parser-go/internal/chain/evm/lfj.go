@@ -16,6 +16,50 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+// LFJ V2.1 emits a Swap per processed bin and stores the final bin as active.
+func verifyLFJActiveBin(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
+	expected := make(map[string]uint64)
+	for _, pool := range pools {
+		if pool.Protocol == domain.LfjProtocol && pool.Lfj != nil {
+			expected[pool.PoolID] = domain.LfjField(pool.Lfj.Parameters, 232, 24)
+		}
+	}
+	if len(expected) == 0 {
+		return nil
+	}
+	last := make(map[string]uint64)
+	for _, receipt := range receipts {
+		for _, log := range receipt.Logs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			poolID := strings.ToLower(log.Address)
+			if _, ok := expected[poolID]; !ok || len(log.Topics) == 0 ||
+				!strings.EqualFold(log.Topics[0], lfjV21SwapTopic) {
+				continue
+			}
+			if len(log.Topics) != 3 || !singletonHex(log.Data, 192) {
+				return errors.New("LFJ_SWAP_BIN_ABI")
+			}
+			word, err := hex.DecodeString(log.Data[2:66])
+			if err != nil {
+				return err
+			}
+			bin, err := wordUint(word, 24)
+			if err != nil {
+				return err
+			}
+			last[poolID] = bin.Uint64()
+		}
+	}
+	for poolID, bin := range last {
+		if expected[poolID] != bin {
+			return errors.New("LFJ_SWAP_ACTIVE_BIN_MISMATCH")
+		}
+	}
+	return nil
+}
+
 func (a *Adapter) readLfj(ctx context.Context, p config.PoolConfig, anchor map[string]any, block domain.BlockRef) (domain.Pool, error) {
 	fail := func(code string) (domain.Pool, error) { return domain.Pool{}, errors.New(code) }
 	v := p.Lfj

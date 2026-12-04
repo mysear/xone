@@ -41,6 +41,8 @@ EVM 在线完整区块对已准入的 V2 池解码 Sync(uint112,uint112)，将�
 
 Aerodrome 和 Velodrome 的稳定池、波动池也执行块末储备对账，按各自的 Sync(uint256,uint256) 事件保留完整的 256 位储备。
 
+Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一条日志的价格档与块末参数中的活跃价格档对账。
+
 EVM 在线完整区块将 V3、Pancake V3 及 Slipstream 池最后一次 Swap 的平方根价格和 tick 与块末状态对账。活跃流动性仍取块末状态，因为 Swap 之后的 Mint 或 Burn 也能改变该值。
 
 已有原生回执证明的 EVM 启动基线也执行 V2、V3 和 Trident 的事件对账。V3 对账同时识别 Initialize，因此池初始化但尚无 Swap 时也可复核价格和 tick。
