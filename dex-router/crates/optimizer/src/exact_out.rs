@@ -539,7 +539,7 @@ impl Solver<'_, '_, '_> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let parts = self.limits.parts;
         let midpoint = parts / 2;
-        for (left, right) in shared_pool_pairs(self.paths.iter().map(|path| path.edges.as_slice())) {
+        for (left, right) in shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice())) {
             if evaluation_end.saturating_sub(self.evaluations) < 2 {
                 break;
             }

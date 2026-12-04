@@ -25,12 +25,56 @@ pub(super) fn compare_exact_in_gross(left: &Allocation, right: &Allocation) -> s
         .then_with(|| right.routes.len().cmp(&left.routes.len()))
 }
 
-pub(super) fn shared_pool_pairs<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> Vec<(usize, usize)> {
-    let paths = paths.take(16).collect::<Vec<_>>();
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SharedState<'a> {
+    Pool(&'a str),
+    CurveBase(&'a str),
+    BentoCurrency(&'a str, &'a str),
+    Vault(&'a str),
+    InfinityCurrency(&'a str, &'a str),
+}
+
+pub(super) fn shared_pool_pairs<'a>(
+    pools: &'a [Pool],
+    paths: impl Iterator<Item = &'a [Edge]>,
+) -> Vec<(usize, usize)> {
+    let by_id = pools
+        .iter()
+        .map(|pool| (pool.pool_id.as_str(), pool))
+        .collect::<BTreeMap<_, _>>();
+    let paths = paths.take(16).map(|edges| {
+        let mut resources = BTreeMap::new();
+        for edge in edges {
+            resources.insert(SharedState::Pool(&edge.pool_id), true);
+            let Some(&pool) = by_id.get(edge.pool_id.as_str()) else {
+                continue;
+            };
+            if let Some(state) = &pool.multi_asset {
+                if let Some(meta) = &state.curve_meta {
+                    *resources.entry(SharedState::CurveBase(&meta.base_pool)).or_insert(false)
+                        |= xone_routing::exact_out::curve_meta_underlying_edge(edge);
+                }
+                if state.managed_v2.is_some() {
+                    resources.insert(SharedState::Vault(&state.vault), true);
+                }
+            }
+            for token in [&pool.token0, &pool.token1] {
+                if let Some(state) = &pool.trident_constant_product {
+                    resources.insert(SharedState::BentoCurrency(&state.bento_box.address, token), true);
+                }
+                if let Some(state) = &pool.infinity_bin {
+                    resources.insert(SharedState::InfinityCurrency(&state.manager, token), true);
+                }
+            }
+        }
+        resources
+    }).collect::<Vec<_>>();
     let mut pairs = Vec::new();
     for (left, edges) in paths.iter().enumerate() {
         for (right, other) in paths.iter().enumerate().skip(left + 1) {
-            if edges.iter().any(|a| other.iter().any(|b| a.pool_id == b.pool_id)) {
+            if edges.iter().any(|(resource, writes)| {
+                other.get(resource).is_some_and(|other_writes| *writes || *other_writes)
+            }) {
                 pairs.push((left, right));
             }
         }
@@ -810,7 +854,7 @@ impl Solver<'_, '_, '_> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let parts = self.limits.parts;
         let midpoint = parts / 2;
-        for (left, right) in shared_pool_pairs(self.paths.iter().map(|path| path.edges.as_slice())) {
+        for (left, right) in shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice())) {
             if evaluation_end.saturating_sub(self.evaluations) < 2 {
                 break;
             }
