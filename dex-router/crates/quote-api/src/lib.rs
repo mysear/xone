@@ -838,6 +838,14 @@ impl Api {
                     &policy,
                 )?;
                 let evidence_cutoff = state_policy::optional_evidence_cutoff(deadline);
+                let route_settlements = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
+                    exact_in_settlements(
+                        &worker_view.pools,
+                        &plan.allocation,
+                        Some(funds),
+                        || state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff),
+                    )
+                })?;
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -935,14 +943,6 @@ impl Api {
                             candidates.candidates.len(),
                         )
                     });
-                let route_settlements = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                    exact_in_settlements(
-                        &worker_view.pools,
-                        &plan.allocation,
-                        Some(funds),
-                        &can_refine_shared,
-                    )
-                })?;
                 let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
@@ -1023,6 +1023,8 @@ impl Api {
         response["quality"]["candidateSearch"] = candidate_search;
         if let Some(settlements) = route_settlements {
             response["routeSettlements"] = settlements;
+        } else if plan.allocation.routes.iter().any(exact_in_needs_trace) {
+            response["quality"]["routeSettlementStatus"] = "EVIDENCE_BUDGET_EXHAUSTED".into();
         }
         response["quality"]["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         response["searchPolicyHash"] = json!(search_policy_hash);
@@ -1825,21 +1827,22 @@ async fn quote(
         }
     }
 }
+fn exact_in_needs_trace(route: &xone_optimizer::AllocatedRoute) -> bool {
+    route.path.edges.len() > 1
+        || route
+            .path
+            .edges
+            .iter()
+            .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+}
+
 fn exact_in_settlements(
     pools: &[Pool],
     allocation: &xone_optimizer::Allocation,
     funds: Option<xone_routing::Funds<'_>>,
     can_continue: impl Fn() -> bool,
 ) -> Result<Option<Value>> {
-    let needs_trace = |route: &xone_optimizer::AllocatedRoute| {
-        route.path.edges.len() > 1
-            || route
-                .path
-                .edges
-                .iter()
-                .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
-    };
-    if !allocation.routes.iter().any(needs_trace) || !can_continue() {
+    if !allocation.routes.iter().any(exact_in_needs_trace) || !can_continue() {
         return Ok(None);
     }
     let mut state = pools
@@ -1851,7 +1854,7 @@ fn exact_in_settlements(
         if !can_continue() {
             return Ok(None);
         }
-        if needs_trace(route) {
+        if exact_in_needs_trace(route) {
             let (trace, next) = xone_routing::evaluate_path_owned_with_trace(
                 state,
                 &route.path.edges,

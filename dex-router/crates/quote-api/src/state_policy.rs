@@ -136,6 +136,7 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
     quality["candidateSearch"]["refinementDeadlineHit"] != true
         && quality["allocationSearch"]["refinementDeadlineHit"] != true
         && quality["optionalEvidenceDeadlineHit"] != true
+        && quality["routeSettlementStatus"] != "EVIDENCE_BUDGET_EXHAUSTED"
         && quality["objectiveBoundUnavailable"] != "AMOUNT_MISMATCH"
         && quality["graphObjectiveBoundUnavailable"] != "AMOUNT_MISMATCH"
         && quality["costRanking"]["simulationDeadlineHit"] != true
