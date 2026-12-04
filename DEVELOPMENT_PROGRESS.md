@@ -59,6 +59,8 @@ EVM 历史补扫在已准入的 V2、Aerodrome 和 Velodrome 池范围发布 Min
 
 常规 EVM 完整区块日志也发布这些流动性事件。Go 和 Rust 消费端按池类型、代币、金额单位及储备位宽校验，新事件随现有事实批次提交并受原有重组边界约束。
 
+混合协议区块的 Trident 储备对账只接收 BentoBox 份额单位的 Sync。普通 V2、Aerodrome 与 Velodrome 的 Sync 继续按代币最小单位与各自的储备对账。
+
 EVM 历史补扫和常规在线完整区块日志接入已准入的 Uniswap V3、Pancake V3 与 Slipstream 的仓位 Mint、Burn 事件。+cl-liquidity/1 保留仓位所有者、上下 tick、流动性变化和两侧代币金额。Go 和 Rust 验证池归属、事件角色与取值宽度，历史记录可通过流动性分页读取。
 
 Avalanche 原生结算窗口按执行块分别发布已准入池的流动性事件。Go 与 Rust 继续按结算窗口处理带流动性后缀的日志，重组时由替换分支的事件重建版本标记。

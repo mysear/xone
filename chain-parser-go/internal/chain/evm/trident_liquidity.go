@@ -68,7 +68,7 @@ func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, rec
 func verifyTridentReserveEvents(facts []domain.LiquidityFact, pools []domain.Pool) error {
 	last := make(map[string]domain.LiquidityFact)
 	for _, fact := range facts {
-		if fact.Kind == "SYNC" {
+		if fact.Kind == "SYNC" && fact.AmountUnit == domain.BentoBoxShareAmountUnit {
 			last[fact.PoolID] = fact
 		}
 	}
