@@ -294,6 +294,22 @@ impl AllocationExecution<'_> {
 pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
 pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V20";
 
+/// Number of ordered grid plans, capped at one above the evaluation budget.
+/// The returned count excludes partial probes and off-grid refinements.
+pub fn ordered_grid_plan_count(
+    paths: usize,
+    amount: &Amount,
+    limits: OptimizationLimits,
+) -> (usize, bool) {
+    let count = search::proposal_count(
+        paths,
+        limits.distinct_parts(amount),
+        limits.max_splits,
+        limits.max_evaluations,
+    );
+    (count, count <= limits.max_evaluations)
+}
+
 // Leave traversal work for replaying the grid winner against the full
 // snapshot. The phase charges failed probes but restores the request ceiling.
 fn with_grid_traversal_budget<T>(calculate: impl FnOnce() -> T) -> (T, bool) {

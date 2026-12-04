@@ -149,6 +149,8 @@ impl QuoteBounds {
             "maxSplits",
             "maxEvaluations",
             "eachCandidateAtMostOnce",
+            "gridPlanCountLowerBound",
+            "gridPlanCountExact",
         ] {
             quality["allocationSearch"][key] = self.allocation_scope[key].clone();
         }
@@ -212,6 +214,7 @@ pub(super) fn evaluate<'a>(
         Objective::ExactOut { output, .. } => *output,
     };
     let parts = limits.distinct_parts(amount);
+    let (plan_count, exact_count) = xone_optimizer::ordered_grid_plan_count(paths.len(), amount, limits);
     let retained_pool_state_hash = if paths.len() <= 16
         && paths.iter().flat_map(|path| path.iter()).all(|edge| {
             matches!(edge.protocol.as_str(), "uniswap-v2" | "pancake-v2" | "sushiswap-v2")
@@ -259,6 +262,8 @@ pub(super) fn evaluate<'a>(
             "maxEvaluations": limits.max_evaluations,
             "rounding": "CUMULATIVE_FLOOR_ATOMIC_UNITS",
             "eachCandidateAtMostOnce": true,
+            "gridPlanCountLowerBound": plan_count,
+            "gridPlanCountExact": exact_count,
         }),
         retained_paths: (paths.len() <= 16).then(|| json!(paths)),
         retained_pool_state_hash,
