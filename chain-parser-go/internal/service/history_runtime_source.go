@@ -139,7 +139,12 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		client.HTTP.CloseIdleConnections()
 		return nil, e
 	}
-	source := &historyPublicSource{adapter: evm.Adapter{Client: client, Chain: chain}, recorder: newRawRecorder(key, archive), maxBytes: 4 * maxBytes}
+	source := &historyPublicSource{
+		adapter:   evm.Adapter{Client: client, Chain: chain},
+		datasetID: datasetID,
+		recorder:  newRawRecorder(key, archive),
+		maxBytes:  4 * maxBytes,
+	}
 	source.installNativeHistoryEvidence()
 	client.SetHTTPRecorder(source.recordHTTP)
 	client.SetTransportFailureRecorder(source.recordTransportFailure)
@@ -189,6 +194,7 @@ type historyPublicSource struct {
 	identityReceipt     string
 	mu                  sync.RWMutex
 	adapter             evm.Adapter
+	datasetID           string // published together with the frozen adapter under mu
 	recorder            *rawRecorder
 	maxBytes, remaining int
 	identityPending     bool // a refresh can only be reused once its raw group is committed
@@ -266,15 +272,13 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	h.recorder.mu.Unlock()
 	h.mu.RLock()
 	adapter := h.adapter
+	datasetID := h.datasetID
 	pending := h.identityPending
 	identityReceipt := h.identityReceipt
 	h.mu.RUnlock()
 	var batch domain.FactBatch
-	if claim, ok := ctx.Value(historyClaimContextKey{}).(reducer.HistoryClaim); ok {
-		id, e := evm.HistoryDatasetID(adapter.Chain)
-		if e != nil || id != claim.DatasetID {
-			return batch, nil, reducer.ErrHistoryDataset
-		}
+	if claim, ok := ctx.Value(historyClaimContextKey{}).(reducer.HistoryClaim); ok && datasetID != claim.DatasetID {
+		return batch, nil, reducer.ErrHistoryDataset
 	}
 	// Keep prior identity evidence as a parent when refreshing. A local rate
 	// limit can preserve eligibility from that earlier verified group.
@@ -376,6 +380,7 @@ func historyScopeUpdater(queue *reducer.HistoryQueue, source *historyPublicSourc
 		if source != nil {
 			source.mu.Lock()
 			source.adapter.Chain = frozen
+			source.datasetID = id
 			source.installNativeHistoryEvidence()
 			source.mu.Unlock()
 		}
