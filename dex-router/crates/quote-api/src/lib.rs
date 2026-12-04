@@ -706,6 +706,7 @@ impl Api {
         let policy = self.config.economic_hash.clone();
         let worker_view = view.clone();
         let req = request.clone();
+        let quote_config = self.config.clone();
         let mut cost_model = (solana_costs || evm_costs).then(|| {
             candidate_costs::Model::new(
                 self,
@@ -728,8 +729,22 @@ impl Api {
                     sender: &req.caller,
                     recipient: &req.recipient,
                 };
+                let enabled = |pool: &xone_domain::Pool| {
+                    trident_execution::quote_pool_enabled(&quote_config.config.api, pool, &req)
+                };
+                let filtered_graph = if worker_view.pools.iter().any(|pool| !enabled(pool)) {
+                    let pools: Vec<_> = worker_view
+                        .pools
+                        .iter()
+                        .filter(|pool| enabled(pool))
+                        .cloned()
+                        .collect();
+                    Some(xone_routing::Graph::build(&pools)?)
+                } else {
+                    None
+                };
                 let candidates = xone_routing::search_with_refinement_cutoff(
-                    &worker_view.graph,
+                    filtered_graph.as_ref().unwrap_or(&worker_view.graph),
                     &worker_view.pools,
                     (&req.sell_token, &req.buy_token),
                     &req.sell_amount,
@@ -982,7 +997,18 @@ impl Api {
                 .iter()
                 .flat_map(|r| r.path.edges.iter().map(|e| e.pool_id.as_str())),
         )?;
-        let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"quoteId":quote_id,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":view.pools.iter().filter(|p|!view.graph.excluded_pools.contains_key(&p.pool_id)).map(|p|p.pool_id.clone()).collect::<Vec<_>>(),"excludedPools":view.graph.excluded_pools,"source":view.source,"historyIndependent":true,"historyGaps":view.history_gaps,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
+        let mut excluded_pools = view.graph.excluded_pools.clone();
+        for pool in &view.pools {
+            if !trident_execution::quote_pool_enabled(&self.config.config.api, pool, &request) {
+                excluded_pools.entry(pool.pool_id.clone())
+                    .or_insert_with(|| "TRIDENT_EXECUTION_UNAVAILABLE".into());
+            }
+        }
+        let candidate_scope: Vec<_> = view.pools.iter()
+            .filter(|pool| !excluded_pools.contains_key(&pool.pool_id))
+            .map(|pool| &pool.pool_id)
+            .collect();
+        let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"quoteId":quote_id,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":candidate_scope,"excludedPools":excluded_pools,"source":view.source,"historyIndependent":true,"historyGaps":view.history_gaps,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
         response["quality"]["candidateSearch"] = candidate_search;
         response["quality"]["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         response["searchPolicyHash"] = json!(search_policy_hash);
@@ -2691,6 +2717,8 @@ async fn quote_options(
                 let v4_template = available && v4_execution::configured(&api, pool);
                 let curve_ng_template =
                     available && curve_ng_execution::executor(&api, pool).is_some();
+                let trident_template = available
+                    && trident_execution::executor(&api.config.config.api, pool).is_some();
                 pools.push(json!({
                     "protocolViewId":protocol_view.view_id,
                     "capabilities":capability,
@@ -2704,7 +2732,7 @@ async fn quote_options(
                     "directions": directions,
                     "available": available,
                     "unavailableReason": reason,
-                    "transactionBuildEndpoint":(v4_template || curve_ng_template).then_some("/v1/quotes/{id}/build"),
+                    "transactionBuildEndpoint":(v4_template || curve_ng_template || trident_template).then_some("/v1/quotes/{id}/build"),
                     "execution": {"evmIndependentLocalSimulation":evm_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
                 }));
             }

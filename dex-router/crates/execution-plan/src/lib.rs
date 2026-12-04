@@ -132,6 +132,11 @@ pub fn build(
         }
         if signed_deltas
             || matches!(route.path.edges.as_slice(), [edge] if edge.protocol == curve_ng::PROFILE)
+            || route
+                .path
+                .edges
+                .first()
+                .is_some_and(|edge| edge.protocol == xone_domain::trident::PROFILE)
         {
             // A zero minimum produced by rounding is invalid for this executor.
             minimum = minimum.max(Amount::checked(1u8.into())?);

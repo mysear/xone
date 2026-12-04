@@ -109,6 +109,18 @@ fn evaluate_allocation_context(
     if routes.is_empty() {
         return Err(err("NO_ROUTE"));
     }
+    if funds.is_some()
+        && routes.len() > 1
+        && routes.iter().any(|route| {
+            route
+                .path
+                .edges
+                .iter()
+                .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+        })
+    {
+        return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
+    }
     let mut state = pools
         .iter()
         .map(|p| (p.pool_id.clone(), p.clone()))

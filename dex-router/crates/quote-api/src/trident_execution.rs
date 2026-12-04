@@ -15,6 +15,22 @@ pub(super) fn executor<'a>(
         .filter(|executor| executor.matches_pool(pool))
 }
 
+pub(super) fn quote_pool_enabled(
+    config: &xone_config::Api,
+    pool: &Pool,
+    request: &super::QuoteRequest,
+) -> bool {
+    if pool.protocol != xone_domain::trident::PROFILE {
+        return true;
+    }
+    request.verification == "FAST"
+        && executor(config, pool).is_some_and(|executor| {
+            executor.contract.address != request.caller
+                && executor.contract.address != request.recipient
+                && executor.contract.address != pool.pool_id
+        })
+}
+
 pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Option<Value>> {
     if api.config.config.api.trident_execution.is_empty() {
         return Ok(None);

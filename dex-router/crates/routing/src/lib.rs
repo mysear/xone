@@ -971,14 +971,14 @@ fn evaluate_path_in_place(
     funds: Option<Funds<'_>>,
     mut amounts: Option<&mut Vec<Amount>>,
 ) -> Result<Amount> {
+    if let Some(funds) = funds {
+        validate_funded_trident_path(pools, path, funds)?;
+    }
     let mut amount = input.clone();
     let mut previous_output: Option<String> = None;
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
-        if funds.is_some() && pool.trident_constant_product.is_some() {
-            return Err(err("TRIDENT_ESTIMATE_ONLY"));
-        }
         let solana = pool.chain_key.starts_with("solana:");
         if solana && amount.0.bits() > 64 {
             return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
@@ -1139,6 +1139,49 @@ fn evaluate_path_in_place(
         pools.insert(e.pool_id.clone(), q.next_pool);
     }
     Ok(amount)
+}
+
+fn validate_funded_trident_path(
+    pools: &BTreeMap<String, Pool>,
+    path: &[Edge],
+    funds: Funds<'_>,
+) -> Result<()> {
+    let Some(first) = path
+        .iter()
+        .find(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    else {
+        return Ok(());
+    };
+    let reference = pools
+        .get(&first.pool_id)
+        .and_then(|pool| pool.trident_constant_product.as_ref())
+        .ok_or_else(|| err("TRIDENT_EXECUTION_PATH"))?;
+    if path.len() > 8 {
+        return Err(err("TRIDENT_EXECUTION_PATH"));
+    }
+    for edge in path {
+        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        let state = pool
+            .trident_constant_product
+            .as_ref()
+            .ok_or_else(|| err("TRIDENT_EXECUTION_PATH"))?;
+        let contracts = [
+            &pool.pool_id,
+            &state.factory.address,
+            &state.master_deployer.address,
+            &state.bento_box.address,
+        ];
+        if state.factory != reference.factory
+            || state.master_deployer != reference.master_deployer
+            || state.bento_box != reference.bento_box
+            || contracts
+                .into_iter()
+                .any(|address| address == funds.sender || address == funds.recipient)
+        {
+            return Err(err("TRIDENT_EXECUTION_PATH"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn propagate_curve_meta_base(pools: &mut BTreeMap<String, Pool>, next_pool: &Pool) {
