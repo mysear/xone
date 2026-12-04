@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"iter"
 	"math/big"
 	"strings"
 	"sync/atomic"
@@ -17,7 +18,7 @@ import (
 )
 
 // LFJ V2.1 emits a Swap per processed bin and stores the final bin as active.
-func verifyLFJActiveBin(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
+func verifyLFJActiveBin(ctx context.Context, logs iter.Seq2[uint64, Log], pools []domain.Pool) error {
 	expected := make(map[string]uint64)
 	for _, pool := range pools {
 		if pool.Protocol == domain.LfjProtocol && pool.Lfj != nil {
@@ -28,29 +29,27 @@ func verifyLFJActiveBin(ctx context.Context, receipts []Receipt, pools []domain.
 		return nil
 	}
 	last := make(map[string]uint64)
-	for _, receipt := range receipts {
-		for _, log := range receipt.Logs {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			poolID := strings.ToLower(log.Address)
-			if _, ok := expected[poolID]; !ok || len(log.Topics) == 0 ||
-				!strings.EqualFold(log.Topics[0], lfjV21SwapTopic) {
-				continue
-			}
-			if len(log.Topics) != 3 || !singletonHex(log.Data, 192) {
-				return errors.New("LFJ_SWAP_BIN_ABI")
-			}
-			word, err := hex.DecodeString(log.Data[2:66])
-			if err != nil {
-				return err
-			}
-			bin, err := wordUint(word, 24)
-			if err != nil {
-				return err
-			}
-			last[poolID] = bin.Uint64()
+	for _, log := range logs {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		poolID := strings.ToLower(log.Address)
+		if _, ok := expected[poolID]; !ok || len(log.Topics) == 0 ||
+			!strings.EqualFold(log.Topics[0], lfjV21SwapTopic) {
+			continue
+		}
+		if len(log.Topics) != 3 || !singletonHex(log.Data, 192) {
+			return errors.New("LFJ_SWAP_BIN_ABI")
+		}
+		word, err := hex.DecodeString(log.Data[2:66])
+		if err != nil {
+			return err
+		}
+		bin, err := wordUint(word, 24)
+		if err != nil {
+			return err
+		}
+		last[poolID] = bin.Uint64()
 	}
 	for poolID, bin := range last {
 		if expected[poolID] != bin {

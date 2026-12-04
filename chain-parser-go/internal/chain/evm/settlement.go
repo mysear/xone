@@ -111,19 +111,8 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if err = verifyV3PriceEvents(ctx, logs, pools); err != nil {
 		return empty, nil, nil, err
 	}
-	lastBins := make(map[string]uint32)
-	for _, block := range facts.Blocks {
-		for _, swap := range block.Swaps {
-			if swap.LFJBinID != nil {
-				lastBins[swap.PoolID] = *swap.LFJBinID
-			}
-		}
-	}
-	for _, pool := range pools {
-		if bin, ok := lastBins[pool.PoolID]; ok &&
-			(pool.Lfj == nil || domain.LfjField(pool.Lfj.Parameters, 232, 24) != uint64(bin)) {
-			return empty, nil, nil, errors.New("LFJ_SWAP_ACTIVE_BIN_MISMATCH")
-		}
+	if err = verifyLFJActiveBin(ctx, logs, pools); err != nil {
+		return empty, nil, nil, err
 	}
 	if err = a.RecheckQualifiedBlock(ctx, stateBlock); err != nil {
 		return empty, nil, nil, err

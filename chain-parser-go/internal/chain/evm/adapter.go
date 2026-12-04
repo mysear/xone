@@ -389,7 +389,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		if e = verifyV3PriceEvents(ctx, logs, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
-		if e = verifyLFJActiveBin(ctx, completedReceipts, pools); e != nil {
+		if e = verifyLFJActiveBin(ctx, logs, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
 		liquidity := facts.Liquidity

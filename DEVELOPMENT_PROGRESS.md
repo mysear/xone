@@ -66,6 +66,7 @@ Avalanche 原生结算窗口使用全部已验证回执，沿执行块顺序复�
 Rust 报价副本在应用连续提交前，从上一份报价快照独立复核仅有仓位变动的池。发现不一致时保留原视图。替换分支由 Go 写入端使用留存的祖先与各区间快照复核。
 
 Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一条日志的价格档与块末参数中的活跃价格档对账。
+普通读取与原生结算窗口共用 LFJ V2.1 回执对账。关闭 LFJ 事件发布时，已配置池的 Swap 日志仍参与窗口末端活跃价格档校验。
 
 Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在线结算使用 avalanche-lfj-v21-settled-swaps/2，两者均在每条逐 bin Swap 中保留 lfj_bin_id。旧版仍按原字段读取。在线结算将整个提交窗口内最后一次成交的 bin 与执行锚点的活跃 bin 核对。
 
