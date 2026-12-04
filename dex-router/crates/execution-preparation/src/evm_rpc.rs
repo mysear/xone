@@ -13,6 +13,82 @@ use xone_execution_plan::{
     Context, ExecutorIdentity, Transaction,
 };
 
+pub async fn verify_trident_executor(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    bound: &xone_execution_plan::trident::BoundTridentSwap,
+    deadline: Instant,
+) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| err("EVM_RPC_CONFIG"))?;
+    let mut rpc = Rpc {
+        client,
+        url: url.into(),
+        max_calls: 8 + bound.code_dependencies.len(),
+        bytes_left: 1024 * 1024,
+        anchor: json!({"blockHash":snapshot.block.hash,"requireCanonical":true}),
+        caller: bound.transaction.from.clone(),
+        observations: Vec::new(),
+    };
+    tokio::time::timeout_at(
+        deadline.min(Instant::now() + Duration::from_secs(5)).into(),
+        async {
+            let chain = uint64(&rpc.call("eth_chainId", json!([])).await?)?;
+            let genesis = rpc
+                .call("eth_getBlockByNumber", json!(["0x0", false]))
+                .await?;
+            if format!("evm:{chain}") != bound.transaction.chain_key
+                || genesis["hash"] != genesis_hash
+            {
+                return Err(err("EVM_RPC_WRONG_CHAIN"));
+            }
+            rpc.header(snapshot).await?;
+            let executor = &bound.executor;
+            let raw = rpc
+                .call(
+                    "eth_getCode",
+                    json!([executor.contract.address, rpc.anchor]),
+                )
+                .await?;
+            // solc 0.8.19, optimizer enabled with 200 runs, TridentShareSwap.sol.
+            let mut runtime = data(&raw, Some(5442))?;
+            if format!("{:x}", Sha256::digest(&runtime)) != executor.contract.code_sha256 {
+                return Err(err("EVM_RPC_CODE_CHANGED"));
+            }
+            for (dependency, offsets) in [
+                (&executor.master_deployer, &[226, 3573, 4147][..]),
+                (
+                    &executor.bento_box,
+                    &[124, 439, 1991, 2141, 2541, 2760, 3166, 3319, 3989],
+                ),
+                (&executor.factory, &[187, 4315]),
+            ] {
+                let word = hex::decode(word_address(&dependency.address)?)
+                    .map_err(|_| err("EVM_RPC_DATA"))?;
+                normalize_executor(&mut runtime, &word, offsets)?;
+                rpc.code(&dependency.address, &dependency.code_sha256, false)
+                    .await?;
+            }
+            if format!("{:x}", Sha256::digest(&runtime))
+                != "2dea848b0d7fb42702ec368f80c902bb96eca6d490fb9a0c83ffc46acef7c418"
+            {
+                return Err(err("TRIDENT_EXECUTOR_RUNTIME"));
+            }
+            for (address, digest) in &bound.code_dependencies {
+                rpc.code(address, digest, false).await?;
+            }
+            rpc.header(snapshot).await?;
+            Ok(())
+        },
+    )
+    .await
+    .map_err(|_| err("EVM_RPC_TIMEOUT"))?
+}
+
 pub async fn verify_curve_ng_executor(
     url: &str,
     genesis_hash: &str,

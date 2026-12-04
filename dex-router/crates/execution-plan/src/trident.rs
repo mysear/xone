@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use xone_domain::{err, hash, trident, Amount, Pool, Result};
@@ -24,6 +24,7 @@ pub struct BoundTridentSwap {
     pub transaction: Transaction,
     pub executor: Executor,
     pub pool_state_hashes: Vec<String>,
+    pub code_dependencies: BTreeMap<String, String>,
     pub input: Amount,
     pub min_output: Amount,
     pub binding_hash: String,
@@ -91,6 +92,7 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
     let mut current = &context.sell_token;
     let mut seen = BTreeSet::from([current]);
     let mut pool_state_hashes = Vec::with_capacity(edges.len());
+    let mut code_dependencies = BTreeMap::new();
     for edge in edges {
         let pool = pools
             .iter()
@@ -124,6 +126,18 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
             return Err(err("TRIDENT_EXECUTION_PATH"));
         }
         current = to;
+        for (address, digest) in [
+            (&pool.pool_id, &state.pool_code_sha256),
+            (&pool.token0, &state.tokens[0].token_code_sha256),
+            (&pool.token1, &state.tokens[1].token_code_sha256),
+        ] {
+            if code_dependencies
+                .insert(address.clone(), digest.clone())
+                .is_some_and(|previous| &previous != digest)
+            {
+                return Err(err("TRIDENT_EXECUTION_IDENTITY"));
+            }
+        }
         pool_state_hashes.push(hash(pool)?);
         data.extend_from_slice(&address_word(&pool.pool_id)?);
         data.extend_from_slice(&word(u64::from(state.twap)));
@@ -141,6 +155,7 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
         },
         executor: executor.clone(),
         pool_state_hashes,
+        code_dependencies,
         input: input.clone(),
         min_output: minimum.clone(),
         binding_hash: String::new(),
