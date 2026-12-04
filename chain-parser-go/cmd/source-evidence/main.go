@@ -65,6 +65,7 @@ func run() error {
 	finality := flag.String("beacon-finality", "", "optional same-period light_client/finality_update response")
 	updates := flag.String("beacon-updates", "", "ordered light_client/updates response for committee transitions")
 	tridentPool := flag.String("trident-pool", "", "Trident pool configuration JSON for a fixed-block state capture")
+	tridentReferences := flag.Bool("trident-reference-quotes", false, "capture original Trident share quotes and BentoBox conversions")
 	expectedBlockHash := flag.String("expected-block-hash", "", "expected canonical block hash for a Trident capture")
 	genesisHash := flag.String("genesis-hash", "", "expected genesis hash for a Trident capture")
 	flag.Parse()
@@ -75,9 +76,9 @@ func run() error {
 		if *verify != "" || *addresses != "" || *storageSlots != "" || *bootstrap != "" {
 			return errors.New("EVIDENCE_TRIDENT_ARGUMENTS")
 		}
-		return captureTrident(*primary, *witness, *chain, *block, *expectedBlockHash, *genesisHash, *tridentPool, *output)
+		return captureTrident(*primary, *witness, *chain, *block, *expectedBlockHash, *genesisHash, *tridentPool, *output, *tridentReferences)
 	}
-	if *expectedBlockHash != "" || *genesisHash != "" {
+	if *expectedBlockHash != "" || *genesisHash != "" || *tridentReferences {
 		return errors.New("EVIDENCE_TRIDENT_ARGUMENTS")
 	}
 

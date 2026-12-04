@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,18 +35,19 @@ type tridentRPCObservation struct {
 const tridentEvidenceSchema = "trident-pool-state-rpc-observation/v1"
 
 type tridentEvidence struct {
-	Schema                        string                  `json:"schema"`
-	Block                         domain.BlockRef         `json:"block"`
-	GenesisHash                   string                  `json:"genesis_hash"`
-	PoolConfig                    config.PoolConfig       `json:"pool_config"`
-	Pool                          domain.Pool             `json:"pool"`
-	PoolStateHash                 string                  `json:"pool_state_sha256"`
-	Observations                  []tridentRPCObservation `json:"observations"`
-	ProviderFailureDomainVerified bool                    `json:"provider_failure_domain_verified"`
-	ProductionReady               bool                    `json:"production_ready"`
+	Schema                        string                      `json:"schema"`
+	Block                         domain.BlockRef             `json:"block"`
+	GenesisHash                   string                      `json:"genesis_hash"`
+	PoolConfig                    config.PoolConfig           `json:"pool_config"`
+	Pool                          domain.Pool                 `json:"pool"`
+	PoolStateHash                 string                      `json:"pool_state_sha256"`
+	ReferenceQuotes               []evm.TridentShareReference `json:"reference_quotes,omitempty"`
+	Observations                  []tridentRPCObservation     `json:"observations"`
+	ProviderFailureDomainVerified bool                        `json:"provider_failure_domain_verified"`
+	ProductionReady               bool                        `json:"production_ready"`
 }
 
-func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, poolPath, output string) error {
+func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, poolPath, output string, captureReferences bool) error {
 	chain := "evm:" + chainID
 	if domain.ValidateChain(chain) != nil || output == "" || primary == witness ||
 		!evidenceBlockHash(blockHash) || !evidenceBlockHash(genesisHash) {
@@ -70,6 +72,7 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 	var block domain.BlockRef
 	var state domain.Pool
 	var stateHash string
+	var references []evm.TridentShareReference
 	var recorderMu sync.Mutex
 	observations := []tridentRPCObservation{}
 	remaining := provenance.MaxEvidenceBytes / 2
@@ -98,10 +101,22 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 		} else if observed != block || digest != stateHash {
 			return errors.New("EVIDENCE_TRIDENT_WITNESS_MISMATCH")
 		}
+		if captureReferences {
+			adapter := evm.Adapter{Client: client, Chain: config.Chain{Key: chain}}
+			rows, err := adapter.ReadTridentShareReferences(ctx, observed, poolState)
+			if err != nil {
+				return fmt.Errorf("EVIDENCE_TRIDENT_%s_REFERENCE: %w", source, err)
+			}
+			if index == 0 {
+				references = rows
+			} else if !slices.Equal(references, rows) {
+				return errors.New("EVIDENCE_TRIDENT_REFERENCE_WITNESS_MISMATCH")
+			}
+		}
 	}
 	bundle, err := json.MarshalIndent(tridentEvidence{
 		Schema: tridentEvidenceSchema, Block: block, GenesisHash: genesisHash, PoolConfig: pool,
-		Pool: state, PoolStateHash: stateHash, Observations: observations,
+		Pool: state, PoolStateHash: stateHash, ReferenceQuotes: references, Observations: observations,
 	}, "", "  ")
 	if err != nil || len(bundle) >= provenance.MaxEvidenceBytes {
 		return errors.New("EVIDENCE_TRIDENT_CAPTURE_LIMIT")
@@ -109,7 +124,7 @@ func captureTrident(primary, witness, chainID, tag, blockHash, genesisHash, pool
 	if err := writeNew(output, append(bundle, '\n')); err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"block": block, "pool_id": state.PoolID, "pool_state_sha256": stateHash})
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"block": block, "pool_id": state.PoolID, "pool_state_sha256": stateHash, "reference_quotes": len(references)})
 }
 
 func readTridentSource(ctx context.Context, client *rpc.Client, chainID, tag, blockHash, genesisHash string, height uint64, pool config.PoolConfig) (domain.BlockRef, domain.Pool, string, error) {
@@ -199,6 +214,7 @@ func verifyTrident(data []byte) error {
 	if decoder.Decode(&evidence) != nil || decoder.Decode(new(any)) != io.EOF ||
 		evidence.Schema != tridentEvidenceSchema || evidence.ProviderFailureDomainVerified || evidence.ProductionReady ||
 		len(evidence.Observations) == 0 || len(evidence.Observations) > 256 ||
+		len(evidence.ReferenceQuotes) > 4 ||
 		!evidenceBlockHash(evidence.Block.Hash) || !evidenceBlockHash(evidence.GenesisHash) ||
 		!strings.HasPrefix(evidence.Block.ChainKey, "evm:") || domain.ValidateChain(evidence.Block.ChainKey) != nil ||
 		!validTridentEvidencePool(evidence.PoolConfig) {
@@ -223,13 +239,23 @@ func verifyTrident(data []byte) error {
 		transport := transports[source]
 		client := rpc.New([]string{replayURL}, 15*time.Second, 2<<20)
 		client.HTTP.Transport = transport
-		observed, _, digest, err := readTridentSource(
+		observed, poolState, digest, err := readTridentSource(
 			ctx, client, strings.TrimPrefix(evidence.Block.ChainKey, "evm:"),
 			fmt.Sprintf("0x%x", evidence.Block.Number), evidence.Block.Hash, evidence.GenesisHash,
 			evidence.Block.Number, evidence.PoolConfig,
 		)
 		if err != nil {
 			return fmt.Errorf("EVIDENCE_TRIDENT_%s_REPLAY: %w", source, err)
+		}
+		if len(evidence.ReferenceQuotes) > 0 {
+			adapter := evm.Adapter{Client: client, Chain: config.Chain{Key: observed.ChainKey}}
+			rows, err := adapter.ReadTridentShareReferences(ctx, observed, poolState)
+			if err != nil {
+				return fmt.Errorf("EVIDENCE_TRIDENT_%s_REFERENCE_REPLAY: %w", source, err)
+			}
+			if !slices.Equal(evidence.ReferenceQuotes, rows) {
+				return errors.New("EVIDENCE_TRIDENT_REFERENCE_REPLAY_MISMATCH")
+			}
 		}
 		if transport.next != len(transport.observations) || observed != evidence.Block || digest != expected {
 			return errors.New("EVIDENCE_TRIDENT_REPLAY_MISMATCH")
@@ -238,6 +264,7 @@ func verifyTrident(data []byte) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"block": evidence.Block, "pool_id": evidence.Pool.PoolID, "pool_state_sha256": expected,
 		"observations_replayed": len(evidence.Observations), "production_ready": false,
+		"reference_quotes": len(evidence.ReferenceQuotes),
 	})
 }
 
