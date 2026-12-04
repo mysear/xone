@@ -197,7 +197,10 @@ fn evaluate_allocation_context(
     };
     // A split can combine surplus from several routes in the same token.
     // Validate the published total before the candidate can win the search.
-    allocation.intermediate_surplus()?;
+    let intermediate = allocation.intermediate_surplus()?;
+    if solana && intermediate.values().any(|amount| amount.0.bits() > 64) {
+        return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
+    }
     Ok(allocation)
 }
 struct Solver<'a, 's, 'e> {
