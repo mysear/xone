@@ -657,7 +657,7 @@ impl BaselineReader<'_> {
             let clock_value = values
                 .pop()
                 .ok_or_else(|| err("ACCOUNT_SHARD_CLOCK_INVALID"))?;
-            validate_shard_clock(&clock_value, current)?;
+            let bank_timestamp = validate_shard_clock(&clock_value, current)?;
             if guard
                 .as_ref()
                 .is_some_and(|previous| previous != &clock_value)
@@ -666,7 +666,10 @@ impl BaselineReader<'_> {
             }
             if slot.is_none() {
                 let block = self.block_at(ch, current).await?;
-                validate_bank_anchor(&block, current)?;
+                let (_, _, block_timestamp) = validate_bank_anchor(&block, current)?;
+                if bank_timestamp != block_timestamp {
+                    return Err(err("ACCOUNT_SHARD_BLOCK_TIME_MISMATCH"));
+                }
                 anchor = Some(block);
                 slot = Some(current);
                 guard = Some(clock_value.clone());
@@ -1084,7 +1087,7 @@ fn validate_bank_anchor(block: &Value, slot: u64) -> Result<(&str, &str, u64)> {
     }
     Ok((hash, parent, timestamp_ms))
 }
-fn validate_shard_clock(value: &Value, slot: u64) -> Result<()> {
+fn validate_shard_clock(value: &Value, slot: u64) -> Result<u64> {
     let clock = crate::raydium::RpcAccount::decode(value)
         .map_err(|_| err("ACCOUNT_SHARD_CLOCK_INVALID"))?;
     if clock.owner != "Sysvar1111111111111111111111111111111111111"
@@ -1094,7 +1097,15 @@ fn validate_shard_clock(value: &Value, slot: u64) -> Result<()> {
     {
         return Err(err("ACCOUNT_SHARD_CLOCK_INVALID"));
     }
-    Ok(())
+    let timestamp = i64::from_le_bytes(
+        clock.data[32..40]
+            .try_into()
+            .map_err(|_| err("ACCOUNT_SHARD_CLOCK_INVALID"))?,
+    );
+    u64::try_from(timestamp)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .ok_or_else(|| err("ACCOUNT_SHARD_CLOCK_INVALID"))
 }
 #[derive(Clone)]
 pub struct Account {
