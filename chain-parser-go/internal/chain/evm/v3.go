@@ -17,23 +17,28 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
-var v3InitializeTopic = crypto.Keccak256Hash([]byte("Initialize(uint160,int24)")).Hex()
+var (
+	v3InitializeTopic = crypto.Keccak256Hash([]byte("Initialize(uint160,int24)")).Hex()
+	v3MintTopic       = crypto.Keccak256Hash([]byte("Mint(address,address,int24,int24,uint128,uint256,uint256)")).Hex()
+	v3BurnTopic       = crypto.Keccak256Hash([]byte("Burn(address,int24,int24,uint128,uint256,uint256)")).Hex()
+)
 
 // Initialize and Swap set price and tick. A later liquidity change can affect
 // active liquidity without changing either of these fields.
 func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
 	type priceState struct {
-		core  *domain.V3State
-		topic string
+		core            *domain.V3State
+		topic           string
+		replayLiquidity bool
 	}
 	scope := make(map[string]priceState)
 	for _, pool := range pools {
-		state := priceState{core: pool.V3, topic: v3SwapTopic}
+		state := priceState{core: pool.V3, topic: v3SwapTopic, replayLiquidity: pool.Protocol == "uniswap-v3"}
 		switch {
 		case pool.PancakeBscLm != nil:
-			state = priceState{pool.PancakeBscLm.Ledger.Core, pancakeV3SwapTopic}
+			state = priceState{core: pool.PancakeBscLm.Ledger.Core, topic: pancakeV3SwapTopic}
 		case pool.PancakeLm != nil:
-			state = priceState{pool.PancakeLm.Core, pancakeV3SwapTopic}
+			state = priceState{core: pool.PancakeLm.Core, topic: pancakeV3SwapTopic}
 		case pool.SlipstreamContext != nil:
 			state.core = pool.SlipstreamContext.Core
 		case pool.Protocol == "pancake-v3":
@@ -59,6 +64,11 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 			}
 		}
 	}
+	type liquidityReplay struct {
+		index uint64
+		value *big.Int
+	}
+	replays := make(map[string]liquidityReplay)
 	for id, log := range last {
 		state := scope[id]
 		size := 160
@@ -86,6 +96,98 @@ func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain
 		}
 		if domain.Amount(price.String()) != state.core.SqrtPriceX96 || int32(tick.Int64()) != state.core.Tick {
 			return errors.New("V3_PRICE_EVENT_MISMATCH")
+		}
+		if state.replayLiquidity {
+			index, err := quantity(log.Index)
+			if err != nil {
+				return err
+			}
+			liquidity := new(big.Int)
+			if size != 64 {
+				liquidity, err = wordUint(raw[96:128], 128)
+				if err != nil {
+					return err
+				}
+			}
+			replays[id] = liquidityReplay{index: index, value: liquidity}
+		}
+	}
+	if len(replays) == 0 {
+		return nil
+	}
+	for _, receipt := range receipts {
+		for _, log := range receipt.Logs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			id := strings.ToLower(log.Address)
+			replay, ok := replays[id]
+			if !ok || len(log.Topics) == 0 {
+				continue
+			}
+			topic := strings.ToLower(log.Topics[0])
+			if topic != v3MintTopic && topic != v3BurnTopic {
+				continue
+			}
+			index, err := quantity(log.Index)
+			if err != nil {
+				return err
+			}
+			if index > replay.index {
+				if err := applyV3LiquidityEvent(log, topic == v3MintTopic, scope[id].core.Tick, replay.value); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for id, replay := range replays {
+		if domain.Amount(replay.value.String()) != scope[id].core.Liquidity {
+			return errors.New("V3_ACTIVE_LIQUIDITY_MISMATCH")
+		}
+	}
+	return nil
+}
+
+func applyV3LiquidityEvent(log Log, mint bool, tick int32, liquidity *big.Int) error {
+	offset := 0
+	if mint {
+		offset = 32 // Mint has a non-indexed sender before the liquidity amount.
+	}
+	if len(log.Topics) != 4 || !singletonHex(log.Topics[2], 32) ||
+		!singletonHex(log.Topics[3], 32) || !singletonHex(log.Data, offset+96) {
+		return errors.New("V3_LIQUIDITY_EVENT_ABI")
+	}
+	var bounds [2]int32
+	for i := range bounds {
+		raw, err := hex.DecodeString(log.Topics[i+2][2:])
+		if err != nil {
+			return err
+		}
+		value, err := wordInt(raw, 24)
+		if err != nil {
+			return err
+		}
+		bounds[i] = int32(value.Int64())
+	}
+	if bounds[0] < domain.MinV3Tick || bounds[1] > domain.MaxV3Tick || bounds[0] >= bounds[1] {
+		return errors.New("V3_LIQUIDITY_EVENT_RANGE")
+	}
+	raw, err := hex.DecodeString(log.Data[2:])
+	if err != nil {
+		return err
+	}
+	amount, err := wordUint(raw[offset:offset+32], 128)
+	if err != nil {
+		return err
+	}
+	if bounds[0] <= tick && tick < bounds[1] {
+		if mint {
+			liquidity.Add(liquidity, amount)
+		} else {
+			liquidity.Sub(liquidity, amount)
+		}
+		if liquidity.Sign() < 0 || liquidity.BitLen() > 128 {
+			return errors.New("V3_ACTIVE_LIQUIDITY_WIDTH")
 		}
 	}
 	return nil

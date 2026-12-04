@@ -43,6 +43,8 @@ EVM 在线完整区块将 V3、Pancake V3 及 Slipstream 池最后一次 Swap �
 
 已有原生回执证明的 EVM 启动基线也执行 V2、V3 和 Trident 的事件对账。V3 对账同时识别 Initialize，因此池初始化但尚无 Swap 时也可复核价格和 tick。
 
+Uniswap V3 从最后一次 Swap 或 Initialize 的活跃流动性出发，按回执顺序累加当前 tick 范围内的 Mint、扣减 Burn，并与块末状态比较。该对账要求区块内存在明确的起始事件。
+
 以太坊免地址 ExactOut 估算支持已准入的 Curve 池与 Uniswap V2/V3 组合，也支持可独立反推的多个 Curve 池。候选搜索和分配复用有序状态重放，MetaUSD 底层兑换的取整盈余继续按跳记录。依赖外部费率或重基准余额的 StableSwap NG 可作为首跳使用固定快照，在前序交易可能改变其依赖时仍需补齐依赖重放。写入 3pool 后继续读取该共享状态的反向求解仍待开发。
 
 Solana 历史页按已产块数量校验高度，RPC 缺少中间块高度时保留上一个已知高度。页边界保留由父槽与父哈希链推算的高度，下一页在线读取可复用已落盘的首块高度。归档恢复仍核对 finalized 区块及父槽、父哈希。
