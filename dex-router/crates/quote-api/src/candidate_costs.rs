@@ -456,7 +456,27 @@ impl Model {
             if evidence["quoteViewId"] != self.view.view_id {
                 return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
             }
-            audited_solana_rejection(&evidence, &context, plan_hash, &self.view.reference)?;
+            if evidence["rejection"]["reason"] == "SBF_AMOUNT_MISMATCH" {
+                audit_solana_binding(&evidence, &context, plan_hash, &self.view.reference)?;
+                let rejection = &evidence["rejection"];
+                let valid_amount = |field: &str| {
+                    rejection[field].as_str().and_then(|amount| amount.parse::<u64>().ok()).is_some()
+                };
+                if rejection["sourceBankUnchanged"] != true
+                    || !valid_amount("observedInput")
+                    || !valid_amount("observedOutput")
+                    || !rejection["routeMismatch"].is_boolean()
+                    || (rejection["observedInput"] == input.to_string()
+                        && rejection["observedOutput"] == output.to_string()
+                        && rejection["routeMismatch"] != true)
+                    || !evidence["feeAtoms"].is_null()
+                    || !evidence["tokenValuation"].is_null()
+                {
+                    return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
+                }
+            } else {
+                audited_solana_rejection(&evidence, &context, plan_hash, &self.view.reference)?;
+            }
             self.evidence.insert(plan_hash.to_owned(), evidence);
             return Ok(CandidateCost::ExecutionRejected);
         }

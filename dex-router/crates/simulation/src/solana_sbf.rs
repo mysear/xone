@@ -783,17 +783,28 @@ impl Engine {
             result["actualInput"] == preparation["quotedInput"]
                 && result["actualOutput"] == preparation["quotedOutput"]
         };
-        if !reject && !quantities_match {
-            return Err(err("SBF_AMOUNT_MISMATCH"));
-        }
-        if !reject
-            && !route.is_empty()
+        let route_mismatch = !route.is_empty()
             && (result["routeLegs"] != preparation["routeLegs"]
                 || result["routePathEnds"] != preparation["routePathEnds"]
                 || result["routeAtaCreations"] != preparation["routeAtaCreations"]
-                || result["routeIntermediateBalancesReconciled"] != true)
-        {
-            return Err(err("SBF_AMOUNT_MISMATCH"));
+                || result["routeIntermediateBalancesReconciled"] != true);
+        let settlement_rejected = !reject && (!quantities_match || route_mismatch);
+        if settlement_rejected {
+            if !return_rejection {
+                return Err(err("SBF_AMOUNT_MISMATCH"));
+            }
+            let wire = preparation["unsignedTransaction"]
+                .as_str()
+                .and_then(|wire| STANDARD.decode(wire).ok())
+                .ok_or_else(|| err("SBF_REJECTION_BINDING_INVALID"))?;
+            if result["transactionSha256"] != digest(&wire)
+                || ["actualInput", "actualOutput"].iter().any(|field| {
+                    result[*field].as_str().and_then(|amount| amount.parse::<u64>().ok()).is_none()
+                })
+            {
+                return Err(err("SBF_REJECTION_BINDING_INVALID"));
+            }
+            result["routeMismatch"] = route_mismatch.into();
         }
         result["level"] = if capture.is_some() {
             "RPC_CAPTURE_SBF_SIMULATED"
@@ -825,6 +836,8 @@ impl Engine {
         result["quoteViewId"] = preparation["quoteViewId"].clone();
         if reject {
             result["level"] = "RPC_CAPTURE_SBF_INSTRUCTION_REJECTED".into();
+        } else if settlement_rejected {
+            result["level"] = "RPC_CAPTURE_SBF_SETTLEMENT_REJECTED".into();
         }
         result["evidenceHash"] = hash(&result)?.into();
         Ok(result)

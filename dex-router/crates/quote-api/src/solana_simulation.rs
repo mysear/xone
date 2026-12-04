@@ -486,6 +486,15 @@ pub(super) async fn candidate_execution(
         evidence["bindingHash"] = hash(&evidence)?.into();
         return Ok(evidence);
     }
+    if replay["level"] == "RPC_CAPTURE_SBF_SETTLEMENT_REJECTED" {
+        evidence["rejection"] = json!({
+            "reason":"SBF_AMOUNT_MISMATCH","sourceBankUnchanged":replay["sourceBankUnchanged"],
+            "observedInput":replay["actualInput"],"observedOutput":replay["actualOutput"],
+            "routeMismatch":replay["routeMismatch"],
+        });
+        evidence["bindingHash"] = hash(&evidence)?.into();
+        return Ok(evidence);
+    }
     let economics = native_economics::evaluated(
         context,
         &p.result,
