@@ -295,6 +295,7 @@ pub(crate) enum HistoryPageOrigin {
 pub(crate) struct PreparedHistoryPage {
     claim: HistoryClaim,
     to: u64,
+    produced: usize,
     rpc_source_fingerprint: Option<String>,
     bytes: Vec<u8>,
     left: history_runtime::HistoryEdge,
@@ -2336,6 +2337,7 @@ impl HistoryQueue {
         Ok(PreparedHistoryPage {
             claim: c.clone(),
             to: page.to,
+            produced: page.produced.len(),
             rpc_source_fingerprint: page.rpc_source_fingerprint,
             bytes,
             left,
@@ -2366,10 +2368,11 @@ impl HistoryQueue {
         let PreparedHistoryPage {
             claim,
             to,
+            produced,
             rpc_source_fingerprint,
             bytes,
-            left,
-            right,
+            mut left,
+            mut right,
             can_widen,
             defer_rpc_source,
         } = page;
@@ -2401,6 +2404,22 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         let mut stored_bytes = bytes.len() as u64;
+        // A concurrent predecessor can commit after preparation and supply
+        // the starting height that was missing from this page's RPC evidence.
+        if left.successor_height.is_none() {
+            let left_key = format!("history_boundary/v1/{dataset_revision}/{:020}", c.from);
+            if let Some(raw) = db
+                .db
+                .get_pinned(left_key.as_bytes())
+                .map_err(|_| err("HISTORY_READ"))?
+            {
+                let prior: history_runtime::HistoryEdge =
+                    serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CORRUPT"))?;
+                if prior.successor.is_some() && prior.successor_height.is_some() {
+                    history_runtime::extend_boundary_height(&prior, &mut left, &mut right, produced)?;
+                }
+            }
+        }
         for (boundary, edge, previous_page) in [(c.from, &left, true), (to + 1, &right, false)] {
             let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
             if let Some(row) = db

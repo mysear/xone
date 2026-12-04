@@ -1102,7 +1102,7 @@ pub(crate) fn validate_page(
     Ok((left, right, bytes))
 }
 
-fn extend_boundary_height(
+pub(crate) fn extend_boundary_height(
     prior: &HistoryEdge,
     left: &mut HistoryEdge,
     right: &mut HistoryEdge,
