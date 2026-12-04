@@ -1698,12 +1698,37 @@ impl HistoryQueue {
                 to: state.head.slot - 1,
                 reason: "ARCHIVE_RESTORE".into(),
             });
-            add_ranges(&mut state, &pending, limits)?;
+            let first_pending = pending
+                .iter()
+                .map(|gap| gap.from)
+                .min()
+                .unwrap_or(state.head.slot);
+            let prior_tail = state.tail_from;
+            let retained_jobs = state.jobs.clone();
+            match add_ranges(&mut state, &pending, limits) {
+                Ok(()) => {}
+                Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => {
+                    state.tail_from = state.tail_from.min(prior_tail);
+                    state.gap_sync_pending = true;
+                    state.last_error = error.0;
+                }
+                Err(error) => return Err(error),
+            }
             state.epoch = hash(&(
                 &state.epoch,
                 "solana-history-archive-restore/1",
                 state.records,
             ))?;
+            match encode(&state, limits) {
+                Ok(_) => {}
+                Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => {
+                    state.jobs = retained_jobs;
+                    state.tail_from = prior_tail.min(first_pending);
+                    state.gap_sync_pending = true;
+                    state.last_error = error.0;
+                }
+                Err(error) => return Err(error),
+            }
         }
         if !batch.is_empty() {
             state.bytes = state
