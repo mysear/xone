@@ -2853,6 +2853,8 @@ async fn quote_options(
                     "token0": pool.token0,
                     "token1": pool.token1,
                     "quoteModes": quote_modes,
+                    "mixedExactOutEstimateEligible": quote_modes.contains("EXACT_OUT")
+                        && xone_routing::exact_out::mixed_estimate_protocol(&configured.key, &pool.protocol),
                     "estimateOnlyQuoteModes": estimate_only_quote_modes,
                     "directions": directions,
                     "available": available,

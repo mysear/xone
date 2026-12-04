@@ -969,6 +969,14 @@ fn exact_in_unavailable(pools: &BTreeMap<String, Pool>) -> Result<BTreeMap<Strin
     Ok(blocked)
 }
 
+fn solana_mixed_estimate_protocol(protocol: &str) -> bool {
+    xone_domain::raydium::adapter(protocol).is_some()
+        || xone_protocol_math::orca::supports_profile(protocol)
+        || xone_protocol_math::raydium_clmm::supports_profile(protocol)
+        || xone_domain::meteora::supports_profile(protocol)
+        || xone_domain::pump_amm::supports_profile(protocol)
+}
+
 fn solana_mixed_estimate_path(path: &[Edge]) -> bool {
     path.len() <= 8
         && path
@@ -976,14 +984,7 @@ fn solana_mixed_estimate_path(path: &[Edge]) -> bool {
             .filter(|edge| xone_domain::pump_amm::supports_profile(&edge.protocol))
             .count()
             <= 1
-        && path.iter().all(|edge| {
-            let protocol = &edge.protocol;
-            xone_domain::raydium::adapter(protocol).is_some()
-                || xone_protocol_math::orca::supports_profile(protocol)
-                || xone_protocol_math::raydium_clmm::supports_profile(protocol)
-                || xone_domain::meteora::supports_profile(protocol)
-                || xone_domain::pump_amm::supports_profile(protocol)
-        })
+        && path.iter().all(|edge| solana_mixed_estimate_protocol(&edge.protocol))
 }
 
 fn replay_exact_in(

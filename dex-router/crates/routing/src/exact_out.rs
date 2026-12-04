@@ -60,6 +60,41 @@ pub fn compare_input_rates(a: &ExactOutPathQuote, b: &ExactOutPathQuote) -> std:
         .then_with(|| a.edges.len().cmp(&b.edges.len()))
 }
 
+/// Whether a protocol can participate in the cross-family estimate search.
+/// The complete path still undergoes continuity and shared-state validation.
+pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
+    use xone_protocol_math::aerodrome::{
+        STABLE_PROFILE, VELODROME_STABLE_PROFILE, VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE,
+    };
+    if chain.starts_with("solana:") {
+        return crate::solana_mixed_estimate_protocol(protocol);
+    }
+    matches!(
+        (chain, protocol),
+        (
+            "evm:1" | "evm:137",
+            "uniswap-v2" | xone_domain::v2_swap::PROFILE | "uniswap-v3"
+        )
+            | (
+                "evm:56",
+                "pancake-v2" | "pancake-v3"
+                    | xone_domain::pancake_bsc_lm::PROFILE
+                    | xone_domain::pancake_lm::PROFILE
+            )
+            | ("evm:42161", "sushiswap-v2" | "uniswap-v3")
+            | (
+                "evm:8453",
+                VOLATILE_PROFILE | STABLE_PROFILE | "uniswap-v3" | "aerodrome-slipstream"
+                    | xone_domain::slipstream_context::PROFILE
+            )
+            | (
+                "evm:10",
+                VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE | "uniswap-v3"
+            )
+            | ("evm:43114", xone_domain::lfj::PROFILE | "uniswap-v3")
+    ) || (chain == "evm:1" && xone_domain::protocols::curve_exact_out(protocol))
+}
+
 pub fn estimate_only_protocol(protocol: &str) -> bool {
     matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream")
         || xone_protocol_math::aerodrome::supports_exact_out(protocol)
@@ -464,9 +499,6 @@ fn replay_exact_out(
             )
         });
     let launch_evm_estimate = funds.is_none() && chain.is_some_and(|chain| {
-        use xone_protocol_math::aerodrome::{
-            STABLE_PROFILE, VELODROME_STABLE_PROFILE, VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE,
-        };
         let curve_edges = edges
             .iter()
             .filter(|edge| xone_domain::protocols::curve_exact_out(&edge.protocol));
@@ -495,32 +527,7 @@ fn replay_exact_out(
         }
         // Wallet-free estimates replay each pool against the same snapshot.
         // Funding-specific execution templates still enforce their own path rules.
-        edges.iter().all(|edge| {
-            matches!(
-                (chain, edge.protocol.as_str()),
-                (
-                    "evm:1" | "evm:137",
-                    "uniswap-v2" | xone_domain::v2_swap::PROFILE | "uniswap-v3"
-                )
-                    | (
-                        "evm:56",
-                        "pancake-v2" | "pancake-v3"
-                            | xone_domain::pancake_bsc_lm::PROFILE
-                            | xone_domain::pancake_lm::PROFILE
-                    )
-                    | ("evm:42161", "sushiswap-v2" | "uniswap-v3")
-                    | (
-                        "evm:8453",
-                        VOLATILE_PROFILE | STABLE_PROFILE | "uniswap-v3" | "aerodrome-slipstream"
-                            | xone_domain::slipstream_context::PROFILE
-                    )
-                    | (
-                        "evm:10",
-                        VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE | "uniswap-v3"
-                    )
-                    | ("evm:43114", xone_domain::lfj::PROFILE | "uniswap-v3")
-            ) || (chain == "evm:1" && xone_domain::protocols::curve_exact_out(&edge.protocol))
-        })
+        edges.iter().all(|edge| mixed_estimate_protocol(chain, &edge.protocol))
     });
     let solana_concentrated = |protocol: &str| {
         xone_protocol_math::orca::supports_profile(protocol)
