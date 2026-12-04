@@ -10,6 +10,7 @@ import (
 	"strings"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor map[string]any, block domain.BlockRef) (domain.Pool, error) {
@@ -68,15 +69,6 @@ func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	var rateHex string
-	if e = a.Client.Call(ctx, "eth_getStorageAt", []any{p.ID, "0xb", anchor}, &rateHex); e != nil {
-		return domain.Pool{}, e
-	}
-	rateRaw, e := hex.DecodeString(strings.TrimPrefix(rateHex, "0x"))
-	if e != nil || len(rateRaw) != 32 || !strings.HasPrefix(rateHex, "0x") {
-		return fail("CURVE_META_RATE_ABI")
-	}
-	rate := new(big.Int).SetBytes(rateRaw)
 	s := &domain.MultiAssetState{CurveMeta: m, CodeSHA256: v.ExpectedCodeSHA256, Weights: []domain.Amount{}, Assets: make([]domain.MultiAsset, 2), Amplification: "0"}
 	for i, t := range v.Tokens {
 		tokenCode, e := a.verifyCode(ctx, t.Token, t.ExpectedCodeSHA256, anchor)
@@ -105,8 +97,21 @@ func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor
 			return fail("CURVE_META_DECIMALS")
 		}
 		scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(36-int64(d.Uint64())), nil)
-		if i == 0 && rate.Cmp(scale) != 0 {
-			return fail("CURVE_META_RATE_MISMATCH")
+		if i == 0 {
+			var got string
+			_, e = rpc.CallValidated(ctx, a.Client, "eth_getStorageAt", []any{p.ID, "0xb", anchor}, &got, func(candidate *string) error {
+				raw, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
+				if err != nil || len(raw) != 32 || !strings.HasPrefix(*candidate, "0x") {
+					return errors.New("CURVE_META_RATE_ABI")
+				}
+				if new(big.Int).SetBytes(raw).Cmp(scale) != 0 {
+					return errors.New("CURVE_META_RATE_MISMATCH")
+				}
+				return nil
+			})
+			if e != nil {
+				return domain.Pool{}, e
+			}
 		}
 		balance, e := amount(p.ID, selectorBalances+fmt.Sprintf("%064x", i))
 		if e != nil {
@@ -151,11 +156,14 @@ func (a *Adapter) readCurveMetaBasePool(ctx context.Context, anchor map[string]a
 		{"0xf", "0x" + strings.Repeat("0", 64)},
 	} {
 		var got string
-		if err := a.Client.Call(ctx, "eth_getStorageAt", []any{pool, field.slot, anchor}, &got); err != nil {
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_getStorageAt", []any{pool, field.slot, anchor}, &got, func(candidate *string) error {
+			if *candidate != field.want {
+				return errors.New("CURVE_META_BASE_STORAGE")
+			}
+			return nil
+		})
+		if err != nil {
 			return nil, err
-		}
-		if got != field.want {
-			return nil, errors.New("CURVE_META_BASE_STORAGE")
 		}
 	}
 	base := &domain.CurveMetaBasePoolState{
