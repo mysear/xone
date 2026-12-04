@@ -25,6 +25,10 @@ type CurveMetaBasePoolState struct {
 	TotalSupply   Amount   `json:"total_supply"`
 }
 
+func CurveMetaBaseRates() []Amount {
+	return []Amount{"1000000000000000000", "1000000000000000000000000000000", "1000000000000000000000000000000"}
+}
+
 // CurveMetaState preserves physical balances and the observed base dependency.
 type CurveMetaState struct {
 	Implementation           string                  `json:"implementation"`
@@ -51,6 +55,13 @@ func (p Pool) validateCurveMeta() error {
 	}
 	if b := m.BasePoolState; b != nil && !b.valid() {
 		return errors.New("CURVE_META_BASE_POOL_STATE")
+	}
+	if b := m.BasePoolState; b != nil && m.BasePoolCodeSHA256 == CurveMetaBaseRuntimeSHA256 {
+		for i, rate := range CurveMetaBaseRates() {
+			if b.Rates[i] != rate {
+				return errors.New("CURVE_META_BASE_RATES")
+			}
+		}
 	}
 	amp, e := ParseAmount(string(s.Amplification))
 	if e != nil || amp.Big().Cmp(big.NewInt(100)) < 0 || amp.Big().Cmp(big.NewInt(100000000)) >= 0 || s.AdminFee != 5000000000 || p.FeeNumerator < 4000000 || p.FeeNumerator > 100000000 {

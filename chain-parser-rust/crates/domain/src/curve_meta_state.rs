@@ -116,6 +116,21 @@ impl Pool {
         {
             return Err(err("CURVE_META_PARAMETERS"));
         }
+        if let Some(base) = m
+            .base_pool_state
+            .as_ref()
+            .filter(|_| m.base_pool_code_sha256 == BASE_RUNTIME_SHA256)
+        {
+            let expected = [10u128.pow(18), 10u128.pow(30), 10u128.pow(30)];
+            if base
+                .rates
+                .iter()
+                .zip(expected)
+                .any(|(rate, expected)| rate.0 != BigUint::from(expected))
+            {
+                return Err(err("CURVE_META_BASE_RATES"));
+            }
+        }
         if s.amplification.0 < BigUint::from(100u64)
             || s.amplification.0 >= BigUint::from(100_000_000u64)
             || s.admin_fee != 5_000_000_000

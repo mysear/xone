@@ -172,7 +172,7 @@ func (a *Adapter) readCurveMetaBasePool(ctx context.Context, anchor map[string]a
 	}
 	base := &domain.CurveMetaBasePoolState{
 		Balances: make([]domain.Amount, 3), AdminBalances: make([]domain.Amount, 3),
-		Rates: []domain.Amount{"1000000000000000000", "1000000000000000000000000000000", "1000000000000000000000000000000"},
+		Rates: domain.CurveMetaBaseRates(),
 	}
 	for i, token := range []string{
 		"0x6b175474e89094c44da98b954eedeac495271d0f",
