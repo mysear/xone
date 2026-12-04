@@ -533,6 +533,36 @@ impl Solver<'_, '_, '_> {
         Ok(!needs_ordered_replay && !grid_traversal_exhausted && !grid_evaluation_limit)
     }
 
+    fn seed_shared_pair_orders(&mut self, completed: &mut BTreeSet<Vec<(usize, usize)>>) -> Result<()> {
+        // Try both orders before expanding one route against every other
+        // candidate. Keep most evaluations for the rest of the grid.
+        let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
+        let parts = self.limits.parts;
+        let midpoint = parts / 2;
+        for left in 0..self.paths.len().min(16) {
+            for right in left + 1..self.paths.len().min(16) {
+                if evaluation_end.saturating_sub(self.evaluations) < 2 {
+                    return Ok(());
+                }
+                self.check()?;
+                if !self.paths[left].edges.iter().any(|a| {
+                    self.paths[right].edges.iter().any(|b| a.pool_id == b.pool_id)
+                }) {
+                    continue;
+                }
+                for plan in [
+                    vec![(left, midpoint), (right, parts)],
+                    vec![(right, parts - midpoint), (left, parts)],
+                ] {
+                    if completed.insert(plan.clone()) {
+                        self.evaluate_grid_plan(&plan)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn enumerate(
         &mut self,
         plan: &mut Vec<(usize, usize)>,
@@ -1030,6 +1060,9 @@ fn optimize_inner<'a>(
             used_independent_grid = grid?;
         }
         if !used_independent_grid && !solver.exhausted {
+            if splits >= 2 && count > limits.max_evaluations {
+                solver.seed_shared_pair_orders(&mut completed)?;
+            }
             if splits >= 3 && count > limits.max_evaluations {
                 solver.seed_large_splits(splits, &mut completed)?;
             }
