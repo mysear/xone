@@ -33,7 +33,10 @@ func (p PoolConfig) validateTrident(chain string) bool {
 		if len(v.TokenImplementations) == 2 {
 			implementation = v.TokenImplementations[i]
 		}
-		proxy := chain == "evm:137" && mint == "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"
+		proxy := chain == "evm:137" && mint == domain.TridentPolygonUSDCE
+		if proxy && v.ExpectedTokenCodeSHA256[i] != domain.TridentPolygonUSDCEProxyCode {
+			return false
+		}
 		if proxy != (implementation != nil) || implementation != nil && (implementation.Address == mint || implementation.Address == domain.SingletonZeroAddress ||
 			domain.ValidateEVMIdentity(implementation.Address, implementation.CodeSHA256) != nil) {
 			return false

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -41,6 +42,7 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 	}
 	anchor := map[string]any{"blockHash": block.Hash, "requireCanonical": true}
 	seen := make(map[string]bool)
+	var tokenRuntime [2][]byte
 	for _, contract := range []struct{ address, digest string }{
 		{request.Pool, request.PoolCode}, {request.Factory, request.FactoryCode},
 		{request.MasterDeployer, request.MasterDeployerCode}, {request.BentoBox, request.BentoBoxCode},
@@ -57,9 +59,14 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 		if isStandardClone(code) {
 			return state, errors.New("TRIDENT_CONTRACT_PROXY")
 		}
+		for i, token := range request.Tokens {
+			if contract.address == token {
+				tokenRuntime[i] = code
+			}
+		}
 	}
 	for i, token := range request.Tokens {
-		if err := a.verifyTridentTokenImplementation(ctx, block, anchor, token, request.TokenCode[i], request.TokenImplementations[i]); err != nil {
+		if err := a.verifyTridentTokenImplementation(ctx, block, anchor, token, request.TokenCode[i], tokenRuntime[i], request.TokenImplementations[i]); err != nil {
 			return state, err
 		}
 	}
@@ -184,7 +191,7 @@ func (a *Adapter) ReadTridentConstantProduct(ctx context.Context, request Triden
 	return state, nil
 }
 
-func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, code string, expected *domain.TridentContractIdentity) error {
+func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block domain.BlockRef, anchor map[string]any, token, digest string, runtime []byte, expected *domain.TridentContractIdentity) error {
 	const implementationSlot = "0x44f6e2e8884cba1236b7f22f351fa5d88b17292b7e0225ca47e5ecdf6055cdd6"
 	if block.ChainKey != "evm:137" || token != domain.TridentPolygonUSDCE {
 		if expected != nil {
@@ -192,12 +199,31 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 		}
 		return nil
 	}
-	if code != domain.TridentPolygonUSDCEProxyCode || expected == nil || expected.Address == token || expected.Address == domain.SingletonZeroAddress ||
+	if digest != domain.TridentPolygonUSDCEProxyCode || expected == nil || expected.Address == token || expected.Address == domain.SingletonZeroAddress ||
 		domain.ValidateEVMIdentity(expected.Address, expected.CodeSHA256) != nil {
 		return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
 	}
-	var storage string
-	if err := a.Client.Call(ctx, "eth_getStorageAt", []any{token, implementationSlot, anchor}, &storage); err != nil {
+	var header struct {
+		Hash       string `json:"hash"`
+		ParentHash string `json:"parentHash"`
+		Number     string `json:"number"`
+		StateRoot  string `json:"stateRoot"`
+	}
+	if err := a.Client.Call(ctx, "eth_getBlockByHash", []any{block.Hash, false}, &header); err != nil {
+		return err
+	}
+	height := fmt.Sprintf("0x%x", block.Number)
+	if header.Hash != block.Hash || header.ParentHash != block.ParentHash || header.Number != height || !singletonHex(header.StateRoot, 32) {
+		return errors.New("TRIDENT_PROXY_PROOF_ANCHOR")
+	}
+	// The public header binds proof contents to the observed state root.
+	proofAnchor := ExecutionStateAnchor{
+		Height: block.Number, BlockHash: block.Hash, StateRoot: header.StateRoot,
+		SettlingHeight: block.Number, SettlingHash: block.Hash,
+		Authority: "rpc-observed-header-state-root", AccountEncodingID: "ethereum-account-rlp/v1",
+	}
+	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, height, token, runtime, []string{implementationSlot})
+	if err != nil {
 		return err
 	}
 	getter, err := a.stableCall(ctx, token, singletonSelector("implementation()"), anchor, 1)
@@ -205,9 +231,32 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 		return err
 	}
 	want := "0x" + strings.Repeat("0", 24) + expected.Address[2:]
-	if storage != want || "0x"+hex.EncodeToString(getter) != want {
+	slot := proxy.StorageValues[implementationSlot]
+	observed, ok := new(big.Int).SetString(strings.TrimPrefix(slot, "0x"), 16)
+	if !ok || len(proxy.StorageValues) != 1 || observed.Cmp(new(big.Int).SetBytes(common.HexToAddress(expected.Address).Bytes())) != 0 ||
+		"0x"+hex.EncodeToString(getter) != want {
 		return errors.New("TRIDENT_TOKEN_IMPLEMENTATION_MISMATCH")
 	}
-	_, err = a.verifyCode(ctx, expected.Address, expected.CodeSHA256, anchor)
+	implementation, err := a.verifyCode(ctx, expected.Address, expected.CodeSHA256, anchor)
+	if err != nil {
+		return err
+	}
+	_, err = a.readTridentAccountProof(ctx, proofAnchor, height, expected.Address, implementation, []string{})
 	return err
+}
+
+func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionStateAnchor, height, address string, runtime []byte, slots []string) (VerifiedAccountCommitment, error) {
+	var raw json.RawMessage
+	if err := a.Client.Call(ctx, "eth_getProof", []any{address, slots, height}, &raw); err != nil {
+		return VerifiedAccountCommitment{}, err
+	}
+	proof, err := VerifyExecutionAccountProof(ctx, anchor, raw, min(a.Client.MaxBytes, 1<<20))
+	if err != nil {
+		return VerifiedAccountCommitment{}, err
+	}
+	if !proof.Exists || proof.Address != address || proof.CodeHash != crypto.Keccak256Hash(runtime).Hex() ||
+		len(proof.StorageValues) != len(slots) {
+		return VerifiedAccountCommitment{}, errors.New("TRIDENT_ACCOUNT_PROOF_BINDING")
+	}
+	return proof, nil
 }
