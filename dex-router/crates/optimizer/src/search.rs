@@ -25,6 +25,19 @@ pub(super) fn compare_exact_in_gross(left: &Allocation, right: &Allocation) -> s
         .then_with(|| right.routes.len().cmp(&left.routes.len()))
 }
 
+pub(super) fn shared_pool_pairs<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> Vec<(usize, usize)> {
+    let paths = paths.take(16).collect::<Vec<_>>();
+    let mut pairs = Vec::new();
+    for (left, edges) in paths.iter().enumerate() {
+        for (right, other) in paths.iter().enumerate().skip(left + 1) {
+            if edges.iter().any(|a| other.iter().any(|b| a.pool_id == b.pool_id)) {
+                pairs.push((left, right));
+            }
+        }
+    }
+    pairs
+}
+
 fn isolated_pool_accounting(pool: &Pool) -> bool {
     let family = xone_domain::protocols::protocol(&pool.protocol).map(|profile| profile.family);
     match family {
@@ -793,6 +806,26 @@ impl Solver<'_, '_, '_> {
 
     /// Gives larger splits a share of work before exhaustive pairs can consume
     /// the budget. All seed amounts are grid points, with shared state replayed.
+    fn seed_shared_pair_orders(&mut self, completed: &mut BTreeSet<Vec<(usize, usize)>>) -> Result<()> {
+        let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
+        let parts = self.limits.parts;
+        let midpoint = parts / 2;
+        for (left, right) in shared_pool_pairs(self.paths.iter().map(|path| path.edges.as_slice())) {
+            if evaluation_end.saturating_sub(self.evaluations) < 2 {
+                break;
+            }
+            for plan in [
+                vec![(left, midpoint), (right, parts - midpoint)],
+                vec![(right, parts - midpoint), (left, midpoint)],
+            ] {
+                if completed.insert(plan.clone()) {
+                    self.evaluate(&plan)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn seed_large_splits(
         &mut self,
         max_splits: usize,
@@ -1194,6 +1227,9 @@ fn optimize_inner<'a>(
             used_independent_grid = grid?;
         }
         if !used_independent_grid && !solver.exhausted {
+            if count > limits.max_evaluations && splits >= 2 {
+                solver.seed_shared_pair_orders(&mut completed)?;
+            }
             if count > limits.max_evaluations && splits >= 3 {
                 solver.seed_large_splits(splits, &mut completed)?;
             }

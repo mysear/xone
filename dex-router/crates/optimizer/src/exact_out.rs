@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        capacity_grid_plan, capacity_seeds, independent_paths, off_grid_proposals, on_grid, proposal_count,
+        capacity_grid_plan, capacity_seeds, independent_paths, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -539,24 +539,16 @@ impl Solver<'_, '_, '_> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let parts = self.limits.parts;
         let midpoint = parts / 2;
-        for left in 0..self.paths.len().min(16) {
-            for right in left + 1..self.paths.len().min(16) {
-                if evaluation_end.saturating_sub(self.evaluations) < 2 {
-                    return Ok(());
-                }
-                self.check()?;
-                if !self.paths[left].edges.iter().any(|a| {
-                    self.paths[right].edges.iter().any(|b| a.pool_id == b.pool_id)
-                }) {
-                    continue;
-                }
-                for plan in [
-                    vec![(left, midpoint), (right, parts)],
-                    vec![(right, parts - midpoint), (left, parts)],
-                ] {
-                    if completed.insert(plan.clone()) {
-                        self.evaluate_grid_plan(&plan)?;
-                    }
+        for (left, right) in shared_pool_pairs(self.paths.iter().map(|path| path.edges.as_slice())) {
+            if evaluation_end.saturating_sub(self.evaluations) < 2 {
+                break;
+            }
+            for plan in [
+                vec![(left, midpoint), (right, parts)],
+                vec![(right, parts - midpoint), (left, parts)],
+            ] {
+                if completed.insert(plan.clone()) {
+                    self.evaluate_grid_plan(&plan)?;
                 }
             }
         }
