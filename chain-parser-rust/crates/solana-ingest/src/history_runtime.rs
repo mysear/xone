@@ -1741,6 +1741,7 @@ async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
             timestamp_ms: 1000,
         },
         last_rpc_source_fingerprint: None,
+        preferred_rpc_source_fingerprint: None,
         deferred_rpc_source_fingerprint: None,
         first_block_hint: None,
     };
@@ -4121,9 +4122,11 @@ impl HistoryRuntime {
                 None
             } else {
                 let deferred = claim.deferred_rpc_source_fingerprint.as_deref();
+                let retained = claim.preferred_rpc_source_fingerprint.as_deref();
                 let index = unassigned
                     .iter()
-                    .position(|source| Some(*source) != deferred);
+                    .position(|source| Some(*source) == retained)
+                    .or_else(|| unassigned.iter().position(|source| Some(*source) != deferred));
                 Some(unassigned.remove(index.unwrap_or(0)))
             };
             async move {
@@ -4215,7 +4218,16 @@ impl HistoryRuntime {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
         let deadline = source_started + self.rpc_read_timeout.min(lease_remaining);
-        let preferred = preferred.or(claim.last_rpc_source_fingerprint.as_deref());
+        let preferred = claim
+            .preferred_rpc_source_fingerprint
+            .as_deref()
+            .filter(|source| {
+                self.sources[key]
+                    .iter()
+                    .any(|entry| entry.fingerprint == *source)
+            })
+            .or(preferred)
+            .or(claim.last_rpc_source_fingerprint.as_deref());
         let outcome = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(None),

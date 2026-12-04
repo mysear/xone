@@ -157,6 +157,8 @@ pub struct HistoryJob {
     pub claim_head: Option<HistoryHead>,
     pub bound_head: HistoryHead,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_rpc_source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deferred_rpc_source_fingerprint: Option<String>,
 }
 impl HistoryJob {
@@ -175,6 +177,7 @@ impl HistoryJob {
             last_error: String::new(),
             claim_head: None,
             bound_head,
+            preferred_rpc_source_fingerprint: None,
             deferred_rpc_source_fingerprint: None,
         }
     }
@@ -224,6 +227,8 @@ pub struct HistoryClaim {
     pub head: HistoryHead,
     #[serde(default)]
     pub(crate) last_rpc_source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_rpc_source_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deferred_rpc_source_fingerprint: Option<String>,
     #[serde(skip)]
@@ -613,6 +618,7 @@ impl State {
             to: job.claim_end(from, limits.page_slots),
             head: job.bound_head.clone(),
             last_rpc_source_fingerprint: self.last_rpc_source_fingerprint.clone(),
+            preferred_rpc_source_fingerprint: job.preferred_rpc_source_fingerprint.clone(),
             deferred_rpc_source_fingerprint: job.deferred_rpc_source_fingerprint.clone(),
             first_block_hint: None,
         })
@@ -710,6 +716,10 @@ fn validate_state(state: &State) -> Result<()> {
                 .next
                 .is_some_and(|next| !(job.from..=job.to).contains(&next))
             || (job.phase == HistoryPhase::Complete) != job.next.is_none()
+            || job
+                .preferred_rpc_source_fingerprint
+                .as_deref()
+                .is_some_and(|source| job.next.is_none() || !is_sha256(source))
             || job
                 .deferred_rpc_source_fingerprint
                 .as_deref()
@@ -2204,6 +2214,7 @@ impl HistoryQueue {
         }
         let limits = &self.registration.limits;
         job.start_backoff("HISTORY_SOURCE_RETENTION");
+        job.preferred_rpc_source_fingerprint = None;
         job.deferred_rpc_source_fingerprint = source.map(str::to_owned);
         job.due_ms = now.saturating_add(limits.retry_max_ms);
         let last = job.to;
@@ -2218,7 +2229,8 @@ impl HistoryQueue {
                 first_available,
                 last,
             ))?;
-            let suffix = HistoryJob::pending(id.clone(), first_available, last, head);
+            let mut suffix = HistoryJob::pending(id.clone(), first_available, last, head);
+            suffix.preferred_rpc_source_fingerprint = source.map(str::to_owned);
             if state.jobs.insert(id.clone(), suffix).is_some() {
                 return Err(err("HISTORY_RECONCILE_REQUIRED"));
             }
@@ -2226,7 +2238,16 @@ impl HistoryQueue {
             // The retained prefix and the readable suffix commit together.
             // A full queue retains the original job for a later retry.
             prune_completed(&mut state, limits);
-            match encode(&state, limits) {
+            let mut encoded = encode(&state, limits);
+            if encoded.as_ref().is_err_and(|e| e.0 == "HISTORY_QUEUE_BUDGET") && source.is_some() {
+                state
+                    .jobs
+                    .get_mut(&id)
+                    .unwrap()
+                    .preferred_rpc_source_fingerprint = None;
+                encoded = encode(&state, limits);
+            }
+            match encoded {
                 Ok(metadata) => metadata,
                 Err(error) if error.0 == "HISTORY_QUEUE_BUDGET" => {
                     state.jobs.remove(&id);
@@ -2437,6 +2458,7 @@ impl HistoryQueue {
             }
         }
         j.next = if to >= j.to { None } else { Some(to + 1) };
+        j.preferred_rpc_source_fingerprint = None;
         j.deferred_rpc_source_fingerprint = if defer_rpc_source && j.next.is_some() {
             rpc_source_fingerprint.clone()
         } else {
@@ -2563,6 +2585,7 @@ mod state_tests {
                 last_error: String::new(),
                 claim_head: None,
                 bound_head: head.clone(),
+                preferred_rpc_source_fingerprint: None,
                 deferred_rpc_source_fingerprint: None,
             },
         );
