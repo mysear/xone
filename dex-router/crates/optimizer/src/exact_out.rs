@@ -11,7 +11,7 @@ use crate::{
     MAX_SPLITS, REFINEMENT_CUTOFF,
 };
 use num_bigint::BigUint;
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -973,7 +973,10 @@ fn optimize_inner<'a>(
     }
     let parts = limits.distinct_parts(output);
     let limits = OptimizationLimits {
-        max_splits: limits.max_splits.min(paths.len()),
+        max_splits: limits
+            .max_splits
+            .min(paths.len())
+            .min(output.0.to_usize().unwrap_or(usize::MAX)),
         parts,
         ..limits
     };
@@ -1021,7 +1024,7 @@ fn optimize_inner<'a>(
     };
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
-        grid_splits,
+        splits,
         paths.iter().filter(|path| is_fundable_full_probe(path)).count(),
     );
     let mut seed_limited = seed_limit < paths.len();

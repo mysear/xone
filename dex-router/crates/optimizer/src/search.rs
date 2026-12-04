@@ -1222,8 +1222,18 @@ fn optimize_inner<'a>(
         exhausted: false,
         scorer,
     };
-    let splits = limits.max_splits.min(paths.len()).min(limits.parts);
-    let count = proposal_count(paths.len(), 0, limits.parts, splits, limits.max_evaluations);
+    let splits = limits
+        .max_splits
+        .min(paths.len())
+        .min(input.0.to_usize().unwrap_or(usize::MAX));
+    let grid_splits = splits.min(limits.parts);
+    let count = proposal_count(
+        paths.len(),
+        0,
+        limits.parts,
+        grid_splits,
+        limits.max_evaluations,
+    );
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,
@@ -1353,22 +1363,23 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
+        if grid_splits >= 2
+            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
             && solver.supports_independent_grid()
         {
             let before = solver.evaluations;
-            let grid = solver.independent_grid(splits, &mut completed);
+            let grid = solver.independent_grid(grid_splits, &mut completed);
             independent_grid_evaluations = solver.evaluations - before;
             used_independent_grid = grid?;
         }
         if !used_independent_grid && !solver.exhausted {
-            if count > limits.max_evaluations && splits >= 2 {
+            if count > limits.max_evaluations && grid_splits >= 2 {
                 solver.seed_shared_pair_orders(&mut completed)?;
             }
-            if count > limits.max_evaluations && splits >= 3 {
-                solver.seed_large_splits(splits, &mut completed)?;
+            if count > limits.max_evaluations && grid_splits >= 3 {
+                solver.seed_large_splits(grid_splits, &mut completed)?;
             }
-            for k in 2..=splits {
+            for k in 2..=grid_splits {
                 solver.enumerate(&mut Vec::new(), limits.parts, k, &completed)?;
                 if solver.exhausted {
                     break;
