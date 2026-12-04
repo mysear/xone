@@ -80,6 +80,11 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 	if err := ctx.Err(); err != nil {
 		return RawBlock{}, domain.BlockRef{}, err
 	}
+	same := func(left, right domain.BlockRef) bool {
+		return left.Number == right.Number && left.TimestampMS == right.TimestampMS &&
+			rpc.SameEVMHash(left.Hash, right.Hash) && rpc.SameEVMHash(left.ParentHash, right.ParentHash)
+	}
+	readAncestors := false
 	for _, anchor := range anchors {
 		if ref.Number < anchor.Number {
 			return RawBlock{}, domain.BlockRef{}, bootstrap.ErrBaselineTooOld
@@ -91,13 +96,24 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 		}
 		confirmed := ref
 		if ref.Number > anchor.Number {
+			readAncestors = true
 			confirmed, err = a.Header(ctx, fmt.Sprintf("0x%x", anchor.Number))
 			if err != nil {
 				return RawBlock{}, domain.BlockRef{}, err
 			}
 		}
-		if confirmed.Number != anchor.Number || confirmed.TimestampMS != anchor.TimestampMS ||
-			!rpc.SameEVMHash(confirmed.Hash, anchor.Hash) || !rpc.SameEVMHash(confirmed.ParentHash, anchor.ParentHash) {
+		if !same(confirmed, anchor) {
+			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
+		}
+	}
+	if readAncestors {
+		// The provider may reorganize between the tag read and the numbered
+		// ancestor reads. Close the check on the same height and endpoint.
+		confirmed, err := a.Header(ctx, fmt.Sprintf("0x%x", ref.Number))
+		if err != nil {
+			return RawBlock{}, domain.BlockRef{}, err
+		}
+		if !same(confirmed, ref) {
 			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
 		}
 	}

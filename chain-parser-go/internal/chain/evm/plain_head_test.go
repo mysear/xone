@@ -45,6 +45,8 @@ func TestPlainHeadFallbackRequiresFreshAndConsistentProvider(t *testing.T) {
 					result = map[string]string{"hash": genesis}
 				case `"0x64"`:
 					result = anchor
+				case `"0x65"`:
+					result = head
 				default:
 					t.Errorf("unexpected block lookup %s", request.Params[0])
 				}
