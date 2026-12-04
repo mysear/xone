@@ -20,7 +20,7 @@ type nativeHeadProbe struct {
 	reader      *nativeProofReader
 	headersLeft int
 	maxAgeMS    uint64
-	seen        map[string]string
+	seen        map[string]RawBlock
 	firstStale  *rpc.Client
 }
 
@@ -28,7 +28,7 @@ func newNativeHeadProbe(limits ReceiptProofLimits, tag string, maxAgeMS uint64) 
 	if !movingHeadTag(tag) {
 		maxAgeMS = 0
 	}
-	return &nativeHeadProbe{headersLeft: limits.MaxHeaders, maxAgeMS: maxAgeMS, seen: map[string]string{}}
+	return &nativeHeadProbe{headersLeft: limits.MaxHeaders, maxAgeMS: maxAgeMS, seen: map[string]RawBlock{}}
 }
 
 func (p *nativeHeadProbe) header(tag string) (ChainHeaderCommitment, error) {
@@ -55,12 +55,12 @@ type nativeHeadView struct {
 
 // Two verified observations at one height must agree, even when a server
 // changes its answer between a tag and a subsequent numeric lookup.
-func (v nativeHeadView) remember(seen map[string]string) error {
+func (v nativeHeadView) remember(seen map[string]RawBlock) error {
 	for _, b := range []RawBlock{v.tip.Block, v.settled} {
-		if hash, ok := seen[b.Number]; ok && hash != b.Hash {
+		if prior, ok := seen[b.Number]; ok && prior.Hash != b.Hash {
 			return errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
 		}
-		seen[b.Number] = b.Hash
+		seen[b.Number] = b
 	}
 	return nil
 }
@@ -112,7 +112,9 @@ func (p *nativeHeadProbe) settledAncestor(tip ChainHeaderCommitment) (RawBlock, 
 		if err != nil {
 			return RawBlock{}, err
 		}
-		if child.ParentHash != parent.Block.Hash {
+		childTime, _ := checkedEVMTimestampMS(child.Timestamp)
+		parentTime, _ := checkedEVMTimestampMS(parent.Block.Timestamp)
+		if child.ParentHash != parent.Block.Hash || parentTime > childTime {
 			return RawBlock{}, errors.New("NATIVE_HEAD_SETTLEMENT_ANCESTRY")
 		}
 		child = parent.Block
@@ -151,25 +153,39 @@ func (p *nativeHeadProbe) selectView(r *nativeProofReader, tag string) (nativeHe
 		}
 		return empty, err
 	}
+	stale := err == bootstrap.ErrBaselineTooOld
 	known := slices.Sorted(maps.Keys(p.seen))
+	tipHeight, _ := canonicalIndex(view.tip.Block.Number)
+	tipTime, _ := checkedEVMTimestampMS(view.tip.Block.Timestamp)
+	for _, height := range known {
+		n, _ := canonicalIndex(height)
+		if n > tipHeight {
+			if stale {
+				return empty, bootstrap.ErrBaselineTooOld
+			}
+			return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
+		}
+		anchor := p.seen[height]
+		anchorTime, _ := checkedEVMTimestampMS(anchor.Timestamp)
+		if tipTime < anchorTime ||
+			(tipHeight-n == 1 && view.tip.Block.ParentHash != anchor.Hash) ||
+			(tipHeight == n && view.tip.Block.Hash != anchor.Hash) {
+			return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
+		}
+		if tipHeight != n {
+			if err = p.confirm(height, anchor.Hash); err != nil {
+				return empty, err
+			}
+		}
+	}
 	if conflict := view.remember(p.seen); conflict != nil {
 		return empty, conflict
 	}
-	if err == bootstrap.ErrBaselineTooOld {
+	if stale {
 		if p.firstStale == nil {
 			p.firstStale = r.client
 		}
-		return empty, err
-	}
-	freshHeight, _ := canonicalIndex(view.tip.Block.Number)
-	for _, height := range known {
-		n, _ := canonicalIndex(height)
-		if n > freshHeight {
-			return empty, errors.New("NATIVE_HEAD_PROVIDER_DISAGREEMENT")
-		}
-		if err = p.confirm(height, p.seen[height]); err != nil {
-			return empty, err
-		}
+		return empty, bootstrap.ErrBaselineTooOld
 	}
 	if p.firstStale != nil {
 		selected := r.client
