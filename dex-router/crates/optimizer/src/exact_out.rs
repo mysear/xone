@@ -69,6 +69,7 @@ pub struct ExactOutOptimization {
     pub refinement_deadline_hit: bool,
     pub grid_exhaustive: bool,
     pub used_independent_grid: bool,
+    pub independent_grid_evaluations: usize,
     /// Proof of the retained-scope required input when it ended refinement.
     pub attained_amount_bound: Option<Bound>,
     pub off_grid_evaluations: usize,
@@ -899,6 +900,7 @@ fn optimize_inner<'a>(
     let single_route_baseline = solver.best.clone();
     let single_route_evaluations = solver.evaluations;
     let mut used_independent_grid = false;
+    let mut independent_grid_evaluations = 0;
     let mut grid_exhaustive = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
@@ -992,7 +994,10 @@ fn optimize_inner<'a>(
         if limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
             && solver.supports_independent_grid()
         {
-            used_independent_grid = solver.independent_grid(splits, &mut completed)?;
+            let before = solver.evaluations;
+            let grid = solver.independent_grid(splits, &mut completed);
+            independent_grid_evaluations = solver.evaluations - before;
+            used_independent_grid = grid?;
         }
         if !used_independent_grid && !solver.exhausted {
             if splits >= 3 && count > limits.max_evaluations {
@@ -1059,6 +1064,7 @@ fn optimize_inner<'a>(
             && !work_exhausted
             && !solver.scorer.as_ref().is_some_and(|s| s.had_interruption()),
         used_independent_grid,
+        independent_grid_evaluations,
         attained_amount_bound,
         off_grid_evaluations: solver.off_grid_evaluations,
         off_grid_pending,

@@ -359,6 +359,7 @@ impl Api {
                     objective_bounds::AllocationBounds {
                         funds: Some(funds),
                         single_route_evaluations: optimized.single_route_evaluations,
+                        independent_grid_evaluations: optimized.independent_grid_evaluations,
                         deadline_hit: optimized.refinement_deadline_hit,
                         attained: optimized.attained_amount_bound.clone(),
                         off_grid_evaluations: optimized.off_grid_evaluations,

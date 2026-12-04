@@ -265,9 +265,15 @@ function renderQuote(q) {
   if (Number.isSafeInteger(allocation?.evaluations) && Number.isSafeInteger(allocation.maxEvaluations)) {
     const counts = [
       ['整单', allocation.singleRouteEvaluations],
-      ['网格内分片', allocation.gridRefinementEvaluations],
       ['网格外分片', allocation.offGridEvaluations ?? 0],
     ];
+    const independent = allocation.independentGridEvaluations;
+    const grid = allocation.gridRefinementEvaluations;
+    if (Number.isSafeInteger(independent) && Number.isSafeInteger(grid) && independent > 0 && independent <= grid) {
+      counts.splice(1, 0, ['独立池网格', independent], ['其他网格内评估', grid - independent]);
+    } else {
+      counts.splice(1, 0, ['网格内评估', grid]);
+    }
     const breakdown = counts.every(([, count]) => Number.isSafeInteger(count))
       ? `（${counts.map(([label, count]) => `${label} ${count}`).join('，')}）`
       : '';

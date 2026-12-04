@@ -254,6 +254,7 @@ fn calculate_inner(
                 objective_bounds::AllocationBounds {
                     funds,
                     single_route_evaluations: result.single_route_evaluations,
+                    independent_grid_evaluations: result.independent_grid_evaluations,
                     deadline_hit: result.refinement_deadline_hit,
                     attained: result.attained_amount_bound,
                     off_grid_evaluations: result.off_grid_evaluations,
@@ -390,6 +391,7 @@ fn calculate_inner(
                 objective_bounds::AllocationBounds {
                     funds,
                     single_route_evaluations: result.single_route_evaluations,
+                    independent_grid_evaluations: result.independent_grid_evaluations,
                     deadline_hit: result.refinement_deadline_hit,
                     attained: result.attained_amount_bound,
                     off_grid_evaluations: result.off_grid_evaluations,
