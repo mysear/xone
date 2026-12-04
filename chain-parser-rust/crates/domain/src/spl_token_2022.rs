@@ -146,7 +146,7 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
     use std::collections::BTreeMap;
 
     let mut banks = BTreeMap::new();
-    let mut clocks = BTreeMap::new();
+    let mut bank_contexts = BTreeMap::new();
     let mut mints = BTreeMap::new();
     let mut mint_decimals = BTreeMap::new();
     for pool in pools {
@@ -154,7 +154,11 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
             let token = state.token2022.as_ref();
             (
                 state.slot,
-                (state.timestamp, token.map(|token| token.bank_epoch)),
+                (
+                    state.timestamp,
+                    token.map(|token| token.bank_epoch),
+                    &state.token_program_code_sha256,
+                ),
                 token.map(|token| {
                     (
                         token.bank_epoch,
@@ -171,7 +175,11 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
             let token = state.token_2022.as_ref();
             (
                 state.bank_slot,
-                (state.bank_unix_timestamp, Some(state.bank_epoch)),
+                (
+                    state.bank_unix_timestamp,
+                    Some(state.bank_epoch),
+                    &state.token_program_code_sha256,
+                ),
                 token.map(|token| {
                     (
                         state.bank_epoch,
@@ -193,7 +201,11 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
             .map(|state| {
                 (
                     state.bank_slot,
-                    (state.bank_unix_timestamp, Some(state.bank_epoch)),
+                    (
+                        state.bank_unix_timestamp,
+                        Some(state.bank_epoch),
+                        &state.token_program_code_sha256,
+                    ),
                     [Some(state.mint0_decimals), Some(state.mint1_decimals)],
                 )
             })
@@ -201,21 +213,30 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                 pool.raydium_clmm.as_ref().map(|state| {
                     (
                         state.bank_slot,
-                        (state.bank_unix_timestamp, Some(state.bank_epoch)),
+                        (
+                            state.bank_unix_timestamp,
+                            Some(state.bank_epoch),
+                            &state.token_program_code_sha256,
+                        ),
                         [Some(state.mint0_decimals), Some(state.mint1_decimals)],
                     )
                 })
             })
             .map(|(slot, clock, decimals)| (slot, clock, None, [None, None], decimals));
-        for (slot, clock, identity, assets, decimals) in
+        for (slot, context, identity, assets, decimals) in
             [meteora, orca, raydium].into_iter().flatten()
         {
             let bank = (&pool.chain_key, slot);
-            let (timestamp, epoch) = clocks.entry(bank).or_insert(clock);
-            if *timestamp != clock.0 || matches!((*epoch, clock.1), (Some(a), Some(b)) if a != b) {
+            let (timestamp, epoch, token_code) = bank_contexts.entry(bank).or_insert(context);
+            if *timestamp != context.0
+                || matches!((*epoch, context.1), (Some(a), Some(b)) if a != b)
+            {
                 return Err(err("SOLANA_SNAPSHOT_CLOCK_CONFLICT"));
             }
-            *epoch = epoch.or(clock.1);
+            if *token_code != context.2 {
+                return Err(err("SOLANA_SHARED_SPL_TOKEN_PROGRAM_CONFLICT"));
+            }
+            *epoch = epoch.or(context.1);
             if let Some(identity) = identity {
                 if banks
                     .insert(bank, identity)

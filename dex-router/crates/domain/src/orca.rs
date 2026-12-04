@@ -33,7 +33,6 @@ pub(super) fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool
             state.programdata.as_str(),
             state.deployed_slot,
             state.program_code_sha256.as_str(),
-            state.token_program_code_sha256.as_str(),
         );
         if programs
             .insert(key, identity)
