@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V39";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V40";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -810,6 +810,8 @@ fn replay_exact_out(
         };
         let surplus_template = p.protocol == xone_domain::lfj::PROFILE
             || p.protocol == xone_domain::trident::PROFILE
+            || (p.curve_meta_underlying_index(&tokens[i]).is_some()
+                && p.curve_meta_underlying_index(&edge.to).is_some())
             || ((xone_domain::pump::supports_curve_profile(&p.protocol)
                 || xone_domain::pump_amm::supports_profile(&p.protocol))
                 && edge.zero_for_one

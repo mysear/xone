@@ -92,6 +92,18 @@ pub(crate) fn solve_exact_out<T>(
     trial: impl Fn(&BigUint) -> Result<T>,
     amount_out: impl Fn(&T) -> &BigUint,
 ) -> Result<T> {
+    let quote = solve_minimum_output(output, trial, &amount_out)?;
+    if amount_out(&quote) != output {
+        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
+    }
+    Ok(quote)
+}
+
+fn solve_minimum_output<T>(
+    output: &BigUint,
+    trial: impl Fn(&BigUint) -> Result<T>,
+    amount_out: impl Fn(&T) -> &BigUint,
+) -> Result<T> {
     ensure(output)?;
     let mut low = BigUint::one();
     let mut high = BigUint::one();
@@ -135,7 +147,7 @@ pub(crate) fn solve_exact_out<T>(
         }
         Err(_) => return Err(err("CURVE_EXACT_OUT_UNREACHABLE")),
     };
-    if amount_out(&quote) != output {
+    if amount_out(&quote) < output {
         return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
     }
     Ok(quote)
@@ -424,9 +436,8 @@ pub fn quote_meta_underlying_exact_in(
     }
 }
 
-/// Invert the composed underlying quote with the same bounded integer search
-/// used by the direct Curve ExactOut kernels. The final candidate is replayed
-/// once so unreachable rounded targets are rejected explicitly.
+/// Find the minimum input for the composed underlying exchange. The contract
+/// takes an output floor, so keep the actual amount when rounding skips it.
 #[allow(clippy::too_many_arguments)]
 pub fn quote_meta_underlying_exact_out(
     meta_balances: &[BigUint],
@@ -443,7 +454,7 @@ pub fn quote_meta_underlying_exact_out(
     if output.is_zero() {
         return Err(err("CURVE_EXACT_OUT_ZERO"));
     }
-    solve_exact_out(
+    solve_minimum_output(
         output,
         |input| {
             quote_meta_underlying_exact_in(

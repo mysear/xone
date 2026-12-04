@@ -487,6 +487,7 @@ impl Api {
             ("orca-whirlpools-adaptive-dynamic", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT"),
             ("orca-whirlpools-adaptive-token2022", "SINGLE_POOL_TOKEN2022_NET_EXACT_OUTPUT"),
             ("lfj-lb-v21", "SINGLE_POOL_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
+            ("curve-metausd-direct", "CURVE_UNDERLYING_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
             (xone_domain::trident::PROFILE, "BENTO_SHARE_PATH_MINIMUM_TARGET"),
         ]);
         let mut quality = json!({"costRanking":cost_fallback::ranking(true),"budgetExhausted": candidates.budget_exhausted || optimized.budget_exhausted,
