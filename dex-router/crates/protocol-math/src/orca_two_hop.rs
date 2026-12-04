@@ -122,6 +122,7 @@ impl<'a> Pair<'a> {
     fn settle(&self, first: Swap, second: Swap, gross: u64) -> Result<TwoHopSwap> {
         let fee = self.fee(gross);
         let net = gross - fee;
+        let first_after = state(&first.next_pool)?;
         let second_after = state(&second.next_pool)?;
         let credit = vault(second_after, self.second_input_is_a)
             .checked_sub(vault(self.second, self.second_input_is_a));
@@ -129,6 +130,8 @@ impl<'a> Pair<'a> {
             || first.amount_out != amount(net)
             || second.consumed_in != amount(gross)
             || credit != Some(net)
+            || withheld_delta(self.first, first_after, !self.first_input_is_a)? != Some(0)
+            || withheld_delta(self.second, second_after, self.second_input_is_a)? != Some(fee)
         {
             return Err(err("ORCA_TWO_HOP_INTERMEDIATE_AMOUNT_MISMATCH"));
         }
@@ -186,4 +189,18 @@ fn asset(
             tokens.token1.as_ref()
         }
     })
+}
+
+fn withheld_delta(
+    before: &OrcaWhirlpoolState,
+    after: &OrcaWhirlpoolState,
+    a: bool,
+) -> Result<Option<u64>> {
+    match (asset(before, a), asset(after, a)) {
+        (Some(before), Some(after)) => {
+            Ok(after.withheld_fee()?.checked_sub(before.withheld_fee()?))
+        }
+        (None, None) => Ok(Some(0)),
+        _ => Ok(None),
+    }
 }
