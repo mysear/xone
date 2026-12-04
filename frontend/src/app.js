@@ -1,8 +1,8 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=funded-quote-feedback';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=trident-execution';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
+const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
 const walletState={wallets:[],connection:null,unsubscribe:null,signed:null,receipt:null,receiptBase:null,receiptSeq:0,timer:null,submitting:false,signing:false};
 const apiBase = $('apiBase');
 const maxHopsInput = $('maxHops');
@@ -32,6 +32,8 @@ function resetPreparation(message='') {
   state.prepareAbort?.abort();
   state.independentAbort?.abort();
   state.preparation=null;
+  state.transactionTemplate=null;
+  $('downloadButton').textContent='下载待签名交易';
   state.independent=null;
   resetWalletSigning();
   $('downloadButton').disabled=true;
@@ -187,7 +189,9 @@ function preparationAvailable(q=state.quote) {return Boolean(q&&(evmPreparationP
 function updateExecutionButton() {
   const button=$('prepareButton');
   button.disabled=state.estimating || !chain()?.ready;
-  button.textContent=preparationAvailable(state.quote||state.estimate)?'检查执行账户':'获取交易报价';
+  const quote=state.quote||state.estimate;
+  button.textContent=tridentBuildAvailable(quote,chain())?'构建交易模板':
+    preparationAvailable(quote)?'检查执行账户':'获取交易报价';
 }
 async function fetchQuote(body, controller) {
   const timeout=setTimeout(()=>controller.abort(),35000);
@@ -252,7 +256,10 @@ function renderQuote(q) {
   if (!q.estimateOnly) details.push(['Quote ID',q.quoteId],['计划哈希',q.planHash],['最小到账',q.minBuyAmount],['验证',q.verification?.level],...quoteFundingRows(q));
   $('resultHeading').textContent=q.estimateOnly?'兑换量估算':'交易报价';
   $('result').className='';
-  $('result').innerHTML=`<div class="metric-grid"><div class="metric"><span>${q.estimateOnly?'预计买入数量':'买入数量'}（最小单位）</span><strong data-testid="buy-amount">${esc(q.grossBuyAmount||q.buyAmount||'—')}</strong></div><div class="metric"><span>${q.estimateOnly?'预计卖出数量':'报价消耗输入'}（最小单位）</span><strong data-testid="sell-amount">${esc(q.requiredSellAmount||q.consumedIn||'—')}</strong></div></div><h3>本次报价路线（${routes.length} 条）</h3>${routes.map((r,i)=>{const v=routeView(r);return `<div class="route"><strong>#${i+1} ${esc(v.protocols.join(' / '))}</strong><br><small>${esc(v.tokens.join(' → '))}<br>Pool: ${esc(v.pools.join(' → '))}<br>input ${esc(v.input)} · output ${esc(v.output)}</small></div>`;}).join('')}<div class="details">${details.map(([k,v])=>`<div><b>${esc(k)}：</b>${esc(v??'—')}</div>`).join('')}</div>`;
+  $('result').innerHTML=`<div class="metric-grid"><div class="metric"><span>${q.estimateOnly?'预计买入数量':'买入数量'}（最小单位）</span><strong data-testid="buy-amount">${esc(q.grossBuyAmount||q.buyAmount||'—')}</strong></div><div class="metric"><span>${q.estimateOnly?'预计卖出数量':'报价消耗输入'}（最小单位）</span><strong data-testid="sell-amount">${esc(q.requiredSellAmount||q.consumedIn||'—')}</strong></div></div><h3>本次报价路线（${routes.length} 条）</h3>${routes.map((r,i)=>{const settlement=q.routeSettlements?.find(entry=>entry.routeIndex===i);
+    const v=routeView(r,settlement);
+    const trace=v.settlements?.map(({amount,unit})=>`${esc(amount)} ${unit==='bentobox-share'?'BentoBox 份额':'最小单位'}`).join(' → ');
+    return `<div class="route"><strong>#${i+1} ${esc(v.protocols.join(' / '))}</strong><br><small>${esc(v.tokens.join(' → '))}<br>Pool: ${esc(v.pools.join(' → '))}<br>input ${esc(v.input)} · output ${esc(v.output)}${trace?`<br>逐跳金额：${trace}`:''}</small></div>`;}).join('')}<div class="details">${details.map(([k,v])=>`<div><b>${esc(k)}：</b>${esc(v??'—')}</div>`).join('')}</div>`;
 }
 $('quoteForm').addEventListener('submit',async event=>{
   event.preventDefault(); invalidate('计算中…'); error(''); const seq=state.quoteSeq;
@@ -322,6 +329,27 @@ $('prepareButton').addEventListener('click',async()=>{
     state.quote=q;
     modes();
     renderQuote(q);
+    if (tridentBuildAvailable(q,chain())) {
+      $('preparation').textContent='正在构建交易模板并核对报价区块…';
+      const template=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/build`,{
+        method:'POST',body:'{}',signal:controller.signal
+      });
+      if (!current()) return;
+      validateQuoteView(q);
+      if (Date.now()>=q.validity.expiresAtMs) throw new Error('QUOTE_EXPIRED');
+      if (!tridentBuildMatches(template,q,caller.toLowerCase())) throw new Error('交易模板与当前报价不一致');
+      state.transactionTemplate=template;
+      $('downloadButton').textContent='下载交易模板';
+      $('downloadButton').disabled=false;
+      const approval=template.callerApproval;
+      const {gasEstimate,simulation}=template.nodeObservation||{};
+      const approvalText=approval.status==='SUFFICIENT'?'授权覆盖输入上限':
+        approval.status==='APPROVAL_REQUIRED'?`需要授权 ${approval.requiredInput} 最小单位给 ${approval.spender}`:'授权状态待确认';
+      const simulationText=simulation?` · 模拟扣款 ${simulation.spent}，到账 ${simulation.received}（最小单位）`:'';
+      const gasText=gasEstimate?` · Gas 估算 ${gasEstimate.gasUnits}，基础费估算 ${gasEstimate.estimatedBaseFee} 原生最小单位`:'';
+      $('preparation').textContent=`交易模板可下载 · 区块 ${template.snapshotRef.block.number_or_slot} · ${approvalText}${simulationText}${gasText}`;
+      return;
+    }
     if (!preparationAvailable(q)) {
       $('preparation').textContent='当前报价路线尚未提供执行准备能力。';
       return;
@@ -391,9 +419,10 @@ $('independentButton').addEventListener('click',async()=>{
   finally{if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq)$('independentButton').disabled=false;}
 });
 $('downloadButton').addEventListener('click',()=>{
-  if (!state.preparation?.ready || !state.quote) return;
+  const template=state.transactionTemplate;
+  if ((!state.preparation?.ready && !template) || !state.quote) return;
   if (Date.now()>=state.quote.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
-  const url=URL.createObjectURL(new Blob([JSON.stringify(state.preparation,null,2)],{type:'application/json'})); const a=document.createElement('a'); a.href=url;a.download=`xone-unsigned-${state.quote.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  const url=URL.createObjectURL(new Blob([JSON.stringify(template||state.preparation,null,2)],{type:'application/json'})); const a=document.createElement('a'); a.href=url;a.download=`xone-${template?'template':'unsigned'}-${state.quote.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 $('chainKey').addEventListener('change',()=>{
   clearQuoteAmounts(true, true);

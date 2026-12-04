@@ -38,15 +38,48 @@ export function minimumQuoteHops(pools, sellToken, buyToken, kind, limit, {funde
   }
   return null;
 }
-export function routeView(route) {
+export function routeView(route, settlement) {
   const path = route.path || route;
+  const tokens = path.tokens || [];
+  const amounts = settlement?.amounts ?? path.amounts;
+  const units = settlement?.amountUnits ?? path.amount_units;
+  const hasTrace = Array.isArray(amounts) && Array.isArray(units) && tokens.length === amounts.length
+    && tokens.length === units.length && units.every(unit => ['token-atom', 'bentobox-share'].includes(unit));
   return {
-    tokens: path.tokens || [],
+    tokens,
     pools: (path.edges || []).map(e => e.pool_id || e.poolId),
     protocols: [...new Set((path.edges || []).map(e => e.protocol))],
     input: route.amount_in ?? route.amountIn ?? path.amount_in ?? '—',
     output: route.amount_out ?? route.amountOut ?? path.amount_out ?? '—',
+    ...(hasTrace ? {settlements: amounts.map((amount, i) => ({amount, unit: units[i]}))} : {}),
   };
+}
+
+export function tridentBuildAvailable(quote, chain) {
+  if (!quote?.chainKey?.startsWith('evm:') || chain?.chainKey !== quote.chainKey || quote.routes?.length !== 1) return false;
+  const route = quote.routes[0];
+  const edges = route.path?.edges ?? route.edges ?? [];
+  return edges.length > 0 && edges.length <= 8 && edges.every(edge =>
+    edge.protocol === 'sushiswap-trident-constant-product' && chain.pools?.some(pool =>
+      pool.available && pool.poolId === edge.pool_id && pool.protocol === edge.protocol &&
+      pool.transactionBuildEndpoint === '/v1/quotes/{id}/build' &&
+      !(pool.estimateOnlyQuoteModes || []).includes(quote.kind)));
+}
+
+export function tridentBuildMatches(build, quote, caller) {
+  const tx = build?.transaction;
+  const boundTx = build?.binding?.transaction;
+  const approval = build?.callerApproval;
+  const block = quote?.snapshotRef?.block;
+  return Boolean(block?.hash && build?.quoteId === quote.quoteId && build.quoteKind === quote.kind &&
+    build.quoteViewId === quote.quoteViewId && build.planHash === quote.planHash &&
+    build.snapshotRef?.block?.hash === block.hash &&
+    /^[0-9a-f]{64}$/.test(build.bindingHash) && build.binding?.binding_hash === build.bindingHash &&
+    tx?.chain_key === quote.chainKey && tx.from === caller && /^0x[0-9a-f]{40}$/.test(tx.to) &&
+    /^0x(?:[0-9a-f]{2})+$/.test(tx.data) && tx.value === '0' &&
+    boundTx?.chain_key === tx.chain_key && boundTx.from === tx.from && boundTx.to === tx.to &&
+    boundTx.data === tx.data && boundTx.value === tx.value &&
+    approval?.bindingHash === build.bindingHash && approval.owner === caller && approval.spender === tx.to);
 }
 export function estimateCandidatePools(quote, chain) {
   const ids = quote?.quality?.candidatePoolIds ?? quote?.quality?.candidateSearch?.candidatePoolIds;
