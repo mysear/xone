@@ -357,10 +357,6 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 	changed := d.Version != 2 || d.DatasetID != dataset || d.Revision != revision
 	if changed {
 		if d.FactBlocks > 0 {
-			old, e := json.Marshal(d)
-			if e != nil {
-				return e
-			}
 			oldDataset, oldRevision := d.DatasetID, d.Revision
 			if oldDataset == "" {
 				oldDataset = "legacy-unscoped-v1"
@@ -370,14 +366,28 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 			}
 			key := []byte("history/manifests/" + oldDataset + "/" + oldRevision)
 			priorSize := 0
-			if prior, closer, err := q.store.db.Get(key); err == nil {
-				priorSize = len(prior)
+			var prior historyQueueDisk
+			if raw, closer, err := q.store.db.Get(key); err == nil {
+				priorSize = len(raw)
+				valid := priorSize <= 4<<20 && json.Unmarshal(raw, &prior) == nil
 				closer.Close()
+				if !valid || prior.Version != d.Version || prior.DatasetID != d.DatasetID ||
+					prior.Revision != d.Revision || prior.Chain != d.Chain || prior.Owner != d.Owner ||
+					prior.Assignment > q.store.assignment {
+					return ErrHistoryState
+				}
+				if err = validateHistoryDisk(prior); err != nil {
+					return err
+				}
 			} else if !errors.Is(err, pebble.ErrNotFound) {
 				return err
 			}
 			if priorSize > d.Bytes {
 				return ErrHistoryState
+			}
+			old, e := archiveHistoryCoverage(*d, prior.Jobs)
+			if e != nil {
+				return e
 			}
 			additional := len(old) - priorSize
 			if additional > q.options.MaxBytes-d.Bytes {
@@ -430,6 +440,51 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 	d.OwnerGeneration = q.store.durable.OnlineGeneration
 	d.CanonicalEpoch = q.store.durable.CanonicalEpoch
 	return nil
+}
+
+func archiveHistoryCoverage(d historyQueueDisk, prior []HistoryJob) ([]byte, error) {
+	ranges := make([]HistoryJob, 0, len(d.Jobs)+len(prior))
+	for _, jobs := range [][]HistoryJob{d.Jobs, prior} {
+		for _, job := range jobs {
+			if job.Next > job.From {
+				ranges = append(ranges, HistoryJob{
+					From: job.From, To: job.Next - 1, Next: job.Next, Done: true, LastHash: job.LastHash,
+				})
+			}
+		}
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].From < ranges[j].From })
+	d.Jobs = make([]HistoryJob, 0, len(ranges))
+	d.FactBlocks = 0
+	for _, covered := range ranges {
+		if len(d.Jobs) > 0 {
+			last := &d.Jobs[len(d.Jobs)-1]
+			if covered.From <= last.Next {
+				switch {
+				case covered.Next > last.Next:
+					d.FactBlocks += covered.Next - last.Next
+					last.To, last.Next, last.LastHash = covered.To, covered.Next, covered.LastHash
+				case covered.Next == last.Next:
+					if last.LastHash == "" {
+						last.LastHash = covered.LastHash
+					} else if covered.LastHash != "" && covered.LastHash != last.LastHash {
+						return nil, ErrHistoryState
+					}
+				}
+				continue
+			}
+		}
+		d.Jobs = append(d.Jobs, covered)
+		d.FactBlocks += covered.Next - covered.From
+	}
+	if len(d.Jobs) > maxHistoryJobRecords {
+		return nil, ErrHistoryCapacity
+	}
+	raw, err := json.Marshal(d)
+	if len(raw) > 4<<20 {
+		return nil, ErrHistoryCapacity
+	}
+	return raw, err
 }
 
 // Restore only the contiguous prefix of each requested interval, and only
