@@ -39,7 +39,10 @@ def audit_archive(directory, blocks, endpoints=ENDPOINTS):
         methods[source][method] += 1
         error = {'provider': providers[source], 'method': method, 'params': params, 'file': path.name}
         if isinstance(status, TransportFailure):
-            errors.append(dict(error, transport_failure=dict(phase=status.phase, reason=status.reason)))
+            failure = dict(phase=status.phase, reason=status.reason)
+            if status.response_limit:
+                failure['response_limit'] = status.response_limit
+            errors.append(dict(error, transport_failure=failure))
             continue
         if status != 200:
             errors.append(dict(error, http_status=status))

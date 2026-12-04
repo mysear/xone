@@ -98,6 +98,11 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		if err := c.recordResponse(ctx, endpointID(url), method, requestBytes, b, res.StatusCode); err != nil {
 			return err
 		}
+	} else {
+		failure := TransportFailure{Phase: "body", Reason: "response_limit", ResponseLimit: c.MaxBytes}
+		if err := c.recordTransportObservation(ctx, endpointID(url), method, requestBytes, failure); err != nil {
+			return err
+		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()

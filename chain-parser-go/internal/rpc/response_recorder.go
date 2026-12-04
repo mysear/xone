@@ -23,8 +23,9 @@ type ResponseRecorder func(ctx context.Context, providerID, method string, param
 type HTTPResponseRecorder func(ctx context.Context, providerID, method string, params json.RawMessage, response []byte, status int) error
 
 type TransportFailure struct {
-	Phase  string `json:"phase"`
-	Reason string `json:"reason"`
+	Phase         string `json:"phase"`
+	Reason        string `json:"reason"`
+	ResponseLimit int    `json:"response_limit,omitempty"`
 }
 
 // TransportFailureRecorder receives a failed request with no complete body.
@@ -100,12 +101,16 @@ func (c *Client) recordResponse(ctx context.Context, providerID, method string, 
 }
 
 func (c *Client) recordTransportFailure(ctx context.Context, providerID, method string, request []byte, phase string, cause error) error {
-	scope, _ := ctx.Value(transportRecordingScopeKey{}).(context.Context)
-	if scope == nil || scope.Err() != nil || errors.Is(ctx.Err(), context.Canceled) {
-		return nil
-	}
 	reason := transportFailureReason(cause)
 	if reason == "" {
+		return nil
+	}
+	return c.recordTransportObservation(ctx, providerID, method, request, TransportFailure{Phase: phase, Reason: reason})
+}
+
+func (c *Client) recordTransportObservation(ctx context.Context, providerID, method string, request []byte, failure TransportFailure) error {
+	scope, _ := ctx.Value(transportRecordingScopeKey{}).(context.Context)
+	if scope == nil || scope.Err() != nil || errors.Is(ctx.Err(), context.Canceled) {
 		return nil
 	}
 	state := c.recorderState()
@@ -117,7 +122,7 @@ func (c *Client) recordTransportFailure(ctx context.Context, providerID, method 
 	}
 	method, params, err := recordedRequest(method, request)
 	if err == nil {
-		err = record(scope, providerID, method, params, TransportFailure{Phase: phase, Reason: reason})
+		err = record(scope, providerID, method, params, failure)
 	}
 	return responseRecordingError(scope, providerID, err)
 }

@@ -69,6 +69,7 @@ def sealed_payload(path, file_budget, expected_chain='evm:1', *, with_capture_ti
 class TransportFailure(NamedTuple):
     phase: str
     reason: str
+    response_limit: int = 0
 
 
 def rpc_observation(owner, data, identity, methods):
@@ -80,9 +81,14 @@ def rpc_observation(owner, data, identity, methods):
         require(set(observation) == {'source_kind', 'method', 'params', 'transport_failure'}
                 and observation['method'] in methods and isinstance(observation['params'], list), 'CAPTURE_METHOD')
         failure = observation['transport_failure']
-        require(isinstance(failure, dict) and set(failure) == {'phase', 'reason'}
-                and failure['phase'] in ('request', 'body') and failure['reason'] in ('timeout', 'network'),
-                'CAPTURE_TRANSPORT_FAILURE')
+        require(isinstance(failure, dict), 'CAPTURE_TRANSPORT_FAILURE')
+        if failure.get('reason') == 'response_limit':
+            require(set(failure) == {'phase', 'reason', 'response_limit'} and failure['phase'] == 'body'
+                    and type(failure['response_limit']) is int and 0 < failure['response_limit'] <= 64 << 20,
+                    'CAPTURE_TRANSPORT_FAILURE')
+        else:
+            require(set(failure) == {'phase', 'reason'} and failure['phase'] in ('request', 'body')
+                    and failure['reason'] in ('timeout', 'network'), 'CAPTURE_TRANSPORT_FAILURE')
         return observation['method'], observation['params'], b'', TransportFailure(**failure)
     status=observation.pop('http_status', 200)
     require(type(status) is int and 100 <= status <= 999, 'CAPTURE_HTTP_STATUS')
@@ -145,7 +151,22 @@ class RecordedRPC:
                     status=200
                 if isinstance(status, TransportFailure):
                     self.close_connection = True
-                    if status.reason == 'timeout':
+                    if status.reason == 'response_limit':
+                        # Only the byte count is evidence. Replay the limit
+                        # with bounded padding, never with invented RPC data.
+                        remaining = status.response_limit + 1
+                        self.send_response(200)
+                        self.send_header('Content-Length', str(remaining))
+                        self.end_headers()
+                        padding = b' ' * 65536
+                        try:
+                            while remaining:
+                                count = min(remaining, len(padding))
+                                self.wfile.write(padding[:count])
+                                remaining -= count
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                    elif status.reason == 'timeout':
                         # Keep the request unanswered until the replay client's
                         # own deadline disconnects. Bound a misbehaving client.
                         self.connection.settimeout(60)
