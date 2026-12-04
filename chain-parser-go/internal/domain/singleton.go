@@ -59,15 +59,11 @@ func (v ConcentratedState) Validate(protocol string) error {
 		if e != nil {
 			return e
 		}
-		for bit := 0; bit < 256; bit++ {
-			if bitmap.Big().Bit(bit) != 0 {
-				tick := (int64(w.WordPos)*256 + int64(bit)) * int64(v.TickSpacing)
-				if tick < int64(MinV3Tick) || tick > int64(MaxV3Tick) {
-					return errors.New("SINGLETON_BITMAP_TICK_RANGE")
-				}
-				expected = append(expected, int32(tick))
-			}
+		ticks, e := V3BitmapTicks(w.WordPos, v.TickSpacing, bitmap.Big())
+		if e != nil {
+			return errors.New("SINGLETON_BITMAP_TICK_RANGE")
 		}
+		expected = append(expected, ticks...)
 	}
 	lo := int64(v.TickWords[0].WordPos) * 256 * int64(v.TickSpacing)
 	hi := (int64(v.TickWords[len(v.TickWords)-1].WordPos) + 1) * 256 * int64(v.TickSpacing)

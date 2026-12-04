@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/sha3"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // Storage/getter layouts are pinned to Uniswap/v4-core
@@ -234,19 +235,32 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 		}
 	}
 
-	call := func(data string, words int) ([]byte, error) {
+	callValidated := func(data string, words int, validate func([]byte) error) ([]byte, error) {
 		var result string
-		if err := a.Client.Call(ctx, "eth_call", []any{map[string]string{"to": v.Manager, "data": data}, anchor}, &result); err != nil {
+		var decoded []byte
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_call", []any{map[string]string{"to": v.Manager, "data": data}, anchor}, &result, func(candidate *string) error {
+			if !strings.HasPrefix(*candidate, "0x") {
+				return errors.New("SINGLETON_ABI_ENCODING")
+			}
+			raw, err := hex.DecodeString((*candidate)[2:])
+			if err != nil || len(raw) != words*32 {
+				return errors.New("SINGLETON_ABI_SIZE")
+			}
+			if validate != nil {
+				if err = validate(raw); err != nil {
+					return err
+				}
+			}
+			decoded = raw
+			return nil
+		})
+		if err != nil {
 			return nil, fmt.Errorf("SINGLETON_RPC_CALL: %w", err)
 		}
-		if !strings.HasPrefix(result, "0x") {
-			return nil, errors.New("SINGLETON_ABI_ENCODING")
-		}
-		raw, err := hex.DecodeString(result[2:])
-		if err != nil || len(raw) != words*32 {
-			return nil, errors.New("SINGLETON_ABI_SIZE")
-		}
-		return raw, nil
+		return decoded, nil
+	}
+	call := func(data string, words int) ([]byte, error) {
+		return callValidated(data, words, nil)
 	}
 	rawBytes, _ := hex.DecodeString(rawID[2:])
 	base := singletonMappingSlot(rawBytes, singletonSlotOffset(make([]byte, 32), 6))
@@ -376,32 +390,32 @@ func (a *Adapter) readSingletonCLSnapshot(ctx context.Context, p config.PoolConf
 	}
 	initialized := []int32{}
 	for pos := lower; pos <= upper; pos++ {
-		var b []byte
+		data := singletonSelector("getPoolBitmapInfo(bytes32,int16)") + rawID[2:] + signedArg(pos)
 		if p.Protocol == "uniswap-v4" {
 			key, _ := hex.DecodeString(signedArg(pos))
-			b, err = extsload(singletonMappingSlot(key, singletonSlotOffset(base, 5)))
-		} else {
-			b, err = call(singletonSelector("getPoolBitmapInfo(bytes32,int16)")+rawID[2:]+signedArg(pos), 1)
+			slot := singletonMappingSlot(key, singletonSlotOffset(base, 5))
+			data = singletonSelector("extsload(bytes32)") + hex.EncodeToString(slot)
 		}
+		var ticks []int32
+		b, err := callValidated(data, 1, func(word []byte) error {
+			var err error
+			ticks, err = domain.V3BitmapTicks(pos, v.TickSpacing, new(big.Int).SetBytes(word))
+			if err != nil {
+				return errors.New("SINGLETON_BITMAP_TICK_RANGE")
+			}
+			return nil
+		})
 		if err != nil {
 			return domain.Pool{}, err
 		}
+		if len(initialized)+len(ticks) > int(v.MaxInitializedTicks) {
+			return fail("SINGLETON_INITIALIZED_TICK_BUDGET")
+		}
 		bitmap := new(big.Int).SetBytes(b)
 		core.TickWords = append(core.TickWords, domain.V3BitmapWord{WordPos: pos, Bitmap: domain.Amount(bitmap.String())})
-		for bit := 0; bit < 256; bit++ {
-			if bitmap.Bit(bit) == 0 {
-				continue
-			}
-			index := (int64(pos)*256 + int64(bit)) * int64(v.TickSpacing)
-			if index < int64(domain.MinV3Tick) || index > int64(domain.MaxV3Tick) {
-				return fail("SINGLETON_BITMAP_TICK_RANGE")
-			}
-			initialized = append(initialized, int32(index))
-			if len(initialized) > int(v.MaxInitializedTicks) {
-				return fail("SINGLETON_INITIALIZED_TICK_BUDGET")
-			}
-		}
+		initialized = append(initialized, ticks...)
 	}
+
 	// Both pinned cores floor MIN_TICK/tickSpacing (unlike V3's truncation).
 	numTicks := domain.MaxV3Tick/v.TickSpacing - floorDiv(domain.MinV3Tick, v.TickSpacing) + 1
 	maxGross := new(big.Int).Quo(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)), big.NewInt(int64(numTicks)))
