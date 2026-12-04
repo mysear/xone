@@ -1261,9 +1261,23 @@ fn optimize_inner<'a>(
             // a full order when used for only part of the input.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
-            let seeds = capacity_seeds(pools, input, splits, None, false, paths.iter().enumerate().map(|(index, path)| {
+            let probes = paths.iter().enumerate().map(|(index, path)| {
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
-            }));
+            });
+            let mut efficient_probes = probes.clone().collect::<Vec<_>>();
+            efficient_probes.sort_by(|(left, _, _, _), (right, _, _, _)| {
+                let left = &paths[*left];
+                let right = &paths[*right];
+                xone_routing::compare_output_rates(
+                    (&left.amount_out, &left.amount_in),
+                    (&right.amount_out, &right.amount_in),
+                )
+                .then_with(|| right.amount_in.cmp(&left.amount_in))
+            });
+            let seeds = capacity_seeds(
+                pools, input, splits, None, false, efficient_probes.iter().copied(),
+            )
+            .chain(capacity_seeds(pools, input, splits, None, false, probes));
             for seed in seeds {
                 if solver.evaluations == limits.max_evaluations
                     || (solver.best.is_some() && solver.evaluations >= improvement_limit)
