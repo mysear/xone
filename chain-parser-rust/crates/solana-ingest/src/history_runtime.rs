@@ -2184,6 +2184,12 @@ impl PublicSource {
         if floor == head.parent && hash != c.head.parent_hash {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
+        // Splitting the durable queue depends on this observation. Close
+        // the read on the same source after checking its retained block.
+        let closing = self.head_receipts(c).await?;
+        if closing.parent != head.parent || closing.time_and_height != head.time_and_height {
+            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
+        }
         Ok(RetentionObservation {
             slot: floor,
             source: self.source.fingerprint.clone(),
