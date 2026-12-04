@@ -930,6 +930,11 @@ func (a *Adapter) readNativeContractAccountProof(ctx context.Context, anchor Exe
 	return out, used, nil
 }
 
+func numberedProofFallback(err error) bool {
+	return err != nil && !errors.Is(err, rpc.ErrRecordingFailed) &&
+		(err.Error() == "RPC_ERROR_-32602" || errors.Is(err, rpc.ErrProofBlockStateUnavailable))
+}
+
 func (r *nativeProofReader) proveExecutionAccount(anchor ExecutionStateAnchor, address string, physicalKeys []string) (VerifiedAccountCommitment, error) {
 	var empty VerifiedAccountCommitment
 	args := []any{strings.ToLower(address), physicalKeys, map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true}}
@@ -938,8 +943,7 @@ func (r *nativeProofReader) proveExecutionAccount(anchor ExecutionStateAnchor, a
 	var err error
 	if !useNumber {
 		raw, err = r.call("eth_getProof", args)
-		useNumber = err != nil && !errors.Is(err, rpc.ErrRecordingFailed) &&
-			(err.Error() == "RPC_ERROR_-32602" || errors.Is(err, rpc.ErrProofBlockStateUnavailable))
+		useNumber = numberedProofFallback(err)
 	}
 	if useNumber {
 		// The number is a transport selector only. Verification still uses the

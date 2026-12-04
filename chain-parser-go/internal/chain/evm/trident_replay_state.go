@@ -65,12 +65,12 @@ func (a *Adapter) ReadTridentReplayAccounts(ctx context.Context, block domain.Bl
 	if err != nil {
 		return result, err
 	}
-	height := fmt.Sprintf("0x%x", block.Number)
+	numberedProof := false
 	anchor := map[string]any{"blockHash": block.Hash, "requireCanonical": true}
 	result.StateRoot = proofAnchor.StateRoot
 	for _, request := range requests {
 		slots := append([]string{}, request.Slots...)
-		proof, err := a.readTridentProof(ctx, proofAnchor, height, request.Address, slots)
+		proof, err := a.readTridentProof(ctx, proofAnchor, request.Address, slots, &numberedProof)
 		if err != nil {
 			return TridentReplayAccounts{}, err
 		}

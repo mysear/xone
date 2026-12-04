@@ -211,8 +211,8 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	if err != nil {
 		return err
 	}
-	height := fmt.Sprintf("0x%x", block.Number)
-	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, height, token, runtime, []string{implementationSlot})
+	numberedProof := false
+	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, token, runtime, []string{implementationSlot}, &numberedProof)
 	if err != nil {
 		return err
 	}
@@ -231,7 +231,7 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	if err != nil {
 		return err
 	}
-	_, err = a.readTridentAccountProof(ctx, proofAnchor, height, expected.Address, implementation, []string{})
+	_, err = a.readTridentAccountProof(ctx, proofAnchor, expected.Address, implementation, []string{}, &numberedProof)
 	return err
 }
 
@@ -266,8 +266,8 @@ func (a *Adapter) observedTridentStateAnchor(ctx context.Context, block domain.B
 	}, nil
 }
 
-func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionStateAnchor, height, address string, runtime []byte, slots []string) (VerifiedAccountCommitment, error) {
-	proof, err := a.readTridentProof(ctx, anchor, height, address, slots)
+func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionStateAnchor, address string, runtime []byte, slots []string, numbered *bool) (VerifiedAccountCommitment, error) {
+	proof, err := a.readTridentProof(ctx, anchor, address, slots, numbered)
 	if err != nil {
 		return VerifiedAccountCommitment{}, err
 	}
@@ -277,10 +277,10 @@ func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionS
 	return proof, nil
 }
 
-func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnchor, height, address string, slots []string) (VerifiedAccountCommitment, error) {
+func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnchor, address string, slots []string, numbered *bool) (VerifiedAccountCommitment, error) {
 	var raw json.RawMessage
 	var proof VerifiedAccountCommitment
-	_, err := rpc.CallValidated(ctx, a.Client, "eth_getProof", []any{address, slots, height}, &raw, func(candidate *json.RawMessage) error {
+	validate := func(candidate *json.RawMessage) error {
 		verified, err := VerifyExecutionAccountProof(ctx, anchor, *candidate, min(a.Client.MaxBytes, 1<<20))
 		if err != nil {
 			return err
@@ -295,9 +295,22 @@ func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnc
 		}
 		proof = verified
 		return nil
-	})
+	}
+	read := func(selector any) error {
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_getProof", []any{address, slots, selector}, &raw, validate)
+		return err
+	}
+	if !*numbered {
+		err := read(map[string]any{"blockHash": anchor.BlockHash, "requireCanonical": true})
+		if !numberedProofFallback(err) {
+			return proof, err
+		}
+	}
+	// Changing the transport selector keeps validation bound to the same root.
+	err := read(fmt.Sprintf("0x%x", anchor.Height))
 	if err != nil {
 		return VerifiedAccountCommitment{}, err
 	}
+	*numbered = true
 	return proof, nil
 }
