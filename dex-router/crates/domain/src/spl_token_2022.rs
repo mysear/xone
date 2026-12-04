@@ -140,12 +140,14 @@ impl TransferFeeAccount {
     }
 }
 
-/// Bind executable and mint bytes to the same slot across Solana adapters.
+/// Bind executable identity, mint ownership, and known decimals across
+/// Solana pools from the same bank.
 pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
     use std::collections::BTreeMap;
 
     let mut banks = BTreeMap::new();
     let mut mints = BTreeMap::new();
+    let mut mint_decimals = BTreeMap::new();
     for pool in pools {
         let meteora = pool.meteora.as_ref().map(|state| {
             let token = state.token2022.as_ref();
@@ -160,6 +162,7 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                     )
                 }),
                 [token.map(|token| &token.mint_data), None],
+                [None, None],
             )
         });
         let orca = pool.orca_whirlpool.as_ref().map(|state| {
@@ -178,15 +181,20 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                     [&token.token0, &token.token1]
                         .map(|asset| asset.as_ref().map(|asset| &asset.mint_data))
                 }),
+                [Some(state.mint0_decimals), Some(state.mint1_decimals)],
             )
         });
         let raydium = pool
             .raydium_cpmm
             .as_ref()
-            .map(|state| state.bank_slot)
-            .or_else(|| pool.raydium_clmm.as_ref().map(|state| state.bank_slot))
-            .map(|slot| (slot, None, [None, None]));
-        for (slot, identity, assets) in [meteora, orca, raydium].into_iter().flatten() {
+            .map(|state| (state.bank_slot, state.mint0_decimals, state.mint1_decimals))
+            .or_else(|| {
+                pool.raydium_clmm
+                    .as_ref()
+                    .map(|state| (state.bank_slot, state.mint0_decimals, state.mint1_decimals))
+            })
+            .map(|(slot, first, second)| (slot, None, [None, None], [Some(first), Some(second)]));
+        for (slot, identity, assets, decimals) in [meteora, orca, raydium].into_iter().flatten() {
             let bank = (&pool.chain_key, slot);
             if let Some(identity) = identity {
                 if banks
@@ -196,12 +204,24 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
                     return Err(err("SOLANA_TOKEN2022_SHARED_BANK_STATE"));
                 }
             }
-            for (mint, data) in [&pool.token0, &pool.token1].into_iter().zip(assets) {
+            for ((mint, data), decimals) in [&pool.token0, &pool.token1]
+                .into_iter()
+                .zip(assets)
+                .zip(decimals)
+            {
                 if mints
                     .insert((bank, mint), data)
                     .is_some_and(|old| old != data)
                 {
                     return Err(err("SOLANA_TOKEN2022_SHARED_MINT_STATE"));
+                }
+                if let Some(decimals) = decimals {
+                    if mint_decimals
+                        .insert((bank, mint), decimals)
+                        .is_some_and(|old| old != decimals)
+                    {
+                        return Err(err("SOLANA_SHARED_MINT_DECIMALS"));
+                    }
                 }
             }
         }
