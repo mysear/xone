@@ -1034,9 +1034,12 @@ fn optimize_inner<'a>(
             grid_exhaustive = !seed_limited && !solver.exhausted;
             return Ok(());
         }
-        if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
-            // After finding a usable split, compare a few alternatives
-            // while preserving work for grid and off-grid refinement.
+        if (seed_limited || solver.execution.refinement_until.is_some())
+            && paths.iter().any(|path| path.output_target() < output)
+        {
+            // A capacity-limited route may supply the cheapest shard even
+            // when another route can fill the entire order. Reserve the rest
+            // of the budget for grid and off-grid refinement.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let affordable = || paths.iter().enumerate()
@@ -1076,7 +1079,11 @@ fn optimize_inner<'a>(
                     if completed.insert(plan.clone()) {
                         solver.evaluate_grid_plan(&plan)?;
                     }
-                } else if off_grid_seeds.insert(seed.clone()) {
+                } else if (solver.best.is_none()
+                    || count > limits.max_evaluations
+                    || solver.off_grid_evaluations < limits.max_evaluations - count)
+                    && off_grid_seeds.insert(seed.clone())
+                {
                     solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
                 }
             }
