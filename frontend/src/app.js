@@ -305,6 +305,8 @@ $('quoteForm').addEventListener('submit',async event=>{
       message='报价达到池状态遍历上限，未能完成本次兑换量计算。';
     } else if (e.message==='BUDGET_EXHAUSTED') {
       message='报价达到计算预算，未能完成本次兑换量计算。';
+    } else if (e.message==='EXACT_OUT_MAX_INPUT') {
+      message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
     } else if (e.message==='NO_ROUTE') {
       const hops=Number(maxHopsInput.value);
       const kind=$('quoteKind').value;
@@ -401,7 +403,11 @@ $('prepareButton').addEventListener('click',async()=>{
   } catch(e) {
     if (current()) {
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
-      if (e.message==='NO_ROUTE') {
+      if (e.message==='EXACT_OUT_MAX_INPUT') {
+        message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
+      } else if (e.message==='TRAVERSAL_BUDGET_EXHAUSTED') {
+        message='报价达到池状态遍历上限，未能完成本次兑换量计算。';
+      } else if (e.message==='NO_ROUTE') {
         const pools = chain()?.pools || [];
         const sell = $('sellToken').value, buy = $('buyToken').value;
         const kind = $('quoteKind').value, limit = Number(maxHopsInput.value);

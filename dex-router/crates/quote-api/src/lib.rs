@@ -802,7 +802,13 @@ impl Api {
                             )?)
                         },
                     )
-                    .map_err(|error| allocation_search_error(error, candidates.budget_exhausted))?;
+                    .map_err(|error| {
+                        allocation_search_error(
+                            error,
+                            candidates.budget_exhausted,
+                            candidates.traversal_limit_hit,
+                        )
+                    })?;
                     let selected = xone_execution_plan::build(
                         &context,
                         &scored.optimization.allocation,
@@ -824,7 +830,13 @@ impl Api {
                         },
                         refine_until,
                     )
-                    .map_err(|error| allocation_search_error(error, candidates.budget_exhausted))?;
+                    .map_err(|error| {
+                        allocation_search_error(
+                            error,
+                            candidates.budget_exhausted,
+                            candidates.traversal_limit_hit,
+                        )
+                    })?;
                     (optimized, None)
                 };
                 let plan = xone_execution_plan::build(
@@ -2865,6 +2877,7 @@ async fn quote_options(
 fn allocation_search_error(
     error: xone_domain::Error,
     search_truncated: bool,
+    traversal_truncated: bool,
 ) -> xone_domain::Error {
     if search_truncated
         && matches!(
@@ -2872,7 +2885,11 @@ fn allocation_search_error(
             "NO_ROUTE" | "NO_EXECUTABLE_ALLOCATION" | "EXACT_OUT_MAX_INPUT" | "SIMULATION_FAILED"
         )
     {
-        return err("BUDGET_EXHAUSTED");
+        return err(if traversal_truncated {
+            "TRAVERSAL_BUDGET_EXHAUSTED"
+        } else {
+            "BUDGET_EXHAUSTED"
+        });
     }
     error
 }
@@ -2881,15 +2898,15 @@ fn allocation_search_error(
 fn truncated_candidate_search_cannot_conclude_that_every_route_reverts() {
     let failure = || err("SIMULATION_FAILED");
     assert_eq!(
-        allocation_search_error(failure(), true).0,
+        allocation_search_error(failure(), true, false).0,
         "BUDGET_EXHAUSTED"
     );
     assert_eq!(
-        allocation_search_error(failure(), false).0,
+        allocation_search_error(failure(), false, false).0,
         "SIMULATION_FAILED"
     );
     assert_eq!(
-        allocation_search_error(err("CANDIDATE_COST_BINDING"), true).0,
+        allocation_search_error(err("CANDIDATE_COST_BINDING"), true, true).0,
         "CANDIDATE_COST_BINDING"
     );
 }

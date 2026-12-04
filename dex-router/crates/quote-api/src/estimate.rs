@@ -230,7 +230,13 @@ fn calculate_inner(
                 optimize,
                 super::state_policy::allocation_refinement_cutoff(deadline),
             )
-            .map_err(|error| super::allocation_search_error(error, candidates.budget_exhausted))?;
+            .map_err(|error| {
+                super::allocation_search_error(
+                    error,
+                    candidates.budget_exhausted,
+                    candidates.traversal_limit_hit,
+                )
+            })?;
             let allocation = result.allocation;
             let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let bounds = objective_bounds::evaluate(
@@ -360,7 +366,13 @@ fn calculate_inner(
                 optimize,
                 super::state_policy::allocation_refinement_cutoff(deadline),
             )
-            .map_err(|error| super::allocation_search_error(error, candidates.budget_exhausted))?;
+            .map_err(|error| {
+                super::allocation_search_error(
+                    error,
+                    candidates.budget_exhausted,
+                    candidates.traversal_limit_hit,
+                )
+            })?;
             let allocation = result.allocation;
             let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let bounds = objective_bounds::evaluate(

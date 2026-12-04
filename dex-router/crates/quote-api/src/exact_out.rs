@@ -296,7 +296,11 @@ impl Api {
                         },
                     )
                     .map_err(|error| {
-                        super::allocation_search_error(error, candidates.budget_exhausted)
+                        super::allocation_search_error(
+                            error,
+                            candidates.budget_exhausted,
+                            candidates.traversal_limit_hit,
+                        )
                     })?;
                     let selected = plan::build(
                         &context,
@@ -320,7 +324,11 @@ impl Api {
                         refine_until,
                     )
                     .map_err(|error| {
-                        super::allocation_search_error(error, candidates.budget_exhausted)
+                        super::allocation_search_error(
+                            error,
+                            candidates.budget_exhausted,
+                            candidates.traversal_limit_hit,
+                        )
                     })?;
                     (optimized, None)
                 };
