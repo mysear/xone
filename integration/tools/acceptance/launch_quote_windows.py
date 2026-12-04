@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the launch-chain quote windows and preserve each case's evidence."""
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -75,7 +76,7 @@ def verify_solana_native_cases(report, wallet_free):
             raise ValueError('Solana native execution amounts or route evidence do not match the funded estimate')
 
 
-def window_coverage(report, chain):
+def window_coverage(report, chain, *, require_route_settlements=False):
     if chain.startswith('solana:'):
         block = report['owner_replay']['bank_evidence']['selected']['block']
         if block['chain_key'] != chain:
@@ -100,7 +101,7 @@ def window_coverage(report, chain):
             and quote_route_commitment(live) == quote_route_commitment(funded)
             for live, funded in zip(quotes, funded_estimates, strict=True)
         ]
-        rows = observed_quote_coverage({'quotes': quotes})
+        rows = observed_quote_coverage({'quotes': quotes}, require_route_settlements=require_route_settlements)
         if not rows:
             raise ValueError('missing coverage for the selected Bank snapshot')
         for row in rows:
@@ -140,7 +141,8 @@ def window_coverage(report, chain):
                     for quote, check in zip(window['quotes'], checks)
                 ):
                     raise ValueError(f'pinned quote results differ from replay at block {heights[index]}')
-                batch = window_coverage(dict(window, pool_id=report['pool_id']), chain)
+                batch = window_coverage(dict(window, pool_id=report['pool_id']), chain,
+                                        require_route_settlements=require_route_settlements)
                 if missing_directions(batch):
                     raise ValueError(f'pinned quotes are incomplete at block {heights[index]}')
                 for row in batch:
@@ -150,11 +152,12 @@ def window_coverage(report, chain):
         reference = report['snapshot_ref']
         if not report['quotes'] or any(quote['snapshotRef'] != reference for quote in report['quotes']):
             raise ValueError('pinned quotes do not match the verified snapshot')
-        rows = observed_quote_coverage({'quotes': report['quotes']})
+        rows = observed_quote_coverage({'quotes': report['quotes']},
+                                       require_route_settlements=require_route_settlements)
         if not rows or any(row['chain'] != chain or row['pool_id'] != report['pool_id'] for row in rows):
             raise ValueError('pinned quotes do not match the verified pool')
         return rows
-    rows = observed_quote_coverage(report)
+    rows = observed_quote_coverage(report, require_route_settlements=require_route_settlements)
     if not rows or any(row['chain'] != chain for row in rows):
         raise ValueError('missing quote coverage or quote chain does not match the window')
     return rows
@@ -182,7 +185,7 @@ def verify_archived_evm_router(report):
 
 def execute_window(name, command, directory, report_name, timeout, *, chain, required_profile=None,
                    required_pool=None, consecutive_blocks=False, slipstream_bound=False,
-                   archived_evm=False):
+                   archived_evm=False, require_route_settlements=False):
     evidence = directory / name
     log = directory / (name + '.log')
     try:
@@ -238,7 +241,7 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
             raise ValueError('pinned V3 windows require two block-hash-bound quoter sources')
         if required_pool is not None and report_data.get('pool_id') != required_pool:
             raise ValueError(f'pinned quote report does not match configured pool {required_pool}')
-        rows = window_coverage(report_data, chain)
+        rows = window_coverage(report_data, chain, require_route_settlements=require_route_settlements)
         if required_profile is not None and required_pool is not None and any(
             (row['protocol'], row['pool_id']) != (required_profile, required_pool) for row in rows
         ):
@@ -298,7 +301,10 @@ def main():
                         help='require both directions and modes across protocol families on multi-family launch chains')
     parser.add_argument('--require-solana-native-route-coverage', action='store_true',
                         help='require matching live quotes and original-program replay in both modes and directions on one pool and Bank per protocol')
+    parser.add_argument('--require-route-settlements', action='store_true',
+                        help='require per-hop settlement amounts and units for multihop quotes')
     args = parser.parse_args()
+    run_window = partial(execute_window, require_route_settlements=args.require_route_settlements)
     primary_solana = (args.solana_source, args.router_config, args.solana_requests)
     if any(primary_solana) and not all(primary_solana):
         parser.error('--solana-source, --router-config and --solana-requests must be supplied together')
@@ -337,7 +343,7 @@ def main():
                    '--case', case, '--parser-bin', str(args.evm_parser.resolve()),
                    '--router-bin', str(args.router.resolve()), '--restart-owner',
                    '--capture-directory', str(directory / case)]
-        outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
+        outcome, rows = run_window(case, command, directory, 'report.json', args.case_timeout,
                                        chain=CASES[case].chain)
         outcomes.append(outcome)
         observations.extend(rows)
@@ -353,7 +359,7 @@ def main():
                    '--replay-quote-report', str(evidence / 'verified-quotes.json')]
         if protocol in V3_PROBE_PROTOCOLS:
             command.append('--require-dual-quoter')
-        outcome, rows = execute_window(
+        outcome, rows = run_window(
             case, command, directory, 'verified-quotes.json', args.case_timeout,
             chain=targets[name]['chain_key'], required_profile=protocol, required_pool=probe['pool'],
             consecutive_blocks=True, archived_evm=True,
@@ -387,7 +393,7 @@ def main():
                            '--capture-directory', str(directory / case)]
                 if protocol in V3_PROBE_PROTOCOLS:
                     command.append('--require-dual-quoter')
-                outcome, rows = execute_window(
+                outcome, rows = run_window(
                     case, command, directory, 'verified-quotes.json', args.case_timeout,
                     chain=target['chain_key'], required_profile=protocol, required_pool=probe['pool'],
                     consecutive_blocks=True,
@@ -407,7 +413,7 @@ def main():
         else:
             for url in args.slipstream_quoter_rpc_url:
                 command.extend(('--slipstream-quoter-rpc-url', url))
-        outcome, rows = execute_window(case, command, directory, 'report.json', args.case_timeout,
+        outcome, rows = run_window(case, command, directory, 'report.json', args.case_timeout,
                                        chain='evm:8453', required_profile='aerodrome-slipstream', slipstream_bound=True)
         outcomes.append(outcome)
         observations.extend(rows)
@@ -420,7 +426,7 @@ def main():
                    '--quote-requests', str(requests.resolve()), '--live-router', str(args.router.resolve()),
                    '--witness-transaction-metadata',
                    '--output', str(directory / case), '--timeout', str(args.solana_capture_timeout)]
-        outcome, rows = execute_window(case, command, directory, 'evidence.json', args.case_timeout,
+        outcome, rows = run_window(case, command, directory, 'evidence.json', args.case_timeout,
                                        chain='solana:mainnet-beta')
         outcomes.append(outcome)
         observations.extend(rows)
@@ -430,7 +436,7 @@ def main():
                    '--capture-directory', str(capture.resolve()), '--auditor', str(args.solana_auditor.resolve()),
                    '--witness-endpoint', args.solana_witness, '--router-replay', str(args.router_replay.resolve()),
                    '--router-config', str(router_config.resolve()), '--output', str(directory / case)]
-        outcome, rows = execute_window(case, command, directory, 'evidence.json', args.case_timeout,
+        outcome, rows = run_window(case, command, directory, 'evidence.json', args.case_timeout,
                                        chain='solana:mainnet-beta')
         outcomes.append(outcome)
         observations.extend(rows)
@@ -441,6 +447,7 @@ def main():
         for row in observations:
             index.write(json.dumps(row, separators=(',', ':')) + '\n')
     result['coverage_evidence_index'] = evidence_index.name
+    result['route_settlements_required'] = args.require_route_settlements
     result['bidirectional_coverage_required'] = args.require_bidirectional_coverage
     result['configured_deployment_coverage_required'] = args.require_configured_deployment_coverage
     result['bidirectional_multihop_coverage_required'] = args.require_bidirectional_multihop_coverage

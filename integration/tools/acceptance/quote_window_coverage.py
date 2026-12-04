@@ -30,7 +30,49 @@ SOLANA_FAMILIES = {
 }
 
 
-def observed_quote_coverage(report):
+def verify_route_settlements(quote):
+    kind = quote['kind']
+    routes = quote['routes']
+    traces = {trace['routeIndex']: trace for trace in quote.get('routeSettlements', [])}
+    if len(traces) != len(quote.get('routeSettlements', [])) or any(
+            type(index) is not int or not 0 <= index < len(routes) for index in traces):
+        raise ValueError('duplicate or invalid route settlement index')
+    for index, route in enumerate(routes):
+        path = route['path'] if kind == 'EXACT_IN' else route
+        edges, tokens = path['edges'], path['tokens']
+        if len(edges) < 2:
+            continue
+        if kind == 'EXACT_IN':
+            if index not in traces:
+                raise ValueError('missing ExactIn multihop settlement')
+            trace = traces[index]
+            amounts, units = trace['amounts'], trace['amountUnits']
+            if trace['tokens'] != tokens:
+                raise ValueError('settlement token path mismatch')
+        else:
+            amounts = route['amounts']
+            units = route.get('amount_units', []) or ['token-atom'] * len(amounts)
+        if (len(amounts) != len(edges) + 1 or len(units) != len(amounts) or len(tokens) != len(amounts)
+                or amounts[0] != route['amount_in'] or amounts[-1] != route['amount_out']
+                or units[0] != 'token-atom' or units[-1] != 'token-atom'
+                or any(unit not in ('token-atom', 'bentobox-share') for unit in units)
+                or any(edge['to'] != token for edge, token in zip(edges, tokens[1:]))):
+            raise ValueError('multihop settlement endpoints, units or tokens do not match the route')
+        maximum = (1 << (64 if quote['snapshotRef']['block']['chain_key'].startswith('solana:') else 256)) - 1
+        def valid_amount(amount):
+            return (isinstance(amount, str) and len(amount) <= 78 and amount.isascii()
+                    and amount.isdecimal() and 0 < int(amount) <= maximum)
+        if any(not valid_amount(amount) for amount in amounts):
+            raise ValueError('multihop settlement amount is outside the chain integer range')
+        if kind == 'EXACT_OUT':
+            intermediate = dict(zip(tokens[1:-1], amounts[1:-1], strict=True))
+            if any(token not in intermediate or not valid_amount(surplus)
+                   or int(intermediate[token]) + int(surplus) > maximum
+                   for token, surplus in route.get('intermediate_surplus', {}).items()):
+                raise ValueError('invalid ExactOut intermediate surplus')
+
+
+def observed_quote_coverage(report, *, require_route_settlements=False):
     coverage = set()
 
     def visit(value, location=()):
@@ -43,6 +85,8 @@ def observed_quote_coverage(report):
         kind = value.get('kind')
         snapshot = value.get('snapshotRef')
         if kind in ('EXACT_IN', 'EXACT_OUT') and isinstance(snapshot, dict) and value.get('routes'):
+            if require_route_settlements:
+                verify_route_settlements(value)
             block = snapshot['block']
             snapshot_digest = hashlib.sha256(
                 json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()
