@@ -202,6 +202,9 @@ impl Rpc {
         admit: impl Fn(&Snapshot, Option<u64>) -> Result<()>,
     ) -> Result<Snapshot> {
         check_confirmation(ch)?;
+        let committed_floor = previous_finalized
+            .filter(|block| block.chain_key == ch.key && ch.confirmation_tag == "finalized")
+            .map(|block| block.number_or_slot);
         let mut last = err("NO_HEALTHY_PROVIDER");
         for (index, url) in ch.rpc_urls.iter().enumerate() {
             let remaining_providers = ch.rpc_urls.len() - index;
@@ -210,7 +213,7 @@ impl Rpc {
                 .map(|end| provider_deadline(end, remaining_providers));
             let mut reader = BaselineReader {
                 max_bytes: self.max_bytes,
-                min_shard_slot: None,
+                min_shard_slot: committed_floor,
                 next_shard_floor: None,
                 input: BaselineInput::Network {
                     rpc: self,
@@ -824,15 +827,22 @@ impl BaselineReader<'_> {
             self.sharded_accounts(ch, &ids, batch_size).await?
         } else {
             let ids = ids.into_iter().collect::<Vec<_>>();
+            let mut options = json!({"encoding":"base64","commitment":ch.confirmation_tag});
+            if let Some(floor) = self.min_shard_slot {
+                options["minContextSlot"] = floor.into();
+            }
             let result = self
                 .call(
                     "getMultipleAccounts",
-                    json!([ids,{"encoding":"base64","commitment":ch.confirmation_tag}]),
+                    json!([ids, options]),
                 )
                 .await?;
             let slot = result["context"]["slot"]
                 .as_u64()
                 .ok_or_else(|| err("ACCOUNT_CONTEXT_MISSING"))?;
+            if self.min_shard_slot.is_some_and(|floor| slot < floor) {
+                return Err(err("ACCOUNT_CONTEXT_BEFORE_FINALIZED"));
+            }
             let values = result["value"]
                 .as_array()
                 .ok_or_else(|| err("ACCOUNT_DATA_MISSING"))?;
@@ -962,10 +972,11 @@ impl BaselineReader<'_> {
             None => self.block_at(ch, slot).await?,
         };
         if observation.is_some_and(|observed| {
-            observed.slot == slot
-                && observed
-                    .anchor
-                    .is_some_and(|anchor| !same_bank_anchor(&anchor, &block))
+            slot < observed.slot
+                || observed.slot == slot
+                    && observed
+                        .anchor
+                        .is_some_and(|anchor| !same_bank_anchor(&anchor, &block))
         }) {
             return Err(err("TICK_WINDOW_BANK_CONFLICT"));
         }

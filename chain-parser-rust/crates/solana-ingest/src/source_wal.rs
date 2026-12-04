@@ -67,6 +67,7 @@ pub struct BaselineRead {
     pub snapshot_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalized_ancestor: Option<BlockRef>,
+    // Request floor retained for exact replay, including single-shard reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_shard_slot: Option<u64>,
 }
