@@ -252,7 +252,7 @@ fn calculate_inner(
                 },
                 graph_search(evidence_cutoff, candidates.budget_exhausted),
                 objective_bounds::AllocationBounds {
-                    funds: None,
+                    funds,
                     single_route_evaluations: result.single_route_evaluations,
                     deadline_hit: result.refinement_deadline_hit,
                     attained: result.attained_amount_bound,
@@ -388,7 +388,7 @@ fn calculate_inner(
                 },
                 graph_search(evidence_cutoff, candidates.budget_exhausted),
                 objective_bounds::AllocationBounds {
-                    funds: None,
+                    funds,
                     single_route_evaluations: result.single_route_evaluations,
                     deadline_hit: result.refinement_deadline_hit,
                     attained: result.attained_amount_bound,
