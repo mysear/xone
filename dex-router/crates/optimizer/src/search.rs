@@ -1196,10 +1196,14 @@ fn optimize_inner<'a>(
     let (refinement_deadline_hit, work_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.best.is_some())?;
+    let candidate_checks_interrupted = solver.scorer.as_ref().is_some_and(|s| s.had_interruption());
+    // An interrupted check leaves that candidate's eligibility unknown,
+    // even if the enumeration reached every grid point.
+    grid_exhaustive &= !candidate_checks_interrupted;
     solver.exhausted |= seed_limited
         || refinement_deadline_hit
         || work_exhausted
-        || solver.scorer.as_ref().is_some_and(|s| s.had_interruption())
+        || candidate_checks_interrupted
         || (off_grid.len() != 0 && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
