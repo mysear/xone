@@ -223,6 +223,26 @@ function renderQuote(q) {
     details.push(['候选池', candidates.map(([protocol, count]) => `${protocol}（${count} 个）`).join(' / ')]);
   }
   const quality = q.quality;
+  const boundObjective = q.kind === 'EXACT_OUT' ? 'REQUIRED_INPUT_LOWER_BOUND' : 'GROSS_OUTPUT_UPPER_BOUND';
+  const boundLabel = q.kind === 'EXACT_OUT' ? '所需卖出数量下界' : '买入总量上界';
+  for (const [scope, bound] of [
+    ['当前快照可报价图', quality?.graphObjectiveBound],
+    ['已保留候选路线', quality?.objectiveBound],
+  ]) {
+    if (bound?.objective === boundObjective && typeof bound.limitAtoms === 'string' &&
+        typeof bound.gapAtoms === 'string' && /^\d+$/.test(bound.limitAtoms) && /^\d+$/.test(bound.gapAtoms)) {
+      details.push([`${scope}的${boundLabel}（最小单位）`,
+        `${bound.limitAtoms} · 与本次报价相差 ${bound.gapAtoms}`]);
+    }
+  }
+  const baseline = quality?.singleRouteBaseline;
+  if (baseline?.scope === 'EVALUATED_FEASIBLE_SINGLE_ROUTES_ON_QUOTE_SNAPSHOT') {
+    const amount = q.kind === 'EXACT_OUT' ? baseline.requiredSellAmount : baseline.grossBuyAmount;
+    if (typeof amount === 'string' && /^\d+$/.test(amount)) {
+      details.push([q.kind === 'EXACT_OUT' ? '已评估单路线的最少卖出量（最小单位）'
+        : '已评估单路线的最多买入量（最小单位）', amount]);
+    }
+  }
   const allocation = quality?.allocationSearch;
   if (quality?.budgetExhausted === true) {
     const search = quality.candidateSearch;
