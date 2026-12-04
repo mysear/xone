@@ -123,6 +123,7 @@ pub fn decode(
         return Err(err("METEORA_ACCOUNT_LAYOUT"));
     }
     let mut vaults = [0; 2];
+    let mut token2022 = None;
     for (side, balance) in vaults.iter_mut().enumerate() {
         let mint_id = &p.accounts[3 + side];
         let vault_id = &p.accounts[1 + side];
@@ -162,32 +163,19 @@ pub fn decode(
         } else if u32_at(vault, 109) != 0 {
             return Err(err("METEORA_TOKEN_POLICY"));
         }
+        if let Some(upgrade) = cfg.token2022_upgrade.as_ref().filter(|_| token22) {
+            token2022 = Some(xone_domain::meteora_token2022::Token2022State {
+                programdata: upgrade.programdata.clone(),
+                deployed_slot: upgrade.deployed_slot,
+                program_code_sha256: xone_domain::meteora_token2022::CODE.into(),
+                bank_epoch: u64_at(clock, 16),
+                mint_data: hex::encode(mint),
+                vault_data: hex::encode(vault),
+            });
+        }
     }
     let mut state = MeteoraState {
-        token2022: cfg
-            .token2022_upgrade
-            .as_ref()
-            .map(|t| {
-                Ok(xone_domain::meteora_token2022::Token2022State {
-                    programdata: t.programdata.clone(),
-                    deployed_slot: t.deployed_slot,
-                    program_code_sha256: xone_domain::meteora_token2022::CODE.into(),
-                    bank_epoch: u64_at(clock, 16),
-                    mint_data: hex::encode(owned(
-                        accounts,
-                        &p.token0,
-                        xone_domain::meteora_token2022::PROGRAM,
-                        278,
-                    )?),
-                    vault_data: hex::encode(owned(
-                        accounts,
-                        &p.accounts[1],
-                        xone_domain::meteora_token2022::PROGRAM,
-                        178,
-                    )?),
-                })
-            })
-            .transpose()?,
+        token2022,
         bitmap_extension: cfg
             .bitmap_extension
             .as_ref()
