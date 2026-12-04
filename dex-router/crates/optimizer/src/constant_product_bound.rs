@@ -315,12 +315,19 @@ impl<'a> PoolIndex<'a> {
         control: SearchControl<'_>,
         objective: Objective<'_>,
     ) -> Result<GraphBoundEvaluation> {
-        self.evaluate_graph_with_funds(graph, endpoints, budget, control, objective, None)
+        self.evaluate_graph_with_funds(
+            (graph, &graph.excluded_pools),
+            endpoints,
+            budget,
+            control,
+            objective,
+            None,
+        )
     }
 
     pub fn evaluate_graph_with_funds(
         &self,
-        graph: &Graph,
+        (graph, excluded_pools): (&Graph, &BTreeMap<String, String>),
         endpoints: (&str, &str),
         budget: Budget,
         control: SearchControl<'_>,
@@ -333,6 +340,7 @@ impl<'a> PoolIndex<'a> {
         let (sell, buy) = endpoints;
         let mut scan = SimplePaths {
             graph,
+            excluded_pools,
             buy,
             examined_edges: 0,
             max_examined_edges: usage.max_examined_edges,
@@ -384,6 +392,7 @@ impl<'a> PoolIndex<'a> {
 
 struct SimplePaths<'a> {
     graph: &'a Graph,
+    excluded_pools: &'a BTreeMap<String, String>,
     buy: &'a str,
     examined_edges: usize,
     max_examined_edges: usize,
@@ -427,7 +436,7 @@ impl<'a> SimplePaths<'a> {
             if !self.examine_edge() {
                 return false;
             }
-            if graph.excluded_pools.contains_key(&last.pool_id)
+            if self.excluded_pools.contains_key(&last.pool_id)
                 || prefix.iter().any(|edge| edge.pool_id == last.pool_id)
             {
                 continue;
@@ -444,7 +453,7 @@ impl<'a> SimplePaths<'a> {
                         if !self.examine_edge() {
                             return false;
                         }
-                        if !graph.excluded_pools.contains_key(&first.pool_id)
+                        if !self.excluded_pools.contains_key(&first.pool_id)
                             && prefix.iter().all(|edge| edge.pool_id != first.pool_id)
                         {
                             first_edges.push(first);
@@ -475,7 +484,7 @@ impl<'a> SimplePaths<'a> {
                 if !self.examine_edge() {
                     return false;
                 }
-                if !self.graph.excluded_pools.contains_key(&edge.pool_id)
+                if !self.excluded_pools.contains_key(&edge.pool_id)
                     && prefix.iter().all(|prior| prior.pool_id != edge.pool_id)
                     && !self.record_path(prefix.iter().copied().chain([edge]))
                 {
@@ -503,7 +512,7 @@ impl<'a> SimplePaths<'a> {
             if !self.examine_edge() {
                 return false;
             }
-            if self.graph.excluded_pools.contains_key(&edge.pool_id)
+            if self.excluded_pools.contains_key(&edge.pool_id)
                 || tokens.contains(&edge.to.as_str())
                 || prefix.iter().any(|p| p.pool_id == edge.pool_id)
             {

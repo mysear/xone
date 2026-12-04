@@ -1,6 +1,5 @@
 use serde_json::{json, Value};
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -318,14 +317,10 @@ pub(super) fn evaluate<'a>(
         bounds.graph = Some(if let Some(reason) = budget_reason() {
             GraphBoundEvaluation::not_started(search.budget, reason)
         } else {
-            let mut graph = Cow::Borrowed(search.graph.unwrap_or(&view.graph));
-            if let Some(excluded) = search.excluded_pools {
-                if &graph.excluded_pools != excluded {
-                    graph.to_mut().excluded_pools.clone_from(excluded);
-                }
-            }
+            let graph = search.graph.unwrap_or(&view.graph);
+            let excluded = search.excluded_pools.unwrap_or(&graph.excluded_pools);
             index.evaluate_graph_with_funds(
-                &graph,
+                (graph, excluded),
                 endpoints,
                 search.budget,
                 search.control,
