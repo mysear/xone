@@ -936,6 +936,10 @@ fn optimize_inner<'a>(
             }
         }
         if solver.evaluations == limits.max_evaluations {
+            // Capacity seeds can consume the budget before the grid starts.
+            grid_exhaustive = !seed_limited
+                && solver.evaluations - solver.off_grid_evaluations >= count;
+            solver.exhausted |= !grid_exhaustive;
             return Ok(());
         }
         let can_prove = !seed_limited

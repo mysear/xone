@@ -1108,6 +1108,11 @@ fn optimize_inner<'a>(
             }
         }
         if solver.evaluations == limits.max_evaluations {
+            // The seed phase can spend the last evaluation before the
+            // allocator attempts a grid proposal and records exhaustion.
+            grid_exhaustive = !seed_limited
+                && solver.evaluations - solver.off_grid_evaluations >= count;
+            solver.exhausted |= !grid_exhaustive;
             return Ok(());
         }
         // All single routes already competed. For a large gross-only grid,
