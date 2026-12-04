@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/trie"
 	"xone/chain-parser-go/internal/provenance"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // This policy verifies Ethereum execution commitments against the RPC header.
@@ -21,15 +22,24 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	if a.Chain.BlockIntegrity != "ethereum-header-transactions-v1" || a.Chain.Key != "evm:1" {
 		return block, errors.New("BLOCK_INTEGRITY_PROFILE_UNSUPPORTED")
 	}
-	if a.Client.HTTP.Timeout <= 0 || a.Client.MaxBytes <= 0 {
+	if a.Client == nil || a.Client.HTTP == nil || a.Client.HTTP.Timeout <= 0 || a.Client.MaxBytes <= 0 {
 		return block, errors.New("BLOCK_INTEGRITY_BUDGET")
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
 	var raw json.RawMessage
-	if err := a.Client.Call(ctx, "eth_getBlockByNumber", []any{tag, true}, &raw); err != nil {
-		return block, err
-	}
+	_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockByNumber", []any{tag, true}, &raw, func(candidate *json.RawMessage) error {
+		decoded, err := decodeEthereumBlock(ctx, tag, *candidate, a.Client.MaxBytes)
+		if err == nil {
+			block = decoded
+		}
+		return err
+	})
+	return block, err
+}
+
+func decodeEthereumBlock(ctx context.Context, tag string, raw json.RawMessage, maxBytes int) (RawBlock, error) {
+	var block RawBlock
 	if err := rejectDuplicateReceiptKeys(raw); err != nil {
 		return block, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
 	}
@@ -75,7 +85,7 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	}
 	// One full-block RPC avoids requiring a nonstandard raw-transaction method
 	// or multiplying the network budget by the block's transaction count.
-	remaining := a.Client.MaxBytes - len(raw)
+	remaining := maxBytes - len(raw)
 	if remaining < 0 || len(body.Transactions) > remaining/1024 {
 		return block, errors.New("BLOCK_INTEGRITY_BUDGET")
 	}
