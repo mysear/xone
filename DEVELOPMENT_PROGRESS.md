@@ -71,6 +71,8 @@ ExactOut 反向候选搜索提前排除无法作为首跳的动态 Curve NG，�
 
 以太坊免地址 ExactOut 混合估算接入无 hook 的固定费 Uniswap V4 池。混合路径内的 V4 池必须属于同一个 PoolManager，并沿用代币连续性和物理池去重校验。
 
+BSC 免地址 ExactOut 混合估算接入无 hook 的固定费 Pancake Infinity CL 池，可与已准入的 Pancake V2/V3 组合。路线内的 Infinity CL 池必须属于同一个 manager。
+
 ExactOut 在容量候选及网格外候选中先排列依赖动态 Curve NG 的支路，再按各支路原有目标金额完整重放。无整单候选时，容量候选也遵守该顺序。
 
 Solana 候选已核实执行金额与原生网络费，但价格换算耗尽费用预算时，保留该候选及执行证据，允许按未折算的兑换量排序。后续候选在费用预算检查处停止发起执行。
