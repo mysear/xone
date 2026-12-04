@@ -7,6 +7,20 @@ const FEE_DENOMINATOR: u32 = 10_000;
 const MAX_RESERVE: u128 = (1 << 112) - 1;
 const MINIMUM_SHARE_BALANCE: u128 = 1_000;
 
+/// Fee-free reserve price as token1 atoms per token0 atom before swap rounding.
+pub fn spot_price(pool: &xone_domain::Pool) -> Result<(BigUint, BigUint)> {
+    pool.validate()?;
+    let state = pool
+        .trident_constant_product
+        .as_ref()
+        .ok_or_else(|| err("TRIDENT_STATE_REQUIRED"))?;
+    let [token0, token1] = &state.tokens;
+    // Multiply the share reserve ratio by each vault's shares-to-atoms rate.
+    let numerator = &token1.reserve_shares.0 * &token1.elastic.0 * &token0.base.0;
+    let denominator = &token0.reserve_shares.0 * &token0.elastic.0 * &token1.base.0;
+    Ok((numerator, denominator))
+}
+
 pub fn quote_pool(
     pool: &xone_domain::Pool,
     amount: &Amount,

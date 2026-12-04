@@ -2655,16 +2655,18 @@ async fn quote_options(
                     .flat_map(|d| d["quoteModes"].as_array().into_iter().flatten())
                     .filter_map(Value::as_str)
                     .collect::<std::collections::BTreeSet<_>>();
-                let estimate_only_quote_modes = if quote_modes.contains("EXACT_OUT")
+                let trident = pool.protocol == xone_domain::trident::PROFILE;
+                let trident_executor = trident_execution::executor(&api.config.config.api, pool);
+                let mut estimate_only_quote_modes = Vec::new();
+                if trident && trident_executor.is_none() && quote_modes.contains("EXACT_IN") {
+                    estimate_only_quote_modes.push("EXACT_IN");
+                }
+                if quote_modes.contains("EXACT_OUT")
                     && (xone_routing::exact_out::estimate_only_protocol(&pool.protocol)
-                        || (pool.protocol == xone_domain::trident::PROFILE
-                            && !trident_execution::executor(&api.config.config.api, pool)
-                                .is_some_and(|executor| executor.exact_out)))
+                        || (trident && !trident_executor.is_some_and(|executor| executor.exact_out)))
                 {
-                    &["EXACT_OUT"][..]
-                } else {
-                    &[][..]
-                };
+                    estimate_only_quote_modes.push("EXACT_OUT");
+                }
                 let available = !directions.is_empty();
                 let reason = v
                     .graph
@@ -2720,9 +2722,8 @@ async fn quote_options(
                 let v4_template = available && v4_execution::configured(&api, pool);
                 let curve_ng_template =
                     available && curve_ng_execution::executor(&api, pool).is_some();
-                let trident_template = available
-                    && trident_execution::executor(&api.config.config.api, pool).is_some();
-                pools.push(json!({
+                let trident_template = available && trident_executor.is_some();
+                let mut entry = json!({
                     "protocolViewId":protocol_view.view_id,
                     "capabilities":capability,
                     "poolId": pool.pool_id,
@@ -2737,7 +2738,22 @@ async fn quote_options(
                     "unavailableReason": reason,
                     "transactionBuildEndpoint":(v4_template || curve_ng_template || trident_template).then_some("/v1/quotes/{id}/build"),
                     "execution": {"evmIndependentLocalSimulation":evm_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
-                }));
+                });
+                if available && trident {
+                    let (numerator, denominator) =
+                        xone_protocol_math::trident_constant_product::spot_price(pool)
+                            .map_err(failure)?;
+                    entry["spotPrice"] = json!({
+                        "baseToken": pool.token0,
+                        "quoteToken": pool.token1,
+                        "numerator": numerator.to_string(),
+                        "denominator": denominator.to_string(),
+                        "unit": "QUOTE_ATOMS_PER_BASE_ATOM",
+                        "method": "FEE_FREE_RESERVE_RATIO",
+                        "snapshotBlock": v.reference.block,
+                    });
+                }
+                pools.push(entry);
             }
         }
         let protocols = pools
