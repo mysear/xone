@@ -518,6 +518,11 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 			r.ScopeHash != old.ScopeHash || r.AdapterSetHash != old.AdapterSetHash {
 			return errors.New("NON_CONTIGUOUS_BLOCK")
 		}
+		if facts := u.NormalizedFacts; facts != nil {
+			if e := validateLiquidityTransition(*s.current, u.Snapshot, facts.Blocks); e != nil {
+				return e
+			}
+		}
 	} else if u.Kind == "REORG_BEGIN" || u.Kind == "ONLINE_SCOPE_REVOKED" {
 		if s.reorg != nil && (s.reorgKind != "ONLINE_SCOPE_REVOKED" || u.Kind != "REORG_BEGIN") {
 			return errors.New("REORG_ALREADY_PENDING")
@@ -564,8 +569,16 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 				return errors.New("REORG_STAGE_COMMIT_CONFLICT")
 			}
 			if settlement {
-				if _, err = settlementBranchSpans(branch, u.NormalizedFacts, s.window); err != nil {
+				spans, err := settlementBranchSpans(branch, u.NormalizedFacts, s.window)
+				if err != nil {
 					return err
+				}
+				facts := u.NormalizedFacts.Blocks
+				for i, span := range spans {
+					if err = validateLiquidityTransition(branch[i], branch[i+1], facts[:len(span)]); err != nil {
+						return err
+					}
+					facts = facts[len(span):]
 				}
 			} else if facts := u.NormalizedFacts; facts != nil {
 				if len(facts.Blocks) != len(branch)-1 {
@@ -574,6 +587,9 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 				for i, block := range facts.Blocks {
 					if block.Block != branch[i+1].Reference.Block {
 						return errors.New("REORG_STAGE_FACTS_CONFLICT")
+					}
+					if err = validateLiquidityTransition(branch[i], branch[i+1], facts.Blocks[i:i+1]); err != nil {
+						return err
 					}
 				}
 			}
