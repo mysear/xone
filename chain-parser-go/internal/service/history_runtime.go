@@ -462,9 +462,17 @@ func (r *HistoryRuntime) Close() {
 	r.closeOnce.Do(func() {
 		if r.options.RawArchive != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
-			_, e := r.RecoverRawPins(cleanup, 16)
-			cancel()
-			if e != nil {
+			defer cancel()
+			for cleanup.Err() == nil {
+				more, e := r.RecoverRawPins(cleanup, 16)
+				if e != nil {
+					r.setRawRecoveryError("HISTORY_RAW_CLOSE_RECOVERY_RETRY")
+				}
+				if !more || e != nil {
+					break
+				}
+			}
+			if cleanup.Err() != nil {
 				r.setRawRecoveryError("HISTORY_RAW_CLOSE_RECOVERY_RETRY")
 			}
 		}
@@ -543,7 +551,12 @@ func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (more bo
 	if r.options.RawArchive == nil {
 		return false, nil
 	}
-	r.recoverMu.Lock()
+	if e := ctx.Err(); e != nil {
+		return false, e
+	}
+	if !r.recoverMu.TryLock() {
+		return true, errors.New("HISTORY_RAW_RECOVERY_BUSY")
+	}
 	defer r.recoverMu.Unlock()
 	defer func() {
 		if err != nil {
