@@ -19,6 +19,12 @@ pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
+pub(super) fn compare_exact_in_gross(left: &Allocation, right: &Allocation) -> std::cmp::Ordering {
+    left.gross_buy_amount
+        .cmp(&right.gross_buy_amount)
+        .then_with(|| right.routes.len().cmp(&left.routes.len()))
+}
+
 fn isolated_pool_accounting(pool: &Pool) -> bool {
     let family = xone_domain::protocols::protocol(&pool.protocol).map(|profile| profile.family);
     match family {
@@ -516,9 +522,11 @@ impl Solver<'_, '_, '_> {
     }
 
     fn improves(candidate: &Allocation, best: &Allocation) -> bool {
-        candidate.net_buy_amount > best.net_buy_amount
-            || (candidate.net_buy_amount == best.net_buy_amount
-                && candidate.gross_buy_amount > best.gross_buy_amount)
+        candidate
+            .net_buy_amount
+            .cmp(&best.net_buy_amount)
+            .then_with(|| compare_exact_in_gross(candidate, best))
+            .is_gt()
     }
 
     fn off_grid_candidates(&self, splits: usize) -> Result<Vec<Vec<(usize, BigUint)>>> {

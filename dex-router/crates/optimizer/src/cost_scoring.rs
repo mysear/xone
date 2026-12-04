@@ -92,7 +92,7 @@ impl Candidate for Allocation {
         a.cmp(b)
     }
     fn compare_raw(&self, other: &Self) -> Ordering {
-        self.gross_buy_amount.cmp(&other.gross_buy_amount)
+        crate::search::compare_exact_in_gross(self, other)
     }
     fn single_route(&self) -> Option<&[xone_routing::Edge]> {
         match self.routes.as_slice() {

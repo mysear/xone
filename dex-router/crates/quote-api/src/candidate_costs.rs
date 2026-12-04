@@ -1012,9 +1012,11 @@ async fn compare_shared(
 }
 
 fn valuation_matches(ranking: &Value, economics: &Value) -> bool {
-    ranking["priceBookHash"] == economics["priceBookHash"]
-        && ranking["publicationRevision"].as_u64()
-            == Some(economics["publicationRevision"].as_u64().unwrap_or(0))
+    ranking["priceBookHash"].is_string()
+        && ranking["priceBookHash"] == economics["priceBookHash"]
+        && ranking["publicationRevision"]
+            .as_u64()
+            .is_some_and(|revision| economics["publicationRevision"].as_u64() == Some(revision))
 }
 
 pub(crate) fn recheck_execution_selection(
