@@ -111,6 +111,17 @@ pub fn curve_meta_underlying_edge(edge: &Edge) -> bool {
         })
 }
 
+pub fn curve_ng_uses_external_state(pool: &Pool) -> bool {
+    pool.multi_asset
+        .as_ref()
+        .and_then(|state| state.curve_ng.as_ref())
+        .is_some_and(|ng| {
+            !ng.oracle_rates.is_empty()
+                || !ng.erc4626_rates.is_empty()
+                || !ng.rebasing_token_indices.is_empty()
+        })
+}
+
 fn singleton_family(protocol: &str) -> Option<&'static str> {
     match protocol {
         "uniswap-v4" | "uniswap-v4-advanced" => Some("uniswap-v4"),
@@ -521,13 +532,7 @@ fn replay_exact_out(
             if index != 0
                 && pools
                     .get(&edge.pool_id)
-                    .and_then(|pool| pool.multi_asset.as_ref())
-                    .and_then(|state| state.curve_ng.as_ref())
-                    .is_some_and(|ng| {
-                        !ng.oracle_rates.is_empty()
-                            || !ng.erc4626_rates.is_empty()
-                            || !ng.rebasing_token_indices.is_empty()
-                    })
+                    .is_some_and(curve_ng_uses_external_state)
             {
                 return false;
             }

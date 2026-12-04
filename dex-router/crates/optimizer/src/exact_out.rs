@@ -20,7 +20,10 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    exact_out::{compare_input_rates, evaluate_path_owned, ExactOutPathQuote, ExactOutSnapshot},
+    exact_out::{
+        compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, ExactOutPathQuote,
+        ExactOutSnapshot,
+    },
     Edge, Funds,
 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +134,17 @@ fn evaluate_allocation_context(
     for proposal in proposals {
         if proposal.amount_out.0.is_zero() {
             return Err(err("EXACT_OUT_ZERO_OUTPUT"));
+        }
+        // A route's first hop only sees the original external state if it
+        // also runs before the other routes in the allocation.
+        if !routes.is_empty()
+            && proposal.edges.iter().any(|edge| {
+                state
+                    .get(&edge.pool_id)
+                    .is_some_and(curve_ng_uses_external_state)
+            })
+        {
+            return Err(err("EXACT_OUT_CURVE_NG_EXTERNAL_STATE_ORDER"));
         }
         let (quote, next_state) =
             evaluate_path_owned(state, &proposal.edges, &proposal.amount_out, funds)?;
