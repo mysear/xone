@@ -4,12 +4,15 @@ use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V50";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V51";
+const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
+pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -511,6 +514,49 @@ fn replay_exact_out(
     output: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+    let shared_curve = chain == Some("evm:1")
+        && funds.is_none()
+        && edges.iter().position(curve_meta_underlying_edge).is_some_and(|write| {
+            edges[write + 1..].iter().any(|edge| edge.protocol == "curve-metausd-direct")
+        });
+    if !shared_curve {
+        return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None);
+    }
+    let mut curve = SharedCurveRepricing::default();
+    for _ in 0..=MAX_SHARED_CURVE_REPRICINGS {
+        xone_protocol_math::work_budget::check_traversal_budget()?;
+        let result = replay_exact_out_attempt(
+            Cow::Borrowed(&pools),
+            chain,
+            excluded,
+            edges,
+            output,
+            funds,
+            Some(&mut curve),
+        );
+        let Some((index, minimum)) = curve.shortfall.take() else {
+            return result;
+        };
+        curve.minimum.insert(index, minimum);
+    }
+    Err(err(SHARED_CURVE_REPRICING_LIMIT))
+}
+
+#[derive(Default)]
+struct SharedCurveRepricing {
+    minimum: BTreeMap<usize, Amount>,
+    shortfall: Option<(usize, Amount)>,
+}
+
+fn replay_exact_out_attempt(
+    pools: Cow<'_, BTreeMap<String, Pool>>,
+    chain: Option<&str>,
+    excluded: &BTreeMap<String, String>,
+    edges: &[Edge],
+    output: &Amount,
+    funds: Option<Funds<'_>>,
+    mut curve: Option<&mut SharedCurveRepricing>,
+) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
     if edges.is_empty() || output.0.is_zero() {
         return Err(err("EXACT_OUT_INVALID_PATH"));
     }
@@ -837,6 +883,11 @@ fn replay_exact_out(
                 first_quote = Some(quote);
             }
         }
+        if let Some(minimum) = curve.as_ref().and_then(|repair| repair.minimum.get(&i)) {
+            if minimum > &amounts[i] {
+                amounts[i] = minimum.clone();
+            }
+        }
         if solana && amounts[i].0.bits() > 64 {
             return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
         }
@@ -894,6 +945,9 @@ fn replay_exact_out(
             let delivered = &amounts[i].0
                 + intermediate_surplus.remove(&tokens[i]).unwrap_or_else(Amount::zero).0;
             if q.amount_in.0 > delivered {
+                if let Some(repair) = curve.as_mut() {
+                    repair.shortfall = Some((i, q.amount_in.clone()));
+                }
                 return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
             }
             let remaining = delivered - &q.amount_in.0;
@@ -1103,9 +1157,14 @@ fn search_candidates_inner(
     let balanced_targets =
         crate::balanced_split_probes(&interior_targets, output).collect::<Vec<_>>();
     let chain = Some(graph.chain_key.as_str());
+    let repricing_limit_hit = Cell::new(false);
     let probe_path = |edges: &[Edge], amount: &Amount| {
-        replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
-            .map(|(quote, _)| quote)
+        let result = replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
+            .map(|(quote, _)| quote);
+        if matches!(&result, Err(error) if error.0 == SHARED_CURVE_REPRICING_LIMIT) {
+            repricing_limit_hit.set(true);
+        }
+        result
     };
     let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()], false)]);
     let mut next_tokens = Vec::new();
@@ -1599,7 +1658,7 @@ fn search_candidates_inner(
         candidates.remove(rank);
     }
     let remaining = budget.max_candidates - usize::from(fallback.is_some());
-    let search_work_limit_hit = exhausted;
+    let search_work_limit_hit = exhausted || repricing_limit_hit.get();
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
     if candidate_limit_dropped > 0 {
         exhausted = true;
@@ -1648,6 +1707,7 @@ fn search_candidates_inner(
         candidates,
         excluded_pools: excluded,
         budget_exhausted: exhausted
+            || repricing_limit_hit.get()
             || pool_limit_hit
             || dropped_labels > 0
             || refinement_deadline_hit,

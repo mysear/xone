@@ -23,6 +23,7 @@ use xone_routing::{
     exact_out::{
         compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, ExactOutPathQuote,
         ExactOutSnapshot,
+        SHARED_CURVE_REPRICING_LIMIT,
     },
     Edge, Funds,
 };
@@ -219,6 +220,7 @@ struct Solver<'a, 's, 'e> {
     single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
+    repricing_limit_hit: bool,
     scorer: Option<&'s mut Scorer<'e, ExactOutAllocation>>,
 }
 
@@ -317,6 +319,7 @@ impl Solver<'_, '_, '_> {
             }
             Err(e) => {
                 self.over_budget |= complete && e.0 == "EXACT_OUT_MAX_INPUT";
+                self.repricing_limit_hit |= e.0 == SHARED_CURVE_REPRICING_LIMIT;
                 Ok(None)
             }
         }
@@ -1007,6 +1010,7 @@ fn optimize_inner<'a>(
         single_route_baseline: None,
         exhausted: false,
         over_budget: false,
+        repricing_limit_hit: false,
         scorer,
     };
     let first_only = solver.requires_first_route.iter().filter(|&&required| required).count();
@@ -1220,11 +1224,12 @@ fn optimize_inner<'a>(
     let candidate_checks_interrupted = solver.scorer.as_ref().is_some_and(|s| s.had_interruption());
     // An interrupted check leaves that candidate's eligibility unknown,
     // even if the enumeration reached every grid point.
-    grid_exhaustive &= !candidate_checks_interrupted;
+    grid_exhaustive &= !candidate_checks_interrupted && !solver.repricing_limit_hit;
     solver.exhausted |= seed_limited
         || refinement_deadline_hit
         || work_exhausted
         || candidate_checks_interrupted
+        || solver.repricing_limit_hit
         || (off_grid.len() != 0 && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
