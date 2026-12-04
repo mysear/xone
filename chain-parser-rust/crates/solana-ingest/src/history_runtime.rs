@@ -3407,28 +3407,44 @@ impl HistoryRuntime {
             Err(cause)
                 if can_probe_retention(&cause) && tokio::time::Instant::now() < deadline =>
             {
-                self.try_sources(
+                // A source pruned beyond this whole claim has no suffix to
+                // recover. Keep its floor as a fallback, and let other
+                // sources try to find a floor inside the claim first.
+                let past_claim = AtomicU64::new(0);
+                let fallback = &past_claim;
+                let floor = self.try_sources(
                     key,
                     preferred,
                     deferred,
                     deadline,
                     &remaining,
-                    |source, _| source.retention_floor(claim),
+                    |source, _| async move {
+                        let floor = source.retention_floor(claim).await?;
+                        if floor > claim.to {
+                            fallback.store(floor, Ordering::Relaxed);
+                            return Err(err("HISTORY_RETENTION_UNKNOWN"));
+                        }
+                        Ok(floor)
+                    },
                 )
-                .await
-                .map(HistoryRead::RetentionFloor)
-                .map_err(|error| {
-                    if source_read_unavailable(&error)
+                .await;
+                match floor {
+                    Ok(floor) => Ok(HistoryRead::RetentionFloor(floor)),
+                    Err(error) if source_read_unavailable(&error)
                         || matches!(
                             error.0.as_str(),
                             "HISTORY_RETENTION_UNKNOWN" | "HISTORY_FINALIZED_HEAD_UNKNOWN"
-                        )
+                        ) =>
                     {
-                        cause
-                    } else {
-                        error
+                        let floor = past_claim.load(Ordering::Relaxed);
+                        if floor == 0 {
+                            Err(cause)
+                        } else {
+                            Ok(HistoryRead::RetentionFloor(floor))
+                        }
                     }
-                })
+                    Err(error) => Err(error),
+                }
             }
             Err(cause) => Err(cause),
         }
