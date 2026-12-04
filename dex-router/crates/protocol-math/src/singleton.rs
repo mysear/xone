@@ -65,16 +65,11 @@ fn next_tick(state: &ConcentratedState, tick: i32, zero: bool) -> Result<(i32, b
     let compressed = tick.div_euclid(state.tick_spacing) + i32::from(!zero);
     let pos = compressed.div_euclid(256);
     let bit = compressed.rem_euclid(256);
-    let w = state
+    let word = state
         .tick_words
-        .iter()
-        .find(|w| w.word_pos == pos)
-        .ok_or_else(|| err("SINGLETON_TICK_RANGE_INCOMPLETE"))?;
-    let found = if zero {
-        (0..=bit).rev().find(|b| w.bitmap.0.bit(*b as u64))
-    } else {
-        (bit..256).find(|b| w.bitmap.0.bit(*b as u64))
-    };
+        .binary_search_by_key(&pos, |word| word.word_pos)
+        .map_err(|_| err("SINGLETON_TICK_RANGE_INCOMPLETE"))?;
+    let found = crate::v3::initialized_bit(&state.tick_words[word].bitmap.0, bit as usize, zero);
     let next = pos * 256 + found.unwrap_or(if zero { 0 } else { 255 });
     Ok((
         (next * state.tick_spacing).clamp(MIN_TICK, MAX_TICK),

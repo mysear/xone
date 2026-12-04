@@ -69,19 +69,22 @@ fn next_tick(state: &V3State, tick: i32, zero: bool) -> Result<(i32, bool)> {
         .tick_words
         .binary_search_by_key(&pos, |word| word.word_pos)
         .map_err(|_| err("V3_TICK_RANGE_INCOMPLETE"))?;
-    let bitmap = &state.tick_words[word_index].bitmap.0;
-    let bit = bit as usize;
-    let found = if zero {
-        let mask = (BigUint::one() << (bit + 1)) - BigUint::one();
-        (bitmap & mask).bits().checked_sub(1)
-    } else {
-        (bitmap >> bit).trailing_zeros().map(|offset| offset + bit as u64)
-    };
-    let next = pos * 256 + found.unwrap_or(if zero { 0 } else { 255 }) as i32;
+    let found = initialized_bit(&state.tick_words[word_index].bitmap.0, bit as usize, zero);
+    let next = pos * 256 + found.unwrap_or(if zero { 0 } else { 255 });
     Ok((
         (next * state.tick_spacing).clamp(MIN_TICK, MAX_TICK),
         found.is_some(),
     ))
+}
+
+pub(crate) fn initialized_bit(bitmap: &BigUint, bit: usize, zero: bool) -> Option<i32> {
+    if zero {
+        let mask = (BigUint::one() << (bit + 1)) - BigUint::one();
+        (bitmap & mask).bits().checked_sub(1)
+    } else {
+        (bitmap >> bit).trailing_zeros().map(|offset| offset + bit as u64)
+    }
+    .map(|position| position as i32)
 }
 fn cross_liquidity(l: &BigUint, net: i128, zero: bool) -> Result<BigUint> {
     let magnitude = BigUint::from(net.unsigned_abs());
