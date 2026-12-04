@@ -961,24 +961,20 @@ fn optimize_inner<'a>(
             }
         }
         if solver.execution.refinement_until.is_some() {
-            let off_grid_limit = if seed_limited {
-                // Let both allocation searches compete when the single-route
-                // candidates already exceed the available evaluation budget.
+            let off_grid_limit = if seed_limited || count > limits.max_evaluations {
+                // Preserve evaluations for grid candidates when exhaustive
+                // search is unaffordable. Unused evaluations can return
+                // to the remaining off-grid candidates after the grid pass.
                 solver.evaluations + (limits.max_evaluations - solver.evaluations) / 2
-            } else if count <= limits.max_evaluations {
+            } else {
                 // Leave room for every unvisited grid plan when the grid fits.
                 let grid_evaluations = solver.evaluations - solver.off_grid_evaluations;
                 limits.max_evaluations - count.saturating_sub(grid_evaluations)
-            } else {
-                limits.max_evaluations
             };
             let mut proposals = solver.off_grid_candidates()?;
             proposals.retain(|proposal| !off_grid_seeds.contains(proposal));
             off_grid = proposals.into_iter();
             solver.evaluate_off_grid(&mut off_grid, off_grid_limit)?;
-            if off_grid.len() != 0 && solver.evaluations == limits.max_evaluations {
-                return Ok(());
-            }
             // Strict delivery fixes the gross-output tie. Every single route
             // has already competed, so a winning two-route split also
             // settles the fewest-routes tie among all remaining plans.

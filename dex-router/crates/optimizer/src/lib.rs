@@ -292,7 +292,7 @@ impl AllocationExecution<'_> {
 }
 
 pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
-pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V10";
+pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V11";
 
 // Leave traversal work for replaying the grid winner against the full
 // snapshot. The phase charges failed probes but restores the request ceiling.
