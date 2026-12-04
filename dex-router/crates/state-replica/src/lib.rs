@@ -1,3 +1,4 @@
+mod liquidity_transition;
 mod protocol_view;
 pub use protocol_view::ProtocolQuoteView;
 use std::{
@@ -408,6 +409,9 @@ impl Replica {
                 || r.reference.adapter_set_hash != old.reference.adapter_set_hash
             {
                 return Err(err("BLOCK_CONTINUITY"));
+            }
+            if let Some(facts) = &r.normalized_facts {
+                liquidity_transition::check(&old.pools, &r.pools, facts)?;
             }
         }
         let updated = old.graph.update(&r.pools)?;

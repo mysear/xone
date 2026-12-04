@@ -53,6 +53,8 @@ Avalanche 原生结算窗口使用全部已验证回执，沿执行块顺序复�
 
 连续提交或重组替换分支中，若 V3 池只有仓位变动，Go 写入端从已提交父快照的价格、tick 和活跃流动性出发，按顺序复算 Mint、Burn 并核对提交末端。普通块按块核对，Avalanche 按已验证结算区间核对。
 
+Rust 报价副本在应用连续提交前，从上一份报价快照独立复核仅有仓位变动的池。发现不一致时保留原视图。替换分支由 Go 写入端使用留存的祖先与各区间快照复核。
+
 Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一条日志的价格档与块末参数中的活跃价格档对账。
 
 Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在线结算使用 avalanche-lfj-v21-settled-swaps/2，两者均在每条逐 bin Swap 中保留 lfj_bin_id。旧版仍按原字段读取。在线结算将整个提交窗口内最后一次成交的 bin 与执行锚点的活跃 bin 核对。
