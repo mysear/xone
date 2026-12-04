@@ -147,42 +147,54 @@ pub(crate) fn validate_pool_banks(pools: &[&crate::Pool]) -> Result<()> {
     let mut banks = BTreeMap::new();
     let mut mints = BTreeMap::new();
     for pool in pools {
-        let meteora = pool.meteora.as_ref().and_then(|state| {
-            state.token2022.as_ref().map(|token| {
-                (
-                    state.slot,
+        let meteora = pool.meteora.as_ref().map(|state| {
+            let token = state.token2022.as_ref();
+            (
+                state.slot,
+                token.map(|token| {
                     (
                         token.bank_epoch,
                         &token.programdata,
                         token.deployed_slot,
                         &token.program_code_sha256,
-                    ),
-                    [Some(&token.mint_data), None],
-                )
-            })
+                    )
+                }),
+                [token.map(|token| &token.mint_data), None],
+            )
         });
-        let orca = pool.orca_whirlpool.as_ref().and_then(|state| {
-            state.token_2022.as_ref().map(|token| {
-                (
-                    state.bank_slot,
+        let orca = pool.orca_whirlpool.as_ref().map(|state| {
+            let token = state.token_2022.as_ref();
+            (
+                state.bank_slot,
+                token.map(|token| {
                     (
                         state.bank_epoch,
                         &token.programdata,
                         token.deployed_slot,
                         &token.program_code_sha256,
-                    ),
+                    )
+                }),
+                token.map_or([None, None], |token| {
                     [&token.token0, &token.token1]
-                        .map(|asset| asset.as_ref().map(|asset| &asset.mint_data)),
-                )
-            })
+                        .map(|asset| asset.as_ref().map(|asset| &asset.mint_data))
+                }),
+            )
         });
-        for (slot, identity, assets) in [meteora, orca].into_iter().flatten() {
+        let raydium = pool
+            .raydium_cpmm
+            .as_ref()
+            .map(|state| state.bank_slot)
+            .or_else(|| pool.raydium_clmm.as_ref().map(|state| state.bank_slot))
+            .map(|slot| (slot, None, [None, None]));
+        for (slot, identity, assets) in [meteora, orca, raydium].into_iter().flatten() {
             let bank = (&pool.chain_key, slot);
-            if banks
-                .insert(bank, identity)
-                .is_some_and(|old| old != identity)
-            {
-                return Err(err("SOLANA_TOKEN2022_SHARED_BANK_STATE"));
+            if let Some(identity) = identity {
+                if banks
+                    .insert(bank, identity)
+                    .is_some_and(|old| old != identity)
+                {
+                    return Err(err("SOLANA_TOKEN2022_SHARED_BANK_STATE"));
+                }
             }
             for (mint, data) in [&pool.token0, &pool.token1].into_iter().zip(assets) {
                 if mints
