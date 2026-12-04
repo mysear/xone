@@ -166,31 +166,38 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if p.Protocol == "aerodrome-slipstream" {
 		slotWords = 6
 	}
-	slot, e := call(ctx, "0x3850c7bd", slotWords)
-	if e != nil {
-		return domain.Pool{}, e
-	}
-	price, e := wordUint(slot[:32], 160)
-	if e != nil {
-		return domain.Pool{}, e
-	}
-	tick, e := wordInt(slot[32:64], 24)
-	if e != nil || tick.Int64() < int64(domain.MinV3Tick) || tick.Int64() >= int64(domain.MaxV3Tick) {
-		return domain.Pool{}, errors.New("V3_TICK_RANGE")
-	}
-	checks := []struct{ index, bits int }{{2, 16}, {3, 16}, {4, 16}, {5, profile.FeeProtocolBits}, {6, 1}}
-	unlockedIndex := 6
-	if p.Protocol == "aerodrome-slipstream" {
-		checks = []struct{ index, bits int }{{2, 16}, {3, 16}, {4, 16}, {5, 1}}
-		unlockedIndex = 5
-	}
-	for _, x := range checks {
-		if _, e = wordUint(slot[x.index*32:(x.index+1)*32], x.bits); e != nil {
-			return domain.Pool{}, e
+	var price, tick *big.Int
+	slot, e := reader.callValidated(ctx, "0x3850c7bd", slotWords, func(slot []byte) error {
+		var err error
+		price, err = wordUint(slot[:32], 160)
+		if err != nil {
+			return err
 		}
-	}
-	if new(big.Int).SetBytes(slot[unlockedIndex*32:(unlockedIndex+1)*32]).Uint64() != 1 {
-		return domain.Pool{}, errors.New("V3_POOL_LOCKED")
+		tick, err = wordInt(slot[32:64], 24)
+		if err != nil {
+			return errors.New("V3_TICK_RANGE")
+		}
+		if err = domain.ValidateV3PriceTick(price, int32(tick.Int64())); err != nil {
+			return err
+		}
+		checks := []struct{ index, bits int }{{2, 16}, {3, 16}, {4, 16}, {5, profile.FeeProtocolBits}, {6, 1}}
+		unlockedIndex := 6
+		if slotWords == 6 {
+			checks = []struct{ index, bits int }{{2, 16}, {3, 16}, {4, 16}, {5, 1}}
+			unlockedIndex = 5
+		}
+		for _, check := range checks {
+			if _, err = wordUint(slot[check.index*32:(check.index+1)*32], check.bits); err != nil {
+				return err
+			}
+		}
+		if slot[(unlockedIndex+1)*32-1] != 1 {
+			return errors.New("V3_POOL_LOCKED")
+		}
+		return nil
+	})
+	if e != nil {
+		return domain.Pool{}, e
 	}
 	b, e := call(ctx, "0x1a686502", 1)
 	if e != nil {

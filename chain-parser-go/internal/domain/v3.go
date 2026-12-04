@@ -75,6 +75,22 @@ func ParseLiquidityNet(s string) (*big.Int, error) {
 	return n, nil
 }
 
+// ValidateV3PriceTick checks the price interval, including the upper
+// boundary reported after a zero-for-one tick crossing.
+func ValidateV3PriceTick(price *big.Int, tick int32) error {
+	if tick < MinV3Tick || tick >= MaxV3Tick {
+		return errors.New("V3_TICK_RANGE")
+	}
+	lower, _ := SqrtRatioAtTick(tick)
+	upper, _ := SqrtRatioAtTick(tick + 1)
+	min, _ := SqrtRatioAtTick(MinV3Tick)
+	max, _ := SqrtRatioAtTick(MaxV3Tick)
+	if price.Cmp(lower) < 0 || price.Cmp(upper) > 0 || price.Cmp(min) < 0 || price.Cmp(max) >= 0 {
+		return errors.New("V3_PRICE_TICK_MISMATCH")
+	}
+	return nil
+}
+
 func V3MaxLiquidityPerTick(spacing int32) (*big.Int, error) {
 	if spacing <= 0 || spacing >= 16384 {
 		return nil, errors.New("V3_STATE_LIMIT")
@@ -117,12 +133,8 @@ func (v V3State) Validate() error {
 	if e != nil || liquidity.Big().BitLen() > 128 {
 		return errors.New("V3_LIQUIDITY_WIDTH")
 	}
-	lower, _ := SqrtRatioAtTick(v.Tick)
-	upper, _ := SqrtRatioAtTick(v.Tick + 1)
-	min, _ := SqrtRatioAtTick(MinV3Tick)
-	max, _ := SqrtRatioAtTick(MaxV3Tick)
-	if price.Big().Cmp(lower) < 0 || price.Big().Cmp(upper) > 0 || price.Big().Cmp(min) < 0 || price.Big().Cmp(max) >= 0 {
-		return errors.New("V3_PRICE_TICK_MISMATCH")
+	if e = ValidateV3PriceTick(price.Big(), v.Tick); e != nil {
+		return e
 	}
 	expected := []int32{}
 	for i, w := range v.TickWords {
