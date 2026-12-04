@@ -306,6 +306,12 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 	}
 	var last error
 	var lastID string
+	// Capability is endpoint-specific for bulk receipts. The caller can switch
+	// to per-transaction reads when every eligible endpoint lacks the method.
+	probeBulkReceipts := method == "eth_getBlockReceipts" && fixedBlockRead(method, params)
+	var unsupportedErr error
+	var unsupportedID string
+	unsupportedProviders := 0
 	disabled := map[string]bool{}
 	attempts := 0
 	for round := 0; attempts < max; round++ {
@@ -327,6 +333,12 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 				continue
 			}
 			attempts++
+			if probeBulkReceipts && Classify(attemptErr) == Unsupported {
+				unsupportedErr, unsupportedID = attemptErr, endpointID(url)
+				unsupportedProviders++
+				disabled[url] = true
+				continue
+			}
 			lastID = endpointID(url)
 			last = attemptErr
 			if last == nil {
@@ -367,6 +379,12 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 		if err := backoff(ctx, p, round); err != nil {
 			return lastID, err
 		}
+	}
+	if probeBulkReceipts && unsupportedProviders == len(urls) {
+		return unsupportedID, unsupportedErr
+	}
+	if last == nil && unsupportedErr != nil {
+		return unsupportedID, errors.New("RPC_BULK_RECEIPTS_CAPABILITY_UNCONFIRMED")
 	}
 	return lastID, last
 }

@@ -40,13 +40,7 @@ func (a *Adapter) ReadReceiptsWithMode(ctx context.Context, block RawBlock, mode
 		// A hash selector pins this request to the exact anchor. Invalid params is
 		// not evidence of unsupported methods and must not trigger fallback.
 		var receipts []Receipt
-		var validationErr error
-		_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockReceipts", []any{block.Hash}, &receipts, func(candidate *[]Receipt) (err error) {
-			defer func() {
-				if err != nil {
-					validationErr = err
-				}
-			}()
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockReceipts", []any{block.Hash}, &receipts, func(candidate *[]Receipt) error {
 			rows := *candidate
 			if len(rows) != len(block.Transactions) {
 				return &receiptValidationError{cause: errors.New("INCOMPLETE_RECEIPTS")}
@@ -71,9 +65,6 @@ func (a *Adapter) ReadReceiptsWithMode(ctx context.Context, block RawBlock, mode
 		}
 		if err == nil {
 			return receipts, nil
-		}
-		if validationErr != nil {
-			return nil, validationErr
 		}
 	}
 	receipts, err := a.readReceipts(ctx, block)
