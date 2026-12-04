@@ -682,11 +682,11 @@ fn quote_token2022(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> 
     let mut token = t.clone();
     let mut raw = bytes(&token.vault_data, 178)?;
     let next = q.next_pool.meteora.as_mut().unwrap();
-    put64(&mut raw, 64, next.raw_vault0);
-    let withheld = u64_at(&raw, 170)
-        .checked_add(if zero { t.fee(gross_input)? } else { 0 })
-        .ok_or_else(fail)?;
-    put64(&mut raw, 170, withheld);
+    xone_domain::spl_token_2022::TransferFeeAccount::update_vault(
+        &mut raw,
+        next.raw_vault0,
+        if zero { t.fee(gross_input)? } else { 0 },
+    )?;
     token.vault_data = hex::encode(raw);
     next.token2022 = Some(token);
     let mut d = next.pair()?;

@@ -77,12 +77,31 @@ pub struct TransferFeeAccount {
 }
 
 impl TransferFeeAccount {
+    pub fn update_vault(data: &mut [u8], balance: u64, increment: u64) -> Result<()> {
+        let withholding = Self::unpack(data)?;
+        let amount = withholding
+            .withheld
+            .checked_add(increment)
+            .ok_or_else(|| err("TOKEN2022_WITHHELD_OVERFLOW"))?;
+        balance
+            .checked_add(amount)
+            .ok_or_else(|| err("TOKEN2022_VAULT_TOTAL_OVERFLOW"))?;
+        Self::write_withheld(data, amount);
+        data[64..72].copy_from_slice(&balance.to_le_bytes());
+        Ok(())
+    }
+
     pub fn increment_withheld(data: &mut [u8], increment: u64) -> Result<()> {
         let withholding = Self::unpack(data)?;
         let amount = withholding
             .withheld
             .checked_add(increment)
             .ok_or_else(|| err("TOKEN2022_WITHHELD_OVERFLOW"))?;
+        Self::write_withheld(data, amount);
+        Ok(())
+    }
+
+    fn write_withheld(data: &mut [u8], amount: u64) {
         // There are only two supported TLVs. ImmutableOwner has no payload.
         let offset = if data[EXTENSION_HEADER] == 2 {
             EXTENSION_HEADER + 4
@@ -90,7 +109,6 @@ impl TransferFeeAccount {
             EXTENSION_HEADER + 8
         };
         data[offset..offset + 8].copy_from_slice(&amount.to_le_bytes());
-        Ok(())
     }
 
     pub fn unpack(data: &[u8]) -> Result<Self> {

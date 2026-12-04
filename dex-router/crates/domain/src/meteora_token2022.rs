@@ -35,8 +35,10 @@ impl Token2022State {
         }
         let m = bytes(&self.mint_data, 278)?;
         let v = bytes(&self.vault_data, 178)?;
+        let transfer_account =
+            TransferFeeAccount::unpack(&v).map_err(|_| err("METEORA_TOKEN2022_TLV"))?;
         if TransferFee::from_mint(&m, self.bank_epoch).is_err()
-            || TransferFeeAccount::unpack(&v).is_err()
+            || s.raw_vault0.checked_add(transfer_account.withheld).is_none()
             || u64_at(&v, 64) != s.raw_vault0
         {
             return Err(err("METEORA_TOKEN2022_TLV"));
