@@ -624,7 +624,10 @@ fn verify_block_signatures_with_cancel(
             return Err(err("HISTORY_CANCELLED"));
         }
         let primary = signature.as_str().ok_or_else(mismatch)?;
-        if transaction["transaction"]["signatures"][0] != *signature || !seen.insert(primary) {
+        if !fixed_base58::<64>(primary, 88)
+            || transaction["transaction"]["signatures"][0] != *signature
+            || !seen.insert(primary)
+        {
             return Err(mismatch());
         }
     }
@@ -2123,7 +2126,7 @@ impl PublicSource {
             "getBlock",
             json!([slot, {
                 "encoding":"json","transactionDetails":"none","rewards":false,
-                "commitment":"finalized","maxSupportedTransactionVersion":0
+                "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
             }]),
         )
         .await
