@@ -350,6 +350,11 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool)
 	if e != nil {
 		return ref, nil, nil, e
 	}
+	if completeBlock {
+		if e = verifyTridentReserveEvents(ctx, ref, completedReceipts, a.Chain.Pools, pools); e != nil {
+			return ref, nil, nil, e
+		}
+	}
 	// The anchor must still be canonical after all state calls; unsupported EIP-1898 is a hard failure.
 	check, e := a.recheckBlock(ctx, b)
 	if e != nil {

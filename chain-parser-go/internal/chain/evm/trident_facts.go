@@ -65,18 +65,12 @@ func DecodeTridentSwapFacts(ctx context.Context, block domain.BlockRef, receipts
 
 func decodeTridentSwapFact(block domain.BlockRef, receipt Receipt, log Log, pool config.PoolConfig) (TridentSwapFact, error) {
 	var fact TridentSwapFact
-	if len(log.Topics) != 4 || log.Removed || receipt.Status != "0x1" || receipt.PostState != "" ||
-		!singletonHex(block.Hash, 32) || !strings.EqualFold(block.Hash, receipt.BlockHash) ||
-		!strings.EqualFold(block.Hash, log.BlockHash) || !singletonHex(receipt.TxHash, 32) || !strings.EqualFold(receipt.TxHash, log.TxHash) {
-		return fact, errors.New("TRIDENT_SWAP_RECEIPT_BINDING")
+	if len(log.Topics) != 4 {
+		return fact, errors.New("TRIDENT_SWAP_ABI_TOPICS")
 	}
-	for _, field := range []string{receipt.BlockNumber, log.BlockNumber} {
-		if field != "" {
-			number, err := quantity(field)
-			if err != nil || number != block.Number {
-				return fact, errors.New("TRIDENT_SWAP_RECEIPT_BINDING")
-			}
-		}
+	tx, index, err := bindTridentLog(block, receipt, log)
+	if err != nil {
+		return fact, err
 	}
 	addresses := [3]string{}
 	for i, topic := range log.Topics[1:] {
@@ -108,19 +102,36 @@ func decodeTridentSwapFact(block domain.BlockRef, receipt Receipt, log Log, pool
 	if err != nil {
 		return fact, err
 	}
-	tx, err := quantity(log.TxIndex)
-	if err != nil {
-		return fact, err
-	}
-	receiptTx, err := quantity(receipt.TxIndex)
-	if err != nil || receiptTx != tx {
-		return fact, errors.New("TRIDENT_SWAP_RECEIPT_BINDING")
-	}
-	index, err := quantity(log.Index)
-	if err != nil {
-		return fact, err
-	}
 	return TridentSwapFact{EventID: domain.SwapEventID(block, tx, index), TxHash: strings.ToLower(log.TxHash),
 		TxIndex: tx, LogIndex: index, PoolID: pool.ID, Recipient: recipient, TokenIn: in, TokenOut: out,
 		InputShares: input, OutputShares: output}, nil
+}
+
+func bindTridentLog(block domain.BlockRef, receipt Receipt, log Log) (uint64, uint64, error) {
+	if log.Removed || receipt.Status != "0x1" || receipt.PostState != "" ||
+		!singletonHex(block.Hash, 32) || !strings.EqualFold(block.Hash, receipt.BlockHash) ||
+		!strings.EqualFold(block.Hash, log.BlockHash) || !singletonHex(receipt.TxHash, 32) || !strings.EqualFold(receipt.TxHash, log.TxHash) {
+		return 0, 0, errors.New("TRIDENT_EVENT_RECEIPT_BINDING")
+	}
+	for _, field := range []string{receipt.BlockNumber, log.BlockNumber} {
+		if field != "" {
+			number, err := quantity(field)
+			if err != nil || number != block.Number {
+				return 0, 0, errors.New("TRIDENT_EVENT_RECEIPT_BINDING")
+			}
+		}
+	}
+	tx, err := quantity(log.TxIndex)
+	if err != nil {
+		return 0, 0, err
+	}
+	receiptTx, err := quantity(receipt.TxIndex)
+	if err != nil || receiptTx != tx {
+		return 0, 0, errors.New("TRIDENT_EVENT_RECEIPT_BINDING")
+	}
+	index, err := quantity(log.Index)
+	if err != nil {
+		return 0, 0, err
+	}
+	return tx, index, nil
 }
