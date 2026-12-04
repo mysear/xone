@@ -248,24 +248,21 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	}
 	initialized := []int32{}
 	for pos := lower; pos <= upper; pos++ {
-		b, e = call(ctx, "0x5339c296"+signedArg(pos), 1)
+		var ticks []int32
+		b, e = reader.callValidated(ctx, "0x5339c296"+signedArg(pos), 1, func(word []byte) error {
+			var err error
+			ticks, err = domain.V3BitmapTicks(pos, space, new(big.Int).SetBytes(word))
+			return err
+		})
 		if e != nil {
 			return domain.Pool{}, e
 		}
 		bitmap := new(big.Int).SetBytes(b)
 		state.TickWords = append(state.TickWords, domain.V3BitmapWord{WordPos: pos, Bitmap: domain.Amount(bitmap.String())})
-		for bit := 0; bit < 256; bit++ {
-			if bitmap.Bit(bit) != 0 {
-				t := (int64(pos)*256 + int64(bit)) * int64(space)
-				if t < int64(domain.MinV3Tick) || t > int64(domain.MaxV3Tick) {
-					return domain.Pool{}, errors.New("V3_BITMAP_TICK_RANGE")
-				}
-				initialized = append(initialized, int32(t))
-				if len(initialized) > int(v.MaxInitializedTicks) {
-					return domain.Pool{}, errors.New("V3_INITIALIZED_TICK_BUDGET")
-				}
-			}
+		if len(initialized)+len(ticks) > int(v.MaxInitializedTicks) {
+			return domain.Pool{}, errors.New("V3_INITIALIZED_TICK_BUDGET")
 		}
+		initialized = append(initialized, ticks...)
 	}
 	read, batchSize := reader.readTicks, v.TickReadBatchSize
 	multicallSlipstream := options.allowKnownSlipstreamModules && a.Chain.SlipstreamStateProof && len(initialized) > v3MulticallTickLimit

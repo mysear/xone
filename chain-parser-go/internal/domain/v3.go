@@ -100,6 +100,25 @@ func V3MaxLiquidityPerTick(spacing int32) (*big.Int, error) {
 	return maxUint128.Quo(maxUint128, big.NewInt(int64(numTicks))), nil
 }
 
+// V3BitmapTicks expands one word, rejecting initialized ticks outside the protocol range.
+func V3BitmapTicks(wordPos, spacing int32, bitmap *big.Int) ([]int32, error) {
+	if bitmap.Sign() < 0 || bitmap.BitLen() > 256 || spacing <= 0 {
+		return nil, errors.New("V3_BITMAP_WORD")
+	}
+	var ticks []int32
+	for bit := 0; bit < bitmap.BitLen(); bit++ {
+		if bitmap.Bit(bit) == 0 {
+			continue
+		}
+		tick := (int64(wordPos)*256 + int64(bit)) * int64(spacing)
+		if tick < int64(MinV3Tick) || tick > int64(MaxV3Tick) {
+			return nil, errors.New("V3_BITMAP_TICK_RANGE")
+		}
+		ticks = append(ticks, int32(tick))
+	}
+	return ticks, nil
+}
+
 func (v V3State) Validate() error {
 	if v.FactoryCodeSHA256 != "" {
 		if e := ValidateEVMIdentity(v.Factory, v.FactoryCodeSHA256); e != nil {
@@ -145,15 +164,11 @@ func (v V3State) Validate() error {
 		if e != nil {
 			return e
 		}
-		for bit := 0; bit < 256; bit++ {
-			if bitmap.Big().Bit(bit) != 0 {
-				tick := (int64(w.WordPos)*256 + int64(bit)) * int64(v.TickSpacing)
-				if tick < int64(MinV3Tick) || tick > int64(MaxV3Tick) {
-					return errors.New("V3_BITMAP_TICK_RANGE")
-				}
-				expected = append(expected, int32(tick))
-			}
+		ticks, e := V3BitmapTicks(w.WordPos, v.TickSpacing, bitmap.Big())
+		if e != nil {
+			return e
 		}
+		expected = append(expected, ticks...)
 	}
 	lo := int64(v.TickWords[0].WordPos) * 256 * int64(v.TickSpacing)
 	hi := (int64(v.TickWords[len(v.TickWords)-1].WordPos) + 1) * 256 * int64(v.TickSpacing)
