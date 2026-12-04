@@ -956,7 +956,8 @@ fn optimize_inner<'a>(
         over_budget: false,
         scorer,
     };
-    let splits = limits.max_splits;
+    let first_only = solver.requires_first_route.iter().filter(|&&required| required).count();
+    let splits = limits.max_splits.min(paths.len() - first_only + 1);
     let is_fundable_full_probe = |path: &ExactOutPathQuote| {
         path.output_target() == output && &path.amount_in <= max_input
     };
@@ -996,7 +997,7 @@ fn optimize_inner<'a>(
     let mut off_grid = Vec::new().into_iter();
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = BTreeSet::new();
-    let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
+    let count = proposal_count(paths.len(), first_only, limits.parts, splits, limits.max_evaluations);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             grid_exhaustive = !seed_limited && !solver.exhausted;

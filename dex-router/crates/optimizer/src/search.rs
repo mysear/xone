@@ -935,15 +935,24 @@ impl Solver<'_, '_, '_> {
 }
 
 /// Counts complete grid proposals with saturation at the caller's work limit.
-pub(super) fn proposal_count(paths: usize, parts: usize, splits: usize, cap: usize) -> usize {
+pub(super) fn proposal_count(
+    paths: usize,
+    first_only: usize,
+    parts: usize,
+    splits: usize,
+    cap: usize,
+) -> usize {
+    let ordinary = paths - first_only;
     let mut total = 0u128;
-    let mut permutations = 1u128;
+    let mut suffix_permutations = 1u128;
     let mut compositions = 1u128;
-    for k in 1..=splits.min(paths).min(parts) {
-        permutations = permutations.saturating_mul((paths - k + 1) as u128);
+    for k in 1..=splits.min(paths).min(parts).min(ordinary + 1) {
         if k > 1 {
+            suffix_permutations =
+                suffix_permutations.saturating_mul((ordinary - (k - 2)) as u128);
             compositions = compositions.saturating_mul((parts - k + 1) as u128) / (k - 1) as u128;
         }
+        let permutations = suffix_permutations.saturating_mul((paths - (k - 1)) as u128);
         total = total.saturating_add(permutations.saturating_mul(compositions));
         if total > cap as u128 {
             return cap.saturating_add(1);
@@ -1150,7 +1159,7 @@ fn optimize_inner<'a>(
         scorer,
     };
     let splits = limits.max_splits.min(paths.len()).min(limits.parts);
-    let count = proposal_count(paths.len(), limits.parts, splits, limits.max_evaluations);
+    let count = proposal_count(paths.len(), 0, limits.parts, splits, limits.max_evaluations);
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,

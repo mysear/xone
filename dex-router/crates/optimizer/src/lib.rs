@@ -303,6 +303,7 @@ pub fn ordered_grid_plan_count(
 ) -> (usize, bool) {
     let count = search::proposal_count(
         paths,
+        0,
         limits.distinct_parts(amount),
         limits.max_splits,
         limits.max_evaluations,
