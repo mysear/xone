@@ -745,7 +745,7 @@ fn evaluate_path_context(
     validate_exact_in_funds(has_managed_v2(pools), funds)?;
     let blocked = exact_in_unavailable(pools)?;
     let (output, next_pools) =
-        replay_exact_in(Cow::Borrowed(pools), &blocked, path, input, funds)?;
+        replay_exact_in(Cow::Borrowed(pools), &blocked, path, input, funds, None)?;
     *pools = next_pools;
     Ok(output)
 }
@@ -757,10 +757,62 @@ pub fn evaluate_path_owned(
     input: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+    replay_owned_with_amounts(pools, path, input, funds, None)
+}
+
+fn replay_owned_with_amounts(
+    pools: BTreeMap<String, Pool>,
+    path: &[Edge],
+    input: &Amount,
+    funds: Option<Funds<'_>>,
+    amounts: Option<&mut Vec<Amount>>,
+) -> Result<(Amount, BTreeMap<String, Pool>)> {
     xone_domain::validate_pool_dependencies(pools.values())?;
     validate_exact_in_funds(has_managed_v2(&pools), funds)?;
     let blocked = exact_in_unavailable(&pools)?;
-    replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds)
+    replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds, amounts)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactInAmountTrace {
+    pub amounts: Vec<Amount>,
+    pub amount_units: Vec<&'static str>,
+}
+
+pub fn evaluate_path_owned_with_trace(
+    pools: BTreeMap<String, Pool>,
+    path: &[Edge],
+    input: &Amount,
+    funds: Option<Funds<'_>>,
+) -> Result<(ExactInAmountTrace, BTreeMap<String, Pool>)> {
+    let mut amount_units = vec!["token-atom"];
+    amount_units.extend(path.windows(2).map(|pair| {
+        let current = pools
+            .get(&pair[0].pool_id)
+            .and_then(|pool| pool.trident_constant_product.as_ref());
+        let next = pools
+            .get(&pair[1].pool_id)
+            .and_then(|pool| pool.trident_constant_product.as_ref());
+        if current
+            .zip(next)
+            .is_some_and(|(current, next)| current.bento_box == next.bento_box)
+        {
+            "bentobox-share"
+        } else {
+            "token-atom"
+        }
+    }));
+    amount_units.push("token-atom");
+    let mut amounts = vec![input.clone()];
+    let (_, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut amounts))?;
+    Ok((
+        ExactInAmountTrace {
+            amounts,
+            amount_units,
+        },
+        next,
+    ))
 }
 
 fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
@@ -789,7 +841,7 @@ impl<'a> ExactInSnapshot<'a> {
     }
 
     pub fn quote(&self, edges: &[Edge], input: &Amount) -> Result<Amount> {
-        replay_exact_in(Cow::Borrowed(self.pools), &self.blocked, edges, input, self.funds)
+        replay_exact_in(Cow::Borrowed(self.pools), &self.blocked, edges, input, self.funds, None)
             .map(|(amount, _)| amount)
     }
 }
@@ -827,6 +879,7 @@ fn replay_exact_in(
     path: &[Edge],
     input: &Amount,
     funds: Option<Funds<'_>>,
+    trace: Option<&mut Vec<Amount>>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
     if path.is_empty() || input == &Amount::zero() {
         return Err(err("INVALID_PATH"));
@@ -941,7 +994,7 @@ fn replay_exact_in(
         }
     }
     let mut candidate = pools.into_owned();
-    let out = evaluate_path_in_place(&mut candidate, path, input, funds, None)?;
+    let out = evaluate_path_in_place(&mut candidate, path, input, funds, trace)?;
     Ok((out, candidate))
 }
 fn exact_in_input_token<'a>(pool: &'a Pool, edge: &'a Edge) -> Result<&'a str> {
@@ -1415,7 +1468,7 @@ fn search_candidates_inner(
     validate_exact_in_funds(has_managed_v2(&base), funds)?;
     let blocked = xone_domain::unavailable_pool_reasons(base.values())?;
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
-        replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds).map(|(output, _)| output)
+        replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None).map(|(output, _)| output)
     };
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],

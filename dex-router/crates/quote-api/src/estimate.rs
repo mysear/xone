@@ -256,6 +256,11 @@ fn calculate_inner(
                 },
                 limits,
             )?;
+            let route_settlements = super::state_policy::optional_evidence(cancelled, evidence_cutoff, || {
+                super::trident_execution::exact_in_settlements(&view.pools, &allocation, funds, || {
+                    super::state_policy::optional_evidence_budget_available(cancelled, evidence_cutoff)
+                })
+            })?;
             let evidence_deadline_hit = Instant::now() >= evidence_cutoff;
             let bindings = view.protocol_bindings(
                 allocation
@@ -310,6 +315,9 @@ fn calculate_inner(
                         .collect::<BTreeSet<_>>()
                 }
             });
+            if let Some(settlements) = route_settlements {
+                response["routeSettlements"] = settlements;
+            }
             response["quality"]["candidateScope"] = json!(view.pools.iter()
                 .filter(|pool| !view.graph.excluded_pools.contains_key(&pool.pool_id))
                 .map(|pool| &pool.pool_id)

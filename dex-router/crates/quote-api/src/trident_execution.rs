@@ -3,6 +3,56 @@ use std::time::Instant;
 use xone_domain::{hash, Pool};
 use xone_execution_plan::trident;
 
+pub(super) fn exact_in_settlements(
+    pools: &[Pool],
+    allocation: &xone_optimizer::Allocation,
+    funds: Option<xone_routing::Funds<'_>>,
+    can_continue: impl Fn() -> bool,
+) -> Result<Option<Value>> {
+    let uses_trident = |route: &xone_optimizer::AllocatedRoute| {
+        route
+            .path
+            .edges
+            .iter()
+            .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    };
+    if !allocation.routes.iter().any(uses_trident) || !can_continue() {
+        return Ok(None);
+    }
+    let mut state = pools
+        .iter()
+        .map(|pool| (pool.pool_id.clone(), pool.clone()))
+        .collect();
+    let mut settlements = Vec::new();
+    for (index, route) in allocation.routes.iter().enumerate() {
+        if !can_continue() {
+            return Ok(None);
+        }
+        if uses_trident(route) {
+            let (trace, next) = xone_routing::evaluate_path_owned_with_trace(
+                state,
+                &route.path.edges,
+                &route.amount_in,
+                funds,
+            )?;
+            if trace.amounts.last() != Some(&route.amount_out) {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
+            settlements.push(json!({"routeIndex": index, "tokens": route.path.tokens, "amounts": trace.amounts, "amountUnits": trace.amount_units}));
+            state = next;
+        } else {
+            let (_, next) = xone_routing::evaluate_path_owned(
+                state,
+                &route.path.edges,
+                &route.amount_in,
+                funds,
+            )?;
+            state = next;
+        }
+    }
+    Ok(Some(json!(settlements)))
+}
+
 pub(super) fn executor<'a>(
     config: &'a xone_config::Api,
     pool: &Pool,

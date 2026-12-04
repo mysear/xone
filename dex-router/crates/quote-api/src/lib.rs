@@ -930,6 +930,14 @@ impl Api {
                             candidates.candidates.len(),
                         )
                     });
+                let route_settlements = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
+                    trident_execution::exact_in_settlements(
+                        &worker_view.pools,
+                        &plan.allocation,
+                        Some(funds),
+                        &can_refine_shared,
+                    )
+                })?;
                 let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
@@ -951,6 +959,7 @@ impl Api {
                     shared_suffix,
                     shared_prefix,
                     shared_dag,
+                    route_settlements,
                     optional_evidence_deadline_hit,
                 ))
             };
@@ -977,6 +986,7 @@ impl Api {
                 shared_suffix,
                 shared_prefix,
                 shared_dag,
+                route_settlements,
                 optional_evidence_deadline_hit,
             ),
             traversal_usage,
@@ -1011,6 +1021,9 @@ impl Api {
             .collect();
         let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"quoteId":quote_id,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":candidate_scope,"excludedPools":excluded_pools,"source":view.source,"historyIndependent":true,"historyGaps":view.history_gaps,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
         response["quality"]["candidateSearch"] = candidate_search;
+        if let Some(settlements) = route_settlements {
+            response["routeSettlements"] = settlements;
+        }
         response["quality"]["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         response["searchPolicyHash"] = json!(search_policy_hash);
         response["searchPolicyLimits"] = self.search_policy_limits();
