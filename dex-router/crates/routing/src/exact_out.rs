@@ -467,15 +467,31 @@ fn replay_exact_out(
         use xone_protocol_math::aerodrome::{
             STABLE_PROFILE, VELODROME_STABLE_PROFILE, VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE,
         };
-        // Reverse quoting uses the original snapshot. A direct MetaUSD hop
-        // can also read the 3pool virtual price changed by an underlying hop.
-        if edges
+        let curve_edges = edges
             .iter()
-            .filter(|edge| xone_domain::protocols::curve_exact_out(&edge.protocol))
-            .count()
-            > 1
-        {
-            return false;
+            .filter(|edge| xone_domain::protocols::curve_exact_out(&edge.protocol));
+        let multiple_curve_pools = curve_edges.clone().nth(1).is_some();
+        let mut changed_base = false;
+        for edge in curve_edges {
+            // Reverse quoting reads pre-swap state. A direct MetaUSD hop
+            // also reads virtual price, so it must precede any 3pool write.
+            if changed_base && edge.protocol == "curve-metausd-direct" {
+                return false;
+            }
+            changed_base |= curve_meta_underlying_edge(edge);
+            if multiple_curve_pools
+                && pools
+                    .get(&edge.pool_id)
+                    .and_then(|pool| pool.multi_asset.as_ref())
+                    .and_then(|state| state.curve_ng.as_ref())
+                    .is_some_and(|ng| {
+                        !ng.oracle_rates.is_empty()
+                            || !ng.erc4626_rates.is_empty()
+                            || !ng.rebasing_token_indices.is_empty()
+                    })
+            {
+                return false;
+            }
         }
         // Wallet-free estimates replay each pool against the same snapshot.
         // Funding-specific execution templates still enforce their own path rules.
