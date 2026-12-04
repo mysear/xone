@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V41";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V42";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -534,10 +534,16 @@ fn replay_exact_out(
     let launch_solana_estimate = funds.is_none()
         && chain.is_some_and(|key| key.starts_with("solana:"))
         && edges.len() <= 8
+        && edges
+            .iter()
+            .filter(|edge| xone_domain::pump_amm::supports_profile(&edge.protocol))
+            .count()
+            <= 1
         && edges.iter().all(|edge| {
             xone_domain::raydium::adapter(&edge.protocol).is_some()
                 || solana_concentrated(&edge.protocol)
                 || xone_domain::meteora::supports_profile(&edge.protocol)
+                || xone_domain::pump_amm::supports_profile(&edge.protocol)
         });
     // Wallet-free estimates replay within one manager family. The factory
     // check below still requires all of its legs to use the same manager.
@@ -605,11 +611,9 @@ fn replay_exact_out(
                 && !launch_solana_estimate)
             || matches!(
                 pool.protocol.as_str(),
-                xone_domain::pump::PROFILE
-                    | xone_domain::pump::MIGRATION_PROFILE
-                    | xone_domain::pump_amm::PROFILE
-                    | xone_domain::pump_amm::BOOST_PROFILE
+                xone_domain::pump::PROFILE | xone_domain::pump::MIGRATION_PROFILE
             )
+            || (xone_domain::pump_amm::supports_profile(&pool.protocol) && !launch_solana_estimate)
             || xone_domain::raydium::adapter(&pool.protocol).is_some()
                 && !launch_solana_estimate
                 && !atomic_solana
@@ -846,10 +850,9 @@ fn replay_exact_out(
             || p.protocol == xone_domain::trident::PROFILE
             || (p.curve_meta_underlying_index(&tokens[i]).is_some()
                 && p.curve_meta_underlying_index(&edge.to).is_some())
-            || ((xone_domain::pump::supports_curve_profile(&p.protocol)
-                || xone_domain::pump_amm::supports_profile(&p.protocol))
-                && edge.zero_for_one
-                && edges.len() == 1);
+            || (edge.zero_for_one
+                && (xone_domain::pump::supports_curve_profile(&p.protocol) && edges.len() == 1
+                    || xone_domain::pump_amm::supports_profile(&p.protocol)));
         if q.amount_in != amounts[i]
             || (if surplus_template {
                 q.amount_out.0 < amounts[i + 1].0
