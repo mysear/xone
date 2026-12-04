@@ -205,25 +205,11 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 		domain.ValidateEVMIdentity(expected.Address, expected.CodeSHA256) != nil {
 		return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
 	}
-	var header struct {
-		Hash       string `json:"hash"`
-		ParentHash string `json:"parentHash"`
-		Number     string `json:"number"`
-		StateRoot  string `json:"stateRoot"`
-	}
-	if err := a.Client.Call(ctx, "eth_getBlockByHash", []any{block.Hash, false}, &header); err != nil {
+	proofAnchor, err := a.observedTridentStateAnchor(ctx, block)
+	if err != nil {
 		return err
 	}
 	height := fmt.Sprintf("0x%x", block.Number)
-	if header.Hash != block.Hash || header.ParentHash != block.ParentHash || header.Number != height || !singletonHex(header.StateRoot, 32) {
-		return errors.New("TRIDENT_PROXY_PROOF_ANCHOR")
-	}
-	// The public header binds proof contents to the observed state root.
-	proofAnchor := ExecutionStateAnchor{
-		Height: block.Number, BlockHash: block.Hash, StateRoot: header.StateRoot,
-		SettlingHeight: block.Number, SettlingHash: block.Hash,
-		Authority: "rpc-observed-header-state-root", AccountEncodingID: "ethereum-account-rlp/v1",
-	}
 	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, height, token, runtime, []string{implementationSlot})
 	if err != nil {
 		return err
@@ -247,7 +233,43 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	return err
 }
 
+func (a *Adapter) observedTridentStateAnchor(ctx context.Context, block domain.BlockRef) (ExecutionStateAnchor, error) {
+	var header struct {
+		Hash       string `json:"hash"`
+		ParentHash string `json:"parentHash"`
+		Number     string `json:"number"`
+		StateRoot  string `json:"stateRoot"`
+		Timestamp  string `json:"timestamp"`
+	}
+	if err := a.Client.Call(ctx, "eth_getBlockByHash", []any{block.Hash, false}, &header); err != nil {
+		return ExecutionStateAnchor{}, err
+	}
+	height := fmt.Sprintf("0x%x", block.Number)
+	timestamp, err := checkedEVMTimestampMS(header.Timestamp)
+	if err != nil || timestamp != block.TimestampMS || header.Hash != block.Hash || header.ParentHash != block.ParentHash ||
+		header.Number != height || !singletonHex(header.StateRoot, 32) {
+		return ExecutionStateAnchor{}, errors.New("TRIDENT_PROXY_PROOF_ANCHOR")
+	}
+	// The public header binds proof contents to the observed state root.
+	return ExecutionStateAnchor{
+		Height: block.Number, BlockHash: block.Hash, StateRoot: header.StateRoot,
+		SettlingHeight: block.Number, SettlingHash: block.Hash,
+		Authority: "rpc-observed-header-state-root", AccountEncodingID: "ethereum-account-rlp/v1",
+	}, nil
+}
+
 func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionStateAnchor, height, address string, runtime []byte, slots []string) (VerifiedAccountCommitment, error) {
+	proof, err := a.readTridentProof(ctx, anchor, height, address, slots)
+	if err != nil {
+		return VerifiedAccountCommitment{}, err
+	}
+	if !proof.Exists || proof.CodeHash != crypto.Keccak256Hash(runtime).Hex() {
+		return VerifiedAccountCommitment{}, errors.New("TRIDENT_ACCOUNT_PROOF_BINDING")
+	}
+	return proof, nil
+}
+
+func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnchor, height, address string, slots []string) (VerifiedAccountCommitment, error) {
 	var raw json.RawMessage
 	if err := a.Client.Call(ctx, "eth_getProof", []any{address, slots, height}, &raw); err != nil {
 		return VerifiedAccountCommitment{}, err
@@ -256,8 +278,7 @@ func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionS
 	if err != nil {
 		return VerifiedAccountCommitment{}, err
 	}
-	if !proof.Exists || proof.Address != address || proof.CodeHash != crypto.Keccak256Hash(runtime).Hex() ||
-		len(proof.StorageValues) != len(slots) {
+	if proof.Address != address || len(proof.StorageValues) != len(slots) {
 		return VerifiedAccountCommitment{}, errors.New("TRIDENT_ACCOUNT_PROOF_BINDING")
 	}
 	return proof, nil
