@@ -135,11 +135,19 @@ func run() error {
 	last := flag.Uint64("last", 0, "last height")
 	providerFinalized := flag.Bool("provider-finalized", false, "decode a numbered window from a provider-finalized capture on loopback")
 	ancestry := flag.String("verify-finalized-ancestry", "", "verify an NDJSON header path between the two block references supplied on stdin")
+	lmProofs := flag.String("verify-bsc-lm-migration", "", "verify the retained BSC LM migration headers and account proofs")
 	parliaHeaders := flag.String("parlia-headers", "", "require a signed BSC Fermi-era NDJSON window during a provider-finalized replay")
 	parliaAnchor := flag.String("parlia-anchor", "", "independently pinned epoch hash for --parlia-headers")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if *lmProofs != "" {
+		if *path != "" || *base != 0 || *last != 0 || *providerFinalized || *ancestry != "" ||
+			*parliaHeaders != "" || *parliaAnchor != "" {
+			return errors.New("REPLAY_BSC_LM_MIGRATION_ARGUMENTS")
+		}
+		return replayBscLmMigration(ctx, *lmProofs)
+	}
 	if (*parliaHeaders == "") != (*parliaAnchor == "") || (*parliaHeaders != "" && (!*providerFinalized || *ancestry != "")) {
 		return errors.New("REPLAY_PARLIA_ARGUMENTS")
 	}

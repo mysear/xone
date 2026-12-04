@@ -47,6 +47,8 @@ Solana 历史页按已产块数量校验高度，RPC 缺少中间块高度时保
 
 Solana 部分可以全部使用已封存窗口，省略实时采集的 Parser、来源配置和请求文件。此模式仍需要 Solana 归档审计器、Router 回放工具和独立 RPC 见证。
 
+BSC Pancake V3 LM 切换的固定高度证明可用 `replay-beacon-window --verify-bsc-lm-migration` 离线复核。输入为按高度排列的两个 JSON 对象，每个对象包含原始 `header` 和 `eth_getProof` 的 `result` 作为 `proof`。归档 RPC 的原始证明仍待取得。
+
 Solana 免地址 ExactOut 估算可将已准入的 Meteora DLMM 配置与 Raydium、Orca 组合。混合路线继续使用同一 Bank 的依赖校验与有序结算，真实原程序差分待统一验收。
 
 Solana 免地址 ExactIn 和 ExactOut 共用 PumpSwap 混合路线准入。每条路线可包含一个 PumpSwap 池及 Raydium、Orca 或 Meteora 池。固定买入量中 PumpSwap 整数盈余单列，原程序复算待统一验收。
