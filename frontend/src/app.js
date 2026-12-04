@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-atomic-route';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-atomic-binding';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -400,13 +400,19 @@ $('prepareButton').addEventListener('click',async()=>{
     $('preparation').textContent='正在核对账户…';
     let payload={createDestinationAta:$('createDestinationAta').checked,simulate:$('simulatePreparation').checked,wrapSourceSol:$('wrapSourceSol').checked,refundWrappedSource:$('refundWrappedSource').checked,unwrapDestinationSol:$('unwrapDestinationSol').checked}; if ($('sourceAccount').value.trim()) payload.sourceTokenAccount=$('sourceAccount').value.trim(); if ($('destinationAccount').value.trim()) payload.destinationTokenAccount=$('destinationAccount').value.trim();
     const evm=evmPreparationPools(q,chain()).length>0;
+    const atomic=solanaAtomicPreparationAvailable(q,chain());
     if(evm) payload=evmFeeRequest($('evmGasLimit').value,$('evmMaxFee').value,$('evmPriorityFee').value,$('evmFeeBudget').value);
-    else if(solanaAtomicPreparationAvailable(q,chain())) payload={};
+    else if(atomic) payload={};
     const prepared=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/${evm?'prepare-evm':'prepare'}`,{method:'POST',body:JSON.stringify(payload),signal:controller.signal});
     if (!current()) return;
     if (Date.now()>=q.validity.expiresAtMs) throw new Error('QUOTE_EXPIRED');
+    if (atomic && prepared.ready && !solanaAtomicPreparationMatches(prepared,q,caller)) {
+      throw new Error('Solana 交易准备结果与当前报价路线不一致');
+    }
     state.preparation=prepared; $('downloadButton').disabled=!prepared.ready;refreshWalletActions();
-    $('independentButton').disabled=!prepared.ready || !(chain()?.pools||[]).some(p=>p.execution?.independentLocalSimulation&&(q.routes||[]).some(r=>(r.path?.edges||r.edges||[]).some(e=>e.pool_id===p.poolId)));
+    $('independentButton').disabled=!prepared.ready || (atomic
+      ? !solanaAtomicSimulationAvailable(q,chain())
+      : singlePreparationPool(q,chain())?.execution?.independentLocalSimulation!==true);
     if(evm) {
       $('independentButton').disabled=!prepared.ready||!evmPreparedSimulationAvailable(q,chain());
       $('preparation').textContent=prepared.ready?`EVM账户检查通过 · 固定块 ${prepared.snapshotRef.block.number_or_slot} · 预计输入 ${prepared.requiredInput} 最小单位 · 最高网络费预留 ${prepared.maxNetworkFee} wei · nonce ${BigInt(prepared.transaction.nonce)} · 可下载待签名交易。可用时可执行本地独立模拟；链特定费用与生产资格仍待验证。`:`EVM资金条件未满足：${(prepared.blockers||[]).join(', ')}。授权或余额改变后请重新准备。`;

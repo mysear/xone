@@ -148,6 +148,47 @@ export function solanaAtomicPreparationAvailable(quote, chain) {
     pool.execution?.solanaAtomicRoutePreparation === true));
 }
 
+export function solanaAtomicSimulationAvailable(quote, chain) {
+  return solanaAtomicPreparationAvailable(quote, chain) && quote.routes.every(route =>
+    (route.path?.edges || route.edges).every(edge => chain.pools.some(pool =>
+      pool.poolId === edge.pool_id && pool.protocol === edge.protocol &&
+      pool.execution?.solanaAtomicRouteSimulation === true)));
+}
+
+export function solanaAtomicPreparationMatches(prepared, quote, caller) {
+  const block = quote?.snapshotRef?.block;
+  const exactOut = quote?.kind === 'EXACT_OUT';
+  if (!block?.hash || prepared?.quoteId !== quote.quoteId || prepared.quoteKind !== quote.kind ||
+      prepared.planHash !== quote.planHash || prepared.quoteViewId !== quote.quoteViewId ||
+      prepared.snapshotRef?.block?.hash !== block.hash ||
+      prepared.snapshotRef.block.number_or_slot !== block.number_or_slot ||
+      prepared.snapshotRef.block.chain_key !== block.chain_key ||
+      prepared.exactOut !== exactOut || prepared.quotedInput !== quote.consumedIn ||
+      prepared.quotedOutput !== quote.grossBuyAmount ||
+      prepared.allocationLimit !== (exactOut ? quote.maxSellAmount : quote.minBuyAmount) ||
+      prepared.requiredSigners?.length !== 1 || prepared.requiredSigners[0] !== caller ||
+      !Array.isArray(prepared.routeLegs) || !Array.isArray(prepared.routePathEnds) ||
+      prepared.routePathEnds.length !== quote.routes.length) return false;
+  let start = 0;
+  for (const [index, route] of quote.routes.entries()) {
+    const path = route.path || route;
+    const end = start + path.edges.length;
+    const legs = prepared.routeLegs.slice(start, end);
+    if (prepared.routePathEnds[index] !== end || legs.length !== path.edges.length ||
+        legs[0]?.input !== route.amount_in || legs.at(-1)?.output !== route.amount_out) return false;
+    for (const [i, edge] of path.edges.entries()) {
+      const leg = legs[i];
+      const pair = edge.orca_two_hop ? 'FIRST' : path.edges[i-1]?.orca_two_hop ? 'SECOND' : null;
+      if (leg.poolId !== edge.pool_id || leg.protocol !== edge.protocol ||
+          leg.sellToken !== path.tokens[i] || leg.buyToken !== path.tokens[i+1] ||
+          (leg.orcaTwoHop ?? null) !== pair || (i && legs[i-1].output !== leg.input) ||
+          (exactOut && (path.amounts[i] !== leg.input || path.amounts[i+1] !== leg.output))) return false;
+    }
+    start = end;
+  }
+  return start === prepared.routeLegs.length;
+}
+
 
 export function evmPreparationPools(quote, chain) {
   if (!quote?.chainKey?.startsWith('evm:') || quote.chainKey !== chain?.chainKey || quote.routes?.length !== 1) return [];

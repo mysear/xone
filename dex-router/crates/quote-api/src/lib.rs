@@ -2795,6 +2795,11 @@ async fn quote_options(
                     && !configured.rpc_urls.is_empty()
                     && xone_domain::protocols::solana_atomic_swap_program(&pool.protocol).is_some())
                 .into();
+                entry["execution"]["solanaAtomicRouteSimulation"] =
+                    (entry["execution"]["solanaAtomicRoutePreparation"] == true
+                        && local_sbf
+                        && api.solana_sbf.as_ref().is_some_and(|engine| engine.uses_rpc_capture()))
+                    .into();
                 if available && trident {
                     let (numerator, denominator) =
                         xone_protocol_math::trident_constant_product::spot_price(pool)
