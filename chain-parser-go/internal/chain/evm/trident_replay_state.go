@@ -60,7 +60,7 @@ func (a *Adapter) ReadTridentReplayAccounts(ctx context.Context, block domain.Bl
 			seen[slot] = true
 		}
 	}
-	proofAnchor, err := a.observedTridentStateAnchor(ctx, block)
+	proofAnchor, err := a.observedTridentStateAnchor(ctx, block, "")
 	if err != nil {
 		return result, err
 	}

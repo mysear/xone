@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // TridentConstantProductRead binds the b4f1e3bd pool, its factory and the
@@ -206,12 +207,9 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 		domain.ValidateEVMIdentity(expected.Address, expected.CodeSHA256) != nil {
 		return errors.New("TRIDENT_TOKEN_PROXY_BINDING")
 	}
-	proofAnchor, err := a.observedTridentStateAnchor(ctx, block)
+	proofAnchor, err := a.observedTridentStateAnchor(ctx, block, expectedStateRoot)
 	if err != nil {
 		return err
-	}
-	if expectedStateRoot != "" && !strings.EqualFold(proofAnchor.StateRoot, expectedStateRoot) {
-		return errors.New("TRIDENT_PROXY_PROOF_STATE_ROOT_MISMATCH")
 	}
 	height := fmt.Sprintf("0x%x", block.Number)
 	proxy, err := a.readTridentAccountProof(ctx, proofAnchor, height, token, runtime, []string{implementationSlot})
@@ -237,22 +235,29 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	return err
 }
 
-func (a *Adapter) observedTridentStateAnchor(ctx context.Context, block domain.BlockRef) (ExecutionStateAnchor, error) {
-	var header struct {
+func (a *Adapter) observedTridentStateAnchor(ctx context.Context, block domain.BlockRef, expectedStateRoot string) (ExecutionStateAnchor, error) {
+	type proofHeader struct {
 		Hash       string `json:"hash"`
 		ParentHash string `json:"parentHash"`
 		Number     string `json:"number"`
 		StateRoot  string `json:"stateRoot"`
 		Timestamp  string `json:"timestamp"`
 	}
-	if err := a.Client.Call(ctx, "eth_getBlockByHash", []any{block.Hash, false}, &header); err != nil {
-		return ExecutionStateAnchor{}, err
-	}
+	var header proofHeader
 	height := fmt.Sprintf("0x%x", block.Number)
-	timestamp, err := checkedEVMTimestampMS(header.Timestamp)
-	if err != nil || timestamp != block.TimestampMS || header.Hash != block.Hash || header.ParentHash != block.ParentHash ||
-		header.Number != height || !singletonHex(header.StateRoot, 32) {
-		return ExecutionStateAnchor{}, errors.New("TRIDENT_PROXY_PROOF_ANCHOR")
+	_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockByHash", []any{block.Hash, false}, &header, func(candidate *proofHeader) error {
+		timestamp, err := checkedEVMTimestampMS(candidate.Timestamp)
+		if err != nil || timestamp != block.TimestampMS || candidate.Hash != block.Hash || candidate.ParentHash != block.ParentHash ||
+			candidate.Number != height || !singletonHex(candidate.StateRoot, 32) {
+			return errors.New("TRIDENT_PROXY_PROOF_ANCHOR")
+		}
+		if expectedStateRoot != "" && !strings.EqualFold(candidate.StateRoot, expectedStateRoot) {
+			return errors.New("TRIDENT_PROXY_PROOF_STATE_ROOT_MISMATCH")
+		}
+		return nil
+	})
+	if err != nil {
+		return ExecutionStateAnchor{}, err
 	}
 	// The public header binds proof contents to the observed state root.
 	return ExecutionStateAnchor{
@@ -275,15 +280,25 @@ func (a *Adapter) readTridentAccountProof(ctx context.Context, anchor ExecutionS
 
 func (a *Adapter) readTridentProof(ctx context.Context, anchor ExecutionStateAnchor, height, address string, slots []string) (VerifiedAccountCommitment, error) {
 	var raw json.RawMessage
-	if err := a.Client.Call(ctx, "eth_getProof", []any{address, slots, height}, &raw); err != nil {
-		return VerifiedAccountCommitment{}, err
-	}
-	proof, err := VerifyExecutionAccountProof(ctx, anchor, raw, min(a.Client.MaxBytes, 1<<20))
+	var proof VerifiedAccountCommitment
+	_, err := rpc.CallValidated(ctx, a.Client, "eth_getProof", []any{address, slots, height}, &raw, func(candidate *json.RawMessage) error {
+		verified, err := VerifyExecutionAccountProof(ctx, anchor, *candidate, min(a.Client.MaxBytes, 1<<20))
+		if err != nil {
+			return err
+		}
+		if verified.Address != address || len(verified.StorageValues) != len(slots) {
+			return errors.New("TRIDENT_ACCOUNT_PROOF_BINDING")
+		}
+		for _, slot := range slots {
+			if _, present := verified.StorageValues[slot]; !present {
+				return errors.New("TRIDENT_ACCOUNT_PROOF_BINDING")
+			}
+		}
+		proof = verified
+		return nil
+	})
 	if err != nil {
 		return VerifiedAccountCommitment{}, err
-	}
-	if proof.Address != address || len(proof.StorageValues) != len(slots) {
-		return VerifiedAccountCommitment{}, errors.New("TRIDENT_ACCOUNT_PROOF_BINDING")
 	}
 	return proof, nil
 }
