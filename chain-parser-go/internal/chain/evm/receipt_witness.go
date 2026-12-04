@@ -68,18 +68,28 @@ func (a *Adapter) readReceipts(ctx context.Context, block RawBlock) ([]Receipt, 
 	}
 	remaining := a.Client.MaxBytes
 	receipts := make([]Receipt, 0, len(block.Transactions))
-	for _, tx := range block.Transactions {
+	for index, tx := range block.Transactions {
 		if ctx.Err() != nil {
 			return nil, errors.New("RPC_DEADLINE")
 		}
 		var receipt Receipt
-		if err := a.Client.Call(ctx, "eth_getTransactionReceipt", []any{tx}, &receipt); err != nil {
+		acceptedRemaining := remaining
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_getTransactionReceipt", []any{tx}, &receipt, func(candidate *Receipt) error {
+			nextRemaining := remaining
+			if !chargeReceipt(&nextRemaining, *candidate) {
+				return errors.New("RECEIPT_BLOCK_BUDGET")
+			}
+			canonicalizeReadReceipt(candidate)
+			if err := validateReceiptPosition(ctx, block, candidate, uint64(index)); err != nil {
+				return &receiptValidationError{cause: err}
+			}
+			acceptedRemaining = nextRemaining
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
-		if !chargeReceipt(&remaining, receipt) {
-			return nil, errors.New("RECEIPT_BLOCK_BUDGET")
-		}
-		canonicalizeReadReceipt(&receipt)
+		remaining = acceptedRemaining
 		receipts = append(receipts, receipt)
 	}
 	return receipts, nil

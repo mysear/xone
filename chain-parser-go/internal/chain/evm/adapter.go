@@ -157,34 +157,18 @@ func validateReceiptsContext(ctx context.Context, b RawBlock, receipts []Receipt
 		}
 		r := &receipts[i]
 		idx, e := canonicalIndex(r.TxIndex)
-		if e != nil || idx >= uint64(len(b.Transactions)) || r.TxHash != b.Transactions[idx] || r.BlockHash != b.Hash || ordered[idx] != nil {
+		if e != nil || idx >= uint64(len(b.Transactions)) || ordered[idx] != nil {
 			return errors.New("RECEIPT_IDENTITY")
 		}
-		if r.BlockNumber != "" && r.BlockNumber != b.Number {
-			return errors.New("RECEIPT_BLOCK_NUMBER")
-		}
-		if r.Logs == nil {
-			return errors.New("RECEIPT_LOGS_MISSING")
+		if e := validateReceiptPosition(ctx, b, r, idx); e != nil {
+			return e
 		}
 		ordered[idx] = r
 		for _, l := range r.Logs {
 			if ctx.Err() != nil {
 				return errors.New("RPC_DEADLINE")
 			}
-			tx, e := canonicalIndex(l.TxIndex)
-			if e != nil || l.BlockHash != b.Hash || l.TxHash != r.TxHash || tx != idx || l.Removed {
-				return errors.New("LOG_IDENTITY")
-			}
-			if l.BlockNumber != "" && l.BlockNumber != b.Number {
-				return errors.New("LOG_BLOCK_NUMBER")
-			}
-			if e := validateReceiptLogEncoding(l); e != nil {
-				return e
-			}
-			li, e := canonicalIndex(l.Index)
-			if e != nil {
-				return errors.New("LOG_INDEX")
-			}
+			li, _ := canonicalIndex(l.Index) // checked by validateReceiptPosition
 			if seen[li] {
 				return errors.New("DUPLICATE_LOG")
 			}
@@ -210,6 +194,36 @@ func validateReceiptsContext(ctx context.Context, b RawBlock, receipts []Receipt
 				return errors.New("LOG_INDEX_GAP")
 			}
 			next++
+		}
+	}
+	return nil
+}
+
+func validateReceiptPosition(ctx context.Context, block RawBlock, receipt *Receipt, index uint64) error {
+	if receipt.TxIndex != fmt.Sprintf("0x%x", index) || receipt.TxHash != block.Transactions[index] || receipt.BlockHash != block.Hash {
+		return errors.New("RECEIPT_IDENTITY")
+	}
+	if receipt.BlockNumber != "" && receipt.BlockNumber != block.Number {
+		return errors.New("RECEIPT_BLOCK_NUMBER")
+	}
+	if receipt.Logs == nil {
+		return errors.New("RECEIPT_LOGS_MISSING")
+	}
+	for _, log := range receipt.Logs {
+		if ctx.Err() != nil {
+			return errors.New("RPC_DEADLINE")
+		}
+		if log.BlockHash != block.Hash || log.TxHash != receipt.TxHash || log.TxIndex != receipt.TxIndex || log.Removed {
+			return errors.New("LOG_IDENTITY")
+		}
+		if log.BlockNumber != "" && log.BlockNumber != block.Number {
+			return errors.New("LOG_BLOCK_NUMBER")
+		}
+		if err := validateReceiptLogEncoding(log); err != nil {
+			return err
+		}
+		if _, err := canonicalIndex(log.Index); err != nil {
+			return errors.New("LOG_INDEX")
 		}
 	}
 	return nil
