@@ -161,7 +161,7 @@ pub async fn verify_trident_executor(
                 &rpc.contract(&bound.sell_token, &format!("0x70a08231{caller}")).await?,
                 Some(32),
             )?)?;
-            let simulation = if allowance >= bound.input && balance >= bound.input {
+            let simulation = if allowance >= bound.quoted_input && balance >= bound.quoted_input {
                 let output = rpc
                     .contract(&bound.transaction.to, &bound.transaction.data)
                     .await?;
@@ -171,7 +171,7 @@ pub async fn verify_trident_executor(
                 } else {
                     (bound.input.clone(), Amount::from_be_bytes(&output)?)
                 };
-                if spent == Amount::zero() || spent > bound.input || received < bound.min_output {
+                if spent != bound.quoted_input || received != bound.quoted_output {
                     return Err(err("TRIDENT_SIMULATION_AMOUNT_MISMATCH"));
                 }
                 Some(TridentSimulation { spent, received })

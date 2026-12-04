@@ -25,9 +25,18 @@ pub struct BoundTridentSwap {
     pub token_implementations: BTreeMap<String, xone_domain::trident::ContractIdentity>,
     pub input: Amount,
     pub min_output: Amount,
+    pub quoted_input: Amount,
+    pub quoted_output: Amount,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub exact_out: bool,
     pub binding_hash: String,
+}
+
+struct SwapAmounts<'a> {
+    input_limit: &'a Amount,
+    min_output: &'a Amount,
+    quoted_input: &'a Amount,
+    quoted_output: &'a Amount,
 }
 
 pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result<BoundTridentSwap> {
@@ -52,8 +61,12 @@ pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result
         pools,
         edges,
         executor,
-        input,
-        minimum,
+        SwapAmounts {
+            input_limit: input,
+            min_output: minimum,
+            quoted_input: &route.amount_in,
+            quoted_output: &route.amount_out,
+        },
         false,
     )
 }
@@ -85,8 +98,12 @@ pub fn bind_exact_out(
         pools,
         &route.edges,
         executor,
-        &plan.max_sell_amount,
-        &plan.allocation.target_output,
+        SwapAmounts {
+            input_limit: &plan.max_sell_amount,
+            min_output: &plan.allocation.target_output,
+            quoted_input: &route.amount_in,
+            quoted_output: &route.amount_out,
+        },
         true,
     )
 }
@@ -99,11 +116,21 @@ fn bind(
     pools: &[Pool],
     edges: &[Edge],
     executor: &Executor,
-    input: &Amount,
-    minimum: &Amount,
+    amounts: SwapAmounts<'_>,
     exact_out: bool,
 ) -> Result<BoundTridentSwap> {
-    if input == &Amount::zero() || minimum == &Amount::zero() || !(1..=8).contains(&edges.len()) {
+    let SwapAmounts {
+        input_limit: input,
+        min_output: minimum,
+        quoted_input,
+        quoted_output,
+    } = amounts;
+    if quoted_input == &Amount::zero()
+        || quoted_input > input
+        || minimum == &Amount::zero()
+        || quoted_output < minimum
+        || !(1..=8).contains(&edges.len())
+    {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
     }
     validate_evm_scope(snapshot, pools, context)?;
@@ -217,6 +244,8 @@ fn bind(
         token_implementations,
         input: input.clone(),
         min_output: minimum.clone(),
+        quoted_input: quoted_input.clone(),
+        quoted_output: quoted_output.clone(),
         exact_out,
         binding_hash: String::new(),
     };
