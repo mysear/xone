@@ -880,18 +880,9 @@ fn merge_slot_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()> {
-    if gaps.len() as u64 > limits.max_records.saturating_add(limits.max_jobs as u64) {
-        if let Some(from) = gaps
-            .iter()
-            .filter(|gap| gap.from <= gap.to && gap.to < s.head.slot)
-            .map(|gap| gap.from)
-            .min()
-        {
-            s.tail_from = s.tail_from.min(from);
-        }
-        return Err(err("HISTORY_QUEUE_BUDGET"));
-    }
-    let mut ranges = Vec::new();
+    // A declaration may include restored, overlapping or already queued
+    // slots. Apply the job limit only when admitting an uncovered interval.
+    let mut ranges = Vec::with_capacity(gaps.len());
     for gap in gaps {
         if gap.from > gap.to || gap.to >= s.head.slot {
             return Err(err("HISTORY_FUTURE_OR_RANGE"));
