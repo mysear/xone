@@ -354,8 +354,8 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 			}
 			d.Bytes += additional
 		}
-		for i := range d.Jobs {
-			j := &d.Jobs[i]
+		jobs := d.Jobs[:0]
+		for _, j := range d.Jobs {
 			j.Next = j.From
 			j.Done = false
 			j.Attempts = 0
@@ -366,7 +366,18 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 			j.Until = time.Time{}
 			j.Baseline = q.store.durable.Block
 			j.CanonicalEpoch = q.store.durable.CanonicalEpoch
+			// All ranges now have the same anchor and no retained progress.
+			// Adjacent declarations with the same reason can share a slot.
+			if len(jobs) > 0 {
+				previous := &jobs[len(jobs)-1]
+				if previous.To+1 == j.From && previous.Reason == j.Reason {
+					previous.To = j.To
+					continue
+				}
+			}
+			jobs = append(jobs, j)
 		}
+		d.Jobs = jobs
 		d.FactBlocks = 0
 	}
 	if changed || d.OwnerScope != q.store.durable.ScopeHash || d.OwnerGeneration != q.store.durable.OnlineGeneration {
@@ -1012,7 +1023,6 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	st.MaxJobs = q.options.MaxJobs
 	st.MaxBytes = q.options.MaxBytes
 	st.RetainedJobLimit = maxHistoryJobRecords
-	st.ActiveJobs = activeHistoryJobs(d.Jobs)
 	for i, j := range d.Jobs {
 		if st.ScopeStale {
 			j.Next = j.From
@@ -1027,6 +1037,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 			st.Covered = append(st.Covered, domain.Gap{From: j.From, To: j.Next - 1})
 		}
 		if !j.Done {
+			st.ActiveJobs++
 			reason := j.LastError
 			if reason == "" {
 				reason = j.Reason
