@@ -16,6 +16,73 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+// Swaps set both price and tick. Later liquidity updates may change active
+// liquidity, so it is not compared to the last swap.
+func verifyV3PriceEvents(ctx context.Context, receipts []Receipt, pools []domain.Pool) error {
+	type priceState struct {
+		core  *domain.V3State
+		topic string
+	}
+	scope := make(map[string]priceState)
+	for _, pool := range pools {
+		state := priceState{core: pool.V3, topic: v3SwapTopic}
+		switch {
+		case pool.PancakeBscLm != nil:
+			state = priceState{pool.PancakeBscLm.Ledger.Core, pancakeV3SwapTopic}
+		case pool.PancakeLm != nil:
+			state = priceState{pool.PancakeLm.Core, pancakeV3SwapTopic}
+		case pool.SlipstreamContext != nil:
+			state.core = pool.SlipstreamContext.Core
+		case pool.Protocol == "pancake-v3":
+			state.topic = pancakeV3SwapTopic
+		}
+		if state.core != nil {
+			scope[pool.PoolID] = state
+		}
+	}
+	if len(scope) == 0 {
+		return nil
+	}
+	last := make(map[string]Log)
+	for _, receipt := range receipts {
+		for _, log := range receipt.Logs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			id := strings.ToLower(log.Address)
+			if state, ok := scope[id]; ok && len(log.Topics) > 0 && strings.EqualFold(log.Topics[0], state.topic) {
+				last[id] = log
+			}
+		}
+	}
+	for id, log := range last {
+		state := scope[id]
+		size := 160
+		if state.topic == pancakeV3SwapTopic {
+			size = 224
+		}
+		if len(log.Topics) != 3 || !singletonHex(log.Data, size) {
+			return errors.New("V3_SWAP_PRICE_ABI")
+		}
+		raw, err := hex.DecodeString(log.Data[2:])
+		if err != nil {
+			return err
+		}
+		price, err := wordUint(raw[64:96], 160)
+		if err != nil {
+			return err
+		}
+		tick, err := wordInt(raw[128:160], 24)
+		if err != nil {
+			return err
+		}
+		if domain.Amount(price.String()) != state.core.SqrtPriceX96 || int32(tick.Int64()) != state.core.Tick {
+			return errors.New("V3_SWAP_PRICE_MISMATCH")
+		}
+	}
+	return nil
+}
+
 func wordUint(b []byte, bits int) (*big.Int, error) {
 	if len(b) != 32 {
 		return nil, errors.New("V3_ABI_WORD")
