@@ -1097,11 +1097,17 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
+            // After finding a usable split, compare a few alternatives
+            // while preserving work for grid and off-grid refinement.
+            let improvement_limit = solver.evaluations
+                + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let seeds = capacity_seeds(input, splits, None, false, paths.iter().enumerate().map(|(index, path)| {
                 (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
             }));
             for seed in seeds {
-                if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
+                if solver.evaluations == limits.max_evaluations
+                    || (solver.best.is_some() && solver.evaluations >= improvement_limit)
+                {
                     break;
                 }
                 if let Some(mut plan) = capacity_grid_plan(input, limits.parts, &seed) {

@@ -913,6 +913,10 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if solver.best.is_none() && (seed_limited || solver.execution.refinement_until.is_some()) {
+            // After finding a usable split, compare a few alternatives
+            // while preserving work for grid and off-grid refinement.
+            let improvement_limit = solver.evaluations
+                + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let affordable = || paths.iter().enumerate()
                 .filter(|(_, path)| &path.amount_in <= max_input);
             let probes = || affordable()
@@ -938,7 +942,9 @@ fn optimize_inner<'a>(
                     cheap_probes.iter().copied().chain(oversized_probes),
                 ));
             for seed in seeds {
-                if solver.best.is_some() || solver.evaluations == limits.max_evaluations {
+                if solver.evaluations == limits.max_evaluations
+                    || (solver.best.is_some() && solver.evaluations >= improvement_limit)
+                {
                     break;
                 }
                 if let Some(plan) = capacity_grid_plan(output, limits.parts, &seed) {
