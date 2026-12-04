@@ -236,34 +236,33 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 }
 
 func (a *Adapter) observedTridentStateAnchor(ctx context.Context, block domain.BlockRef, expectedStateRoot string) (ExecutionStateAnchor, error) {
-	type proofHeader struct {
-		Hash       string `json:"hash"`
-		ParentHash string `json:"parentHash"`
-		Number     string `json:"number"`
-		StateRoot  string `json:"stateRoot"`
-		Timestamp  string `json:"timestamp"`
-	}
-	var header proofHeader
+	var raw json.RawMessage
+	var root string
 	height := fmt.Sprintf("0x%x", block.Number)
-	_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockByHash", []any{block.Hash, false}, &header, func(candidate *proofHeader) error {
-		timestamp, err := checkedEVMTimestampMS(candidate.Timestamp)
-		if err != nil || timestamp != block.TimestampMS || candidate.Hash != block.Hash || candidate.ParentHash != block.ParentHash ||
-			candidate.Number != height || !singletonHex(candidate.StateRoot, 32) {
+	_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockByHash", []any{block.Hash, false}, &raw, func(candidate *json.RawMessage) error {
+		header, err := VerifyChainHeaderJSON(ctx, a.Chain.Key, *candidate)
+		if err != nil {
+			return err
+		}
+		timestamp, err := checkedEVMTimestampMS(header.Block.Timestamp)
+		if err != nil || timestamp != block.TimestampMS || header.Block.Hash != block.Hash || header.Block.ParentHash != block.ParentHash ||
+			header.Block.Number != height || header.SettledHeight != nil {
 			return errors.New("TRIDENT_PROXY_PROOF_ANCHOR")
 		}
-		if expectedStateRoot != "" && !strings.EqualFold(candidate.StateRoot, expectedStateRoot) {
+		if expectedStateRoot != "" && !strings.EqualFold(header.StateRoot, expectedStateRoot) {
 			return errors.New("TRIDENT_PROXY_PROOF_STATE_ROOT_MISMATCH")
 		}
+		root = header.StateRoot
 		return nil
 	})
 	if err != nil {
 		return ExecutionStateAnchor{}, err
 	}
-	// The public header binds proof contents to the observed state root.
+	// The verified header hash commits the state root for this block.
 	return ExecutionStateAnchor{
-		Height: block.Number, BlockHash: block.Hash, StateRoot: header.StateRoot,
+		Height: block.Number, BlockHash: block.Hash, StateRoot: root,
 		SettlingHeight: block.Number, SettlingHash: block.Hash,
-		Authority: "rpc-observed-header-state-root", AccountEncodingID: "ethereum-account-rlp/v1",
+		Authority: "hash-verified-header-state-root", AccountEncodingID: "ethereum-account-rlp/v1",
 	}, nil
 }
 
