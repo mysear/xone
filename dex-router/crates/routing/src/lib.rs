@@ -516,12 +516,27 @@ fn prioritize_split_capacity<T>(
             .filter_map(|candidate| probe(candidate).map(|(_, input)| (input, candidate)))
             .collect();
         affordable.sort_by_key(|(input, _)| *input);
-        let mut ordered = affordable.into_iter().map(|(_, route)| route);
-        let cover = disjoint_cover(&mut ordered, false)?;
-        let cover = match cover {
-            Some(cover) => Some(cover),
-            None => disjoint_cover(&mut candidates.iter(), true)?,
-        };
+        let ordered = || affordable.iter().map(|(_, route)| *route);
+        let mut cover = disjoint_cover(&mut ordered(), false)?;
+        if cover.is_none() {
+            cover = disjoint_cover(&mut candidates.iter(), true)?;
+        }
+        if cover.is_none() {
+            cover = disjoint_cover(&mut ordered(), true)?;
+        }
+        // A tentative final shard can be affordable at the remaining
+        // amount even if every full-probe cover exceeds the input cap.
+        for skip in 0..limit.min(4) {
+            if cover.is_some() {
+                break;
+            }
+            cover = disjoint_cover(
+                &mut ordered()
+                    .enumerate()
+                    .filter_map(|(index, route)| (index != skip).then_some(route)),
+                true,
+            )?;
+        }
         if let Some(cover) = cover {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         }
