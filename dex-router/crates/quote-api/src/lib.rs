@@ -2117,6 +2117,8 @@ fn simulation_failure(error: local_simulation::Failure) -> HttpError {
 struct SimulationRequest {
     #[serde(skip)]
     verified_v2_build: bool,
+    #[serde(default, rename = "checkTridentSourceState")]
+    check_trident_source_state: bool,
     #[serde(default, rename = "signedOpTransaction")]
     signed_op_transaction: Option<local_simulation::SignedOpRequest>,
     #[serde(default, rename = "signedEvmTransaction")]
@@ -2252,6 +2254,19 @@ async fn run_simulation(
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
     };
     let cached = load_simulation_quote(api, id)?;
+    if simulation_request.check_trident_source_state
+        && (!cached.is_trident()
+            || simulation_request.check_evm_simulation
+            || simulation_request.check_evm_receipt
+            || simulation_request.signed_evm_transaction.is_some()
+            || simulation_request.signed_op_transaction.is_some()
+            || simulation_request.shared_prefix_candidate_hash.is_some()
+            || simulation_request.shared_suffix_candidate_hash.is_some()
+            || simulation_request.shared_dag_candidate_hash.is_some()
+            || simulation_request.execution_selection_hash.is_some())
+    {
+        return Err(failure(err("INVALID_SIMULATION_REQUEST")));
+    }
     if cached.expires() <= now_ms() {
         return Err(failure(err("QUOTE_EXPIRED")));
     }
@@ -2259,6 +2274,21 @@ async fn run_simulation(
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
+    let trident_source = if simulation_request.check_trident_source_state {
+        let anchor = &backend.fixture().state_anchor;
+        let quote_block = &cached.view().reference.block;
+        if anchor.chain_key != quote_block.chain_key || anchor.block_hash != quote_block.hash {
+            return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
+        }
+        let _permit = api.permits.clone().try_acquire_owned()
+            .map_err(|_| failure(err("RATE_LIMITED")))?;
+        Some(tokio::time::timeout_at(deadline.into(), evm_receipt::verify_trident_accounts(api, backend.fixture()))
+            .await
+            .map_err(|_| simulation_failure(local_simulation::Failure::new("SIMULATION_TIMEOUT", "trident_state")))?
+            .map_err(failure)?)
+    } else {
+        None
+    };
     if simulation_request.verified_v2_build {
         api.recheck_verified_quote(
             cached.quote_verification_evidence(),
@@ -2429,6 +2459,9 @@ async fn run_simulation(
             return Err(simulation_failure(error));
         }
     };
+    if let Some(observation) = trident_source {
+        response["sourceAccountProofs"] = observation;
+    }
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;

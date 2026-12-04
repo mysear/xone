@@ -18,6 +18,7 @@ pub(super) use native_simulation::{
     compare as compare_simulation, recheck as recheck_simulation_context,
 };
 pub(super) use rpc_fixture::refresh as refresh_simulation_fixture;
+pub(super) use source_state::verify_trident_accounts;
 
 #[derive(RlpEncodable)]
 struct Withdrawal {

@@ -115,6 +115,23 @@ impl From<ExactOutCached> for Selection {
     }
 }
 impl Selection {
+    pub(crate) fn is_trident(&self) -> bool {
+        let first = match self {
+            Self::ExactIn(c) => c
+                .plan
+                .allocation
+                .routes
+                .first()
+                .and_then(|route| route.path.edges.first()),
+            Self::ExactOut(c) => c
+                .plan
+                .allocation
+                .routes
+                .first()
+                .and_then(|route| route.edges.first()),
+        };
+        first.is_some_and(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    }
     pub(crate) fn response(&self) -> &Value {
         match self {
             Self::ExactIn(c) => &c.response,

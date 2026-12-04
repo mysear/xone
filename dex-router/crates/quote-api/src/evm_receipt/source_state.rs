@@ -105,12 +105,31 @@ async fn account_proof(
     account: &FixtureAccount,
     expected_exists: Option<bool>,
 ) -> Result<(Option<TrieAccount>, Value)> {
+    account_proof_at(
+        api,
+        chain,
+        json!({"blockHash":block_hash,"requireCanonical":true}),
+        root,
+        account,
+        expected_exists,
+    )
+    .await
+}
+
+async fn account_proof_at(
+    api: &Api,
+    chain: &str,
+    selector: Value,
+    root: B256,
+    account: &FixtureAccount,
+    expected_exists: Option<bool>,
+) -> Result<(Option<TrieAccount>, Value)> {
     let slots: Vec<_> = account.storage.iter().map(|entry| &entry.slot).collect();
     let proof = rpc(
         api,
         chain,
         "eth_getProof",
-        json!([account.address, slots, {"blockHash":block_hash,"requireCanonical":true}]),
+        json!([account.address, slots, selector]),
     )
     .await?;
     let proved = verify_account(root, &account.address, expected_exists, &proof)?;
@@ -120,6 +139,55 @@ async fn account_proof(
         }
     }
     Ok((proved, proof))
+}
+
+/// Verifies the provided account image against the observed source header.
+/// The H+1 environment, provider independence and consensus stay outside
+/// this observation.
+pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
+    let anchor = &fixture.state_anchor;
+    let chain = &anchor.chain_key;
+    let height = format!("0x{:x}", anchor.block_number);
+    let source = rpc(api, chain, "eth_getBlockByNumber", json!([height, false])).await?;
+    if source["hash"] != anchor.block_hash
+        || source["parentHash"] != anchor.parent_hash
+        || quantity_u64(&source["number"])? != anchor.block_number
+        || quantity_u64(&source["timestamp"])? != anchor.timestamp
+    {
+        return Err(mismatch());
+    }
+    let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
+    let mut slots = 0usize;
+    for account in &fixture.accounts {
+        // Providers may accept only a height for eth_getProof. The contents
+        // must still verify cryptographically against the pinned state root.
+        let (proved, proof) = account_proof_at(
+            api,
+            chain,
+            json!(height),
+            root,
+            account,
+            Some(account.exists),
+        )
+        .await?;
+        let proved = proved.unwrap_or_default();
+        if proved.nonce != account.nonce
+            || proved.balance != U256::from_be_bytes(account.balance.to_be_bytes()?)
+        {
+            return Err(mismatch());
+        }
+        verify_storage(proved.storage_root, &account.storage, &proof)?;
+        slots += account.storage.len();
+    }
+    let after = rpc(api, chain, "eth_getBlockByNumber", json!([height, false])).await?;
+    if after["hash"] != source["hash"] || after["stateRoot"] != source["stateRoot"] {
+        return Err(err("EVM_NODE_RECEIPT_REORGED"));
+    }
+    Ok(json!({
+        "scope":"FIXTURE_ACCOUNTS_AND_STORAGE","authority":"RPC_OBSERVED_HEADER_STATE_ROOT",
+        "blockHash":anchor.block_hash,"stateRoot":source["stateRoot"],
+        "accounts":fixture.accounts.len(),"storageSlots":slots,
+    }))
 }
 
 pub(super) async fn refresh_accounts(
