@@ -11,7 +11,7 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 
 pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V52";
-const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
+pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +131,12 @@ pub fn curve_meta_underlying_edge(edge: &Edge) -> bool {
                 && edge.to != BASE_LP
                 && (BASE_COINS.contains(&from) || BASE_COINS.contains(&edge.to.as_str()))
         })
+}
+
+pub fn reprices_shared_curve_base(edges: &[Edge]) -> bool {
+    edges.iter().position(curve_meta_underlying_edge).is_some_and(|write| {
+        edges[write + 1..].iter().any(|edge| edge.protocol == "curve-metausd-direct")
+    })
 }
 
 pub fn curve_ng_uses_external_state(pool: &Pool) -> bool {
@@ -516,9 +522,7 @@ fn replay_exact_out(
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
     let shared_curve = chain == Some("evm:1")
         && funds.is_none()
-        && edges.iter().position(curve_meta_underlying_edge).is_some_and(|write| {
-            edges[write + 1..].iter().any(|edge| edge.protocol == "curve-metausd-direct")
-        });
+        && reprices_shared_curve_base(edges);
     if !shared_curve {
         return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None);
     }

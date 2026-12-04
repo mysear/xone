@@ -75,6 +75,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
         "independentGridTraversalPolicy": xone_optimizer::GRID_TRAVERSAL_POLICY,
         "splitEvaluationPolicy": xone_optimizer::SPLIT_EVALUATION_POLICY,
+        "maxSharedCurveRepricings": xone_routing::exact_out::MAX_SHARED_CURVE_REPRICINGS,
         "splitParts": config.routing.split_parts,
         "quoteTimeoutMs": config.api.quote_timeout_ms,
         "evmCandidateCostMaxPlans": config.simulation.candidate_cost_max_plans,

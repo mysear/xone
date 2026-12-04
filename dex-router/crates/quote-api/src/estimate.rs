@@ -463,6 +463,18 @@ fn calculate_inner(
             response["inputBudget"] = json!(allocation.input_budget);
             response["maxSellAmount"] = json!(max_sell);
             response["refund"] = json!("0");
+            let shared_curve_routes = allocation.routes.iter().enumerate()
+                .filter(|(_, route)| xone_routing::exact_out::reprices_shared_curve_base(&route.edges))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if !shared_curve_routes.is_empty() {
+                response["quality"]["sharedCurveExactOut"] = json!({
+                    "routeIndices": shared_curve_routes,
+                    "modelSettlementReplayed": true,
+                    "minimumInputProven": false,
+                    "maxRepricingsPerRoute": xone_routing::exact_out::MAX_SHARED_CURVE_REPRICINGS,
+                });
+            }
             response["quality"]["candidateScope"] = json!(view.pools.iter()
                 .filter(|pool| !candidates.excluded_pools.contains_key(&pool.pool_id))
                 .map(|pool| &pool.pool_id)
