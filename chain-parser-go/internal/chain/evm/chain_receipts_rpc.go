@@ -378,7 +378,7 @@ func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, er
 	}
 	if mode != "bulk-auto" {
 		receipts = make([]Receipt, 0, len(block.Transactions))
-		for _, hash := range block.Transactions {
+		for index, hash := range block.Transactions {
 			raw, err := r.call("eth_getTransactionReceipt", []any{hash})
 			if err != nil {
 				return nil, err
@@ -388,6 +388,9 @@ func (r *nativeProofReader) receipts(block RawBlock, mode string) ([]Receipt, er
 				return nil, errors.New("RPC_RESULT_INVALID")
 			}
 			if err := r.prepareReceipt(&receipt); err != nil {
+				return nil, err
+			}
+			if err := validateReceiptPosition(r.ctx, block, &receipt, uint64(index)); err != nil {
 				return nil, err
 			}
 			receipts = append(receipts, receipt)
