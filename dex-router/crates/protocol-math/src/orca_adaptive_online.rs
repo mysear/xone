@@ -105,6 +105,9 @@ fn quote_mode(pool: &Pool, input: &Amount, left: bool, exact_in: bool) -> Result
     } else {
         output_fee.map_or(Ok(amount), |fee| fee.gross(amount))?
     };
+    if pool_amount == 0 {
+        return Err(err("ORCA_TOKEN2022_ZERO_NET_INPUT"));
+    }
     let whirlpool = xone_domain::raydium::validate_pubkey(&pool.pool_id)?;
     let rewards = s
         .reward_infos
@@ -211,6 +214,10 @@ fn quote_mode(pool: &Pool, input: &Amount, left: bool, exact_in: bool) -> Result
         input_fee.map_or(Ok(q.amount_in), |fee| fee.gross(q.amount_in))?
     };
     let user_output = q.amount_out - output_fee.map_or(0, |fee| fee.fee(q.amount_out));
+    let withheld = input_fee.map_or(0, |fee| fee.fee(user_input));
+    if user_input.checked_sub(withheld) != Some(q.amount_in) {
+        return Err(err("ORCA_TOKEN2022_FEE_INVERSE"));
+    }
     if user_output == 0 {
         return Err(err("INSUFFICIENT_OUTPUT"));
     }
@@ -242,7 +249,6 @@ fn quote_mode(pool: &Pool, input: &Amount, left: bool, exact_in: bool) -> Result
             .ok_or_else(|| err("ORCA_INSUFFICIENT_VAULT"))?;
     }
     if let Some(tokens) = &mut next.token_2022 {
-        let withheld = user_input - q.amount_in;
         if let Some(asset) = &mut tokens.token0 {
             asset.update_vault(next.raw_vault0, if left { withheld } else { 0 })?;
         }
