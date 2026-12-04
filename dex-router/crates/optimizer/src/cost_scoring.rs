@@ -153,6 +153,12 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn had_interruption(&self) -> bool {
         self.interrupted > 0
     }
+    pub(crate) fn best_priced_allocation(&self) -> Option<&A> {
+        self.best
+            .as_ref()
+            .filter(|_| self.unavailable == 0)
+            .map(|(allocation, _, _)| allocation)
+    }
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
@@ -204,7 +210,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     }
     pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
         let priced = self.evaluated - self.unavailable - self.rejected;
-        let applied = priced > 0 && self.unavailable == 0;
+        let applied = self.best_priced_allocation().is_some();
         let mut ranking = CostRanking {
             model_version: "xone-candidate-cost-ranking/4",
             scope: if evaluated_off_grid {

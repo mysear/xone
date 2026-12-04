@@ -699,7 +699,10 @@ impl Solver<'_, '_, '_> {
         &self,
         seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
     ) -> Result<Vec<Vec<(usize, BigUint)>>> {
-        let Some(best) = &self.best else {
+        let priced_split = self.scorer.as_ref()
+            .and_then(|scorer| scorer.best_priced_allocation())
+            .filter(|allocation| allocation.routes.len() > 1);
+        let Some(best) = priced_split.or(self.best.as_ref()) else {
             return Ok(Vec::new());
         };
         if best.routes.len() < 2 || self.input.0 <= BigUint::from(self.limits.parts) {
