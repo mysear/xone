@@ -219,7 +219,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             );
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-prefix/2", &quote["planHash"], candidate)).unwrap()
+                hash(&("xone-shared-v2-prefix/3", &quote["planHash"], candidate)).unwrap()
             );
         }
         for step in steps {

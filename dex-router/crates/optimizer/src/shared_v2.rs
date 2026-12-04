@@ -9,8 +9,8 @@ use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 pub mod dag;
 mod split;
 
-pub const CANDIDATE_VERSION: &str = "xone-shared-v2-suffix/2";
-pub const PREFIX_CANDIDATE_VERSION: &str = "xone-shared-v2-prefix/2";
+pub const CANDIDATE_VERSION: &str = "xone-shared-v2-suffix/3";
+pub const PREFIX_CANDIDATE_VERSION: &str = "xone-shared-v2-prefix/3";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -363,6 +363,22 @@ fn select_split(
 ) -> Option<SharedFlowQuote> {
     if original.iter().sum::<BigUint>() != amount.0 {
         return None;
+    }
+    if split::branches_share_pool(branches) {
+        if !can_continue() {
+            return None;
+        }
+        let mut best = replay(state.clone(), original);
+        for shares in split::ordered_grid(&amount.0, branches.len()) {
+            if !can_continue() {
+                return None;
+            }
+            if shares != original {
+                let adjusted = replay(state.clone(), &shares);
+                best = preferred_flow(best, adjusted, funds.is_some());
+            }
+        }
+        return best;
     }
     let mut remaining = split::BRANCH_EVALUATIONS;
     let Some(refined) = split::refine(

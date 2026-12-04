@@ -45,6 +45,34 @@ fn integer_splits(amount: &BigUint, parts: usize, branches: usize) -> Vec<Vec<Bi
     out
 }
 
+pub(super) fn ordered_grid(amount: &BigUint, branches: usize) -> Vec<Vec<BigUint>> {
+    if !(2..=crate::MAX_SPLITS).contains(&branches) {
+        return Vec::new();
+    }
+    let max_parts = amount
+        .to_usize()
+        .unwrap_or(usize::MAX)
+        .min(LARGE_BRANCH_PARTS);
+    // One complete replay for the baseline, plus one per grid row. Each
+    // replay executes the branches and the merged segment.
+    let rows = BRANCH_EVALUATIONS / (branches + 1) - 1;
+    let Some(parts) = (branches..=max_parts)
+        .rev()
+        .find(|&parts| split_count(parts, branches) <= rows)
+    else {
+        return Vec::new();
+    };
+    integer_splits(amount, parts, branches)
+}
+
+pub(super) fn branches_share_pool(branches: &[&[Edge]]) -> bool {
+    let mut physical = BTreeSet::new();
+    branches
+        .iter()
+        .flat_map(|path| path.iter())
+        .any(|edge| !physical.insert(edge.pool_id.as_str()))
+}
+
 fn branch_curve(state: &BTreeMap<String, Pool>, edges: &[Edge]) -> Option<Curve> {
     let mut curve = Curve {
         output: BigUint::one(),
@@ -92,12 +120,7 @@ pub(super) fn refine(
     {
         return None;
     }
-    let mut physical = BTreeSet::new();
-    if branches
-        .iter()
-        .flat_map(|path| path.iter())
-        .any(|edge| !physical.insert(edge.pool_id.as_str()))
-    {
+    if branches_share_pool(branches) {
         return None;
     }
     let reverse = funds.is_some();

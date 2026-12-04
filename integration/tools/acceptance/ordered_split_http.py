@@ -21,7 +21,7 @@ def audit_shared_suffix(quote, pools, exact_out=False):
     require(evidence['scope'] == 'SNAPSHOT_SHARED_V2_SUFFIX_REPLAY'
             and evidence['basisPlanHash'] == quote['planHash']
             and evidence['candidateHash'] == digest([
-                'xone-shared-v2-suffix/2', quote['planHash'], candidate
+                'xone-shared-v2-suffix/3', quote['planHash'], candidate
             ]), 'Shared suffix was detached from the selected snapshot plan')
     state = {pool['pool_id']: [int(pool['reserve0']), int(pool['reserve1'])]
              for pool in pools}
