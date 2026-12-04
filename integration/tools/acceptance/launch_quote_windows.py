@@ -9,11 +9,12 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 from configuration import ROOT
 from current_v2_evidence import canonical, sha
 from public_evm_window import valid_quoter_sources
-from public_rpc_smoke import V3_PROBE_PROTOCOLS
+from public_rpc_smoke import V3_PROBE_PROTOCOLS, rpc, rpc_reply
 from quote_window_coverage import (
     MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage,
     summarize, verify_route_settlements,
@@ -54,6 +55,35 @@ def run_case(command, log_path, timeout):
                 raise
             return {'status': 'TIMED_OUT'}
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
+
+
+def capture_bsc_lm_migration(endpoint, directory):
+    pool = '0x36696169c63e42cd08ce11f5deebbcebae652050'
+    keys = [f'0x{0x10008:064x}']
+    rows = []
+    for height in (29238255, 29238256):
+        header = rpc(endpoint, 'eth_getBlockByNumber', [hex(height), False])
+        method = 'eth_getProof'
+        selector = dict(blockHash=header['hash'], requireCanonical=True)
+
+        def exchange(url, request, method):
+            reply = rpc_reply(url, request, method)
+            if (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == 1
+                    and 'result' not in reply and isinstance(reply.get('error'), dict)
+                    and reply['error'].get('code') == -32602):
+                request = dict(request, params=[pool, keys, hex(height)])
+                return rpc_reply(url, request, method)
+            return reply
+
+        proof = rpc(endpoint, method, [pool, keys, selector], exchange=exchange)
+        rows.append(dict(header=header, proof=proof))
+    payload = json.dumps(rows, separators=(',', ':')).encode()
+    if len(payload) > 4 << 20:
+        raise ValueError('BSC LM migration input exceeds size limit')
+    source = directory / 'bsc-lm-migration-input.json'
+    with source.open('xb') as artifact:
+        artifact.write(payload)
+    return source
 
 
 def verify_bsc_lm_migration(verifier, source, directory, timeout):
@@ -333,8 +363,11 @@ def main():
     parser.add_argument('--evm-window-replay', type=Path,
                         default=ROOT / 'chain-parser-go/bin/replay-beacon-window',
                         help='offline EVM window verifier used for configured deployment coverage')
-    parser.add_argument('--bsc-lm-migration-proofs', type=Path,
-                        help='also verify retained BSC LM state proofs at both migration heights')
+    lm_options = parser.add_mutually_exclusive_group()
+    lm_options.add_argument('--bsc-lm-migration-proofs', type=Path,
+                            help='verify retained BSC LM state proofs at both migration heights')
+    lm_options.add_argument('--capture-bsc-lm-migration-proofs', action='store_true',
+                            help='collect the BSC LM state proofs from XONE_BSC_LM_ARCHIVE_PROOF_RPC')
     parser.add_argument('--require-bidirectional-multihop-coverage', action='store_true',
                         help='require both directions and modes on multi-hop quotes for every planned combination')
     parser.add_argument('--require-bidirectional-cross-protocol-coverage', action='store_true',
@@ -344,6 +377,16 @@ def main():
     parser.add_argument('--require-route-settlements', action='store_true',
                         help='require per-hop settlement amounts and units for multihop quotes')
     args = parser.parse_args()
+    lm_endpoint = None
+    if args.capture_bsc_lm_migration_proofs:
+        lm_endpoint = os.environ.get('XONE_BSC_LM_ARCHIVE_PROOF_RPC', '').strip()
+        try:
+            endpoint = urlsplit(lm_endpoint)
+            valid_endpoint = endpoint.scheme == 'https' and endpoint.hostname and not endpoint.fragment
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
+            parser.error('BSC LM proof capture requires an HTTPS XONE_BSC_LM_ARCHIVE_PROOF_RPC endpoint')
     run_window = partial(execute_window, require_route_settlements=args.require_route_settlements)
     primary_solana = (args.solana_source, args.router_config, args.solana_requests)
     if any(primary_solana) and not all(primary_solana):
@@ -382,6 +425,15 @@ def main():
     if args.bsc_lm_migration_proofs is not None:
         lm_migration = verify_bsc_lm_migration(
             args.evm_window_replay, args.bsc_lm_migration_proofs, directory, args.case_timeout)
+    elif lm_endpoint is not None:
+        try:
+            source = capture_bsc_lm_migration(lm_endpoint, directory)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            # RPC failures can contain the private endpoint or upstream credentials.
+            lm_migration = {'status': 'CAPTURE_FAILED'}
+        else:
+            lm_migration = verify_bsc_lm_migration(args.evm_window_replay, source, directory, args.case_timeout)
+            lm_migration['input'] = source.name
     for case in EVM_CASES:
         command = [sys.executable, str(TOOLS / 'r02_public_factory_process.py'),
                    '--case', case, '--parser-bin', str(args.evm_parser.resolve()),
