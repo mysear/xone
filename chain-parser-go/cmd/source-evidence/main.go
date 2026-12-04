@@ -64,9 +64,21 @@ func run() error {
 	bootstrap := flag.String("beacon-bootstrap", "", "light_client/bootstrap response for the pinned root")
 	finality := flag.String("beacon-finality", "", "optional same-period light_client/finality_update response")
 	updates := flag.String("beacon-updates", "", "ordered light_client/updates response for committee transitions")
+	tridentPool := flag.String("trident-pool", "", "Trident pool configuration JSON for a fixed-block state capture")
+	expectedBlockHash := flag.String("expected-block-hash", "", "expected canonical block hash for a Trident capture")
+	genesisHash := flag.String("genesis-hash", "", "expected genesis hash for a Trident capture")
 	flag.Parse()
 	if *updates != "" && *finality == "" || *finality != "" && *bootstrap == "" || (*beaconRoot == "") != (*bootstrap == "") || *bootstrap != "" && *verify == "" && *finality == "" {
 		return errors.New("EVIDENCE_BEACON_ARGUMENTS")
+	}
+	if *tridentPool != "" {
+		if *verify != "" || *addresses != "" || *storageSlots != "" || *bootstrap != "" {
+			return errors.New("EVIDENCE_TRIDENT_ARGUMENTS")
+		}
+		return captureTrident(*primary, *witness, *chain, *block, *expectedBlockHash, *genesisHash, *tridentPool, *output)
+	}
+	if *expectedBlockHash != "" || *genesisHash != "" {
+		return errors.New("EVIDENCE_TRIDENT_ARGUMENTS")
 	}
 
 	if *verify != "" {
