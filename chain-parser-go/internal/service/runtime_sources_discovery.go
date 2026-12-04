@@ -64,6 +64,9 @@ type runtimeCanonicalView struct {
 	lowest         domain.Snapshot
 	blocks         map[uint64]domain.BlockRef
 	remaining      uint64
+	journalBefore  uint64
+	journalBudget  uint64
+	minHeight      uint64
 	journalParents map[string]domain.BlockRef
 }
 
@@ -79,7 +82,61 @@ func (s *Service) runtimeCanonicalView(ch config.Chain) (*runtimeCanonicalView, 
 	if limit > 1024 {
 		limit = 1024
 	}
-	return &runtimeCanonicalView{service: s, chain: ch.Key, lowest: current, blocks: map[uint64]domain.BlockRef{current.Reference.Block.Number: current.Reference.Block}, remaining: limit}, nil
+	head := current.Reference
+	return &runtimeCanonicalView{
+		service: s, chain: ch.Key, lowest: current,
+		blocks:    map[uint64]domain.BlockRef{head.Block.Number: head.Block},
+		remaining: limit, journalBefore: head.JournalSeq, journalBudget: max(1000, 4*limit),
+		minHeight:      head.Block.Number - min(head.Block.Number, limit),
+		journalParents: make(map[string]domain.BlockRef),
+	}, nil
+}
+
+func (v *runtimeCanonicalView) journalParent(ctx context.Context, child domain.BlockRef) (domain.BlockRef, bool, error) {
+	remember := func(b domain.BlockRef) error {
+		if b.ChainKey != v.chain || b.Number >= v.lowest.Reference.Block.Number || b.Number < v.minHeight {
+			return nil
+		}
+		if old, ok := v.journalParents[b.Hash]; ok && old != b {
+			return ingest.ErrCorrupt
+		}
+		v.journalParents[b.Hash] = b
+		return nil
+	}
+	for {
+		if parent, ok := v.journalParents[child.ParentHash]; ok {
+			return parent, parent.Number == child.Number-1, nil
+		}
+		if v.journalBefore == 0 || v.journalBudget == 0 {
+			return domain.BlockRef{}, false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return domain.BlockRef{}, false, err
+		}
+		count := min(v.journalBefore, v.journalBudget, 128)
+		after := v.journalBefore - count
+		records, err := v.service.stores[v.chain].Records(after, int(count))
+		if err != nil {
+			return domain.BlockRef{}, false, err
+		}
+		for _, record := range records {
+			if record.Reference.JournalSeq > v.journalBefore {
+				break
+			}
+			if err = remember(record.Reference.Block); err != nil {
+				return domain.BlockRef{}, false, err
+			}
+			if record.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion) {
+				for _, fact := range record.NormalizedFacts.Blocks {
+					if err = remember(fact.Block); err != nil {
+						return domain.BlockRef{}, false, err
+					}
+				}
+			}
+		}
+		v.journalBefore = after
+		v.journalBudget -= count
+	}
 }
 func (v *runtimeCanonicalView) contains(ctx context.Context, height uint64, hash string) (bool, error) {
 	if height > v.lowest.Reference.Block.Number {
@@ -100,43 +157,11 @@ func (v *runtimeCanonicalView) contains(ctx context.Context, height uint64, hash
 		}
 		parent, err := v.service.stores[v.chain].UndoParent(v.lowest)
 		if err != nil {
-			if v.journalParents == nil {
-				v.journalParents = map[string]domain.BlockRef{}
-				seq := v.service.stores[v.chain].DurableRef().JournalSeq
-				after := uint64(0)
-				if seq > 1000 {
-					after = seq - 1000
-				}
-				records, e := v.service.stores[v.chain].Records(after, 1000)
-				if e != nil {
-					return false, errors.Join(ErrRuntimeDiscoveryGap, e)
-				}
-				remember := func(b domain.BlockRef) error {
-					lowestHeight := v.lowest.Reference.Block.Number
-					if b.Number >= lowestHeight || lowestHeight-b.Number > v.remaining {
-						return nil
-					}
-					if old, ok := v.journalParents[b.Hash]; ok && old != b {
-						return ingest.ErrCorrupt
-					}
-					v.journalParents[b.Hash] = b
-					return nil
-				}
-				for _, record := range records {
-					if e = remember(record.Reference.Block); e != nil {
-						return false, e
-					}
-					if record.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion) {
-						for _, fact := range record.NormalizedFacts.Blocks {
-							if e = remember(fact.Block); e != nil {
-								return false, e
-							}
-						}
-					}
-				}
+			b, ok, journalErr := v.journalParent(ctx, v.lowest.Reference.Block)
+			if journalErr != nil {
+				return false, errors.Join(ErrRuntimeDiscoveryGap, journalErr)
 			}
-			b, ok := v.journalParents[v.lowest.Reference.Block.ParentHash]
-			if !ok || b.ChainKey != v.chain || b.Number+1 != v.lowest.Reference.Block.Number {
+			if !ok {
 				return false, errors.Join(ErrRuntimeDiscoveryGap, fmt.Errorf("canonical ancestor %d from %d: %w", height, v.lowest.Reference.Block.Number, err))
 			}
 			parent = v.lowest
