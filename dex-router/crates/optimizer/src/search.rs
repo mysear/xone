@@ -196,8 +196,17 @@ pub(super) fn capacity_seeds<'a>(
         .map(|pool| (pool.pool_id.as_str(), pool))
         .collect::<BTreeMap<_, _>>();
     let (complete, first) = greedy_capacity_seed(
-        &by_id, target, max_splits, input_limit, allow_shrunk_final, probes.clone(),
+        &by_id, target, max_splits, input_limit, allow_shrunk_final, false, probes.clone(),
     );
+    // Shared probes are useful starting quantities, but their independent
+    // capacities cannot prove a fill. The caller replays each order in full.
+    let (shared_complete, shared) = greedy_capacity_seed(
+        &by_id, target, max_splits, input_limit, allow_shrunk_final, true, probes.clone(),
+    );
+    let shared_orders = shared_complete.then(|| {
+        let reverse = shared.iter().rev().cloned().collect();
+        [shared, reverse]
+    });
     // Spend alternate attempts on routes that actually consumed capacity
     // or occupied pools in the first attempt.
     let skipped = first
@@ -212,11 +221,16 @@ pub(super) fn capacity_seeds<'a>(
             max_splits,
             input_limit,
             allow_shrunk_final,
+            false,
             probes.clone().filter(|(index, _, _, _)| *index != skip),
         );
         complete.then_some(proposal)
     });
-    complete.then_some(first).into_iter().chain(alternatives)
+    complete
+        .then_some(first)
+        .into_iter()
+        .chain(alternatives)
+        .chain(shared_orders.into_iter().flatten())
 }
 
 fn greedy_capacity_seed<'a>(
@@ -225,12 +239,14 @@ fn greedy_capacity_seed<'a>(
     max_splits: usize,
     input_limit: Option<&Amount>,
     allow_shrunk_final: bool,
+    allow_shared: bool,
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])>,
 ) -> (bool, Vec<(usize, BigUint)>) {
     let mut used_resources = BTreeMap::new();
     let mut remaining = target.0.clone();
     let mut used_input = BigUint::zero();
     let mut proposal = Vec::new();
+    let mut shared = false;
     for (index, capacity, input, edges) in probes {
         if capacity.0.is_zero()
             || (proposal.is_empty() && capacity >= target)
@@ -239,7 +255,8 @@ fn greedy_capacity_seed<'a>(
             continue;
         }
         let resources = xone_routing::route_state_access(edges, |id| pools.get(id).copied());
-        if xone_routing::route_state_conflicts(&resources, &used_resources) {
+        let conflicts = xone_routing::route_state_conflicts(&resources, &used_resources);
+        if conflicts && !allow_shared {
             continue;
         }
         if let Some(limit) = input_limit {
@@ -253,14 +270,17 @@ fn greedy_capacity_seed<'a>(
         }
         let quantity = capacity.0.clone().min(remaining.clone());
         remaining -= &quantity;
+        shared |= conflicts;
         proposal.push((index, quantity));
         if remaining.is_zero() {
-            return (proposal.len() > 1, proposal);
+            return (proposal.len() > 1 && (!allow_shared || shared), proposal);
         }
         if proposal.len() == max_splits {
             break;
         }
-        used_resources.extend(resources);
+        for (resource, writes) in resources {
+            *used_resources.entry(resource).or_insert(false) |= writes;
+        }
     }
     (false, proposal)
 }
