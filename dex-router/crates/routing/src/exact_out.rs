@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V37";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V38";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1129,12 +1129,11 @@ fn search_candidates_inner(
                 paired[0].orca_two_hop = true;
                 paired
             });
-            for (variant, next_edges) in
-                [Some(next_edges), paired].into_iter().flatten().enumerate()
-            {
-                if requires_native_pair && variant == 0 {
-                    continue;
-                }
+            let mut variants = [(!requires_native_pair).then_some(next_edges), paired];
+            if variants[1].is_some() && crate::orca_uses_token_2022(pool, !edge.zero_for_one) {
+                variants.swap(0, 1);
+            }
+            for (variant, next_edges) in variants.into_iter().flatten().enumerate() {
                 if evaluations >= budget.max_expansions {
                     exhausted = true;
                     break 'search;

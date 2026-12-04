@@ -47,6 +47,19 @@ fn can_quote_orca_pair(pools: &BTreeMap<String, Pool>, first: &Edge, second: &Ed
         })
 }
 
+fn orca_uses_token_2022(pool: &Pool, token0: bool) -> bool {
+    pool.orca_whirlpool
+        .as_ref()
+        .and_then(|state| state.token_2022.as_ref())
+        .is_some_and(|tokens| {
+            if token0 {
+                tokens.token0.is_some()
+            } else {
+                tokens.token1.is_some()
+            }
+        })
+}
+
 pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
     let mut after_pair = false;
     for (index, edge) in edges.iter().enumerate() {
@@ -412,7 +425,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V23";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V24";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -1692,7 +1705,13 @@ fn search_candidates_inner(
                 paired[first].orca_two_hop = true;
                 Some(paired)
             });
-            for (variant, next) in [Some(next), paired].into_iter().flatten().enumerate() {
+            let mut variants = [Some(next), paired];
+            if variants[1].is_some() && orca_uses_token_2022(pool, e.zero_for_one) {
+                // The native pair moves the intermediate mint directly
+                // between vaults, avoiding the second fee-bearing transfer.
+                variants.swap(0, 1);
+            }
+            for (variant, next) in variants.into_iter().flatten().enumerate() {
                 if variant > 0 {
                     if expansions >= budget.max_expansions {
                         exhausted = true;
