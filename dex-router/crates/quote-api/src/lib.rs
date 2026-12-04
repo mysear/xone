@@ -743,8 +743,19 @@ impl Api {
                 } else {
                     None
                 };
+                let search_graph = filtered_graph.as_ref().unwrap_or(&worker_view.graph);
+                let mut excluded_pools = search_graph.excluded_pools.clone();
+                if filtered_graph.is_some() {
+                    for pool in &worker_view.pools {
+                        if !enabled(pool) {
+                            let reason = worker_view.graph.excluded_pools.get(&pool.pool_id)
+                                .map_or("TRIDENT_EXECUTION_UNAVAILABLE", String::as_str);
+                            excluded_pools.insert(pool.pool_id.clone(), reason.into());
+                        }
+                    }
+                }
                 let candidates = xone_routing::search_with_refinement_cutoff(
-                    filtered_graph.as_ref().unwrap_or(&worker_view.graph),
+                    search_graph,
                     &worker_view.pools,
                     (&req.sell_token, &req.buy_token),
                     &req.sell_amount,
@@ -967,6 +978,7 @@ impl Api {
                     optimized.refinement_deadline_hit,
                     cost_ranking,
                     candidate_search,
+                    excluded_pools,
                     objective_bounds,
                     single_route_baseline,
                     shared_suffix,
@@ -994,6 +1006,7 @@ impl Api {
                 refinement_deadline_hit,
                 cost_ranking,
                 candidate_search,
+                excluded_pools,
                 objective_bounds,
                 single_route_baseline,
                 shared_suffix,
@@ -1021,13 +1034,6 @@ impl Api {
                 .iter()
                 .flat_map(|r| r.path.edges.iter().map(|e| e.pool_id.as_str())),
         )?;
-        let mut excluded_pools = view.graph.excluded_pools.clone();
-        for pool in &view.pools {
-            if !trident_execution::quote_pool_enabled(&self.config.config.api, pool, &request) {
-                excluded_pools.entry(pool.pool_id.clone())
-                    .or_insert_with(|| "TRIDENT_EXECUTION_UNAVAILABLE".into());
-            }
-        }
         let candidate_scope: Vec<_> = view.pools.iter()
             .filter(|pool| !excluded_pools.contains_key(&pool.pool_id))
             .map(|pool| &pool.pool_id)

@@ -220,9 +220,14 @@ function renderQuote(q) {
   }
   const candidates = estimateCandidatePools(q, chain());
   if (candidates.length) {
-    details.push(['候选池', candidates.map(([protocol, count]) => `${protocol}（${count} 个）`).join(' / ')]);
+    details.push(['已保留路线中的池', candidates.map(([protocol, count]) => `${protocol}（${count} 个）`).join(' / ')]);
   }
   const quality = q.quality;
+  if (Array.isArray(quality?.candidateScope)) {
+    const excluded = Object.keys(quality.excludedPools || {}).length;
+    const exclusions = excluded ? ` · 排除 ${excluded} 个池` : '';
+    details.push(['候选池范围', `${quality.candidateScope.length} 个池${exclusions}`]);
+  }
   const boundObjective = q.kind === 'EXACT_OUT' ? 'REQUIRED_INPUT_LOWER_BOUND' : 'GROSS_OUTPUT_UPPER_BOUND';
   const boundLabel = q.kind === 'EXACT_OUT' ? '所需卖出数量下界' : '买入总量上界';
   for (const [scope, bound] of [
