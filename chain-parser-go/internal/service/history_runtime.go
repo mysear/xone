@@ -250,11 +250,21 @@ func (r *HistoryRuntime) Tick(ctx context.Context) (bool, error) {
 func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	// Progress the maintenance cursor without making each block wait for a
 	// full scan of earlier receipts or recovery of a different block's pins.
-	_, recoveryErr := r.RecoverRawPins(ctx, 16)
-	if recoveryErr != nil {
-		defer func() {
-			err = errors.Join(err, recoveryErr)
-		}()
+	if r.options.RawArchive != nil {
+		// Reserve most of the step for claiming, reading and committing the
+		// next block, even when archive recovery has accumulated work.
+		deadline, _ := ctx.Deadline() // Tick always sets a step deadline.
+		recovery, cancel := context.WithTimeout(ctx, min(time.Until(deadline)/4, time.Second))
+		_, recoveryErr := r.RecoverRawPins(recovery, 16)
+		cancel()
+		if recoveryErr != nil {
+			defer func() {
+				err = errors.Join(err, recoveryErr)
+			}()
+		}
+	}
+	if e := ctx.Err(); e != nil {
+		return false, e
 	}
 	claim, e := r.sink.Claim(ctx, time.Now())
 	if errors.Is(e, reducer.ErrHistoryIdle) {
