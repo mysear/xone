@@ -407,6 +407,9 @@ impl Model {
                 | "PREPARATION_SINGLE_POOL_ONLY"
                 | "PREPARATION_TRANSACTION_TOO_LARGE"
                 | "SBF_BANK_NOT_COVERED"
+                // A candidate can touch accounts outside the proved bank
+                // scope. Keep its indicative amount without a priced claim.
+                | "SBF_VERSIONED_BANK_SCOPE_INCOMPLETE"
                 | "SBF_VERSIONED_BANK_UNAVAILABLE"
                 | "PREPARATION_RPC_TIMEOUT"
                 | "PREPARATION_RPC_UNAVAILABLE"

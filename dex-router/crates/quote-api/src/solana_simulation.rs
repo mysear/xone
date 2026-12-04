@@ -400,6 +400,20 @@ pub(super) async fn candidate_execution(
     let mut pools = Vec::new();
     let (pool, prepared) = if let Some(route) = preparation::candidate_route(selection)? {
         api.check_view(view)?;
+        let chain = api
+            .config
+            .config
+            .chains
+            .iter()
+            .find(|chain| chain.key == context.chain_key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        if route
+            .legs
+            .iter()
+            .any(|leg| !engine.available(&leg.pool, &chain.genesis_hash))
+        {
+            return Err(err("SBF_BANK_NOT_COVERED"));
+        }
         let prepared = preparation::prepare_route(api, &route, deadline).await?;
         if prepared.result["ready"] == true {
             verify_candidate_route(&route, &prepared.result)?;
