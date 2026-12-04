@@ -198,6 +198,7 @@ struct Solver<'a, 's, 'e> {
     evaluations: usize,
     off_grid_evaluations: usize,
     best: Option<ExactOutAllocation>,
+    single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
     scorer: Option<&'s mut Scorer<'e, ExactOutAllocation>>,
@@ -230,6 +231,14 @@ impl Solver<'_, '_, '_> {
                     if !eligible {
                         return Ok(None);
                     }
+                }
+                if proposals.len() == 1
+                    && self
+                        .single_route_baseline
+                        .as_ref()
+                        .is_none_or(|old| Self::improves(&candidate, old))
+                {
+                    self.single_route_baseline = Some(candidate.clone());
                 }
                 self.keep_best(candidate);
                 Ok(None)
@@ -326,15 +335,21 @@ impl Solver<'_, '_, '_> {
     }
 
     fn keep_best(&mut self, candidate: ExactOutAllocation) {
-        if self.best.as_ref().is_none_or(|old| {
-            candidate.required_input < old.required_input
-                || (candidate.required_input == old.required_input
-                    && (candidate.gross_output() > old.gross_output()
-                        || (candidate.gross_output() == old.gross_output()
-                            && candidate.routes.len() < old.routes.len())))
-        }) {
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|old| Self::improves(&candidate, old))
+        {
             self.best = Some(candidate);
         }
+    }
+
+    fn improves(candidate: &ExactOutAllocation, old: &ExactOutAllocation) -> bool {
+        candidate.required_input < old.required_input
+            || (candidate.required_input == old.required_input
+                && (candidate.gross_output() > old.gross_output()
+                    || (candidate.gross_output() == old.gross_output()
+                        && candidate.routes.len() < old.routes.len())))
     }
 
     fn supports_independent_grid(&self) -> bool {
@@ -862,6 +877,7 @@ fn optimize_inner<'a>(
         evaluations: 0,
         off_grid_evaluations: 0,
         best: None,
+        single_route_baseline: None,
         exhausted: false,
         over_budget: false,
         scorer,
@@ -875,15 +891,16 @@ fn optimize_inner<'a>(
         splits.min(limits.parts),
         paths.iter().filter(|path| is_fundable_full_probe(path)).count(),
     );
-    let seed_limited = seed_limit < paths.len();
+    let mut seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();
     seeds.sort_by(|a, b| {
         is_fundable_full_probe(b)
             .cmp(&is_fundable_full_probe(a))
             .then_with(|| compare_input_rates(a, b))
     });
+    let mut seeds = seeds.into_iter();
     let seeded = (|| {
-        for path in seeds.into_iter().take(seed_limit) {
+        for path in seeds.by_ref().take(seed_limit) {
             solver.evaluate(
                 &[ExactOutProposal {
                     edges: path.edges.clone(),
@@ -897,8 +914,7 @@ fn optimize_inner<'a>(
         }
         Ok(())
     })();
-    let single_route_baseline = solver.best.clone();
-    let single_route_evaluations = solver.evaluations;
+    let mut single_route_evaluations = solver.evaluations;
     let mut used_independent_grid = false;
     let mut independent_grid_evaluations = 0;
     let mut grid_exhaustive = false;
@@ -994,7 +1010,7 @@ fn optimize_inner<'a>(
             if can_prove
                 && solver.best.as_ref().is_some_and(|best| {
                     best.routes.len() == 2
-                        && single_route_baseline
+                        && solver.single_route_baseline
                             .as_ref()
                             .is_none_or(|baseline| best.required_input < baseline.required_input)
                 })
@@ -1024,7 +1040,26 @@ fn optimize_inner<'a>(
                 solver.enumerate(&mut Vec::new(), 0, depth, &completed)?;
             }
         }
-        grid_exhaustive = !seed_limited && !solver.exhausted;
+        let split_grid_exhaustive = !solver.exhausted;
+        // The initial pass reserves work for splits. If split enumeration
+        // leaves room, let the deferred single routes compete as well.
+        for path in seeds {
+            if solver.evaluations == limits.max_evaluations {
+                break;
+            }
+            let before = solver.evaluations;
+            let result = solver.evaluate(
+                &[ExactOutProposal {
+                    edges: path.edges.clone(),
+                    amount_out: output.clone(),
+                }],
+                output,
+            );
+            single_route_evaluations += solver.evaluations - before;
+            result?;
+        }
+        seed_limited = single_route_evaluations < paths.len();
+        grid_exhaustive = split_grid_exhaustive && !seed_limited;
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
@@ -1073,7 +1108,7 @@ fn optimize_inner<'a>(
         );
     Ok(ExactOutOptimization {
         allocation,
-        single_route_baseline,
+        single_route_baseline: solver.single_route_baseline,
         single_route_evaluations,
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
