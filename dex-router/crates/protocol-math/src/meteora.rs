@@ -627,10 +627,13 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
 
 fn quote_token2022(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swap> {
     pool.validate()?;
-    let t = pool
+    let original = pool
         .meteora
         .as_ref()
-        .and_then(|m| m.token2022.as_ref())
+        .ok_or_else(|| err("METEORA_TOKEN2022_STATE"))?;
+    let t = original
+        .token2022
+        .as_ref()
         .ok_or_else(|| err("METEORA_TOKEN2022_STATE"))?;
     let specified = input
         .0
@@ -679,13 +682,31 @@ fn quote_token2022(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> 
     if received == 0 || (exact_out && received != specified) {
         return Err(err("METEORA_TOKEN2022_RECIPIENT_CREDIT"));
     }
+    let withheld = if zero { t.fee(gross_input)? } else { 0 };
+    if gross_input.checked_sub(withheld) != Some(inner_in) {
+        return Err(err("METEORA_TOKEN2022_FEE_INVERSE"));
+    }
     let mut token = t.clone();
     let mut raw = bytes(&token.vault_data, 178)?;
     let next = q.next_pool.meteora.as_mut().unwrap();
+    let (credit, debit) = if zero {
+        (
+            next.raw_vault0.checked_sub(original.raw_vault0),
+            original.raw_vault1.checked_sub(next.raw_vault1),
+        )
+    } else {
+        (
+            next.raw_vault1.checked_sub(original.raw_vault1),
+            original.raw_vault0.checked_sub(next.raw_vault0),
+        )
+    };
+    if credit != Some(inner_in) || debit != Some(inner_out) {
+        return Err(err("METEORA_TOKEN2022_VAULT_SETTLEMENT"));
+    }
     xone_domain::spl_token_2022::TransferFeeAccount::update_vault(
         &mut raw,
         next.raw_vault0,
-        if zero { t.fee(gross_input)? } else { 0 },
+        withheld,
     )?;
     token.vault_data = hex::encode(raw);
     next.token2022 = Some(token);
