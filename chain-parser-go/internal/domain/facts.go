@@ -19,10 +19,12 @@ const NativeAvalancheV3HistoryDecoder = "avalanche-v2-v3-history/1"
 const AvalancheSettlementDecoder = "avalanche-settled-swaps/1"
 const AvalancheLFJLegacyHistoryDecoder = "avalanche-lfj-v21-history/1"
 const AvalancheLFJHistoryDecoder = "avalanche-lfj-v21-history/2"
-const AvalancheLFJSettlementDecoder = "avalanche-lfj-v21-settled-swaps/1"
+const AvalancheLFJLegacySettlementDecoder = "avalanche-lfj-v21-settled-swaps/1"
+const AvalancheLFJSettlementDecoder = "avalanche-lfj-v21-settled-swaps/2"
 
 func IsAvalancheSettlementDecoder(version string) bool {
-	return version == AvalancheSettlementDecoder || version == AvalancheLFJSettlementDecoder
+	return version == AvalancheSettlementDecoder || version == AvalancheLFJSettlementDecoder ||
+		version == AvalancheLFJLegacySettlementDecoder
 }
 
 func NativeAvalancheLFJFactPool(pool Pool) bool {
@@ -199,7 +201,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 					return errors.New("FACT_EVENT_SEQUENCE")
 				}
 			}
-			if s.LFJBinID != nil && (version != AvalancheLFJHistoryDecoder || *s.LFJBinID > 0xffffff) {
+			if s.LFJBinID != nil && ((version != AvalancheLFJHistoryDecoder && version != AvalancheLFJSettlementDecoder) || *s.LFJBinID > 0xffffff) {
 				return errors.New("FACT_LFJ_BIN_ID")
 			}
 			if s.AmountUnit != "" && (s.AmountUnit != BentoBoxShareAmountUnit || !trident) {

@@ -72,7 +72,9 @@ impl FactBatch {
     pub fn is_avalanche_settlement(&self) -> bool {
         matches!(
             self.decoder_version.as_str(),
-            "avalanche-settled-swaps/1" | "avalanche-lfj-v21-settled-swaps/1"
+            "avalanche-settled-swaps/1"
+                | "avalanche-lfj-v21-settled-swaps/1"
+                | "avalanche-lfj-v21-settled-swaps/2"
         )
     }
     pub fn validate(&self, kind: &str, snapshot: &Snapshot) -> Result<()> {
@@ -105,7 +107,8 @@ impl FactBatch {
         let slipstream = version == "base-slipstream-swaps/1" && tip.chain_key == "evm:8453";
         let sushi = version == "arbitrum-sushiswap-v2-swaps/1" && tip.chain_key == "evm:42161";
         let settlement = self.is_avalanche_settlement() && tip.chain_key == "evm:43114";
-        let lfj = version == "avalanche-lfj-v21-settled-swaps/1";
+        let lfj_bin_facts = version == "avalanche-lfj-v21-settled-swaps/2";
+        let lfj = lfj_bin_facts || version == "avalanche-lfj-v21-settled-swaps/1";
         if self.schema_version != 1
             || (version != "uniswap-v2/1"
                 && !native_bnb
@@ -304,7 +307,9 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                if s.lfj_bin_id.is_some() {
+                if s.lfj_bin_id.is_some() != (lfj_bin_facts && lfj_scope(pool))
+                    || s.lfj_bin_id.is_some_and(|id| id > 0xff_ffff)
+                {
                     return Err(err("FACT_LFJ_BIN_ID"));
                 }
                 if (!s.amount_unit.is_empty() && (s.amount_unit != "bentobox-share" || !trident))

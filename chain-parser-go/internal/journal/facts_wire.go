@@ -178,7 +178,8 @@ func (u Unit) ValidateFacts() error {
 	slipstream := version == domain.NativeSlipstreamSwapDecoder
 	sushi := version == domain.NativeArbitrumSushiSwapDecoder
 	settlement := domain.IsAvalancheSettlementDecoder(version)
-	lfj := version == domain.AvalancheLFJSettlementDecoder
+	lfjBinFacts := version == domain.AvalancheLFJSettlementDecoder
+	lfj := lfjBinFacts || version == domain.AvalancheLFJLegacySettlementDecoder
 	if trident && !tridentScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
@@ -195,6 +196,9 @@ func (u Unit) ValidateFacts() error {
 		}
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
+			if (f.LFJBinID != nil) != (lfjBinFacts && domain.NativeAvalancheLFJFactPool(p)) {
+				return errors.New("FACT_LFJ_BIN_ID")
+			}
 			if (f.AmountUnit == domain.BentoBoxShareAmountUnit) != (p.TridentConstantProduct != nil) {
 				return errors.New("FACT_AMOUNT_UNIT")
 			}

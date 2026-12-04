@@ -43,7 +43,7 @@ Aerodrome 和 Velodrome 的稳定池、波动池也执行块末储备对账，�
 
 Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一条日志的价格档与块末参数中的活跃价格档对账。
 
-Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在每条逐 bin Swap 记录中保留 lfj_bin_id。旧历史版本仍按原字段解码，在线结算日志继续使用既有版本。
+Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在线结算使用 avalanche-lfj-v21-settled-swaps/2，两者均在每条逐 bin Swap 中保留 lfj_bin_id。旧版仍按原字段读取。在线结算将整个提交窗口内最后一次成交的 bin 与执行锚点的活跃 bin 核对。
 
 EVM 在线完整区块将 V3、Pancake V3 及 Slipstream 池最后一次 Swap 的平方根价格和 tick 与块末状态对账。活跃流动性仍取块末状态，因为 Swap 之后的 Mint 或 Burn 也能改变该值。
 

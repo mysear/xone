@@ -204,7 +204,7 @@ func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
 		(version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder) && opStackV2FactPool(chain, pool) ||
 		version == domain.NativeSlipstreamSwapDecoder && slipstreamFactPool(chain, pool) ||
 		version == domain.NativeArbitrumSushiSwapDecoder && sushiV2FactPool(chain, pool) ||
-		(version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJLegacyHistoryDecoder || version == domain.AvalancheLFJSettlementDecoder) && lfjV21FactPool(chain, pool) ||
+		(version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJLegacyHistoryDecoder || version == domain.AvalancheLFJSettlementDecoder || version == domain.AvalancheLFJLegacySettlementDecoder) && lfjV21FactPool(chain, pool) ||
 		(version == domain.NativeUniswapV3SwapDecoder || version == domain.NativeOPStackSwapDecoder || version == domain.NativeSlipstreamSwapDecoder || version == domain.NativeArbitrumSushiSwapDecoder ||
 			version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder || version == domain.AvalancheLFJLegacyHistoryDecoder || domain.IsAvalancheSettlementDecoder(version)) && uniswapV3FactPool(pool)
 }
@@ -387,7 +387,7 @@ func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts
 				return nil, e
 			}
 			fact := domain.SwapFact{EventID: domain.SwapEventID(block, tx, index), TxHash: log.TxHash, TxIndex: tx, LogIndex: index, PoolID: p.ID, Token0: p.Token0, Token1: p.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]}
-			if base == domain.AvalancheLFJHistoryDecoder && topic == lfjV21SwapTopic {
+			if topic == lfjV21SwapTopic && (base == domain.AvalancheLFJHistoryDecoder || base == domain.AvalancheLFJSettlementDecoder) {
 				// The ABI decoder has already checked that this word is uint24.
 				bin := uint32(raw[29])<<16 | uint32(raw[30])<<8 | uint32(raw[31])
 				fact.LFJBinID = &bin

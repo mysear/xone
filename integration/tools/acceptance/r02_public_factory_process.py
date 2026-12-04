@@ -1475,6 +1475,7 @@ def lfj_window_swaps(endpoint, case, first):
         result.append((block, dict(event_id=f"{case.chain}/{log['blockHash']}/{tx}/{index}",
                                    tx_hash=log['transactionHash'], tx_index=tx, log_index=index, pool_id=pool,
                                    token0=LFJ_POOL['token0'], token1=LFJ_POOL['token1'],
+                                   lfj_bin_id=int.from_bytes(data[:32], 'big'),
                                    amount0_in=str(amount(48) + amount(176)), amount1_in=str(amount(32) + amount(160)),
                                    amount0_out=str(amount(80)), amount1_out=str(amount(64)))))
     return result
@@ -1574,7 +1575,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
                 batch = record['normalized_facts']
                 pool, = record['pools']
                 require(pool['pool_id'] == LFJ_POOL['id'] and len(pool['lfj']['bins']) == 1209, 'LFJ_WINDOW_POOL')
-                require(batch['decoder_version'] == 'avalanche-lfj-v21-settled-swaps/1'
+                require(batch['decoder_version'] == 'avalanche-lfj-v21-settled-swaps/2'
                         and [b['block']['number_or_slot'] for b in batch['blocks']] == list(range(first, execution + 1))
                         and [(b['block']['number_or_slot'], swap) for b in batch['blocks'] for swap in b['swaps']] == expected_swaps,
                         'LFJ_WINDOW_FACTS')
@@ -1985,7 +1986,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 require(response['status'] == 200 and len(response['body']) == 1, 'LFJ_SUCCESSOR_JOURNAL')
                 record, = response['body']
                 batch = record.get('normalized_facts') or {}
-                require(record['reference'] == current and batch.get('decoder_version') == 'avalanche-lfj-v21-settled-swaps/1'
+                require(record['reference'] == current and batch.get('decoder_version') == 'avalanche-lfj-v21-settled-swaps/2'
                         and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
                         and any(p['pool_id'] == case.new_pool and p['protocol'] == 'lfj-lb-v21'
                                 for p in record['pools']), 'LFJ_SUCCESSOR_FACT_SCOPE')
