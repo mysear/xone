@@ -1111,6 +1111,29 @@ impl LocalSimulation {
             || self.bundle.shared_dag_executor.is_some()
     }
 
+    pub(crate) fn supports_shared_suffix(
+        &self,
+        config: &ConfigSnapshot,
+        selected: &Selection,
+    ) -> bool {
+        let anchor = &self.bundle.fixture.state_anchor;
+        let block = &selected.snapshot().block;
+        self.bundle.shared_suffix_executor.is_some()
+            && anchor.chain_key == block.chain_key
+            && anchor.block_number == block.number_or_slot
+            && anchor.block_hash == block.hash
+            && anchor.parent_hash == block.parent_hash
+            && anchor.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
+            && selected.response()["quality"]["sharedSuffix"]["candidateHash"]
+                .as_str()
+                .is_some_and(|hash| {
+                    matches!(
+                        self.shared_suffix_binding(config, selected, hash),
+                        Ok(Some(_))
+                    )
+                })
+    }
+
     pub(crate) fn supports_shared_prefix(
         &self,
         config: &ConfigSnapshot,

@@ -952,6 +952,21 @@ async fn compare_shared(
     else {
         return Ok(Some(status("ORDERED_VALUATION_UNAVAILABLE")));
     };
+    let ordered_objective = SharedObjective::new(
+        ordered_input.clone(),
+        ordered_output.clone(),
+        &ordered_fee,
+        exact_out,
+    );
+    let best_possible_shared = SharedObjective::new(
+        shared_input.clone(),
+        shared_output.clone(),
+        &Amount::zero(),
+        exact_out,
+    );
+    if best_possible_shared.compare(&ordered_objective, exact_out).is_lt() {
+        return Ok(Some(status("SHARED_ZERO_FEE_BOUND_DOMINATED")));
+    }
     let execution_deadline = fee_attempt_deadline(
         Instant::now(),
         deadline,
@@ -1016,12 +1031,6 @@ async fn compare_shared(
     {
         return Err(err("CANDIDATE_COST_VALUATION_BINDING"));
     }
-    let ordered_objective = SharedObjective::new(
-        ordered_input.clone(),
-        ordered_output.clone(),
-        &ordered_fee,
-        exact_out,
-    );
     let shared_objective = SharedObjective::new(
         shared_input.clone(),
         shared_output.clone(),

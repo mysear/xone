@@ -1095,6 +1095,12 @@ impl Api {
             quote_verification_evidence: None,
             evm_preparation: None,
         };
+        if cached.response["quality"]["sharedSuffix"].is_object() {
+            let supported = self.local_simulation.as_ref().is_some_and(|backend| {
+                backend.supports_shared_suffix(&self.config, &cached.clone().into())
+            });
+            cached.response["quality"]["sharedSuffix"]["executionSupported"] = supported.into();
+        }
         if cached.response["quality"]["sharedPrefix"].is_object()
             && self.local_simulation.as_ref().is_some_and(|backend| {
                 backend.supports_shared_prefix(&self.config, &cached.clone().into())
