@@ -1453,6 +1453,25 @@ fn assess_evm_execution(
         }
         return Ok(CandidateCost::ExecutionRejected);
     }
+    if response["outcome"]["execution"]["status"] == "SUCCESS"
+        && response["outcome"]["matches_plan"] == false
+    {
+        // Execution was observed, but it settled a different transaction
+        // outcome. The gross-only fallback must exclude this candidate too.
+        if response["verification"]["success"] != false
+            || response["outcome"]["actual_input_consumed"]
+                .as_str()
+                .and_then(|amount| amount.parse::<Amount>().ok())
+                .is_none()
+            || response["outcome"]["actual_buy_amount"]
+                .as_str()
+                .and_then(|amount| amount.parse::<Amount>().ok())
+                .is_none()
+        {
+            return Err(err("CANDIDATE_COST_MEASUREMENT"));
+        }
+        return Ok(CandidateCost::ExecutionRejected);
+    }
     Ok(price.into())
 }
 
