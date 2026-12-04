@@ -1116,7 +1116,9 @@ func (s *Service) flushRuntimeDiscoveryReleases(ctx context.Context, ch config.C
 			return err
 		}
 	}
-	return ErrRuntimeDiscoveryPending
+	// The remaining releases are durable maintenance work. The observation
+	// capacity check still accounts for them before admitting another block.
+	return ctx.Err()
 }
 func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, owner domain.SnapshotRef) error {
 	c := s.catalogRuntime[ch.Key]
@@ -1285,9 +1287,6 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 		if err != nil {
 			return err
 		}
-		if err = s.flushRuntimeDiscoveryReleases(ctx, ch); err != nil {
-			return err
-		}
 	}
 	c.mu.Lock()
 	q, err := loadRuntimeDiscoveryLocked(c)
@@ -1298,7 +1297,7 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 	if q.Cursor < owner.JournalSeq {
 		return ErrRuntimeDiscoveryPending
 	}
-	return nil
+	return s.flushRuntimeDiscoveryReleases(ctx, ch)
 }
 func (s *Service) revokeRuntimeDiscovery(ch config.Chain, hashes []string) error {
 	if len(hashes) == 0 {
@@ -1335,6 +1334,7 @@ func (s *Service) runtimeDiscoveryProgress(key string) (map[string]any, error) {
 	c := s.catalogRuntime[key]
 	c.mu.Lock()
 	q, err := loadRuntimeDiscoveryLocked(c)
+	intent, intentErr := loadRuntimeDiscoveryIntentLocked(c)
 	c.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -1344,9 +1344,6 @@ func (s *Service) runtimeDiscoveryProgress(key string) (map[string]any, error) {
 	if ref.JournalSeq > q.Cursor {
 		pending = ref.JournalSeq - q.Cursor
 	}
-	c.mu.Lock()
-	intent, intentErr := loadRuntimeDiscoveryIntentLocked(c)
-	c.mu.Unlock()
 	if intentErr != nil {
 		return nil, intentErr
 	}
