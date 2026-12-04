@@ -434,7 +434,8 @@ def verify_journal(first, last, records, minimum):
             prior = previous['block']
             facts = record.get('normalized_facts') or {}
             blocks = [block]
-            if block['chain_key'] == 'evm:43114' and facts.get('decoder_version') in (
+            decoder = facts.get('decoder_version', '').removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1')
+            if block['chain_key'] == 'evm:43114' and decoder in (
                 'avalanche-settled-swaps/1', 'avalanche-lfj-v21-settled-swaps/1', 'avalanche-lfj-v21-settled-swaps/2',
             ):
                 blocks = [fact['block'] for fact in facts['blocks']]

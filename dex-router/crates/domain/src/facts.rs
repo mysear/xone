@@ -80,8 +80,10 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
 }
 impl FactBatch {
     pub fn is_avalanche_settlement(&self) -> bool {
+        let version = self.decoder_version.as_str();
+        let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
         matches!(
-            self.decoder_version.as_str(),
+            version.strip_suffix("+pair-liquidity/1").unwrap_or(version),
             "avalanche-settled-swaps/1"
                 | "avalanche-lfj-v21-settled-swaps/1"
                 | "avalanche-lfj-v21-settled-swaps/2"
@@ -262,6 +264,7 @@ impl FactBatch {
                     || (sushi && sushi_scope(pool));
                 let cl = ((uniswap_v3 || op_stack || slipstream || sushi)
                     && uniswap_v3_scope(pool))
+                    || (settlement && uniswap_v3_scope(pool))
                     || (pancake_v3 && pancake_v3_scope(pool))
                     || (slipstream && slipstream_scope(pool));
                 let supported = (pair_event && pair)

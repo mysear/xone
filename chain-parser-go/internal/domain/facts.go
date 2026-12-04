@@ -23,8 +23,14 @@ const AvalancheLFJLegacySettlementDecoder = "avalanche-lfj-v21-settled-swaps/1"
 const AvalancheLFJSettlementDecoder = "avalanche-lfj-v21-settled-swaps/2"
 
 func IsAvalancheSettlementDecoder(version string) bool {
+	version = SettlementDecoderBase(version)
 	return version == AvalancheSettlementDecoder || version == AvalancheLFJSettlementDecoder ||
 		version == AvalancheLFJLegacySettlementDecoder
+}
+
+func SettlementDecoderBase(version string) string {
+	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
+	return strings.TrimSuffix(version, PairLiquidityDecoderSuffix)
 }
 
 func NativeAvalancheLFJFactPool(pool Pool) bool {

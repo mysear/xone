@@ -47,6 +47,8 @@ EVM 历史补扫在已准入的 V2、Aerodrome 和 Velodrome 池范围发布 Min
 
 EVM 历史补扫和常规在线完整区块日志接入已准入的 Uniswap V3、Pancake V3 与 Slipstream 的仓位 Mint、Burn 事件。+cl-liquidity/1 保留仓位所有者、上下 tick、流动性变化和两侧代币金额。Go 和 Rust 验证池归属、事件角色与取值宽度，历史记录可通过流动性分页读取。
 
+Avalanche 原生结算窗口按执行块分别发布已准入池的流动性事件。Go 与 Rust 继续按结算窗口处理带流动性后缀的日志，重组时由替换分支的事件重建版本标记。
+
 Avalanche LFJ V2.1 按已验证的回执顺序读取逐 bin Swap，将最后一条日志的价格档与块末参数中的活跃价格档对账。
 
 Avalanche LFJ V2.1 历史解析使用 avalanche-lfj-v21-history/2，在线结算使用 avalanche-lfj-v21-settled-swaps/2，两者均在每条逐 bin Swap 中保留 lfj_bin_id。旧版仍按原字段读取。在线结算将整个提交窗口内最后一次成交的 bin 与执行锚点的活跃 bin 核对。

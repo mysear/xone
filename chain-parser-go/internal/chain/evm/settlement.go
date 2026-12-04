@@ -35,17 +35,18 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	}
 	blocks := make([]domain.FactBlock, 0, coverage.WindowEnd-start+1)
 	version := AvalancheSettlementSwapDecoder(a.Chain)
+	readVersion := withLiquidityDecoders(a.Chain, version)
 	stateBlock := b
 	appendFacts := func(block RawBlock, receipts []Receipt) error {
 		ref, err := blockReference(a.Chain.Key, block)
 		if err != nil {
 			return err
 		}
-		swaps, err := decodeSwapFactsContext(ctx, ref, receipts, a.Chain.Pools, version)
+		facts, err := decodeBlockFacts(ctx, ref, receipts, a.Chain.Pools, readVersion)
 		if err != nil {
 			return err
 		}
-		blocks = append(blocks, domain.FactBlock{Block: ref, Swaps: swaps})
+		blocks = append(blocks, facts)
 		return nil
 	}
 	if proof := coverage.Evidence.SAE; proof != nil {
@@ -69,7 +70,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if tip.Number != coverage.StateAnchor.Height || tip.Hash != coverage.StateAnchor.BlockHash || tip.Number == head.Number && tip != head {
 		return empty, nil, nil, errors.New("SAE_SETTLEMENT_ANCHOR_MISMATCH")
 	}
-	facts := &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: []domain.BlockRef{}}
+	facts := SettlementFactBatch(version, blocks, []domain.BlockRef{})
 	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
 		return empty, nil, nil, err
 	}
@@ -100,4 +101,11 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 		return empty, nil, nil, err
 	}
 	return tip, pools, facts, nil
+}
+
+func SettlementFactBatch(version string, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
+	return &domain.FactBatch{
+		SchemaVersion: 1, DecoderVersion: projectLiquidityDecoders(version, blocks),
+		Blocks: blocks, RevertedBlocks: reverted,
+	}
 }

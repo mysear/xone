@@ -221,6 +221,7 @@ func (u Unit) ValidateFacts() error {
 				((uniswapV3 || opStack || slipstream || sushi) && p.Protocol == domain.V2CompleteProtocol && p.V2 != nil && p.V2.Swap != nil) ||
 				(sushi && domain.NativeArbitrumSushiFactPool(p))
 			cl := ((uniswapV3 || opStack || slipstream || sushi) && domain.NativeUniswapV3FactPool(p)) ||
+				(settlement && p.Protocol == "uniswap-v3" && p.ChainKey == "evm:43114" && p.V3 != nil) ||
 				(pancakeV3 && domain.NativeBNBV3FactPool(p)) ||
 				(slipstream && domain.NativeSlipstreamFactPool(p))
 			valid := pairLiquidity && f.AmountUnit == domain.TokenAtomAmountUnit && f.Concentrated == nil && pair ||

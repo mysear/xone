@@ -300,7 +300,7 @@ func baseSwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 
 func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
 	version := SwapJournalDecoder(chain, pools)
-	base, trident := domain.SplitTridentSwapDecoder(version)
+	base, _ := domain.SplitTridentSwapDecoder(version)
 	completeV2 := false
 	switch base {
 	case "":
@@ -332,6 +332,12 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 			}
 		}
 	}
+	version = projectLiquidityDecoders(version, blocks)
+	return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
+}
+
+func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string {
+	base, trident := domain.SplitTridentSwapDecoder(version)
 	var pairLiquidity, clLiquidity bool
 	for _, block := range blocks {
 		for _, event := range block.Liquidity {
@@ -352,7 +358,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	if clLiquidity {
 		version += domain.CLLiquidityDecoderSuffix
 	}
-	return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
+	return version
 }
 
 func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {

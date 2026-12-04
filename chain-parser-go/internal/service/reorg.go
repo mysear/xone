@@ -216,7 +216,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	}
 	facts := evm.SwapJournalFacts(selected, next.Pools, factBlocks, reverted)
 	if settlement != nil {
-		facts = &domain.FactBatch{SchemaVersion: 1, DecoderVersion: settlementDecoder, Blocks: factBlocks, RevertedBlocks: reverted}
+		facts = evm.SettlementFactBatch(settlementDecoder, factBlocks, reverted)
 	}
 	unit := journal.Unit{Kind: "REORG_COMMIT", Snapshot: next, NormalizedFacts: facts}
 	if s.session(ch.Key) != nil {
@@ -335,7 +335,7 @@ func (s *Service) readReorgReplacement(ctx context.Context, key string, reader f
 	if err != nil {
 		return domain.BlockRef{}, nil, nil, err
 	}
-	if batch == nil || batch.DecoderVersion != settlementDecoder || block.Number > head.Number {
+	if batch == nil || domain.SettlementDecoderBase(batch.DecoderVersion) != settlementDecoder || block.Number > head.Number {
 		return domain.BlockRef{}, nil, nil, errors.New("REORG_SETTLEMENT_FACTS_REQUIRED")
 	}
 	if err = batch.Validate("BLOCK_COMMIT", block); err != nil {
