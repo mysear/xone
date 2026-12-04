@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        capacity_grid_plan, capacity_seeds, independent_paths, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
+        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_paths, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -661,18 +661,14 @@ impl Solver<'_, '_, '_> {
         // candidate. Keep most evaluations for the rest of the grid.
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let parts = self.limits.parts;
-        let midpoint = parts / 2;
-        for (left, right) in shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice())) {
-            if evaluation_end.saturating_sub(self.evaluations) < 2 {
+        let pairs = shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice()));
+        for [(first, width), (second, _)] in balanced_shared_pair_plans(&pairs, parts) {
+            if self.evaluations >= evaluation_end {
                 break;
             }
-            for plan in [
-                vec![(left, midpoint), (right, parts)],
-                vec![(right, parts - midpoint), (left, parts)],
-            ] {
-                if completed.insert(plan.clone()) {
-                    self.evaluate_grid_plan(&plan)?;
-                }
+            let plan = [(first, width), (second, parts)];
+            if !self.requires_first_route[second] && completed.insert(plan.to_vec()) {
+                self.evaluate_grid_plan(&plan)?;
             }
         }
         Ok(())

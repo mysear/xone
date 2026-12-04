@@ -48,6 +48,25 @@ pub(super) fn shared_pool_pairs<'a>(
     pairs
 }
 
+pub(super) fn balanced_shared_pair_plans(
+    pairs: &[(usize, usize)],
+    parts: usize,
+) -> impl Iterator<Item = [(usize, usize); 2]> + '_ {
+    let low = parts / 2;
+    let high = parts - low;
+    // Give every pair its original allocation before swapping the uneven
+    // grid widths assigned to the two routes.
+    [(low, high), (high, low)]
+        .into_iter()
+        .enumerate()
+        .filter(move |(pass, _)| *pass == 0 || low != high)
+        .flat_map(move |(_, (a, b))| {
+            pairs.iter().flat_map(move |&(left, right)| {
+                [[(left, a), (right, b)], [(right, b), (left, a)]]
+            })
+        })
+}
+
 fn isolated_pool_accounting(pool: &Pool) -> bool {
     let family = xone_domain::protocols::protocol(&pool.protocol).map(|profile| profile.family);
     match family {
@@ -926,19 +945,13 @@ impl Solver<'_, '_, '_> {
     /// the budget. All seed amounts are grid points, with shared state replayed.
     fn seed_shared_pair_orders(&mut self, completed: &mut BTreeSet<Vec<(usize, usize)>>) -> Result<()> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
-        let parts = self.limits.parts;
-        let midpoint = parts / 2;
-        for (left, right) in shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice())) {
-            if evaluation_end.saturating_sub(self.evaluations) < 2 {
+        let pairs = shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice()));
+        for plan in balanced_shared_pair_plans(&pairs, self.limits.parts) {
+            if self.evaluations >= evaluation_end {
                 break;
             }
-            for plan in [
-                vec![(left, midpoint), (right, parts - midpoint)],
-                vec![(right, parts - midpoint), (left, midpoint)],
-            ] {
-                if completed.insert(plan.clone()) {
-                    self.evaluate(&plan)?;
-                }
+            if completed.insert(plan.to_vec()) {
+                self.evaluate(&plan)?;
             }
         }
         Ok(())
