@@ -54,7 +54,7 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::CorsLayer;
 use xone_config::ConfigSnapshot;
-use xone_domain::{err, hash, Amount, Record, Result, Snapshot};
+use xone_domain::{err, hash, Amount, Pool, Record, Result, Snapshot};
 use xone_execution_plan::{Context, Plan};
 use xone_kafka_transport::{Bootstrap, Cursor, Reader, Unit};
 use xone_observability::{now_ms, Logger};
@@ -936,7 +936,7 @@ impl Api {
                         )
                     });
                 let route_settlements = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                    trident_execution::exact_in_settlements(
+                    exact_in_settlements(
                         &worker_view.pools,
                         &plan.allocation,
                         Some(funds),
@@ -1825,6 +1825,63 @@ async fn quote(
         }
     }
 }
+fn exact_in_settlements(
+    pools: &[Pool],
+    allocation: &xone_optimizer::Allocation,
+    funds: Option<xone_routing::Funds<'_>>,
+    can_continue: impl Fn() -> bool,
+) -> Result<Option<Value>> {
+    let needs_trace = |route: &xone_optimizer::AllocatedRoute| {
+        route.path.edges.len() > 1
+            || route
+                .path
+                .edges
+                .iter()
+                .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    };
+    if !allocation.routes.iter().any(needs_trace) || !can_continue() {
+        return Ok(None);
+    }
+    let mut state = pools
+        .iter()
+        .map(|pool| (pool.pool_id.clone(), pool.clone()))
+        .collect();
+    let mut settlements = Vec::new();
+    for (index, route) in allocation.routes.iter().enumerate() {
+        if !can_continue() {
+            return Ok(None);
+        }
+        if needs_trace(route) {
+            let (trace, next) = xone_routing::evaluate_path_owned_with_trace(
+                state,
+                &route.path.edges,
+                &route.amount_in,
+                funds,
+            )?;
+            if trace.amounts.len() != route.path.tokens.len()
+                || trace.amount_units.len() != trace.amounts.len()
+                || trace.amounts.last() != Some(&route.amount_out)
+            {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
+            settlements.push(json!({"routeIndex": index, "tokens": route.path.tokens, "amounts": trace.amounts, "amountUnits": trace.amount_units}));
+            state = next;
+        } else {
+            let (amount_out, next) = xone_routing::evaluate_path_owned(
+                state,
+                &route.path.edges,
+                &route.amount_in,
+                funds,
+            )?;
+            if amount_out != route.amount_out {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
+            state = next;
+        }
+    }
+    Ok(Some(json!(settlements)))
+}
+
 fn shared_suffix_evidence(
     plan_hash: &str,
     candidate: xone_optimizer::shared_v2::SharedSuffixQuote,

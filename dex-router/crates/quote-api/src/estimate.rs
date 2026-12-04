@@ -265,7 +265,7 @@ fn calculate_inner(
                 limits,
             )?;
             let route_settlements = super::state_policy::optional_evidence(cancelled, evidence_cutoff, || {
-                super::trident_execution::exact_in_settlements(&view.pools, &allocation, funds, || {
+                super::exact_in_settlements(&view.pools, &allocation, funds, || {
                     super::state_policy::optional_evidence_budget_available(cancelled, evidence_cutoff)
                 })
             })?;
