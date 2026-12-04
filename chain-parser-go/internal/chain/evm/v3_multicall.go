@@ -31,8 +31,9 @@ type pinnedMulticallReader struct {
 }
 
 type multicallView struct {
-	data  string
-	words int
+	data     string
+	words    int
+	validate func([]byte) error
 }
 
 type v3MulticallReader pinnedMulticallReader
@@ -41,7 +42,7 @@ type v3MulticallReader pinnedMulticallReader
 func (r v3MulticallReader) readTicks(ctx context.Context, indices []int32, words int) ([][]byte, error) {
 	calls := make([]multicallView, len(indices))
 	for i, index := range indices {
-		calls[i] = multicallView{data: "f30dba93" + signedArg(index), words: words}
+		calls[i] = multicallView{data: "f30dba93" + signedArg(index), words: words, validate: checkV3TickLiquidity}
 	}
 	return pinnedMulticallReader(r).read(ctx, calls, "V3_TICK_MULTICALL")
 }
@@ -110,6 +111,11 @@ func decodePinnedMulticall(result string, height uint64, calls []multicallView, 
 			return nil, errors.New(reason + "_LAYOUT")
 		}
 		values[i] = raw[(entry+1)*32 : (entry+1+call.words)*32]
+		if call.validate != nil {
+			if err := call.validate(values[i]); err != nil {
+				return nil, err
+			}
+		}
 		offset += 1 + call.words
 	}
 	return values, nil

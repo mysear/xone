@@ -292,11 +292,18 @@ func v3ABIWords(result string, words int) ([]byte, error) {
 	return raw, nil
 }
 func (r v3PoolReader) call(ctx context.Context, data string, words int) ([]byte, error) {
+	return r.callValidated(ctx, data, words, nil)
+}
+
+func (r v3PoolReader) callValidated(ctx context.Context, data string, words int, validate func([]byte) error) ([]byte, error) {
 	var result string
 	var value []byte
 	_, err := rpc.CallValidated(ctx, r.client, "eth_call", r.params(data), &result, func(candidate *string) error {
 		var decodeErr error
 		value, decodeErr = v3ABIWords(*candidate, words)
+		if decodeErr == nil && validate != nil {
+			return validate(value)
+		}
 		return decodeErr
 	})
 	if err != nil {
@@ -308,7 +315,7 @@ func (r v3PoolReader) call(ctx context.Context, data string, words int) ([]byte,
 func (r v3PoolReader) readTicks(ctx context.Context, indices []int32, words int) ([][]byte, error) {
 	const selector = "0xf30dba93"
 	if len(indices) == 1 {
-		value, err := r.call(ctx, selector+signedArg(indices[0]), words)
+		value, err := r.callValidated(ctx, selector+signedArg(indices[0]), words, checkV3TickLiquidity)
 		if err != nil {
 			return nil, err
 		}
@@ -324,6 +331,9 @@ func (r v3PoolReader) readTicks(ctx context.Context, indices []int32, words int)
 		for i, result := range *results {
 			value, err := v3ABIWords(result, words)
 			if err != nil {
+				return err
+			}
+			if err = checkV3TickLiquidity(value); err != nil {
 				return err
 			}
 			decoded[i] = value
@@ -377,18 +387,42 @@ func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize ui
 	return ticks, nil
 }
 
-func decodeV3Tick(index int32, b []byte, slipstream bool) (domain.V3Tick, error) {
+func v3TickLiquidity(b []byte) (*big.Int, *big.Int, error) {
+	if len(b) < 64 {
+		return nil, nil, errors.New("V3_ABI_SIZE")
+	}
 	gross, e := wordUint(b[:32], 128)
 	if e != nil {
-		return domain.V3Tick{}, e
+		return nil, nil, e
 	}
 	net, e := wordInt(b[32:64], 128)
 	if e != nil {
-		return domain.V3Tick{}, e
+		return nil, nil, e
 	}
+	if gross.Sign() == 0 || new(big.Int).Abs(net).Cmp(gross) > 0 {
+		return nil, nil, errors.New("V3_INCOMPLETE_TICKS")
+	}
+	return gross, net, nil
+}
+
+func checkV3TickLiquidity(b []byte) error {
+	_, _, err := v3TickLiquidity(b)
+	return err
+}
+
+func decodeV3Tick(index int32, b []byte, slipstream bool) (domain.V3Tick, error) {
 	offset := 0
 	if slipstream {
 		offset = 64
+	}
+	if len(b) != 256+offset {
+		return domain.V3Tick{}, errors.New("V3_ABI_SIZE")
+	}
+	gross, net, e := v3TickLiquidity(b)
+	if e != nil {
+		return domain.V3Tick{}, e
+	}
+	if slipstream {
 		if _, e = wordInt(b[64:96], 128); e != nil {
 			return domain.V3Tick{}, e
 		}
@@ -403,7 +437,7 @@ func decodeV3Tick(index int32, b []byte, slipstream bool) (domain.V3Tick, error)
 		return domain.V3Tick{}, e
 	}
 	flag, e := wordUint(b[224+offset:256+offset], 1)
-	if e != nil || flag.Uint64() != 1 || gross.Sign() == 0 {
+	if e != nil || flag.Uint64() != 1 {
 		return domain.V3Tick{}, errors.New("V3_INCOMPLETE_TICKS")
 	}
 	return domain.V3Tick{Tick: index, LiquidityGross: domain.Amount(gross.String()), LiquidityNet: net.String()}, nil
