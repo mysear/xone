@@ -509,16 +509,16 @@ impl Solver<'_, '_, '_> {
                 }
             }
         }
-        if complete
-            && self.best.as_ref().is_none_or(|best| {
-                allocation.net_buy_amount > best.net_buy_amount
-                    || (allocation.net_buy_amount == best.net_buy_amount
-                        && allocation.gross_buy_amount > best.gross_buy_amount)
-            })
-        {
+        if complete && self.best.as_ref().is_none_or(|best| Self::improves(&allocation, best)) {
             self.best = Some(allocation.clone());
         }
         Ok(Some(allocation))
+    }
+
+    fn improves(candidate: &Allocation, best: &Allocation) -> bool {
+        candidate.net_buy_amount > best.net_buy_amount
+            || (candidate.net_buy_amount == best.net_buy_amount
+                && candidate.gross_buy_amount > best.gross_buy_amount)
     }
 
     fn off_grid_candidates(&self, splits: usize) -> Result<Vec<Vec<(usize, BigUint)>>> {
@@ -566,14 +566,14 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
-    fn seed_single_routes(&mut self, limit: usize) -> Result<()> {
+    fn single_route_order(&self, limit: usize) -> Vec<usize> {
+        let mut order = (0..self.paths.len()).collect::<Vec<_>>();
         if self.execution.refinement_until.is_none()
             && limit == self.paths.len()
             && self.limits.max_evaluations >= self.paths.len()
         {
-            return self.enumerate(&mut Vec::new(), self.limits.parts, 1, &BTreeSet::new());
+            return order;
         }
-        let mut order = (0..self.paths.len()).collect::<Vec<_>>();
         order.sort_by(|&left, &right| {
             let left = &self.paths[left];
             let right = &self.paths[right];
@@ -588,13 +588,7 @@ impl Solver<'_, '_, '_> {
                 })
                 .then_with(|| right.amount_out.cmp(&left.amount_out))
         });
-        for path in order.into_iter().take(limit) {
-            self.evaluate(&[(path, self.limits.parts)])?;
-            if self.exhausted {
-                break;
-            }
-        }
-        Ok(())
+        order
     }
 
     fn supports_independent_grid(&self) -> bool {
@@ -1080,10 +1074,19 @@ fn optimize_inner<'a>(
         splits,
         paths.iter().filter(|path| path.amount_in == *input).count(),
     );
-    let seed_limited = seed_limit < paths.len();
-    let seeded = solver.seed_single_routes(seed_limit);
-    let single_route_baseline = solver.best.clone();
-    let single_route_evaluations = solver.evaluations;
+    let mut seed_limited = seed_limit < paths.len();
+    let mut single_routes = solver.single_route_order(seed_limit).into_iter();
+    let seeded = (|| {
+        for path in single_routes.by_ref().take(seed_limit) {
+            solver.evaluate(&[(path, limits.parts)])?;
+            if solver.exhausted {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    let mut single_route_baseline = solver.best.clone();
+    let mut single_route_evaluations = solver.evaluations;
     let mut used_independent_grid = false;
     let mut independent_grid_evaluations = 0;
     let mut grid_exhaustive = false;
@@ -1193,7 +1196,25 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        grid_exhaustive = !seed_limited && !solver.exhausted;
+        let split_grid_exhaustive = !solver.exhausted;
+        for path in single_routes {
+            if solver.evaluations == limits.max_evaluations {
+                break;
+            }
+            let before = solver.evaluations;
+            let result = solver.evaluate(&[(path, limits.parts)]);
+            single_route_evaluations += solver.evaluations - before;
+            if let Some(candidate) = result? {
+                if single_route_baseline
+                    .as_ref()
+                    .is_none_or(|best| Solver::improves(&candidate, best))
+                {
+                    single_route_baseline = Some(candidate);
+                }
+            }
+        }
+        seed_limited = single_route_evaluations < paths.len();
+        grid_exhaustive = split_grid_exhaustive && !seed_limited;
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
