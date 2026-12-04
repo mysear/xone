@@ -299,6 +299,9 @@ pub fn quote_meta_underlying_exact_in(
         || meta_admin_balances.len() != 2
         || meta_rates.len() != 2
         || meta_rates[1].is_zero()
+        || base.balances.len() != 3
+        || base.admin_balances.len() != 3
+        || base.rates.len() != 3
     {
         return Err(err("CURVE_META_INVALID_STATE"));
     }
@@ -517,6 +520,9 @@ pub fn quote_base_add_liquidity_one_coin(
         new_balances[i] = sub(&new_balances[i], &admin_part)?;
     }
     let d2 = invariant(&normalize(&fee_adjusted, rates)?, amp)?;
+    if d2 <= d0 {
+        return Err(err("CURVE_INPUT_DUST"));
+    }
     let minted = div(&mul(total_supply, &sub(&d2, &d0)?)?, &d0)?;
     if minted.is_zero() {
         return Err(err("CURVE_INPUT_DUST"));
@@ -568,7 +574,11 @@ pub fn quote_base_remove_liquidity_one_coin(
     if d0.is_zero() {
         return Err(err("CURVE_BASE_EMPTY"));
     }
-    let d1 = sub(&d0, &div(&mul(burn_amount, &d0)?, total_supply)?)?;
+    let burned_invariant = div(&mul(burn_amount, &d0)?, total_supply)?;
+    if burned_invariant.is_zero() {
+        return Err(err("CURVE_INPUT_DUST"));
+    }
+    let d1 = sub(&d0, &burned_invariant)?;
     let new_y = solve_y_d(amp, index, &xp, &d1)?;
     let n = u(balances.len() as u64);
     let base_fee = div(&mul(fee, &n)?, &mul(&u(4), &u(balances.len() as u64 - 1))?)?;
@@ -591,6 +601,9 @@ pub fn quote_base_remove_liquidity_one_coin(
     }
     let dy_xp = sub(&sub(&reduced[index], &reduced_y)?, &u(1))?;
     let dy = div(&mul(&dy_xp, &u(PRECISION))?, &rates[index])?;
+    if dy.is_zero() {
+        return Err(err("CURVE_INPUT_DUST"));
+    }
     let dy0 = div(
         &mul(&sub(&xp[index], &new_y)?, &u(PRECISION))?,
         &rates[index],
