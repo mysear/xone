@@ -153,8 +153,13 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 		if err == bootstrap.ErrBaselineTooOld {
 			continue
 		}
+		if errors.Is(err, rpc.ErrResponseLimit) {
+			// Wire size can differ across providers. Keep the original proof
+			// budget when trying another endpoint.
+			continue
+		}
 		switch rpc.Classify(err) {
-		case rpc.Unavailable, rpc.Transient, rpc.RateLimited:
+		case rpc.Unavailable, rpc.Transient, rpc.RateLimited, rpc.AccessDenied, rpc.BudgetExceeded:
 		case rpc.Unsupported:
 			if accountEndpoint == nil {
 				return empty, 0, err
