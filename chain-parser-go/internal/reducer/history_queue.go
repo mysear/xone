@@ -423,7 +423,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 		}
 		d.Jobs = jobs
 		d.FactBlocks = 0
-		if e := q.restoreHistoryCoverage(d, dataset, revision); e != nil {
+		if e := q.restoreHistoryCoverage(d, dataset, revision, nil); e != nil {
 			return e
 		}
 	}
@@ -489,7 +489,7 @@ func archiveHistoryCoverage(d historyQueueDisk, prior []HistoryJob) ([]byte, err
 
 // Restore only the contiguous prefix of each requested interval, and only
 // from a manifest of the exact dataset and canonical revision.
-func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revision string) error {
+func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revision string, verifiedJob *HistoryJob) error {
 	var saved historyQueueDisk
 	err := q.readLocked([]byte("history/manifests/"+dataset+"/"+revision), &saved)
 	if errors.Is(err, pebble.ErrNotFound) {
@@ -507,7 +507,7 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 	}
 	for i := range d.Jobs {
 		job := &d.Jobs[i]
-		if job.Done || job.Token != "" {
+		if (verifiedJob != nil && job != verifiedJob) || job.Done || job.Token != "" {
 			continue
 		}
 		start := job.Next
@@ -1134,7 +1134,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	d.FactBlocks++
 	d.Bytes += addedBytes
 	if hasSuccessor && !j.Done {
-		if e = q.restoreHistoryCoverage(&d, d.DatasetID, d.Revision); e != nil {
+		if e = q.restoreHistoryCoverage(&d, d.DatasetID, d.Revision, j); e != nil {
 			return e
 		}
 	} else if j.Done {
