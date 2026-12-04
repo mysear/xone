@@ -140,6 +140,12 @@ impl OptimizationLimits {
         self.parts.min(amount.0.to_usize().unwrap_or(usize::MAX))
     }
 
+    pub fn off_grid_split_limit(self, amount: &Amount, path_count: usize) -> usize {
+        self.max_splits
+            .min(path_count)
+            .min(amount.0.to_usize().unwrap_or(usize::MAX))
+    }
+
     pub(super) fn single_route_seed_limit(
         self,
         path_count: usize,
@@ -1222,10 +1228,7 @@ fn optimize_inner<'a>(
         exhausted: false,
         scorer,
     };
-    let splits = limits
-        .max_splits
-        .min(paths.len())
-        .min(input.0.to_usize().unwrap_or(usize::MAX));
+    let splits = limits.off_grid_split_limit(input, paths.len());
     let grid_splits = splits.min(limits.parts);
     let count = proposal_count(
         paths.len(),

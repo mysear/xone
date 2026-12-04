@@ -147,6 +147,7 @@ impl QuoteBounds {
         for key in [
             "gridParts",
             "maxSplits",
+            "maxOffGridSplits",
             "maxEvaluations",
             "eachCandidateAtMostOnce",
             "gridPlanCountLowerBound",
@@ -269,6 +270,7 @@ pub(super) fn evaluate<'a>(
             "pathCount": paths.len(),
             "gridParts": parts,
             "maxSplits": limits.max_splits.min(paths.len()).min(parts),
+            "maxOffGridSplits": limits.off_grid_split_limit(amount, paths.len()),
             "maxEvaluations": limits.max_evaluations,
             "rounding": "CUMULATIVE_FLOOR_ATOMIC_UNITS",
             "eachCandidateAtMostOnce": true,

@@ -11,7 +11,7 @@ use crate::{
     MAX_SPLITS, REFINEMENT_CUTOFF,
 };
 use num_bigint::BigUint;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -973,10 +973,7 @@ fn optimize_inner<'a>(
     }
     let parts = limits.distinct_parts(output);
     let limits = OptimizationLimits {
-        max_splits: limits
-            .max_splits
-            .min(paths.len())
-            .min(output.0.to_usize().unwrap_or(usize::MAX)),
+        max_splits: limits.off_grid_split_limit(output, paths.len()),
         parts,
         ..limits
     };
