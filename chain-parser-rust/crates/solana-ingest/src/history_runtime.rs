@@ -3780,27 +3780,44 @@ impl HistoryRuntime {
                     .get(&current)
                     .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
                 let opening = source.verify_restore_anchor(current, expected).await?;
+                let mut heights = anchors
+                    .iter()
+                    .filter_map(|(&slot, anchor)| anchor.height.map(|height| (slot, height)))
+                    .collect::<BTreeMap<_, _>>();
+                if let (_, (_, Some(height))) = opening {
+                    heights.insert(current, height);
+                }
+                let source = &source;
                 let mut checks = anchors
                     .iter()
                     .rev()
                     .filter(|(&slot, _)| slot != current)
-                    .map(|(&slot, expected)| source.verify_restore_anchor(slot, expected));
+                    .map(|(&slot, expected)| async move {
+                        let (_, (_, height)) = source.verify_restore_anchor(slot, expected).await?;
+                        Ok::<_, xone_domain::Error>((slot, height))
+                    });
                 let mut reads = stream::FuturesUnordered::new();
                 reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
                 let mut unavailable: Option<xone_domain::Error> = None;
                 while let Some(result) = reads.next().await {
-                    if let Err(error) = result {
-                        // A conflicting reply must reject the import even if a
-                        // sibling request has already reported unavailability.
-                        if !source_read_unavailable(&error)
-                            && !matches!(error.0.as_str(), RPC_RESPONSE_LIMIT | "HISTORY_RESPONSE_BUDGET")
-                        {
-                            return Err(error);
+                    match result {
+                        Ok((slot, Some(height))) => {
+                            heights.insert(slot, height);
                         }
-                        if unavailable.as_ref().is_none_or(|prior| {
-                            source_retry_priority(&error) > source_retry_priority(prior)
-                        }) {
-                            unavailable = Some(error);
+                        Ok((_, None)) => {}
+                        Err(error) => {
+                            // A conflicting reply must reject the import even if a
+                            // sibling request has already reported unavailability.
+                            if !source_read_unavailable(&error)
+                                && !matches!(error.0.as_str(), RPC_RESPONSE_LIMIT | "HISTORY_RESPONSE_BUDGET")
+                            {
+                                return Err(error);
+                            }
+                            if unavailable.as_ref().is_none_or(|prior| {
+                                source_retry_priority(&error) > source_retry_priority(prior)
+                            }) {
+                                unavailable = Some(error);
+                            }
                         }
                     }
                     // Drain already dispatched checks for conflicts. Once
@@ -3814,6 +3831,24 @@ impl HistoryRuntime {
                 }
                 if let Some(error) = unavailable {
                     return Err(error);
+                }
+                // Across gaps the exact produced count can be unknown, but
+                // each newer produced block advances height by at least one
+                // and by no more than the elapsed slots.
+                let mut prior = None;
+                for (slot, height) in heights {
+                    if let Some((older_slot, older_height)) = prior {
+                        let distance = height.checked_sub(older_height);
+                        let max_distance = if anchors[&slot].parent == Some(older_slot) {
+                            1
+                        } else {
+                            slot - older_slot
+                        };
+                        if !distance.is_some_and(|count| (1..=max_distance).contains(&count)) {
+                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                        }
+                    }
+                    prior = Some((slot, height));
                 }
                 // Recheck the source after collecting historical observations.
                 // A changing response cannot certify a complete restore batch.
