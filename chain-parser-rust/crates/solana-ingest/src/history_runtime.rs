@@ -656,10 +656,20 @@ fn rpc_result(mut v: Value) -> Result<Value> {
         return Err(err("HISTORY_RPC_UNKNOWN"));
     }
     if !v["error"].is_null() {
-        let reason = if v.get("result").is_none() && v["error"]["code"].as_i64().is_some() {
-            "HISTORY_RPC_UNAVAILABLE"
+        let code = if v.get("result").is_none() {
+            v["error"]["code"].as_i64()
         } else {
-            "HISTORY_RPC_UNKNOWN"
+            None
+        };
+        let reason = match code {
+            Some(-32001) => "HISTORY_RPC_PRUNED",
+            // Neither skip response proves the canonical parent/child link.
+            Some(-32007 | -32009) => "HISTORY_RPC_SLOT_MISSING",
+            Some(-32014) => "HISTORY_RPC_BLOCK_STATUS_PENDING",
+            Some(-32015) => "HISTORY_RPC_UNSUPPORTED_TRANSACTION_VERSION",
+            Some(-32600 | -32601 | -32602) => "HISTORY_RPC_REQUEST_REJECTED",
+            Some(_) => "HISTORY_RPC_UNAVAILABLE",
+            None => "HISTORY_RPC_UNKNOWN",
         };
         return Err(err(reason));
     }
@@ -692,6 +702,9 @@ fn source_read_unavailable(error: &xone_domain::Error) -> bool {
             | "HISTORY_HTTP_RETRY_AFTER"
             | "HISTORY_HTTP_STATUS"
             | "HISTORY_RPC_UNAVAILABLE"
+            | "HISTORY_RPC_PRUNED"
+            | "HISTORY_RPC_SLOT_MISSING"
+            | "HISTORY_RPC_BLOCK_STATUS_PENDING"
     )
 }
 
@@ -707,11 +720,22 @@ fn source_budget_or_availability_error(error: &xone_domain::Error) -> bool {
     can_shorten_transaction_read(error) || error.0 == "HISTORY_SOURCE_DEADLINE"
 }
 
+fn can_probe_retention(error: &xone_domain::Error) -> bool {
+    matches!(
+        error.0.as_str(),
+        "HISTORY_RPC_UNAVAILABLE"
+            | "HISTORY_RPC_PRUNED"
+            | "HISTORY_RPC_SLOT_MISSING"
+            | "HISTORY_COVERAGE_UNKNOWN"
+    )
+}
+
 fn source_retry_priority(error: &xone_domain::Error) -> u8 {
     match error.0.as_str() {
-        "HISTORY_RESPONSE_BUDGET" | RPC_RESPONSE_LIMIT => 4,
+        "HISTORY_RESPONSE_BUDGET" | RPC_RESPONSE_LIMIT => 5,
         // These observations can trigger a retention-floor probe.
-        "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN" => 3,
+        "HISTORY_RPC_PRUNED" => 4,
+        _ if can_probe_retention(error) => 3,
         "HISTORY_SOURCE_DEADLINE" => 2,
         "HISTORY_HTTP_RETRY_AFTER" => 0,
         _ => 1,
@@ -3363,10 +3387,7 @@ impl HistoryRuntime {
         {
             Ok(page) => Ok(HistoryRead::Page(Box::new(page))),
             Err(cause)
-                if matches!(
-                    cause.0.as_str(),
-                    "HISTORY_RPC_UNAVAILABLE" | "HISTORY_COVERAGE_UNKNOWN"
-                ) && tokio::time::Instant::now() < deadline =>
+                if can_probe_retention(&cause) && tokio::time::Instant::now() < deadline =>
             {
                 self.try_sources(
                     key,
