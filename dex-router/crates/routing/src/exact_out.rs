@@ -9,7 +9,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V35";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V36";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1162,11 +1162,14 @@ fn search_candidates_inner(
                         from != sell
                             || refinement.is_none_or(|(_, max_input)| &path.amount_in <= max_input)
                     });
-                    let mut small = interior_targets.first();
+                    let mut small = interior_targets.iter();
                     let mut balanced = balanced_targets.iter().copied();
                     let mut resizable_probe = None;
                     while let Some(target) = if full_is_usable {
-                        small.take()
+                        // The smallest shard may be below a protocol's
+                        // minimum. Keep the full quote and try larger shards
+                        // until a useful rate is observed or the budget ends.
+                        small.next()
                     } else {
                         balanced.next()
                     } {
