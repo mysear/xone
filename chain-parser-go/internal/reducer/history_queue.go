@@ -1469,18 +1469,34 @@ func (q *HistoryQueue) rawReceiptLocked(group string) (HistoryRawReceipt, error)
 	p.CommitID = ""
 	expected, e := domain.Hash(p)
 	p.CommitID = id
-	if e != nil || p.Version != 1 || p.Group != group || id != expected || p.DatasetID != p.Claim.DatasetID || p.Revision != p.Claim.Revision || p.Block.Number != p.Claim.Height {
+	if e != nil || p.Version != 1 || p.Group != group || id != expected ||
+		!validHistoryID(p.DatasetID) || !validHistoryID(p.Revision) ||
+		p.DatasetID != p.Claim.DatasetID || p.Revision != p.Claim.Revision ||
+		p.Block.Number != p.Claim.Height || p.Block.ChainKey != q.options.Chain {
 		return p, errors.New("HISTORY_RAW_PROOF_CORRUPT")
 	}
+	var header struct {
+		Blocks []struct {
+			Block domain.BlockRef `json:"block"`
+		} `json:"blocks"`
+	}
 	for _, v := range []struct {
-		key    []byte
-		digest string
-	}{{historyFactKey(p.DatasetID, p.Revision, p.Block.Number), p.FactsDigest}, {historyCandidateKey(p.DatasetID, p.Revision, p.Block.Number), p.CatalogDigest}} {
+		key      []byte
+		digest   string
+		hasBlock bool
+	}{
+		{historyFactKey(p.DatasetID, p.Revision, p.Block.Number), p.FactsDigest, true},
+		{historyCandidateKey(p.DatasetID, p.Revision, p.Block.Number), p.CatalogDigest, false},
+	} {
 		raw, c, e := q.store.db.Get(v.key)
 		if e != nil {
 			return p, e
 		}
 		same := historyDigest(raw) == v.digest
+		if same && v.hasBlock {
+			same = json.Unmarshal(raw, &header) == nil && len(header.Blocks) == 1 &&
+				header.Blocks[0].Block == p.Block
+		}
 		c.Close()
 		if !same {
 			return p, errors.New("HISTORY_RAW_PROOF_CONTENT")
