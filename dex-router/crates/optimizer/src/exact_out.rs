@@ -661,7 +661,12 @@ impl Solver<'_, '_, '_> {
         // candidate. Keep most evaluations for the rest of the grid.
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let parts = self.limits.parts;
-        let pairs = shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice()));
+        let pairs = shared_pool_pairs(
+            self.pools,
+            self.paths.iter().map(|path| path.edges.as_slice()),
+            evaluation_end - self.evaluations,
+            || self.check(),
+        )?;
         for [(first, width), (second, _)] in balanced_shared_pair_plans(&pairs, parts) {
             if self.evaluations >= evaluation_end {
                 break;

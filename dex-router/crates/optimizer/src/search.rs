@@ -28,24 +28,32 @@ pub(super) fn compare_exact_in_gross(left: &Allocation, right: &Allocation) -> s
 pub(super) fn shared_pool_pairs<'a>(
     pools: &'a [Pool],
     paths: impl Iterator<Item = &'a [Edge]>,
-) -> Vec<(usize, usize)> {
+    max_pairs: usize,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<(usize, usize)>> {
+    if max_pairs == 0 {
+        return Ok(Vec::new());
+    }
     let by_id = pools
         .iter()
         .map(|pool| (pool.pool_id.as_str(), pool))
         .collect::<BTreeMap<_, _>>();
-    let paths = paths
-        .take(16)
-        .map(|edges| xone_routing::route_state_access(edges, |id| by_id.get(id).copied()))
-        .collect::<Vec<_>>();
+    let mut access = Vec::new();
     let mut pairs = Vec::new();
-    for (left, edges) in paths.iter().enumerate() {
-        for (right, other) in paths.iter().enumerate().skip(left + 1) {
-            if xone_routing::route_state_conflicts(edges, other) {
+    for (right, edges) in paths.enumerate() {
+        check()?;
+        let resources = xone_routing::route_state_access(edges, |id| by_id.get(id).copied());
+        for (left, other) in access.iter().enumerate() {
+            if xone_routing::route_state_conflicts(other, &resources) {
                 pairs.push((left, right));
+                if pairs.len() == max_pairs {
+                    return Ok(pairs);
+                }
             }
         }
+        access.push(resources);
     }
-    pairs
+    Ok(pairs)
 }
 
 pub(super) fn balanced_shared_pair_plans(
@@ -945,7 +953,12 @@ impl Solver<'_, '_, '_> {
     /// the budget. All seed amounts are grid points, with shared state replayed.
     fn seed_shared_pair_orders(&mut self, completed: &mut BTreeSet<Vec<(usize, usize)>>) -> Result<()> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
-        let pairs = shared_pool_pairs(self.pools, self.paths.iter().map(|path| path.edges.as_slice()));
+        let pairs = shared_pool_pairs(
+            self.pools,
+            self.paths.iter().map(|path| path.edges.as_slice()),
+            evaluation_end - self.evaluations,
+            || self.check_time(),
+        )?;
         for plan in balanced_shared_pair_plans(&pairs, self.limits.parts) {
             if self.evaluations >= evaluation_end {
                 break;
