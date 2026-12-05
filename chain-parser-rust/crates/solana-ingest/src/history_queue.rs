@@ -4,7 +4,7 @@ use rocksdb::{WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 use xone_domain::{err, hash, Gap, Result, Snapshot};
@@ -1571,6 +1571,7 @@ impl HistoryQueue {
         let mut restored_ranges = Vec::new();
         let mut added_bytes = 0u64;
         let mut replaced_bytes = 0u64;
+        let mut seen_ranges = BTreeSet::new();
         let limits = &self.registration.limits;
 
         for page in pages {
@@ -1582,6 +1583,7 @@ impl HistoryQueue {
                 || manifest.canonical_revision != revision
                 || manifest.from > manifest.to
                 || manifest.to >= target.head.slot
+                || !seen_ranges.insert((manifest.from, manifest.to))
             {
                 return Err(err("HISTORY_ARCHIVE_IDENTITY"));
             }
@@ -1673,16 +1675,6 @@ impl HistoryQueue {
             }
             if !already_archived {
                 added_bytes += bytes.len() as u64;
-            }
-            if state
-                .bytes
-                .checked_sub(replaced_bytes)
-                .and_then(|bytes| bytes.checked_add(added_bytes))
-                .is_none_or(|bytes| bytes > limits.max_history_bytes)
-            {
-                return Err(err("HISTORY_FACT_BUDGET"));
-            }
-            if !already_archived {
                 batch.put(key, bytes);
                 merge_covered(&mut state.covered, manifest.from, manifest.to);
                 restored_ranges.push((manifest.from, manifest.to));
@@ -1766,6 +1758,8 @@ impl HistoryQueue {
             }
         }
         if !batch.is_empty() {
+            // The write is atomic. Reclaimed receipt bytes can fund another
+            // page in the same batch regardless of its position in the scan.
             let retained_bytes = state
                 .bytes
                 .checked_sub(replaced_bytes)
