@@ -996,12 +996,6 @@ fn optimize_inner<'a>(
     if paths.is_empty() {
         return Err(err("NO_ROUTE"));
     }
-    let parts = limits.distinct_parts(output);
-    let limits = OptimizationLimits {
-        max_splits: limits.off_grid_split_limit(output, paths.len()),
-        parts,
-        ..limits
-    };
     execution.check_deadline()?;
     let mut unique = BTreeSet::new();
     if paths
@@ -1014,13 +1008,19 @@ fn optimize_inner<'a>(
         pools,
         paths.iter().map(|path| (path.edges.as_slice(), path.tokens.as_slice())),
     )?;
+    let requires_first_route =
+        first_route_requirements(pools, paths.iter().map(|path| path.edges.as_slice()));
+    let first_only = requires_first_route.iter().filter(|&&required| required).count();
+    let splits = settlement_split_limit(limits, output, paths.len(), first_only);
+    let limits = OptimizationLimits {
+        max_splits: splits,
+        parts: limits.distinct_parts(output),
+        ..limits
+    };
     let mut solver = Solver {
         pools,
         paths,
-        requires_first_route: first_route_requirements(
-            pools,
-            paths.iter().map(|path| path.edges.as_slice()),
-        ),
+        requires_first_route,
         output,
         boundaries: (0..=limits.parts)
             .map(|part| &output.0 * part / limits.parts)
@@ -1038,8 +1038,6 @@ fn optimize_inner<'a>(
         repricing_limit_hit: false,
         scorer,
     };
-    let first_only = solver.requires_first_route.iter().filter(|&&required| required).count();
-    let splits = settlement_split_limit(limits, output, paths.len(), first_only);
     let grid_splits = splits.min(limits.parts);
     let is_fundable_full_probe = |path: &ExactOutPathQuote| {
         path.output_target() == output && &path.amount_in <= max_input
