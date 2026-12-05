@@ -569,6 +569,22 @@ impl State {
                 .is_some_and(|limit| limits.max_history_bytes <= limit)
     }
 
+    fn update_archive_bytes(&mut self, retained: u64, limits: &HistoryLimits) {
+        // Only net byte reclamation can reopen a blocked byte quota.
+        if retained < self.bytes {
+            self.blocked_bytes_at = None;
+        }
+        self.bytes = retained;
+        if !self.quota_blocked(limits) {
+            if self.last_error == "HISTORY_FACT_BUDGET" {
+                self.last_error.clear();
+            }
+            if self.source_status == "QUOTA_PAUSED" {
+                self.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
+            }
+        }
+    }
+
     fn next_claim_id(&self, now: u64) -> Option<String> {
         self.jobs
             .values()
@@ -1750,12 +1766,13 @@ impl HistoryQueue {
             }
         }
         if !batch.is_empty() {
-            state.bytes = state
+            let retained_bytes = state
                 .bytes
                 .checked_sub(replaced_bytes)
                 .and_then(|bytes| bytes.checked_add(added_bytes))
                 .filter(|bytes| *bytes <= limits.max_history_bytes)
                 .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
+            state.update_archive_bytes(retained_bytes, limits);
             batch.put(KEY, encode(&state, limits)?);
             if expired() {
                 return Err(err("HISTORY_RESTORE_DEADLINE"));
@@ -1951,20 +1968,7 @@ impl HistoryQueue {
             .filter(|n| *n <= self.registration.limits.max_history_bytes)
             .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
         state.archived_records += 1;
-        // A receipt and its retained boundary evidence can use as much
-        // space as the raw page. Only a net byte reclaim reopens byte quota.
-        if retained_bytes < state.bytes {
-            state.blocked_bytes_at = None;
-        }
-        state.bytes = retained_bytes;
-        if !state.quota_blocked(&self.registration.limits) {
-            if state.last_error == "HISTORY_FACT_BUDGET" {
-                state.last_error.clear();
-            }
-            if state.source_status == "QUOTA_PAUSED" {
-                state.source_status = "PUBLIC_FINALIZED_TRANSACTIONS_ONLY".into();
-            }
-        }
+        state.update_archive_bytes(retained_bytes, &self.registration.limits);
         batch.delete(key);
         batch.put(receipt_key, bytes);
         batch.put(KEY, encode(&state, &self.registration.limits)?);
