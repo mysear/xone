@@ -29,6 +29,7 @@ pub(super) fn shared_pool_pairs<'a>(
     pools: &'a [Pool],
     paths: impl Iterator<Item = &'a [Edge]>,
     max_pairs: usize,
+    can_pair: impl Fn(usize, usize) -> bool,
     check: impl Fn() -> Result<()>,
 ) -> Result<Vec<(usize, usize)>> {
     if max_pairs == 0 {
@@ -44,7 +45,7 @@ pub(super) fn shared_pool_pairs<'a>(
         check()?;
         let resources = xone_routing::route_state_access(edges, |id| by_id.get(id).copied());
         for (left, other) in access.iter().enumerate() {
-            if xone_routing::route_state_conflicts(other, &resources) {
+            if can_pair(left, right) && xone_routing::route_state_conflicts(other, &resources) {
                 pairs.push((left, right));
                 if pairs.len() == max_pairs {
                     return Ok(pairs);
@@ -957,6 +958,7 @@ impl Solver<'_, '_, '_> {
             self.pools,
             self.paths.iter().map(|path| path.edges.as_slice()),
             evaluation_end - self.evaluations,
+            |_, _| true,
             || self.check_time(),
         )?;
         for plan in balanced_shared_pair_plans(&pairs, self.limits.parts) {

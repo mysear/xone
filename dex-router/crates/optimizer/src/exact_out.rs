@@ -665,6 +665,7 @@ impl Solver<'_, '_, '_> {
             self.pools,
             self.paths.iter().map(|path| path.edges.as_slice()),
             evaluation_end - self.evaluations,
+            |left, right| !(self.requires_first_route[left] && self.requires_first_route[right]),
             || self.check(),
         )?;
         for [(first, width), (second, _)] in balanced_shared_pair_plans(&pairs, parts) {
