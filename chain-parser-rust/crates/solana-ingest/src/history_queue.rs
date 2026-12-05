@@ -380,6 +380,13 @@ pub struct HistoryArchiveReceipt {
     pub manifest_url: String,
     pub manifest_sha256: String,
 }
+
+impl HistoryArchiveReceipt {
+    fn same_content(&self, other: &Self) -> bool {
+        self.manifest == other.manifest && self.manifest_sha256 == other.manifest_sha256
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryArchivePin {
@@ -1575,8 +1582,7 @@ impl HistoryQueue {
             {
                 let previous: HistoryArchiveReceipt = serde_json::from_slice(&row)
                     .map_err(|_| err("HISTORY_CORRUPT"))?;
-                if previous.manifest != page.receipt.manifest
-                    || previous.manifest_sha256 != page.receipt.manifest_sha256
+                if !previous.same_content(&page.receipt)
                     || !state
                         .covered
                         .iter()
@@ -1893,7 +1899,9 @@ impl HistoryQueue {
                 .get_pinned(receipt_key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?;
             if let Some(archived) = archived {
-                if local.is_none() && archived.as_ref() == bytes.as_slice() {
+                let existing: HistoryArchiveReceipt = serde_json::from_slice(&archived)
+                    .map_err(|_| err("HISTORY_CORRUPT"))?;
+                if local.is_none() && existing.same_content(receipt) {
                     return Ok(false);
                 }
                 return Err(err("HISTORY_CORRUPT"));
