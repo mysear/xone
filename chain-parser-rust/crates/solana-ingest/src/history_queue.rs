@@ -1547,6 +1547,7 @@ impl HistoryQueue {
         let mut restored = 0;
         let mut restored_ranges = Vec::new();
         let mut added_bytes = 0u64;
+        let mut replaced_bytes = 0u64;
         let limits = &self.registration.limits;
 
         for page in pages {
@@ -1572,13 +1573,23 @@ impl HistoryQueue {
                 .get_pinned(key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?
             {
-                if row.as_ref() != bytes
+                let previous: HistoryArchiveReceipt = serde_json::from_slice(&row)
+                    .map_err(|_| err("HISTORY_CORRUPT"))?;
+                if previous.manifest != page.receipt.manifest
+                    || previous.manifest_sha256 != page.receipt.manifest_sha256
                     || !state
                         .covered
                         .iter()
                         .any(|r| r.from <= manifest.from && r.to >= manifest.to)
                 {
                     return Err(err("HISTORY_ARCHIVE_CONFLICT"));
+                }
+                // The pinned contents may be restored from a new archive
+                // endpoint. Refresh the location without counting a new page.
+                if row.as_ref() != bytes.as_slice() {
+                    replaced_bytes += row.len() as u64;
+                    added_bytes += bytes.len() as u64;
+                    batch.put(&key, &bytes);
                 }
                 true
             } else {
@@ -1643,7 +1654,8 @@ impl HistoryQueue {
             }
             if state
                 .bytes
-                .checked_add(added_bytes)
+                .checked_sub(replaced_bytes)
+                .and_then(|bytes| bytes.checked_add(added_bytes))
                 .is_none_or(|bytes| bytes > limits.max_history_bytes)
             {
                 return Err(err("HISTORY_FACT_BUDGET"));
@@ -1734,7 +1746,8 @@ impl HistoryQueue {
         if !batch.is_empty() {
             state.bytes = state
                 .bytes
-                .checked_add(added_bytes)
+                .checked_sub(replaced_bytes)
+                .and_then(|bytes| bytes.checked_add(added_bytes))
                 .filter(|bytes| *bytes <= limits.max_history_bytes)
                 .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
             batch.put(KEY, encode(&state, limits)?);
