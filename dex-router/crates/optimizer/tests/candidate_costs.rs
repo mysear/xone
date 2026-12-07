@@ -156,6 +156,141 @@ fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
 }
 
 #[test]
+fn limited_fee_search_compares_disjoint_split_topologies_before_refining_amounts() {
+    let pools = [
+        bound_pool(1, 1000, 2200),
+        bound_pool(2, 1000, 2050),
+        bound_pool(3, 1000, 2000),
+        bound_pool(4, 1000, 1980),
+    ];
+    let input = amount(400);
+    let output = amount(500);
+    let input_cap = amount(1000);
+    let exact_in = paths_for_pair(&pools, SELL, BUY, 400, 1);
+    let exact_out = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        SELL,
+        BUY,
+        &output,
+        Budget {
+            split_parts: 1,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 32,
+        },
+        xone_routing::SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap()
+    .candidates;
+    let refinement = || RefinementExecution {
+        execution: execution(),
+        refine_until: Instant::now() + Duration::from_secs(10),
+    };
+    let limits = limits(4, 2, 128);
+    let expensive = pools[..2]
+        .iter()
+        .map(|pool| pool.pool_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let cheap = pools[2..]
+        .iter()
+        .map(|pool| pool.pool_id.clone())
+        .collect::<BTreeSet<_>>();
+    let assess = |seen: &mut Vec<BTreeSet<String>>, ids: BTreeSet<String>| {
+        if seen.len() == 6 {
+            return Ok(CandidateCost::BudgetExhausted);
+        }
+        let fee = if ids.iter().any(|id| expensive.contains(id.as_str())) {
+            1000
+        } else {
+            1
+        };
+        seen.push(ids);
+        Ok(CandidateCost::Priced(amount(fee)))
+    };
+    let mut in_order = Vec::new();
+    let priced_in = xone_optimizer::optimize_with_budgeted_candidate_checks(
+        &pools,
+        &exact_in,
+        &input,
+        limits,
+        refinement(),
+        CandidateChecks {
+            max_plans: Some(6),
+            evaluate: &mut |plan| {
+                assess(
+                    &mut in_order,
+                    plan.routes
+                        .iter()
+                        .map(|r| r.path.edges[0].pool_id.clone())
+                        .collect(),
+                )
+            },
+        },
+    )
+    .unwrap();
+    let mut out_order = Vec::new();
+    let priced_out = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+        &pools,
+        &exact_out,
+        &output,
+        &input_cap,
+        limits,
+        refinement(),
+        CandidateChecks {
+            max_plans: Some(6),
+            evaluate: &mut |plan| {
+                assess(
+                    &mut out_order,
+                    plan.routes
+                        .iter()
+                        .map(|r| r.edges[0].pool_id.clone())
+                        .collect(),
+                )
+            },
+        },
+    )
+    .unwrap();
+    for (order, ranking) in [
+        (&in_order, &priced_in.ranking),
+        (&out_order, &priced_out.ranking),
+    ] {
+        assert_eq!(order.len(), 6);
+        assert!(order[..3].iter().all(|ids| ids.len() == 1));
+        assert_eq!(order[3].len(), 2);
+        assert_eq!(order[4], cheap);
+        assert!(order[3].is_disjoint(&order[4]));
+        assert!(ranking.cost_adjustment_applied);
+        assert_eq!(ranking.fee_topology_probes, 6);
+        assert_eq!(ranking.fee_topology_candidates, 2);
+    }
+    assert_eq!(
+        priced_in
+            .optimization
+            .allocation
+            .routes
+            .iter()
+            .map(|r| r.path.edges[0].pool_id.clone())
+            .collect::<BTreeSet<_>>(),
+        cheap
+    );
+    assert_eq!(
+        priced_out
+            .optimization
+            .allocation
+            .routes
+            .iter()
+            .map(|r| r.edges[0].pool_id.clone())
+            .collect::<BTreeSet<_>>(),
+        cheap
+    );
+}
+
+#[test]
 fn exact_in_tries_other_route_orders_before_unbalanced_splits() {
     let pools = [
         bound_pool(1, 1_000, 3_000),

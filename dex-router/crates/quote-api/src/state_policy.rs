@@ -107,6 +107,12 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "evmCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, false),
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
+    limits["feeTopologySeed"] = json!({
+        "policy": "BALANCED_PROBES_THEN_GROSS_AND_UNTRIED_ROUTES",
+        "maxProbes": xone_optimizer::cost_scoring::MAX_FEE_TOPOLOGY_PROBES,
+        "probeTimeDivisor": xone_optimizer::cost_scoring::FEE_TOPOLOGY_PROBE_TIME_DIVISOR,
+        "attemptPolicy": "AT_MOST_HALF_REMAINING_ORDINARY_ATTEMPTS_ROUNDED_UP",
+    });
     limits["sharedV2DagIntegerSearch"] = json!({
         "maxOrderAtoms": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_ATOMS,
         "maxReplays": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_REPLAYS,
@@ -116,7 +122,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/138",
+        "version": "quote-search-policy/139",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

@@ -474,6 +474,102 @@ pub(super) fn grid_widths(plan: &mut [(usize, usize)]) {
     }
 }
 
+/// Probe one balanced amount per set of paths before repeating a topology.
+/// Walking the path order at each stride includes plans without the first
+/// route while preserving the ordinary search for additional execution orders.
+pub(super) fn balanced_fee_plans(
+    eligible: &[bool],
+    parts: usize,
+    max_splits: usize,
+    limit: usize,
+    mut order: impl FnMut(&mut [usize]) -> bool,
+    mut can_probe: impl FnMut() -> Result<bool>,
+) -> Result<Vec<Vec<(usize, usize)>>> {
+    let paths = eligible
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &eligible)| eligible.then_some(index))
+        .collect::<Vec<_>>();
+    let mut plans = Vec::new();
+    let mut topologies = BTreeSet::new();
+    for stride in 1..paths.len() {
+        for start in 0..paths.len() {
+            if !can_probe()? {
+                return Ok(plans);
+            }
+            let mut walk = Vec::new();
+            for offset in 0..max_splits {
+                let path = paths[(start + offset * stride) % paths.len()];
+                if walk.contains(&path) {
+                    break;
+                }
+                walk.push(path);
+                let legs = walk.len();
+                if legs < 2 {
+                    continue;
+                }
+                let mut ordered = walk.clone();
+                if !order(&mut ordered) {
+                    break;
+                }
+                let mut topology = walk.clone();
+                topology.sort_unstable();
+                if topologies.insert(topology) {
+                    plans.push(
+                        ordered
+                            .into_iter()
+                            .enumerate()
+                            .map(|(step, path)| (path, (step + 1) * parts / legs))
+                            .collect(),
+                    );
+                    if plans.len() == limit {
+                        return Ok(plans);
+                    }
+                }
+            }
+        }
+    }
+    Ok(plans)
+}
+
+pub(super) fn fee_probe_deadline(refine_until: Option<Instant>) -> Option<Instant> {
+    let now = Instant::now();
+    refine_until.map(|until| {
+        now + until.saturating_duration_since(now)
+            / crate::cost_scoring::FEE_TOPOLOGY_PROBE_TIME_DIVISOR
+    })
+}
+
+pub(super) fn select_fee_topologies<A: Candidate>(
+    mut seeds: Vec<(Vec<(usize, usize)>, A)>,
+    limit: usize,
+) -> Vec<(Vec<(usize, usize)>, A)> {
+    seeds.sort_by(|(_, a), (_, b)| b.compare_raw(a));
+    let mut selected = Vec::new();
+    let mut covered = BTreeSet::new();
+    while !seeds.is_empty() && selected.len() < limit {
+        let index = if selected.is_empty() {
+            0
+        } else {
+            seeds
+                .iter()
+                .enumerate()
+                .max_by_key(|(index, (plan, _))| {
+                    let new_routes = plan
+                        .iter()
+                        .filter(|(path, _)| !covered.contains(path))
+                        .count();
+                    (new_routes, std::cmp::Reverse(*index))
+                })
+                .map_or(0, |(index, _)| index)
+        };
+        let seed = seeds.remove(index);
+        covered.extend(seed.0.iter().map(|(path, _)| *path));
+        selected.push(seed);
+    }
+    selected
+}
+
 #[derive(Default)]
 pub(super) struct GridReplays(HashSet<u128>);
 
@@ -1017,6 +1113,66 @@ struct Solver<'a, 's, 'e> {
 }
 
 impl Solver<'_, '_, '_> {
+    fn seed_fee_topologies(
+        &mut self,
+        count: usize,
+        grid_splits: usize,
+        completed: &mut GridReplays,
+    ) -> Result<usize> {
+        if grid_splits < 2 {
+            return Ok(0);
+        }
+        let Some((probe_limit, fee_limit)) = self.scorer.as_ref().and_then(|scorer| {
+            scorer.fee_topology_limits(count, self.evaluations, self.limits.max_evaluations)
+        }) else {
+            return Ok(0);
+        };
+        let deadline = fee_probe_deadline(self.execution.refinement_until);
+        let plans = balanced_fee_plans(
+            &self.can_split,
+            self.limits.parts,
+            grid_splits,
+            probe_limit,
+            |_| true,
+            || {
+                self.check_time()?;
+                Ok(deadline.is_none_or(|until| Instant::now() < until))
+            },
+        )?;
+        let mut seeds = Vec::new();
+        let before = self.evaluations;
+        for mut plan in plans {
+            self.check_time()?;
+            if deadline.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+            grid_widths(&mut plan);
+            if !completed.contains(&plan) {
+                let evaluation = self.evaluations;
+                let replay = self.replay_grid_plan(&plan);
+                if let Some(scorer) = &mut self.scorer {
+                    scorer.fee_topology_probes += self.evaluations - evaluation;
+                }
+                if let Some((allocation, true)) = replay? {
+                    seeds.push((plan, allocation));
+                }
+            }
+        }
+        let probes = self.evaluations - before;
+        let mut offered = 0;
+        for (plan, allocation) in select_fee_topologies(seeds, fee_limit) {
+            self.check_time()?;
+            if let Some(scorer) = &mut self.scorer {
+                scorer.fee_topology_candidates += 1;
+            }
+            self.offer_candidate(&allocation)?;
+            completed.insert(&plan);
+            offered += 1;
+        }
+        // Unpriced probes remain available for the normal grid search.
+        Ok(probes - offered)
+    }
+
     fn has_proposal(&self) -> bool {
         self.best.is_some() || self.shared_splits.iter().next().is_some()
     }
@@ -2028,6 +2184,7 @@ fn optimize_inner<'a>(
                 return Ok(());
             }
         }
+        let fee_seed_overhead = solver.seed_fee_topologies(count, grid_splits, &mut completed)?;
         if solver.execution.refinement_until.is_some() {
             let off_grid_limit = if seed_limited || count > limits.max_evaluations {
                 // Preserve evaluations for grid candidates when exhaustive
@@ -2036,7 +2193,8 @@ fn optimize_inner<'a>(
                 solver.evaluations + (limits.max_evaluations - solver.evaluations) / 2
             } else {
                 // Leave room for every unvisited grid plan when the grid fits.
-                let grid_evaluations = solver.evaluations - solver.off_grid_evaluations;
+                let grid_evaluations =
+                    solver.evaluations - solver.off_grid_evaluations - fee_seed_overhead;
                 limits.max_evaluations - count.saturating_sub(grid_evaluations)
             };
             let mut proposals = solver.off_grid_candidates(splits)?;

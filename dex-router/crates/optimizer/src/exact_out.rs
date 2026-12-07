@@ -7,12 +7,13 @@ use crate::{
     },
     reserve_curve_bound::Quantity,
     search::{
-        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, early_split_neighbors,
-        expand_split_route_neighbors, independent_grid_evaluation_end, independent_grid_scope, integer_split_neighbors,
-        merge_split_route_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
-        shared_split_order_neighbors, split_refinement_evaluation_end, split_route_replacements,
-        split_topology, GridReplays, EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR,
-        GRID_ADMISSION_EVALUATION_DIVISOR,
+        balanced_fee_plans, balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds,
+        early_split_neighbors, expand_split_route_neighbors, fee_probe_deadline,
+        independent_grid_evaluation_end, independent_grid_scope, integer_split_neighbors,
+        merge_split_route_neighbors, off_grid_proposals, on_grid, proposal_count,
+        select_fee_topologies, shared_pool_pairs, shared_split_order_neighbors,
+        split_refinement_evaluation_end, split_route_replacements, split_topology, GridReplays,
+        EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR, GRID_ADMISSION_EVALUATION_DIVISOR,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -392,10 +393,14 @@ impl Solver<'_, '_, '_> {
     }
 
     fn order_split(&self, plan: &mut [(usize, BigUint)]) -> bool {
+        self.order_with_first_route(plan, |(path, _)| *path)
+    }
+
+    fn order_with_first_route<T>(&self, plan: &mut [T], path: impl Fn(&T) -> usize) -> bool {
         let mut required = plan
             .iter()
             .enumerate()
-            .filter(|(_, (path, _))| self.requires_first_route[*path]);
+            .filter(|(_, route)| self.requires_first_route[path(route)]);
         if let Some((position, _)) = required.next() {
             if required.next().is_some() {
                 return false;
@@ -409,6 +414,44 @@ impl Solver<'_, '_, '_> {
         proposals: &[ExactOutProposal],
         target: &Amount,
     ) -> Result<Option<ExactOutAllocation>> {
+        let complete = target == self.output;
+        match self.replay_candidate(proposals, target)? {
+            Some(AllocationEvaluation::Affordable(candidate)) if !complete => Ok(Some(candidate)),
+            Some(AllocationEvaluation::Affordable(candidate)) => {
+                self.offer_affordable(candidate)?;
+                Ok(None)
+            }
+            Some(AllocationEvaluation::OverBudget(candidate)) if complete => {
+                self.over_budget = true;
+                if proposals.len() > 1 && self.execution.refinement_until.is_some() {
+                    self.keep_over_budget_split(proposals, candidate)?;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn offer_affordable(&mut self, candidate: ExactOutAllocation) -> Result<()> {
+        if self.candidate_admitted(&candidate)? {
+            if candidate.routes.len() == 1
+                && self
+                    .single_route_baseline
+                    .as_ref()
+                    .is_none_or(|old| Self::improves(&candidate, old))
+            {
+                self.single_route_baseline = Some(candidate.clone());
+            }
+            self.keep_best(candidate);
+        }
+        Ok(())
+    }
+
+    fn replay_candidate(
+        &mut self,
+        proposals: &[ExactOutProposal],
+        target: &Amount,
+    ) -> Result<Option<AllocationEvaluation>> {
         self.check()?;
         if unsupported_funded_split(proposals, self.funds) {
             return Ok(None);
@@ -418,36 +461,9 @@ impl Solver<'_, '_, '_> {
             return Ok(None);
         }
         self.evaluations += 1;
-        let complete = target == self.output;
         match evaluate_allocation_candidate(self.pools, proposals, target, self.max_input, self.funds)
         {
-            Ok(AllocationEvaluation::Affordable(candidate)) => {
-                if !complete {
-                    return Ok(Some(candidate));
-                }
-                if !self.candidate_admitted(&candidate)? {
-                    return Ok(None);
-                }
-                if proposals.len() == 1
-                    && self
-                        .single_route_baseline
-                        .as_ref()
-                        .is_none_or(|old| Self::improves(&candidate, old))
-                {
-                    self.single_route_baseline = Some(candidate.clone());
-                }
-                self.keep_best(candidate);
-                Ok(None)
-            }
-            Ok(AllocationEvaluation::OverBudget(candidate)) => {
-                if complete {
-                    self.over_budget = true;
-                    if proposals.len() > 1 && self.execution.refinement_until.is_some() {
-                        self.keep_over_budget_split(proposals, candidate)?;
-                    }
-                }
-                Ok(None)
-            }
+            Ok(candidate) => Ok(Some(candidate)),
             Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
                 Err(error)
             }
@@ -511,6 +527,16 @@ impl Solver<'_, '_, '_> {
         if plan.iter().skip(1).any(|&(path, _)| self.requires_first_route[path]) {
             return Ok(None);
         }
+        let Some((proposals, target)) = self.grid_proposals(plan)? else {
+            return Ok(None);
+        };
+        self.evaluate(&proposals, &target)
+    }
+
+    fn grid_proposals(
+        &self,
+        plan: &[(usize, usize)],
+    ) -> Result<Option<(Vec<ExactOutProposal>, Amount)>> {
         let mut start = 0;
         let mut proposals = Vec::with_capacity(plan.len());
         for &(path, end) in plan {
@@ -525,7 +551,68 @@ impl Solver<'_, '_, '_> {
             start = end;
         }
         let target = Amount::checked(self.boundaries[start].clone())?;
-        self.evaluate(&proposals, &target)
+        Ok(Some((proposals, target)))
+    }
+
+    fn seed_fee_topologies(
+        &mut self,
+        count: usize,
+        grid_splits: usize,
+        completed: &mut GridReplays,
+    ) -> Result<usize> {
+        if grid_splits < 2 {
+            return Ok(0);
+        }
+        let Some((probe_limit, fee_limit)) = self.scorer.as_ref().and_then(|scorer| {
+            scorer.fee_topology_limits(count, self.evaluations, self.limits.max_evaluations)
+        }) else {
+            return Ok(0);
+        };
+        let deadline = fee_probe_deadline(self.execution.refinement_until);
+        let plans = balanced_fee_plans(
+            &self.can_split,
+            self.limits.parts,
+            grid_splits,
+            probe_limit,
+            |paths| self.order_with_first_route(paths, |path| *path),
+            || {
+                self.check()?;
+                Ok(deadline.is_none_or(|until| Instant::now() < until))
+            },
+        )?;
+        let before = self.evaluations;
+        let mut seeds = Vec::new();
+        for plan in plans {
+            self.check()?;
+            if deadline.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+            if !completed.contains(&plan) {
+                let Some((proposals, target)) = self.grid_proposals(&plan)? else {
+                    continue;
+                };
+                let evaluation = self.evaluations;
+                let replay = self.replay_candidate(&proposals, &target);
+                if let Some(scorer) = &mut self.scorer {
+                    scorer.fee_topology_probes += self.evaluations - evaluation;
+                }
+                if let Some(AllocationEvaluation::Affordable(allocation)) = replay? {
+                    seeds.push((plan, allocation));
+                }
+            }
+        }
+        let probes = self.evaluations - before;
+        let mut offered = 0;
+        for (plan, allocation) in select_fee_topologies(seeds, fee_limit) {
+            self.check()?;
+            if let Some(scorer) = &mut self.scorer {
+                scorer.fee_topology_candidates += 1;
+            }
+            self.offer_affordable(allocation)?;
+            completed.insert(&plan);
+            offered += 1;
+        }
+        Ok(probes - offered)
     }
 
     fn attained_bound(&self) -> Result<Option<Bound>> {
@@ -1569,6 +1656,7 @@ fn optimize_inner<'a>(
                 return Ok(());
             }
         }
+        let fee_seed_overhead = solver.seed_fee_topologies(count, grid_splits, &mut completed)?;
         if solver.execution.refinement_until.is_some() {
             let off_grid_limit = if seed_limited || count > limits.max_evaluations {
                 // Preserve evaluations for grid candidates when exhaustive
@@ -1577,7 +1665,8 @@ fn optimize_inner<'a>(
                 solver.evaluations + (limits.max_evaluations - solver.evaluations) / 2
             } else {
                 // Leave room for every unvisited grid plan when the grid fits.
-                let grid_evaluations = solver.evaluations - solver.off_grid_evaluations;
+                let grid_evaluations =
+                    solver.evaluations - solver.off_grid_evaluations - fee_seed_overhead;
                 limits.max_evaluations - count.saturating_sub(grid_evaluations)
             };
             let mut proposals = solver.off_grid_candidates()?;

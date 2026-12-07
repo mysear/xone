@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 从同一台本地 Agave v4.3.0 签发的 Yellowstone 流与 RPC 核对 slots 1–3、slot 36 的账户写入、slots 60–70 的连续回放和重启后的 slot 164。Raydium CPMM、Raydium CLMM 和 Orca 通过正常 Router 初始、回放和重启各 12 份免地址双向 ExactIn、ExactOut 及跨 DEX 两跳报价。停机期间 12 项要求返回 HTTP 503 和 `CHAIN_NOT_READY`。库与连续流测试共 104 项通过，另有一项独立节点三协议联验通过。前序剖析复跑曾在 Router 报价处超时，通过轮的回放日志记录了一次 Ping 背压后自动重连。临时源码、编译文件、账本、测试报告与日志均已清理，本轮未创建 Docker 资源。主网 Yellowstone 和原生历史 Bank 联验仍待完成。 [联验入口](chain-parser-rust/crates/solana-ingest/tests/support/live_validator.rs)
 
 
+## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
+
+- ExactIn 和 ExactOut 在普通费用仿真名额少于完整网格时，先在原数学预算内复算一组均衡拆单。先比较毛额最有希望的方案，再优先评估包含尚未比较路线的组合，最多用掉剩余普通仿真名额的一半（向上取整）。其余名额留给网格与金额细化；未做费用评估的试算仍可在普通网格中比较。报价质量分开记录数学试算和费用候选数，策略更新为 `/139`。新增毛额领先、费用后被不相交拆单反超的双向回归，功能测试待统一执行。 [费用评分](dex-router/crates/optimizer/src/cost_scoring.rs) · [候选复算](dex-router/crates/optimizer/src/search.rs)
+
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
 - 普通 EVM 并行 staging 在队首区块进入有序提交前，再读取固定高度的头并核对完整区块身份。主源与已验证分支冲突时在原 RPC 策略内使用匹配的备用源；复核失败的块进入现有死信记录，已提交前缀继续保留。提交仍受当前 owner 租约和目录屏障约束。新增同高分支切换及无匹配来源的回归，功能测试待统一执行。 [提交屏障](chain-parser-go/internal/service/staging.go)

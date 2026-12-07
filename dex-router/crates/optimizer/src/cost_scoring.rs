@@ -11,6 +11,8 @@ use xone_domain::{Amount, Result};
 
 pub(crate) const COST_BUDGET_EXHAUSTED: &str = "CANDIDATE_COST_BUDGET_EXHAUSTED";
 pub const MAX_SPLIT_REFINEMENT_STARTS: usize = 4;
+pub const MAX_FEE_TOPOLOGY_PROBES: usize = 32;
+pub const FEE_TOPOLOGY_PROBE_TIME_DIVISOR: u32 = 4;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CostRanking {
@@ -24,6 +26,10 @@ pub struct CostRanking {
     pub unverified_candidates: usize,
     pub execution_rejected_candidates: usize,
     pub interrupted_candidates: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fee_topology_probes: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fee_topology_candidates: usize,
     pub cost_adjustment_applied: bool,
     /// Signed, full-width comparison value; negative output is never clamped.
     pub signed_objective_token_units: Option<String>,
@@ -234,6 +240,8 @@ pub(crate) struct Scorer<'a, A> {
     unverified: usize,
     rejected: usize,
     interrupted: usize,
+    pub(crate) fee_topology_probes: usize,
+    pub(crate) fee_topology_candidates: usize,
 }
 impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn new(checks: CandidateChecks<'a, A>) -> Self {
@@ -254,6 +262,8 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             unverified: 0,
             rejected: 0,
             interrupted: 0,
+            fee_topology_probes: 0,
+            fee_topology_candidates: 0,
         }
     }
     pub(crate) fn execution_rejected(&self) -> bool {
@@ -274,6 +284,33 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             }
             _ => initial_limit,
         }
+    }
+    pub(crate) fn fee_topology_limits(
+        &self,
+        count: usize,
+        evaluated: usize,
+        limit: usize,
+    ) -> Option<(usize, usize)> {
+        let Evaluation::Cost(CandidateChecks {
+            max_plans: Some(max_plans),
+            ..
+        }) = &self.evaluation
+        else {
+            return None;
+        };
+        let remaining = max_plans.saturating_sub(self.evaluated + self.interrupted);
+        if *max_plans >= count || remaining < 2 {
+            return None;
+        }
+        let math_room = if count <= limit {
+            (limit - count).min(limit - evaluated)
+        } else {
+            (limit - evaluated) / 4
+        };
+        let probes = math_room
+            .min(remaining.saturating_mul(4))
+            .min(MAX_FEE_TOPOLOGY_PROBES);
+        (probes >= 2).then_some((probes, remaining.div_ceil(2)))
     }
     pub(crate) fn had_interruption(&self) -> bool {
         self.interrupted > 0
@@ -396,6 +433,8 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             unverified_candidates: self.unverified,
             execution_rejected_candidates: self.rejected,
             interrupted_candidates: self.interrupted,
+            fee_topology_probes: self.fee_topology_probes,
+            fee_topology_candidates: self.fee_topology_candidates,
             cost_adjustment_applied: applied,
             signed_objective_token_units: None,
             selected_cost_token_units: None,
