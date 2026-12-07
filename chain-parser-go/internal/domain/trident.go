@@ -56,11 +56,14 @@ func validateTridentDependencies(pools []Pool) error {
 		mint  string
 	}
 	type tokenObservation struct {
-		implementation        TridentContractIdentity
-		code                  string
 		base, elastic, liquid Amount
 	}
+	type tokenIdentity struct {
+		implementation TridentContractIdentity
+		code           string
+	}
 	vaults := map[vaultKey]vaultIdentity{}
+	tokenIdentities := map[[3]string]tokenIdentity{}
 	tokens := map[tokenKey]tokenObservation{}
 	remaining := map[tokenKey]*big.Int{}
 	for _, pool := range pools {
@@ -77,10 +80,16 @@ func validateTridentDependencies(pools []Pool) error {
 		for i, mint := range [2]string{pool.Token0, pool.Token1} {
 			token := state.Tokens[i]
 			key := tokenKey{vault, mint}
-			observation := tokenObservation{code: token.TokenCodeSHA256, base: token.Base, elastic: token.Elastic, liquid: token.LiquidBalance}
+			identity := tokenIdentity{code: token.TokenCodeSHA256}
 			if token.Implementation != nil {
-				observation.implementation = *token.Implementation
+				identity.implementation = *token.Implementation
 			}
+			identityKey := [3]string{pool.ChainKey, state.BlockHash, mint}
+			if old, ok := tokenIdentities[identityKey]; ok && old != identity {
+				return errors.New("TRIDENT_BENTO_TOKEN_DEPENDENCY")
+			}
+			tokenIdentities[identityKey] = identity
+			observation := tokenObservation{base: token.Base, elastic: token.Elastic, liquid: token.LiquidBalance}
 			if old, ok := tokens[key]; ok && old != observation {
 				return errors.New("TRIDENT_BENTO_TOKEN_DEPENDENCY")
 			}

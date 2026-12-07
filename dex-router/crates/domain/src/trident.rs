@@ -98,6 +98,7 @@ pub struct TridentState {
 
 pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
     let mut vaults = BTreeMap::new();
+    let mut token_identities = BTreeMap::new();
     let mut tokens = BTreeMap::new();
     let mut remaining = BTreeMap::new();
     for pool in pools {
@@ -117,9 +118,14 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
             return Err(err("TRIDENT_BENTO_DEPENDENCY"));
         }
         for (mint, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
+            let identity = (&token.token_code_sha256, &token.implementation);
+            if token_identities
+                .insert((&pool.chain_key, &state.block_hash, mint), identity)
+                .is_some_and(|old| old != identity)
+            {
+                return Err(err("TRIDENT_BENTO_TOKEN_DEPENDENCY"));
+            }
             let observation = (
-                &token.token_code_sha256,
-                &token.implementation,
                 &token.base,
                 &token.elastic,
                 &token.liquid_balance,
