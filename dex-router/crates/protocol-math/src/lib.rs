@@ -159,6 +159,9 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result
         if pool.token_behavior != "standard" {
             return Err(err("TOKEN_BEHAVIOR_UNSUPPORTED"));
         }
+        if profile.family == "aero" {
+            return aerodrome::quote_pool_exact_in(pool, input, zero_for_one);
+        }
         let s = pool
             .stable
             .as_ref()
@@ -166,22 +169,6 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result
         let balances = [&pool.reserve0.0, &pool.reserve1.0];
         let rates = [&s.rate0.0, &s.rate1.0];
         let (out, next) = match profile.family {
-            "aero" => {
-                let quote = if pool.protocol.starts_with("velodrome-v2-") {
-                    aerodrome::quote_exact_in_velodrome
-                } else {
-                    aerodrome::quote_exact_in
-                };
-                let q = quote(
-                    balances,
-                    rates,
-                    pool.fee_numerator,
-                    &input.0,
-                    zero_for_one,
-                    aerodrome::is_stable_profile(&pool.protocol),
-                )?;
-                (q.amount_out, q.next_balances)
-            }
             "curve" => {
                 let q = curve_plain::quote_exact_in(
                     balances,

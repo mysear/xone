@@ -32,6 +32,7 @@ message StableState {
  string factory = 4; bytes factory_code_sha256 = 5; string vault = 6; bytes vault_code_sha256 = 7;
  bytes pool_id = 8; Amount rate0 = 9; Amount rate1 = 10; Amount amplification = 11;
  uint64 admin_fee = 12; uint32 max_iterations = 13; reserved 14 to 19;
+ Amount raw_balance0 = 20; Amount raw_balance1 = 21;
 }
 message ConcentratedState {
  Amount sqrt_price_x96 = 1; sint32 tick = 2; Amount liquidity = 3;

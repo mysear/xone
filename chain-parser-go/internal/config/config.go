@@ -397,6 +397,7 @@ type Chain struct {
 	PancakeV3StateProof    bool                  `json:"pancake_v3_state_proof,omitempty"`
 	PancakeBscLmStateProof bool                  `json:"pancake_bsc_lm_state_proof,omitempty"`
 	OPStackV2StateProof    bool                  `json:"op_stack_v2_state_proof,omitempty"`
+	OPStackV2RawBalances   bool                  `json:"op_stack_v2_raw_balances,omitempty"`
 	LFJV21StateProof       bool                  `json:"lfj_v21_state_proof,omitempty"`
 	OPStackSwapJournal     bool                  `json:"op_stack_swap_journal,omitempty"`
 	SlipstreamJournal      bool                  `json:"slipstream_journal,omitempty"`
@@ -842,6 +843,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.OPStackV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validOPStackV2StateProof()) {
 			return errors.New("CONFIG_OP_STACK_V2_STATE_PROOF")
+		}
+		if ch.OPStackV2RawBalances && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !domain.NativeOPStackSwapChain(ch.Key)) {
+			return errors.New("CONFIG_OP_STACK_V2_RAW_BALANCES")
 		}
 		if ch.LFJV21StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validLFJV21StateProof()) {
 			return errors.New("CONFIG_LFJ_V21_STATE_PROOF")

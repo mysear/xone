@@ -1211,6 +1211,11 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
         }
         "aerodrome-v2-volatile" | "velodrome-v2-volatile" if !exact_out => {
             pool.validate().ok()?;
+            if pool.stable.as_ref()?.raw_balances()
+                .is_some_and(|[raw0, raw1]| raw0 != &pool.reserve0 || raw1 != &pool.reserve1)
+            {
+                return None;
+            }
             // The fee is floored in input units, so small swaps can
             // keep all their input. Use the undiscounted spot rate.
             (1, 1, Scope::WithVolatilePools)

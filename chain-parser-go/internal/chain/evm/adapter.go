@@ -621,6 +621,9 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 		} else {
 			pool, e = stateReader.readV2(ctx, p, anchor)
 		}
+		if e == nil && a.Chain.OPStackV2RawBalances && profile.Family == "aero" {
+			e = stateReader.readOPStackV2RawBalances(ctx, anchor, &pool)
+		}
 		if e != nil {
 			if b.nativeSession != nil {
 				e = b.nativeSession.stateReadError(e)

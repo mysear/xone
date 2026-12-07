@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 func (a *Adapter) readOPStackV2State(ctx context.Context, block RawBlock, p config.PoolConfig, profile domain.ProtocolProfile) (_ domain.Pool, err error) {
@@ -81,6 +83,34 @@ func (a *Adapter) readOPStackV2State(ctx context.Context, block RawBlock, p conf
 		AdapterVersion: profile.AdapterVersion, TokenBehavior: "standard", Stable: state,
 	}
 	return pool, pool.Validate()
+}
+
+// The Pair reads token balances as the caller of balanceOf. Pin the two RPC
+// observations to the same block as the Pair's reserves and fee settings.
+func (a *Adapter) readOPStackV2RawBalances(ctx context.Context, anchor map[string]any, pool *domain.Pool) error {
+	if pool.Stable == nil || domain.ValidateEVMAddress(pool.PoolID) != nil {
+		return errors.New("OP_STACK_V2_RAW_BALANCE_POOL")
+	}
+	data := "0x70a08231" + strings.Repeat("0", 24) + pool.PoolID[2:]
+	var balances [2]domain.Amount
+	for i, token := range [...]string{pool.Token0, pool.Token1} {
+		var result string
+		_, err := rpc.CallValidated(ctx, a.Client, "eth_call", []any{
+			map[string]string{"from": pool.PoolID, "to": token, "data": data}, anchor,
+		}, &result, func(response *string) error {
+			raw, err := v2CompleteDecode(*response, 32)
+			if err != nil {
+				return errors.New("OP_STACK_V2_RAW_BALANCE_ABI")
+			}
+			balances[i], err = domain.AmountFromBytes(raw)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	pool.Stable.RawBalance0, pool.Stable.RawBalance1 = balances[0], balances[1]
+	return pool.Validate()
 }
 
 func evmSlotWord(i uint64) (key common.Hash) {

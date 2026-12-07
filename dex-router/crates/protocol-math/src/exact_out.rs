@@ -118,47 +118,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
         if pool.token_behavior != "standard" {
             return Err(err("TOKEN_BEHAVIOR_UNSUPPORTED"));
         }
-        let (reserve_in, reserve_out) = if zero {
-            (&pool.reserve0.0, &pool.reserve1.0)
-        } else {
-            (&pool.reserve1.0, &pool.reserve0.0)
-        };
-        let (gross, next_in, next_out) = if crate::aerodrome::is_stable_profile(&pool.protocol) {
-            let state = pool
-                .stable
-                .as_ref()
-                .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
-            let decimals = if zero {
-                [&state.rate0.0, &state.rate1.0]
-            } else {
-                [&state.rate1.0, &state.rate0.0]
-            };
-            crate::aerodrome::quote_stable_exact_out(
-                [reserve_in, reserve_out],
-                decimals,
-                pool.fee_numerator,
-                &output.0,
-            )?
-        } else {
-            crate::aerodrome::quote_volatile_exact_out(
-                reserve_in,
-                reserve_out,
-                pool.fee_numerator,
-                &output.0,
-            )?
-        };
-        let (next_in, next_out) = (Amount::checked(next_in)?, Amount::checked(next_out)?);
-        let mut next_pool = pool.clone();
-        (next_pool.reserve0, next_pool.reserve1) = if zero {
-            (next_in, next_out)
-        } else {
-            (next_out, next_in)
-        };
-        return Ok(ExactOutSwap {
-            amount_in: Amount::checked(gross)?,
-            amount_out: output.clone(),
-            next_pool,
-        });
+        return crate::aerodrome::quote_pool_exact_out(pool, output, zero);
     }
     if pool.protocol == xone_domain::infinity_bin::PROFILE {
         let q = crate::infinity_bin_online::quote_exact_out(pool, output, zero)?;

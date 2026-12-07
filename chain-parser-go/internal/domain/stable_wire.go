@@ -25,7 +25,26 @@ func StableToProto(s *StableState) (*pb.StableState, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &pb.StableState{CodeSha256: raw(s.CodeSHA256), Implementation: s.Implementation, ImplementationCodeSha256: raw(s.ImplementationCodeSHA256), Factory: s.Factory, FactoryCodeSha256: raw(s.FactoryCodeSHA256), Vault: s.Vault, VaultCodeSha256: raw(s.VaultCodeSHA256), PoolId: raw(s.PoolID), Rate0: r0, Rate1: r1, Amplification: amp, AdminFee: s.AdminFee, MaxIterations: s.MaxIterations}, nil
+	var b0, b1 *pb.Amount
+	if s.RawBalance0 != "" || s.RawBalance1 != "" {
+		if s.RawBalance0 == "" || s.RawBalance1 == "" {
+			return nil, errors.New("STABLE_RAW_BALANCE_SCOPE")
+		}
+		b0, e = amount(s.RawBalance0)
+		if e != nil {
+			return nil, e
+		}
+		b1, e = amount(s.RawBalance1)
+		if e != nil {
+			return nil, e
+		}
+	}
+	return &pb.StableState{
+		CodeSha256: raw(s.CodeSHA256), Implementation: s.Implementation, ImplementationCodeSha256: raw(s.ImplementationCodeSHA256),
+		Factory: s.Factory, FactoryCodeSha256: raw(s.FactoryCodeSHA256), Vault: s.Vault, VaultCodeSha256: raw(s.VaultCodeSHA256),
+		PoolId: raw(s.PoolID), Rate0: r0, Rate1: r1, Amplification: amp, AdminFee: s.AdminFee, MaxIterations: s.MaxIterations,
+		RawBalance0: b0, RawBalance1: b1,
+	}, nil
 }
 func StableFromProto(s *pb.StableState) (*StableState, error) {
 	if s == nil {
@@ -78,5 +97,24 @@ func StableFromProto(s *pb.StableState) (*StableState, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &StableState{CodeSHA256: code, Implementation: s.Implementation, ImplementationCodeSHA256: impl, Factory: s.Factory, FactoryCodeSHA256: factory, Vault: s.Vault, VaultCodeSHA256: vault, PoolID: id, Rate0: r0, Rate1: r1, Amplification: amp, AdminFee: s.AdminFee, MaxIterations: s.MaxIterations}, nil
+	var b0, b1 Amount
+	if s.RawBalance0 != nil || s.RawBalance1 != nil {
+		if s.RawBalance0 == nil || s.RawBalance1 == nil {
+			return nil, errors.New("STABLE_RAW_BALANCE_SCOPE")
+		}
+		b0, e = amount(s.RawBalance0)
+		if e != nil {
+			return nil, e
+		}
+		b1, e = amount(s.RawBalance1)
+		if e != nil {
+			return nil, e
+		}
+	}
+	return &StableState{
+		CodeSHA256: code, Implementation: s.Implementation, ImplementationCodeSHA256: impl,
+		Factory: s.Factory, FactoryCodeSHA256: factory, Vault: s.Vault, VaultCodeSHA256: vault,
+		PoolID: id, Rate0: r0, Rate1: r1, Amplification: amp, AdminFee: s.AdminFee, MaxIterations: s.MaxIterations,
+		RawBalance0: b0, RawBalance1: b1,
+	}, nil
 }

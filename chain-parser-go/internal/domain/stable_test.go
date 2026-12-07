@@ -74,6 +74,37 @@ func TestStableParametersSurviveSharedWire(t *testing.T) {
 	}
 }
 
+func TestStableRawBalancesPreservePresenceAndRequireAPair(t *testing.T) {
+	state := StableState{
+		CodeSHA256: strings.Repeat("a", 64), Factory: "0x" + strings.Repeat("4", 40),
+		FactoryCodeSHA256: strings.Repeat("b", 64), Rate0: "1000000", Rate1: "1000000000000000000",
+		Amplification: "0", MaxIterations: 255,
+	}
+	old, err := StableToProto(&state)
+	if err != nil || old.RawBalance0 != nil || old.RawBalance1 != nil {
+		t.Fatalf("legacy model must omit balance fields: %v", err)
+	}
+	state.RawBalance0, state.RawBalance1 = "0", "1234567890"
+	if err := state.Validate("aero"); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := StableToProto(&state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := StableFromProto(wire)
+	if err != nil || *decoded != state {
+		t.Fatalf("raw balances, including the explicit zero, changed in transit: %v", err)
+	}
+	if err := state.Validate("curve"); err == nil || err.Error() != "STABLE_RAW_BALANCE_SCOPE" {
+		t.Fatalf("Curve cannot interpret these balance fields: %v", err)
+	}
+	wire.RawBalance1 = nil
+	if _, err := StableFromProto(wire); err == nil || err.Error() != "STABLE_RAW_BALANCE_SCOPE" {
+		t.Fatalf("incomplete raw balance pair: %v", err)
+	}
+}
+
 func TestStableDomainRejectsContractImpossibleFeeRanges(t *testing.T) {
 	for _, item := range []struct {
 		protocol string

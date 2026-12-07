@@ -23,6 +23,8 @@ type StableState struct {
 	Amplification            Amount `json:"amplification"`
 	AdminFee                 uint64 `json:"admin_fee"`
 	MaxIterations            uint32 `json:"max_iterations"`
+	RawBalance0              Amount `json:"raw_balance0,omitempty"`
+	RawBalance1              Amount `json:"raw_balance1,omitempty"`
 }
 
 func validDigest(s string) bool {
@@ -57,6 +59,16 @@ func (s StableState) Validate(family string) error {
 	amp, e := ParseAmount(string(s.Amplification))
 	if e != nil {
 		return e
+	}
+	if s.RawBalance0 != "" || s.RawBalance1 != "" {
+		if family != "aero" || s.RawBalance0 == "" || s.RawBalance1 == "" {
+			return errors.New("STABLE_RAW_BALANCE_SCOPE")
+		}
+		for _, balance := range [...]Amount{s.RawBalance0, s.RawBalance1} {
+			if _, err := ParseAmount(string(balance)); err != nil {
+				return err
+			}
+		}
 	}
 	switch family {
 	case "aero":

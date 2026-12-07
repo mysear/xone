@@ -1309,6 +1309,7 @@ fn capacity_limited(error: &xone_domain::Error) -> bool {
             | "INFINITY_BIN_OUTPUT_WIDTH"
             | "INFINITY_BIN_RESERVE_OVERFLOW"
             | xone_protocol_math::curve_crypto::EXACT_IN_CAPACITY_LIMIT
+            | xone_protocol_math::aerodrome::ACTUAL_OUTPUT_CAPACITY_LIMIT
             | SINGLETON_EXECUTION_AMOUNT_RANGE
     )
 }

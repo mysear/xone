@@ -1,12 +1,15 @@
+use crate::{exact_out::ExactOutSwap, Swap};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
-use xone_domain::{err, Result};
+use xone_domain::{err, Amount, Pool, Result};
 
 pub const VOLATILE_PROFILE: &str = "aerodrome-v2-volatile";
 pub const STABLE_PROFILE: &str = "aerodrome-v2-stable";
 pub const VELODROME_VOLATILE_PROFILE: &str = "velodrome-v2-volatile";
 pub const VELODROME_STABLE_PROFILE: &str = "velodrome-v2-stable";
+pub const ACTUAL_OUTPUT_CAPACITY_LIMIT: &str = "AERO_ACTUAL_OUTPUT_CAPACITY_LIMIT";
 const UINT256_OVERFLOW: &str = "AERO_UINT256_OVERFLOW";
+const WAD: u64 = 1_000_000_000_000_000_000;
 
 pub fn is_stable_profile(protocol: &str) -> bool {
     matches!(protocol, STABLE_PROFILE | VELODROME_STABLE_PROFILE)
@@ -112,7 +115,7 @@ pub fn quote_exact_in(
     zero: bool,
     stable: bool,
 ) -> Result<AeroQuote> {
-    quote_model(balances, decimals, fee, input, zero, stable, false)
+    quote_model(balances, decimals, fee, input, zero, stable, false, None)
 }
 
 pub(crate) fn quote_volatile_exact_out(
@@ -208,8 +211,9 @@ pub fn quote_exact_in_velodrome(
     zero: bool,
     stable: bool,
 ) -> Result<AeroQuote> {
-    quote_model(balances, decimals, fee, input, zero, stable, true)
+    quote_model(balances, decimals, fee, input, zero, stable, true, None)
 }
+#[allow(clippy::too_many_arguments)]
 fn quote_model(
     balances: [&BigUint; 2],
     decimals: [&BigUint; 2],
@@ -218,6 +222,7 @@ fn quote_model(
     zero: bool,
     stable: bool,
     velodrome: bool,
+    raw_balances: Option<[&BigUint; 2]>,
 ) -> Result<AeroQuote> {
     if fee > 300
         || input.is_zero()
@@ -249,9 +254,30 @@ fn quote_model(
     if amount_out.is_zero() || amount_out >= *balances[j] {
         return Err(err("INSUFFICIENT_OUTPUT"));
     }
-    let mut next_balances = [balances[0].clone(), balances[1].clone()];
-    next_balances[i] = add(balances[i], &effective)?;
-    next_balances[j] = sub(balances[j], &amount_out)?;
+    let next_balances = if let Some(raw) = raw_balances {
+        let fee = BigUint::from(fee);
+        if amount_out > *raw[j] {
+            return Err(err(ACTUAL_OUTPUT_CAPACITY_LIMIT));
+        }
+        let after_input = add(raw[i], input)?;
+        let after_output = sub(raw[j], &amount_out)?;
+        let (next_in, input_inferred) = settle_side(&after_input, balances[i], &fee)?;
+        let (next_out, output_side_input_inferred) =
+            settle_side(&after_output, &sub(balances[j], &amount_out)?, &fee)?;
+        if !input_inferred && !output_side_input_inferred {
+            return Err(err("AERO_INSUFFICIENT_INPUT"));
+        }
+        if zero {
+            [next_in, next_out]
+        } else {
+            [next_out, next_in]
+        }
+    } else {
+        let mut next = [balances[0].clone(), balances[1].clone()];
+        next[i] = add(balances[i], &effective)?;
+        next[j] = sub(balances[j], &amount_out)?;
+        next
+    };
     // Pool.swap checks the post-transfer invariant, not only its public quote.
     let before = if stable {
         k_raw(balances[0], balances[1], decimals)?
@@ -272,9 +298,221 @@ fn quote_model(
     })
 }
 
+fn settle_side(
+    balance: &BigUint,
+    reserve_after_output: &BigUint,
+    fee: &BigUint,
+) -> Result<(BigUint, bool)> {
+    if balance <= reserve_after_output {
+        return Ok((balance.clone(), false));
+    }
+    let inferred = balance - reserve_after_output;
+    let fee_amount = settlement_fee(&inferred, fee)?;
+    Ok((sub(balance, &fee_amount)?, true))
+}
+
+fn settlement_fee(inferred: &BigUint, fee: &BigUint) -> Result<BigUint> {
+    let fee_amount = mul(inferred, fee)? / 10_000u64;
+    // _update0/1 multiply the transferred fee by 1e18 for the LP index.
+    mul(&fee_amount, &BigUint::from(WAD))?;
+    Ok(fee_amount)
+}
+
+/// The Pair takes a specified output; it does not use the Router's getAmountOut.
+/// Work in input/output order so the fixed output-side fee is settled once.
+fn quote_actual_exact_out(
+    reserves: [&BigUint; 2],
+    raw: [&BigUint; 2],
+    decimals: [&BigUint; 2],
+    fee: u64,
+    output: &BigUint,
+    stable: bool,
+) -> Result<(BigUint, BigUint, BigUint)> {
+    let [reserve_in, reserve_out] = reserves;
+    let [raw_in, raw_out] = raw;
+    if fee > 300 || reserve_in.is_zero() || output.is_zero() {
+        return Err(err("AERO_INPUT_PARAMETERS"));
+    }
+    if output >= reserve_out || output >= raw_out {
+        return Err(err(ACTUAL_OUTPUT_CAPACITY_LIMIT));
+    }
+    let invariant = |a: &BigUint, b: &BigUint| {
+        if stable {
+            k_raw(a, b, decimals)
+        } else {
+            mul(a, b)
+        }
+    };
+    let before = invariant(reserve_in, reserve_out)?;
+    if before.is_zero() {
+        return Err(err("INSUFFICIENT_OUTPUT"));
+    }
+
+    let fee = BigUint::from(fee);
+    let (next_out, output_side_input_inferred) =
+        settle_side(&(raw_out - output), &(reserve_out - output), &fee)?;
+    if next_out.is_zero() {
+        return Err(err(ACTUAL_OUTPUT_CAPACITY_LIMIT));
+    }
+    let uint256_max = (BigUint::one() << 256usize) - 1u8;
+    let mut limit = &uint256_max - raw_in;
+    if !fee.is_zero() {
+        // inferred_input = max(actual_input_balance - old_input_reserve, 0).
+        // Cap the trial at the balance addition, fee product and LP index
+        // numerator bounds. The floored fee must be at most MAX / 1e18.
+        let fee_product_limit = (&uint256_max / WAD + 1u8) * 10_000u64 - 1u8;
+        let fee_limit = fee_product_limit.min(uint256_max) / &fee + reserve_in;
+        if fee_limit < *raw_in {
+            return Err(err(UINT256_OVERFLOW));
+        }
+        limit = limit.min(fee_limit - raw_in);
+    }
+    if limit.is_zero() {
+        return Err(err("INSUFFICIENT_OUTPUT"));
+    }
+
+    let next_input = |gross: &BigUint| settle_side(&add(raw_in, gross)?, reserve_in, &fee);
+    let reaches_target = |gross: &BigUint| -> Result<bool> {
+        crate::work_budget::check_math_deadline()?;
+        let (next_in, input_inferred) = next_input(gross)?;
+        if !input_inferred && !output_side_input_inferred {
+            return Ok(false);
+        }
+        match invariant(&next_in, &next_out) {
+            Ok(after) => Ok(after >= before),
+            // Overflow in the monotone invariant can bound the search from
+            // above. The selected input still has to pass the checked invariant.
+            Err(error) if error.0 == UINT256_OVERFLOW => Ok(true),
+            Err(error) => Err(error),
+        }
+    };
+    // Require a positive nominal user payment even when donations alone could
+    // satisfy the Pair invariant. Quote and route amounts never fund a zero leg.
+    let mut low = BigUint::zero();
+    let mut high = BigUint::one();
+    while !reaches_target(&high)? {
+        if high == limit {
+            return Err(err(ACTUAL_OUTPUT_CAPACITY_LIMIT));
+        }
+        low = high;
+        high = (&low << 1usize).min(limit.clone());
+    }
+    while &high - &low > BigUint::one() {
+        let mid = (&low + &high) >> 1usize;
+        if reaches_target(&mid)? {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let (next_in, input_inferred) = next_input(&high)?;
+    if (!input_inferred && !output_side_input_inferred) || invariant(&next_in, &next_out)? < before
+    {
+        return Err(err("AERO_POST_SWAP_INVARIANT"));
+    }
+    Ok((high, next_in, next_out))
+}
+
+pub(crate) fn quote_pool_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<Swap> {
+    let state = pool
+        .stable
+        .as_ref()
+        .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+    let quote = quote_model(
+        [&pool.reserve0.0, &pool.reserve1.0],
+        [&state.rate0.0, &state.rate1.0],
+        pool.fee_numerator,
+        &input.0,
+        zero,
+        is_stable_profile(&pool.protocol),
+        matches!(
+            pool.protocol.as_str(),
+            VELODROME_VOLATILE_PROFILE | VELODROME_STABLE_PROFILE
+        ),
+        state.raw_balances().map(|[a, b]| [&a.0, &b.0]),
+    )?;
+    Ok(Swap {
+        amount_out: Amount::checked(quote.amount_out)?,
+        consumed_in: input.clone(),
+        remaining_in: Amount::zero(),
+        next_pool: next_pool(pool, quote.next_balances)?,
+    })
+}
+
+pub(crate) fn quote_pool_exact_out(
+    pool: &Pool,
+    output: &Amount,
+    zero: bool,
+) -> Result<ExactOutSwap> {
+    let state = pool
+        .stable
+        .as_ref()
+        .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+    let (i, j) = if zero { (0, 1) } else { (1, 0) };
+    let reserves = [&pool.reserve0.0, &pool.reserve1.0];
+    let reserves = [reserves[i], reserves[j]];
+    let scales = [&state.rate0.0, &state.rate1.0];
+    let scales = [scales[i], scales[j]];
+    let fee = pool.fee_numerator;
+    let stable = is_stable_profile(&pool.protocol);
+    let raw = state.raw_balances().map(|raw| [&raw[i].0, &raw[j].0]);
+    if !output.0.is_zero() && raw.is_some_and(|raw| &output.0 >= reserves[1] || &output.0 >= raw[1])
+    {
+        return Err(err(ACTUAL_OUTPUT_CAPACITY_LIMIT));
+    }
+    let (gross, next_in, next_out) = if let Some(raw) = raw.filter(|raw| *raw != reserves) {
+        quote_actual_exact_out(reserves, raw, scales, fee, &output.0, stable)?
+    } else if stable {
+        quote_stable_exact_out(reserves, scales, fee, &output.0)?
+    } else {
+        quote_volatile_exact_out(reserves[0], reserves[1], fee, &output.0)?
+    };
+    if raw == Some(reserves) {
+        settlement_fee(&gross, &BigUint::from(fee))?;
+    }
+    let balances = if zero {
+        [next_in, next_out]
+    } else {
+        [next_out, next_in]
+    };
+    Ok(ExactOutSwap {
+        amount_in: Amount::checked(gross)?,
+        amount_out: output.clone(),
+        next_pool: next_pool(pool, balances)?,
+    })
+}
+
+fn next_pool(pool: &Pool, balances: [BigUint; 2]) -> Result<Pool> {
+    let [balance0, balance1] = balances;
+    let mut next = pool.clone();
+    next.reserve0 = Amount::checked(balance0)?;
+    next.reserve1 = Amount::checked(balance1)?;
+    let state = next
+        .stable
+        .as_mut()
+        .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+    if state.raw_balances().is_some() {
+        state.raw_balance0 = Some(next.reserve0.clone());
+        state.raw_balance1 = Some(next.reserve1.clone());
+    }
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lp_fee_numerator_width_uses_the_floored_amount_per_side() {
+        let fee = BigUint::one();
+        let max_fee = ((BigUint::one() << 256usize) - 1u8) / WAD;
+        let last = (&max_fee + 1u8) * 10_000u64 - 1u8;
+        assert_eq!(settlement_fee(&last, &fee).unwrap(), max_fee);
+        assert_eq!(
+            settlement_fee(&(last + 1u8), &fee).unwrap_err().0,
+            UINT256_OVERFLOW
+        );
+    }
 
     #[test]
     fn stable_exact_out_is_minimal_with_mixed_decimals() {

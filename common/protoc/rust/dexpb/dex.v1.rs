@@ -145,6 +145,10 @@ pub struct StableState {
     pub admin_fee: u64,
     #[prost(uint32, tag = "13")]
     pub max_iterations: u32,
+    #[prost(message, optional, tag = "20")]
+    pub raw_balance0: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "21")]
+    pub raw_balance1: ::core::option::Option<Amount>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConcentratedState {
