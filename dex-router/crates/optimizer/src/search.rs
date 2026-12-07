@@ -805,7 +805,7 @@ impl Solver<'_, '_, '_> {
         let mut amount_limit_reached = false;
         let mut grid_evaluation_limit = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
-            'states: for mask in 0..count {
+            for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
                     continue;
                 }
@@ -851,10 +851,10 @@ impl Solver<'_, '_, '_> {
                             };
                             let gross = &current.gross + output;
                             if gross.bits() > amount_bits {
-                                // A smaller prefix can still fit the amount bound.
-                                // The one-value-per-cell recurrence cannot prune it.
+                                // A smaller prefix could fit this transition.
+                                // Keep other valid cells and allow ordered replay.
                                 amount_limit_reached = true;
-                                break 'states;
+                                continue;
                             }
                             let next_mask = mask | (1 << index);
                             let position = next_mask * width + end;
@@ -872,7 +872,12 @@ impl Solver<'_, '_, '_> {
                                     };
                                     if best_cell
                                         .as_ref()
-                                        .is_none_or(|b| (&net, &gross) > (&b.0, &b.1))
+                                        .is_none_or(|b| {
+                                            (&net, &gross)
+                                                .cmp(&(&b.0, &b.1))
+                                                .then_with(|| b.2.count_ones().cmp(&next_mask.count_ones()))
+                                                .is_gt()
+                                        })
                                     {
                                         best_cell = Some((net, gross, next_mask));
                                     }
