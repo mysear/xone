@@ -1165,6 +1165,7 @@ async fn normal_tonic_history_http_commits_facts_without_changing_online_referen
 #[derive(Default)]
 struct ArchiveStore {
     manifest_writable: std::sync::atomic::AtomicBool,
+    unavailable_manifest_from: AtomicU64,
     manifest_gate: std::sync::Mutex<Option<ManifestGate>>,
     payload_puts: AtomicU64,
     payload_gets: AtomicU64,
@@ -1218,12 +1219,18 @@ async fn archive_object(
         if !store.manifest_writable.load(Ordering::SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        let from = serde_json::from_slice::<Value>(&body).unwrap()["from"]
+            .as_u64()
+            .unwrap();
+        let unavailable_from = store.unavailable_manifest_from.load(Ordering::SeqCst);
+        if unavailable_from != 0 && from == unavailable_from {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let gate = {
             let mut gate = store.manifest_gate.lock().unwrap();
-            let manifest: Value = serde_json::from_slice(&body).unwrap();
             if gate
                 .as_ref()
-                .is_some_and(|gate| manifest["from"] == gate.from)
+                .is_some_and(|gate| from == gate.from)
             {
                 gate.take()
             } else {
@@ -1545,6 +1552,56 @@ async fn later_history_archive_reclaims_quota_while_earlier_upload_waits() {
     assert_eq!(store.objects.lock().unwrap().len(), 4);
     let after: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(after["reference"], online["reference"]);
+    parser.close().await;
+    http.abort();
+    objects.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_rotates_past_a_failing_manifest_with_a_single_page_window() {
+    use std::sync::Arc;
+
+    let (mut h, source, server) = setup(23).await;
+    source.head.store(130, Ordering::SeqCst);
+    source.pending.send_replace(true);
+    h.cfg.config.history.solana_parallel_pages = Some(1);
+    h.cfg.config.journal.request_timeout_ms = 5_000;
+    let store = Arc::new(ArchiveStore::default());
+    let objects = serve_history_archive(&mut h.cfg, store.clone(), 2).await;
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 30_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 130));
+    h.send_block(&connection, 130, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let (url, http) = api(&parser).await;
+    let window = Duration::from_secs(10);
+    wait_history_within(&url, window, |s| s["queue"]["local_records"] == 2).await;
+
+    store.unavailable_manifest_from.store(1, Ordering::SeqCst);
+    store.manifest_writable.store(true, Ordering::SeqCst);
+    let partial = wait_history_within(&url, window, |s| s["queue"]["archived_records"] == 1)
+        .await;
+    assert_eq!(partial["queue"]["local_records"], 1);
+    assert!(store.objects.lock().unwrap().iter().any(|(key, bytes)| {
+        key.ends_with("/manifest.json")
+            && serde_json::from_slice::<Value>(bytes).unwrap()["from"] == 129
+    }));
+    assert!(baseline(&url).await.status().is_success());
+
+    store.unavailable_manifest_from.store(0, Ordering::SeqCst);
+    let complete = wait_history_within(&url, window, |s| s["queue"]["archived_records"] == 2)
+        .await;
+    assert_eq!(complete["queue"]["local_records"], 0);
+    assert_eq!(store.payload_puts.load(Ordering::SeqCst), 2);
     parser.close().await;
     http.abort();
     objects.abort();

@@ -3429,7 +3429,7 @@ fn overlapping_archive_work_excludes_idle_gaps() {
 
 struct ArchiveBatch<'a> {
     limit: usize,
-    initial: Vec<HistoryArchiveCandidate>,
+    initial: Vec<Result<HistoryArchiveCandidate>>,
     fresh: mpsc::Receiver<HistoryArchiveCandidate>,
     reclaimed: mpsc::Sender<()>,
     meter: Option<&'a HistoryTurnWork>,
@@ -4808,20 +4808,25 @@ impl HistoryRuntime {
         let work = meter.map(|_| ArchiveWork::default());
         let tracked = work.as_ref();
         let pages = stream::iter(initial.into_iter().map(|page| (true, page))).chain(
-            tokio_stream::wrappers::ReceiverStream::new(fresh).map(|page| (false, page)),
+            tokio_stream::wrappers::ReceiverStream::new(fresh).map(|page| (false, Ok(page))),
         );
         let reads = pages.take(limit).map(|(initial, candidate)| async move {
-            let uploaded = ArchiveWork::observe(
-                tracked,
-                self.upload_archive(
-                    queue,
-                    remote,
-                    candidate,
-                    &mut stop.clone(),
-                    &mut changes.clone(),
-                ),
-            )
-            .await;
+            let uploaded = match candidate {
+                Ok(candidate) => {
+                    ArchiveWork::observe(
+                        tracked,
+                        self.upload_archive(
+                            queue,
+                            remote,
+                            candidate,
+                            &mut stop.clone(),
+                            &mut changes.clone(),
+                        ),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             (initial, uploaded)
         });
         let (archived, result) = finish_read_results(

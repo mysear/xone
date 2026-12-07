@@ -21,6 +21,10 @@ const PAGE_COMMIT_RESERVE_BYTES: u64 = PAGE_BOUNDARY_RESERVE_BYTES + MAX_ARCHIVE
 const PAGE_PREFIX: &str = "history_replay/v1/";
 const ARCHIVE_PREFIX: &str = "history_archive/v1/";
 const ARCHIVE_INDEX_PREFIX: &str = "history_archive_index/v1/";
+const ARCHIVE_SCAN_KEY: &[u8] = b"history/archive-scan-v1";
+// Dataset hash, revision and slot range, with delimiters.
+const PAGE_KEY_BYTES: usize = PAGE_PREFIX.len() + 64 + 1 + 20 + 1 + 20 + 1 + 20;
+const MAX_ARCHIVE_SCAN_BYTES: usize = PAGE_KEY_BYTES + 80;
 const RESTORE_EVIDENCE_PREFIX: &str = "history_restore_evidence/v1/";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryLimits {
@@ -638,8 +642,14 @@ struct HistoryArchiveIndex {
 }
 
 pub(crate) struct HistoryArchiveSelection {
-    pub pages: Vec<HistoryArchiveCandidate>,
+    pub pages: Vec<Result<HistoryArchiveCandidate>>,
     pub room_for_next_page: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveScanCursor {
+    after: String,
+    remaining: u64,
 }
 
 pub(crate) struct HistoryArchivePage {
@@ -2076,11 +2086,11 @@ impl HistoryQueue {
         &self,
         maximum: u8,
     ) -> Result<Option<HistoryArchiveSelection>> {
-        let db = self.lock()?;
+        let mut db = self.lock()?;
         let Some(state) = read(&db)? else {
             return Ok(None);
         };
-        if state.paused || state.local_records() == 0 {
+        if state.paused || state.local_records() == 0 || maximum == 0 {
             return Ok(None);
         }
         let limits = &self.registration.limits;
@@ -2089,35 +2099,87 @@ impl HistoryQueue {
                 .bytes
                 .checked_add(limits.max_batch_bytes as u64 + PAGE_COMMIT_RESERVE_BYTES)
                 .is_some_and(|bytes| bytes <= limits.max_history_bytes);
+        let rotate = u64::from(maximum) < state.local_records();
+        let cursor = if rotate {
+            db.db
+                .get_pinned(ARCHIVE_SCAN_KEY)
+                .map_err(|_| err("HISTORY_READ"))?
+                .as_deref()
+                .filter(|row| row.len() <= MAX_ARCHIVE_SCAN_BYTES)
+                .and_then(|row| serde_json::from_slice::<ArchiveScanCursor>(row).ok())
+                .filter(|cursor| {
+                    cursor.after.len() == PAGE_KEY_BYTES
+                        && cursor.after.starts_with(PAGE_PREFIX)
+                        && (1..=limits.max_records).contains(&cursor.remaining)
+                })
+        } else {
+            None
+        };
+        let remaining = cursor
+            .as_ref()
+            .map_or(state.local_records(), |cursor| cursor.remaining);
+        let count = state.local_records().min(u64::from(maximum)).min(remaining);
         let mut iter = db.db.raw_iterator();
-        iter.seek(PAGE_PREFIX.as_bytes());
-        let count = state.local_records().min(u64::from(maximum));
-        let mut pages = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            if index > 0 {
+        if let Some(cursor) = &cursor {
+            iter.seek(cursor.after.as_bytes());
+            if iter.key() == Some(cursor.after.as_bytes()) {
                 iter.next();
             }
+        } else {
+            iter.seek(PAGE_PREFIX.as_bytes());
+        }
+        let mut pages = Vec::with_capacity(count as usize);
+        let mut first = None;
+        let mut last = Vec::new();
+        for _ in 0..count {
             iter.status().map_err(|_| err("HISTORY_READ"))?;
+            if !iter.key().is_some_and(|key| key.starts_with(PAGE_PREFIX.as_bytes())) {
+                iter.seek(PAGE_PREFIX.as_bytes());
+                iter.status().map_err(|_| err("HISTORY_READ"))?;
+            }
             let (key, raw) = iter.item().ok_or_else(|| err("HISTORY_CORRUPT"))?;
             let suffix = key
                 .strip_prefix(PAGE_PREFIX.as_bytes())
                 .and_then(|key| std::str::from_utf8(key).ok())
                 .ok_or_else(|| err("HISTORY_CORRUPT"))?;
-            if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
+            if first.as_deref() == Some(key) {
                 return Err(err("HISTORY_CORRUPT"));
+            }
+            first.get_or_insert_with(|| key.to_vec());
+            last.clear();
+            last.extend_from_slice(key);
+            if raw.is_empty() || raw.len() > MAX_HISTORY_BATCH_BYTES {
+                pages.push(Err(err("HISTORY_CORRUPT")));
+                iter.next();
+                continue;
             }
             let index = db.db
                 .get_pinned(format!("{ARCHIVE_INDEX_PREFIX}{suffix}").as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?;
             if index.as_ref().is_some_and(|value| value.len() > MAX_ARCHIVE_INDEX_BYTES) {
-                return Err(err("HISTORY_CORRUPT"));
+                pages.push(Err(err("HISTORY_CORRUPT")));
+            } else {
+                pages.push(Ok(HistoryArchiveCandidate {
+                    suffix: suffix.to_owned(),
+                    payload: raw.to_vec(),
+                    index: index.as_deref().map(<[u8]>::to_vec),
+                    committed: None,
+                }));
             }
-            pages.push(HistoryArchiveCandidate {
-                suffix: suffix.to_owned(),
-                payload: raw.to_vec(),
-                index: index.as_deref().map(<[u8]>::to_vec),
-                committed: None,
-            });
+            iter.next();
+        }
+        drop(iter);
+        // Limit a sweep to its starting backlog so arrivals cannot delay the
+        // next pass over a retained failed page. The cursor never frees data.
+        if rotate {
+            let cursor = ArchiveScanCursor {
+                after: String::from_utf8(last).map_err(|_| err("HISTORY_CORRUPT"))?,
+                remaining: remaining - count,
+            };
+            let bytes = serde_json::to_vec(&cursor).map_err(|_| err("HISTORY_ENCODING"))?;
+            let mut batch = WriteBatch::default();
+            batch.put(ARCHIVE_SCAN_KEY, bytes);
+            write(&mut db, batch)?;
         }
         Ok(Some(HistoryArchiveSelection {
             pages,
@@ -3028,6 +3090,71 @@ mod state_tests {
     }
 
     #[test]
+    fn archive_scan_resumes_after_an_unusable_page_and_wraps_after_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "xone-history-archive-scan-{}",
+            std::process::id()
+        ));
+        let open = || Arc::new(Mutex::new(Store::open(&path, "chain-parser-rust", 1).unwrap()));
+        let limits = HistoryLimits::default();
+        let registration =
+            HistoryRegistration::new("solana:test", "genesis", "rpc", true, limits.clone())
+                .unwrap();
+        let db = open();
+        let queue = HistoryQueue::open(db.clone(), registration.clone()).unwrap();
+        let mut initial = state();
+        initial.dataset.source_fingerprint = registration.source_fingerprint.clone();
+        initial.records = 3;
+        initial.bytes = 2;
+        let dataset = hash(&initial.dataset).unwrap();
+        let page_key = |slot| format!("{PAGE_PREFIX}{dataset}/{:020}/{slot:020}-{slot:020}", 1);
+        {
+            let mut db = db.lock().unwrap();
+            initial.session = db.scope_session;
+            let mut batch = WriteBatch::default();
+            batch.put(KEY, encode(&initial, &limits).unwrap());
+            batch.put(page_key(1), b"");
+            batch.put(page_key(2), b"a");
+            batch.put(page_key(3), b"b");
+            write(&mut db, batch).unwrap();
+        }
+        let first = queue.archive_candidates(1).unwrap().unwrap();
+        assert_eq!(first.pages[0].as_ref().unwrap_err().0, "HISTORY_CORRUPT");
+        drop(queue);
+        drop(db);
+
+        let db = open();
+        let queue = HistoryQueue::open(db.clone(), registration).unwrap();
+        let second = queue.archive_candidates(1).unwrap().unwrap();
+        let third = queue.archive_candidates(1).unwrap().unwrap();
+        assert_eq!(second.pages[0].as_ref().unwrap().payload, b"a");
+        assert_eq!(third.pages[0].as_ref().unwrap().payload, b"b");
+        {
+            let mut db = db.lock().unwrap();
+            let mut current = read(&db).unwrap().unwrap();
+            current.records += 1;
+            current.bytes += 1;
+            let mut batch = WriteBatch::default();
+            batch.put(KEY, encode(&current, &limits).unwrap());
+            batch.put(page_key(4), b"c");
+            write(&mut db, batch).unwrap();
+        }
+        let wrapped = queue.archive_candidates(2).unwrap().unwrap();
+        assert!(wrapped.pages[0].is_err());
+        assert_eq!(wrapped.pages[1].as_ref().unwrap().payload, b"a");
+        {
+            let db = db.lock().unwrap();
+            let retained = read(&db).unwrap().unwrap();
+            assert_eq!(retained.local_records(), 4);
+            assert_eq!(retained.archived_records, 0);
+            assert_eq!(db.db.get(page_key(1)).unwrap().unwrap(), b"");
+        }
+        drop(queue);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn archive_restore_checks_committed_heights_across_later_imports() {
         for right_height in [23, 24] {
             let path = std::env::temp_dir().join(format!(
@@ -3309,7 +3436,7 @@ mod state_tests {
         assert_eq!(queue.status().unwrap().records, 1);
         assert!(fresh.committed.is_some());
         let mut retained = queue.archive_candidates(1).unwrap().unwrap().pages;
-        let retained = retained.pop().unwrap();
+        let retained = retained.pop().unwrap().unwrap();
         assert!(retained.committed.is_none());
         assert!(retained.index.is_some());
         let fresh = queue.prepare_archive(fresh, now).unwrap();
@@ -3317,7 +3444,7 @@ mod state_tests {
         assert_eq!(fresh.manifest, retained.manifest);
         assert_eq!(fresh.edges, retained.edges);
         assert_eq!(fresh.payload, retained.payload);
-        let mut corrupt = queue.archive_candidates(1).unwrap().unwrap().pages.pop().unwrap();
+        let mut corrupt = queue.archive_candidates(1).unwrap().unwrap().pages.pop().unwrap().unwrap();
         corrupt.payload[0] ^= 1;
         assert_eq!(queue.prepare_archive(corrupt, now).err().unwrap().0, "HISTORY_CORRUPT");
         drop(queue);
