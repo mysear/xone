@@ -12,6 +12,7 @@ import (
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/provenance"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type beaconOwnerKey struct{}
@@ -58,7 +59,7 @@ func (v *beaconOwnerView) check(block domain.BlockRef) error {
 
 // Walk backwards through verified execution headers before any short-tail
 // publication. This binds every intermediate height to the signed head hash.
-func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) error {
+func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.BlockRef, reads tailHeaderReads) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -71,12 +72,12 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 	var ancestors []domain.BlockRef
 	if head.Number > base.Number {
 		var err error
-		ancestors, err = prefetchTailHeaders(ctx, head.Number, head.Number-base.Number-1, read)
+		ancestors, err = prefetchTailHeaders(ctx, head.Number, head.Number-base.Number-1, reads)
 		if err != nil {
 			return err
 		}
 		for i, observed := range ancestors {
-			prev, err := readPinnedParent(ctx, head, observed, tailHeaderReads{number: read})
+			prev, err := readPinnedParent(ctx, head, observed, reads)
 			if errors.Is(err, evm.ErrPinnedBlockMismatch) {
 				return errors.New("BEACON_FINALITY_PARENT_CONFLICT")
 			}
@@ -86,7 +87,7 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 			ancestors[i] = prev
 			head = prev
 		}
-		if !strings.EqualFold(head.ParentHash, base.Hash) {
+		if !strings.EqualFold(head.ParentHash, base.Hash) || head.TimestampMS < base.TimestampMS {
 			return errors.New("BEACON_FINALITY_PARENT_CONFLICT")
 		}
 	} else if !strings.EqualFold(head.Hash, base.Hash) {
@@ -116,11 +117,19 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 
 // Fetch independently verified headers concurrently, retaining their requested
 // descending order so admission can follow the pinned head's parent links.
-func prefetchTailHeaders(ctx context.Context, head, count uint64, read func(context.Context, string) (domain.BlockRef, error)) ([]domain.BlockRef, error) {
+func prefetchTailHeaders(ctx context.Context, head, count uint64, reads tailHeaderReads) ([]domain.BlockRef, error) {
 	if count == 0 {
 		return nil, ctx.Err()
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	numericCtx := ctx
+	if deadline, ok := ctx.Deadline(); reads.hash != nil && ok {
+		// Reserve part of the caller's deadline for verifying the parent
+		// chain by hash if numeric lookups stall.
+		var cancel context.CancelFunc
+		numericCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	batch, cancel := context.WithCancel(numericCtx)
 	defer cancel()
 	ancestors := make([]domain.BlockRef, count)
 	jobs := make(chan int)
@@ -132,11 +141,16 @@ func prefetchTailHeaders(ctx context.Context, head, count uint64, read func(cont
 		go func() {
 			defer workers.Done()
 			for index := range jobs {
-				if ctx.Err() != nil {
+				if batch.Err() != nil {
 					return
 				}
-				block, err := read(ctx, fmt.Sprintf("0x%x", head-uint64(index)-1))
+				block, err := reads.number(batch, fmt.Sprintf("0x%x", head-uint64(index)-1))
 				if err != nil {
+					if reads.hash != nil && !errors.Is(err, rpc.ErrRecordingFailed) {
+						// Keep the other observations. The descending
+						// walk can read this slot by its child's hash.
+						continue
+					}
 					failed.Do(func() {
 						firstErr = err
 						cancel()
@@ -151,7 +165,7 @@ dispatch:
 	for index := range ancestors {
 		select {
 		case jobs <- index:
-		case <-ctx.Done():
+		case <-batch.Done():
 			break dispatch
 		}
 	}

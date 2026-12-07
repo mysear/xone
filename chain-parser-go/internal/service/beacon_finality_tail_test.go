@@ -18,6 +18,7 @@ import (
 
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/provenance"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 var beaconTailProof struct {
@@ -102,7 +103,7 @@ func TestBeaconTailPrefetchBoundAndOrder(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- view.admitTail(ctx, head, base, func(ctx context.Context, tag string) (domain.BlockRef, error) {
+		read := func(ctx context.Context, tag string) (domain.BlockRef, error) {
 			block, err := beaconTailHeader(refs, tag)
 			if err != nil {
 				return block, err
@@ -120,7 +121,8 @@ func TestBeaconTailPrefetchBoundAndOrder(t *testing.T) {
 				completed <- block.Number
 				return block, nil
 			}
-		})
+		}
+		done <- view.admitTail(ctx, head, base, tailHeaderReads{number: read})
 	}()
 	initial := make(map[uint64]bool, 4)
 	for range 4 {
@@ -202,9 +204,10 @@ func TestBeaconTailRejectsDisconnectedAncestryAtomically(t *testing.T) {
 			view.hashes[head.Number-100] = "previously-admitted"
 			before := map[uint64]string{head.Number: head.Hash, head.Number - 100: "previously-admitted"}
 			test.mutate(&head, &base, refs)
-			err := view.admitTail(context.Background(), head, base, func(_ context.Context, tag string) (domain.BlockRef, error) {
+			read := func(_ context.Context, tag string) (domain.BlockRef, error) {
 				return beaconTailHeader(refs, tag)
-			})
+			}
+			err := view.admitTail(context.Background(), head, base, tailHeaderReads{number: read})
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("admission error: %v; want %s", err, test.want)
 			}
@@ -243,7 +246,7 @@ func TestBeaconTailFailureCancelsAndJoinsWorkers(t *testing.T) {
 			var active atomic.Int32
 			done := make(chan error, 1)
 			go func() {
-				done <- view.admitTail(ctx, head, base, func(ctx context.Context, tag string) (domain.BlockRef, error) {
+				read := func(ctx context.Context, tag string) (domain.BlockRef, error) {
 					block, err := beaconTailHeader(refs, tag)
 					if err != nil {
 						return block, err
@@ -274,7 +277,8 @@ func TestBeaconTailFailureCancelsAndJoinsWorkers(t *testing.T) {
 					// after cancellation. Admission must join it before returning.
 					<-drain
 					return domain.BlockRef{}, ctx.Err()
-				})
+				}
+				done <- view.admitTail(ctx, head, base, tailHeaderReads{number: read})
 			}()
 			for range 4 {
 				receiveBeaconTail(t, started)
@@ -329,14 +333,15 @@ func TestBeaconTailRechecksAdmissionConditions(t *testing.T) {
 			before := map[uint64]string{head.Number: head.Hash}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			err := view.admitTail(ctx, head, base, func(_ context.Context, tag string) (domain.BlockRef, error) {
+			read := func(_ context.Context, tag string) (domain.BlockRef, error) {
 				if cancelAfterRead {
 					cancel()
 				} else {
 					view.finalizedAge = 1
 				}
 				return beaconTailHeader(refs, tag)
-			})
+			}
+			err := view.admitTail(ctx, head, base, tailHeaderReads{number: read})
 			if cancelAfterRead {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("canceled admission: %v", err)
@@ -356,10 +361,12 @@ func TestBeaconTailShortBoundaries(t *testing.T) {
 		t.Run(fmt.Sprint(distance), func(t *testing.T) {
 			view, head, base, refs := retainedBeaconTail(t, distance)
 			var calls atomic.Int32
-			if err := view.admitTail(context.Background(), head, base, func(_ context.Context, tag string) (domain.BlockRef, error) {
+			read := func(_ context.Context, tag string) (domain.BlockRef, error) {
 				calls.Add(1)
 				return beaconTailHeader(refs, tag)
-			}); err != nil {
+			}
+			reads := tailHeaderReads{number: read}
+			if err := view.admitTail(context.Background(), head, base, reads); err != nil {
 				t.Fatal(err)
 			}
 			want := int32(0)
@@ -370,9 +377,7 @@ func TestBeaconTailShortBoundaries(t *testing.T) {
 				t.Fatalf("short tail: calls=%d hashes=%d", calls.Load(), len(view.hashes))
 			}
 			base.Hash = "changed"
-			if err := view.admitTail(context.Background(), head, base, func(_ context.Context, tag string) (domain.BlockRef, error) {
-				return beaconTailHeader(refs, tag)
-			}); err == nil || err.Error() != "BEACON_FINALITY_PARENT_CONFLICT" {
+			if err := view.admitTail(context.Background(), head, base, reads); err == nil || err.Error() != "BEACON_FINALITY_PARENT_CONFLICT" {
 				t.Fatalf("short tail base substitution: %v", err)
 			}
 		})
@@ -380,10 +385,88 @@ func TestBeaconTailShortBoundaries(t *testing.T) {
 	view, head, base, _ := retainedBeaconTail(t, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := view.admitTail(ctx, head, base, func(context.Context, string) (domain.BlockRef, error) {
+	read := func(context.Context, string) (domain.BlockRef, error) {
 		t.Error("read after context cancellation")
 		return domain.BlockRef{}, nil
-	}); !errors.Is(err, context.Canceled) {
+	}
+	if err := view.admitTail(ctx, head, base, tailHeaderReads{number: read}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled tail: %v", err)
+	}
+}
+
+func TestBeaconTailRepairsOnlyMissingOrMismatchedParentsByHash(t *testing.T) {
+	for _, failRecording := range []bool{false, true} {
+		name := "provider change"
+		if failRecording {
+			name = "recording failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			view, head, base, refs := retainedBeaconTail(t, 6)
+			missing, moved := refs[head.Number-2], refs[head.Number-3]
+			wantHashes := []string{missing.Hash, moved.Hash}
+			byHash := map[string]domain.BlockRef{missing.Hash: missing, moved.Hash: moved}
+			var hashReads []string
+			var numberReads atomic.Int32
+			reads := tailHeaderReads{
+				number: func(_ context.Context, tag string) (domain.BlockRef, error) {
+					numberReads.Add(1)
+					block, err := beaconTailHeader(refs, tag)
+					if err != nil {
+						return domain.BlockRef{}, err
+					}
+					switch block.Number {
+					case missing.Number:
+						return domain.BlockRef{}, errors.New("provider no longer serves this height")
+					case moved.Number:
+						if failRecording {
+							return domain.BlockRef{}, rpc.ErrRecordingFailed
+						}
+						block.Hash = "different-fork"
+					}
+					return block, nil
+				},
+				hash: func(_ context.Context, hash string) (domain.BlockRef, error) {
+					hashReads = append(hashReads, hash)
+					return byHash[hash], nil
+				},
+			}
+			err := view.admitTail(t.Context(), head, base, reads)
+			if failRecording {
+				if !errors.Is(err, rpc.ErrRecordingFailed) || len(hashReads) != 0 || len(view.hashes) != 1 {
+					t.Fatalf("recording failure admitted ancestry: error=%v reads=%v hashes=%v", err, hashReads, view.hashes)
+				}
+				return
+			}
+			if err != nil || numberReads.Load() != 5 || !reflect.DeepEqual(hashReads, wantHashes) {
+				t.Fatalf("tail repair: error=%v number reads=%d hash reads=%v", err, numberReads.Load(), hashReads)
+			}
+			for height := base.Number + 1; height <= head.Number; height++ {
+				if view.hashes[height] != refs[height].Hash {
+					t.Fatalf("wrong admitted hash for %d: %q", height, view.hashes[height])
+				}
+			}
+		})
+	}
+}
+
+func TestBeaconTailReservesDeadlineForHashRepair(t *testing.T) {
+	view, head, base, refs := retainedBeaconTail(t, 2)
+	parent := refs[head.Number-1]
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	reads := tailHeaderReads{
+		number: func(ctx context.Context, _ string) (domain.BlockRef, error) {
+			<-ctx.Done()
+			return domain.BlockRef{}, ctx.Err()
+		},
+		hash: func(ctx context.Context, id string) (domain.BlockRef, error) {
+			if id != parent.Hash {
+				t.Fatalf("read hash %q instead of %q", id, parent.Hash)
+			}
+			return parent, ctx.Err()
+		},
+	}
+	if err := view.admitTail(ctx, head, base, reads); err != nil || view.hashes[parent.Number] != parent.Hash {
+		t.Fatalf("hash repair after stalled numeric read: error=%v hashes=%v", err, view.hashes)
 	}
 }

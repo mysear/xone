@@ -9,6 +9,7 @@ import (
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type quoteHeadObservation struct {
@@ -63,14 +64,23 @@ func (s *Service) quoteHead(w http.ResponseWriter, r *http.Request) {
 func (s *Service) readObservedHeader(ctx context.Context, ch config.Chain, reader interface {
 	Header(context.Context, string) (domain.BlockRef, error)
 }, tag string) (domain.BlockRef, error) {
+	return s.readObservedReference(ctx, ch, reader.Header, tag)
+}
+
+func (s *Service) readObservedReference(ctx context.Context, ch config.Chain, reference func(context.Context, string) (domain.BlockRef, error), target string) (domain.BlockRef, error) {
 	var block domain.BlockRef
+	var sourceErr error
 	read := func(observe context.Context) error {
-		var err error
-		block, err = readHeaderWithLease(observe, reader, s.session(ch.Key), tag)
-		return err
+		block, sourceErr = readReferenceWithLease(observe, reference, s.session(ch.Key), target)
+		return sourceErr
 	}
 	if s.rawMaintenance != nil {
 		err := s.rawMaintenance.Observe(ctx, ch.Key, RawObserveHeader, read)
+		if err != nil && sourceErr == nil &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			// A local capture or journal error is not an RPC miss.
+			err = errors.Join(rpc.ErrRecordingFailed, err)
+		}
 		return block, err
 	}
 	err := read(ctx)

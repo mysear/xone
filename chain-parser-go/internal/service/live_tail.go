@@ -36,7 +36,7 @@ func adapterTailHeaderReads(adapter *evm.Adapter, writer *writerSession) tailHea
 func readPinnedParent(ctx context.Context, child, observed domain.BlockRef, reads tailHeaderReads) (domain.BlockRef, error) {
 	pinned := func(parent domain.BlockRef) error {
 		if parent.ChainKey != child.ChainKey || parent.Number != child.Number-1 || parent.Hash == "" ||
-			!strings.EqualFold(child.ParentHash, parent.Hash) {
+			!strings.EqualFold(child.ParentHash, parent.Hash) || parent.TimestampMS > child.TimestampMS {
 			return evm.ErrPinnedBlockMismatch
 		}
 		return nil
@@ -103,14 +103,9 @@ func pinTailThrough(ctx context.Context, child domain.BlockRef, height uint64, t
 		// Read bounded batches. Match the descending parent links before
 		// admitting any block from a batch into the pinned tail.
 		count := min(child.Number-height, 4)
-		parents, err := prefetchTailHeaders(ctx, child.Number, count, reads.number)
+		parents, err := prefetchTailHeaders(ctx, child.Number, count, reads)
 		if err != nil {
-			if reads.hash == nil || ctx.Err() != nil || errors.Is(err, rpc.ErrRecordingFailed) {
-				return domain.BlockRef{}, err
-			}
-			// The child still commits to its parent when the numeric batch
-			// was unavailable. Follow its hashes under the same budget.
-			parents = make([]domain.BlockRef, count)
+			return domain.BlockRef{}, err
 		}
 		for _, observed := range parents {
 			parent, err := readPinnedParent(ctx, child, observed, reads)

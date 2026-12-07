@@ -705,10 +705,17 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	}
 	if beaconView != nil {
 		tailCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
-		reader := evm.BeaconAncestorReader{Adapter: a}
-		err := beaconView.admitTail(tailCtx, head, current.Reference.Block, func(c context.Context, t string) (domain.BlockRef, error) {
-			return s.readObservedHeader(c, ch, reader, t)
-		})
+		number := evm.BeaconAncestorReader{Adapter: a}
+		hash := evm.TailHeaderReader{Adapter: a}
+		reads := tailHeaderReads{
+			number: func(c context.Context, tag string) (domain.BlockRef, error) {
+				return s.readObservedReference(c, ch, number.Header, tag)
+			},
+			hash: func(c context.Context, id string) (domain.BlockRef, error) {
+				return s.readObservedReference(c, ch, hash.HeaderByHash, id)
+			},
+		}
+		err := beaconView.admitTail(tailCtx, head, current.Reference.Block, reads)
 		cancel()
 		if err != nil {
 			return err

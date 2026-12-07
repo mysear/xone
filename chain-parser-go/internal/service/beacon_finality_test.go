@@ -23,7 +23,7 @@ func TestBeaconShortTailPublicationGate(t *testing.T) {
 	gate := func(block domain.BlockRef) error {
 		return s.runtimeScopeGate(ctx, nil, domain.Snapshot{Reference: domain.SnapshotRef{Block: block}})()
 	}
-	if err := view.admitTail(ctx, head, base, read); err != nil {
+	if err := view.admitTail(ctx, head, base, tailHeaderReads{number: read}); err != nil {
 		t.Fatal(err)
 	}
 	if err := gate(middle); err != nil {
@@ -33,7 +33,7 @@ func TestBeaconShortTailPublicationGate(t *testing.T) {
 	if err := gate(middle); err == nil || err.Error() != "BEACON_FINALITY_BLOCK_CONFLICT" {
 		t.Fatalf("substituted publication: %v", err)
 	}
-	if err := view.admitTail(ctx, head, base, read); err == nil || err.Error() != "BEACON_FINALITY_PARENT_CONFLICT" {
+	if err := view.admitTail(ctx, head, base, tailHeaderReads{number: read}); err == nil || err.Error() != "BEACON_FINALITY_PARENT_CONFLICT" {
 		t.Fatalf("disconnected ancestry: %v", err)
 	}
 }

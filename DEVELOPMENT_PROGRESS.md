@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Beacon 最终性下的 EVM 短尾回补可以沿已验证子块的父哈希补读祖先。单个高度读取失败时保留同批已有结果，只补读缺失或身份不符的父块，并预留请求期限供哈希补读。每个结果仍核对链、高度、父哈希和时间；原始证据写入失败时中止准入。新增混合换源、证据写入失败和高度读取超时回归，功能测试待统一执行。 [Beacon 尾部准入](chain-parser-go/internal/service/beacon_finality.go) · [EVM 父链补读](chain-parser-go/internal/service/live_tail.go)
+
 - ExactIn 与 ExactOut 保留已验证整单的单路线后，如果其他候选无法组成独立拆单，就在现有路径探测预算内用原快照复算单路线与各独立搭档的整数分片。只有整单总输出提高或总输入降低时才提升搭档的保留顺序，所用数量传给优化器整单回放。新增候选和分配各只剩两个名额的双向回归。报价策略更新为 `/157`，功能测试待统一执行。 [候选筛选](dex-router/crates/routing/src/lib.rs) · [固定输出](dex-router/crates/routing/src/exact_out.rs)
 
 - Solana 从新鲜检查点启动有限连续回放后，中间 Bank 即使超过报价新鲜度也可继续核对父链，并把证明留在同一 WAL 会话。恢复报价仍要求新鲜且完整的边界；中间 Bank 不延长原有恢复预算。新增重连后时间阈值到期、随后同会话恢复且无新增历史缺口的回归，功能测试待统一执行。 [连续回放](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
