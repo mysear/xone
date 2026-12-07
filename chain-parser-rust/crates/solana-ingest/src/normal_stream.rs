@@ -856,7 +856,9 @@ impl Parser {
                         {
                             return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
                         }
-                        require_fresh(self, proof.manifest.timestamp_ms)?;
+                        if !bank_is_fresh(self, proof.manifest.timestamp_ms)? && !replay_anchor {
+                            return Err(err("BANK_MANIFEST_STALE"));
+                        }
                         if assembler.is_none() {
                             let parent_state = bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?;
                             let previous = self.stores[&chain.key]
@@ -933,9 +935,21 @@ impl Parser {
                         max_capture_bytes.saturating_sub(captured_manifest_bytes),
                     )?;
                     captured_manifest_bytes += captured_bytes;
-                    // A complete intermediate bank cannot reopen owner scope
-                    // or reset its deadline while a higher boundary lacks evidence.
-                    if !a.ready() || finalized_notices.last_key_value().is_some_and(|(&slot, _)| slot > committed.bank.slot) {
+                    let replay_waits_for_fresh_bank = from.is_some()
+                        && !published_in_session
+                        && !bank_is_fresh(self, proof.manifest.timestamp_ms)?;
+                    if replay_waits_for_fresh_bank {
+                        self.stream_update(&chain.key, |s| {
+                            s.phase = "AWAITING_FRESH_BANK".into();
+                            s.last_error = "BANK_MANIFEST_STALE".into();
+                        });
+                    }
+                    // Retain complete intermediate Banks for continuity. Only
+                    // a fresh checkpoint covering the pending finalized
+                    // boundary can reopen owner scope and reset the deadline.
+                    if replay_waits_for_fresh_bank || !a.ready()
+                        || finalized_notices.last_key_value().is_some_and(|(&slot, _)| slot > committed.bank.slot)
+                    {
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
                             filename,
                             blockhash: committed.blockhash,
@@ -1354,14 +1368,20 @@ fn check_account_state_stop(stop: &tokio::sync::watch::Receiver<bool>) -> Result
     Ok(())
 }
 
-fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
+fn bank_is_fresh(parser: &Parser, timestamp: u64) -> Result<bool> {
     let now = now_ms();
-    if timestamp > now.saturating_add(30000)
-        || now.saturating_sub(timestamp) > parser.config.config.startup.max_baseline_age_ms
-    {
+    if timestamp > now.saturating_add(30000) {
         return Err(err("BANK_MANIFEST_STALE"));
     }
-    Ok(())
+    Ok(now.saturating_sub(timestamp) <= parser.config.config.startup.max_baseline_age_ms)
+}
+
+fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
+    if bank_is_fresh(parser, timestamp)? {
+        Ok(())
+    } else {
+        Err(err("BANK_MANIFEST_STALE"))
+    }
 }
 fn read_optional_token(parser: &Parser, source: &YellowstoneSourceConfig) -> Result<Option<String>> {
     use std::io::Read;

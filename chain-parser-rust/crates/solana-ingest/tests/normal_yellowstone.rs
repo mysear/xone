@@ -1596,6 +1596,63 @@ async fn replay_keeps_the_durable_parent_when_a_higher_finalized_bank_waits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_bank_can_expire_before_the_continuous_boundary_is_fresh() {
+    let mut h = Harness::new().await;
+    let chain = "solana:localnet";
+    let max_age = 2_000;
+    h.cfg.config.startup.max_baseline_age_ms = max_age;
+    let cfg = h.cfg.config.yellowstone.get_mut(chain).unwrap();
+    cfg.connect_timeout_ms = 5_000;
+    cfg.idle_timeout_ms = 5_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    let manifest = h.manifest(&first, 100);
+    h.save_manifest(&manifest);
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let before: Value = baseline(&url).await.json().await.unwrap();
+    drop(first);
+
+    let replay = h.connection().await;
+    assert_eq!(replay.request.from_slot, Some(101));
+    // Neighboring Banks can share a timestamp. Wait until it expires after
+    // the fresh durable checkpoint has already selected continuous replay.
+    let mut old = h.manifest(&replay, 101);
+    old.timestamp_ms = manifest.timestamp_ms;
+    let expires = old.timestamp_ms + max_age + 1;
+    let wait_ms = expires.saturating_sub(xone_observability::now_ms());
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    h.save_manifest(&old);
+    h.send_block(&replay, 101, true).await;
+    wait(&parser, |s| {
+        s.phase == "AWAITING_FRESH_BANK" && s.complete_bank_slot == Some(101)
+    })
+    .await;
+    let pending = parser.stream_status(chain).unwrap();
+    assert_eq!(pending.session_id, replay.session);
+    assert_eq!(pending.published_bank_slot, Some(100));
+    assert_eq!(pending.committed_cursor, 2);
+    assert!(!pending.replay_sufficient);
+    assert!(!baseline(&url).await.status().is_success());
+
+    h.save_manifest(&h.manifest(&replay, 102));
+    h.send_block(&replay, 102, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.replay_sufficient).await;
+    assert_eq!(parser.stream_status(chain).unwrap().session_id, replay.session);
+    let after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(after["reference"]["block"]["number_or_slot"], 102);
+    assert_eq!(after["history_gaps"], before["history_gaps"]);
+    let evidence: Value = serde_json::from_str(after["source"].as_str().unwrap()).unwrap();
+    let intermediate = evidence["intermediate_manifests"].as_array().unwrap();
+    assert_eq!(intermediate.len(), 1);
+    assert_eq!(intermediate[0]["blockhash"], blockhash(101));
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intermediate_bank_does_not_extend_higher_finalized_deadline() {
     let mut h = Harness::new().await;
     h.cfg
